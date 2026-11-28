@@ -20135,7 +20135,9 @@ mod tests {
     #[test]
     fn a_tool_in_flight_drifts_the_band_in_violet_while_the_rule_would_otherwise_stall() {
         use ratatui::{Terminal, backend::TestBackend};
-        let violet = [
+        // the violet band as either palette: truecolor on a terminal that says so, the
+        // 256-color stand-ins on one that does not (a CI runner's TERM says nothing)
+        let violet: Vec<Color> = [
             Color::Rgb(150, 132, 205),
             Color::Rgb(118, 102, 172),
             Color::Rgb(92, 78, 140),
@@ -20143,7 +20145,10 @@ mod tests {
             Color::Rgb(54, 44, 84),
             Color::Rgb(42, 34, 66),
             Color::Rgb(32, 26, 50),
-        ];
+        ]
+        .into_iter()
+        .chain([141, 135, 98, 97, 60, 54, 17].into_iter().map(Color::Indexed))
+        .collect();
         let mut app = App::new();
         app.busy = true;
         app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(45));
