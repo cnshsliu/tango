@@ -687,7 +687,7 @@ skip that queue so they land mid-turn. A client switches sessions by respawning 
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
-sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, and `language`, the interface-language setting) → `stream`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, and `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
@@ -860,7 +860,10 @@ forward history; kept in the TUI process only), so `/resume`-ing a subagent's se
 `/back` returns to the parent; the welcome line after a switch names the `/back` target.
 `/restart` quits and re-execs the TUI (and with it a fresh serve), so a rebuilt `tango-tui` or
 `dist/` takes effect; it resumes the current session with the same permission mode. It refuses
-while a turn is running.
+while a turn is running. A session nothing was said in yet is not resumed — serve deletes its
+file as it closes, and the fresh TUI used to die on "no session matches": it opens a new session
+instead, with the model and the mode in use (`hello`'s `holdsContent` says which case it is, and a
+prompt sent since counts). `/trust yes` reloading serve takes the same road.
 **Interface language.** Every string the TUI writes itself — menus, pickers, hints, notices —
 exists in Chinese and in English (`t("参数补全", "Argument completion")` where it is used), and so
 do the few instructions tango puts in front of a prompt. Which one is shown: `tango --language

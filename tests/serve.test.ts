@@ -257,6 +257,7 @@ test('serve: sessions listing, TANGO_RESUME restores context, TANGO_MODE, save_s
   try {
     const hello = await a.next();
     firstId = hello.sessionId;
+    assert.equal(hello.holdsContent, false, 'a session nothing was said in yet holds nothing');
     a.send({ id: 1, cmd: 'prompt', text: '暗号是月亮饼' });
     await a.until((f) => f.type === 'result' && f.id === 1, 'prompt result');
   } finally {
@@ -268,6 +269,7 @@ test('serve: sessions listing, TANGO_RESUME restores context, TANGO_MODE, save_s
   try {
     const hello = await b.next();
     assert.equal(hello.sessionId, firstId);
+    assert.equal(hello.holdsContent, true, 'resumed: what was said in it is there');
     assert.equal(hello.mode, 'auto');
     assert.equal(hello.totalCostUsd, 0.002);
     assert.equal(hello.contextTokens, 1000);

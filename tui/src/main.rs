@@ -13,7 +13,7 @@ mod termbg;
 mod theme;
 mod viewer;
 
-use app::App;
+use app::{App, RestartRequest};
 use child::{Event, Serve};
 use crossterm::{
     event::{self, Event as CEvent},
@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("tango-tui: {e}");
             std::process::exit(1);
         }
-        Ok(Exit::Restart(session, mode, language)) => restart(&session, &mode, &language),
+        Ok(Exit::Restart { request, language, model }) => restart(&request, &language, &model),
         Ok(Exit::Quit(Some(note))) => {
             println!("{note}");
         }
@@ -134,8 +134,13 @@ fn kitty_keys<W: std::io::Write>(out: &mut W, enabled: bool, on: bool) -> std::i
 
 enum Exit {
     Quit(Option<String>),
-    /// /restart: (session id, permission mode, interface language) for the fresh process
-    Restart(String, String, String),
+    /// /restart: what the fresh process starts with (see `app::RestartRequest`), the interface
+    /// language and — for a fresh session — the model in use
+    Restart {
+        request: RestartRequest,
+        language: String,
+        model: String,
+    },
 }
 
 /// `tango` on PATH is this binary: interactive launches fall through to the TUI,
@@ -169,14 +174,39 @@ fn restart_args(language: &str) -> [String; 3] {
     ["tui".to_string(), "--language".to_string(), language.to_string()]
 }
 
+/// What the fresh process finds in its environment: `(variable, Some(value))` sets it,
+/// `(variable, None)` removes what this process had. A session to resume: its id, and the model
+/// comes back with it. `None` — a session nothing was said in, whose file the old serve deleted
+/// as it closed: no id, no session picker (a launch with a bare `-r` must not open it again),
+/// and the model in use, so the fresh TUI opens a new session with it.
+fn restart_env(resume: Option<&str>, mode: &str, model: &str) -> Vec<(&'static str, Option<String>)> {
+    let mut env = vec![("TANGO_MODE", Some(mode.to_string()))];
+    match resume {
+        Some(session) => {
+            env.push(("TANGO_RESUME", Some(session.to_string())));
+            // a resumed session brings back its own model
+            env.push(("TANGO_MODEL", None));
+        }
+        None => {
+            env.push(("TANGO_RESUME", None));
+            env.push(("TANGO_PICK_SESSION", None));
+            env.push(("TANGO_MODEL", Some(model.to_string())));
+        }
+    }
+    env
+}
+
 /// Replace this process with a fresh copy of the TUI binary (picks up a rebuilt
-/// executable; its serve child picks up a rebuilt dist/) resuming the same session.
-fn restart(session: &str, mode: &str, language: &str) {
+/// executable; its serve child picks up a rebuilt dist/): resuming the same session, or —
+/// when nothing was said in it yet — opening a new one with the model in use.
+fn restart(request: &RestartRequest, language: &str, model: &str) {
+    let session = request.resume.as_deref();
     let fail = |e: &dyn std::fmt::Display| {
-        eprintln!(
-            "tango-tui: restart failed: {e}\n{}",
-            tr!("恢复：tango --resume {session}" | "To resume: tango --resume {session}")
-        );
+        let back = match session {
+            Some(session) => tr!("恢复：tango --resume {session}" | "To resume: tango --resume {session}"),
+            None => tr!("重新启动：tango" | "To start it again: tango"),
+        };
+        eprintln!("tango-tui: restart failed: {e}\n{back}");
         std::process::exit(1);
     };
     let exe = match std::env::current_exe() {
@@ -185,12 +215,18 @@ fn restart(session: &str, mode: &str, language: &str) {
     };
     let mut cmd = std::process::Command::new(exe);
     // launch args were applied at startup (cwd, TANGO_* env); `tui` keeps the
-    // fresh copy in the TUI and the env below picks the session and mode
-    cmd.args(restart_args(language))
-        .env("TANGO_RESUME", session)
-        .env("TANGO_MODE", mode)
-        // a resumed session brings back its own model
-        .env_remove("TANGO_MODEL");
+    // fresh copy in the TUI and the env below picks the session, the model and the mode
+    cmd.args(restart_args(language));
+    for (key, value) in restart_env(session, &request.mode, model) {
+        match value {
+            Some(value) => {
+                cmd.env(key, value);
+            }
+            None => {
+                cmd.env_remove(key);
+            }
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -381,14 +417,14 @@ fn run(
     }
     if let Some(e) = app.err {
         Err(e.into())
-    } else if let Some((session, mode)) = app.restart.take() {
+    } else if let Some(request) = app.restart.take() {
         serve.shutdown("restart");
         drop(serve); // kill + reap the old serve so its session lock is free for the new one
-        Ok(Exit::Restart(
-            session,
-            mode,
-            app.language.name().to_string(),
-        ))
+        Ok(Exit::Restart {
+            request,
+            language: app.language.name().to_string(),
+            model: app.model().to_string(),
+        })
     } else {
         serve.shutdown("exit");
         // hand the user the way back before the process goes away
@@ -411,6 +447,25 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    #[test]
+    fn restart_of_an_empty_session_opens_a_new_one_and_of_a_used_one_resumes_it() {
+        // nothing was said in the session: its file is gone by the time the fresh TUI runs
+        let fresh = restart_env(None, "ask", "zhipu-plan/glm-5.4");
+        assert!(fresh.contains(&("TANGO_RESUME", None)), "{fresh:?}");
+        assert!(fresh.contains(&("TANGO_PICK_SESSION", None)), "no picker from an old bare -r launch");
+        assert!(fresh.contains(&("TANGO_MODEL", Some("zhipu-plan/glm-5.4".to_string()))), "the model in use carries over");
+        assert!(fresh.contains(&("TANGO_MODE", Some("ask".to_string()))));
+        // something was said: resumed by id, the model comes back with the session
+        let resumed = restart_env(Some("a1b2c3d4e5f67890"), "auto", "zhipu-plan/glm-5.4");
+        assert!(resumed.contains(&("TANGO_RESUME", Some("a1b2c3d4e5f67890".to_string()))));
+        assert!(resumed.contains(&("TANGO_MODEL", None)));
+        assert!(resumed.contains(&("TANGO_MODE", Some("auto".to_string()))));
+        assert!(!resumed.iter().any(|(k, _)| *k == "TANGO_PICK_SESSION"), "as before: a resumed session leaves the launch's picker flag alone");
+        let req = RestartRequest { resume: None, mode: "ask".into() };
+        assert!(req.resume.is_none());
     }
 
     #[test]

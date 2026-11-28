@@ -1153,8 +1153,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/quit", "退出", "Exit"),
     (
         "/restart",
-        "退出并重启 TUI 与 serve（载入新构建），续在当前会话",
-        "Quit and restart the TUI and serve (loads a new build), continuing this session",
+        "退出并重启 TUI 与 serve（载入新构建），续在当前会话；会话还没有内容时开新会话",
+        "Quit and restart the TUI and serve (loads a new build), continuing this session — or a new one when nothing was said in it yet",
     ),
     ("/resume", "切换到历史会话，打开列表", "Switch to an earlier session; opens the list"),
     ("/sessions", "打开历史会话列表（切换会话）", "Open the list of earlier sessions (switch between them)"),
@@ -2036,6 +2036,16 @@ enum EditMode {
     Normal,
 }
 
+/// What /restart (and /trust's reload) asks main for: quit, then a fresh TUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestartRequest {
+    /// the session to resume; `None` when nothing was said in it yet — its file is deleted as
+    /// the old serve closes — so the fresh TUI opens a new one, keeping the model in use
+    pub resume: Option<String>,
+    /// the permission mode
+    pub mode: String,
+}
+
 pub struct App {
     theme: Theme,
     /// transient confirmation ("已复制 …") drawn over the chat's top-right corner, never a chat line
@@ -2274,14 +2284,18 @@ pub struct App {
     /// `--language` pinned this run to one: the setting is saved all the same, but not shown
     pub language: crate::lang::Language,
     pub language_pinned: bool,
+    /// whether the session holds anything worth resuming: serve said so with `hello`, or a prompt
+    /// was sent since (the store writes it at once); see `RestartRequest`
+    session_holds_content: bool,
+    prompt_sent: bool,
     mode: String,
     session: String,
     cost: f64,
     context_tokens: u64,
     context_window: u64,
     pub quit: bool,
-    /// /restart: after quitting, main re-execs the TUI resuming (session id, permission mode)
-    pub restart: Option<(String, String)>,
+    /// /restart, and /trust's reload: after quitting, main re-execs the TUI (see `RestartRequest`)
+    pub restart: Option<RestartRequest>,
     /// serve respawn request for the main loop: Some(Some(id)) resumes, Some(None) starts fresh
     pub respawn: Option<Option<String>>,
     /// set while a /handoff or /takeover session list is in flight: picker purpose
@@ -2431,6 +2445,8 @@ impl App {
             quit: false,
             respawn: None,
             restart: None,
+            session_holds_content: false,
+            prompt_sent: false,
             session_pick: None,
             err: None,
         }
@@ -4970,8 +4986,7 @@ impl App {
                 } else if self.session_full.is_empty() {
                     self.push(t("serve 还没就绪，没有可续的会话", "serve is not up yet; there is no session to continue"), Tone::Error);
                 } else {
-                    self.restart = Some((self.session_full.clone(), self.mode.clone()));
-                    self.quit = true;
+                    self.request_restart();
                 }
             }
             "/help" => {
@@ -7169,6 +7184,7 @@ impl App {
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
+        self.prompt_sent = true;
         self.prompt_id = serve.command("prompt", prompt_extras(text, images));
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
@@ -8376,6 +8392,7 @@ impl App {
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
+        self.prompt_sent = true;
         self.prompt_id = serve.command("prompt", prompt_extras(expanded, images));
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
@@ -8400,6 +8417,9 @@ impl App {
                     crate::termbg::detected(),
                 );
                 self.mouse = v["mouse"].as_bool().unwrap_or(true);
+                // what this session holds; a prompt sent since counts too, from this serve only
+                self.session_holds_content = v["holdsContent"].as_bool().unwrap_or(true);
+                self.prompt_sent = false;
                 // the interface language: the setting, unless --language pinned this run
                 if !self.language_pinned
                     && let Some(language) =
@@ -9628,9 +9648,7 @@ impl App {
                                 if self.busy || self.session_full.is_empty() {
                                     self.push(t("回合结束后 /restart 生效", "Takes effect on /restart, after the turn ends"), Tone::Muted);
                                 } else {
-                                    self.restart =
-                                        Some((self.session_full.clone(), self.mode.clone()));
-                                    self.quit = true;
+                                    self.request_restart();
                                 }
                             }
                         }
@@ -12655,6 +12673,18 @@ impl App {
 
     /// Printed to the plain terminal after the TUI tears down: how to get back.
     /// None when serve never handshook (no session to resume).
+    /// Quit and come back with a fresh TUI and serve. A session nothing was said in yet is not
+    /// resumed: serve deletes its file when it closes, so the fresh TUI would hunt for one that
+    /// is gone and die with "no session matches". It opens a new session instead (same model,
+    /// same mode); one that holds anything is resumed as before.
+    fn request_restart(&mut self) {
+        self.restart = Some(RestartRequest {
+            resume: (self.session_holds_content || self.prompt_sent).then(|| self.session_full.clone()),
+            mode: self.mode.clone(),
+        });
+        self.quit = true;
+    }
+
     pub fn exit_note(&self) -> Option<String> {
         if self.session_full.is_empty() {
             None
@@ -16603,6 +16633,7 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.session_full = "sess-1".into();
+        app.session_holds_content = true; // something was said in it: it is resumed
         app.frame(
             json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"],
             "files": ["/repo/.tango/config.json"]}),
@@ -16624,7 +16655,7 @@ mod tests {
             "data": {"trusted": true, "root": "/repo", "gated": ["hooks"], "reload": true}}),
             &mut serve,
         );
-        assert_eq!(app.restart.as_ref().map(|r| r.0.as_str()), Some("sess-1"));
+        assert_eq!(app.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("sess-1"), "a session with something in it is resumed");
         assert!(app.quit);
     }
 
@@ -19911,10 +19942,54 @@ mod tests {
         app.busy = false;
         app.run_slash("/restart", &mut serve);
         assert!(app.quit);
-        assert_eq!(
-            app.restart,
-            Some(("a1b2c3d4e5f67890".into(), "auto".into()))
-        );
+        // nothing was said in this session yet: its file goes away as serve closes, so the
+        // fresh TUI opens a new one instead of resuming a session that is gone
+        assert_eq!(app.restart, Some(RestartRequest { resume: None, mode: "auto".into() }));
+        app.quit = false;
+        app.restart = None;
+        // once something is in it — serve said so with hello, or a prompt went out — it is resumed
+        app.session_holds_content = true;
+        app.run_slash("/restart", &mut serve);
+        assert_eq!(app.restart, Some(RestartRequest { resume: Some("a1b2c3d4e5f67890".into()), mode: "auto".into() }));
+        app.quit = false;
+        app.restart = None;
+        app.session_holds_content = false;
+        app.prompt_sent = true;
+        app.run_slash("/restart", &mut serve);
+        assert_eq!(app.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("a1b2c3d4e5f67890"), "a prompt sent in this run counts");
+    }
+
+    #[test]
+    fn restart_hello_and_each_prompt_decide_whether_the_session_is_resumed() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.session_full = "a1b2c3d4e5f67890".into();
+        app.frame(json!({"type": "hello", "sessionId": "a1b2c3d4e5f67890", "holdsContent": false, "model": "m/a", "mode": "ask"}), &mut serve);
+        app.run_slash("/restart", &mut serve);
+        assert_eq!(app.restart.as_ref().map(|r| r.resume.clone()), Some(None), "hello: nothing in it → a new session");
+        // a prompt goes out: from now on the session is worth resuming
+        app.quit = false;
+        app.restart = None;
+        app.input = "hello".chars().collect();
+        app.cursor = app.input.len();
+        app.send_prompt(&mut serve);
+        assert!(serve.sent.iter().any(|s| s.contains("prompt")), "the prompt went out");
+        app.busy = false; // the turn ended
+        app.run_slash("/restart", &mut serve);
+        assert_eq!(app.restart.as_ref().map(|r| r.resume.clone()), Some(Some("a1b2c3d4e5f67890".into())));
+        // /trust yes with a reload takes the same road
+        app.quit = false;
+        app.restart = None;
+        app.run_slash("/trust yes", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"trusted": true, "gated": [], "reload": true}}), &mut serve);
+        assert!(app.quit && app.restart.is_some(), "serve is respawned for the hooks to load");
+        // a serve that predates holdsContent: assume there is something (never drop a transcript)
+        let mut old = App::new();
+        old.session_full = "a1b2c3d4e5f67890".into();
+        old.frame(json!({"type": "hello", "sessionId": "a1b2c3d4e5f67890", "model": "m/a", "mode": "ask"}), &mut serve);
+        old.run_slash("/restart", &mut serve);
+        assert_eq!(old.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("a1b2c3d4e5f67890"));
     }
 
     #[test]

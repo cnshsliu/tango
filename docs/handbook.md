@@ -479,7 +479,7 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | `/history` | List the prompts you typed in this conversation, one per line, oldest at the top and the newest selected, in the popup where slash completion appears. ↑↓ (wheel, click) picks one, Enter scrolls the chat to that prompt and closes the list, Esc closes without moving. The 🕘 at the left end of the status bar opens it too (`H` in ASCII mode) |
 | `/copy [N]` | Copy the last (or Nth-last) assistant reply to the clipboard. A copy is confirmed by a toast in the chat's top-right corner that goes away after 2 seconds; it never adds a chat line |
 | `/recap` | One-line summary of the conversation. Not saved to the session |
-| `/restart` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn |
+| `/restart` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn. A session you have not said anything in yet is not reopened — it no longer exists once serve closes — a new one opens instead, with the same model |
 | `/exit` (`/quit`) | Leave tango |
 
 ### Time travel

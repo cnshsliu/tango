@@ -397,6 +397,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     protocol: PROTOCOL,
     version: VERSION,
     sessionId: store.id,
+    // whether anything was ever said in, sent to or handed over to this session: one without
+    // is deleted when serve closes (SessionStore.removeIfEmpty), so the TUI's /restart opens a
+    // new one instead of resuming a file that is gone by then
+    holdsContent: store.holdsContent(),
     model: agent.model.id,
     cwd,
     branch: store.meta()?.branch ?? '',
