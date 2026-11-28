@@ -4,6 +4,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
+use crate::lang::t;
 
 #[derive(Clone)]
 pub struct Neovim {
@@ -72,7 +73,7 @@ pub fn write_temp(text: &str) -> io::Result<PathBuf> {
     }
     Err(io::Error::new(
         io::ErrorKind::AlreadyExists,
-        "cannot allocate Neovim temporary file",
+        t("无法创建 Neovim 临时文件", "cannot allocate Neovim temporary file"),
     ))
 }
 
@@ -92,7 +93,7 @@ pub fn run_plain(program: &str, text: &str) -> io::Result<String> {
         Ok(status) if !status.success() => {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("editor exited with {status}"),
+                tr!("编辑器退出，状态 {status}" | "editor exited with {status}"),
             ));
         }
         Ok(_) => read_to_string(&path),
@@ -115,7 +116,7 @@ pub fn run(editor: &Neovim, text: &str, read_only: bool) -> io::Result<String> {
         Ok(status) if !status.success() => {
             return Err(io::Error::new(
                 io::ErrorKind::Other,
-                format!("editor exited with {status}"),
+                tr!("编辑器退出，状态 {status}" | "editor exited with {status}"),
             ));
         }
         Ok(_) => read_to_string(&path),
@@ -148,11 +149,11 @@ pub fn edit_submission(resolution: EditResolution, original: &str, edited: &str)
     }
     match resolution {
         EditResolution::New => Some(edited.to_string()),
-        EditResolution::Reprocess => Some(format!(
-            "用户修改了此前提交的内容。请基于以下修改后的完整内容重新处理此前的请求，并生成新的完整回答：\n\n<edited>\n{edited}\n</edited>"
+        EditResolution::Reprocess => Some(tr!(
+            "用户修改了此前提交的内容。请基于以下修改后的完整内容重新处理此前的请求，并生成新的完整回答：\n\n<edited>\n{edited}\n</edited>" | "The user revised what was submitted earlier. Please process the earlier request again on the basis of the complete revised text below, and write a new complete answer:\n\n<edited>\n{edited}\n</edited>"
         )),
-        EditResolution::Correct => Some(format!(
-            "请修正此前的处理。用户修改了此前提交的内容，以下是 unified diff；请根据变化修正之前的理解和回答，未变化部分沿用原上下文：\n\n{}",
+        EditResolution::Correct => Some(tr!(
+            "请修正此前的处理。用户修改了此前提交的内容，以下是 unified diff；请根据变化修正之前的理解和回答，未变化部分沿用原上下文：\n\n{}" | "Please correct the earlier result. The user revised what was submitted earlier; here is the unified diff. Correct your understanding and your answer in line with the changes, keeping the unchanged parts from the earlier context:\n\n{}",
             unified_diff(original, edited)
         )),
     }

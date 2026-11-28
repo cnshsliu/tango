@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use crate::lang::t;
 
 /// What an interactive launch asked for (mirrors src/cli.ts parseArgs).
 #[derive(Debug, Default, PartialEq)]
@@ -17,6 +18,8 @@ pub struct Opts {
     pub pick: bool,
     pub model: Option<String>,
     pub cwd: Option<String>,
+    /// `--language zh|en|auto`: the language of the interface text, for this run only
+    pub language: Option<String>,
 }
 
 /// Some(opts) when these args open the TUI; None hands them to the Node CLI,
@@ -37,9 +40,15 @@ pub fn parse(args: &[String], tty: bool) -> Option<Opts> {
             },
             "-m" | "--model" => o.model = Some(it.next()?.clone()),
             "--cwd" => o.cwd = Some(it.next()?.clone()),
+            "--language" => o.language = Some(it.next()?.clone()),
             "-h" | "--help" | "-V" | "--version" | "--models" | "--sessions" => return None,
             other => rest.push(other),
         }
+    }
+    if let Some(l) = &o.language
+        && crate::lang::parse_language(l).is_none()
+    {
+        return None; // Node prints what --language takes
     }
     if o.yes && o.readonly {
         return None; // Node prints the "cannot be combined" error
@@ -154,7 +163,7 @@ pub fn apply(o: &Opts, root: Option<&Path>) -> Result<(), String> {
     let resume = match (&o.resume, o.cont) {
         (Some(id), _) => Some(id.clone()),
         (None, true) => Some(
-            latest_session(&tango_dir().join("sessions")).ok_or("no sessions to continue yet")?,
+            latest_session(&tango_dir().join("sessions")).ok_or(t("还没有可续的会话", "no sessions to continue yet"))?,
         ),
         _ => None,
     };
@@ -173,6 +182,10 @@ pub fn apply(o: &Opts, root: Option<&Path>) -> Result<(), String> {
         }
         if o.readonly {
             std::env::set_var("TANGO_MODE", "readonly");
+        }
+        // what /restart re-launches with: the flag's language outlives this process
+        if let Some(l) = &o.language {
+            std::env::set_var("TANGO_LANGUAGE", l);
         }
     }
     Ok(())
@@ -243,6 +256,11 @@ mod tests {
         assert!(p(&["--readonly"], true).unwrap().readonly);
         // explicit `tui` opens it even without a terminal check
         assert!(p(&["tui"], false).is_some());
+        let o = p(&["--language", "zh"], true).unwrap();
+        assert_eq!(o.language.as_deref(), Some("zh"), "--language zh|en|auto, for this run");
+        assert_eq!(p(&["--language", "auto"], true).unwrap().language.as_deref(), Some("auto"));
+        assert_eq!(p(&["--language"], true), None, "missing value: Node says what it takes");
+        assert_eq!(p(&["--language", "french"], true), None, "not one of them: Node reports it");
     }
 
     #[test]

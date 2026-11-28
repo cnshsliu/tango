@@ -584,6 +584,7 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | `/timestamps` | Toggle `[HH:MM]` timestamps |
 | `/bubble [on\|off]` | User messages as right-aligned bubbles (on) or full-width (off) |
 | `/statusline [tpl\|off]` | Custom status bar, e.g. `/statusline '{model} {pct} {cost}'` |
+| `/language [zh\|en\|auto]` | The language of Tango's own text — menus, pickers, hints, notices — in Chinese or English; the model's answers, tool output and command names are never translated. Bare: a picker (自动 · 中文 · English). With an argument it switches at once and saves it to config.json, so the next start keeps it; what is already on screen stays as it was. `auto` (the default) reads `LC_ALL`, `LC_MESSAGES`, `LANG` in that order: a `zh` locale is Chinese, anything else English — a shell with `LANG=en_US.UTF-8` gets English until you say `/language zh`. `tango --language zh` covers one run without saving |
 | `/theme [dark\|light\|auto]` | Switch theme (saved). Bare: picker. `auto` follows the terminal background (OSC 11 at startup, then `COLORFGBG`) |
 | `/mouse [on\|off]` | Mouse capture. Off gives native terminal selection |
 | `/clipboard [auto\|osc52\|native]` | How copies reach a clipboard (saved). `auto`: OSC 52 over SSH so text lands on your local machine, the system command locally; `osc52` forces the terminal escape (SSH, tmux), `native` the system command. Bare `/clipboard` shows the current mode |

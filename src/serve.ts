@@ -23,7 +23,7 @@ import { worktreeCreate, worktreeList, worktreeMerge, worktreeRemove } from './c
 import { parseRule, suggestRules } from './core/permissions.js';
 import { briefCommand } from './core/bash-brief.js';
 import { restoreSnapshot, snapshotFileList } from './core/git-snapshot.js';
-import { type Config, hasKey, keyProblem, loadConfig, loadModels, pickModel, saveConfig, sessionsDir, tangoDir } from './core/config.js';
+import { type Config, hasKey, keyProblem, loadConfig, loadModels, parseLanguage, pickModel, saveConfig, sessionsDir, tangoDir } from './core/config.js';
 import { loadImages } from './core/images.js';
 import { listDrafts, promoteDraft, saveDraft } from './core/skills.js';
 import { homedir } from 'node:os';
@@ -408,6 +408,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     contextTokens: store.allMessages().filter((m) => m.role === 'assistant').at(-1)?.usage?.input || agent.contextTokenEstimate(),
     contextWindow: agent.model.contextWindow ?? 128_000,
     theme: config.theme,
+    language: config.language ?? 'auto', // the interface language setting (--language may override it for this run)
     mouse: config.mouse ?? true,
     bubble: config.bubble ?? true,
     animations: config.animations ?? true,
@@ -1693,6 +1694,14 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           return reply(cmd, false, undefined, `bad theme "${cmd.theme}" (dark|light|auto)`);
         await saveConfig({ ...(await loadConfig()), theme });
         reply(cmd, true, { theme });
+        return;
+      }
+      case 'set_language': {
+        // the TUI's own text: stored as auto / zh / en, whatever was typed (zh-CN, en_US…)
+        const language = parseLanguage(String(cmd.language ?? ''));
+        if (!language) return reply(cmd, false, undefined, `bad language "${cmd.language}" (zh|en|auto)`);
+        await saveConfig({ ...(await loadConfig()), language });
+        reply(cmd, true, { language });
         return;
       }
       case 'set_bubble': {

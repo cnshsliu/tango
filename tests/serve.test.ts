@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createInterface } from 'node:readline';
 import { SessionStore } from '../src/core/session.js';
+import { parseLanguage } from '../src/core/config.js';
 
 /**
  * End-to-end protocol test: real `tango serve` child process against a local
@@ -391,6 +392,21 @@ test('serve: theme and mouse settings persist without dropping other config', as
     s.send({ id: 4, cmd: 'set_mouse', mouse: 'no' });
     const badMouse = await s.until((f) => f.type === 'result' && f.id === 4, 'bad mouse result');
     assert.equal(badMouse.ok, false);
+    // the interface language: the setting rides with hello, /language stores it as auto / zh / en
+    assert.equal(hello.language, 'auto', 'nothing set: auto');
+    assert.deepEqual(
+      ['auto', 'zh', ' ZH_cn.UTF-8 ', 'en-US', 'en', 'fr', '', 'chinese'].map(parseLanguage),
+      ['auto', 'zh', 'zh', 'en', 'en', null, null, null]
+    );
+    s.send({ id: 41, cmd: 'set_language', language: 'zh-CN' });
+    const zh = await s.until((f) => f.type === 'result' && f.id === 41, 'set_language result');
+    assert.deepEqual([zh.ok, zh.data.language], [true, 'zh']);
+    s.send({ id: 42, cmd: 'set_language', language: 'french' });
+    const badLanguage = await s.until((f) => f.type === 'result' && f.id === 42, 'bad language result');
+    assert.equal(badLanguage.ok, false);
+    assert.match(String(badLanguage.error), /bad language "french" \(zh\|en\|auto\)/);
+    const languageSaved = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    assert.equal(languageSaved.language, 'zh');
     assert.equal(hello.animations, true);
     s.send({ id: 5, cmd: 'set_animations', animations: false });
     const anim = await s.until((f) => f.type === 'result' && f.id === 5, 'set_animations result');

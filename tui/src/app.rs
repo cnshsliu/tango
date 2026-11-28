@@ -1,6 +1,7 @@
 use crate::child::{Event, Serve};
 use crate::dialog::{HINT_ROWS, HintButton, render_dialog_buttons};
 use crate::keys::{Action, Keymap};
+use crate::lang::t;
 use crate::nvim::{EditResolution, Neovim, NvimRequest, NvimTarget, edit_submission};
 use crate::theme::{Theme, Tone};
 use crate::viewer::{PromptState, Viewer};
@@ -85,7 +86,7 @@ fn image_path_from_paste(text: &str) -> Option<String> {
 fn leading_path(text: &str) -> Option<(String, bool, String)> {
     let t = text.trim_start();
     let word = t.split_whitespace().next().unwrap_or("").to_lowercase();
-    if word == ":q" || SLASH.iter().any(|(c, _)| c.split(' ').next() == Some(word.as_str())) {
+    if word == ":q" || SLASH.iter().any(|(c, _, _)| c.split(' ').next() == Some(word.as_str())) {
         return None;
     }
     let unquoted = t.trim_start_matches(['\'', '"']);
@@ -153,12 +154,12 @@ fn home_dir() -> Option<String> {
 /// and when nothing else was written, ask for what a bare path almost always means.
 fn file_prompt(text: &str) -> Option<String> {
     let (path, is_dir, rest) = leading_path(text)?;
-    let label = if is_dir { "目录" } else { "文件" };
+    let label = if is_dir { t("目录", "Directory") } else { t("文件", "File") };
     Some(if rest.is_empty() {
         if is_dir {
-            format!("{label}：{path}\n请查看这个目录，了解里面有什么。")
+            tr!("{label}：{path}\n请查看这个目录，了解里面有什么。" | "{label}: {path}\nPlease look through this directory to see what is in it.")
         } else {
-            format!("{label}：{path}\n请阅读这个文件，理解它的内容。")
+            tr!("{label}：{path}\n请阅读这个文件，理解它的内容。" | "{label}: {path}\nPlease read this file and understand what it says.")
         }
     } else {
         format!("{label}：{path}\n{rest}")
@@ -194,7 +195,7 @@ fn fit_call(call: &str, avail: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     let n = call.lines().count();
     let first = call.lines().next().unwrap_or("").trim_end();
-    let more = if n > 1 { format!("（共 {n} 行）") } else { String::new() };
+    let more = if n > 1 { tr!("（共 {n} 行）" | " ({n} lines)") } else { String::new() };
     if n <= 1 && display_width(first) <= avail {
         return first.to_string();
     }
@@ -263,7 +264,7 @@ fn thinking_view(text: &str, expanded: bool, teach: bool) -> String {
         return text.to_string();
     }
     if expanded {
-        return format!("{text}\n双击收起思考");
+        return tr!("{text}\n双击收起思考" | "{text}\nDouble-click to collapse the thinking");
     }
     let mut preview = String::new();
     for (i, line) in text.lines().take(THINK_PREVIEW_LINES).enumerate() {
@@ -275,9 +276,9 @@ fn thinking_view(text: &str, expanded: bool, teach: bool) -> String {
     let preview: String = preview.chars().take(THINK_PREVIEW_CHARS).collect();
     let hidden = chars.saturating_sub(preview.chars().count());
     if teach {
-        format!("{preview} … 双击展开思考（还有 {hidden} 字 · 共 {lines} 行）")
+        tr!("{preview} … 双击展开思考（还有 {hidden} 字 · 共 {lines} 行）" | "{preview} … Double-click to expand the thinking ({hidden} more characters · {lines} lines)")
     } else {
-        format!("{preview} …（还有 {hidden} 字 · 共 {lines} 行）")
+        tr!("{preview} …（还有 {hidden} 字 · 共 {lines} 行）" | "{preview} … ({hidden} more characters · {lines} lines)")
     }
 }
 
@@ -330,7 +331,10 @@ fn clip_to_width(s: &str, width: usize) -> String {
 
 /// how long a first Ctrl+C on an empty input waits for the second one
 const EXIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-const EXIT_HINT: &str = "再按一次 Ctrl+C 退出";
+/// shown on the input rule while the second Ctrl+C would exit
+fn exit_hint() -> &'static str {
+    t("再按一次 Ctrl+C 退出", "Press Ctrl+C again to exit")
+}
 
 /// The language a conversation is written in — for the few phrases the TUI itself
 /// writes into it (the choice ask and Tab's lead-in), so they match what the user
@@ -402,8 +406,13 @@ impl ChatLang {
 }
 
 impl Default for ChatLang {
+    /// before the first prompt: the interface's own language
     fn default() -> Self {
-        ChatLang::Zh
+        if crate::lang::is_zh() {
+            ChatLang::Zh
+        } else {
+            ChatLang::En
+        }
     }
 }
 
@@ -462,6 +471,8 @@ enum Pending {
     Status,
     Skill,
     History,
+    /// /language <lang>: serve saved it
+    Language,
     NvimViewer,
     Theme,
     Mouse,
@@ -548,6 +559,8 @@ enum PickerKind {
     Command,
     History,
     Theme,
+    /// /language bare: auto, 中文, English
+    Language,
     NvimBackend,
     EditResolution,
     Timeline,
@@ -848,215 +861,363 @@ struct InputLayout {
 /// how long a toast stays up
 const TOAST_MS: u128 = 2000;
 
-const SLASH: &[(&str, &str)] = &[
+/// How a renamed command's description ends: it still works, but the completion list and the
+/// palette leave it out.
+fn old_name() -> &'static str {
+    t("（旧名）", " (old name)")
+}
+
+/// Every slash command with its description in the interface language.
+fn slash_pairs() -> Vec<(&'static str, &'static str)> {
+    SLASH.iter().map(|(c, zh, en)| (*c, t(zh, en))).collect()
+}
+
+/// Every slash command as /help and the completion list show it: (as typed, 中文说明, English
+/// description). The description is shown in the interface language.
+const SLASH: &[(&str, &str, &str)] = &[
     (
         "/branch",
         "就地分叉：保留到该回合、丢弃其后（原未来可用 /redo 找回）",
+        "Fork in place: keep up to that turn, drop what came after (the old future comes back with /redo)",
     ),
-    ("/btw <q>", "临时提问当前上下文，不写入会话"),
     (
-        "/todo [内容]",
+        "/btw <q>",
+        "临时提问当前上下文，不写入会话",
+        "Ask a side question about the current context; it is not written to the session",
+    ),
+    (
+        "/todo [text]",
         "记一条待办（/todo 买菜），并打开待办列表 · 不带内容只开关列表",
+        "Add a to-do (/todo buy milk) and open the list · bare only toggles the list",
     ),
     (
         "/problems",
         "语言服务器对 tango 改过的文件报告的问题（✗ 错误数也在状态栏）",
+        "What language servers report for files tango edited (the ✗ count is in the status bar too)",
     ),
     (
         "/history",
         "本次对话里你输入过的提示词，新的在下 · ↑↓ 选择，回车跳到那一处",
+        "The prompts you typed in this conversation, newest last · ↑↓ select, Enter jumps to it",
     ),
-    ("/clear", "清空屏幕（上下文保留）"),
-    ("/compact", "压缩较早的上下文"),
+    ("/clear", "清空屏幕（上下文保留）", "Clear the screen (the context stays)"),
+    ("/compact", "压缩较早的上下文", "Compact the earlier context"),
     (
         "/autocompact [N%|0.N|off]",
         "查看/设置自动压缩阈值（默认 75%，持久化）",
+        "Show or set the autocompact threshold (default 75%, persisted)",
     ),
-    ("/cost", "本会话花费与上下文条数"),
+    ("/cost", "本会话花费与上下文条数", "This session's cost and context size"),
     (
         "/density",
         "工具详情密度 0紧凑/1默认/2完整 · /density [0|1|2]",
+        "Tool detail 0 compact / 1 default / 2 full · /density [0|1|2]",
     ),
-    ("/diff", "只读查看工作区 diff · /diff --staged [paths]"),
+    (
+        "/diff",
+        "只读查看工作区 diff · /diff --staged [paths]",
+        "View the working-tree diff, read-only · /diff --staged [paths]",
+    ),
     (
         "/editlast",
         "打断并回滚上一句，原文载入输入框改后重发（alt+e）",
+        "Interrupt and rewind your last prompt, which goes back into the input box to edit and resend (alt+e)",
     ),
     (
         "/editor",
         "用 $VISUAL/$EDITOR 编辑当前草稿（nvim 专用 /nvim）",
+        "Edit the current draft with $VISUAL/$EDITOR (/nvim for Neovim)",
     ),
-    ("/effort [档位|off]", "查看/设置推理力度 · 档位随当前模型而定"),
-    ("/exit", "退出"),
+    (
+        "/effort [档位|off]",
+        "查看/设置推理力度 · 档位随当前模型而定",
+        "Show or set the reasoning effort · the levels are the current model's",
+    ),
+    ("/exit", "退出", "Exit"),
     (
         "/export [md|html]",
         "导出完整会话（含被回滚的未来）为本地文件",
+        "Export the whole session (abandoned futures included) to a local file",
     ),
-    ("/find <text>", "全库搜索对话（含被放弃的分支），可跳转"),
-    ("/focus", "安静模式：隐藏成功工具与思考，保留错误"),
-    ("/usage", "跨会话聚合：按模型/会话的请求与花费"),
-    ("/stats", "同 /usage"),
-    ("/fork <name>", "从当前（或 /rewind 选中）位置复制出新会话"),
     (
-        "/send [session] [消息]",
+        "/find <text>",
+        "全库搜索对话（含被放弃的分支），可跳转",
+        "Search every conversation (abandoned branches too), and jump to a hit",
+    ),
+    (
+        "/focus",
+        "安静模式：隐藏成功工具与思考，保留错误",
+        "Quiet mode: hides successful tools and thinking, keeps errors",
+    ),
+    ("/usage", "跨会话聚合：按模型/会话的请求与花费", "Across sessions: requests and cost by model and by session"),
+    ("/stats", "同 /usage", "Same as /usage"),
+    (
+        "/fork <name>",
+        "从当前（或 /rewind 选中）位置复制出新会话",
+        "Copy the current position (or the one picked in /rewind) into a new session",
+    ),
+    (
+        "/send [session] [message]",
         "给另一个 tango 会话发消息；对方空闲时收到并入上下文，裸 /send 选会话",
+        "Message another tango session; an idle one gets it into its context at once · bare /send picks the session",
     ),
     (
         "/handoff [session] [note]",
         "把当前会话的交接摘要发给已有会话（不切换），裸 /handoff 选会话",
+        "Send this session's handoff brief to an existing session (no switch) · bare /handoff picks the session",
     ),
     (
         "/handoff list | cancel <id>",
         "查看排队中的交接摘要 / 撤回一条（未并入的摘要 7 天后过期丢弃）",
+        "List the handoff briefs waiting / withdraw one (a brief nobody merged expires after 7 days)",
     ),
     (
         "/takeover [session] [note]",
         "把已有会话的工作接到当前会话（摘要并入上下文），裸 /takeover 选会话",
+        "Continue another session's work here (its brief joins the context) · bare /takeover picks the session",
     ),
     (
         "/goal <text>|off|max N",
         "持续目标：每轮自动判断达成与否并续跑（上限轮数可调）",
+        "A standing goal: after each turn it checks whether it is met and carries on (the cap can be set)",
     ),
-    ("/rewind", "打开时间轴：代码+对话+上下文整体回滚"),
-    ("/add_dir <dir>", "添加 cwd 之外的额外可写目录（持久化）"),
+    (
+        "/rewind",
+        "打开时间轴：代码+对话+上下文整体回滚",
+        "Open the timeline: rewind code, conversation and context together",
+    ),
+    (
+        "/add_dir <dir>",
+        "添加 cwd 之外的额外可写目录（持久化）",
+        "Add a writable directory outside the cwd (persisted)",
+    ),
     (
         "/cd <dir>",
         "切换工作目录。裸 /cd 弹出用过的目录；/cd /路径 或 ~/路径 直接切换",
+        "Change the working directory · bare /cd lists the ones you used; /cd /path or ~/path switches straight to it",
     ),
-    ("/pwd", "显示当前工作目录"),
+    ("/pwd", "显示当前工作目录", "Show the working directory"),
     (
         "/agents [role model]",
         "角色模型路由：driver/subagent/longContext/plan（/bg 自动用 subagent，plan 模式用 plan）",
+        "A model per role: driver/subagent/longContext/plan (/bg uses subagent by default, plan mode uses plan)",
     ),
     (
-        "/bg [--long] <任务>",
+        "/bg [--long] <task>",
         "后台任务：独立 worktree + 独立会话跑完（--long 用 longContext）",
+        "A background task: done in its own worktree and session (--long uses longContext)",
     ),
-    ("/tasks", "后台任务列表：状态与会话"),
-    ("/stop <id>", "停止一个后台任务（id 或名字见 /tasks）"),
+    ("/tasks", "后台任务列表：状态与会话", "Background tasks: status and session"),
+    ("/stop <id>", "停止一个后台任务（id 或名字见 /tasks）", "Stop a background task (id or name, see /tasks)"),
     (
         "/import claude-code|grok|codex",
         "导入其他代理的允许列表为 /permissions 规则（报告无法转换的条目）",
+        "Import another agent's allow list as /permissions rules (entries it cannot convert are reported)",
     ),
-    ("/init", "生成 AGENTS.md 项目说明脚手架（--force 追加）"),
-    ("/doctor", "环境体检：git/key/目录/版本"),
-    ("/config", "查看当前配置（config.json）"),
+    (
+        "/init",
+        "生成 AGENTS.md 项目说明脚手架（--force 追加）",
+        "Write an AGENTS.md skeleton for the project (--force appends)",
+    ),
+    ("/doctor", "环境体检：git/key/目录/版本", "Environment check: git/key/directories/versions"),
+    ("/config", "查看当前配置（config.json）", "Show the current config (config.json)"),
     (
         "/debug-zip",
         "打包诊断信息 zip 到工作目录（webhook 已脱敏）",
+        "Pack diagnostics into a zip in the working directory (the webhook is redacted)",
     ),
-    ("/feedback", "同 /debug-zip"),
-    ("/help", "命令列表"),
-    ("/insights", "生成 HTML 使用报告（离线可读）"),
+    ("/feedback", "同 /debug-zip", "Same as /debug-zip"),
+    ("/help", "命令列表", "The command list"),
+    ("/insights", "生成 HTML 使用报告（离线可读）", "Write an HTML usage report (readable offline)"),
     (
         "/keymap",
         "显示当前按键映射（在 config.json 的 keys 里自定义）",
+        "Show the current key bindings (config.json's keys can change them)",
     ),
-    ("/interrupt", "停止当前回合"),
-    ("/model <id>", "切换模型（存为默认），裸 /model 打开列表"),
+    ("/interrupt", "停止当前回合", "Stop the current turn"),
     (
-        "/name [名字]",
-        "查看/重命名当前会话（选择窗 ctrl+r 改任意会话）",
+        "/model <id>",
+        "切换模型（存为默认），裸 /model 打开列表",
+        "Switch model (saved as the default) · bare /model opens the list",
     ),
-    ("/mode <m>", "ask | auto | readonly | confirm | plan"),
-    ("/auto", "同 /mode auto：完全放行，先过风险确认"),
-    ("/plan", "计划模式开关：禁止一切写操作，只出执行计划"),
+    (
+        "/name [name]",
+        "查看/重命名当前会话（选择窗 ctrl+r 改任意会话）",
+        "Show or rename the current session (ctrl+r in the picker renames any session)",
+    ),
+    (
+        "/mode <m>",
+        "ask | auto | readonly | confirm | plan",
+        "ask | auto | readonly | confirm | plan",
+    ),
+    (
+        "/auto",
+        "同 /mode auto：完全放行，先过风险确认",
+        "Same as /mode auto: full access, after the risk acknowledgement",
+    ),
+    (
+        "/plan",
+        "计划模式开关：禁止一切写操作，只出执行计划",
+        "Plan mode on/off: no writes at all, an execution plan only",
+    ),
     (
         "/permissions [add|rm <rule>]",
         "允许规则：tool:<名> · path:<前缀> · bash:<命令前缀>",
+        "Allow rules: tool:<name> · path:<prefix> · bash:<command prefix>",
     ),
-    ("/mcp [add <名字>]", "MCP 服务器与桥接工具状态 · /mcp add 添加常用远程服务器"),
-    ("/plugins", "本地插件列表（~/.tango/plugins）"),
-    ("/memory", "查看长期记忆（全局 AGENTS.md，ctrl+e 编辑）"),
-    ("/remember <text>", "记住一条偏好 → 全局记忆，所有会话生效"),
-    ("/mouse", "切换鼠标捕获 · /mouse on|off"),
-    ("/animations", "动画开关 · /animations on|off（off：静态颜色，文字不变）"),
+    (
+        "/mcp [add <name>]",
+        "MCP 服务器与桥接工具状态 · /mcp add 添加常用远程服务器",
+        "MCP servers and their bridged tools · /mcp add adds a common remote server",
+    ),
+    ("/plugins", "本地插件列表（~/.tango/plugins）", "Local plugins (~/.tango/plugins)"),
+    (
+        "/memory",
+        "查看长期记忆（全局 AGENTS.md，ctrl+e 编辑）",
+        "Show the long-term memory (the global AGENTS.md; ctrl+e edits it)",
+    ),
+    (
+        "/remember <text>",
+        "记住一条偏好 → 全局记忆，所有会话生效",
+        "Remember a preference → the global memory, in effect for every session",
+    ),
+    ("/mouse", "切换鼠标捕获 · /mouse on|off", "Toggle mouse capture · /mouse on|off"),
+    (
+        "/animations",
+        "动画开关 · /animations on|off（off：静态颜色，文字不变）",
+        "Animations on/off · /animations on|off (off: static colors, the text is unchanged)",
+    ),
     (
         "/clipboard [auto|osc52|native]",
         "复制方式：auto（SSH 下 OSC 52）· osc52 经终端转义（SSH/tmux 可用）· native 系统命令",
+        "How to copy: auto (OSC 52 over SSH) · osc52 through a terminal escape (works over SSH/tmux) · native, the system command",
     ),
-    ("/ascii", "ASCII 模式 · /ascii on|off（emoji 显示成 * ? + 等，适合没有 emoji 字体的终端）"),
+    (
+        "/ascii",
+        "ASCII 模式 · /ascii on|off（emoji 显示成 * ? + 等，适合没有 emoji 字体的终端）",
+        "ASCII mode · /ascii on|off (emoji become * ? + and the like, for terminals without an emoji font)",
+    ),
     (
         "/bubble",
         "用户消息样式：on 靠右气泡（默认）· off 全宽靠左（Claude Code 式）",
+        "How your messages look: on, a right-aligned bubble (default) · off, full width and left-aligned (Claude Code style)",
     ),
     (
         "/loop <interval> <prompt>",
         "定间隔重复提示（如 /loop 10m 检查构建）· /loop off 停",
+        "Repeat a prompt at a fixed interval (e.g. /loop 10m check the build) · /loop off stops it",
     ),
-    ("/multiline", "Enter 换行/发送切换（ctrl+s 始终发送）"),
-    ("/new", "开新会话"),
-    ("/recap", "一行总结当前对话（不写入会话）"),
-    ("/rename <name>", "重命名当前会话"),
+    (
+        "/multiline",
+        "Enter 换行/发送切换（ctrl+s 始终发送）",
+        "Enter inserts a newline / sends — toggle (ctrl+s always sends)",
+    ),
+    ("/new", "开新会话", "Start a new session"),
+    (
+        "/recap",
+        "一行总结当前对话（不写入会话）",
+        "A one-line summary of the conversation so far (not written to the session)",
+    ),
+    ("/rename <name>", "重命名当前会话", "Rename the current session"),
     (
         "/review [paths]",
         "对工作区 diff 做代码评审 · /security-review 安全评审",
+        "Review the working-tree diff · /security-review for a security review",
     ),
-    ("/security-review", "对工作区 diff 做安全评审"),
+    ("/security-review", "对工作区 diff 做安全评审", "Security-review the working-tree diff"),
     (
         "/commit-push",
         "提交本次改动并推送当前分支（提交信息跟随仓库语言）",
+        "Commit this piece of work and push the current branch (the message follows the repository's language)",
     ),
     (
         "/commit-pr",
         "提交本次改动并开 PR（在默认分支上会先建功能分支）",
+        "Commit this piece of work and open a PR (on the default branch a feature branch is created first)",
     ),
     (
         "/queue [rm <n>|clear|auto append|auto off]",
         "本地排队管理 · Alt+Enter 补充到正在处理的回合 · auto append 让忙碌时回车也并入",
+        "The local queue · Alt+Enter adds to the turn in progress · auto append makes Enter while busy add too",
     ),
     (
         "/preset <name>|save <name>",
         "提示模板：保存当前输入 / 填入输入框（不发送）",
+        "Prompt templates: save what is in the input box / fill it in (nothing is sent)",
     ),
-    ("/nvim", "用外部 Neovim 编辑草稿 · ctrl+e 编辑当前草稿"),
-    ("/quit", "退出"),
+    (
+        "/nvim",
+        "用外部 Neovim 编辑草稿 · ctrl+e 编辑当前草稿",
+        "Edit the draft in external Neovim · ctrl+e edits the current draft",
+    ),
+    ("/quit", "退出", "Exit"),
     (
         "/restart",
         "退出并重启 TUI 与 serve（载入新构建），续在当前会话",
+        "Quit and restart the TUI and serve (loads a new build), continuing this session",
     ),
-    ("/resume", "切换到历史会话，打开列表"),
-    ("/sessions", "打开历史会话列表（切换会话）"),
-    ("/back", "回到切换前的会话（像浏览器后退）"),
-    ("/forward", "撤销 /back，前进到刚离开的会话"),
+    ("/resume", "切换到历史会话，打开列表", "Switch to an earlier session; opens the list"),
+    ("/sessions", "打开历史会话列表（切换会话）", "Open the list of earlier sessions (switch between them)"),
+    ("/back", "回到切换前的会话（像浏览器后退）", "Back to the session you switched from (like a browser's back)"),
+    ("/forward", "撤销 /back，前进到刚离开的会话", "Undo /back: forward to the session you just left"),
     (
         "/skill [title]",
         "把本会话存成技能草稿 · /skill finish <file> 定稿",
+        "Save this session as a skill draft · /skill finish <file> finalizes it",
     ),
-    ("/save-as-skill", "同 /skill"),
-    ("/skills", "列出全局/项目技能"),
-    ("/status", "会话信息"),
+    ("/save-as-skill", "同 /skill", "Same as /skill"),
+    ("/skills", "列出全局/项目技能", "List global and project skills"),
+    ("/status", "会话信息", "Session information"),
     (
-        "/subagent <任务>",
+        "/subagent <task>",
         "派子代理在独立 worktree 干活，完成后摘要写回本会话",
+        "Send a sub-agent to work in its own worktree; its summary is written back here when it is done",
     ),
-    ("/subtask", "同 /subagent（旧名）"),
+    ("/subtask", "同 /subagent（旧名）", "Same as /subagent (old name)"),
     (
         "/statusline [tpl|off]",
         "自定义状态栏模板：{model} {mode} {cost} {ctx} {pct} {session}",
+        "A custom status-bar template: {model} {mode} {cost} {ctx} {pct} {session}",
     ),
-    ("/theme", "选择并实时应用 dark/light/auto 主题"),
+    ("/theme", "选择并实时应用 dark/light/auto 主题", "Pick and apply a dark/light/auto theme at once"),
+    (
+        "/language [zh|en|auto]",
+        "界面语言：中文 / English / auto（读 LANG 等环境变量）· 保存到配置",
+        "Interface language: 中文 / English / auto (reads LANG and friends) · saved to the config",
+    ),
     (
         "/trust [yes|no]",
         "项目配置的 hooks/permissions/mcpServers 是否生效（按仓库记住）",
+        "Whether the project config's hooks/permissions/mcpServers are in effect (remembered per repository)",
     ),
-    ("/timestamps", "聊天行首 [HH:MM] 时间戳开关"),
+    (
+        "/timestamps",
+        "聊天行首 [HH:MM] 时间戳开关",
+        "Toggle the [HH:MM] timestamp at the start of chat lines",
+    ),
     (
         "/transcript",
         "查看完整原始 transcript（含 ⟲ 被放弃的未来）",
+        "View the full raw transcript (⟲ marks an abandoned future)",
     ),
     (
         "/context",
         "上下文构成：system/skills/工具/历史各占多少 token",
+        "What the context holds: how many tokens system/skills/tools/history take",
     ),
-    ("/copy [N]", "复制最近（或倒数第 N 个）助手回复"),
-    ("/tree", "查看会话分叉树"),
-    ("/undo", "回退一个回合（/redo 前进一步）"),
-    ("/redo", "前进一个回合（撤销 /undo）"),
-    ("/vim", "切换 Vim 编辑 · ctrl+s 发送 · :wq/:wqa 发送"),
+    ("/copy [N]", "复制最近（或倒数第 N 个）助手回复", "Copy the latest (or the N-th latest) assistant reply"),
+    ("/tree", "查看会话分叉树", "View the session fork tree"),
+    ("/undo", "回退一个回合（/redo 前进一步）", "Step back one turn (/redo steps forward)"),
+    ("/redo", "前进一个回合（撤销 /undo）", "Step forward one turn (undoes /undo)"),
+    (
+        "/vim",
+        "切换 Vim 编辑 · ctrl+s 发送 · :wq/:wqa 发送",
+        "Toggle Vim editing · ctrl+s sends · :wq/:wqa send",
+    ),
     (
         "/worktree [new|rm|merge <name>]",
         "受管 git worktree：后台/子代理的隔离单元",
+        "Managed git worktrees: the isolated units for background tasks and sub-agents",
     ),
 ];
 
@@ -1227,16 +1388,28 @@ enum QueueAction {
 }
 
 /// Shortcut tips rotated on the input rule while a turn runs (20s per tip).
-const TIPS: &[&str] = &[
-    "ctrl+v 粘贴剪贴板图片，自动变成 [图片] chip",
-    "alt+enter 把补充文字并入当前进行中的回合",
-    "忙碌时回车自动排队 · /queue 管理队列",
-    "/todo <内容> 记待办 · 不带内容打开列表（❓ 和 ?suggest 也收在这里）",
-    "选项面板按 tab 改写自答 · esc 只收起面板",
-    "ctrl+o 展开最近工具输出 · /focus 安静模式",
-    "ctrl+r 历史提示 · ctrl+p 命令面板 · ctrl+e 编辑草稿",
-    "alt+↑/alt+↓ 在历史提示之间逐条跳转",
-    "/rewind 时间轴回滚代码+对话 · /export 导出会话",
+const TIPS: &[(&str, &str)] = &[
+    ("ctrl+v 粘贴剪贴板图片，自动变成 [图片] chip", "ctrl+v pastes an image from the clipboard as an [image] chip"),
+    ("alt+enter 把补充文字并入当前进行中的回合", "alt+enter adds what you typed to the turn in progress"),
+    ("忙碌时回车自动排队 · /queue 管理队列", "Enter while busy queues the prompt · /queue manages the queue"),
+    (
+        "/todo <内容> 记待办 · 不带内容打开列表（❓ 和 ?suggest 也收在这里）",
+        "/todo <text> adds a to-do · bare opens the list (❓ and ?suggest land here too)",
+    ),
+    (
+        "选项面板按 tab 改写自答 · esc 只收起面板",
+        "Tab on a choice panel answers in your own words · esc only hides the panel",
+    ),
+    ("ctrl+o 展开最近工具输出 · /focus 安静模式", "ctrl+o expands the latest tool output · /focus for quiet mode"),
+    (
+        "ctrl+r 历史提示 · ctrl+p 命令面板 · ctrl+e 编辑草稿",
+        "ctrl+r prompt history · ctrl+p command palette · ctrl+e edit the draft",
+    ),
+    ("alt+↑/alt+↓ 在历史提示之间逐条跳转", "alt+↑/alt+↓ steps through earlier prompts one by one"),
+    (
+        "/rewind 时间轴回滚代码+对话 · /export 导出会话",
+        "/rewind rewinds code and conversation on a timeline · /export exports the session",
+    ),
 ];
 
 /// Where a new open note goes: after the existing open notes, before done notes and the rest.
@@ -1251,14 +1424,14 @@ fn note_slot(todos: &[TodoItem]) -> usize {
 /// model (`low high max` on GLM-5.4, `low medium high xhigh max` on Claude Opus 5.5, …).
 fn effort_note(level: &str) -> &'static str {
     match level {
-        "none" => "不思考",
-        "minimal" => "几乎不思考",
-        "low" => "轻度推理",
-        "medium" => "中等推理",
-        "high" => "增强推理",
-        "xhigh" => "更强推理",
-        "max" => "最深推理",
-        "ultra" => "极致推理",
+        "none" => t("不思考", "No thinking"),
+        "minimal" => t("几乎不思考", "Barely any thinking"),
+        "low" => t("轻度推理", "Light reasoning"),
+        "medium" => t("中等推理", "Medium reasoning"),
+        "high" => t("增强推理", "Deep reasoning"),
+        "xhigh" => t("更强推理", "Deeper reasoning"),
+        "max" => t("最深推理", "Deepest reasoning"),
+        "ultra" => t("极致推理", "Maximal reasoning"),
         _ => "",
     }
 }
@@ -2097,6 +2270,10 @@ pub struct App {
     /// the level chosen for a model, kept when the model is switched away from and back within
     /// this run (model id → level): the model picker shows it beside the model and re-applies it
     effort_memory: std::collections::HashMap<String, String>,
+    /// the `language` setting as serve last reported it (`auto` until `hello`), and whether
+    /// `--language` pinned this run to one: the setting is saved all the same, but not shown
+    pub language: crate::lang::Language,
+    pub language_pinned: bool,
     mode: String,
     session: String,
     cost: f64,
@@ -2244,6 +2421,8 @@ impl App {
             // until serve says what the model takes (hello): the commonest levels
             efforts: ["low", "medium", "high"].iter().map(|s| s.to_string()).collect(),
             effort_memory: std::collections::HashMap::new(),
+            language: crate::lang::Language::Auto,
+            language_pinned: false,
             mode: String::new(),
             session: String::new(),
             cost: 0.0,
@@ -2325,7 +2504,7 @@ impl App {
             (&mut self.nav_back, &mut self.nav_forward)
         };
         let Some(id) = from.pop() else {
-            let msg = if forward { "没有可前进的会话" } else { "没有可返回的会话" };
+            let msg = if forward { t("没有可前进的会话", "No session to go forward to") } else { t("没有可返回的会话", "No session to go back to") };
             self.push(msg, Tone::Muted);
             return;
         };
@@ -2334,7 +2513,7 @@ impl App {
         }
         let arrow = if forward { "→" } else { "←" };
         let short = short_session(&id).to_string();
-        self.push(format!("{arrow} switching to session {short} …"), Tone::Muted);
+        self.push(tr!("{arrow} 切换到会话 {short} …" | "{arrow} switching to session {short} …"), Tone::Muted);
         self.respawn_into(Some(id));
     }
 
@@ -2375,9 +2554,9 @@ impl App {
     /// Send /handoff (`HandoffTarget`) or /takeover (`TakeoverSource`) for `session`.
     fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, serve: &mut Serve) {
         let (cmd, pending, msg) = if purpose == PickerKind::HandoffTarget {
-            ("handoff", Pending::Handoff, "⇢ 正在生成交接摘要…")
+            ("handoff", Pending::Handoff, t("⇢ 正在生成交接摘要…", "⇢ Writing the handoff brief…"))
         } else {
-            ("takeover", Pending::Takeover, "⇠ 正在读取并总结该会话…")
+            ("takeover", Pending::Takeover, t("⇠ 正在读取并总结该会话…", "⇠ Reading and summarizing that session…"))
         };
         let mut extra = vec![("session", Value::String(session.to_string()))];
         if !note.is_empty() {
@@ -2552,8 +2731,8 @@ impl App {
                 .take(40)
                 .collect();
             match self.copy_to_clipboard(&original) {
-                Ok(()) => self.toast(format!("已复制原文：{head}")),
-                Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+                Ok(()) => self.toast(tr!("已复制原文：{head}" | "Copied the original: {head}")),
+                Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
             }
         }
         self.prompt_menu = None;
@@ -2572,7 +2751,7 @@ impl App {
             self.edit_target_head = Some(head);
             let id = serve.command("timeline", vec![]);
             self.pending.push((id, Pending::TimelineMenu));
-            self.push("⟲ 定位该回合中 …", Tone::Muted);
+            self.push(t("⟲ 定位该回合中 …", "⟲ Locating that turn …"), Tone::Muted);
         }
         self.prompt_menu = None;
     }
@@ -2580,7 +2759,7 @@ impl App {
     /// 3 原样重发
     fn prompt_menu_resend(&mut self, serve: &mut Serve) {
         if let Some(original) = self.prompt_original() {
-            self.push("↻ 原样重发（忙碌时自动排队）", Tone::Muted);
+            self.push(t("↻ 原样重发（忙碌时自动排队）", "↻ Resent as it was (queued while busy)"), Tone::Muted);
             self.submit_text(serve, original, vec![]);
         } else {
             self.prompt_menu = None;
@@ -2597,7 +2776,7 @@ impl App {
                 .chars()
                 .take(40)
                 .collect();
-            self.input = format!("关于「{head}」：").chars().collect();
+            self.input = tr!("关于「{head}」：" | "About {head}: ").chars().collect();
             self.cursor = self.input.len();
         }
         self.prompt_menu = None;
@@ -2607,7 +2786,7 @@ impl App {
     fn image_chip_at(&self, full: &str, click_idx: usize) -> Option<String> {
         let chars: Vec<char> = full.chars().collect();
         for img in &self.images {
-            let label: Vec<char> = format!("[图片 #{}]", img.id).chars().collect();
+            let label: Vec<char> = tr!("[图片 #{}]" | "[Image #{}]", img.id).chars().collect();
             let mut start = 0;
             while start + label.len() <= chars.len() {
                 if chars[start..start + label.len()] == label[..]
@@ -2700,9 +2879,9 @@ impl App {
             match self.copy_to_clipboard(&text) {
                 Ok(()) => {
                     let n = text.chars().filter(|c| *c != '\n').count();
-                    self.toast(format!("已复制 {n} 个字符到剪贴板"));
+                    self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
                 }
-                Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+                Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
             }
         }
     }
@@ -2768,9 +2947,9 @@ impl App {
         match self.copy_to_clipboard(text) {
             Ok(()) => {
                 let n = text.chars().filter(|c| *c != '\n').count();
-                self.toast(format!("已复制 {n} 个字符到剪贴板"));
+                self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
             }
-            Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+            Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
         }
     }
 
@@ -2841,8 +3020,8 @@ impl App {
                 .enumerate()
                 .map(|(i, o)| format!("{}. {}", i + 1, o.label))
                 .collect();
-            let prompt = format!(
-                "请逐项详细解释这组选项：\n{}\n对每一项说明：它具体会做什么、做了之后发生什么（含风险与代价）、什么情况下该选它。解释完成后，把同一组选项再用 ?choice 块原样给出（若解释让你发现某项表述有误导，可修正措辞后给出完整选项组），不要引入新选项。",
+            let prompt = tr!(
+                "请逐项详细解释这组选项：\n{}\n对每一项说明：它具体会做什么、做了之后发生什么（含风险与代价）、什么情况下该选它。解释完成后，把同一组选项再用 ?choice 块原样给出（若解释让你发现某项表述有误导，可修正措辞后给出完整选项组），不要引入新选项。" | "Explain each of these options in detail:\n{}\nFor each one say: what it concretely does, what happens afterwards (including risks and costs), and when to choose it. When the explanation is done, give the same set of options again, unchanged, as a ?choice block (if writing the explanation shows that an option is misleading, fix its wording and then give the complete set); do not introduce new options.",
                 numbered.join("\n")
             );
             self.submit_text(serve, prompt, vec![]);
@@ -2856,8 +3035,8 @@ impl App {
         if let Some(text) = &c.suggest {
             self.todos
                 .retain(|t| !matches!(&t.kind, TodoKind::Suggest { text: s } if s == text));
-            if pick.label == "接受" {
-                self.submit_text(serve, format!("请执行这条建议：{text}"), vec![]);
+            if pick.label == t("接受", "Accept") {
+                self.submit_text(serve, tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"), vec![]);
             } else {
                 self.arm_pending_panel();
             }
@@ -2879,15 +3058,15 @@ impl App {
             _ => None,
         }) {
             self.choices = Some(Choices {
-                question: format!("建议：{text}"),
+                question: tr!("建议：{text}" | "Suggestion: {text}"),
                 preview: Vec::new(),
                 options: vec![
                     ChoiceOption {
-                        label: "接受".into(),
+                        label: t("接受", "Accept").into(),
                         note: None,
                     },
                     ChoiceOption {
-                        label: "忽略".into(),
+                        label: t("忽略", "Dismiss").into(),
                         note: None,
                     },
                 ],
@@ -2923,7 +3102,7 @@ impl App {
     fn run_suggestion(&mut self, serve: &mut Serve, idx: usize) {
         if let Some(TodoKind::Suggest { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
             self.todos.remove(idx);
-            self.submit_text(serve, format!("请执行这条建议：{text}"), vec![]);
+            self.submit_text(serve, tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"), vec![]);
         }
     }
 
@@ -2949,7 +3128,7 @@ impl App {
             lines.push(i);
         }
         if items.is_empty() {
-            self.push("还没有输入记录", Tone::Muted);
+            self.push(t("还没有输入记录", "No prompts typed yet"), Tone::Muted);
             return;
         }
         let n = items.len();
@@ -3055,7 +3234,7 @@ impl App {
             KeyCode::Enter if n > 0 => {
                 let text = self
                     .problem_at(sel)
-                    .map(|(f, p)| format!("请修复 @{}#{}：{}", f.file, p.line, p.message));
+                    .map(|(f, p)| tr!("请修复 @{}#{}：{}" | "Please fix @{}#{}: {}", f.file, p.line, p.message));
                 if let Some(text) = text {
                     self.close_problems();
                     self.input = text.chars().collect();
@@ -3070,8 +3249,8 @@ impl App {
                     .collect::<Vec<_>>()
                     .join("\n");
                 match self.copy_to_clipboard(&text) {
-                    Ok(()) => self.toast(format!("已复制 {n} 条诊断")),
-                    Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+                    Ok(()) => self.toast(tr!("已复制 {n} 条诊断" | "Copied {n} diagnostics")),
+                    Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
                 }
             }
             KeyCode::Char('x') => {
@@ -3227,7 +3406,7 @@ impl App {
 
     /// /mcp and /mcp add: configured servers (with their address and last error), then the catalog.
     fn render_mcp_list(&mut self, d: &Value) {
-        let mut text = String::from("MCP 服务器：\n\n");
+        let mut text = t("MCP 服务器：\n\n", "MCP servers:\n\n").to_string();
         if let Some(list) = d["servers"].as_array() {
             for s in list {
                 let connected = s["connected"].as_bool().unwrap_or(false);
@@ -3235,7 +3414,7 @@ impl App {
                 text.push_str(&format!(
                     "  {} {}\n",
                     s["name"].as_str().unwrap_or("?"),
-                    if connected { "· 已连接" } else { "· 未连接" }
+                    if connected { t("· 已连接", "· connected") } else { t("· 未连接", "· not connected") }
                 ));
                 if !target.is_empty() {
                     text.push_str(&format!("      {target}\n"));
@@ -3247,13 +3426,13 @@ impl App {
             }
         }
         if d["servers"].as_array().is_none_or(|a| a.is_empty()) {
-            text.push_str("  （无）\n");
+            text.push_str(t("  （无）\n", "  (none)\n"));
         }
-        text.push_str("\n工具以 mcp_<server>_<tool> 形式出现在模型工具表里\n");
+        text.push_str(t("\n工具以 mcp_<server>_<tool> 形式出现在模型工具表里\n", "\nTools appear in the model's tool list as mcp_<server>_<tool>\n"));
         if let Some(list) = d["catalog"].as_array()
             && !list.is_empty()
         {
-            text.push_str("\n常用远程服务器 · /mcp add <名字> 添加到 ~/.tango/config.json（然后 /restart）：\n\n");
+            text.push_str(t("\n常用远程服务器 · /mcp add <名字> 添加到 ~/.tango/config.json（然后 /restart）：\n\n", "\nCommon remote servers · /mcp add <name> adds one to ~/.tango/config.json (then /restart):\n\n"));
             for c in list {
                 let added = d["servers"]
                     .as_array()
@@ -3262,11 +3441,11 @@ impl App {
                     "  {:<10} {}{}\n",
                     format!("/mcp add {}", c["id"].as_str().unwrap_or("?")),
                     c["description"].as_str().unwrap_or(""),
-                    if added { "  ✓ 已添加" } else { "" }
+                    if added { t("  ✓ 已添加", "  ✓ added") } else { "" }
                 ));
                 let auth = c["auth"].as_str().unwrap_or("none");
                 if auth != "none" {
-                    text.push_str(&format!("              需要：{auth}\n"));
+                    text.push_str(&tr!("              需要：{auth}\n" | "              needs: {auth}\n"));
                 }
             }
         }
@@ -3277,7 +3456,7 @@ impl App {
     fn queue_supplement_one(&mut self, serve: &mut Serve, idx: usize) {
         if !self.busy {
             self.push(
-                "当前没有进行中的回合 — 回车直接发送或等待排队轮到它",
+                t("当前没有进行中的回合 — 回车直接发送或等待排队轮到它", "No turn is running — Enter sends it now, or it waits for its turn in the queue"),
                 Tone::Muted,
             );
             return;
@@ -3294,7 +3473,7 @@ impl App {
                 .collect();
             serve.command("supplement", prompt_extras(q.text, q.images));
             self.push(
-                format!("➕ 排队 #{} 已并入当前回合：{head}", idx + 1),
+                tr!("➕ 排队 #{} 已并入当前回合：{head}" | "➕ Queued #{} added to the current turn: {head}", idx + 1),
                 Tone::Success,
             );
         }
@@ -3309,14 +3488,14 @@ impl App {
                     self.local_queue.remove(i);
                     let head: String =
                         q.text.lines().next().unwrap_or("").chars().take(40).collect();
-                    self.push(format!("已移除排队 #{}：{head}", i + 1), Tone::Muted);
+                    self.push(tr!("已移除排队 #{}：{head}" | "Removed queued #{}: {head}", i + 1), Tone::Muted);
                 }
             }
             QueueAction::SupplementAll => self.queue_supplement_all(serve),
             QueueAction::ClearAll => {
                 let n = self.local_queue.len();
                 self.local_queue.clear();
-                self.push(format!("已清空 {n} 条排队提示"), Tone::Muted);
+                self.push(tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"), Tone::Muted);
             }
         }
         self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
@@ -3362,7 +3541,7 @@ impl App {
     fn queue_supplement_all(&mut self, serve: &mut Serve) {
         if !self.busy {
             self.push(
-                "当前没有进行中的回合 — 排队会在回合结束后依次发送",
+                t("当前没有进行中的回合 — 排队会在回合结束后依次发送", "No turn is running — the queue is sent in order after the turn ends"),
                 Tone::Muted,
             );
             return;
@@ -3374,14 +3553,14 @@ impl App {
         for q in std::mem::take(&mut self.local_queue) {
             serve.command("supplement", prompt_extras(q.text, q.images));
         }
-        self.push(format!("➕ 已把 {n} 条排队全部并入当前回合"), Tone::Success);
+        self.push(tr!("➕ 已把 {n} 条排队全部并入当前回合" | "➕ Added all {n} queued prompts to the current turn"), Tone::Success);
     }
 
     /// Open an image in the system viewer (macOS Preview / xdg-open). The TUI shows a
     /// chip; clicking it is the deliberate "let me see it" gesture.
     fn open_image(&mut self, path: &str) {
         if cfg!(test) {
-            self.push(format!("🖼 打开图片 {path}"), Tone::Muted);
+            self.push(tr!("🖼 打开图片 {path}" | "🖼 Opening image {path}"), Tone::Muted);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -3395,8 +3574,8 @@ impl App {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_) => self.push(format!("🖼 已用系统查看器打开图片：{path}"), Tone::Muted),
-            Err(e) => self.push(format!("无法打开图片 {path}：{e}"), Tone::Error),
+            Ok(_) => self.push(tr!("🖼 已用系统查看器打开图片：{path}" | "🖼 Opened the image in the system viewer: {path}"), Tone::Muted),
+            Err(e) => self.push(tr!("无法打开图片 {path}：{e}" | "Cannot open image {path}: {e}"), Tone::Error),
         }
     }
 
@@ -3404,7 +3583,7 @@ impl App {
     /// Windows, xdg-open elsewhere.
     fn open_dir(&mut self, path: &str) {
         if cfg!(test) {
-            self.push(format!("📂 打开目录 {path}"), Tone::Muted);
+            self.push(tr!("📂 打开目录 {path}" | "📂 Opening directory {path}"), Tone::Muted);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -3420,8 +3599,8 @@ impl App {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_) => self.push(format!("📂 已在文件管理器打开：{path}"), Tone::Muted),
-            Err(e) => self.push(format!("无法打开目录 {path}：{e}"), Tone::Error),
+            Ok(_) => self.push(tr!("📂 已在文件管理器打开：{path}" | "📂 Opened in the file manager: {path}"), Tone::Muted),
+            Err(e) => self.push(tr!("无法打开目录 {path}：{e}" | "Cannot open directory {path}: {e}"), Tone::Error),
         }
     }
 
@@ -3447,16 +3626,16 @@ impl App {
         match std::fs::read_to_string(target) {
             Ok(body) => {
                 let capped = if body.len() > 200_000 {
-                    format!(
-                        "{}\n…[文件过大，仅显示前 200KB]",
+                    tr!(
+                        "{}\n…[文件过大，仅显示前 200KB]" | "{}\n…[file too large, only the first 200 KB are shown]",
                         body.chars().take(200_000).collect::<String>()
                     )
                 } else {
                     body
                 };
-                self.viewer = Some(Viewer::read_only(format!("文件 · {target}"), capped));
+                self.viewer = Some(Viewer::read_only(tr!("文件 · {target}" | "File · {target}"), capped));
             }
-            Err(e) => self.push(format!("无法读取 {target}：{e}"), Tone::Error),
+            Err(e) => self.push(tr!("无法读取 {target}：{e}" | "Cannot read {target}: {e}"), Tone::Error),
         }
     }
 
@@ -3551,7 +3730,7 @@ impl App {
             let preview = text.lines().take(2).collect::<Vec<_>>().join(" ⏎ ");
             let preview = preview.chars().take(160).collect::<String>();
             self.push_tool(
-                format!("❯ [粘贴 {chars} 字 · {line_count} 行 · ctrl+o/双击展开]\n  {preview} …"),
+                tr!("❯ [粘贴 {chars} 字 · {line_count} 行 · ctrl+o/双击展开]\n  {preview} …" | "❯ [Pasted {chars} characters · {line_count} lines · ctrl+o/double-click to expand]\n  {preview} …"),
                 Tone::User,
                 Some(text.to_string()),
             );
@@ -3566,10 +3745,10 @@ impl App {
 
     fn viewer_title(line: &ChatLine) -> String {
         let first = line.text.lines().next().unwrap_or("content");
-        if first.starts_with("❯ [粘贴") {
-            "粘贴上下文".into()
+        if first.starts_with(t("❯ [粘贴", "❯ [Pasted")) {
+            t("粘贴上下文", "Pasted context").into()
         } else if let Some(tool) = first.strip_prefix("⚙ ") {
-            format!("工具输出 · {}", tool.chars().take(48).collect::<String>())
+            tr!("工具输出 · {}" | "Tool output · {}", tool.chars().take(48).collect::<String>())
         } else {
             first.chars().take(64).collect()
         }
@@ -3597,10 +3776,10 @@ impl App {
                 self.picker = Some(Picker::new(
                     PickerKind::NvimBackend,
                     vec![
-                        item("once", "仅此次使用 Neovim 只读", "本次打开，下次仍询问"),
-                        item("always", "以后都使用 Neovim 只读", "保存到配置"),
-                        item("edit", "本次使用 Neovim 编辑", "保存后选择如何处理修改"),
-                        item("internal", "以后都用内置查看器", "存到配置，不启动外部编辑器"),
+                        item("once", t("仅此次使用 Neovim 只读", "View once in Neovim, read-only"), t("本次打开，下次仍询问", "Opens it this time; asks again next time")),
+                        item("always", t("以后都使用 Neovim 只读", "Always view in Neovim, read-only"), t("保存到配置", "Saved in the config")),
+                        item("edit", t("本次使用 Neovim 编辑", "Edit in Neovim this time"), t("保存后选择如何处理修改", "After saving, choose what to do with the changes")),
+                        item("internal", t("以后都用内置查看器", "Always use the built-in viewer"), t("存到配置，不启动外部编辑器", "Saved in the config; no external editor is started")),
                     ],
                 ));
             }
@@ -3629,7 +3808,7 @@ impl App {
             .filter(|p| !p.trim().is_empty());
         let Some(program) = program else {
             self.push(
-                "未设置 $EDITOR/$VISUAL · 设置后重试（/nvim 始终可用）",
+                t("未设置 $EDITOR/$VISUAL · 设置后重试（/nvim 始终可用）", "$EDITOR/$VISUAL is not set · set one and retry (/nvim always works)"),
                 Tone::Muted,
             );
             return;
@@ -3641,7 +3820,7 @@ impl App {
             editor: Neovim {
                 executable: program,
             },
-            viewer: Viewer::new("输入草稿", draft),
+            viewer: Viewer::new(t("输入草稿", "Input draft"), draft),
             read_only: false,
             target: NvimTarget::Draft,
             plain: true,
@@ -3650,7 +3829,7 @@ impl App {
 
     fn edit_draft(&mut self) {
         let Some(editor) = self.detect_nvim() else {
-            self.push("未检测到 Neovim，草稿已保留", Tone::Muted);
+            self.push(t("未检测到 Neovim，草稿已保留", "Neovim not found; the draft is kept"), Tone::Muted);
             return;
         };
         let draft: String = self.input.iter().collect();
@@ -3658,7 +3837,7 @@ impl App {
         self.vim_command = None;
         self.nvim_request = Some(NvimRequest {
             editor,
-            viewer: Viewer::new("输入草稿", draft),
+            viewer: Viewer::new(t("输入草稿", "Input draft"), draft),
             read_only: false,
             target: NvimTarget::Draft,
             plain: false,
@@ -3675,9 +3854,9 @@ impl App {
         self.viewer = None;
         self.push(
             if original == edited {
-                "草稿未修改"
+                t("草稿未修改", "Draft unchanged")
             } else {
-                "Neovim 草稿已更新 · 尚未发送"
+                t("Neovim 草稿已更新 · 尚未发送", "Neovim updated the draft · not sent yet")
             },
             Tone::Muted,
         );
@@ -3688,7 +3867,7 @@ impl App {
         let end = self.input.len();
         self.replace_input_range(0, end, &replacement);
         self.cursor = self.input.len();
-        self.push(format!("Neovim 启动失败：{error}；草稿已保留"), Tone::Error);
+        self.push(tr!("Neovim 启动失败：{error}；草稿已保留" | "Neovim failed to start: {error}; the draft is kept"), Tone::Error);
     }
 
     pub fn finish_nvim(&mut self, viewer: Viewer, edited: String, read_only: bool) {
@@ -3697,13 +3876,13 @@ impl App {
             return;
         }
         if viewer.text == edited {
-            self.push("内容未修改", Tone::Muted);
+            self.push(t("内容未修改", "Content unchanged"), Tone::Muted);
             return;
         }
         let notice = match viewer.prompt_state {
-            Some(PromptState::Running) => "原内容已提交且仍在处理；选择后将打断当前回合",
-            Some(PromptState::Completed) => "原内容已经处理完成；请选择修改后的处理方式",
-            _ => "内容已修改；请选择后续处理方式",
+            Some(PromptState::Running) => t("原内容已提交且仍在处理；选择后将打断当前回合", "The original was submitted and is still being processed; choosing interrupts the current turn"),
+            Some(PromptState::Completed) => t("原内容已经处理完成；请选择修改后的处理方式", "The original has been processed; choose what to do with the edited version"),
+            _ => t("内容已修改；请选择后续处理方式", "The content was modified; choose what happens next"),
         };
         self.push(notice, Tone::Warning);
         self.edited = Some((viewer, edited));
@@ -3718,9 +3897,9 @@ impl App {
         self.picker = Some(Picker::new(
             PickerKind::EditResolution,
             vec![
-                item("new", "作为全新处理", "发送修改后的完整内容"),
-                item("reprocess", "重新处理", "用完整修改稿重做原请求"),
-                item("correct", "修正前面的处理", "只发送原始内容与修改稿的 diff"),
+                item("new", t("作为全新处理", "Process as new"), t("发送修改后的完整内容", "Send the full edited content")),
+                item("reprocess", t("重新处理", "Process again"), t("用完整修改稿重做原请求", "Redo the original request with the full edited text")),
+                item("correct", t("修正前面的处理", "Correct the earlier result"), t("只发送原始内容与修改稿的 diff", "Send only the diff between the original and the edited text")),
             ],
         ));
     }
@@ -3728,7 +3907,7 @@ impl App {
     pub fn nvim_error(&mut self, viewer: Viewer, error: String) {
         self.viewer = Some(viewer);
         self.push(
-            format!("Neovim 启动失败：{error}；已回退内置查看器"),
+            tr!("Neovim 启动失败：{error}；已回退内置查看器" | "Neovim failed to start: {error}; fell back to the built-in viewer"),
             Tone::Error,
         );
     }
@@ -3851,7 +4030,7 @@ impl App {
             && m.is_some_and(|o| o.contains_key("prompt"))
         {
             let agent = input["agent"].as_str().unwrap_or("explore");
-            let bg = if input["background"].as_bool() == Some(true) { " · 后台" } else { "" };
+            let bg = if input["background"].as_bool() == Some(true) { t(" · 后台", " · background") } else { "" };
             return format!("{agent} · {}{bg}", desc.chars().take(200).collect::<String>());
         }
         // lsp: `definition · src/x.ts:12 add`
@@ -4212,11 +4391,10 @@ impl App {
         // slash palette: input is the command word only. Busy too: Enter runs slash
         // commands mid-turn (see run_slash), so completing them then is just as useful
         if self.pastes.is_empty() && text.starts_with('/') && !text.contains(' ') {
-            let items: Vec<(&str, &str)> = SLASH
-                .iter()
-                .copied()
+            let items: Vec<(&str, &str)> = slash_pairs()
+                .into_iter()
                 // renamed commands keep working but are not offered (desc ends "（旧名）")
-                .filter(|(c, d)| c.starts_with(text.as_str()) && !d.ends_with("（旧名）"))
+                .filter(|(c, d)| c.starts_with(text.as_str()) && !d.ends_with(old_name()))
                 .collect();
             if items.is_empty() || (items.len() == 1 && items[0].0 == text) {
                 self.popup = None;
@@ -4285,11 +4463,11 @@ impl App {
         // (shown, desc, inserted)
         let all: Vec<(String, String, String)> = match cmd {
             "/mode" => [
-                ("plan", "只出计划 · 只研究、写计划，不改文件也不跑命令"),
-                ("confirm", "每步确认 · 改文件、跑命令前都先问"),
-                ("ask", "风险确认（默认） · 项目内的改动直接做，高风险操作先问"),
-                ("auto", "完全放行 · 不再确认，全部直接执行"),
-                ("readonly", "只读 · 只看不改，写入和命令都拒绝"),
+                ("plan", t("只出计划 · 只研究、写计划，不改文件也不跑命令", "Plan only · research and write a plan; no file changes, no commands")),
+                ("confirm", t("每步确认 · 改文件、跑命令前都先问", "Confirm each step · asks before changing files and running commands")),
+                ("ask", t("风险确认（默认） · 项目内的改动直接做，高风险操作先问", "Confirm risks (default) · changes inside the project go through, risky operations ask first")),
+                ("auto", t("完全放行 · 不再确认，全部直接执行", "Full access · no more confirmations, everything runs")),
+                ("readonly", t("只读 · 只看不改，写入和命令都拒绝", "Read-only · look, don't touch: writes and commands are refused")),
             ]
             .iter()
             .map(|(m, d)| (m.to_string(), d.to_string(), m.to_string()))
@@ -4301,12 +4479,12 @@ impl App {
                     .efforts
                     .iter()
                     .map(|e| {
-                        let shown = if e == cur { format!("{e} (当前)") } else { e.clone() };
+                        let shown = if e == cur { tr!("{e} (当前)" | "{e} (current)") } else { e.clone() };
                         (shown, effort_note(e).to_string(), e.clone())
                     })
                     .collect();
-                let off = if cur == "off" { "off (当前)" } else { "off" };
-                all.push((off.to_string(), "不发参数 · 用服务商的默认".to_string(), "off".to_string()));
+                let off = if cur == "off" { t("off (当前)", "off (current)") } else { "off" };
+                all.push((off.to_string(), t("不发参数 · 用服务商的默认", "Sends no parameter · the provider's default").to_string(), "off".to_string()));
                 all
             }
             "/model" => self
@@ -4580,17 +4758,17 @@ impl App {
         self.popup = None;
         if enabled {
             self.push(
-                "Vim 已开启 · INSERT 输入 · Esc 转 NORMAL · Ctrl+S 发送 · Enter 换行",
+                t("Vim 已开启 · INSERT 输入 · Esc 转 NORMAL · Ctrl+S 发送 · Enter 换行", "Vim is on · INSERT to type · Esc for NORMAL · Ctrl+S sends · Enter for a newline"),
                 Tone::Success,
             );
         } else if was_vim {
-            self.push("Vim 已关闭 · Enter 发送", Tone::Muted);
+            self.push(t("Vim 已关闭 · Enter 发送", "Vim is off · Enter sends"), Tone::Muted);
         }
     }
 
     fn open_command_palette(&mut self) {
-        let items = SLASH
-            .iter()
+        let items = slash_pairs()
+            .into_iter()
             .map(|(command, description)| PickItem {
                 group: String::new(),
                 id: command.split(' ').next().unwrap_or(command).into(),
@@ -4605,7 +4783,7 @@ impl App {
 
     fn open_prompt_history(&mut self) {
         if self.prompt_history.is_empty() {
-            self.push("暂无 prompt 历史", Tone::Muted);
+            self.push(t("暂无 prompt 历史", "No prompt history yet"), Tone::Muted);
             return;
         }
         let items = self
@@ -4740,25 +4918,25 @@ impl App {
             });
             self.cursor = 0;
             self.popup = None;
-            self.push("草稿已暂存 · alt+s 恢复", Tone::Muted);
+            self.push(t("草稿已暂存 · alt+s 恢复", "Draft stashed · alt+s brings it back"), Tone::Muted);
         } else if let Some(draft) = self.stashed_draft.take() {
             self.input = draft.input;
             self.cursor = draft.cursor;
             self.pastes = draft.pastes;
             self.popup = None;
-            self.push("草稿已恢复", Tone::Muted);
+            self.push(t("草稿已恢复", "Draft restored"), Tone::Muted);
         }
     }
 
     /// Explain what a project's config wants to switch on, then ask yes/no.
     fn ask_trust(&mut self, root: &str, keys: &[String], files: &[String]) {
-        self.push(format!("项目配置 · {root}"), Tone::Selected);
+        self.push(tr!("项目配置 · {root}" | "Project config · {root}"), Tone::Selected);
         for f in files {
             self.push(format!("  {f}"), Tone::Muted);
         }
         self.push(
-            format!(
-                "  含 {}：会执行命令或放宽权限，信任前不生效（其他配置已生效）",
+            tr!(
+                "  含 {}：会执行命令或放宽权限，信任前不生效（其他配置已生效）" | "  Includes {}: these run commands or widen access and stay off until trusted (the rest of the config is in effect)",
                 keys.join(", ")
             ),
             Tone::Muted,
@@ -4772,8 +4950,8 @@ impl App {
             current: false,
         };
         let items = vec![
-            item("yes", "信任", "启用这些配置并重启 serve（会话保留）"),
-            item("no", "不信任", "记住选择，以后不再询问"),
+            item("yes", t("信任", "Trust"), t("启用这些配置并重启 serve（会话保留）", "Enables them and restarts serve (the session is kept)")),
+            item("no", t("不信任", "Don't trust"), t("记住选择，以后不再询问", "Remembers the choice; never asks again")),
         ];
         self.picker = Some(Picker::new(PickerKind::Trust, items));
     }
@@ -4788,25 +4966,25 @@ impl App {
             "/exit" | "/quit" | ":q" => self.quit = true,
             "/restart" => {
                 if self.busy {
-                    self.push("回合进行中 · 先 esc 中断再 /restart", Tone::Error);
+                    self.push(t("回合进行中 · 先 esc 中断再 /restart", "A turn is running · esc to interrupt it, then /restart"), Tone::Error);
                 } else if self.session_full.is_empty() {
-                    self.push("serve 还没就绪，没有可续的会话", Tone::Error);
+                    self.push(t("serve 还没就绪，没有可续的会话", "serve is not up yet; there is no session to continue"), Tone::Error);
                 } else {
                     self.restart = Some((self.session_full.clone(), self.mode.clone()));
                     self.quit = true;
                 }
             }
             "/help" => {
-                self.push("commands:", Tone::Selected);
-                for (c, d) in SLASH {
+                self.push(t("命令：", "commands:"), Tone::Selected);
+                for (c, d) in slash_pairs() {
                     self.push(format!("  {c:<14} {d}"), Tone::Muted);
                 }
                 self.push(
-                    "  @path         inline a file or dir listing into the next prompt",
+                    t("  @path         把文件或目录清单附进下一条提示", "  @path         inline a file or dir listing into the next prompt"),
                     Tone::Muted,
                 );
                 self.push(
-                    "  tab / ↑↓      complete · ctrl+o tools · ctrl+s send · esc interrupt/clear/mode",
+                    t("  tab / ↑↓      补全 · ctrl+o 工具 · ctrl+s 发送 · esc 中断/清空/模式", "  tab / ↑↓      complete · ctrl+o tools · ctrl+s send · esc interrupt/clear/mode"),
                     Tone::Muted,
                 );
             }
@@ -4817,15 +4995,15 @@ impl App {
                 self.jump_to_bottom();
                 self.push(
                     if self.focus {
-                        "focus 已开启 · 仅保留对话与错误"
+                        t("focus 已开启 · 仅保留对话与错误", "focus is on · only the conversation and errors are shown")
                     } else {
-                        "focus 已关闭 · 显示全部工具活动"
+                        t("focus 已关闭 · 显示全部工具活动", "focus is off · all tool activity is shown")
                     },
                     Tone::Muted,
                 );
             }
             "/new" => {
-                self.push("↻ new session …", Tone::Muted);
+                self.push(t("↻ 新会话 …", "↻ new session …"), Tone::Muted);
                 self.switch_session(None);
             }
             "/sessions" => self.run_slash("/resume", serve),
@@ -4867,7 +5045,7 @@ impl App {
                         .split_once(char::is_whitespace)
                         .unwrap_or((rest, ""));
                     if text.trim().is_empty() {
-                        self.push("用法：/send <会话> <消息>", Tone::Muted);
+                        self.push(t("用法：/send <会话> <消息>", "usage: /send <session> <message>"), Tone::Muted);
                     } else {
                         let id = serve.command(
                             "send",
@@ -4877,7 +5055,7 @@ impl App {
                             ],
                         );
                         self.pending.push((id, Pending::Send));
-                        self.push("✉ 发送中 …", Tone::Muted);
+                        self.push(t("✉ 发送中 …", "✉ Sending …"), Tone::Muted);
                     }
                 }
             }
@@ -4897,7 +5075,7 @@ impl App {
                     let q = sub_arg.trim();
                     if q.is_empty() {
                         self.push(
-                            "用法：/handoff cancel <queue id> · /handoff list 查看",
+                            t("用法：/handoff cancel <queue id> · /handoff list 查看", "usage: /handoff cancel <queue id> · /handoff list to see them"),
                             Tone::Warning,
                         );
                     } else {
@@ -4942,13 +5120,13 @@ impl App {
                 let note = rest.trim();
                 if !note.is_empty() {
                     if let Some(i) = self.todos.iter().position(|t| matches!(&t.kind, TodoKind::Note { text, done: false } if text == note)) {
-                        self.push(format!("已在待办里：{note}"), Tone::Muted);
+                        self.push(tr!("已在待办里：{note}" | "Already on the to-do list: {note}"), Tone::Muted);
                         self.todo_sel = i;
                     } else {
                         self.todos.insert(note_slot(&self.todos), TodoItem::note(note));
                         self.todo_sel = note_slot(&self.todos) - 1;
                         self.save_notes();
-                        self.push(format!("已记下：{note}"), Tone::Success);
+                        self.push(tr!("已记下：{note}" | "Noted: {note}"), Tone::Success);
                     }
                     self.todo_dialog = true;
                 } else {
@@ -4964,7 +5142,7 @@ impl App {
                 if arg == "clear" {
                     let n = self.local_queue.len();
                     self.local_queue.clear();
-                    self.push(format!("已清空 {n} 条排队提示"), Tone::Muted);
+                    self.push(tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"), Tone::Muted);
                 } else if let Some(num) = arg.strip_prefix("rm ") {
                     match num.trim().parse::<usize>() {
                         Ok(idx) if idx >= 1 && idx <= self.local_queue.len() => {
@@ -4977,38 +5155,38 @@ impl App {
                                 .chars()
                                 .take(40)
                                 .collect();
-                            self.push(format!("已移除排队 #{idx}：{head}"), Tone::Muted);
+                            self.push(tr!("已移除排队 #{idx}：{head}" | "Removed queued #{idx}: {head}"), Tone::Muted);
                         }
-                        _ => self.push("usage: /queue rm <编号>（/queue 里看编号）", Tone::Muted),
+                        _ => self.push(t("用法：/queue rm <编号>（/queue 里看编号）", "usage: /queue rm <number> (the numbers are listed in /queue)"), Tone::Muted),
                     }
                 } else if arg.starts_with("auto") {
                     match rest.trim().strip_prefix("auto").unwrap_or("").trim() {
                         "append" => {
                             self.queue_auto_append = true;
                             self.push(
-                                "queue auto append 已开启：忙碌时回车直接并入当前回合",
+                                t("queue auto append 已开启：忙碌时回车直接并入当前回合", "queue auto append is on: Enter while busy adds straight to the current turn"),
                                 Tone::Success,
                             );
                         }
                         "off" | "queue" => {
                             self.queue_auto_append = false;
-                            self.push("queue auto append 已关闭：忙碌时回车恢复排队", Tone::Muted);
+                            self.push(t("queue auto append 已关闭：忙碌时回车恢复排队", "queue auto append is off: Enter while busy queues again"), Tone::Muted);
                         }
                         "" => {
                             let state = if self.queue_auto_append {
-                                "append（并入当前回合）"
+                                t("append（并入当前回合）", "append (add to the current turn)")
                             } else {
-                                "queue（排队）"
+                                t("queue（排队）", "queue")
                             };
                             self.push(
-                                format!(
-                                    "忙碌时回车当前行为：{state} · /queue auto append 开启 · /queue auto off 关闭"
+                                tr!(
+                                    "忙碌时回车当前行为：{state} · /queue auto append 开启 · /queue auto off 关闭" | "Enter while busy currently does: {state} · /queue auto append turns it on · /queue auto off turns it off"
                                 ),
                                 Tone::Muted,
                             );
                         }
                         other => self.push(
-                            format!("usage: /queue auto append|off（收到 {other}）"),
+                            tr!("用法：/queue auto append|off（收到 {other}）" | "usage: /queue auto append|off (got {other})"),
                             Tone::Muted,
                         ),
                     }
@@ -5022,7 +5200,7 @@ impl App {
                     }
                 } else {
                     self.push(
-                        "usage: /queue · /queue rm <n> · /queue all（全部并入当前） · /queue clear · /queue auto append|off",
+                        t("用法：/queue · /queue rm <n> · /queue all（全部并入当前） · /queue clear · /queue auto append|off", "usage: /queue · /queue rm <n> · /queue all (add every queued prompt to the current turn) · /queue clear · /queue auto append|off"),
                         Tone::Muted,
                     );
                 }
@@ -5032,11 +5210,11 @@ impl App {
                 self.pending.push((id, Pending::ConfigShow));
             }
             "/keymap" => {
-                let mut text = String::from("当前按键映射（config.json 的 keys 可自定义）：\n\n");
+                let mut text = t("当前按键映射（config.json 的 keys 可自定义）：\n\n", "Current key bindings (config.json's keys can change them):\n\n").to_string();
                 for (name, key) in self.keys.summary() {
                     text.push_str(&format!("  {name:<14} {key}\n"));
                 }
-                self.viewer = Some(Viewer::read_only("按键映射", text));
+                self.viewer = Some(Viewer::read_only(t("按键映射", "Key bindings"), text));
             }
             "/init" => {
                 let force = rest.split_whitespace().any(|p| p == "--force");
@@ -5077,7 +5255,7 @@ impl App {
             }
             "/add_dir" => {
                 if rest.is_empty() {
-                    self.push("usage: /add_dir <dir>", Tone::Muted);
+                    self.push(t("用法：/add_dir <dir>", "usage: /add_dir <dir>"), Tone::Muted);
                 } else {
                     let id =
                         serve.command("add_dir", vec![("dir", Value::String(rest.trim().into()))]);
@@ -5097,7 +5275,7 @@ impl App {
             }
             "/bg" => {
                 if rest.is_empty() {
-                    self.push("usage: /bg <任务描述>", Tone::Muted);
+                    self.push(t("用法：/bg <任务描述>", "usage: /bg <what to do>"), Tone::Muted);
                 } else {
                     let long = rest.starts_with("--long");
                     let prompt = if long {
@@ -5128,7 +5306,7 @@ impl App {
                     self.pending.push((id, Pending::AgentsSet));
                 } else {
                     self.push(
-                        "usage: /agents [driver|subagent|longContext|plan] <model>",
+                        t("用法：/agents [driver|subagent|longContext|plan] <model>", "usage: /agents [driver|subagent|longContext|plan] <model>"),
                         Tone::Muted,
                     );
                 }
@@ -5136,7 +5314,7 @@ impl App {
             "/subagent" | "/subtask" => {
                 if rest.is_empty() {
                     self.push(
-                        "usage: /subagent <小任务描述> · 完成后摘要自动写回",
+                        t("用法：/subagent <小任务描述> · 完成后摘要自动写回", "usage: /subagent <the small task> · a summary is written back when it is done"),
                         Tone::Muted,
                     );
                 } else {
@@ -5154,7 +5332,7 @@ impl App {
                     let id = serve.command("mcp_add", vec![("name", Value::String(name.trim().into()))]);
                     self.pending.push((id, Pending::McpAdd));
                 } else if rest.trim() == "add" {
-                    self.push("usage: /mcp add <名字>（/mcp 里列出可添加的）", Tone::Muted);
+                    self.push(t("用法：/mcp add <名字>（/mcp 里列出可添加的）", "usage: /mcp add <name> (/mcp lists the ones that can be added)"), Tone::Muted);
                 } else {
                     let id = serve.command("mcp_list", vec![]);
                     self.pending.push((id, Pending::McpList));
@@ -5166,7 +5344,7 @@ impl App {
             }
             "/stop" => {
                 if rest.is_empty() {
-                    self.push("usage: /stop <任务id或名字>（/tasks 里看）", Tone::Muted);
+                    self.push(t("用法：/stop <任务id或名字>（/tasks 里看）", "usage: /stop <task id or name> (see /tasks)"), Tone::Muted);
                 } else {
                     let id =
                         serve.command("stop_task", vec![("id", Value::String(rest.trim().into()))]);
@@ -5179,12 +5357,12 @@ impl App {
                 // say what's missing instead of popping the worktree picker
                 if matches!(arg, "new" | "rm" | "remove" | "merge") {
                     let what = match arg {
-                        "new" => "new <名字>",
-                        "merge" => "merge <名字>（主工作区需干净）",
-                        _ => "rm <名字>",
+                        "new" => t("new <名字>", "new <name>"),
+                        "merge" => t("merge <名字>（主工作区需干净）", "merge <name> (the main worktree must be clean)"),
+                        _ => t("rm <名字>", "rm <name>"),
                     };
                     self.push(
-                        format!("usage: /worktree {what} · /worktree 看列表"),
+                        tr!("用法：/worktree {what} · /worktree 看列表" | "usage: /worktree {what} · bare /worktree lists them"),
                         Tone::Muted,
                     );
                 } else if let Some(name) = arg.strip_prefix("new ") {
@@ -5246,12 +5424,12 @@ impl App {
                             self.pending.push((id, Pending::Loop));
                         }
                         _ => self.push(
-                            "usage: /loop <10s|5m|1h> <prompt> · 间隔下限 10 秒",
+                            t("用法：/loop <10s|5m|1h> <prompt> · 间隔下限 10 秒", "usage: /loop <10s|5m|1h> <prompt> · the interval is at least 10 seconds"),
                             Tone::Muted,
                         ),
                     }
                 } else {
-                    self.push("usage: /loop <10s|5m|1h> <prompt> · /loop off", Tone::Muted);
+                    self.push(t("用法：/loop <10s|5m|1h> <prompt> · /loop off", "usage: /loop <10s|5m|1h> <prompt> · /loop off"), Tone::Muted);
                 }
             }
             "/goal" => {
@@ -5268,7 +5446,7 @@ impl App {
             }
             "/remember" => {
                 if rest.is_empty() {
-                    self.push("usage: /remember <一句话>", Tone::Muted);
+                    self.push(t("用法：/remember <一句话>", "usage: /remember <one sentence>"), Tone::Muted);
                 } else {
                     let id = serve.command("remember", vec![("text", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Remember));
@@ -5292,7 +5470,7 @@ impl App {
                 // the result lands like a prompt result: same busy lifecycle
                 self.prompt_id = id;
                 self.busy = true;
-                self.push("评审进行中 …", Tone::Muted);
+                self.push(t("评审进行中 …", "Reviewing …"), Tone::Muted);
             }
             "/plan" => {
                 let on = !self.plan_mode;
@@ -5334,7 +5512,7 @@ impl App {
                         self.pending.push((id, Pending::Import));
                     }
                     _ => self.push(
-                        "usage: /import claude-code|grok|codex [config.toml]",
+                        t("用法：/import claude-code|grok|codex [config.toml]", "usage: /import claude-code|grok|codex [config.toml]"),
                         Tone::Muted,
                     ),
                 }
@@ -5343,13 +5521,13 @@ impl App {
                 let arg = rest.trim();
                 if rest.trim() == "save" || rest.trim() == "save " {
                     self.push(
-                        "usage: /preset save <name>（保存当前输入框内容）",
+                        t("用法：/preset save <name>（保存当前输入框内容）", "usage: /preset save <name> (saves what is in the input box)"),
                         Tone::Muted,
                     );
                 } else if let Some(name) = arg.strip_prefix("save ") {
                     let text: String = self.input.iter().collect();
                     if text.trim().is_empty() {
-                        self.push("输入框为空 — 先写好再 /preset save", Tone::Muted);
+                        self.push(t("输入框为空 — 先写好再 /preset save", "The input box is empty — write the template first, then /preset save"), Tone::Muted);
                     } else {
                         let id = serve.command(
                             "preset_save",
@@ -5374,8 +5552,8 @@ impl App {
                 if rest.is_empty() {
                     let cur = self.statusline.clone().unwrap_or_else(|| "（默认）".into());
                     self.push(
-                        format!(
-                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} · /statusline off 恢复默认"
+                        tr!(
+                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} · /statusline off 恢复默认" | "Current status-bar template: {cur}\nPlaceholders: {{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} · /statusline off restores the default"
                         ),
                         Tone::Muted,
                     );
@@ -5405,7 +5583,7 @@ impl App {
             "/timestamps" => {
                 self.timestamps = !self.timestamps;
                 self.push(
-                    format!("时间戳 {}", if self.timestamps { "开" } else { "关" }),
+                    tr!("时间戳 {}" | "Timestamps {}", if self.timestamps { t("开", "on") } else { t("关", "off") }),
                     Tone::Muted,
                 );
             }
@@ -5417,15 +5595,15 @@ impl App {
                     (self.density + 1) % 3
                 };
                 let name = match self.density {
-                    0 => "0 紧凑（仅工具名）",
-                    2 => "2 完整（成功工具也显示输出）",
-                    _ => "1 默认（每次调用一行，出错的也是）",
+                    0 => t("0 紧凑（仅工具名）", "0 compact (tool names only)"),
+                    2 => t("2 完整（成功工具也显示输出）", "2 full (successful tools show their output too)"),
+                    _ => t("1 默认（每次调用一行，出错的也是）", "1 default (one line per call; failures too)"),
                 };
-                self.push(format!("工具详情密度 → {name}"), Tone::Muted);
+                self.push(tr!("工具详情密度 → {name}" | "Tool detail → {name}"), Tone::Muted);
             }
             "/find" => {
                 if rest.is_empty() {
-                    self.push("usage: /find <text>", Tone::Muted);
+                    self.push(t("用法：/find <text>", "usage: /find <text>"), Tone::Muted);
                 } else {
                     let id = serve.command("find", vec![("text", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Find));
@@ -5446,11 +5624,11 @@ impl App {
                     self.editlast_armed = false;
                     let id = serve.command("editlast", vec![]);
                     self.pending.push((id, Pending::EditLast));
-                    self.push("⟲ 打断并回滚上一句中 …", Tone::Muted);
+                    self.push(t("⟲ 打断并回滚上一句中 …", "⟲ Interrupting and rewinding to before your last prompt …"), Tone::Muted);
                 } else {
                     self.editlast_armed = true;
                     self.push(
-                        "⚠ 将打断当前回合并回滚对话与代码到上一句之前 · 再按 alt+e 或 /editlast 执行 · esc 取消"
+                        t("⚠ 将打断当前回合并回滚对话与代码到上一句之前 · 再按 alt+e 或 /editlast 执行 · esc 取消", "⚠ Interrupts the current turn and rewinds the conversation and the code to before your last prompt · alt+e or /editlast again to do it · esc cancels")
                             .to_string(),
                         Tone::Warning,
                     );
@@ -5464,14 +5642,14 @@ impl App {
                         self.session_name.clone()
                     };
                     self.push(
-                        format!("当前会话：{shown} · /name <新名字> 重命名（状态栏即显示）"),
+                        tr!("当前会话：{shown} · /name <新名字> 重命名（状态栏即显示）" | "Current session: {shown} · /name <new name> renames it (the status bar shows it at once)"),
                         Tone::Muted,
                     );
                 } else {
                     let id = serve.command("rename", vec![("name", Value::String(rest.into()))]);
                     self.session_name = rest.trim().chars().take(32).collect();
                     self.push(
-                        format!("✓ 会话已重命名：{}", self.session_name),
+                        tr!("✓ 会话已重命名：{}" | "✓ Session renamed: {}", self.session_name),
                         Tone::Success,
                     );
                     self.pending.push((id, Pending::Rename));
@@ -5481,7 +5659,7 @@ impl App {
                 let id = serve.command("recap", vec![]);
                 self.pending.push((id, Pending::Recap));
                 self.btw_id = Some(id);
-                let title = "一行总结".to_string();
+                let title = t("一行总结", "One-line summary").to_string();
                 self.btw_title = Some(title.clone());
                 self.viewer = Some(Viewer::read_only(title, ""));
             }
@@ -5497,11 +5675,11 @@ impl App {
                 if let Some(text) = pick {
                     let text = text.clone();
                     match self.copy_to_clipboard(&text) {
-                        Ok(()) => self.toast(format!("已复制助手回复（{n}）")),
-                        Err(error) => self.push(format!("复制失败：{error}"), Tone::Error),
+                        Ok(()) => self.toast(tr!("已复制助手回复（{n}）" | "Copied the assistant reply ({n})")),
+                        Err(error) => self.push(tr!("复制失败：{error}" | "Copy failed: {error}"), Tone::Error),
                     }
                 } else {
-                    self.push("没有可复制的助手回复", Tone::Muted);
+                    self.push(t("没有可复制的助手回复", "No assistant reply to copy"), Tone::Muted);
                 }
             }
             "/cost" => {
@@ -5554,8 +5732,45 @@ impl App {
                         serve.command("set_trust", vec![("trusted", Value::Bool(rest == "yes"))]);
                     self.pending.push((id, Pending::Trust));
                 }
-                _ => self.push("usage: /trust [yes|no]", Tone::Muted),
+                _ => self.push(t("用法：/trust [yes|no]", "usage: /trust [yes|no]"), Tone::Muted),
             },
+            "/language" => {
+                let arg = rest.trim();
+                if arg.is_empty() {
+                    let items = [
+                        (
+                            crate::lang::Language::Auto,
+                            tr!("跟随系统 · 读 LC_ALL / LC_MESSAGES / LANG，中文 locale 用中文，其余英文" | "Follow the system · LC_ALL / LC_MESSAGES / LANG: a zh locale is Chinese, everything else English"),
+                        ),
+                        (crate::lang::Language::Zh, "中文".to_string()),
+                        (crate::lang::Language::En, "English".to_string()),
+                    ]
+                    .into_iter()
+                    .map(|(language, note)| PickItem {
+                        group: String::new(),
+                        id: language.name().into(),
+                        label: match language {
+                            crate::lang::Language::Auto => tr!("自动" | "Auto").to_string(),
+                            crate::lang::Language::Zh => "中文".to_string(),
+                            crate::lang::Language::En => "English".to_string(),
+                        },
+                        note,
+                        warn: false,
+                        current: language == self.language,
+                    })
+                    .collect();
+                    self.picker = Some(Picker::new(PickerKind::Language, items));
+                } else if let Some(language) = crate::lang::parse_language(arg) {
+                    // stored as auto / zh / en whatever was typed (zh-CN, en_US…)
+                    let id = serve.command(
+                        "set_language",
+                        vec![("language", Value::String(language.name().into()))],
+                    );
+                    self.pending.push((id, Pending::Language));
+                } else {
+                    self.push(t("用法：/language [zh|en|auto]", "usage: /language [zh|en|auto]"), Tone::Muted);
+                }
+            }
             "/theme" => {
                 if rest.is_empty() {
                     let items = ["dark", "light", "auto"]
@@ -5565,9 +5780,9 @@ impl App {
                             id: theme.into(),
                             label: theme.into(),
                             note: match theme {
-                                "dark" => "深色背景",
-                                "light" => "浅色背景",
-                                _ => "跟随终端背景色（OSC 11，退回 COLORFGBG）",
+                                "dark" => t("深色背景", "Dark background"),
+                                "light" => t("浅色背景", "Light background"),
+                                _ => t("跟随终端背景色（OSC 11，退回 COLORFGBG）", "Follows the terminal background (OSC 11, else COLORFGBG)"),
                             }
                             .into(),
                             warn: false,
@@ -5580,7 +5795,7 @@ impl App {
                         serve.command("set_theme", vec![("theme", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Theme));
                 } else {
-                    self.push("usage: /theme [dark|light|auto]", Tone::Muted);
+                    self.push(t("用法：/theme [dark|light|auto]", "usage: /theme [dark|light|auto]"), Tone::Muted);
                 }
             }
             "/mouse" => {
@@ -5589,7 +5804,7 @@ impl App {
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push("usage: /mouse [on|off]", Tone::Muted);
+                        self.push(t("用法：/mouse [on|off]", "usage: /mouse [on|off]"), Tone::Muted);
                         return;
                     }
                 };
@@ -5604,7 +5819,7 @@ impl App {
                     "off" => false,
                     _ => {
                         self.push(
-                            "usage: /bubble [on|off]（on=靠右气泡 off=全宽靠左）",
+                            t("用法：/bubble [on|off]（on=靠右气泡 off=全宽靠左）", "usage: /bubble [on|off] (on = right-aligned bubble, off = full width, left-aligned)"),
                             Tone::Muted,
                         );
                         return;
@@ -5615,9 +5830,9 @@ impl App {
                 let _ = serve.command("set_bubble", vec![("bubble", Value::Bool(enabled))]);
                 self.push(
                     if enabled {
-                        "用户消息：靠右气泡"
+                        t("用户消息：靠右气泡", "Your messages: right-aligned bubble")
                     } else {
-                        "用户消息：全宽靠左（Claude Code 式）"
+                        t("用户消息：全宽靠左（Claude Code 式）", "Your messages: full width, left-aligned (Claude Code style)")
                     }
                     .to_string(),
                     Tone::Muted,
@@ -5629,7 +5844,7 @@ impl App {
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push("usage: /animations [on|off]", Tone::Muted);
+                        self.push(t("用法：/animations [on|off]", "usage: /animations [on|off]"), Tone::Muted);
                         return;
                     }
                 };
@@ -5637,7 +5852,7 @@ impl App {
                 // serve persists it, like /bubble
                 let _ = serve.command("set_animations", vec![("animations", Value::Bool(enabled))]);
                 self.push(
-                    if enabled { "动画：开" } else { "动画：关（静态颜色）" }.to_string(),
+                    if enabled { t("动画：开", "Animations: on") } else { t("动画：关（静态颜色）", "Animations: off (static colors)") }.to_string(),
                     Tone::Muted,
                 );
             }
@@ -5645,8 +5860,8 @@ impl App {
                 use crate::clipboard::{Mode, mode, set_mode};
                 if rest.is_empty() {
                     self.push(
-                        format!(
-                            "剪贴板：{}（auto：SSH 下走 OSC 52，本机用系统命令，失败再退到 OSC 52）· /clipboard auto|osc52|native",
+                        tr!(
+                            "剪贴板：{}（auto：SSH 下走 OSC 52，本机用系统命令，失败再退到 OSC 52）· /clipboard auto|osc52|native" | "Clipboard: {} (auto: OSC 52 over SSH, the system command locally, falling back to OSC 52 if it fails) · /clipboard auto|osc52|native",
                             mode().name()
                         ),
                         Tone::Muted,
@@ -5654,12 +5869,12 @@ impl App {
                     return;
                 }
                 let Some(m) = Mode::parse(rest) else {
-                    self.push("usage: /clipboard [auto|osc52|native]", Tone::Muted);
+                    self.push(t("用法：/clipboard [auto|osc52|native]", "usage: /clipboard [auto|osc52|native]"), Tone::Muted);
                     return;
                 };
                 set_mode(m);
                 let _ = serve.command("set_clipboard", vec![("clipboard", Value::String(m.name().into()))]);
-                self.push(format!("剪贴板：{}", m.name()), Tone::Muted);
+                self.push(tr!("剪贴板：{}" | "Clipboard: {}", m.name()), Tone::Muted);
             }
             "/ascii" => {
                 let enabled = match rest {
@@ -5667,7 +5882,7 @@ impl App {
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push("usage: /ascii [on|off]", Tone::Muted);
+                        self.push(t("用法：/ascii [on|off]", "usage: /ascii [on|off]"), Tone::Muted);
                         return;
                     }
                 };
@@ -5676,9 +5891,9 @@ impl App {
                 let _ = serve.command("set_ascii", vec![("ascii", Value::Bool(enabled))]);
                 self.push(
                     if enabled {
-                        "ASCII 模式：开（emoji 与思考图标用 * ? + 等代替）"
+                        t("ASCII 模式：开（emoji 与思考图标用 * ? + 等代替）", "ASCII mode: on (emoji and the thinking icon become * ? + and the like)")
                     } else {
-                        "ASCII 模式：关"
+                        t("ASCII 模式：关", "ASCII mode: off")
                     }
                     .to_string(),
                     Tone::Muted,
@@ -5690,7 +5905,7 @@ impl App {
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push("usage: /vim [on|off]", Tone::Muted);
+                        self.push(t("用法：/vim [on|off]", "usage: /vim [on|off]"), Tone::Muted);
                         return;
                     }
                 };
@@ -5704,12 +5919,12 @@ impl App {
             "/multiline" => {
                 self.multiline_enter = !self.multiline_enter;
                 self.push(
-                    format!(
-                        "Enter {} · ctrl+s 始终发送",
+                    tr!(
+                        "Enter {} · ctrl+s 始终发送" | "Enter {} · ctrl+s always sends",
                         if self.multiline_enter {
-                            "换行（多行模式）"
+                            t("换行（多行模式）", "inserts a newline (multiline mode)")
                         } else {
-                            "发送（默认）"
+                            t("发送（默认）", "sends (default)")
                         }
                     ),
                     Tone::Muted,
@@ -5719,12 +5934,12 @@ impl App {
             "/auto" => {
                 if rest.is_empty() {
                     if self.mode == "auto" {
-                        self.push("已经是完全放行（auto）· /mode ask 恢复确认", Tone::Muted);
+                        self.push(t("已经是完全放行（auto）· /mode ask 恢复确认", "Full access (auto) is already on · /mode ask brings confirmations back"), Tone::Muted);
                     } else {
                         self.full_access = Some(false);
                     }
                 } else {
-                    self.push("usage: /auto（不带参数）", Tone::Muted);
+                    self.push(t("用法：/auto（不带参数）", "usage: /auto (it takes no argument)"), Tone::Muted);
                 }
             }
             "/mode" => {
@@ -5740,12 +5955,12 @@ impl App {
             }
             "/btw" => {
                 if rest.is_empty() {
-                    self.push("usage: /btw <question>", Tone::Muted);
+                    self.push(t("用法：/btw <question>", "usage: /btw <question>"), Tone::Muted);
                 } else {
                     let id = serve.command("btw", vec![("text", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Btw));
                     self.btw_id = Some(id);
-                    let title = format!("临时提问 · {}", rest.chars().take(40).collect::<String>());
+                    let title = tr!("临时提问 · {}" | "By the way · {}", rest.chars().take(40).collect::<String>());
                     self.btw_title = Some(title.clone());
                     self.viewer = Some(Viewer::read_only(title, ""));
                     self.busy = true; // ctrl+c must be able to abort a slow side question
@@ -5777,12 +5992,12 @@ impl App {
             other if other.starts_with('/') && other.chars().skip(1).any(|c| c == '/') => {
                 // looks like a path, but nothing exists there
                 self.push(
-                    format!("找不到文件或目录：{} · 命令见 /help", trimmed),
+                    tr!("找不到文件或目录：{} · 命令见 /help" | "No such file or directory: {} · the commands are listed in /help", trimmed),
                     Tone::Error,
                 );
             }
             other => {
-                self.push(format!("unknown command {other} · /help"), Tone::Error);
+                self.push(tr!("未知命令 {other} · /help" | "unknown command {other} · /help"), Tone::Error);
             }
         }
     }
@@ -5861,8 +6076,8 @@ impl App {
                     let selected = if let Some((first, last)) = range {
                         let lines: Vec<&str> = body.lines().collect();
                         if first > lines.len() {
-                            warns.push(format!(
-                                "@{token}: line {first} exceeds file length {}",
+                            warns.push(tr!(
+                                "@{token}：第 {first} 行超出文件长度 {}" | "@{token}: line {first} exceeds file length {}",
                                 lines.len()
                             ));
                             out.extend(chars[start..end].iter());
@@ -6068,7 +6283,7 @@ impl App {
         self.next_paste += 1;
         self.cursor = end;
         self.push(
-            format!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送"),
+            tr!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "🖼 Image #{id} attached · double-click to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -6093,7 +6308,7 @@ impl App {
         });
         self.next_paste += 1;
         self.push(
-            format!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送"),
+            tr!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "🖼 Image #{id} attached · double-click to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -6112,7 +6327,7 @@ impl App {
                 raw += 1;
             }
             if let Some(id) = p.image {
-                text.push_str(&format!("[图片 #{id}]"));
+                text.push_str(&tr!("[图片 #{id}]" | "[Image #{id}]"));
                 if let Some(img) = self.images.iter().find(|i| i.id == id) {
                     images.push(img.path.clone());
                 }
@@ -6138,7 +6353,7 @@ impl App {
                 && !images.contains(&path)
             {
                 let sep = &token[trimmed.len()..];
-                swept.push_str(&format!("[图片 {}]{sep}", images.len() + 1));
+                swept.push_str(&tr!("[图片 {}]{sep}" | "[Image {}]{sep}", images.len() + 1));
                 images.push(path);
             } else {
                 swept.push_str(token);
@@ -6221,11 +6436,11 @@ impl App {
             }
             positions[raw] = display;
             let label = if let Some(id) = paste.image {
-                format!("[图片 #{id}]")
+                tr!("[图片 #{id}]" | "[Image #{id}]")
             } else if paste.extra_lines > 0 {
-                format!("[Pasted text #{} +{} lines]", paste.id, paste.extra_lines)
+                tr!("[粘贴文本 #{} · 另 {} 行]" | "[Pasted text #{} +{} lines]", paste.id, paste.extra_lines)
             } else {
-                format!("[Pasted text #{}]", paste.id)
+                tr!("[粘贴文本 #{}]" | "[Pasted text #{}]", paste.id)
             };
             let label_start = display;
             display += label.chars().count();
@@ -6327,7 +6542,7 @@ impl App {
         match ev {
             Event::Gone(_) => {
                 if !self.quit {
-                    self.err = Some("tango serve exited".into());
+                    self.err = Some(t("tango serve 已退出", "tango serve exited").into());
                 }
                 return true;
             }
@@ -6623,9 +6838,9 @@ impl App {
                                 let id = self.session_full.clone();
                                 match self.copy_to_clipboard(&id) {
                                     Ok(()) => {
-                                        self.toast(format!("已复制会话 id：{id}"))
+                                        self.toast(tr!("已复制会话 id：{id}" | "Copied the session id: {id}"))
                                     }
-                                    Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+                                    Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
                                 }
                                 return false;
                             }
@@ -6730,8 +6945,8 @@ impl App {
         items.push(PickItem {
             group: String::new(),
             id: "__input__".into(),
-            label: "自己输入路径".into(),
-            note: "回车后在输入框里写 /路径 或 ~/路径".into(),
+            label: t("自己输入路径", "Type a path").into(),
+            note: t("回车后在输入框里写 /路径 或 ~/路径", "Enter, then type /path or ~/path in the input box").into(),
             warn: false,
             current: false,
         });
@@ -6767,7 +6982,7 @@ impl App {
                 PickerKind::Model => {
                     if item.warn {
                         self.push(
-                            format!("! {} has no api key configured", item.id),
+                            tr!("! {} 没有配置 api key" | "! {} has no api key configured", item.id),
                             Tone::Muted,
                         );
                     }
@@ -6813,14 +7028,14 @@ impl App {
                     self.cursor = self.input.len();
                 }
                 PickerKind::Session => {
-                    self.push(format!("↻ resuming session {} …", item.id), Tone::Muted);
+                    self.push(tr!("↻ 恢复会话 {} …" | "↻ resuming session {} …", item.id), Tone::Muted);
                     self.switch_session(Some(item.id));
                 }
                 PickerKind::Timeline => {
                     if let Ok(entry) = item.id.parse::<u64>() {
                         let id = serve.command("rewind", vec![("entryIndex", Value::from(entry))]);
                         self.pending.push((id, Pending::Rewind));
-                        self.push("⟲ 回滚中 …", Tone::Muted);
+                        self.push(t("⟲ 回滚中 …", "⟲ Rewinding …"), Tone::Muted);
                     }
                 }
                 PickerKind::Preset => {
@@ -6829,14 +7044,14 @@ impl App {
                 }
                 PickerKind::Skills => {
                     self.push(
-                        format!("技能位于 {} · 打开即可阅读/编辑", item.id),
+                        tr!("技能位于 {} · 打开即可阅读/编辑" | "The skill is at {} · open it to read or edit", item.id),
                         Tone::Muted,
                     );
                 }
                 PickerKind::Worktree => {
                     self.push(
-                        format!(
-                            "/worktree merge {} 合并 · /worktree rm {} 删除",
+                        tr!(
+                            "/worktree merge {} 合并 · /worktree rm {} 删除" | "/worktree merge {} merges it · /worktree rm {} removes it",
                             item.id, item.id
                         ),
                         Tone::Muted,
@@ -6845,7 +7060,7 @@ impl App {
                 PickerKind::Permissions => {
                     // selecting a rule shows how to remove it; no accidental action
                     self.push(
-                        format!("如需移除：/permissions rm {}", item.id),
+                        tr!("如需移除：/permissions rm {}" | "To remove it: /permissions rm {}", item.id),
                         Tone::Muted,
                     );
                 }
@@ -6864,10 +7079,10 @@ impl App {
                                     ],
                                 );
                                 self.pending.push((id, Pending::Rewind));
-                                self.push("⟲ 恢复到命中位置 …", Tone::Muted);
+                                self.push(t("⟲ 恢复到命中位置 …", "⟲ Restoring to that hit …"), Tone::Muted);
                             }
                         } else {
-                            self.push(format!("↻ resuming session {sid} …"), Tone::Muted);
+                            self.push(tr!("↻ 恢复会话 {sid} …" | "↻ resuming session {sid} …"), Tone::Muted);
                             self.switch_session(Some(sid.to_string()));
                         }
                     }
@@ -6887,6 +7102,7 @@ impl App {
                 }
                 PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
+                PickerKind::Language => self.run_slash(&format!("/language {}", item.id), serve),
                 PickerKind::Trust => self.run_slash(&format!("/trust {}", item.id), serve),
                 PickerKind::History => {
                     if let Ok(index) = item.id.parse::<usize>()
@@ -7079,7 +7295,7 @@ impl App {
                     "wq" | "wqa" => true,
                     _ => {
                         self.push(
-                            format!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 ctrl+s"),
+                            tr!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 ctrl+s" | "Unsupported Vim command :{command} · use :wq, :wqa or ctrl+s"),
                             Tone::Error,
                         );
                         false
@@ -7104,26 +7320,26 @@ impl App {
                 self.goal_text = None; // serve clears the goal; mirror it immediately
                 if !self.local_queue.is_empty() {
                     self.push(
-                        format!(
-                            "排队保留 {} 条（中断后自动继续）· /queue clear 全清",
+                        tr!(
+                            "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
                             self.local_queue.len()
                         ),
                         Tone::Muted,
                     );
                 }
-                self.push("[interrupt requested]", Tone::Warning);
+                self.push(t("[已请求中断]", "[interrupt requested]"), Tone::Warning);
                 return;
             }
             if ctrl && k.code == KeyCode::Char('e') {
                 let viewer = self.viewer.clone().unwrap();
                 if viewer.read_only {
-                    self.push("该查看器为只读", Tone::Muted);
+                    self.push(t("该查看器为只读", "This viewer is read-only"), Tone::Muted);
                     return;
                 }
                 if let Some(editor) = self.detect_nvim() {
                     self.launch_nvim(editor, viewer, false);
                 } else {
-                    self.push("未检测到 Neovim，继续使用内置查看器", Tone::Muted);
+                    self.push(t("未检测到 Neovim，继续使用内置查看器", "Neovim not found; the built-in viewer stays"), Tone::Muted);
                 }
                 return;
             }
@@ -7148,9 +7364,9 @@ impl App {
                 match result {
                     Ok(()) => {
                         let n = text.chars().count();
-                        self.toast(format!("已复制 {n} 个字符到剪贴板"));
+                        self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
                     }
-                    Err(error) => self.push(format!("复制失败：{error}"), Tone::Error),
+                    Err(error) => self.push(tr!("复制失败：{error}" | "Copy failed: {error}"), Tone::Error),
                 }
                 return;
             }
@@ -7193,7 +7409,7 @@ impl App {
                         let id = serve.command("set_mode", vec![("mode", Value::String("auto".into()))]);
                         self.pending.push((id, Pending::Mode));
                     } else {
-                        self.toast("先按空格勾选「我已了解风险」");
+                        self.toast(t("先按空格勾选「我已了解风险」", "Tick “I understand the risks” with space first"));
                     }
                 }
                 KeyCode::Esc => self.full_access = None,
@@ -7248,8 +7464,8 @@ impl App {
                     if let Some(p) = self.permission.as_ref() {
                         let text = format!("{} {}", p.name, p.detail);
                         match self.copy_to_clipboard(&text) {
-                            Ok(()) => self.toast("命令已复制（y/n/a 待选）"),
-                            Err(e) => self.push(format!("复制失败：{e}"), Tone::Error),
+                            Ok(()) => self.toast(t("命令已复制（y/n/a 待选）", "Command copied (y/n/a still waiting)")),
+                            Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
                         }
                     }
                 }
@@ -7383,14 +7599,14 @@ impl App {
                 self.restore_draft(draft);
                 let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
                 self.push(
-                    format!(
-                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}",
+                    tr!(
+                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
                         self.local_queue.len()
                     ),
                     Tone::Muted,
                 );
             } else if self.busy {
-                self.push("输入为空 — 没有可排队的内容", Tone::Muted);
+                self.push(t("输入为空 — 没有可排队的内容", "The input is empty — nothing to queue"), Tone::Muted);
             } else {
                 self.send_prompt(serve);
             }
@@ -7401,7 +7617,7 @@ impl App {
         if !ctrl && let Some(send) = self.vim_command_key(k.code) {
             if send {
                 if self.busy {
-                    self.push("[queued — ctrl+c interrupts]", Tone::Muted);
+                    self.push(t("[已排队 — ctrl+c 中断]", "[queued — ctrl+c interrupts]"), Tone::Muted);
                 } else {
                     self.send_prompt(serve);
                 }
@@ -7452,11 +7668,11 @@ impl App {
                 self.editlast_armed = false;
                 let id = serve.command("editlast", vec![]);
                 self.pending.push((id, Pending::EditLast));
-                self.push("⟲ 打断并回滚上一句中 …", Tone::Muted);
+                self.push(t("⟲ 打断并回滚上一句中 …", "⟲ Interrupting and rewinding to before your last prompt …"), Tone::Muted);
             } else {
                 self.editlast_armed = true;
                 self.push(
-                    "⚠ editlast：将打断当前回合并把对话与代码回滚到上一句之前，原文载入输入框 · 再按一次执行 · esc 取消"
+                    t("⚠ editlast：将打断当前回合并把对话与代码回滚到上一句之前，原文载入输入框 · 再按一次执行 · esc 取消", "⚠ editlast: interrupts the current turn and rewinds the conversation and the code to before your last prompt, which goes back into the input box · press again to do it · esc cancels")
                         .to_string(),
                     Tone::Warning,
                 );
@@ -7473,14 +7689,14 @@ impl App {
             self.goal_text = None;
             if !self.local_queue.is_empty() {
                 self.push(
-                    format!(
-                        "排队保留 {} 条（中断后自动继续）· /queue clear 全清",
+                    tr!(
+                        "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
                         self.local_queue.len()
                     ),
                     Tone::Muted,
                 );
             }
-            self.push("[interrupt requested]", Tone::Warning);
+            self.push(t("[已请求中断]", "[interrupt requested]"), Tone::Warning);
             return;
         }
         // the picker grabs navigation keys while it is open
@@ -7589,7 +7805,7 @@ impl App {
                                     ("name", Value::String(name.clone())),
                                 ],
                             );
-                            self.push(format!("✓ 会话已重命名：{name}"), Tone::Success);
+                            self.push(tr!("✓ 会话已重命名：{name}" | "✓ Session renamed: {name}"), Tone::Success);
                         }
                         return;
                     }
@@ -7747,7 +7963,7 @@ impl App {
             let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
             serve.command("supplement", vec![("text", Value::String(text))]);
             self.push(
-                format!("➕ 已并入当前回合（下一轮请求可见）：{head}"),
+                tr!("➕ 已并入当前回合（下一轮请求可见）：{head}" | "➕ Added to the current turn (visible to the next request): {head}"),
                 Tone::Success,
             );
             return;
@@ -7790,7 +8006,7 @@ impl App {
                 serve.command("supplement", vec![("text", Value::String(text.clone()))]);
                 let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
                 self.push(
-                    format!("➕ auto append 已并入当前回合：{head}"),
+                    tr!("➕ auto append 已并入当前回合：{head}" | "➕ auto append added it to the current turn: {head}"),
                     Tone::Success,
                 );
             }
@@ -7807,8 +8023,8 @@ impl App {
                 self.restore_draft(draft);
                 let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
                 self.push(
-                    format!(
-                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}",
+                    tr!(
+                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
                         self.local_queue.len()
                     ),
                     Tone::Muted,
@@ -8071,11 +8287,11 @@ impl App {
     /// one line each, the current one marked.
     fn open_mode_picker(&mut self) {
         let modes: [(&str, &str, &str); 5] = [
-            ("plan", "💡 只出计划", "只研究、写计划，不改文件也不跑命令"),
-            ("confirm", "✋ 每步确认", "改文件、跑命令前都先问"),
-            ("ask", "🛡 风险确认（默认）", "项目内的改动直接做，高风险操作先问"),
-            ("auto", "⚠ 完全放行", "不再确认，全部直接执行"),
-            ("readonly", "🚫 只读", "只看不改，写入和命令都拒绝"),
+            ("plan", t("💡 只出计划", "💡 Plan only"), t("只研究、写计划，不改文件也不跑命令", "Research and write a plan; no file changes, no commands")),
+            ("confirm", t("✋ 每步确认", "✋ Confirm each step"), t("改文件、跑命令前都先问", "Asks before changing files and running commands")),
+            ("ask", t("🛡 风险确认（默认）", "🛡 Confirm risks (default)"), t("项目内的改动直接做，高风险操作先问", "Changes inside the project go through, risky operations ask first")),
+            ("auto", t("⚠ 完全放行", "⚠ Full access"), t("不再确认，全部直接执行", "No more confirmations, everything runs")),
+            ("readonly", t("🚫 只读", "🚫 Read-only"), t("只看不改，写入和命令都拒绝", "Look, don't touch: writes and commands are refused")),
         ];
         let items = modes
             .into_iter()
@@ -8131,7 +8347,7 @@ impl App {
             _ => (text.clone(), false),
         };
         if led && bare.is_empty() && images.is_empty() {
-            self.toast("请写下你的回答，或直接选一个选项");
+            self.toast(t("请写下你的回答，或直接选一个选项", "Type your answer, or pick an option"));
             return;
         }
         let text = if led { bare } else { text };
@@ -8168,8 +8384,9 @@ impl App {
     }
 
     fn frame(&mut self, v: Value, serve: &mut Serve) {
-        let t = v.get("type").and_then(Value::as_str).unwrap_or("");
-        match t {
+        // not `t`: that is the interface-language function
+        let frame_type = v.get("type").and_then(Value::as_str).unwrap_or("");
+        match frame_type {
             "hello" => {
                 self.keys = Keymap::from_json(v.get("keys"));
                 if self.vim_override.is_none() {
@@ -8183,6 +8400,14 @@ impl App {
                     crate::termbg::detected(),
                 );
                 self.mouse = v["mouse"].as_bool().unwrap_or(true);
+                // the interface language: the setting, unless --language pinned this run
+                if !self.language_pinned
+                    && let Some(language) =
+                        v["language"].as_str().and_then(crate::lang::parse_language)
+                {
+                    self.language = language;
+                    crate::lang::set(language.resolve());
+                }
                 self.statusline = v["statusline"].as_str().map(|t| t.to_string());
                 self.mouse_capture = Some(self.mouse);
                 self.model = v["model"].as_str().unwrap_or("?").into();
@@ -8210,12 +8435,12 @@ impl App {
                 self.context_window = v["contextWindow"].as_u64().unwrap_or(0);
                 let n = v["tools"].as_array().map_or(0, |a| a.len());
                 self.push(
-                    format!("tango serve · session {} · {n} tools · /help · esc/ctrl+c interrupt · /exit quits", self.session),
+                    tr!("tango serve · 会话 {} · {n} 个工具 · /help · esc/ctrl+c 中断 · /exit 退出" | "tango serve · session {} · {n} tools · /help · esc/ctrl+c interrupt · /exit quits", self.session),
                     Tone::Muted,
                 );
                 if let Some(prev) = self.nav_back.last() {
                     let short = short_session(prev).to_string();
-                    self.push(format!("← /back 返回会话 {short}"), Tone::Muted);
+                    self.push(tr!("← /back 返回会话 {short}" | "← /back returns to session {short}"), Tone::Muted);
                 }
                 // `tango -r` with no id: pick the session first (Esc in the picker leaves
                 // you in the new session that just opened)
@@ -8262,8 +8487,8 @@ impl App {
                 self.last_output = Some(std::time::Instant::now());
                 let id = v["callId"].as_str().unwrap_or_default();
                 let detail: String = v["detail"].as_str().unwrap_or("").chars().take(80).collect();
-                let text = format!(
-                    "⚙ task {} · 第{}步 {} {}",
+                let text = tr!(
+                    "⚙ task {} · 第{}步 {} {}" | "⚙ task {} · step {} {} {}",
                     v["agent"].as_str().unwrap_or("?"),
                     v["step"].as_u64().unwrap_or(0),
                     v["tool"].as_str().unwrap_or("?"),
@@ -8295,7 +8520,7 @@ impl App {
                     self.ask_trust(&root, &strs("keys"), &strs("files"));
                 } else {
                     self.push(
-                        format!("项目 {root} 的配置待信任 · /trust 处理"),
+                        tr!("项目 {root} 的配置待信任 · /trust 处理" | "The config of {root} is waiting to be trusted · /trust"),
                         Tone::Muted,
                     );
                 }
@@ -8337,9 +8562,9 @@ impl App {
                 let note = if ok {
                     ""
                 } else if interrupted {
-                    " · 已中断"
+                    t(" · 已中断", " · interrupted")
                 } else {
-                    " · 出错 · 双击查看"
+                    t(" · 出错 · 双击查看", " · failed · double-click to view")
                 };
                 let text = format!("⚙ {name} {summary} · {ms}ms{note}");
                 // freeze the RUNNING line into its summary in place: one line per call,
@@ -8432,7 +8657,7 @@ impl App {
                         let first = last.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                         let head = first.trim();
                         if !head.is_empty() {
-                            self.push(format!("✓ 本轮：{head}"), Tone::Muted);
+                            self.push(tr!("✓ 本轮：{head}" | "✓ This turn: {head}"), Tone::Muted);
                         }
                     }
                     for line in &mut self.lines {
@@ -8593,8 +8818,8 @@ impl App {
                                             let name = s["name"].as_str().unwrap_or("");
                                             Some(PickItem {
                                                 group: String::new(),
-                                                note: format!(
-                                                    "{} · {} 条 · {}",
+                                                note: tr!(
+                                                    "{} · {} 条 · {}" | "{} · {} items · {}",
                                                     if name.is_empty() { cwd_base } else { name },
                                                     s["messages"].as_u64().unwrap_or(0),
                                                     date
@@ -8609,7 +8834,7 @@ impl App {
                                 })
                                 .unwrap_or_default();
                             if items.is_empty() {
-                                self.push("no sessions yet", Tone::Muted);
+                                self.push(t("还没有会话", "no sessions yet"), Tone::Muted);
                             } else {
                                 let kind = self.session_pick.take().unwrap_or(PickerKind::Session);
                                 // the current session is never a handoff/takeover partner
@@ -8619,7 +8844,7 @@ impl App {
                                     items.into_iter().filter(|i| !i.current).collect()
                                 };
                                 if items.is_empty() {
-                                    self.push("no other sessions", Tone::Muted);
+                                    self.push(t("没有其他会话", "no other sessions"), Tone::Muted);
                                 } else {
                                     let mut picker = Picker::new(kind, items);
                                     picker.cwd = self
@@ -8676,7 +8901,7 @@ impl App {
                                 }
                                 None => {
                                     self.push(
-                                        "没在时间轴上找到这条消息（可能已被回滚）",
+                                        t("没在时间轴上找到这条消息（可能已被回滚）", "That message is not on the timeline (it may have been rewound past)"),
                                         Tone::Error,
                                     );
                                 }
@@ -8687,16 +8912,16 @@ impl App {
                                 self.input = prompt.chars().collect();
                                 self.cursor = self.input.len();
                                 self.push(
-                                    "✎ 原句已载入输入框，修改后回车重发（该回合已回滚）",
+                                    t("✎ 原句已载入输入框，修改后回车重发（该回合已回滚）", "✎ Your original prompt is back in the input box; edit it and press Enter to resend (that turn was rewound)"),
                                     Tone::Success,
                                 );
                             } else {
-                                self.push("editlast: 没有可编辑的回合", Tone::Muted);
+                                self.push(t("editlast: 没有可编辑的回合", "editlast: there is no turn to edit"), Tone::Muted);
                             }
                         }
                         (Pending::ResumeResolve, true) => {
                             if let Some(full) = d["id"].as_str() {
-                                self.push(format!("↻ resuming session {full} …"), Tone::Muted);
+                                self.push(tr!("↻ 恢复会话 {full} …" | "↻ resuming session {full} …"), Tone::Muted);
                                 self.switch_session(Some(full.to_string()));
                             }
                         }
@@ -8710,7 +8935,7 @@ impl App {
                                     .take(40)
                                     .collect();
                                 let v = crate::viewer::Viewer::read_only(
-                                    format!("会话预览 · {head}"),
+                                    tr!("会话预览 · {head}" | "Session preview · {head}"),
                                     preview.to_string(),
                                 );
                                 self.request_viewer(v);
@@ -8722,7 +8947,7 @@ impl App {
                             self.remember_effort();
                             self.efforts = Self::string_array(&d["efforts"]);
                             self.push(
-                                format!("model → {} (saved as default)", self.model),
+                                tr!("模型 → {}（已存为默认）" | "model → {} (saved as default)", self.model),
                                 Tone::Muted,
                             );
                             if let Some(w) = d["warning"].as_str() {
@@ -8733,9 +8958,9 @@ impl App {
                                 let choices = self.efforts.join(" · ");
                                 self.push(
                                     if self.efforts.is_empty() {
-                                        format!("推理力度 {old} 对 {} 不适用，已关闭 · 这个模型没有可选档位", self.model)
+                                        tr!("推理力度 {old} 对 {} 不适用，已关闭 · 这个模型没有可选档位" | "Reasoning effort {old} does not apply to {} and was turned off · this model has no levels to choose", self.model)
                                     } else {
-                                        format!("推理力度 {old} 对 {} 不适用，已关闭 · 可选 {choices} · off", self.model)
+                                        tr!("推理力度 {old} 对 {} 不适用，已关闭 · 可选 {choices} · off" | "Reasoning effort {old} does not apply to {} and was turned off · choose from {choices} · off", self.model)
                                     },
                                     Tone::Warning,
                                 );
@@ -8743,11 +8968,11 @@ impl App {
                         }
                         (Pending::Mode, true) => {
                             self.mode = d["mode"].as_str().unwrap_or("?").into();
-                            self.push(format!("mode → {}", self.mode), Tone::Muted);
+                            self.push(tr!("模式 → {}" | "mode → {}", self.mode), Tone::Muted);
                         }
                         (Pending::Compact, true) => self.push(
-                            format!(
-                                "compact: {} · context {} messages",
+                            tr!(
+                                "压缩：{} · 上下文 {} 条消息" | "compact: {} · context {} messages",
                                 d["compacted"].as_bool().unwrap_or(false),
                                 d["contextMessages"].as_u64().unwrap_or(0)
                             ),
@@ -8767,13 +8992,13 @@ impl App {
                                 t["cacheRead"].as_u64().unwrap_or(0),
                             );
                             let cache_note = if tin + tcache > 0 {
-                                format!(" · 缓存命中 {}%", tcache * 100 / (tin + tcache))
+                                tr!(" · 缓存命中 {}%" | " · cache hit {}%", tcache * 100 / (tin + tcache))
                             } else {
                                 String::new()
                             };
                             self.push(
-                                format!(
-                                    "session {} · {} · {} · {} msgs · ${:.4} · tokens 入{} 出{}{cache_note} · {}",
+                                tr!(
+                                    "session {} · {} · {} · {} msgs · ${:.4} · tokens 入{} 出{}{cache_note} · {}" | "session {} · {} · {} · {} msgs · ${:.4} · tokens in {} out {}{cache_note} · {}",
                                     d["sessionId"].as_str().unwrap_or("?"),
                                     d["model"].as_str().unwrap_or("?"),
                                     d["mode"].as_str().unwrap_or("?"),
@@ -8791,15 +9016,15 @@ impl App {
                         }
                         (Pending::Skill, true) => {
                             if let Some(f) = d["draft"].as_str() {
-                                self.push(format!("draft → {f}"), Tone::Muted);
+                                self.push(tr!("草稿 → {f}" | "draft → {f}"), Tone::Muted);
                                 self.push(
-                                    "edit its description + steps, then: /skill finish <file>",
+                                    t("编辑它的描述和步骤，然后：/skill finish <file>", "edit its description + steps, then: /skill finish <file>"),
                                     Tone::Muted,
                                 );
                             } else if let Some(f) = d["skill"].as_str() {
-                                self.push(format!("skill → {f}"), Tone::Success);
+                                self.push(tr!("技能 → {f}" | "skill → {f}"), Tone::Success);
                             } else if let Some(list) = d["drafts"].as_array() {
-                                self.push("usage: /skill finish <draft file>", Tone::Muted);
+                                self.push(t("用法：/skill finish <draft file>", "usage: /skill finish <draft file>"), Tone::Muted);
                                 for f in list.iter().filter_map(|x| x.as_str()) {
                                     self.push(format!("  {f}"), Tone::Muted);
                                 }
@@ -8807,15 +9032,15 @@ impl App {
                         }
                         (Pending::Diff, true) => {
                             let title = if d["isError"].as_bool().unwrap_or(false) {
-                                "diff 错误"
+                                t("diff 错误", "diff error")
                             } else if d["staged"].as_bool().unwrap_or(false) {
-                                "暂存 diff"
+                                t("暂存 diff", "Staged diff")
                             } else {
-                                "工作区 diff"
+                                t("工作区 diff", "Working-tree diff")
                             };
                             self.viewer = Some(Viewer::read_only(
                                 title,
-                                d["diff"].as_str().unwrap_or("clean — nothing changed"),
+                                d["diff"].as_str().unwrap_or(t("干净 — 没有改动", "clean — nothing changed")),
                             ));
                         }
                         (Pending::Btw, true) => {
@@ -8857,9 +9082,9 @@ impl App {
                                                 group: String::new(),
                                                 label: format!("#{i} · {ts} · {first}"),
                                                 note: if snap {
-                                                    "✓ 代码快照".into()
+                                                    t("✓ 代码快照", "✓ Code snapshot").into()
                                                 } else {
-                                                    "无代码快照（仅对话）".into()
+                                                    t("无代码快照（仅对话）", "No code snapshot (conversation only)").into()
                                                 },
                                                 warn: false,
                                                 current: false,
@@ -8913,16 +9138,16 @@ impl App {
                                 format!("（{}）", deleted_names.join(", "))
                             };
                             self.push(
-                                format!(
-                                    "⟲ {what} 完成 · 代码{} · 删除遗留 {deleted} 个文件{names} · 保留用户文件 {kept} 个{kept_note}",
-                                    if restored { "已恢复" } else { "未变（无快照）" }
+                                tr!(
+                                    "⟲ {what} 完成 · 代码{} · 删除遗留 {deleted} 个文件{names} · 保留用户文件 {kept} 个{kept_note}" | "⟲ {what} done · code {} · {deleted} leftover file(s) deleted{names} · {kept} of your file(s) kept{kept_note}",
+                                    if restored { t("已恢复", "restored") } else { t("未变（无快照）", "unchanged (no snapshot)") }
                                 ),
                                 Tone::Muted,
                             );
                         }
                         (Pending::Fork, true) => {
                             if let Some(id) = d["sessionId"].as_str() {
-                                self.push(format!("⑂ fork → {id} …"), Tone::Success);
+                                self.push(tr!("⑂ 分叉 → {id} …" | "⑂ fork → {id} …"), Tone::Success);
                                 self.switch_session(Some(id.to_string()));
                             }
                         }
@@ -8931,9 +9156,9 @@ impl App {
                             let live = d["targetLive"]["pid"].as_u64().is_some();
                             self.push(
                                 if live {
-                                    format!("✉ 消息已发给会话 {to}")
+                                    tr!("✉ 消息已发给会话 {to}" | "✉ Message sent to session {to}")
                                 } else {
-                                    format!("✉ 消息已排队给会话 {to}（未在运行 · 它下次打开时收到）")
+                                    tr!("✉ 消息已排队给会话 {to}（未在运行 · 它下次打开时收到）" | "✉ Message queued for session {to} (it is not running · it gets it the next time it opens)")
                                 },
                                 Tone::Success,
                             );
@@ -8947,24 +9172,24 @@ impl App {
                                 .collect();
                             let q = d["queueId"].as_str().unwrap_or("?");
                             self.push(
-                                format!("⇢ 交接摘要已发给会话 {target} · 它下次运行时并入上下文（7 天内）"),
+                                tr!("⇢ 交接摘要已发给会话 {target} · 它下次运行时并入上下文（7 天内）" | "⇢ Handoff brief sent to session {target} · it joins that context the next time it runs (within 7 days)"),
                                 Tone::Success,
                             );
                             if let Some(pid) = d["targetLive"]["pid"].as_u64() {
                                 self.push(
-                                    format!("  ⚠ 会话 {target} 正在另一个窗口打开（pid {pid}）· 在那边发下一条消息前并入"),
+                                    tr!("  ⚠ 会话 {target} 正在另一个窗口打开（pid {pid}）· 在那边发下一条消息前并入" | "  ⚠ Session {target} is open in another window (pid {pid}) · it joins before the next message is sent there"),
                                     Tone::Warning,
                                 );
                             }
                             self.push(
-                                format!("  撤回：/handoff cancel {q} · 查看：/handoff list"),
+                                tr!("  撤回：/handoff cancel {q} · 查看：/handoff list" | "  Withdraw: /handoff cancel {q} · list: /handoff list"),
                                 Tone::Muted,
                             );
                         }
                         (Pending::HandoffList, true) => {
                             let list = d["handoffs"].as_array().cloned().unwrap_or_default();
                             if list.is_empty() {
-                                self.push("没有排队中的交接摘要", Tone::Muted);
+                                self.push(t("没有排队中的交接摘要", "No handoff briefs are waiting"), Tone::Muted);
                             }
                             for h in &list {
                                 let short = |k: &str| -> String {
@@ -8977,7 +9202,7 @@ impl App {
                                     .take(16)
                                     .collect();
                                 let tag = if h["expired"].as_bool().unwrap_or(false) {
-                                    " · 已过期（打开时丢弃）"
+                                    t(" · 已过期（打开时丢弃）", " · expired (dropped when opened)")
                                 } else {
                                     ""
                                 };
@@ -9005,7 +9230,7 @@ impl App {
                                 }
                             }
                             if !list.is_empty() {
-                                self.push("  撤回：/handoff cancel <queue id>", Tone::Muted);
+                                self.push(t("  撤回：/handoff cancel <queue id>", "  Withdraw: /handoff cancel <queue id>"), Tone::Muted);
                             }
                         }
                         (Pending::HandoffCancel, true) => {
@@ -9016,8 +9241,8 @@ impl App {
                                 .take(8)
                                 .collect();
                             self.push(
-                                format!(
-                                    "✕ 已撤回交接摘要 {}（目标会话 {target}）",
+                                tr!(
+                                    "✕ 已撤回交接摘要 {}（目标会话 {target}）" | "✕ Handoff brief {} withdrawn (target session {target})",
                                     d["queueId"].as_str().unwrap_or("?")
                                 ),
                                 Tone::Success,
@@ -9026,10 +9251,10 @@ impl App {
                         (Pending::Takeover, true) => {
                             let from: String =
                                 short_session(d["from"].as_str().unwrap_or("?")).to_string();
-                            self.push(format!("⇠ 已接管会话 {from} · 摘要："), Tone::Success);
+                            self.push(tr!("⇠ 已接管会话 {from} · 摘要：" | "⇠ Took over session {from} · brief:"), Tone::Success);
                             if let Some(pid) = d["sourceLive"]["pid"].as_u64() {
                                 self.push(
-                                    format!("  ⚠ 会话 {from} 仍在另一个窗口打开（pid {pid}）· 摘要只是此刻的快照，那边的后续进展不会同步"),
+                                    tr!("  ⚠ 会话 {from} 仍在另一个窗口打开（pid {pid}）· 摘要只是此刻的快照，那边的后续进展不会同步" | "  ⚠ Session {from} is still open in another window (pid {pid}) · the brief is a snapshot of now; what happens there afterwards is not synced"),
                                     Tone::Warning,
                                 );
                             }
@@ -9038,7 +9263,7 @@ impl App {
                         }
                         (Pending::Branch, true) => {
                             self.push(
-                                "⑂ 已就地分叉 · 被放弃的未来保留在日志里，/redo 可找回",
+                                t("⑂ 已就地分叉 · 被放弃的未来保留在日志里，/redo 可找回", "⑂ Forked in place · the abandoned future stays in the log; /redo brings it back"),
                                 Tone::Success,
                             );
                         }
@@ -9063,11 +9288,11 @@ impl App {
                                     } else {
                                         format!("{name} · {id}")
                                     };
-                                    let current = if depth == 0 { "（根）" } else { "" };
+                                    let current = if depth == 0 { t("（根）", "(root)") } else { "" };
                                     text.push_str(&format!("{indent}{title}{current}\n"));
                                 }
                             }
-                            self.viewer = Some(Viewer::read_only("会话分叉树", text));
+                            self.viewer = Some(Viewer::read_only(t("会话分叉树", "Session fork tree"), text));
                         }
                         (Pending::Find, true) => {
                             // the full id when serve handshook; `session` alone in old tests
@@ -9097,9 +9322,9 @@ impl App {
                                                 .chars()
                                                 .take(60)
                                                 .collect();
-                                            let tag = if orphaned { "⟲被放弃 " } else { "" };
+                                            let tag = if orphaned { t("⟲被放弃 ", "⟲abandoned ") } else { "" };
                                             let which =
-                                                if is_current { "本会话" } else { "他会话" };
+                                                if is_current { t("本会话", "this session") } else { t("他会话", "other session") };
                                             Some(PickItem {
                                                 group: String::new(),
                                                 label: format!("[{which}] {tag}{first}"),
@@ -9116,7 +9341,7 @@ impl App {
                                 })
                                 .unwrap_or_default();
                             if items.is_empty() {
-                                self.push("find: 无命中", Tone::Muted);
+                                self.push(t("find: 无命中", "find: no hits"), Tone::Muted);
                             } else {
                                 self.picker = Some(Picker::new(PickerKind::Find, items));
                             }
@@ -9124,17 +9349,17 @@ impl App {
                         (Pending::Export, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
                             let format = d["format"].as_str().unwrap_or("md");
-                            self.push(format!("已导出 {format} → {path}"), Tone::Success);
+                            self.push(tr!("已导出 {format} → {path}" | "Exported {format} → {path}"), Tone::Success);
                         }
                         (Pending::Transcript, true) => {
                             let text = d["text"].as_str().unwrap_or("").to_string();
                             self.viewer =
-                                Some(Viewer::read_only("完整 transcript · ⟲=被放弃的未来", text));
+                                Some(Viewer::read_only(t("完整 transcript · ⟲=被放弃的未来", "Full transcript · ⟲ = an abandoned future"), text));
                         }
                         (Pending::Rename, true) => {
                             let name = d["name"].as_str().unwrap_or("").to_string();
                             self.session = name;
-                            self.push("会话已重命名", Tone::Success);
+                            self.push(t("会话已重命名", "Session renamed"), Tone::Success);
                         }
                         (Pending::Recap, true) => {
                             self.btw_id = None;
@@ -9180,27 +9405,27 @@ impl App {
                                 total,
                                 window,
                                 if pct >= 80 {
-                                    "⚠ 已超 80%，建议 /compact"
+                                    t("⚠ 已超 80%，建议 /compact", "⚠ Over 80%; /compact is advised")
                                 } else if pct >= 60 {
-                                    "⚠ 已超 60%"
+                                    t("⚠ 已超 60%", "⚠ Over 60%")
                                 } else {
                                     ""
                                 }
                             );
-                            self.viewer = Some(Viewer::read_only("上下文构成", text));
+                            self.viewer = Some(Viewer::read_only(t("上下文构成", "What the context holds"), text));
                         }
                         (Pending::Usage, true) => {
                             let tt = &d["totalTokens"];
-                            let mut text = format!(
-                                "总花费 ${:.4} · tokens 入 {} · 出 {}\n\n按模型：\n",
+                            let mut text = tr!(
+                                "总花费 ${:.4} · tokens 入 {} · 出 {}\n\n按模型：\n" | "Total cost ${:.4} · tokens in {} · out {}\n\nBy model:\n",
                                 d["totalCostUsd"].as_f64().unwrap_or(0.0),
                                 tt["input"].as_u64().unwrap_or(0),
                                 tt["output"].as_u64().unwrap_or(0),
                             );
                             if let Some(models) = d["byModel"].as_array() {
                                 for m in models {
-                                    text.push_str(&format!(
-                                        "  {:<24} 请求 {:>4} · 输入 {:>7} · 输出 {:>6} · ${:.4}\n",
+                                    text.push_str(&tr!(
+                                        "  {:<24} 请求 {:>4} · 输入 {:>7} · 输出 {:>6} · ${:.4}\n" | "  {:<24} requests {:>4} · input {:>7} · output {:>6} · ${:.4}\n",
                                         m["model"].as_str().unwrap_or("?"),
                                         m["requests"].as_u64().unwrap_or(0),
                                         m["input"].as_u64().unwrap_or(0),
@@ -9209,12 +9434,12 @@ impl App {
                                     ));
                                 }
                             }
-                            text.push_str("\n按会话：\n");
+                            text.push_str(t("\n按会话：\n", "\nBy session:\n"));
                             if let Some(sessions) = d["bySession"].as_array() {
                                 for x in sessions {
                                     let name = x["name"].as_str().unwrap_or("");
-                                    text.push_str(&format!(
-                                        "  {} {} · 消息 {:>4} · ${:.4}\n",
+                                    text.push_str(&tr!(
+                                        "  {} {} · 消息 {:>4} · ${:.4}\n" | "  {} {} · messages {:>4} · ${:.4}\n",
                                         x["id"]
                                             .as_str()
                                             .unwrap_or("?")
@@ -9227,21 +9452,21 @@ impl App {
                                     ));
                                 }
                             }
-                            self.viewer = Some(Viewer::read_only("使用统计", text));
+                            self.viewer = Some(Viewer::read_only(t("使用统计", "Usage"), text));
                         }
                         (Pending::Insights, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
-                            self.push(format!("insights → {path}"), Tone::Success);
+                            self.push(tr!("报告 → {path}" | "insights → {path}"), Tone::Success);
                         }
                         (Pending::AutocompactShow, true) => {
                             let v = d["autocompact"].as_f64().unwrap_or(0.75);
                             let desc = if v <= 0.0 {
-                                "已关闭".to_string()
+                                t("已关闭", "Off").to_string()
                             } else {
-                                format!("上下文达窗口 {:.0}% 时触发", v * 100.0)
+                                tr!("上下文达窗口 {:.0}% 时触发" | "Triggers when the context reaches {:.0}% of the window", v * 100.0)
                             };
                             self.push(
-                                format!("自动压缩：{desc} · /autocompact <N%|0.N|off>"),
+                                tr!("自动压缩：{desc} · /autocompact <N%|0.N|off>" | "Autocompact: {desc} · /autocompact <N%|0.N|off>"),
                                 Tone::Muted,
                             );
                         }
@@ -9249,26 +9474,26 @@ impl App {
                             let v = d["autocompact"].as_f64().unwrap_or(0.0);
                             if v > 0.0 {
                                 self.push(
-                                    format!("自动压缩阈值 → {:.0}%", v * 100.0),
+                                    tr!("自动压缩阈值 → {:.0}%" | "Autocompact threshold → {:.0}%", v * 100.0),
                                     Tone::Success,
                                 );
                             } else {
-                                self.push("自动压缩已关闭", Tone::Muted);
+                                self.push(t("自动压缩已关闭", "Autocompact is off"), Tone::Muted);
                             }
                         }
                         (Pending::Statusline, true) => {
                             if let Some(t) = d["template"].as_str() {
                                 self.statusline = Some(t.to_string());
-                                self.push(format!("状态栏模板已保存并应用"), Tone::Success);
+                                self.push(tr!("状态栏模板已保存并应用" | "Status-bar template saved and applied"), Tone::Success);
                             } else {
                                 self.statusline = None;
-                                self.push("状态栏已恢复默认", Tone::Muted);
+                                self.push(t("状态栏已恢复默认", "Status bar back to its default"), Tone::Muted);
                             }
                         }
                         (Pending::PresetSave, true) => {
                             self.push(
-                                format!(
-                                    "模板已保存（输入框已清空）· /preset {} 可取回",
+                                tr!(
+                                    "模板已保存（输入框已清空）· /preset {} 可取回" | "Template saved (the input box was cleared) · /preset {} brings it back",
                                     d["name"].as_str().unwrap_or("")
                                 ),
                                 Tone::Success,
@@ -9297,7 +9522,7 @@ impl App {
                                 .unwrap_or_default();
                             if items.is_empty() {
                                 self.push(
-                                    "暂无模板 · /preset save <name> 保存当前输入",
+                                    t("暂无模板 · /preset save <name> 保存当前输入", "No templates yet · /preset save <name> saves what is in the input box"),
                                     Tone::Muted,
                                 );
                             } else {
@@ -9309,7 +9534,7 @@ impl App {
                                 self.input = text.chars().collect();
                                 self.cursor = self.input.len();
                                 self.push(
-                                    "模板已填入（未发送）· 检查后 ctrl+s 发送",
+                                    t("模板已填入（未发送）· 检查后 ctrl+s 发送", "Template filled in (not sent) · check it, then ctrl+s to send"),
                                     Tone::Success,
                                 );
                             }
@@ -9334,7 +9559,7 @@ impl App {
                                 .unwrap_or_default();
                             if items.is_empty() {
                                 self.push(
-                                    "暂无允许规则 · /permissions add tool:diff|path:src|bash:git status",
+                                    t("暂无允许规则 · /permissions add tool:diff|path:src|bash:git status", "No allow rules yet · /permissions add tool:diff|path:src|bash:git status"),
                                     Tone::Muted,
                                 );
                             } else {
@@ -9343,8 +9568,8 @@ impl App {
                         }
                         (Pending::PermissionsAdd, true) => {
                             self.push(
-                                format!(
-                                    "规则已添加并生效（共 {} 条）→ {}",
+                                tr!(
+                                    "规则已添加并生效（共 {} 条）→ {}" | "Rule added and in effect ({} in all) → {}",
                                     d["allow"].as_array().map(|a| a.len()).unwrap_or(0),
                                     d["path"].as_str().unwrap_or("config.json")
                                 ),
@@ -9359,13 +9584,13 @@ impl App {
                                 .as_array()
                                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                                 .unwrap_or_default();
-                            let mut text = format!("已导入 {} 条允许规则", imported.len());
+                            let mut text = tr!("已导入 {} 条允许规则" | "Imported {} allow rules", imported.len());
                             for r in &imported {
                                 text.push_str(&format!("\n  + {r}"));
                             }
                             let skipped = d["skipped"].as_array().cloned().unwrap_or_default();
                             if !skipped.is_empty() {
-                                text.push_str(&format!("\n未能转换 {} 条：", skipped.len()));
+                                text.push_str(&tr!("\n未能转换 {} 条：" | "\nCould not convert {}:", skipped.len()));
                                 for s in &skipped {
                                     text.push_str(&format!(
                                         "\n  - {} （{}）",
@@ -9382,7 +9607,7 @@ impl App {
                             self.push(text, tone);
                         }
                         (Pending::PermissionsRemove, true) => {
-                            self.push("规则已移除", Tone::Muted);
+                            self.push(t("规则已移除", "Rule removed"), Tone::Muted);
                         }
                         (Pending::Trust, true) => {
                             let yes = d["trusted"].as_bool().unwrap_or(false);
@@ -9391,9 +9616,9 @@ impl App {
                                 format!(
                                     "{} {root}",
                                     if yes {
-                                        "✓ 已信任"
+                                        t("✓ 已信任", "✓ Trusted")
                                     } else {
-                                        "✗ 不信任"
+                                        t("✗ 不信任", "✗ Not trusted")
                                     }
                                 ),
                                 Tone::Success,
@@ -9401,7 +9626,7 @@ impl App {
                             if d["reload"].as_bool().unwrap_or(false) {
                                 // hooks / MCP / rules are wired at startup: respawn serve, same session
                                 if self.busy || self.session_full.is_empty() {
-                                    self.push("回合结束后 /restart 生效", Tone::Muted);
+                                    self.push(t("回合结束后 /restart 生效", "Takes effect on /restart, after the turn ends"), Tone::Muted);
                                 } else {
                                     self.restart =
                                         Some((self.session_full.clone(), self.mode.clone()));
@@ -9410,7 +9635,7 @@ impl App {
                             }
                         }
                         (Pending::TrustStatus, true) => {
-                            self.push(d["line"].as_str().unwrap_or("配置：?"), Tone::Muted);
+                            self.push(d["line"].as_str().unwrap_or(t("配置：?", "Config: ?")), Tone::Muted);
                             let gated: Vec<String> = d["gated"]
                                 .as_array()
                                 .map(|a| {
@@ -9420,9 +9645,9 @@ impl App {
                                 })
                                 .unwrap_or_default();
                             match d["root"].as_str() {
-                                None => self.push("当前目录没有项目配置层", Tone::Muted),
+                                None => self.push(t("当前目录没有项目配置层", "This directory has no project config layer"), Tone::Muted),
                                 Some(_) if gated.is_empty() => {
-                                    self.push("项目配置里没有需要信任的项（hooks/permissions/mcpServers/extraDirs）", Tone::Muted)
+                                    self.push(t("项目配置里没有需要信任的项（hooks/permissions/mcpServers/extraDirs）", "The project config has nothing that needs trusting (hooks/permissions/mcpServers/extraDirs)"), Tone::Muted)
                                 }
                                 Some(root) => {
                                     let root = root.to_string();
@@ -9458,9 +9683,9 @@ impl App {
                                 head = format!("{path}\n");
                             }
                             self.viewer = Some(Viewer::read_only(
-                                "配置",
-                                format!(
-                                    "{head}\n合并结果：\n{cfg}\n\n（全局 {path}；项目共享 .tango/config.json 随仓库提交，个人 .tango/config.local.json 不进 git）"
+                                t("配置", "Config"),
+                                tr!(
+                                    "{head}\n合并结果：\n{cfg}\n\n（全局 {path}；项目共享 .tango/config.json 随仓库提交，个人 .tango/config.local.json 不进 git）" | "{head}\nMerged result:\n{cfg}\n\n(global {path}; the shared project .tango/config.json is committed with the repo, the personal .tango/config.local.json stays out of git)"
                                 ),
                             ));
                         }
@@ -9497,16 +9722,16 @@ impl App {
                             let n = d["extraDirs"].as_array().map(|a| a.len()).unwrap_or(0);
                             let path = d["path"].as_str().unwrap_or("config.json");
                             self.push(
-                                format!("额外可写目录已保存（共 {n} 个）→ {path}"),
+                                tr!("额外可写目录已保存（共 {n} 个）→ {path}" | "Extra writable directories saved ({n} in all) → {path}"),
                                 Tone::Success,
                             );
                         }
                         (Pending::Init, true) => {
                             let path = d["path"].as_str().unwrap_or("AGENTS.md");
-                            self.push(format!("已生成 {path} · 编辑补全后自动生效"), Tone::Success);
+                            self.push(tr!("已生成 {path} · 编辑补全后自动生效" | "Wrote {path} · takes effect as you edit it"), Tone::Success);
                         }
                         (Pending::Doctor, true) => {
-                            let mut text = String::from("环境体检：\n\n");
+                            let mut text = t("环境体检：\n\n", "Environment check:\n\n").to_string();
                             if let Some(checks) = d["checks"].as_array() {
                                 for c in checks {
                                     let ok = c["ok"].as_bool().unwrap_or(false);
@@ -9520,7 +9745,7 @@ impl App {
                         }
                         (Pending::DebugZip, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
-                            self.push(format!("诊断包 → {path}（不含密钥）"), Tone::Success);
+                            self.push(tr!("诊断包 → {path}（不含密钥）" | "Diagnostics bundle → {path} (no secrets inside)"), Tone::Success);
                         }
                         (Pending::Plan, true) => {
                             self.plan_mode = d["plan"].as_bool().unwrap_or(false);
@@ -9529,16 +9754,16 @@ impl App {
                                 && m != self.model
                             {
                                 self.model = m.into();
-                                self.push(format!("模型 → {m}"), Tone::Muted);
+                                self.push(tr!("模型 → {m}" | "model → {m}"), Tone::Muted);
                             }
                             if let Some(w) = d["warning"].as_str() {
                                 self.push(w.to_string(), Tone::Error);
                             }
                             self.push(
                                 if self.plan_mode {
-                                    "PLAN 模式开启 · 只读研究，写操作将被拒绝 · /plan 恢复"
+                                    t("PLAN 模式开启 · 只读研究，写操作将被拒绝 · /plan 恢复", "PLAN mode is on · read-only research, writes are refused · /plan to switch back")
                                 } else {
-                                    "PLAN 模式关闭 · 可以执行修改了"
+                                    t("PLAN 模式关闭 · 可以执行修改了", "PLAN mode is off · changes can be made again")
                                 },
                                 if self.plan_mode {
                                     Tone::Badge
@@ -9558,33 +9783,33 @@ impl App {
                             if d.get("model").is_some() {
                                 self.push(
                                     if self.efforts.is_empty() {
-                                        format!("推理力度：{} · 这个模型没有可选档位", self.effort)
+                                        tr!("推理力度：{} · 这个模型没有可选档位" | "Reasoning effort: {} · this model has no levels to choose", self.effort)
                                     } else {
-                                        format!("推理力度：{} · 可选 {choices} · off", self.effort)
+                                        tr!("推理力度：{} · 可选 {choices} · off" | "Reasoning effort: {} · choose from {choices} · off", self.effort)
                                     },
                                     Tone::Muted,
                                 );
                             } else {
-                                self.push(format!("推理力度 → {}", self.effort), Tone::Muted);
+                                self.push(tr!("推理力度 → {}" | "Reasoning effort → {}", self.effort), Tone::Muted);
                             }
                         }
                         (Pending::Memory, true) => {
                             let text = d["text"].as_str().unwrap_or("");
                             let path = d["path"].as_str().unwrap_or("AGENTS.md");
                             let body = if text.trim().is_empty() {
-                                format!(
-                                    "（空）\n\n用 /remember <一句话> 添加，或 ctrl+e 直接编辑 {path}"
+                                tr!(
+                                    "（空）\n\n用 /remember <一句话> 添加，或 ctrl+e 直接编辑 {path}" | "(empty)\n\nAdd with /remember <one sentence>, or edit {path} directly with ctrl+e"
                                 )
                             } else {
                                 text.to_string()
                             };
-                            let mut viewer = Viewer::new(format!("长期记忆 · {path}"), body);
+                            let mut viewer = Viewer::new(tr!("长期记忆 · {path}" | "Long-term memory · {path}"), body);
                             viewer.prompt_state = None;
                             self.viewer = Some(viewer);
                         }
                         (Pending::Remember, true) => {
                             let line = d["remembered"].as_str().unwrap_or("");
-                            self.push(format!("已记住：{line}（全部会话生效）"), Tone::Success);
+                            self.push(tr!("已记住：{line}（全部会话生效）" | "Remembered: {line} (applies to every session)"), Tone::Success);
                         }
                         (Pending::Skills, true) => {
                             let items: Vec<PickItem> = d["skills"]
@@ -9612,7 +9837,7 @@ impl App {
                                 })
                                 .unwrap_or_default();
                             if items.is_empty() {
-                                self.push("暂无技能 · /save-as-skill 从会话蒸馏", Tone::Muted);
+                                self.push(t("暂无技能 · /save-as-skill 从会话蒸馏", "No skills yet · /save-as-skill distils one from this session"), Tone::Muted);
                             } else {
                                 self.picker = Some(Picker::new(PickerKind::Skills, items));
                             }
@@ -9622,13 +9847,13 @@ impl App {
                                 self.goal_text = Some(g.to_string());
                                 let max = d["maxRounds"].as_u64().unwrap_or(5);
                                 self.push(
-                                    format!("● goal：{g} · 自动继续上限 {max} 轮 · /goal off 停止"),
+                                    tr!("● goal：{g} · 自动继续上限 {max} 轮 · /goal off 停止" | "● goal: {g} · up to {max} automatic continuations · /goal off stops it"),
                                     Tone::Success,
                                 );
                             }
                             _ => {
                                 self.goal_text = None;
-                                self.push("goal 已清除", Tone::Muted);
+                                self.push(t("goal 已清除", "goal cleared"), Tone::Muted);
                             }
                         },
                         (Pending::Loop, true) => {
@@ -9642,11 +9867,11 @@ impl App {
                                     format!("{every}s")
                                 };
                                 self.push(
-                                    format!("● loop 每 {nice}：{p} · /loop off 停"),
+                                    tr!("● loop 每 {nice}：{p} · /loop off 停" | "● loop every {nice}: {p} · /loop off stops it"),
                                     Tone::Success,
                                 );
                             } else {
-                                self.push("loop 已停止", Tone::Muted);
+                                self.push(t("loop 已停止", "loop stopped"), Tone::Muted);
                             }
                         }
                         (Pending::Worktree, true) => {
@@ -9656,8 +9881,8 @@ impl App {
                                     .filter_map(|w| {
                                         Some(PickItem {
                                             group: String::new(),
-                                            label: format!(
-                                                "{} · {} · 脏文件 {}",
+                                            label: tr!(
+                                                "{} · {} · 脏文件 {}" | "{} · {} · dirty files {}",
                                                 w["name"].as_str()?,
                                                 w["branch"].as_str().unwrap_or("?"),
                                                 w["dirty"].as_i64().unwrap_or(-1)
@@ -9671,7 +9896,7 @@ impl App {
                                     .collect();
                                 if items.is_empty() {
                                     self.push(
-                                        "暂无 worktree · /worktree new <name> 创建",
+                                        t("暂无 worktree · /worktree new <name> 创建", "No worktrees yet · /worktree new <name> creates one"),
                                         Tone::Muted,
                                     );
                                 } else {
@@ -9681,10 +9906,10 @@ impl App {
                                 let ok = d["merged"].as_bool().unwrap_or(false);
                                 self.push(
                                     if ok {
-                                        "已合并回主工作区".to_string()
+                                        t("已合并回主工作区", "Merged back into the main worktree").to_string()
                                     } else {
-                                        format!(
-                                            "合并输出：{}",
+                                        tr!(
+                                            "合并输出：{}" | "Merge output: {}",
                                             d["output"]
                                                 .as_str()
                                                 .unwrap_or("")
@@ -9696,23 +9921,23 @@ impl App {
                                     if ok { Tone::Success } else { Tone::Warning },
                                 );
                             } else if d.get("removed").is_some() {
-                                self.push("worktree 已删除", Tone::Muted);
+                                self.push(t("worktree 已删除", "worktree removed"), Tone::Muted);
                             } else if let Some(p) = d["path"].as_str() {
-                                self.push(format!("worktree 已创建 → {p}"), Tone::Success);
+                                self.push(tr!("worktree 已创建 → {p}" | "worktree created → {p}"), Tone::Success);
                             }
                         }
                         (Pending::Bg, true) => {
                             let t = &d["task"];
                             self.push(
-                                format!(
-                                    "● 后台任务 {} 已启动（worktree 隔离）· /tasks 查看",
+                                tr!(
+                                    "● 后台任务 {} 已启动（worktree 隔离）· /tasks 查看" | "● Background task {} started (in its own worktree) · /tasks to see it",
                                     t["id"].as_str().unwrap_or("?")
                                 ),
                                 Tone::Success,
                             );
                         }
                         (Pending::Tasks, true) => {
-                            let mut text = String::from("后台任务：\n\n");
+                            let mut text = t("后台任务：\n\n", "Background tasks:\n\n").to_string();
                             if let Some(list) = d["tasks"].as_array() {
                                 for t in list {
                                     let status = t["status"].as_str().unwrap_or("?");
@@ -9729,8 +9954,8 @@ impl App {
                                         .take(40)
                                         .collect();
                                     let sess = short_session(t["sessionId"].as_str().unwrap_or(""));
-                                    text.push_str(&format!(
-                                        "  {mark} {} [{}] {} · {}\n      /resume {} 可查看 · /stop {}\n",
+                                    text.push_str(&tr!(
+                                        "  {mark} {} [{}] {} · {}\n      /resume {} 可查看 · /stop {}\n" | "  {mark} {} [{}] {} · {}\n      /resume {} to view it · /stop {}\n",
                                         t["id"].as_str().unwrap_or("?"),
                                         status,
                                         prompt,
@@ -9740,48 +9965,48 @@ impl App {
                                     ));
                                 }
                             }
-                            if text.trim() == "后台任务：" {
-                                text.push_str("  （空）· /bg <描述> 启动一个");
+                            if text.trim() == t("后台任务：", "Background tasks:") {
+                                text.push_str(t("  （空）· /bg <描述> 启动一个", "  (none) · /bg <what to do> starts one"));
                             }
-                            self.viewer = Some(Viewer::read_only("后台任务", text));
+                            self.viewer = Some(Viewer::read_only(t("后台任务", "Background tasks"), text));
                         }
                         (Pending::StopTask, true) => {
-                            self.push("后台任务已停止", Tone::Muted);
+                            self.push(t("后台任务已停止", "Background task stopped"), Tone::Muted);
                         }
                         (Pending::AgentsShow, true) => {
-                            let mut text = String::from("角色模型路由：\n\n");
+                            let mut text = t("角色模型路由：\n\n", "Model per role:\n\n").to_string();
                             let driver = d["driver"].as_str().unwrap_or("?");
                             let get = |k: &str| d["roles"][k].as_str().unwrap_or(driver);
                             for (role, note) in [
-                                ("driver", "主会话（立即生效）"),
-                                ("subagent", "/subagent、/bg 与 task 工具默认"),
-                                ("longContext", "/bg --long 长上下文"),
-                                ("plan", "plan 模式期间切换到它，退出后换回"),
+                                ("driver", t("主会话（立即生效）", "The main session (at once)")),
+                                ("subagent", t("/subagent、/bg 与 task 工具默认", "Default for /subagent, /bg and the task tool")),
+                                ("longContext", t("/bg --long 长上下文", "/bg --long (long context)")),
+                                ("plan", t("plan 模式期间切换到它，退出后换回", "Used while plan mode is on; the previous one comes back after")),
                             ] {
                                 text.push_str(&format!("  {role:<12} {} · {note}\n", get(role)));
                             }
-                            text.push_str("\n/agents <role> <model> 设置\n\n子 agent（模型用 task 工具派活）：\n\n");
+                            text.push_str(t("\n/agents <role> <model> 设置\n\n子 agent（模型用 task 工具派活）：\n\n", "\nSet with /agents <role> <model>\n\nSub-agents (the model delegates to them with the task tool):\n\n"));
                             for a in d["subAgents"].as_array().into_iter().flatten() {
                                 let model = a["model"].as_str().filter(|m| !m.is_empty());
                                 text.push_str(&format!(
                                     "  {:<12} {}{} · {}\n",
                                     a["name"].as_str().unwrap_or("?"),
-                                    if a["readonly"].as_bool() == Some(true) { "只读" } else { "可写" },
+                                    if a["readonly"].as_bool() == Some(true) { t("只读", "read-only") } else { t("可写", "writable") },
                                     model.map(|m| format!(" · {m}")).unwrap_or_default(),
                                     a["description"].as_str().unwrap_or("")
                                 ));
                             }
-                            text.push_str("\nconfig.json 的 subAgents 可自定义");
+                            text.push_str(t("\nconfig.json 的 subAgents 可自定义", "\nconfig.json's subAgents can change them"));
                             self.viewer = Some(Viewer::read_only("agents", text));
                         }
                         (Pending::AgentsSet, true) => {
-                            self.push("角色模型已保存", Tone::Success);
+                            self.push(t("角色模型已保存", "Model per role saved"), Tone::Success);
                         }
                         (Pending::Subtask, true) => {
                             let t = &d["task"];
                             self.push(
-                                format!(
-                                    "⑂ 子代理 {} 已派出（独立 worktree）· 摘要将写回本会话",
+                                tr!(
+                                    "⑂ 子代理 {} 已派出（独立 worktree）· 摘要将写回本会话" | "⑂ Sub-agent {} sent out (in its own worktree) · its summary will be written back here",
                                     t["id"].as_str().unwrap_or("?")
                                 ),
                                 Tone::Subagent,
@@ -9794,14 +10019,14 @@ impl App {
                             let auth = d["auth"].as_str().unwrap_or("none");
                             let id = d["added"].as_str().unwrap_or("?");
                             if auth != "none" {
-                                self.push(format!("已添加 MCP {id} · 还需要：{auth}"), Tone::Warning);
+                                self.push(tr!("已添加 MCP {id} · 还需要：{auth}" | "Added MCP {id} · still needed: {auth}"), Tone::Warning);
                             } else {
-                                self.push(format!("已添加 MCP {id}"), Tone::Success);
+                                self.push(tr!("已添加 MCP {id}" | "Added MCP {id}"), Tone::Success);
                             }
-                            self.push("/restart 后连接并加载工具".to_string(), Tone::Muted);
+                            self.push(t("/restart 后连接并加载工具", "It connects and loads its tools after /restart").to_string(), Tone::Muted);
                         }
                         (Pending::PluginsList, true) => {
-                            let mut text = String::from("本地插件：\n\n");
+                            let mut text = t("本地插件：\n\n", "Local plugins:\n\n").to_string();
                             if let Some(list) = d["plugins"].as_array() {
                                 for p in list {
                                     let enabled = p["enabled"].as_bool().unwrap_or(false);
@@ -9810,19 +10035,40 @@ impl App {
                                         p["name"].as_str().unwrap_or("?"),
                                         p["description"].as_str().unwrap_or(""),
                                         if enabled {
-                                            "启用"
+                                            t("启用", "enabled")
                                         } else {
-                                            "停用（plugin.json enabled:false）"
+                                            t("停用（plugin.json enabled:false）", "disabled (plugin.json enabled:false)")
                                         }
                                     ));
                                 }
                             }
-                            if text.trim() == "本地插件：" {
-                                text.push_str("  （无）· 放 ~/.tango/plugins/<名>/plugin.json");
+                            if text.trim() == t("本地插件：", "Local plugins:") {
+                                text.push_str(t("  （无）· 放 ~/.tango/plugins/<名>/plugin.json", "  (none) · put one at ~/.tango/plugins/<name>/plugin.json"));
                             }
                             self.viewer = Some(Viewer::read_only("plugins", text));
                         }
                         (Pending::History, true) => self.load_history(d),
+                        (Pending::Language, true) => {
+                            self.language = d["language"]
+                                .as_str()
+                                .and_then(crate::lang::parse_language)
+                                .unwrap_or(crate::lang::Language::Auto);
+                            // /language is a wish for this run as much as for the next: --language
+                            // no longer overrides it, and /restart passes it along
+                            self.language_pinned = false;
+                            crate::lang::set(self.language.resolve());
+                            self.push(
+                                match self.language {
+                                    crate::lang::Language::Auto => tr!(
+                                        "界面语言 → auto · 当前 {}" | "Language → auto · now {}",
+                                        if crate::lang::is_zh() { "中文" } else { "English" }
+                                    ),
+                                    crate::lang::Language::Zh => tr!("界面语言 → 中文" | "Language → 中文"),
+                                    crate::lang::Language::En => tr!("界面语言 → English" | "Language → English"),
+                                },
+                                Tone::Muted,
+                            );
+                        }
                         (Pending::Theme, true) => {
                             self.theme = Theme::resolve(
                                 d["theme"].as_str(),
@@ -9830,7 +10076,7 @@ impl App {
                                 crate::termbg::detected(),
                             );
                             self.push(
-                                format!("theme → {}", d["theme"].as_str().unwrap_or("auto")),
+                                tr!("主题 → {}" | "theme → {}", d["theme"].as_str().unwrap_or("auto")),
                                 Tone::Muted,
                             );
                         }
@@ -9843,7 +10089,7 @@ impl App {
                         }
                         (Pending::NvimViewer, true) => {
                             self.nvim_preference = d["nvimViewer"].as_str().unwrap_or("ask").into();
-                            self.push("Neovim 只读偏好已保存", Tone::Muted);
+                            self.push(t("Neovim 只读偏好已保存", "Neovim read-only preference saved"), Tone::Muted);
                         }
                         (Pending::Handoff, false)
                         | (Pending::Takeover, false)
@@ -9859,7 +10105,7 @@ impl App {
                             self.btw_title = None;
                             self.busy = false;
                             self.push(
-                                format!("recap error: {}", v["error"].as_str().unwrap_or("?")),
+                                tr!("摘要出错：{}" | "recap error: {}", v["error"].as_str().unwrap_or("?")),
                                 Tone::Error,
                             );
                         }
@@ -9876,13 +10122,13 @@ impl App {
                                 self.viewer = None; // close the empty side-question dialog
                             }
                             self.push(
-                                format!("btw error: {}", v["error"].as_str().unwrap_or("?")),
+                                tr!("临时提问出错：{}" | "btw error: {}", v["error"].as_str().unwrap_or("?")),
                                 Tone::Error,
                             );
                         }
                         (Pending::ResumeResolve, false) => self.push(
-                            format!(
-                                "resume: {} · 当前会话不变",
+                            tr!(
+                                "resume: {} · 当前会话不变" | "resume: {} · the current session stays",
                                 v["error"].as_str().unwrap_or("?")
                             ),
                             Tone::Error,
@@ -9947,8 +10193,8 @@ impl App {
             }
             "cwd_missing" => {
                 let cwd = v["cwd"].as_str().unwrap_or("");
-                let msg = format!(
-                    "error: 工作目录不存在：{cwd}。请选择用过的目录，或输入 /路径（也可 /cd <目录>）。"
+                let msg = tr!(
+                    "error: 工作目录不存在：{cwd}。请选择用过的目录，或输入 /路径（也可 /cd <目录>）。" | "error: the working directory does not exist: {cwd}. Pick one you used before, or type /path (/cd <dir> works too)."
                 );
                 if self.lines.last().map(|l| l.text.as_str()) != Some(msg.as_str()) {
                     self.push(msg, Tone::Error);
@@ -9981,7 +10227,7 @@ impl App {
         };
         if total > items.len() {
             self.push(
-                format!("… {} earlier items not shown", total - items.len()),
+                tr!("… 另有 {} 条未显示" | "… {} earlier items not shown", total - items.len()),
                 Tone::Muted,
             );
         }
@@ -10015,7 +10261,7 @@ impl App {
                 Some("mail") => {
                     let short: String =
                         short_session(it["from"].as_str().unwrap_or("?")).to_string();
-                    self.push(format!("✉ 来自会话 {short} 的消息："), Tone::Muted);
+                    self.push(tr!("✉ 来自会话 {short} 的消息：" | "✉ Message from session {short}:"), Tone::Muted);
                     self.stream = it["text"].as_str().unwrap_or("").to_string();
                     self.commit_stream();
                 }
@@ -10023,9 +10269,9 @@ impl App {
                     let short: String =
                         short_session(it["from"].as_str().unwrap_or("?")).to_string();
                     let head = if it["via"] == "takeover" {
-                        format!("⇠ 已接管会话 {short} · 摘要：")
+                        tr!("⇠ 已接管会话 {short} · 摘要：" | "⇠ Took over session {short} · brief:")
                     } else {
-                        format!("⇠ 收到会话 {short} 的交接摘要：")
+                        tr!("⇠ 收到会话 {short} 的交接摘要：" | "⇠ Handoff brief from session {short}:")
                     };
                     self.push(head, Tone::Muted);
                     self.stream = text.to_string();
@@ -10048,7 +10294,7 @@ impl App {
                 _ => {}
             }
         }
-        self.push("── resumed ──", Tone::Muted);
+        self.push(t("── 已恢复 ──", "── resumed ──"), Tone::Muted);
         let restored = std::mem::take(&mut self.lines);
         lines.extend(restored);
         lines.extend(hello);
@@ -10687,7 +10933,7 @@ impl App {
                 height: 1,
                 ..chat_a
             };
-            let label = clip_to_width(&format!("{text}  · 点击跳到这条提示"), area.width as usize);
+            let label = clip_to_width(&tr!("{text}  · 点击跳到这条提示" | "{text}  · click to jump to this prompt"), area.width as usize);
             f.render_widget(
                 Paragraph::new(label).style(self.theme.style(Tone::Muted).reversed()),
                 area,
@@ -10718,19 +10964,19 @@ impl App {
             // widest label that fits — on a narrow phone terminal the hint drops first
             let n = self.unread_rows;
             let news = if n > 0 {
-                format!("{n} 行新内容 · ")
+                tr!("{n} 行新内容 · " | "{n} new lines · ")
             } else {
                 String::new()
             };
             let labels = [
-                format!(" ↓ {news}ctrl+end 回到底部 "),
-                format!(" ↓ {news}点击回到底部 "),
-                format!(" ↓ {news}回到底部 "),
-                format!(
-                    " ↓ {}新 · 回到底部 ",
+                tr!(" ↓ {news}ctrl+end 回到底部 " | " ↓ {news}ctrl+end back to the bottom "),
+                tr!(" ↓ {news}点击回到底部 " | " ↓ {news}click to go back to the bottom "),
+                tr!(" ↓ {news}回到底部 " | " ↓ {news}back to the bottom "),
+                tr!(
+                    " ↓ {}新 · 回到底部 " | " ↓ {} new · back to the bottom ",
                     if n > 0 { format!("{n}") } else { String::new() }
                 ),
-                " ↓ 回到底部 ".to_string(),
+                t(" ↓ 回到底部 ", " ↓ back to the bottom ").to_string(),
                 " ↓ ".to_string(),
             ];
             let label = labels
@@ -10764,8 +11010,8 @@ impl App {
             self.modal_rect = Some(pop);
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
-                "提示队列",
-                "↑↓ 选择 · enter 并入 · d 删 · a 全部并入 · c 清空 · 点击按钮 · esc 关闭",
+                t("提示队列", "Prompt queue"),
+                t("↑↓ 选择 · enter 并入 · d 删 · a 全部并入 · c 清空 · 点击按钮 · esc 关闭", "↑↓ select · enter add to the turn · d delete · a add all · c clear · click a button · esc close"),
                 self.theme,
             );
             let sel = self.queue_sel.min(n.saturating_sub(1));
@@ -10810,7 +11056,7 @@ impl App {
                     width: 8,
                     height: 1,
                 };
-                f.render_widget(Paragraph::new(" [并入] ").style(btn_style), b1);
+                f.render_widget(Paragraph::new(t(" [并入] ", " [Add] ")).style(btn_style), b1);
                 let bx2 = inner.x + inner.width.saturating_sub(7);
                 let b2 = Rect {
                     x: bx2,
@@ -10818,13 +11064,13 @@ impl App {
                     width: 7,
                     height: 1,
                 };
-                f.render_widget(Paragraph::new(" [删] ").style(del_style), b2);
+                f.render_widget(Paragraph::new(t(" [删] ", " [Delete] ")).style(del_style), b2);
                 self.queue_buttons.push((b1, QueueAction::Supplement(i)));
                 self.queue_buttons.push((b2, QueueAction::Remove(i)));
                 y += 1;
             }
             if n == 0 {
-                f.render_widget(Paragraph::new("（队列为空 · 忙碌时按回车排队）"), inner);
+                f.render_widget(Paragraph::new(t("（队列为空 · 忙碌时按回车排队）", "(the queue is empty · Enter while busy queues a prompt)")), inner);
             }
             // footer: [全部并入] [清空]
             let fy = inner.y + inner.height.saturating_sub(1);
@@ -10840,8 +11086,8 @@ impl App {
                 width: 8,
                 height: 1,
             };
-            f.render_widget(Paragraph::new(" [全部并入] ").style(btn_style), fb1);
-            f.render_widget(Paragraph::new(" [清空] ").style(del_style), fb2);
+            f.render_widget(Paragraph::new(t(" [全部并入] ", " [Add all] ")).style(btn_style), fb1);
+            f.render_widget(Paragraph::new(t(" [清空] ", " [Clear] ")).style(del_style), fb2);
             self.queue_buttons.push((fb1, QueueAction::SupplementAll));
             self.queue_buttons.push((fb2, QueueAction::ClearAll));
         }
@@ -10858,18 +11104,18 @@ impl App {
                 height: h,
             };
             self.modal_rect = Some(pop);
-            let title = format!("诊断 · Problems ({})", rows.len());
+            let title = tr!("诊断 · Problems ({})" | "Diagnostics · Problems ({})", rows.len());
             let inner = dialog_frame(
                 &mut self.hint_buttons,
                 f,
                 pop,
                 &title,
-                "↑↓/滚轮 滚动 · enter 填入输入框 · y 复制 · x 清空 · esc 关闭",
+                t("↑↓/滚轮 滚动 · enter 填入输入框 · y 复制 · x 清空 · esc 关闭", "↑↓/wheel scroll · enter put into the input box · y copy · x clear · esc close"),
                 self.theme,
             );
             self.problems_rows.clear();
             if rows.is_empty() {
-                let text = "没有诊断 · tango 编辑文件后，语言服务器报告的问题列在这里";
+                let text = t("没有诊断 · tango 编辑文件后，语言服务器报告的问题列在这里", "No diagnostics · the problems language servers report for files tango edited are listed here");
                 f.render_widget(
                     Paragraph::new(text).style(self.theme.style(Tone::Muted)),
                     inner,
@@ -10916,8 +11162,8 @@ impl App {
             self.modal_rect = Some(pop);
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
-                "待办 · Todo",
-                "↑↓ 选择 · enter 完成/展开/执行/答复 · d 删除/忽略 · esc 关闭",
+                t("待办 · Todo", "To-do"),
+                t("↑↓ 选择 · enter 完成/展开/执行/答复 · d 删除/忽略 · esc 关闭", "↑↓ select · enter done/expand/run/answer · d delete/dismiss · esc close"),
                 self.theme,
             );
             self.todo_buttons.clear();
@@ -10934,24 +11180,24 @@ impl App {
                     TodoKind::Choice { question, .. } => (
                         if ascii { "?" } else { "❓" },
                         question.clone(),
-                        "[展开]",
-                        "[忽略]",
+                        t("[展开]", "[Expand]"),
+                        t("[忽略]", "[Dismiss]"),
                         TodoAction::Expand(i),
                         TodoAction::Drop(i),
                     ),
                     TodoKind::Suggest { text } => (
                         if ascii { "*" } else { "💡" },
                         text.clone(),
-                        "[执行]",
-                        "[丢弃]",
+                        t("[执行]", "[Run]"),
+                        t("[丢弃]", "[Drop]"),
                         TodoAction::Run(i),
                         TodoAction::Drop(i),
                     ),
                     TodoKind::Question { text } => (
                         "？",
                         text.clone(),
-                        "[答复]",
-                        "[忽略]",
+                        t("[答复]", "[Answer]"),
+                        t("[忽略]", "[Dismiss]"),
                         TodoAction::Reply(i),
                         TodoAction::Drop(i),
                     ),
@@ -10964,8 +11210,8 @@ impl App {
                             "☐"
                         },
                         text.clone(),
-                        if *done { "[取消]" } else { "[完成]" },
-                        "[删除]",
+                        if *done { t("[取消]", "[Cancel]") } else { t("[完成]", "[Done]") },
+                        t("[删除]", "[Delete]"),
                         TodoAction::Done(i),
                         TodoAction::Drop(i),
                     ),
@@ -11012,7 +11258,7 @@ impl App {
             }
             if n == 0 {
                 f.render_widget(
-                    Paragraph::new("（空 · /todo <内容> 记一条；Tango 的 ?choice/?suggest 也收进这里）"),
+                    Paragraph::new(t("（空 · /todo <内容> 记一条；Tango 的 ?choice/?suggest 也收进这里）", "(empty · /todo <text> adds one; Tango's ?choice/?suggest land here too)")),
                     inner,
                 );
             }
@@ -11029,14 +11275,14 @@ impl App {
                 height: h,
             };
             self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f, pop, "这条消息", "数字键或点击 · esc 关闭", self.theme);
+            let inner = dialog_frame(&mut self.hint_buttons, f, pop, t("这条消息", "This message"), t("数字键或点击 · esc 关闭", "Number key or click · esc close"), self.theme);
             self.prompt_menu_buttons.clear();
             let mut y = inner.y;
             for (n, label) in [
-                (1u8, "复制原文（还原换行）"),
-                (2u8, "编辑重发（回滚到这句之前）"),
-                (3u8, "原样重发"),
-                (4u8, "引用到输入框"),
+                (1u8, t("复制原文（还原换行）", "Copy the original (line breaks restored)")),
+                (2u8, t("编辑重发（回滚到这句之前）", "Edit and resend (rewind to before it)")),
+                (3u8, t("原样重发", "Resend as it was")),
+                (4u8, t("引用到输入框", "Quote into the input box")),
             ] {
                 let row = Rect {
                     x: inner.x,
@@ -11067,7 +11313,7 @@ impl App {
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
                 &title,
-                "↑↓/点击 选择 · enter 确认（或输编号+enter） · tab 改写自答 · esc 收起",
+                t("↑↓/点击 选择 · enter 确认（或输编号+enter） · tab 改写自答 · esc 收起", "↑↓/click select · enter confirm (or type the number + enter) · tab answer in your own words · esc hide"),
                 self.theme,
             );
             // the question wraps at the dialog width — long asks stay fully readable
@@ -11163,8 +11409,8 @@ impl App {
                 self.theme.style(Tone::Muted)
             };
             f.render_widget(
-                Paragraph::new(format!(
-                    "{}. {emarker} {} 详细解释各选项",
+                Paragraph::new(tr!(
+                    "{}. {emarker} {} 详细解释各选项" | "{}. {emarker} {} Explain these options",
                     n + 1,
                     if self.ascii { "?" } else { "❓" }
                 ))
@@ -11184,17 +11430,17 @@ impl App {
                 height: ph,
             };
             let title = match p.kind {
-                PopKind::Slash => "命令补全",
-                PopKind::File => "文件引用",
-                PopKind::Arg => "参数补全",
-                PopKind::History => "输入历史 · 新的在下",
+                PopKind::Slash => t("命令补全", "Command completion"),
+                PopKind::File => t("文件引用", "File reference"),
+                PopKind::Arg => t("参数补全", "Argument completion"),
+                PopKind::History => t("输入历史 · 新的在下", "Input history · newest last"),
             };
             self.popup_area = pop;
             let hint = match p.kind {
-                PopKind::Arg => "tab 下一个 · shift+tab 上一个 · enter 执行 · esc 关闭",
-                PopKind::History => "↑↓ 选择 · enter 跳到该处 · esc 关闭",
-                PopKind::Slash => "tab 补全 · enter 执行 · esc 关闭",
-                PopKind::File => "tab/enter 选择 · esc 关闭",
+                PopKind::Arg => t("tab 下一个 · shift+tab 上一个 · enter 执行 · esc 关闭", "tab next · shift+tab previous · enter run · esc close"),
+                PopKind::History => t("↑↓ 选择 · enter 跳到该处 · esc 关闭", "↑↓ select · enter jump there · esc close"),
+                PopKind::Slash => t("tab 补全 · enter 执行 · esc 关闭", "tab complete · enter run · esc close"),
+                PopKind::File => t("tab/enter 选择 · esc 关闭", "tab/enter select · esc close"),
             };
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
             // keep the selection in view: 6 rows show, a long list (models) scrolls
@@ -11397,38 +11643,39 @@ impl App {
                 height: h,
             };
             let title = match p.kind {
-                PickerKind::Model => "选择模型",
-                PickerKind::Mode => "执行授权 · 选中即切换",
-                PickerKind::Session => "选择会话",
-                PickerKind::HandoffTarget => "交接给哪个会话 · 当前会话的摘要会并入它",
-                PickerKind::TakeoverSource => "接管哪个会话 · 它的摘要会并入当前会话",
-                PickerKind::SendTarget => "把消息发给哪个会话 · 选好后再输入内容",
-                PickerKind::Timeline => "时间轴 · 选中即回滚到该回合之前",
-                PickerKind::Find => "搜索命中 · 本会话=回滚到该处 · 他会话=切换过去",
-                PickerKind::Preset => "提示模板 · 选中填入输入框（不发送）",
-                PickerKind::Permissions => "允许规则 · /permissions rm <rule> 移除",
-                PickerKind::Skills => "技能列表 · global=全局 project=项目",
-                PickerKind::Worktree => "worktree · /worktree merge <名> 合并 · rm 删除",
-                PickerKind::Trust => "信任此项目的配置？（详情见上方）",
-                PickerKind::Command => "命令面板",
-                PickerKind::History => "搜索 prompt 历史",
-                PickerKind::Theme => "选择主题",
-                PickerKind::NvimBackend => "检测到 Neovim，如何查看？",
-                PickerKind::EditResolution => "内容已修改，如何处理？",
-                PickerKind::Cwd => "选择工作目录",
+                PickerKind::Model => t("选择模型", "Pick a model"),
+                PickerKind::Mode => t("执行授权 · 选中即切换", "Execution access · picking one switches to it"),
+                PickerKind::Session => t("选择会话", "Pick a session"),
+                PickerKind::HandoffTarget => t("交接给哪个会话 · 当前会话的摘要会并入它", "Hand off to which session · this session's brief is merged into it"),
+                PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
+                PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
+                PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
+                PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
+                PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
+                PickerKind::Permissions => t("允许规则 · /permissions rm <rule> 移除", "Allow rules · /permissions rm <rule> removes one"),
+                PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
+                PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
+                PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
+                PickerKind::Command => t("命令面板", "Command palette"),
+                PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
+                PickerKind::Theme => t("选择主题", "Pick a theme"),
+                PickerKind::Language => t("选择界面语言", "Pick the interface language"),
+                PickerKind::NvimBackend => t("检测到 Neovim，如何查看？", "Neovim found — view with it?"),
+                PickerKind::EditResolution => t("内容已修改，如何处理？", "The content was modified — what now?"),
+                PickerKind::Cwd => t("选择工作目录", "Pick a working directory"),
             };
             let hint = if p.kind == PickerKind::Cwd {
-                "输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消"
+                t("输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消", "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel")
             } else if p.kind == PickerKind::Model {
-                "输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消"
+                t("输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消", "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel")
             } else if p.filterable() {
-                "输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消"
+                t("输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消", "Type to filter · ↑↓/wheel select · enter confirm · esc cancel")
             } else {
                 match p.kind {
-                    PickerKind::NvimBackend => "↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器",
-                    PickerKind::EditResolution => "↑↓ 选择 · enter 提交 · esc 取消",
-                    PickerKind::Trust => "↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）",
-                    _ => "↑↓ 选择 · enter 确认 · esc 取消",
+                    PickerKind::NvimBackend => t("↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器", "↑↓/wheel select · enter confirm · esc use the built-in viewer"),
+                    PickerKind::EditResolution => t("↑↓ 选择 · enter 提交 · esc 取消", "↑↓ select · enter submit · esc cancel"),
+                    PickerKind::Trust => t("↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）", "↑↓ select · enter confirm · esc later (off for now; /trust asks again)"),
+                    _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
                 }
             };
             self.modal_rect = Some(pop);
@@ -11521,9 +11768,9 @@ impl App {
                         format!(
                             " {}: {}",
                             if p.kind == PickerKind::Cwd {
-                                "目录"
+                                t("目录", "Directory")
                             } else {
-                                "搜索"
+                                t("搜索", "Search")
                             },
                             p.query
                         ),
@@ -11578,15 +11825,15 @@ impl App {
             // what "a" remembers, up front: for a multi-command line every command
             // word, so a risky tail does not ask again next time (and the user sees
             // how broad that is before pressing it)
-            let mut hint = String::from("y 允许 · n 拒绝");
+            let mut hint = t("y 允许 · n 拒绝", "y allow · n deny").to_string();
             match Self::always_hint(&p) {
-                Some(what) => hint.push_str(&format!(" · a 始终允许（记住 {what}）")),
-                None => hint.push_str(" · a 始终允许"),
+                Some(what) => hint.push_str(&tr!(" · a 始终允许（记住 {what}）" | " · a always allow (remember {what})")),
+                None => hint.push_str(t(" · a 始终允许", " · a always allow")),
             }
-            hint.push_str(" · c 复制命令");
+            hint.push_str(t(" · c 复制命令", " · c copy the command"));
             if total > max_rows {
-                hint = format!(
-                    "↑↓/滚轮 滚动（{}/{} 行） · {}",
+                hint = tr!(
+                    "↑↓/滚轮 滚动（{}/{} 行） · {}" | "↑↓/wheel scroll ({}/{} lines) · {}",
                     self.perm_scroll + 1,
                     total,
                     hint
@@ -11621,29 +11868,29 @@ impl App {
                 height: h,
             };
             let hint = if ack {
-                "enter 确认启用 · esc 取消".to_string()
+                t("enter 确认启用 · esc 取消", "enter confirm · esc cancel").to_string()
             } else {
-                "空格 勾选了解风险 · esc 取消".to_string()
+                t("空格 勾选了解风险 · esc 取消", "space tick that you understand the risks · esc cancel").to_string()
             };
             self.modal_rect = Some(popup);
-            let inner = dialog_frame(&mut self.hint_buttons, f, popup, "⚠ 要启用完全放行吗？", &hint, self.theme);
+            let inner = dialog_frame(&mut self.hint_buttons, f, popup, t("⚠ 要启用完全放行吗？", "⚠ Turn on full access?"), &hint, self.theme);
             let mut body = vec![
                 Line::from(Span::styled(
-                    "启用后，任务可以直接执行以下操作，无需逐次请求你确认：",
+                    t("启用后，任务可以直接执行以下操作，无需逐次请求你确认：", "Once it is on, tasks can do the following without asking you each time:"),
                     self.theme.style(Tone::Muted),
                 )),
                 Line::from(""),
             ];
             for line in [
-                "• 写入、编辑任何路径下的文件（包括项目外）",
-                "• 执行任意 shell 命令（包括 rm、git push、安装依赖）",
-                "• 访问网络、调用外部服务",
+                t("• 写入、编辑任何路径下的文件（包括项目外）", "• Write and edit files at any path (outside the project too)"),
+                t("• 执行任意 shell 命令（包括 rm、git push、安装依赖）", "• Run any shell command (rm, git push, installing dependencies included)"),
+                t("• 访问网络、调用外部服务", "• Reach the network and call external services"),
             ] {
                 body.push(Line::from(Span::styled(line.to_string(), self.theme.style(Tone::Text))));
             }
             body.push(Line::from(""));
             body.push(Line::from(Span::styled(
-                "出错时可能无法撤销。建议只在可信的仓库或隔离环境里使用。",
+                t("出错时可能无法撤销。建议只在可信的仓库或隔离环境里使用。", "When something goes wrong it may not be undoable. Use it only in a repository you trust or in an isolated environment."),
                 self.theme.style(Tone::Warning),
             )));
             body.pop(); // the last blank row: the checkbox takes it
@@ -11660,7 +11907,7 @@ impl App {
             } else {
                 self.theme.style(Tone::Muted)
             };
-            let check_text = format!("{box_char} 我已了解风险，并对自己的数据安全负责");
+            let check_text = tr!("{box_char} 我已了解风险，并对自己的数据安全负责" | "{box_char} I understand the risks and am responsible for my own data");
             f.render_widget(Paragraph::new(body), inner);
             // last inner row: the checkbox (a button) on the left, 启用 on the right
             let row_y = inner.y + inner.height.saturating_sub(1);
@@ -11681,7 +11928,7 @@ impl App {
             self.full_access_buttons.push((check_rect, FullAccessAction::Toggle));
             let enable_rect = Rect { x: inner.x + inner.width.saturating_sub(9), y: row_y, width: 8, height: 1 };
             f.render_widget(
-                Paragraph::new(if ack { "[ 启用 ]" } else { "[ 启用 ]" }).style(if ack {
+                Paragraph::new(if ack { t("[ 启用 ]", "[ Enable ]") } else { t("[ 启用 ]", "[ Enable ]") }).style(if ack {
                     self.theme.style(Tone::Error)
                 } else {
                     Style::default().add_modifier(Modifier::DIM)
@@ -11704,9 +11951,9 @@ impl App {
             };
             let title = viewer.title.clone();
             let hint = if viewer.transcript {
-                "/ 搜索 · n/N 匹配 · {/} prompt · y 复制 · esc 关闭"
+                t("/ 搜索 · n/N 匹配 · {/} prompt · y 复制 · esc 关闭", "/ search · n/N next/previous match · {/} prompt · y copy · esc close")
             } else {
-                "y 复制 · esc 关闭 · ↑↓/滚轮滚动 · ctrl+e 用 nvim 打开"
+                t("y 复制 · esc 关闭 · ↑↓/滚轮滚动 · ctrl+e 用 nvim 打开", "y copy · esc close · ↑↓/wheel scroll · ctrl+e open in nvim")
             };
             self.modal_rect = Some(pop);
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, &title, hint, self.theme);
@@ -11740,7 +11987,7 @@ impl App {
                 let status = if viewer.query.is_empty() {
                     String::new()
                 } else if viewer.matches.is_empty() {
-                    " · 无匹配".into()
+                    t(" · 无匹配", " · no match").into()
                 } else {
                     format!(" · {}/{}", viewer.match_index + 1, viewer.matches.len())
                 };
@@ -11867,7 +12114,7 @@ impl App {
         if !self.todos.is_empty() {
             segs.push((
                 Span::styled(
-                    format!(" {}{}待 /todo ", if self.ascii { "?" } else { "❓" }, self.todos.len()),
+                    tr!(" {}{}待 /todo " | " {}{} to /todo ", if self.ascii { "?" } else { "❓" }, self.todos.len()),
                     self.theme.style(Tone::Warning),
                 ),
                 8,
@@ -12018,7 +12265,7 @@ impl App {
     fn work_text(&self) -> String {
         if !self.busy {
             if self.exit_pending() {
-                return EXIT_HINT.to_string();
+                return exit_hint().to_string();
             }
             return "idle".to_string();
         }
@@ -12332,18 +12579,18 @@ impl App {
         let mut lines: Vec<Line> = lines;
         let mut block_h = 5;
         // the dancer's pose follows the same clock as the twinkle (still when animations are off)
-        let t = if self.animations { Self::now_secs() } else { 0 };
+        let tick = if self.animations { Self::now_secs() } else { 0 };
         block_h += 3; // dancer row + blank + hint
         let center = |w: usize, text: &str| {
             format!("{}{}", " ".repeat((w.saturating_sub(display_width(text))) / 2), text)
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            center(chat_w, &Self::tango_frame(((t % 8) as u128) * 120)),
+            center(chat_w, &Self::tango_frame(((tick % 8) as u128) * 120)),
             self.theme.style(Tone::User),
         )));
         lines.push(Line::from(Span::styled(
-            center(chat_w, "输入问题开始 · /help 查看命令"),
+            center(chat_w, t("输入问题开始 · /help 查看命令", "Type a question to start · /help lists the commands")),
             self.theme.style(Tone::Muted),
         )));
         // startup notices (e.g. the same-cwd concurrency warning) sit under the hint,
@@ -12384,7 +12631,8 @@ impl App {
 
     /// The tip showing right now: pool member rotating every 20s of the turn.
     fn tip_for(elapsed_secs: u64) -> &'static str {
-        TIPS[((elapsed_secs / 20) as usize) % TIPS.len()]
+        let (zh, en) = TIPS[((elapsed_secs / 20) as usize) % TIPS.len()];
+        t(zh, en)
     }
 
     /// Printed to the plain terminal after the TUI tears down: how to get back.
@@ -12393,8 +12641,8 @@ impl App {
         if self.session_full.is_empty() {
             None
         } else {
-            Some(format!(
-                "session {} · 恢复：tango --resume {}",
+            Some(tr!(
+                "session {} · 恢复：tango --resume {}" | "session {} · to resume: tango --resume {}",
                 self.session_full,
                 short_session(&self.session_full)
             ))
@@ -12858,7 +13106,7 @@ mod tests {
         app.insert_paste("one\ntwo\nthree");
         app.insert_char('x');
         let rendered = app.rendered_input();
-        assert_eq!(rendered.text, "[Pasted text #1 +2 lines]\nx");
+        assert_eq!(rendered.text, "[粘贴文本 #1 · 另 2 行]\nx");
         assert_eq!(rendered.cursor, rendered.text.chars().count());
         assert_eq!(app.input.iter().collect::<String>(), "one\ntwo\nthree\nx");
         assert!(app.input_height(80) >= 3);
@@ -13930,7 +14178,7 @@ mod tests {
         // first press on the empty input: the rule shows the hint, nothing quits
         app.key(ctrl_c, &mut serve);
         assert!(!app.quit);
-        assert_eq!(app.work_text(), EXIT_HINT);
+        assert_eq!(app.work_text(), exit_hint());
         // any other key cancels it
         app.key(key('x'), &mut serve);
         app.key(crossterm::event::KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut serve);
@@ -13944,7 +14192,7 @@ mod tests {
         app.exit_armed = Some(std::time::Instant::now() - EXIT_WINDOW);
         app.key(ctrl_c, &mut serve);
         assert!(!app.quit);
-        assert_eq!(app.work_text(), EXIT_HINT);
+        assert_eq!(app.work_text(), exit_hint());
         // while a turn runs, an empty-input Ctrl+C still interrupts and never quits
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -14928,7 +15176,8 @@ mod tests {
         app.insert_paste("line one\nline two\nline three");
         let screen = input_screen(&mut app, 60, 12);
         let y = app.input_text_top();
-        assert!(screen[y as usize].contains("[Pasted text #"), "{screen:#?}");
+        // a wide character takes two cells: the second is blank in the buffer
+        assert!(screen[y as usize].replace(' ', "").contains("[粘贴文本#"), "{screen:#?}");
         for _ in 0..2 {
             mouse(
                 &mut app,
@@ -16082,7 +16331,7 @@ mod tests {
         // 1. /help + Tab-completion: every handled command (aliases too) is its own SLASH entry
         let slash: BTreeSet<String> = SLASH
             .iter()
-            .map(|(c, _)| c.split(' ').next().unwrap().to_string())
+            .map(|(c, _, _)| c.split(' ').next().unwrap().to_string())
             .collect();
         let missing: BTreeSet<_> = handled.difference(&slash).cloned().collect();
         let stale: BTreeSet<_> = slash.difference(&handled).cloned().collect();
@@ -16157,7 +16406,7 @@ mod tests {
         app.run_slash("/import", &mut serve);
         app.run_slash("/import cursor", &mut serve);
         assert!(serve.sent.is_empty());
-        assert!(app.lines.iter().any(|l| l.text.contains("usage: /import")));
+        assert!(app.lines.iter().any(|l| l.text.contains("用法：/import")));
 
         app.run_slash("/import claude-code", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
@@ -16874,6 +17123,132 @@ mod tests {
         assert_eq!((sent["cmd"].as_str(), sent["level"].as_str()), (Some("set_effort"), Some("max")));
     }
 
+    /// the interface language is per thread: set one for a block, put the old one back
+    fn with_lang<R>(lang: crate::lang::Lang, f: impl FnOnce() -> R) -> R {
+        let before = crate::lang::get();
+        crate::lang::set(lang);
+        let r = f();
+        crate::lang::set(before);
+        r
+    }
+
+    fn chat_lines(app: &App) -> String {
+        app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
+    fn last_sent(serve: &Serve) -> Value {
+        serde_json::from_str(serve.sent.last().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn language_hello_applies_the_setting_unless_the_flag_pinned_this_run() {
+        use crate::lang::{Lang, Language};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // until serve says otherwise: what auto picks (Chinese, in the tests)
+        assert_eq!(app.language, Language::Auto);
+        assert_eq!(exit_hint(), "再按一次 Ctrl+C 退出");
+        assert_eq!(app.choice_title(), "❓ Tango 在等你选择", "no prompt yet: the interface's language");
+        app.frame(json!({"type": "hello", "language": "en", "model": "m/a", "mode": "ask"}), &mut serve);
+        assert_eq!((app.language, app.language_pinned), (Language::En, false));
+        assert_eq!(exit_hint(), "Press Ctrl+C again to exit");
+        assert_eq!(app.choice_title(), "❓ Tango is waiting for your choice");
+        assert_eq!(App::tip_for(37), TIPS[1].1);
+        let effort = slash_pairs().into_iter().find(|(c, _)| *c == "/effort [档位|off]");
+        assert!(effort.is_some_and(|(_, d)| d.starts_with("Show or set the reasoning effort")), "{effort:?}");
+        // --language (launch set it before hello): the setting is not shown
+        let mut pinned = App::new();
+        pinned.language_pinned = true;
+        pinned.language = Language::En;
+        with_lang(Lang::En, || pinned.frame(json!({"type": "hello", "language": "zh"}), &mut serve));
+        assert_eq!((pinned.language, pinned.language_pinned), (Language::En, true));
+        // the setting auto: the environment decides, which the tests cannot (they are Chinese)
+        let mut auto = App::new();
+        with_lang(Lang::En, || auto.frame(json!({"type": "hello", "language": "auto"}), &mut serve));
+        assert_eq!(auto.language, Language::Auto);
+        assert_eq!(exit_hint(), "Press Ctrl+C again to exit", "auto keeps what the environment told this thread");
+        crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn language_command_saves_the_setting_and_switches_at_once() {
+        use crate::lang::Language;
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // bare: the picker, the setting's row marked
+        app.run_slash("/language", &mut serve);
+        let p = app.picker.as_ref().unwrap();
+        assert!(p.kind == PickerKind::Language);
+        let rows: Vec<(&str, &str, bool)> =
+            p.items.iter().map(|i| (i.id.as_str(), i.label.as_str(), i.current)).collect();
+        assert_eq!(rows, vec![("auto", "自动", true), ("zh", "中文", false), ("en", "English", false)]);
+        // Enter on a row is /language <that row>
+        app.key(KeyCode::Down.into(), &mut serve);
+        app.key(KeyCode::Down.into(), &mut serve);
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent = last_sent(&serve);
+        assert_eq!((sent["cmd"].as_str(), sent["language"].as_str()), (Some("set_language"), Some("en")));
+        assert!(app.picker.is_none(), "the picker closed on Enter");
+        // serve's answer switches this run too, and says so in the new language
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}), &mut serve);
+        assert_eq!((app.language, app.language_pinned), (Language::En, false));
+        assert!(chat_lines(&app).contains("Language → English"), "{}", chat_lines(&app));
+        assert_eq!(exit_hint(), "Press Ctrl+C again to exit");
+        // --language stops overriding once /language was used
+        app.language_pinned = true;
+        app.run_slash("/language en", &mut serve);
+        let sent = last_sent(&serve);
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}), &mut serve);
+        assert!(!app.language_pinned);
+        // a locale is stored as its language
+        app.run_slash("/language ZH_cn.UTF-8", &mut serve);
+        let sent = last_sent(&serve);
+        assert_eq!(sent["language"], "zh");
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "zh"}}), &mut serve);
+        assert_eq!(exit_hint(), "再按一次 Ctrl+C 退出");
+        assert!(chat_lines(&app).contains("界面语言 → 中文"));
+        // auto: what the environment picks, said in it
+        app.run_slash("/language auto", &mut serve);
+        let sent = last_sent(&serve);
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "auto"}}), &mut serve);
+        assert!(chat_lines(&app).contains("界面语言 → auto · 当前 中文"));
+        // not a language: the usage line, nothing sent
+        let n = serve.sent.len();
+        app.run_slash("/language french", &mut serve);
+        assert_eq!(serve.sent.len(), n);
+        assert!(chat_lines(&app).contains("用法：/language [zh|en|auto]"));
+    }
+
+    #[test]
+    fn language_every_surface_has_both_texts() {
+        use crate::lang::Lang;
+        // what was Chinese only before, and English only before, reads right in the other one
+        assert_eq!(with_lang(Lang::En, || exit_hint()), "Press Ctrl+C again to exit");
+        assert_eq!(with_lang(Lang::Zh, || exit_hint()), "再按一次 Ctrl+C 退出");
+        let en = with_lang(Lang::En, || slash_pairs());
+        let zh = with_lang(Lang::Zh, || slash_pairs());
+        assert_eq!(en.len(), zh.len());
+        assert!(en.iter().any(|(c, d)| *c == "/quit" && *d == "Exit"));
+        assert!(zh.iter().any(|(c, d)| *c == "/quit" && *d == "退出"));
+        // a notice: 用法 in Chinese, usage in English
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(Lang::En, || app.run_slash("/add_dir", &mut serve));
+        assert!(chat_lines(&app).contains("usage: /add_dir <dir>"), "{}", chat_lines(&app));
+        // the renamed commands are left out of the completion, in both languages
+        for lang in [Lang::Zh, Lang::En] {
+            crate::lang::set(lang);
+            let mut app = App::new();
+            app.input = "/sub".chars().collect();
+            app.cursor = app.input.len();
+            app.refresh_popup();
+            let items: Vec<String> = app.popup.as_ref().unwrap().items.clone();
+            assert!(items.contains(&"/subagent <task>".to_string()), "{lang:?}: {items:?}");
+            assert!(!items.contains(&"/subtask".to_string()), "{lang:?}: {items:?}");
+        }
+        crate::lang::set(Lang::Zh);
+    }
+
     #[test]
     fn effort_enter_runs_the_highlighted_level() {
         let mut app = App::new();
@@ -17170,7 +17545,7 @@ mod tests {
         assert!(
             app.lines
                 .last()
-                .is_some_and(|l| l.text.contains("usage: /worktree new")),
+                .is_some_and(|l| l.text.contains("用法：/worktree new")),
             "bare new prints its usage"
         );
         app.run_slash("/worktree rm", &mut serve);
@@ -17179,7 +17554,7 @@ mod tests {
         assert!(app
             .lines
             .last()
-            .is_some_and(|l| l.text.contains("usage: /worktree merge")));
+            .is_some_and(|l| l.text.contains("用法：/worktree merge")));
     }
 
     #[test]
@@ -17342,7 +17717,7 @@ mod tests {
         assert!(chat_text(&app).contains("还需要：a GitHub PAT"));
         // bare "add" and an unknown name don't blow up
         app.run_slash("/mcp add", &mut serve);
-        assert!(chat_text(&app).contains("usage: /mcp add"));
+        assert!(chat_text(&app).contains("用法：/mcp add"));
         app.run_slash("/mcp add nope", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
         app.frame(json!({"type": "result", "id": sent["id"], "ok": false, "error": "mcp_add: not in the catalog (context7, deepwiki, github, sentry)"}), &mut serve);
@@ -19491,7 +19866,7 @@ mod tests {
         assert_eq!(App::tip_for(0), App::tip_for(19), "stable within a window");
         assert_eq!(App::tip_for(20), App::tip_for(39));
         assert_ne!(App::tip_for(0), App::tip_for(20), "rotates across windows");
-        assert!(TIPS.contains(&App::tip_for(37)), "always a pool member");
+        assert!(TIPS.iter().any(|(zh, en)| crate::lang::t(zh, en) == App::tip_for(37)), "always a pool member");
     }
 
     #[test]

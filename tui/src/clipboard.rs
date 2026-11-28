@@ -1,5 +1,6 @@
 use std::io::{self, Write};
 use std::process::{Command, Stdio};
+use crate::lang::t;
 
 /// How copies reach a clipboard: `auto` uses OSC 52 over SSH (the local
 /// clipboard is the one that matters) and the native command otherwise, falling
@@ -147,7 +148,7 @@ fn copy_with(candidates: &[&str], text: &str) -> io::Result<()> {
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,
-        "no working clipboard command",
+        t("没有可用的剪贴板命令", "no working clipboard command"),
     ))
 }
 

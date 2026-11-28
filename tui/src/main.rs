@@ -1,3 +1,6 @@
+#[macro_use]
+mod lang;
+
 mod app;
 mod child;
 mod clipboard;
@@ -99,7 +102,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             eprintln!("tango-tui: {e}");
             std::process::exit(1);
         }
-        Ok(Exit::Restart(session, mode)) => restart(&session, &mode),
+        Ok(Exit::Restart(session, mode, language)) => restart(&session, &mode, &language),
         Ok(Exit::Quit(Some(note))) => {
             println!("{note}");
         }
@@ -131,8 +134,8 @@ fn kitty_keys<W: std::io::Write>(out: &mut W, enabled: bool, on: bool) -> std::i
 
 enum Exit {
     Quit(Option<String>),
-    /// /restart: (session id, permission mode) for the fresh process
-    Restart(String, String),
+    /// /restart: (session id, permission mode, interface language) for the fresh process
+    Restart(String, String, String),
 }
 
 /// `tango` on PATH is this binary: interactive launches fall through to the TUI,
@@ -160,11 +163,20 @@ fn entry() {
     }
 }
 
+/// What the fresh process is started with: `tui`, and the interface language in use, so that
+/// `/language` made before the restart is still the language after it.
+fn restart_args(language: &str) -> [String; 3] {
+    ["tui".to_string(), "--language".to_string(), language.to_string()]
+}
+
 /// Replace this process with a fresh copy of the TUI binary (picks up a rebuilt
 /// executable; its serve child picks up a rebuilt dist/) resuming the same session.
-fn restart(session: &str, mode: &str) {
+fn restart(session: &str, mode: &str, language: &str) {
     let fail = |e: &dyn std::fmt::Display| {
-        eprintln!("tango-tui: restart failed: {e}\n恢复：tango --resume {session}");
+        eprintln!(
+            "tango-tui: restart failed: {e}\n{}",
+            tr!("恢复：tango --resume {session}" | "To resume: tango --resume {session}")
+        );
         std::process::exit(1);
     };
     let exe = match std::env::current_exe() {
@@ -174,7 +186,7 @@ fn restart(session: &str, mode: &str) {
     let mut cmd = std::process::Command::new(exe);
     // launch args were applied at startup (cwd, TANGO_* env); `tui` keeps the
     // fresh copy in the TUI and the env below picks the session and mode
-    cmd.arg("tui")
+    cmd.args(restart_args(language))
         .env("TANGO_RESUME", session)
         .env("TANGO_MODE", mode)
         // a resumed session brings back its own model
@@ -259,6 +271,15 @@ fn run(
     });
 
     let mut app = App::new();
+    // `--language` (launch put it in the environment): this run's language, over the setting
+    if let Some(language) = std::env::var("TANGO_LANGUAGE")
+        .ok()
+        .and_then(|v| lang::parse_language(&v))
+    {
+        app.language_pinned = true;
+        app.language = language;
+        lang::set(language.resolve());
+    }
     animating.store(app.busy && app.animations, Ordering::Relaxed);
     let mut reporter = status::Reporter::default();
     loop {
@@ -363,7 +384,11 @@ fn run(
     } else if let Some((session, mode)) = app.restart.take() {
         serve.shutdown("restart");
         drop(serve); // kill + reap the old serve so its session lock is free for the new one
-        Ok(Exit::Restart(session, mode))
+        Ok(Exit::Restart(
+            session,
+            mode,
+            app.language.name().to_string(),
+        ))
     } else {
         serve.shutdown("exit");
         // hand the user the way back before the process goes away
@@ -386,6 +411,14 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn restart_passes_the_interface_language_along() {
+        let a = restart_args("zh");
+        assert_eq!(a[0], "tui");
+        assert_eq!(&a[1..], ["--language", "zh"]);
+        assert_eq!(restart_args("auto")[2], "auto");
     }
 
     #[test]

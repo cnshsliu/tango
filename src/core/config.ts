@@ -24,6 +24,12 @@ export interface Config {
   lspDiagnostics?: boolean;
   /** TUI palette: fixed dark/light or auto (OSC 11 background query, then COLORFGBG) */
   theme?: 'dark' | 'light' | 'auto';
+  /**
+   * Language of the TUI's own text: `zh`, `en`, or `auto` (the first of LC_ALL, LC_MESSAGES,
+   * LANG that names a locale — `zh*` is Chinese, anything else English). `/language` writes it;
+   * `tango --language` covers one run without touching it. Missing means auto.
+   */
+  language?: 'auto' | 'zh' | 'en';
   /** Mouse capture; false keeps native terminal selection. Missing means true. */
   mouse?: boolean;
   /** TUI motion (pulse, rule sweep, thinking wave). Missing means true. */
@@ -83,6 +89,20 @@ async function readJson<T>(path: string): Promise<T | undefined> {
   } catch (e: any) {
     throw new Error(`${path}: invalid JSON — ${e.message}`);
   }
+}
+
+/**
+ * What `language` may hold — the setting, `--language`, `/language`: `auto`, `zh` or `en`. A
+ * locale such as `zh-CN` or `en_US` counts as its language; anything else is null.
+ */
+export function parseLanguage(value: string): 'auto' | 'zh' | 'en' | null {
+  const v = value.trim().toLowerCase();
+  if (v === 'auto') return 'auto';
+  // the codeset (".UTF-8") and the modifier ("@euro") say nothing about the language
+  const base = v.split(/[.@]/)[0].replace(/_/g, '-');
+  if (base === 'zh' || base.startsWith('zh-')) return 'zh';
+  if (base === 'en' || base.startsWith('en-')) return 'en';
+  return null;
 }
 
 export async function loadConfig(): Promise<Config> {

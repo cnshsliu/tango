@@ -10,6 +10,7 @@ import {
   keyProblem,
   loadConfig,
   loadModels,
+  parseLanguage,
   pickModel,
   saveConfig,
   sessionsDir,
@@ -57,6 +58,8 @@ usage:
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
 options:
   --cwd <dir>            work in <dir> (default: current directory)
+  --language <lang>      TUI text in zh or en, for this run; auto (default) reads LC_ALL,
+                         LC_MESSAGES, LANG — a zh locale is Chinese, anything else English
   -y / --yes             run risky commands without asking
   --format json          one-shot runs print JSON lines (start, step_start, text, tool_use,
                          step_finish, error, done) instead of text
@@ -95,6 +98,8 @@ interface Args {
   pick?: boolean;
   model?: string;
   cwd?: string;
+  /** --language: the TUI's language for this run (zh | en | auto); nothing to a one-shot prompt */
+  language?: string;
   input?: string;
   yes: boolean;
   readonly: boolean;
@@ -180,6 +185,14 @@ function parseArgs(argv: string[]): Args {
       case '--cwd':
         a.cwd = argv[++i];
         break;
+      case '--language': {
+        const value = argv[++i];
+        if (!parseLanguage(value ?? '')) {
+          throw new Error(`--language: expected zh, en or auto, got ${value ?? '(nothing)'}`);
+        }
+        a.language = value;
+        break;
+      }
       default:
         rest.push(argv[i]);
     }
@@ -610,6 +623,7 @@ async function launchTui(args: Args): Promise<void> {
     env.TANGO_RESUME = latest.id;
   }
   if (args.model) env.TANGO_MODEL = args.model;
+  if (args.language) env.TANGO_LANGUAGE = args.language; // the interface language, for this run
   if (args.yes) env.TANGO_MODE = 'auto';
   if (args.readonly) env.TANGO_MODE = 'readonly';
   // `tui`: the binary is also the `tango` entry and would hand a bare launch without a

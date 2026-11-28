@@ -165,6 +165,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 | `--continue` | `-c` | continue the most recent session (one nothing was said in does not count) |
 | `--resume [id]` | `-r` | continue a given session (id, id prefix, or the id's last `-` part, e.g. `0ad2040a8182`). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
 | `--model <id>` | `-m` | model for this run (fuzzy: `glm54` finds `zhipu-plan/glm-5.4`) |
+| `--language <lang>` | | the TUI's own text in `zh` or `en` for this run, or `auto` (the first of `LC_ALL`, `LC_MESSAGES`, `LANG` that names a locale: `zh*` is Chinese, anything else English). Not saved — `/language` saves — and nothing to a one-shot prompt |
 | `--yes` | `-y` | auto mode: tools run without asking |
 | `--readonly` | | no writes, no bash |
 | `--cwd <dir>` | | working directory for the session |
@@ -193,7 +194,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 one-shot runs permission asks are refused, as in text mode, unless `--yes` is given. Example:
 `tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'`.
 
-TUI commands: `/model`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
+TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
@@ -670,7 +671,9 @@ stdin line, one JSON frame per stdout line. Human logs go to stderr; stdout is p
 Commands: `prompt`, `btw` (ephemeral, tool-free side question), `interrupt`, `shutdown` (`reason`:
 abort any turn, run SessionEnd hooks, reply, exit — sent by the TUI before it closes a session), `permission`
 (answers a `permission_request` frame by request id), `models` (list presets with key availability and,
-per model, `efforts` — the levels `/effort` takes on it, for the picker),
+per model, `efforts` — the levels `/effort` takes on it, for the picker), `set_language` (`language`:
+`auto`, `zh` or `en` — stored as said, whatever locale was typed; → `language`; anything else is an
+error),
 `set_model` (`modelId`, and optionally `effort`: one of the new model's levels or `off`, applied with the switch — one it does not take is an error and nothing changes; also saved as the default; → `model`, `warning`, `contextWindow`, `effort`, `efforts`, and `effortDropped` when the level in use is not one of the new model's, in which case it is off),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
 `set_theme`, `set_mouse`, `diff` (read-only working-tree/staged patch), `timeline` (turn list with
@@ -683,7 +686,8 @@ snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs)
 skip that queue so they land mid-turn. A client switches sessions by respawning the child with
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
-TUI: it opens the session picker once serve says hello. Frames: `hello` (session/model/tools/context, and with them `effort` and the `efforts` the model takes) → `stream`
+TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, and `language`, the interface-language setting) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
@@ -710,7 +714,7 @@ reply data. Most of these also skip the prompt queue.
 
 | group | commands |
 | --- | --- |
-| settings | `set_effort` (`level`: one the current model takes, or `off`; → `effort`, `efforts`; one it does not take is an error naming those it does), `set_plan` (`on`; → `plan`, `model`, `contextWindow`, `warning` when `roles.plan` is unknown), `set_autocompact` (`value`, 0 = off), `set_statusline` (`template`, null clears), `set_bubble` (`bubble`), `set_animations` (`animations`), `set_ascii` (`ascii`), `set_clipboard` (`clipboard`: auto, osc52 or native) |
+| settings | `set_language` (`language`: `auto`, `zh` or `en`, also a locale such as `zh-CN`; saved to config.json; → `language`), `set_effort` (`level`: one the current model takes, or `off`; → `effort`, `efforts`; one it does not take is an error naming those it does), `set_plan` (`on`; → `plan`, `model`, `contextWindow`, `warning` when `roles.plan` is unknown), `set_autocompact` (`value`, 0 = off), `set_statusline` (`template`, null clears), `set_bubble` (`bubble`), `set_animations` (`animations`), `set_ascii` (`ascii`), `set_clipboard` (`clipboard`: auto, osc52 or native) |
 | config and trust | `config_show` (→ merged `config`, `sources`, `line`), `trust_status` (→ `root`, `trusted`, `gated`, `line`), `set_trust` (`trusted` → `reload`: restart serve to apply) |
 | permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | directories | `cd` (`dir` → `cwd`, `branch`; `~` expands), `pwd` (→ `cwd`), `cwds` (→ `dirs`, directories used before that still exist), `add_dir` (`dir` → `extraDirs`, `path`) |
@@ -855,6 +859,17 @@ forward history; kept in the TUI process only), so `/resume`-ing a subagent's se
 `/restart` quits and re-execs the TUI (and with it a fresh serve), so a rebuilt `tango-tui` or
 `dist/` takes effect; it resumes the current session with the same permission mode. It refuses
 while a turn is running.
+**Interface language.** Every string the TUI writes itself — menus, pickers, hints, notices —
+exists in Chinese and in English (`t("参数补全", "Argument completion")` where it is used), and so
+do the few instructions tango puts in front of a prompt. Which one is shown: `tango --language
+zh|en|auto` for this run, else the `language` setting in config.json, else `auto` — `LC_ALL`, then
+`LC_MESSAGES`, then `LANG`; a `zh*` locale is Chinese, any other named locale English, nothing set
+(`C`, a bare server) English. `/language` without an argument picks (自动 · 中文 · English) and with
+one switches at once and saves it; what is already on screen stays as it was, `/restart` carries
+the choice over, and `--language` stops overriding once `/language` was used. Never translated:
+what the model writes, tool output, the reasoning levels' and the commands' names. The `?choice`
+panel's title follows the conversation's language as before; before the first prompt it takes the
+interface's.
 The model picker shows each model's reasoning level on the right (`200k · effort max`, `effort off`
 for a model without a level chosen, nothing on a model that has none — grok's design): `←`/`→` step
 it on the highlighted row (off → low → … → max and back, in that model's own list), Enter switches
@@ -1145,6 +1160,7 @@ used as the literal key. Nothing is inferred. `tango --models` shows which varia
 | `model` | default model id | `/model <id>` |
 | `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |
 | `theme` | `dark`, `light` or `auto` (terminal background via OSC 11, then `COLORFGBG`) | `/theme` |
+| `language` | the TUI's own text: `zh`, `en`, or `auto` (`LC_ALL`, `LC_MESSAGES`, `LANG`; else English). Missing means `auto`; `tango --language` covers one run without writing it | `/language [zh\|en\|auto]` |
 | `mouse` | mouse capture; `false` keeps native selection (default `true`) | `/mouse` |
 | `animations` | busy-rule, thinking and splash motion (default `true`) | `/animations` |
 | `clipboard` | copy path: `auto` (OSC 52 over SSH, else native command, then OSC 52), `osc52` or `native` (default `auto`) | `/clipboard` |
