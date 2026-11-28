@@ -101,7 +101,22 @@ test('local Phai preset: NovaMLX endpoint, key from NOVA_API_KEY, text only, nev
   assert.equal(phai.contextWindow, 262144);
   assert.equal(phai.maxTokens, 4096);
   assert.equal(phai.vision, false);
-  assert.equal(presets.at(-1)!.id, phai.id, 'appended last so it never becomes the default');
+  assert.ok(presets.indexOf(phai) >= presets.length - 2, 'appended at the end so it never becomes the default');
+});
+
+test('local Ling preset: NovaMLX endpoint, key from NOVA_API_KEY, text only, last so it never becomes the default', () => {
+  const ling = presets.find((m) => m.id === 'local/ling-3.2-air')!;
+  assert.ok(ling);
+  assert.equal(ling.model, 'teejer/Ling-3.2-air-mlx');
+  assert.equal(ling.api, 'openai-completions');
+  assert.equal(ling.baseUrl, 'http://127.0.0.1:6590/v1');
+  assert.equal(ling.apiKey, 'NOVA_API_KEY');
+  assert.equal(ling.contextWindow, 262144);
+  assert.equal(ling.maxTokens, 4096);
+  assert.equal(ling.vision, false);
+  assert.equal(ling.reasoningField, 'reasoning_content');
+  assert.equal(ling.platform, undefined, 'no platform, so a zero-cost model still lists under free');
+  assert.equal(presets.at(-1)!.id, ling.id, 'appended last so it never becomes the default');
 });
 
 test('openrouter presets: free and paid share one group, the :free suffix marks the free ones', () => {
