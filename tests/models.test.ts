@@ -107,7 +107,7 @@ test('local Phai preset: NovaMLX endpoint, key from NOVA_API_KEY, text only, nev
 test('local Ling preset: NovaMLX endpoint, key from NOVA_API_KEY, text only, last so it never becomes the default', () => {
   const ling = presets.find((m) => m.id === 'local/ling-3.2-air')!;
   assert.ok(ling);
-  assert.equal(ling.model, 'novamlx/Ling-3.2-air-mlx');
+  assert.equal(ling.model, 'digiflow/Ling-3.2-air-mlx');
   assert.equal(ling.api, 'openai-completions');
   assert.equal(ling.baseUrl, 'http://127.0.0.1:6590/v1');
   assert.equal(ling.apiKey, 'NOVA_API_KEY');
