@@ -776,7 +776,9 @@ then the elapsed time and the received characters: `connecting` (nothing has com
 is in flight and nothing is arriving; an MCP call reads `running github.create_issue`, a `task`
 reads `running sub-agent`, several read `running bash +1`), `waiting` (half a second or more of
 silence with nothing running), `silent 12s` (ten seconds or more of it), `waiting for you` (a permission
-dialog is open), `retrying 2/10` (a retry is waiting out its backoff). The model's output outranks a
+dialog is open), `retrying 2/10` (a retry is waiting out its backoff). The words are the interface's
+own text and follow `/language`: `空闲`, `连接中`, `思考中`, `回复中`, `调用 bash`, `运行 bash`, `等待中`,
+`12秒无输出`, `等你确认`, `重试 2/10` — a tool's name stays as the ⚙ line spells it. The model's output outranks a
 running tool, as on the band — and
 a rotating tip on its right end during long turns; on a narrow terminal the tip goes first, then the
 counter, then the timer. While a turn runs, a band of light flows along the rule's dashes, and what it
@@ -867,7 +869,8 @@ zh|en|auto` for this run, else the `language` setting in config.json, else `auto
 (`C`, a bare server) English. `/language` without an argument picks (自动 · 中文 · English) and with
 one switches at once and saves it; what is already on screen stays as it was, `/restart` carries
 the choice over, and `--language` stops overriding once `/language` was used. Never translated:
-what the model writes, tool output, the reasoning levels' and the commands' names. The `?choice`
+what the model writes, tool output, the reasoning levels' and the commands' names — a tool's name
+inside the work text (`调用 bash`, `运行 bash`) included; the words around it are translated. The `?choice`
 panel's title follows the conversation's language as before; before the first prompt it takes the
 interface's.
 The model picker shows each model's reasoning level on the right (`200k · effort max`, `effort off`

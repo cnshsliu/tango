@@ -12193,10 +12193,10 @@ impl App {
                 let style = segs[i].0.style;
                 segs[i].0 = Span::styled(format!(" {head} "), style);
                 continue;
-            } else if text.chars().next().is_some_and(|c| c == '●') || text == "idle" {
+            } else if text.chars().next().is_some_and(|c| c == '●') || Self::is_idle(&text) {
                 // the work segment (busy dot, or idle):
                 // counter first, then the timer — the dot stays to the last
-                if text == "idle" {
+                if Self::is_idle(&text) {
                     4 // never clipped to a stub; dropped whole when out of room
                 } else if display_width(&text) > 9 {
                     9
@@ -12267,7 +12267,7 @@ impl App {
             if self.exit_pending() {
                 return exit_hint().to_string();
             }
-            return "idle".to_string();
+            return Self::idle_text().to_string();
         }
         match self.turn_started {
             Some(t0) => {
@@ -12281,6 +12281,17 @@ impl App {
             }
             None => format!("● {}", self.phase_text()),
         }
+    }
+
+    /// The idle word in the interface's language (`空闲` / `idle`).
+    fn idle_text() -> &'static str {
+        t("空闲", "idle")
+    }
+
+    /// Whether a work text is the idle word — in either language, so a `{work}` a frame
+    /// produced before `/language` switched is still recognised as never clipped.
+    fn is_idle(work: &str) -> bool {
+        matches!(work, "idle" | "空闲")
     }
 
     /// The names of the tools in flight, oldest first, as the ⚙ lines carry them.
@@ -12299,9 +12310,11 @@ impl App {
     /// What the turn is doing right now, in order of certainty. Each phase names something the
     /// screen can vouch for — the user's decision is pending, a retry is waiting, a tool is
     /// running, the model is sending a certain kind of output — and only then a timing.
+    /// Every word here is the interface's own text, in its language (`/language`); a tool's
+    /// name stays as the ⚙ line spells it.
     fn phase_text(&self) -> String {
         if self.permission.is_some() {
-            return "waiting for you".to_string();
+            return t("等你确认", "waiting for you").to_string();
         }
         let since = self
             .last_output
@@ -12309,43 +12322,48 @@ impl App {
         if let Some((at, attempt, max)) = self.last_retry {
             // no output since the retry was announced: the wait is the backoff
             if self.last_output.is_none_or(|t| t < at) {
-                return format!("retrying {attempt}/{max}");
+                return tr!("重试 {attempt}/{max}" | "retrying {attempt}/{max}");
             }
         }
         let tools = self.tools_in_flight();
         // the model's output outranks a running tool (same order as the band)
         if since < std::time::Duration::from_millis(500) {
             return match self.last_kind.map(|(k, _)| k) {
-                Some("thinking") => "thinking".to_string(),
-                Some("text") => "responding".to_string(),
+                Some("thinking") => t("思考中", "thinking").to_string(),
+                Some("text") => t("回复中", "responding").to_string(),
                 Some("tool_call") => {
-                    let name = tools.last().copied().unwrap_or("tool");
-                    format!("calling {}", Self::tool_label(name))
+                    // no ⚙ line yet: "?" is the name that reads as the generic word
+                    let name = tools.last().copied().unwrap_or("?");
+                    let tool = Self::tool_label(name);
+                    tr!("调用 {tool}" | "calling {tool}")
                 }
-                _ => "working".to_string(),
+                _ => t("处理中", "working").to_string(),
             };
         }
         if !tools.is_empty() {
-            return format!("running {}", Self::tools_label(&tools));
+            let tools = Self::tools_label(&tools);
+            return tr!("运行 {tools}" | "running {tools}");
         }
         if self.last_output.is_none() {
-            return "connecting".to_string();
+            return t("连接中", "connecting").to_string();
         }
         if since >= std::time::Duration::from_secs(10) {
-            return format!("silent {}s", since.as_secs());
+            let secs = since.as_secs();
+            return tr!("{secs}秒无输出" | "silent {secs}s");
         }
-        "waiting".to_string()
+        t("等待中", "waiting").to_string()
     }
 
     /// A tool as the work text names it: its own name in lowercase (as the ⚙ line shows it),
-    /// an MCP call as `server.tool`, `task` as the sub-agent it is.
+    /// an MCP call as `server.tool`, `task` as the sub-agent it is. The name is the tool's,
+    /// not translated; only tango's own words for it are.
     fn tool_label(name: &str) -> String {
         if let Some(rest) = name.strip_prefix("mcp__") {
             return rest.replace("__", ".");
         }
         match name {
-            "task" => "sub-agent".to_string(),
-            "" | "?" => "tool".to_string(),
+            "task" => t("子代理", "sub-agent").to_string(),
+            "" | "?" => t("工具", "tool").to_string(),
             other => other.to_string(),
         }
     }
@@ -14174,15 +14192,22 @@ mod tests {
         app.key(key('h'), &mut serve);
         app.key(ctrl_c, &mut serve);
         assert!(app.input.is_empty() && !app.quit);
-        assert_eq!(app.work_text(), "idle", "clearing does not arm the exit");
+        assert_eq!(
+            app.work_text(),
+            App::idle_text(),
+            "clearing does not arm the exit"
+        );
         // first press on the empty input: the rule shows the hint, nothing quits
         app.key(ctrl_c, &mut serve);
         assert!(!app.quit);
         assert_eq!(app.work_text(), exit_hint());
         // any other key cancels it
         app.key(key('x'), &mut serve);
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &mut serve);
-        assert_eq!(app.work_text(), "idle");
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut serve,
+        );
+        assert_eq!(app.work_text(), App::idle_text());
         // two presses in a row quit
         app.key(ctrl_c, &mut serve);
         app.key(ctrl_c, &mut serve);
@@ -19842,7 +19867,7 @@ mod tests {
         // idle stays clean
         app.busy = false;
         app.turn_started = None;
-        assert_eq!(app.work_text(), "idle");
+        assert_eq!(app.work_text(), App::idle_text());
     }
 
     #[test]
@@ -20703,7 +20728,7 @@ mod tests {
             "the dot leads the work text: {s}"
         );
         app.busy = false;
-        assert_eq!(app.work_text(), "idle");
+        assert_eq!(app.work_text(), App::idle_text());
     }
 
     #[test]
@@ -20772,122 +20797,237 @@ mod tests {
 
     #[test]
     fn busy_dot_leads_the_work_text() {
-        let mut app = App::new();
-        app.busy = true;
-        app.turn_started = None;
-        // busy, and nothing has come back yet: that is "connecting"
-        assert_eq!(app.work_text(), "● connecting");
+        // the phase words are the interface's text: these say what the English is
+        with_lang(crate::lang::Lang::En, || {
+            let mut app = App::new();
+            app.busy = true;
+            app.turn_started = None;
+            // busy, and nothing has come back yet: that is "connecting"
+            assert_eq!(app.work_text(), "● connecting");
+        })
     }
 
     #[test]
     fn the_work_text_names_what_the_turn_is_doing() {
+        // the phase words are the interface's text: these say what the English is
+        with_lang(crate::lang::Lang::En, || {
+            let now = std::time::Instant::now();
+            let ago = |s: u64| Some(now - std::time::Duration::from_secs(s));
+            let mut app = App::new();
+            assert!(app.work_text().contains("idle"));
+            app.busy = true;
+            app.turn_started = Some(now);
+            let phase = |a: &App| a.work_text().split(" · ").next().unwrap().to_string();
+            assert_eq!(
+                phase(&app),
+                "● connecting",
+                "no output yet: waiting for the first token"
+            );
+
+            // the model's output, by kind
+            app.last_output = ago(0);
+            app.last_kind = Some(("thinking", now));
+            assert_eq!(phase(&app), "● thinking");
+            app.last_kind = Some(("text", now));
+            assert_eq!(phase(&app), "● responding");
+            app.last_kind = Some(("tool_call", now));
+            assert_eq!(
+                phase(&app),
+                "● calling tool",
+                "the call's ⚙ line is not there yet"
+            );
+            app.push("⚙ edit ⚙ src/a.ts".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c1".into());
+            assert_eq!(phase(&app), "● calling edit");
+
+            // half a second of silence with the tool still in flight: running it
+            app.last_output = ago(2);
+            assert_eq!(phase(&app), "● running edit");
+            app.push("⚙ bash cargo test".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c2".into());
+            assert_eq!(
+                phase(&app),
+                "● running bash +1",
+                "the newest by name, and how many more"
+            );
+
+            // the model's output outranks a running tool
+            app.last_output = ago(0);
+            app.last_kind = Some(("thinking", now));
+            assert_eq!(phase(&app), "● thinking");
+            app.last_output = ago(2);
+
+            // names: an MCP call, a sub-agent
+            app.lines.clear();
+            app.push("⚙ mcp__github__create_issue ⚙ {}".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c3".into());
+            assert_eq!(phase(&app), "● running github.create_issue");
+            app.lines.clear();
+            app.push("⚙ task explore ⚙ read".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c4".into());
+            assert_eq!(phase(&app), "● running sub-agent");
+
+            // nothing running: waiting, then silent with its age
+            app.lines.clear();
+            app.last_output = ago(3);
+            assert_eq!(phase(&app), "● waiting");
+            app.last_output = ago(12);
+            assert_eq!(phase(&app), "● silent 12s");
+            // a tool in flight keeps the turn from being called silent
+            app.push("⚙ bash sleep 60".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c5".into());
+            assert_eq!(phase(&app), "● running bash");
+
+            // the user's decision outranks everything
+            app.permission = Some(Permission {
+                request: 1,
+                name: "bash".into(),
+                detail: "sleep 60".into(),
+                brief: "waits a minute".into(),
+                reason: String::new(),
+                rules: Vec::new(),
+            });
+            assert_eq!(phase(&app), "● waiting for you");
+            app.permission = None;
+
+            // a retry waiting out its backoff — until output comes again
+            app.lines.clear();
+            app.last_kind = None;
+            // the retry was announced 2 s ago; the last output is older than that
+            app.last_retry = Some((now - std::time::Duration::from_secs(2), 2, 10));
+            app.last_output = ago(5);
+            assert_eq!(phase(&app), "● retrying 2/10");
+            // output came after the retry was announced: the turn's own phase again
+            app.last_output = ago(1);
+            assert_eq!(phase(&app), "● waiting");
+
+            // the whole line: phase, elapsed, received
+            app.turn_started = Some(now - std::time::Duration::from_secs(65));
+            app.turn_chars = 1234;
+            assert!(
+                app.work_text().starts_with("● waiting · 1m05s · ↓"),
+                "{}",
+                app.work_text()
+            );
+
+            // tool names as the work text spells them
+            assert_eq!(
+                App::tool_label("mcp__linear__list_issues"),
+                "linear.list_issues"
+            );
+            assert_eq!(App::tool_label("task"), "sub-agent");
+            assert_eq!(App::tool_label("bash"), "bash");
+            assert_eq!(App::tool_label("?"), "tool");
+        })
+    }
+
+    #[test]
+    fn the_work_text_names_the_phase_in_the_interface_language() {
+        use std::time::Duration;
         let now = std::time::Instant::now();
-        let ago = |s: u64| Some(now - std::time::Duration::from_secs(s));
-        let mut app = App::new();
-        assert!(app.work_text().contains("idle"));
-        app.busy = true;
-        app.turn_started = Some(now);
         let phase = |a: &App| a.work_text().split(" · ").next().unwrap().to_string();
-        assert_eq!(
-            phase(&app),
-            "● connecting",
-            "no output yet: waiting for the first token"
-        );
+        // Chinese: the same phases, with the tool's own name left as it is
+        with_lang(crate::lang::Lang::Zh, || {
+            let mut app = App::new();
+            assert_eq!(app.work_text(), "空闲", "idle, in Chinese");
+            app.busy = true;
+            app.turn_started = Some(now);
+            assert_eq!(phase(&app), "● 连接中");
+            app.last_output = Some(now);
+            app.last_kind = Some(("thinking", now));
+            assert_eq!(phase(&app), "● 思考中");
+            app.last_kind = Some(("text", now));
+            assert_eq!(phase(&app), "● 回复中");
+            app.last_kind = Some(("tool_call", now));
+            assert_eq!(phase(&app), "● 调用 工具", "no ⚙ line yet");
+            app.push("⚙ edit ⚙ src/a.ts".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c1".into());
+            assert_eq!(phase(&app), "● 调用 edit");
+            app.last_output = Some(now - Duration::from_secs(2));
+            assert_eq!(phase(&app), "● 运行 edit");
+            app.push("⚙ bash cargo test".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c2".into());
+            assert_eq!(phase(&app), "● 运行 bash +1");
+            app.lines.clear();
+            app.push("⚙ task explore ⚙ read".to_string(), Tone::Muted);
+            app.lines.last_mut().unwrap().tool_id = Some("c4".into());
+            assert_eq!(phase(&app), "● 运行 子代理");
+            app.lines.clear();
+            app.last_output = Some(now - Duration::from_secs(3));
+            assert_eq!(phase(&app), "● 等待中");
+            app.last_output = Some(now - Duration::from_secs(12));
+            assert_eq!(phase(&app), "● 12秒无输出");
+            app.permission = Some(Permission {
+                request: 1,
+                name: "bash".into(),
+                detail: "sleep 60".into(),
+                brief: "waits a minute".into(),
+                reason: String::new(),
+                rules: Vec::new(),
+            });
+            assert_eq!(phase(&app), "● 等你确认");
+            app.permission = None;
+            app.last_kind = None;
+            app.last_retry = Some((now - Duration::from_secs(2), 2, 10));
+            app.last_output = Some(now - Duration::from_secs(5));
+            assert_eq!(phase(&app), "● 重试 2/10");
 
-        // the model's output, by kind
-        app.last_output = ago(0);
-        app.last_kind = Some(("thinking", now));
-        assert_eq!(phase(&app), "● thinking");
-        app.last_kind = Some(("text", now));
-        assert_eq!(phase(&app), "● responding");
-        app.last_kind = Some(("tool_call", now));
-        assert_eq!(
-            phase(&app),
-            "● calling tool",
-            "the call's ⚙ line is not there yet"
-        );
-        app.push("⚙ edit ⚙ src/a.ts".to_string(), Tone::Muted);
-        app.lines.last_mut().unwrap().tool_id = Some("c1".into());
-        assert_eq!(phase(&app), "● calling edit");
+            // the whole line, and a narrow rule: the counter and the timer go, the dot and
+            // the phase stay (Chinese is double width — the shedding counts in cells)
+            app.last_retry = None;
+            app.last_output = Some(now - Duration::from_secs(3));
+            app.turn_started = Some(now - Duration::from_secs(65));
+            app.turn_chars = 1234;
+            let work = app.work_text();
+            assert!(work.starts_with("● 等待中 · 1m05s · ↓"), "{work}");
+            let plain = Style::default();
+            let text = |w: usize| -> String {
+                App::rule_line(&work, None, w, plain, plain, None)
+                    .spans
+                    .iter()
+                    .map(|s| s.content.to_string())
+                    .collect()
+            };
+            assert!(text(30).starts_with("─ ● 等待中 · 1m05s · ↓1.2k "));
+            assert!(
+                text(20).starts_with("─ ● 等待中 · 1m05s "),
+                "the counter goes first: {}",
+                text(20)
+            );
+            assert!(
+                text(12).starts_with("─ ● 等待中 "),
+                "then the timer: {}",
+                text(12)
+            );
+            assert!(
+                text(5).starts_with("─ ● "),
+                "the dot stays to the last: {}",
+                text(5)
+            );
 
-        // half a second of silence with the tool still in flight: running it
-        app.last_output = ago(2);
-        assert_eq!(phase(&app), "● running edit");
-        app.push("⚙ bash cargo test".to_string(), Tone::Muted);
-        app.lines.last_mut().unwrap().tool_id = Some("c2".into());
-        assert_eq!(
-            phase(&app),
-            "● running bash +1",
-            "the newest by name, and how many more"
-        );
-
-        // the model's output outranks a running tool
-        app.last_output = ago(0);
-        app.last_kind = Some(("thinking", now));
-        assert_eq!(phase(&app), "● thinking");
-        app.last_output = ago(2);
-
-        // names: an MCP call, a sub-agent
-        app.lines.clear();
-        app.push("⚙ mcp__github__create_issue ⚙ {}".to_string(), Tone::Muted);
-        app.lines.last_mut().unwrap().tool_id = Some("c3".into());
-        assert_eq!(phase(&app), "● running github.create_issue");
-        app.lines.clear();
-        app.push("⚙ task explore ⚙ read".to_string(), Tone::Muted);
-        app.lines.last_mut().unwrap().tool_id = Some("c4".into());
-        assert_eq!(phase(&app), "● running sub-agent");
-
-        // nothing running: waiting, then silent with its age
-        app.lines.clear();
-        app.last_output = ago(3);
-        assert_eq!(phase(&app), "● waiting");
-        app.last_output = ago(12);
-        assert_eq!(phase(&app), "● silent 12s");
-        // a tool in flight keeps the turn from being called silent
-        app.push("⚙ bash sleep 60".to_string(), Tone::Muted);
-        app.lines.last_mut().unwrap().tool_id = Some("c5".into());
-        assert_eq!(phase(&app), "● running bash");
-
-        // the user's decision outranks everything
-        app.permission = Some(Permission {
-            request: 1,
-            name: "bash".into(),
-            detail: "sleep 60".into(),
-            brief: "waits a minute".into(),
-            reason: String::new(),
-            rules: Vec::new(),
+            // idle in a {work} is never clipped into a stub, in either language
+            app.busy = false;
+            app.turn_started = None;
+            assert!(App::is_idle(&app.work_text()) && App::is_idle("idle"));
+            app.statusline = Some("{work}".into());
+            assert!(
+                app.status_segments_text_at(20).ends_with(" 空闲 "),
+                "wide enough: {}",
+                app.status_segments_text_at(20)
+            );
+            let tight = app.status_segments_text_at(4);
+            assert!(
+                !tight.contains('空') && !tight.contains('闲'),
+                "too narrow: dropped whole, never cut: {tight:?}"
+            );
         });
-        assert_eq!(phase(&app), "● waiting for you");
-        app.permission = None;
-
-        // a retry waiting out its backoff — until output comes again
-        app.lines.clear();
-        app.last_kind = None;
-        // the retry was announced 2 s ago; the last output is older than that
-        app.last_retry = Some((now - std::time::Duration::from_secs(2), 2, 10));
-        app.last_output = ago(5);
-        assert_eq!(phase(&app), "● retrying 2/10");
-        // output came after the retry was announced: the turn's own phase again
-        app.last_output = ago(1);
-        assert_eq!(phase(&app), "● waiting");
-
-        // the whole line: phase, elapsed, received
-        app.turn_started = Some(now - std::time::Duration::from_secs(65));
-        app.turn_chars = 1234;
-        assert!(
-            app.work_text().starts_with("● waiting · 1m05s · ↓"),
-            "{}",
-            app.work_text()
-        );
-
-        // tool names as the work text spells them
-        assert_eq!(
-            App::tool_label("mcp__linear__list_issues"),
-            "linear.list_issues"
-        );
-        assert_eq!(App::tool_label("task"), "sub-agent");
-        assert_eq!(App::tool_label("bash"), "bash");
-        assert_eq!(App::tool_label("?"), "tool");
+        // English: the same, with the interface set to it — auto is tested in lang.rs
+        with_lang(crate::lang::Lang::En, || {
+            let app = App::new();
+            assert_eq!(app.work_text(), "idle");
+            assert_eq!(App::tool_label("task"), "sub-agent");
+            assert_eq!(App::tool_label("?"), "tool");
+        });
     }
 
     #[test]
@@ -20996,39 +21136,42 @@ mod tests {
 
     #[test]
     fn animations_off_keeps_the_rule_text_but_drops_the_motion() {
-        use ratatui::{Terminal, backend::TestBackend};
-        let mut serve = Serve::mock();
-        let mut app = App::new();
-        assert!(app.animations, "on by default");
-        app.run_slash("/animations off", &mut serve);
-        assert!(!app.animations);
-        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "set_animations");
-        assert_eq!(sent["animations"], false);
-        app.busy = true;
-        app.turn_started = None;
-        let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let buf = term.backend().buffer().clone();
-        let row: Vec<_> = (0..12)
-            .map(|y| (0..60).map(|x| buf[(x, y)].clone()).collect::<Vec<_>>())
-            .find(|r| {
-                r.iter()
-                    .map(|c| c.symbol())
-                    .collect::<String>()
-                    .starts_with("─ ● connecting")
-            })
-            .expect("busy rule row");
-        // no band: every dash after the text shares one style
-        let dashes: Vec<_> = row.iter().skip(12).filter(|c| c.symbol() == "─").collect();
-        assert!(
-            dashes.windows(2).all(|w| w[0].fg == w[1].fg),
-            "no sweep when off"
-        );
-        app.run_slash("/animations", &mut serve);
-        assert!(app.animations, "bare command toggles back on");
-        app.run_slash("/animations maybe", &mut serve);
-        assert!(app.animations, "bad arg changes nothing");
+        // the rule's phase word is the interface's text: the row is found by its English
+        with_lang(crate::lang::Lang::En, || {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut serve = Serve::mock();
+            let mut app = App::new();
+            assert!(app.animations, "on by default");
+            app.run_slash("/animations off", &mut serve);
+            assert!(!app.animations);
+            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!(sent["cmd"], "set_animations");
+            assert_eq!(sent["animations"], false);
+            app.busy = true;
+            app.turn_started = None;
+            let mut term = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let row: Vec<_> = (0..12)
+                .map(|y| (0..60).map(|x| buf[(x, y)].clone()).collect::<Vec<_>>())
+                .find(|r| {
+                    r.iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .starts_with("─ ● connecting")
+                })
+                .expect("busy rule row");
+            // no band: every dash after the text shares one style
+            let dashes: Vec<_> = row.iter().skip(12).filter(|c| c.symbol() == "─").collect();
+            assert!(
+                dashes.windows(2).all(|w| w[0].fg == w[1].fg),
+                "no sweep when off"
+            );
+            app.run_slash("/animations", &mut serve);
+            assert!(app.animations, "bare command toggles back on");
+            app.run_slash("/animations maybe", &mut serve);
+            assert!(app.animations, "bad arg changes nothing");
+        })
     }
 
     #[test]
