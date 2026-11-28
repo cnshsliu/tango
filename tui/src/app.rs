@@ -2016,6 +2016,10 @@ pub struct App {
     /// when the running turn last produced anything (a delta or a tool
     /// result) — sets the rule sweep's speed and the stall dim
     last_output: Option<std::time::Instant>,
+    /// what the model sent last and when — "text", "thinking" or "tool_call": the phase
+    last_kind: Option<(&'static str, std::time::Instant)>,
+    /// a retry waiting out its backoff: when its frame came, with attempt and max
+    last_retry: Option<(std::time::Instant, u64, u64)>,
     /// the rule sweep's head position in cells, advanced per animation frame
     sweep_pos: u64,
     /// the animation frame the sweep was last advanced on
@@ -2202,6 +2206,8 @@ impl App {
             turn_started: None,
             turn_chars: 0,
             last_output: None,
+            last_kind: None,
+            last_retry: None,
             sweep_pos: 0,
             sweep_frame: 0,
             session_full: String::new(),
@@ -6946,6 +6952,7 @@ impl App {
         self.push_user(&text);
         self.jump_to_bottom();
         self.busy = true;
+        self.turn_begun();
         self.prompt_id = serve.command("prompt", prompt_extras(text, images));
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
@@ -8152,6 +8159,7 @@ impl App {
         self.push_user(&text);
         self.jump_to_bottom();
         self.busy = true;
+        self.turn_begun();
         self.prompt_id = serve.command("prompt", prompt_extras(expanded, images));
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
@@ -8223,21 +8231,27 @@ impl App {
                     Some("text") => {
                         self.stream.push_str(d);
                         self.turn_chars += d.chars().count() as u64;
-                        self.last_output = Some(std::time::Instant::now());
+                        self.output_arrived("text");
                     }
                     Some("thinking") => {
                         self.thinking.push_str(d);
                         self.turn_chars += d.chars().count() as u64;
-                        self.last_output = Some(std::time::Instant::now());
+                        self.output_arrived("thinking");
                     }
                     Some("tool_call_start") => {
                         let id = ev["id"].as_str().unwrap_or_default().to_string();
                         self.running_tools.insert(id.clone());
-                        self.push(format!("⚙ {} …", ev["name"].as_str().unwrap_or("?")), Tone::Muted);
+                        self.push(
+                            format!("⚙ {} …", ev["name"].as_str().unwrap_or("?")),
+                            Tone::Muted,
+                        );
                         if let Some(line) = self.lines.last_mut() {
                             line.tool_id = Some(id);
                         }
+                        self.output_arrived("tool_call");
                     }
+                    // the arguments of a call the model is still writing are the model's output
+                    Some("tool_call_delta") => self.output_arrived("tool_call"),
                     _ => {}
                 }
             }
@@ -8398,6 +8412,8 @@ impl App {
                     self.busy = false;
                     self.turn_started = None;
                     self.turn_chars = 0;
+                    self.last_kind = None;
+                    self.last_retry = None;
                     self.current_prompt = None; // the pin retires with the turn
                     // the local queue drains in order: the next ask goes out now
                     if let Some(next) = self.local_queue.first().cloned() {
@@ -9887,6 +9903,11 @@ impl App {
             }
             // a model request failed before any output; serve retries it with backoff
             "retry" => {
+                self.last_retry = Some((
+                    std::time::Instant::now(),
+                    v["attempt"].as_u64().unwrap_or(0),
+                    v["max"].as_u64().unwrap_or(0),
+                ));
                 let text = v["text"].as_str().map(String::from).unwrap_or_else(|| {
                     format!(
                         "⟳ retry {}/{}: {}",
@@ -11980,6 +12001,20 @@ impl App {
         self.permission.is_none() && self.lines.iter().any(|l| l.tool_id.is_some())
     }
 
+    /// A turn begins: whatever the last one left of "what arrived" is gone.
+    fn turn_begun(&mut self) {
+        self.last_output = None;
+        self.last_kind = None;
+        self.last_retry = None;
+    }
+
+    /// Something reached tango from the model: remember what kind, for the work text's phase.
+    fn output_arrived(&mut self, kind: &'static str) {
+        let now = std::time::Instant::now();
+        self.last_output = Some(now);
+        self.last_kind = Some((kind, now));
+    }
+
     fn work_text(&self) -> String {
         if !self.busy {
             if self.exit_pending() {
@@ -11991,14 +12026,90 @@ impl App {
             Some(t0) => {
                 let ms = t0.elapsed().as_millis();
                 format!(
-                    "{} {} · ↓{}",
-                    "●",
+                    "● {} · {} · ↓{}",
+                    self.phase_text(),
                     Self::fmt_elapsed(ms as u64 / 1000),
                     Self::fmt_tokens(self.turn_chars)
                 )
             }
-            None => "● working".to_string(),
+            None => format!("● {}", self.phase_text()),
         }
+    }
+
+    /// The names of the tools in flight, oldest first, as the ⚙ lines carry them.
+    fn tools_in_flight(&self) -> Vec<&str> {
+        self.lines
+            .iter()
+            .filter(|l| l.tool_id.is_some())
+            .filter_map(|l| {
+                l.text
+                    .strip_prefix("⚙ ")
+                    .and_then(|t| t.split_whitespace().next())
+            })
+            .collect()
+    }
+
+    /// What the turn is doing right now, in order of certainty. Each phase names something the
+    /// screen can vouch for — the user's decision is pending, a retry is waiting, a tool is
+    /// running, the model is sending a certain kind of output — and only then a timing.
+    fn phase_text(&self) -> String {
+        if self.permission.is_some() {
+            return "waiting for you".to_string();
+        }
+        let since = self
+            .last_output
+            .map_or(std::time::Duration::MAX, |t| t.elapsed());
+        if let Some((at, attempt, max)) = self.last_retry {
+            // no output since the retry was announced: the wait is the backoff
+            if self.last_output.is_none_or(|t| t < at) {
+                return format!("retrying {attempt}/{max}");
+            }
+        }
+        let tools = self.tools_in_flight();
+        // the model's output outranks a running tool (same order as the band)
+        if since < std::time::Duration::from_millis(500) {
+            return match self.last_kind.map(|(k, _)| k) {
+                Some("thinking") => "thinking".to_string(),
+                Some("text") => "responding".to_string(),
+                Some("tool_call") => {
+                    let name = tools.last().copied().unwrap_or("tool");
+                    format!("calling {}", Self::tool_label(name))
+                }
+                _ => "working".to_string(),
+            };
+        }
+        if !tools.is_empty() {
+            return format!("running {}", Self::tools_label(&tools));
+        }
+        if self.last_output.is_none() {
+            return "connecting".to_string();
+        }
+        if since >= std::time::Duration::from_secs(10) {
+            return format!("silent {}s", since.as_secs());
+        }
+        "waiting".to_string()
+    }
+
+    /// A tool as the work text names it: its own name in lowercase (as the ⚙ line shows it),
+    /// an MCP call as `server.tool`, `task` as the sub-agent it is.
+    fn tool_label(name: &str) -> String {
+        if let Some(rest) = name.strip_prefix("mcp__") {
+            return rest.replace("__", ".");
+        }
+        match name {
+            "task" => "sub-agent".to_string(),
+            "" | "?" => "tool".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    /// Several tools in flight: the newest by name, then how many more.
+    fn tools_label(tools: &[&str]) -> String {
+        let mut s = Self::tool_label(tools.last().copied().unwrap_or("tool"));
+        if tools.len() > 1 {
+            s.push_str(&format!(" +{}", tools.len() - 1));
+        }
+        s
     }
 
     /// The input rule: work state on the left, a rotating tip on the right, dashes between.
@@ -12024,7 +12135,7 @@ impl App {
             }
             if tip.is_some() {
                 tip = None;
-            } else if let Some((head, _)) = work.split_once(" · ") {
+            } else if let Some((head, _)) = work.rsplit_once(" · ") {
                 work = head.to_string();
             } else if let Some((dancer, _)) = work.split_once(' ') {
                 work = dancer.to_string();
@@ -20270,6 +20381,7 @@ mod tests {
             detail: "cargo test".into(),
             brief: "runs the tests".into(),
             reason: String::new(),
+            rules: Vec::new(),
         });
         assert!(!app.tool_in_flight());
         term.draw(|f| app.draw(f)).unwrap();
@@ -20288,7 +20400,142 @@ mod tests {
         let mut app = App::new();
         app.busy = true;
         app.turn_started = None;
-        assert_eq!(app.work_text(), "● working");
+        // busy, and nothing has come back yet: that is "connecting"
+        assert_eq!(app.work_text(), "● connecting");
+    }
+
+    #[test]
+    fn the_work_text_names_what_the_turn_is_doing() {
+        let now = std::time::Instant::now();
+        let ago = |s: u64| Some(now - std::time::Duration::from_secs(s));
+        let mut app = App::new();
+        assert!(app.work_text().contains("idle"));
+        app.busy = true;
+        app.turn_started = Some(now);
+        let phase = |a: &App| a.work_text().split(" · ").next().unwrap().to_string();
+        assert_eq!(
+            phase(&app),
+            "● connecting",
+            "no output yet: waiting for the first token"
+        );
+
+        // the model's output, by kind
+        app.last_output = ago(0);
+        app.last_kind = Some(("thinking", now));
+        assert_eq!(phase(&app), "● thinking");
+        app.last_kind = Some(("text", now));
+        assert_eq!(phase(&app), "● responding");
+        app.last_kind = Some(("tool_call", now));
+        assert_eq!(
+            phase(&app),
+            "● calling tool",
+            "the call's ⚙ line is not there yet"
+        );
+        app.push("⚙ edit ⚙ src/a.ts".to_string(), Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c1".into());
+        assert_eq!(phase(&app), "● calling edit");
+
+        // half a second of silence with the tool still in flight: running it
+        app.last_output = ago(2);
+        assert_eq!(phase(&app), "● running edit");
+        app.push("⚙ bash cargo test".to_string(), Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c2".into());
+        assert_eq!(
+            phase(&app),
+            "● running bash +1",
+            "the newest by name, and how many more"
+        );
+
+        // the model's output outranks a running tool
+        app.last_output = ago(0);
+        app.last_kind = Some(("thinking", now));
+        assert_eq!(phase(&app), "● thinking");
+        app.last_output = ago(2);
+
+        // names: an MCP call, a sub-agent
+        app.lines.clear();
+        app.push("⚙ mcp__github__create_issue ⚙ {}".to_string(), Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c3".into());
+        assert_eq!(phase(&app), "● running github.create_issue");
+        app.lines.clear();
+        app.push("⚙ task explore ⚙ read".to_string(), Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c4".into());
+        assert_eq!(phase(&app), "● running sub-agent");
+
+        // nothing running: waiting, then silent with its age
+        app.lines.clear();
+        app.last_output = ago(3);
+        assert_eq!(phase(&app), "● waiting");
+        app.last_output = ago(12);
+        assert_eq!(phase(&app), "● silent 12s");
+        // a tool in flight keeps the turn from being called silent
+        app.push("⚙ bash sleep 60".to_string(), Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c5".into());
+        assert_eq!(phase(&app), "● running bash");
+
+        // the user's decision outranks everything
+        app.permission = Some(Permission {
+            request: 1,
+            name: "bash".into(),
+            detail: "sleep 60".into(),
+            brief: "waits a minute".into(),
+            reason: String::new(),
+            rules: Vec::new(),
+        });
+        assert_eq!(phase(&app), "● waiting for you");
+        app.permission = None;
+
+        // a retry waiting out its backoff — until output comes again
+        app.lines.clear();
+        app.last_kind = None;
+        // the retry was announced 2 s ago; the last output is older than that
+        app.last_retry = Some((now - std::time::Duration::from_secs(2), 2, 10));
+        app.last_output = ago(5);
+        assert_eq!(phase(&app), "● retrying 2/10");
+        // output came after the retry was announced: the turn's own phase again
+        app.last_output = ago(1);
+        assert_eq!(phase(&app), "● waiting");
+
+        // the whole line: phase, elapsed, received
+        app.turn_started = Some(now - std::time::Duration::from_secs(65));
+        app.turn_chars = 1234;
+        assert!(
+            app.work_text().starts_with("● waiting · 1m05s · ↓"),
+            "{}",
+            app.work_text()
+        );
+
+        // tool names as the work text spells them
+        assert_eq!(
+            App::tool_label("mcp__linear__list_issues"),
+            "linear.list_issues"
+        );
+        assert_eq!(App::tool_label("task"), "sub-agent");
+        assert_eq!(App::tool_label("bash"), "bash");
+        assert_eq!(App::tool_label("?"), "tool");
+    }
+
+    #[test]
+    fn a_narrow_rule_keeps_the_phase_and_drops_the_counter_then_the_timer() {
+        let plain = Style::default();
+        let text = |w: usize| -> String {
+            App::rule_line("● running bash · 12s · ↓1.2k", None, w, plain, plain, None)
+                .spans
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect()
+        };
+        assert!(text(40).starts_with("─ ● running bash · 12s · ↓1.2k "));
+        assert!(
+            text(24).starts_with("─ ● running bash · 12s "),
+            "the counter goes first: {}",
+            text(24)
+        );
+        assert!(
+            text(18).starts_with("─ ● running bash "),
+            "then the timer: {}",
+            text(18)
+        );
     }
 
     #[test]
@@ -20390,11 +20637,19 @@ mod tests {
         let buf = term.backend().buffer().clone();
         let row: Vec<_> = (0..12)
             .map(|y| (0..60).map(|x| buf[(x, y)].clone()).collect::<Vec<_>>())
-            .find(|r| r.iter().map(|c| c.symbol()).collect::<String>().starts_with("─ ● working"))
+            .find(|r| {
+                r.iter()
+                    .map(|c| c.symbol())
+                    .collect::<String>()
+                    .starts_with("─ ● connecting")
+            })
             .expect("busy rule row");
         // no band: every dash after the text shares one style
         let dashes: Vec<_> = row.iter().skip(12).filter(|c| c.symbol() == "─").collect();
-        assert!(dashes.windows(2).all(|w| w[0].fg == w[1].fg), "no sweep when off");
+        assert!(
+            dashes.windows(2).all(|w| w[0].fg == w[1].fg),
+            "no sweep when off"
+        );
         app.run_slash("/animations", &mut serve);
         assert!(app.animations, "bare command toggles back on");
         app.run_slash("/animations maybe", &mut serve);

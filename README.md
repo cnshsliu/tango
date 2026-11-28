@@ -766,8 +766,14 @@ Anthropic-style endpoints taken from `message_start` or, when a gateway sends ze
 When an endpoint reports no input count at all, ctx shows tango's own estimate of the history instead of 0. Session ids are shown
 short everywhere (status bar, `/send`, handoff/takeover, mail notices, `/tasks`, `tango --sessions`): a uuid's
 last `-` part, e.g. `0ad2040a8182`, which every id-taking command accepts; clicking `sess …` copies the full id. The rule above the input
-carries the work state on its left end — `idle`, or the elapsed time and
-received characters behind a steady `●` — and
+carries the work state on its left end — `idle`, or behind a steady `●` what the turn is doing,
+then the elapsed time and the received characters: `connecting` (nothing has come back yet),
+`thinking`, `responding`, `calling bash` (the model is writing a tool call), `running bash` (the tool
+is in flight and nothing is arriving; an MCP call reads `running github.create_issue`, a `task`
+reads `running sub-agent`, several read `running bash +1`), `waiting` (half a second or more of
+silence with nothing running), `silent 12s` (ten seconds or more of it), `waiting for you` (a permission
+dialog is open), `retrying 2/10` (a retry is waiting out its backoff). The model's output outranks a
+running tool, as on the band — and
 a rotating tip on its right end during long turns; on a narrow terminal the tip goes first, then the
 counter, then the timer. While a turn runs, a band of light flows along the rule's dashes, and what it
 shows is ordered by priority: the model's output first — text or thinking arriving, a bright cyan band
