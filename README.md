@@ -52,7 +52,7 @@ stderr. `no_proxy` is honoured (a local model goes direct); `all_proxy` is not r
 |                                      | `google/gemini-4-carbon`, `google/gemini-3.8-flash`                                                                       | `GEMINI_API_KEY`            |
 |                                      | `xai/grok-4.7`, `xai/grok-build-0.1`                                                                                      | `XAI_API_KEY`               |
 | Aggregator (one key, many vendors)   | `openrouter/…` — 10 free (`…:free`) + 18 paid flagships, e.g. `openrouter/baidu/ernie-5.5-flash-preview:free`             | `OPENROUTER_API_KEY`        |
-| Local                                | `local/phai-a1-35b` (NovaMLX at 127.0.0.1:6590, text only, zero cost so it lists under "free")                            | `NOVA_API_KEY`              |
+| Local                                | `local/phai-a1-35b`, `local/ling-3.2-air` (NovaMLX at 127.0.0.1:6590, text only, zero cost so they list under "free") | `NOVA_API_KEY`              |
 
 A source with its own platform keeps every model it serves in one group: OpenRouter's `:free`
 variants sit next to its paid ones, so the suffix is what marks a free model (the model search
@@ -758,8 +758,14 @@ last `-` part, e.g. `0ad2040a8182`, which every id-taking command accepts; click
 carries the work state on its left end — `idle`, or the elapsed time and
 received characters behind a steady `●` — and
 a rotating tip on its right end during long turns; on a narrow terminal the tip goes first, then the
-counter, then the timer. While a turn runs, a cyan band of light flows along the rule's dashes: fast
-while text streams, a slow drift while waiting on tools; after 10s with no output it stops and dims.
+counter, then the timer. While a turn runs, a band of light flows along the rule's dashes, and what it
+shows is ordered by priority: the model's output first — text or thinking arriving, a bright cyan band
+that runs; under it the work of a tool — a command, an MCP call or a sub-agent still in flight while
+nothing arrives, a subdued violet band that drifts for as long as the tool runs; then waiting — nothing
+arriving and nothing running (the model between tokens, before its first one, a permission wait), the
+cyan band drifting slowly; and after 10s of that, silence — the band stops and the rule dims. When the
+model outputs while a tool runs, the band is cyan: the model's output outranks the tool's work. A `/bg`
+process never counts as a tool in flight — it returned when it started.
 Terminals without 24-bit color get the same band (and the thinking bar's wave) in xterm 256 colors. `/animations off` (saved as
 `"animations": false` in config) keeps the text and drops the motion: steady dot, no band, static
 thinking bar and splash.

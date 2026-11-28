@@ -1476,22 +1476,55 @@ fn thinking_bar_color(frame: u128, local_row: usize, animate: bool) -> Color {
     wave[phase as usize]
 }
 
-/// How quickly output is arriving, as the rule sweep's speed in cells per
-/// animation frame: streaming (output in the last 0.5s) runs, waiting on a
-/// tool or the network (under 10s) drifts, past 10s of silence it stops.
-fn sweep_speed(since_output: std::time::Duration) -> u64 {
+/// What the rule's band says about the turn, in order of visual priority: the model's
+/// output first, the work of a tool under it, then waiting, and silence last.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Band {
+    /// Output arrived in the last 0.5 s (the model's text or thinking, a tool's result, a
+    /// sub-agent's step): the bright cyan band runs.
+    Streaming,
+    /// Nothing arrived for a moment, but a foreground tool is still running (a command, an MCP
+    /// call, a sub-agent): a subdued violet band drifts. It keeps drifting as long as the tool
+    /// runs — the work is real, only not the model's.
+    Tool,
+    /// Nothing arrived for a moment and no tool runs — the model between tokens, before its
+    /// first one, a permission wait under 10 s: the cyan band drifts, slow.
+    Waiting,
+    /// No output for 10 s and no tool running (a permission wait, a stream gone quiet): the
+    /// band stops and the rule dims.
+    Stalled,
+}
+
+impl Band {
+    /// Cells per animation frame: the model's output runs, everything else drifts, silence stops.
+    fn speed(self) -> u64 {
+        match self {
+            Band::Streaming => 2,
+            Band::Tool | Band::Waiting => 1,
+            Band::Stalled => 0,
+        }
+    }
+}
+
+/// `since_output`: how long ago anything reached tango. `tool_running`: a foreground tool call
+/// is in flight (and no permission dialog is holding it — then nothing runs yet). When both
+/// the model and a tool are at work the model wins: its output is what the band shows.
+fn band_state(since_output: std::time::Duration, tool_running: bool) -> Band {
     match since_output.as_millis() {
-        0..500 => 2,
-        500..10_000 => 1,
-        _ => 0,
+        0..500 => Band::Streaming,
+        500..10_000 if tool_running => Band::Tool,
+        500..10_000 => Band::Waiting,
+        _ if tool_running => Band::Tool,
+        _ => Band::Stalled,
     }
 }
 
 /// Color of rule cell `x` when the sweep head is at `head` (wrapping over
-/// `width` cells): a 7-cell cyan band with a bright core over the dim rule.
-/// None = the cell keeps the plain rule style.
-fn sweep_color(x: usize, head: u64, width: usize, stalled: bool) -> Option<Color> {
-    if width == 0 || stalled {
+/// `width` cells): a 7-cell band with a bright core over the dim rule — cyan
+/// for the model's output and for waiting, a subdued violet while a tool does
+/// the work. None = the cell keeps the plain rule style.
+fn sweep_color(x: usize, head: u64, width: usize, band: Band) -> Option<Color> {
+    if width == 0 || band == Band::Stalled {
         return None;
     }
     let head = (head % width as u64) as usize;
@@ -1508,8 +1541,27 @@ fn sweep_color(x: usize, head: u64, width: usize, stalled: bool) -> Option<Color
     ];
     // xterm 256-color cube stand-ins, bright cyan down to dark teal
     const BAND_256: [u8; 7] = [123, 87, 45, 38, 31, 24, 23];
+    // a tool at work: the same shape in violet, a step dimmer than the cyan — it never
+    // outshines the model's output
+    const TOOL: [Color; 7] = [
+        Color::Rgb(150, 132, 205),
+        Color::Rgb(118, 102, 172),
+        Color::Rgb(92, 78, 140),
+        Color::Rgb(70, 58, 108),
+        Color::Rgb(54, 44, 84),
+        Color::Rgb(42, 34, 66),
+        Color::Rgb(32, 26, 50),
+    ];
+    const TOOL_256: [u8; 7] = [141, 135, 98, 97, 60, 54, 17];
+    let violet = band == Band::Tool;
     if supports_truecolor() {
-        BAND.get(behind).copied()
+        if violet {
+            TOOL.get(behind).copied()
+        } else {
+            BAND.get(behind).copied()
+        }
+    } else if violet {
+        TOOL_256.get(behind).map(|&i| Color::Indexed(i))
     } else {
         BAND_256.get(behind).map(|&i| Color::Indexed(i))
     }
@@ -11082,12 +11134,16 @@ impl App {
             None
         };
         let anim = if self.busy && self.animations {
-            let since = self.last_output.map_or(std::time::Duration::ZERO, |t| t.elapsed());
-            let speed = sweep_speed(since);
+            let since = self
+                .last_output
+                .map_or(std::time::Duration::ZERO, |t| t.elapsed());
+            let tool_running = self.tool_in_flight();
+            let band = band_state(since, tool_running);
+            let speed = band.speed();
             let frames = self.think_frame.saturating_sub(self.sweep_frame).min(8) as u64;
             self.sweep_pos = self.sweep_pos.wrapping_add(frames * speed);
             self.sweep_frame = self.think_frame;
-            Some((self.sweep_pos, speed == 0))
+            Some((self.sweep_pos, band))
         } else {
             None
         };
@@ -11844,6 +11900,13 @@ impl App {
     /// "● 12s · ↓14.0k" (a steady dot) while a turn runs, "idle" otherwise.
     /// Lives on the input rule's
     /// left end (and in a custom statusline's {work}); the default status bar no longer carries it.
+    /// A foreground tool call is in flight: a ⚙ line still carries its tool id (the result
+    /// clears it). Behind an open permission dialog nothing runs yet, so that does not count —
+    /// and a /bg process returned long ago, so it never does.
+    fn tool_in_flight(&self) -> bool {
+        self.permission.is_none() && self.lines.iter().any(|l| l.tool_id.is_some())
+    }
+
     fn work_text(&self) -> String {
         if !self.busy {
             if self.exit_pending() {
@@ -11876,7 +11939,7 @@ impl App {
         width: usize,
         dash: Style,
         live: Style,
-        anim: Option<(u64, bool)>,
+        anim: Option<(u64, Band)>,
     ) -> Line<'static> {
         let mut work = work.to_string();
         let mut tip = tip.map(str::to_string);
@@ -11897,7 +11960,7 @@ impl App {
             }
         }
         let right = tip.map(|t| format!(" {t} ─")).unwrap_or_default();
-        let Some((head, stalled)) = anim else {
+        let Some((head, band)) = anim else {
             let left = format!("─ {work} ");
             let fill = width.saturating_sub(display_width(&left) + display_width(&right));
             return Line::from(vec![
@@ -11907,6 +11970,7 @@ impl App {
             ]);
         };
         let mut spans = vec![Span::styled("─ ", dash)];
+        let stalled = band == Band::Stalled;
         let rest = match work.strip_prefix('●') {
             Some(rest) => {
                 // steady while working; greys out with the rest on a stall
@@ -11926,7 +11990,7 @@ impl App {
         // the dashes, cell by cell where the band lights them, merged runs elsewhere
         let mut run = 0usize;
         for x in 0..fill {
-            match sweep_color(x, head, fill, stalled) {
+            match sweep_color(x, head, fill, band) {
                 Some(c) => {
                     if run > 0 {
                         spans.push(Span::styled("─".repeat(run), dash));
@@ -20069,6 +20133,64 @@ mod tests {
     }
 
     #[test]
+    fn a_tool_in_flight_drifts_the_band_in_violet_while_the_rule_would_otherwise_stall() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let violet = [
+            Color::Rgb(150, 132, 205),
+            Color::Rgb(118, 102, 172),
+            Color::Rgb(92, 78, 140),
+            Color::Rgb(70, 58, 108),
+            Color::Rgb(54, 44, 84),
+            Color::Rgb(42, 34, 66),
+            Color::Rgb(32, 26, 50),
+        ];
+        let mut app = App::new();
+        app.busy = true;
+        app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(45));
+        app.animations = true;
+        // silence for 40 s, nothing running: the rule stalls — no band anywhere
+        app.last_output = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
+        assert!(!app.tool_in_flight());
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let count = |t: &Terminal<TestBackend>| {
+            t.backend()
+                .buffer()
+                .content
+                .iter()
+                .filter(|c| violet.contains(&c.fg))
+                .count()
+        };
+        assert_eq!(count(&term), 0, "stalled: the band is gone");
+
+        // a ⚙ line with its tool id: a command is running — the violet band drifts
+        app.push("⚙ bash cargo test", Tone::Muted);
+        app.lines.last_mut().unwrap().tool_id = Some("c1".into());
+        assert!(app.tool_in_flight());
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(count(&term) > 0, "a tool at work: violet on the rule");
+
+        // behind a permission dialog nothing runs yet: back to the stall
+        app.permission = Some(Permission {
+            request: 1,
+            name: "bash".into(),
+            detail: "cargo test".into(),
+            brief: "runs the tests".into(),
+            reason: String::new(),
+        });
+        assert!(!app.tool_in_flight());
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(count(&term), 0, "waiting for the user: no band");
+
+        // the result arrives and clears the id: no tool, and output just came in: the model's cyan runs
+        app.permission = None;
+        app.lines.last_mut().unwrap().tool_id = None;
+        app.last_output = Some(std::time::Instant::now());
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(count(&term), 0, "streaming again is cyan, never violet");
+    }
+
+    #[test]
     fn busy_dot_leads_the_work_text() {
         let mut app = App::new();
         app.busy = true;
@@ -20077,34 +20199,84 @@ mod tests {
     }
 
     #[test]
-    fn rule_sweep_runs_with_output_and_stops_on_a_stall() {
+    fn the_band_shows_the_model_first_then_a_tool_then_waiting_then_silence() {
         use std::time::Duration;
-        assert_eq!(sweep_speed(Duration::from_millis(100)), 2, "streaming runs");
-        assert_eq!(sweep_speed(Duration::from_secs(3)), 1, "waiting drifts");
-        assert_eq!(sweep_speed(Duration::from_secs(11)), 0, "silence stops");
+        let s = |ms: u64, tool: bool| band_state(Duration::from_millis(ms), tool);
+        // the model's output outranks everything, for half a second after it arrived
+        assert_eq!(s(100, false), Band::Streaming, "output just arrived: runs");
+        assert_eq!(
+            s(100, true),
+            Band::Streaming,
+            "output and a tool both: the model wins"
+        );
+        // a tool in flight keeps the band drifting, in its own colour, however long it takes
+        assert_eq!(s(3_000, true), Band::Tool);
+        assert_eq!(
+            s(40_000, true),
+            Band::Tool,
+            "a 40 s command: still drifting"
+        );
+        // without one, the rule waits for ten seconds and then calls it a stall
+        assert_eq!(s(3_000, false), Band::Waiting);
+        assert_eq!(
+            s(11_000, false),
+            Band::Stalled,
+            "a permission wait: silence"
+        );
+        assert_eq!(Band::Streaming.speed(), 2);
+        assert_eq!(Band::Tool.speed(), 1);
+        assert_eq!(Band::Waiting.speed(), 1);
+        assert_eq!(Band::Stalled.speed(), 0);
         // the band: head brightest, a fading trail to its left, wrapping
         // (truecolor or the 256-color fallback, the band shape is the same)
-        let head = sweep_color(10, 10, 40, false).unwrap();
-        let trail = sweep_color(7, 10, 40, false).unwrap();
+        let head = sweep_color(10, 10, 40, Band::Streaming).unwrap();
+        let trail = sweep_color(7, 10, 40, Band::Streaming).unwrap();
         assert_ne!(head, trail);
-        assert!(sweep_color(11, 10, 40, false).is_none(), "nothing ahead of the head");
-        assert!(sweep_color(38, 1, 40, false).is_some(), "the trail wraps");
-        assert!(sweep_color(10, 10, 40, true).is_none(), "stalled: no band");
+        assert!(
+            sweep_color(11, 10, 40, Band::Streaming).is_none(),
+            "nothing ahead of the head"
+        );
+        assert!(
+            sweep_color(38, 1, 40, Band::Streaming).is_some(),
+            "the trail wraps"
+        );
+        assert!(
+            sweep_color(10, 10, 40, Band::Stalled).is_none(),
+            "stalled: no band"
+        );
+        // a tool's band has the same shape in another colour: violet, never the cyan
+        assert_ne!(
+            sweep_color(10, 10, 40, Band::Tool),
+            sweep_color(10, 10, 40, Band::Waiting)
+        );
+        assert!(sweep_color(10, 10, 40, Band::Tool).is_some());
+        assert!(sweep_color(11, 10, 40, Band::Tool).is_none());
         // a stalled rule greys the dot; it still reads the same text
         let plain = Style::default();
         let live = Style::default().fg(Color::Green);
-        let l = App::rule_line("● 12s · ↓1.0k", None, 40, plain, live, Some((5, true)));
+        let l = App::rule_line(
+            "● 12s · ↓1.0k",
+            None,
+            40,
+            plain,
+            live,
+            Some((5, Band::Stalled)),
+        );
         let dot = l.spans.iter().find(|s| s.content == "●").unwrap();
         assert_eq!(dot.style, plain, "stalled dot drops the live color");
         let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(t.starts_with("─ ● 12s · ↓1.0k ─"), "{t}");
         assert_eq!(display_width(&t), 40);
         // live: the dot is steady bold live color
-        let l = App::rule_line("● 12s", None, 30, plain, live, Some((5, false)));
+        let l = App::rule_line("● 12s", None, 30, plain, live, Some((5, Band::Waiting)));
         let dot = l.spans.iter().find(|s| s.content == "●").unwrap();
         assert_eq!(dot.style.fg, Some(Color::Green));
         let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(display_width(&t), 30, "the band never changes the width: {t}");
+        assert_eq!(
+            display_width(&t),
+            30,
+            "the band never changes the width: {t}"
+        );
     }
 
     #[test]
