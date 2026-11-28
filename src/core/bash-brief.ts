@@ -39,6 +39,12 @@ export function briefCommand(cmd: string): string {
   const rmForceOnly = /^-[\w-]*f/.test(words[1] ?? '') && !rmFlags;
 
   switch (true) {
+    case program === 'kill' && (words[1] === '-0' || (words[1] === '-s' && words[2] === '0')):
+      return `检查进程是否存在：${args(s)}${at}`;
+    case program === 'kill' && (words[1] === '-l' || words[1] === '-L'):
+      return `列出信号${at}`;
+    case program === 'kill' || program === 'pkill' || program === 'killall':
+      return `结束进程：${args(s)}${at}`;
     case program === 'rm':
       return `删除${rmFlags ? '（递归+强制）' : rmForceOnly ? '（强制）' : ''}：${args(s)}${at}`;
     case program === 'mv':

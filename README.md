@@ -422,7 +422,18 @@ same line would ask again every time. The dialog's hint names what `a` remembers
 or `&` inside quotes do not, nor does the `&` of `2>&1`; `NAME=value` assignments, shell keywords (`for … do … done`,
 `if … then … fi`, `{ … }`) and heredoc bodies (up to their terminator line, even when commands
 follow it) are not commands, so a script written with `cat > f <<'EOF'` never turns its code into
-rules. Since `bash:rm` then allows any `rm`, prefer `y` for one-offs.
+rules. A rule matches the program a segment runs, so `bash:rm` covers `echo x && rm y`,
+`timeout 5 rm y` and `for n in 1; do rm y; done`, and does not cover a different program
+later on the line. `nohup`, `timeout`, `nice`, `env`, `command` and `exec` are wrappers:
+the rule is the program after them, so an allowed `nohup` does not allow `nohup rm`.
+Ask mode does not ask for a liveness check or a preview: `kill -0`, `kill -s 0`, `kill -l`,
+`git push --dry-run` / `-n`, `git clean -n` / `--dry-run`, `rsync -n` / `--dry-run` (this
+stands with `--delete` too). A real `kill`, `git push` or `git clean -fd` still asks.
+`curl url | sh` and `iwr url | iex` still ask unless the shell program itself is allowed;
+allowing `curl` is not enough. A command inside `$(…)`, backticks or `<(…)` is judged on its
+own (double quotes still run it; single quotes do not). `bash -c`, `sh -c` and `eval` are
+judged by the script they run, so `bash:bash` does not allow `bash -c 'rm …'`. The `permission_request` frame carries `rules`, the list
+`a` saves. Since `bash:rm` then allows any `rm`, prefer `y` for one-offs.
 Rules are live, not a snapshot from startup: they are re-read whenever a config file changes, so
 an `a` pressed in one window applies to every open session from its next decision on, and a rule
 that is removed stops applying just as fast. They follow the directory the session is in: after
@@ -673,7 +684,7 @@ skip that queue so they land mid-turn. A client switches sessions by respawning 
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. Frames: `hello` (session/model/tools/context, and with them `effort` and the `efforts` the model takes) → `stream`
-(token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
+(token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
 `btw_stream` frames and never enter session history. stdin EOF lets queued work finish, so pipes

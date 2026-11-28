@@ -20,7 +20,7 @@ import { reconcileTasks, startBgTask, stopTask, updateTask, type BgTask } from '
 import { bridgeName, connectServers } from './core/mcp.js';
 import { MCP_CATALOG } from './core/mcp-catalog.js';
 import { worktreeCreate, worktreeList, worktreeMerge, worktreeRemove } from './core/worktrees.js';
-import { parseRule } from './core/permissions.js';
+import { parseRule, suggestRules } from './core/permissions.js';
 import { briefCommand } from './core/bash-brief.js';
 import { restoreSnapshot, snapshotFileList } from './core/git-snapshot.js';
 import { type Config, hasKey, keyProblem, loadConfig, loadModels, pickModel, saveConfig, sessionsDir, tangoDir } from './core/config.js';
@@ -230,7 +230,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       const request = ++reqSeq;
       pending.set(request, resolve);
       out({ type: 'permission_request', request, call: { id: call.id, name: call.name, input: call.input }, reason,
-      brief: typeof (call.input as any)?.command === 'string' ? briefCommand(String((call.input as any).command)) : '' });
+      brief: typeof (call.input as any)?.command === 'string' ? briefCommand(String((call.input as any).command)) : '',
+      // the rules "a" should save. The TUI used to re-parse the command and stored
+      // shell keywords and `2>&1` fragments; the server's list is the one decide() honors.
+      rules: suggestRules(call) });
     })) satisfies AskFn;
 
   agent.events.on('message', ({ message }) => out({ type: 'message', message }));

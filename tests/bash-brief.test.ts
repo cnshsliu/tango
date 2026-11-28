@@ -13,6 +13,8 @@ test('briefCommand summarizes common risky shapes in plain language', () => {
   // rm with flags
   assert.equal(briefCommand('rm -rf /tmp/build /tmp/cache'), '删除（递归+强制）：/tmp/build /tmp/cache');
   assert.equal(briefCommand('rm a.txt'), '删除：a.txt');
+  assert.equal(briefCommand('kill -0 123'), '检查进程是否存在：123');
+  assert.equal(briefCommand('kill -9 123'), '结束进程：123');
   // overwrite / append redirects
   assert.equal(briefCommand('echo hi > out.txt'), '覆盖写入 out.txt');
   assert.equal(briefCommand('echo hi >> out.txt'), '向 out.txt 追加');

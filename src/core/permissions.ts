@@ -125,12 +125,12 @@ export function ruleMatches(rule: AllowRule, call: ToolCallBlock, cwd: string): 
     // the platform's separator is the directory boundary (a `\` on Windows)
     return target === prefix || target.startsWith(prefix + sep);
   }
-  // bash: the rule covers the leading command tokens before ; && || |
+  // bash: the rule covers the leading real command (assignments, keywords and wrappers skipped)
   if (call.name !== 'bash') return false;
-  // same segmentation as the tail re-check: quotes respected, newlines separate
-  const first = bashSegments(String(input.command ?? ''))[0] ?? '';
-  const prefix = rule.value;
-  return first === prefix || first.startsWith(prefix + ' ');
+  const lead = bashSegments(String(input.command ?? '')).map((s) => bashSegmentRule(s)).find((r): r is string => !!r);
+  if (!lead) return false;
+  const value = lead.slice('bash:'.length);
+  return value === rule.value || value.startsWith(rule.value + ' ');
 }
 
 /** Tools whose second word is a subcommand (git branch …, npm publish …). */
@@ -140,9 +140,6 @@ const SUBCOMMAND_TOOLS = new Set([
   'service', 'gh', 'tango'
 ]);
 
-/** The rule for one bash command segment: the command word plus its subcommand for
- * known multi-word tools (`git branch -D x` → `bash:git branch`; `rm -rf /tmp` → `bash:rm`).
- * Leading `NAME=value` assignments are skipped (`F="a.docx" && python3 …` is python3). */
 /** Shell grammar words: they lead a segment but name no command (`do echo x` runs echo). */
 const SHELL_KEYWORDS = new Set([
   'for', 'in', 'do', 'done', 'while', 'until', 'if', 'then', 'else', 'elif', 'fi',
@@ -150,25 +147,87 @@ const SHELL_KEYWORDS = new Set([
   '&' // PowerShell's call operator: `& "C:\tools\x.exe" …` names no command of its own
 ]);
 
-function bashSegmentRule(seg: string): string | null {
-  // "(cd x" / "{ ls" / "done)": grouping punctuation glued to a word is not part of it
-  const toks = seg.replace(/^[({]+/, '').replace(/[)}]+$/, '').split(/\s+/).filter(Boolean);
-  let cmd: string | undefined;
-  for (let j = 0; j < toks.length; j++) {
-    const t = toks[j];
-    const name = t.split('=')[0];
-    if (t.includes('=') && name && /^\w+$/.test(name)) continue;
-    // `for x in a b` / `case $x in`: the whole header is grammar, no command in it
-    if (t === 'for' || t === 'select' || t === 'case') return null;
-    if (SHELL_KEYWORDS.has(t) || /^[)}]+$/.test(t)) continue;
-    cmd = t;
-    break;
+/** These name no effect of their own. The command after them is the one that matters
+ * (`timeout 5 rm x` is `rm`; `nohup rm` must not become safe just because `nohup` was allowed). */
+const SIMPLE_WRAPPERS = new Set(['nohup', 'command', 'exec', 'setsid', 'chronic', 'stdbuf']);
+
+const INTERPRETERS = new Set([
+  'bash', 'sh', 'zsh', 'dash', 'ksh', 'ash', 'fish', 'pwsh', 'powershell', 'python', 'python3', 'perl', 'ruby', 'node', 'nodejs'
+]);
+
+/** Reasons that are about the line (a redirect, a device, a download piped to a shell),
+ * not about whichever word happens to be the command. */
+const LINE_LEVEL = new Set(['writes to a system path', 'writes to a device', 'writes to a raw device', 'runs a downloaded script', 'runs downloaded code']);
+
+function segmentTokens(seg: string): string[] {
+  return seg.replace(/^[({]+/, '').replace(/[)}]+$/, '').split(/\s+/).filter(Boolean);
+}
+
+/** How far `toks[i]` (a wrapper) reaches, or null when it is not a wrapper. */
+function wrapperSkip(toks: string[], i: number): number | null {
+  const t = toks[i];
+  if (SIMPLE_WRAPPERS.has(t)) return i + 1;
+  if (t === 'env') {
+    let j = i + 1;
+    while (j < toks.length && (toks[j].startsWith('-') || /^\w+=/.test(toks[j]))) j++;
+    return j;
   }
-  if (!cmd) return null;
-  // a word that cannot be a command name (quote fragments, code): nothing to remember
-  if (!/^[\w./~+-][\w./~+@:-]*$/.test(cmd)) return null;
-  const i = toks.indexOf(cmd);
-  const sub = SUBCOMMAND_TOOLS.has(cmd) && /^\w[\w.-]*$/.test(toks[i + 1] ?? '') ? ` ${toks[i + 1]}` : '';
+  if (t === 'nice' || t === 'ionice') {
+    let j = i + 1;
+    while (j < toks.length && toks[j].startsWith('-')) {
+      if (toks[j] === '-n' || toks[j] === '-c' || toks[j] === '--adjustment' || toks[j] === '--classdata') j += 2;
+      else j++;
+    }
+    return j;
+  }
+  if (t === 'timeout') {
+    let j = i + 1;
+    while (j < toks.length && toks[j].startsWith('-')) {
+      if (toks[j] === '--') { j++; break; }
+      if (toks[j] === '-k' || toks[j] === '-s' || toks[j] === '--kill-after' || toks[j] === '--signal') j += 2;
+      else j++;
+    }
+    if (j < toks.length && /^[\d.]+[a-z]*$/.test(toks[j])) j++;
+    return j;
+  }
+  return null;
+}
+
+/** Index of the program this segment actually runs, after assignments, grammar and wrappers. -1 when there is none. */
+function commandIndex(toks: string[]): number {
+  let i = 0;
+  while (i < toks.length) {
+    const t = toks[i];
+    const name = t.split('=')[0];
+    if (t.includes('=') && name && /^\w+$/.test(name)) { i++; continue; }
+    // `for x in a b` / `case $x in`: the whole header is grammar, no command in it
+    if (t === 'for' || t === 'select' || t === 'case') return -1;
+    if (SHELL_KEYWORDS.has(t) || /^[)}]+$/.test(t)) { i++; continue; }
+    if (t.startsWith('-')) { i++; continue; }
+    const wrapped = wrapperSkip(toks, i);
+    if (wrapped != null) { i = wrapped; continue; }
+    if (!/^[\w./~+-][\w./~+@:-]*$/.test(t)) return -1;
+    return i;
+  }
+  return -1;
+}
+
+/** Program and arguments of one segment. Empty when the segment is only grammar or a quote fragment. */
+function effectiveArgv(seg: string): string[] {
+  const toks = segmentTokens(seg);
+  const i = commandIndex(toks);
+  return i < 0 ? [] : toks.slice(i);
+}
+
+/** The rule for one bash command segment: the command word plus its subcommand for
+ * known multi-word tools (`git branch -D x` → `bash:git branch`; `rm -rf /tmp` → `bash:rm`).
+ * Leading `NAME=value` assignments, shell keywords and wrappers are skipped
+ * (`F="a.docx" && python3 …` is python3; `timeout 5 rm x` is rm). */
+function bashSegmentRule(seg: string): string | null {
+  const argv = effectiveArgv(seg);
+  const cmd = argv[0];
+  if (!cmd || !/^[\w./~+-][\w./~+@:-]*$/.test(cmd)) return null;
+  const sub = SUBCOMMAND_TOOLS.has(cmd) && /^\w[\w.-]*$/.test(argv[1] ?? '') ? ` ${argv[1]}` : '';
   return `bash:${cmd}${sub}`;
 }
 
@@ -185,8 +244,7 @@ export function suggestRules(call: ToolCallBlock): string[] {
   if (name === 'bash') {
     const out: string[] = [];
     for (const seg of bashSegments(String(input.command ?? ''))) {
-      const r = bashSegmentRule(seg);
-      if (r && !out.includes(r)) out.push(r);
+      for (const r of rulesForSegment(seg)) if (!out.includes(r)) out.push(r);
     }
     return out;
   }
@@ -231,6 +289,332 @@ function bashSegments(command: string): string[] {
   return out.map((s) => s.trim()).filter(Boolean);
 }
 
+/** `kill -0` / `kill -l` check or list. They send no signal. */
+function isSignalProbe(cmd: string, args: string[]): boolean {
+  if (cmd !== 'kill' && cmd !== 'pkill' && cmd !== 'killall') return false;
+  if (cmd === 'kill' && (args[0] === '-l' || args[0] === '-L')) return true;
+  if (args[0] === '-0') return true;
+  if ((args[0] === '-s' || args[0] === '-n' || args[0] === '--signal') && args[1] === '0') return true;
+  return false;
+}
+
+/** A short-option cluster that contains `n` (`-n`, `-nfd`, `-avn`) or an explicit dry-run flag. */
+function isDryRun(args: string[]): boolean {
+  return args.some((a) => a === '--dry-run' || a === '-n' || /^-[A-Za-z]*n[A-Za-z]*$/.test(a));
+}
+
+/** `git -C dir <sub> …` with the global options removed, so risk rules see the subcommand. */
+function gitLine(args: string[]): string {
+  const rest: string[] = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (rest.length === 0 && a.startsWith('-')) {
+      if (a === '-C' || a === '-c' || a === '--git-dir' || a === '--work-tree' || a === '--namespace') i++;
+      continue;
+    }
+    rest.push(a);
+  }
+  return ['git', ...rest].join(' ');
+}
+
+/** `git push -n` and `git clean -n` print a plan. They do not publish or delete. */
+function gitIsPreview(args: string[]): boolean {
+  const parts = gitLine(args).split(/\s+/);
+  const sub = parts[1] ?? '';
+  if (sub !== 'push' && sub !== 'clean') return false;
+  return isDryRun(parts.slice(2));
+}
+
+function runsInlineScript(cmd: string, args: string[]): boolean {
+  if (cmd === 'eval') return args.length > 0;
+  if (!INTERPRETERS.has(cmd)) return false;
+  return args.some((a) => a === '-c' || a === '-lc' || a === '--command');
+}
+
+/** The script an interpreter runs inline, with quotes removed so `bash -c 'rm x'` reads as `rm x`. */
+function inlineBody(seg: string): string | null {
+  const flat = seg.replace(/['"`]/g, ' ');
+  const argv = effectiveArgv(flat);
+  if (!argv.length) return null;
+  if (argv[0] === 'eval') return argv.slice(1).join(' ') || null;
+  const i = argv.findIndex((a) => a === '-c' || a === '-lc' || a === '--command');
+  if (i < 0) return null;
+  const body = argv.slice(i + 1).join(' ');
+  return body || null;
+}
+
+/** Drop liveness probes so an inline script is not flagged for `kill -0` alone. */
+function scrubProbes(text: string): string {
+  return text
+    .replace(/\b(kill|pkill|killall)\s+(-0\b|-s\s+0\b|-n\s+0\b|--signal\s+0\b)/g, ' ')
+    .replace(/\bkill\s+-[lL]\b/g, ' ');
+}
+
+function riskAtStart(line: string): string | null {
+  for (const [re, why] of RISKY_BASH) {
+    const m = re.exec(line);
+    if (m && m.index === 0) return why;
+  }
+  return null;
+}
+
+function lineLevelRisk(seg: string): string | null {
+  for (const [re, why] of RISKY_BASH) {
+    if (!LINE_LEVEL.has(why)) continue;
+    if (re.test(seg)) return why;
+  }
+  return null;
+}
+
+function riskyAnywhere(text: string): string | null {
+  for (const [re, why] of RISKY_BASH) if (re.test(text)) return why;
+  return null;
+}
+
+/** Risk of the program this segment runs. No recursion: substitutions and `bash -c` are separate. */
+function ownRisk(seg: string): string | null {
+  const argv = effectiveArgv(seg);
+  if (!argv.length) return lineLevelRisk(seg);
+  const [cmd, ...args] = argv;
+  if (isSignalProbe(cmd, args)) return null;
+  if (cmd === 'git' && gitIsPreview(args)) return null;
+  if (cmd === 'rsync' && isDryRun(args)) return null;
+  return riskAtStart(cmd === 'git' ? gitLine(args) : [cmd, ...args].join(' ')) ?? lineLevelRisk(seg);
+}
+
+function valueCovered(value: string, rules: AllowRule[]): boolean {
+  return rules.some((r) => r.kind === 'bash' && (value === r.value || value.startsWith(r.value + ' ')));
+}
+
+/** Unquoted `$(…)`, backticks, and `<(…)` / `>(…)`. Single quotes hide them. Double quotes do not. */
+function substitutionBodies(seg: string): string[] {
+  const out: string[] = [];
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '\\' && i + 1 < seg.length) { i++; continue; }
+      if (c === '"') { quote = null; continue; }
+    } else {
+      if (c === '\\' && i + 1 < seg.length) { i++; continue; }
+      if (c === "'") { quote = "'"; continue; }
+      if (c === '"') { quote = '"'; continue; }
+    }
+    const bang = c === '`' || (c === '$' && seg[i + 1] === '(') || (quote !== '"' && (c === '<' || c === '>') && seg[i + 1] === '(');
+    if (!bang) continue;
+    if (c === '`') {
+      let j = i + 1;
+      let body = '';
+      while (j < seg.length) {
+        if (seg[j] === '\\' && j + 1 < seg.length) { body += seg[j + 1]; j += 2; continue; }
+        if (seg[j] === '`') break;
+        body += seg[j++];
+      }
+      if (j < seg.length && body.trim()) out.push(body);
+      i = j;
+      continue;
+    }
+    let j = i + 2;
+    let depth = 1;
+    let q: string | null = null;
+    let body = '';
+    while (j < seg.length && depth > 0) {
+      const d = seg[j];
+      if (q) {
+        body += d;
+        if (d === '\\' && q !== "'" && j + 1 < seg.length) { body += seg[++j]; }
+        else if (d === q) q = null;
+        j++;
+        continue;
+      }
+      if (d === '\\' && j + 1 < seg.length) { body += seg[j + 1]; j += 2; continue; }
+      if (d === "'" || d === '"' || d === '`') { q = d; body += d; j++; continue; }
+      if (d === '(') depth++;
+      if (d === ')') {
+        depth--;
+        if (depth === 0) break;
+      }
+      body += d;
+      j++;
+    }
+    if (depth === 0 && body.trim()) out.push(body);
+    i = j;
+  }
+  return out;
+}
+
+/** A risky command word that is not itself the program of a segment (`os.system("rm -rf /")`). */
+function hiddenHits(text: string): { value: string; why: string }[] {
+  const hits: { value: string; why: string }[] = [];
+  for (const seg of bashSegments(text)) {
+    for (const h of riskyWords(seg)) {
+      const cmd = effectiveArgv(seg)[0];
+      if (cmd && (h.value === cmd || h.value.startsWith(`${cmd} `)) && !ownRisk(seg)) continue;
+      if (!hits.some((x) => x.value === h.value)) hits.push(h);
+    }
+  }
+  return hits;
+}
+
+function riskyWords(text: string): { value: string; why: string }[] {
+  const hits: { value: string; why: string }[] = [];
+  for (const [re, why] of RISKY_BASH) {
+    const flags = re.flags.includes('g') ? re.flags : `${re.flags}g`;
+    for (const m of text.matchAll(new RegExp(re.source, flags))) {
+      const parts = m[0].replace(/^[^\w./~+-]+/, '').trim().split(/\s+/).filter(Boolean);
+      const cmd = parts[0];
+      if (!cmd) continue;
+      const sub = SUBCOMMAND_TOOLS.has(cmd) && /^\w[\w.-]*$/.test(parts[1] ?? '') ? ` ${parts[1]}` : '';
+      const value = `${cmd}${sub}`;
+      if (!hits.some((h) => h.value === value)) hits.push({ value, why });
+    }
+  }
+  return hits;
+}
+
+function scriptRisk(text: string, depth: number): string | null {
+  const inners = bashSegments(text);
+  for (let i = 0; i < inners.length; i++) {
+    const why = segmentRisk(inners[i], depth) ?? (i > 0 ? pipesDownload(inners[i - 1], inners[i]) : null);
+    if (why) return why;
+  }
+  return hiddenHits(text)[0]?.why ?? null;
+}
+
+function scriptCovered(text: string, rules: AllowRule[], depth: number): boolean {
+  const inners = bashSegments(text);
+  for (let i = 0; i < inners.length; i++) {
+    const why = segmentRisk(inners[i], depth) ?? (i > 0 ? pipesDownload(inners[i - 1], inners[i]) : null);
+    if (why && !segmentCovered(inners[i], rules, depth)) return false;
+  }
+  return hiddenHits(text).every((h) => valueCovered(h.value, rules));
+}
+
+function substitutionRisk(seg: string, depth: number): string | null {
+  for (const body of substitutionBodies(scrubProbes(seg))) {
+    const why = scriptRisk(body, depth + 1);
+    if (why) return why;
+  }
+  return null;
+}
+
+/** Why this one segment is risky, or null when it is safe to run in ask mode. */
+function segmentRisk(seg: string, depth = 0): string | null {
+  if (depth > 6) return 'runs an inline script';
+  // `echo $(rm -rf /)` runs rm. A mention (`echo rm -rf /`) does not.
+  const buried = substitutionRisk(seg, depth);
+  if (buried) return buried;
+  const argv = effectiveArgv(seg);
+  if (!argv.length) return lineLevelRisk(seg);
+  const [cmd, ...args] = argv;
+  // `bash -c 'rm -rf /'` hides the effect in a quoted argument. Judge the script.
+  if (runsInlineScript(cmd, args)) {
+    const body = inlineBody(scrubProbes(seg));
+    if (body == null) return riskyAnywhere(scrubProbes(seg).replace(/['"`]/g, ' ')) ?? 'runs an inline script';
+    return scriptRisk(body, depth + 1);
+  }
+  return ownRisk(seg);
+}
+
+/** A bash rule covers this segment when it names the program the segment runs
+ * (`bash:rm` covers `timeout 5 rm x` and `do rm x`, not the raw text).
+ * An inline script is covered only when each risky program inside it is covered.
+ * `bash:bash` does not launder `bash -c 'rm -rf /'`. */
+function segmentCovered(seg: string, rules: AllowRule[], depth = 0): boolean {
+  if (depth > 6) return false;
+  const argv = effectiveArgv(seg);
+  if (argv.length && runsInlineScript(argv[0], argv.slice(1))) {
+    const body = inlineBody(seg);
+    if (body != null && scriptRisk(body, depth + 1)) return scriptCovered(body, rules, depth + 1);
+  }
+  if (substitutionRisk(seg, depth)) {
+    for (const body of substitutionBodies(scrubProbes(seg))) {
+      if (scriptRisk(body, depth + 1) && !scriptCovered(body, rules, depth + 1)) return false;
+    }
+    const own = ownRisk(seg);
+    if (own && !valueCovered(bashSegmentRule(seg)?.slice('bash:'.length) ?? '\0', rules)) return false;
+    return true;
+  }
+  const rule = bashSegmentRule(seg);
+  if (!rule) return false;
+  return valueCovered(rule.slice('bash:'.length), rules);
+}
+
+function addRule(out: string[], rule: string | null): void {
+  if (rule && !out.includes(rule)) out.push(rule);
+}
+
+/** Remember the risky programs inside a script, not the words around them. */
+function collectScriptRules(text: string, out: string[]): void {
+  const inners = bashSegments(text);
+  for (let i = 0; i < inners.length; i++) {
+    const why = segmentRisk(inners[i]) ?? (i > 0 ? pipesDownload(inners[i - 1], inners[i]) : null);
+    if (!why) continue;
+    for (const r of rulesForSegment(inners[i])) addRule(out, r);
+  }
+  for (const h of hiddenHits(text)) addRule(out, `bash:${h.value}`);
+}
+
+/** Rules one segment contributes. An inline script contributes the programs inside it. */
+function rulesForSegment(seg: string): string[] {
+  const out: string[] = [];
+  const argv = effectiveArgv(seg);
+  if (argv.length && runsInlineScript(argv[0], argv.slice(1))) {
+    const body = inlineBody(seg);
+    if (body != null) {
+      collectScriptRules(body, out);
+      if (out.length) return out;
+    }
+  }
+  addRule(out, bashSegmentRule(seg));
+  for (const body of substitutionBodies(scrubProbes(seg))) collectScriptRules(body, out);
+  return out;
+}
+
+/** A downloader and a shell that the splitter pulled apart (`curl x | sh`, `iwr u | iex`).
+ * The reason stays the one RISKY_BASH already names for that pair. */
+function pipesDownload(prev: string, seg: string): string | null {
+  const joined = `${prev} | ${seg}`;
+  for (const [re, why] of RISKY_BASH) {
+    if (why !== 'runs a downloaded script' && why !== 'runs downloaded code') continue;
+    if (re.test(joined)) return why;
+  }
+  return null;
+}
+
+/** Ask mode allows a shell command when every risky program in it is covered by a rule.
+ * Confirm mode still asks, unless a rule covers the leading program and nothing risky is left open.
+ * A rule for an earlier program never covers a later risky one. */
+function bashDecision(mode: PermissionMode, call: ToolCallBlock, rules?: AllowRule[]): Decision {
+  const command = String((call.input as Record<string, unknown>)?.command ?? '');
+  const segs = bashSegments(command);
+  const list = rules ?? [];
+  let earlier = false;
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    let why = segmentRisk(seg);
+    if (!why && i > 0) why = pipesDownload(segs[i - 1], seg);
+    if (why && !segmentCovered(seg, list)) {
+      const shown = why === 'runs a downloaded script' && i > 0
+        ? `${segs[i - 1]} | ${seg}`.replace(/\s+/g, ' ').slice(0, 60)
+        : seg.slice(0, 60);
+      if (earlier) return { action: 'ask', reason: `rule covers the prefix, but a later command ${why}: ${shown}` };
+      return { action: 'ask', reason: why };
+    }
+    if (segmentCovered(seg, list)) earlier = true;
+  }
+  if (mode === 'confirm') {
+    const lead = segs.find((s) => bashSegmentRule(s));
+    if (lead && segmentCovered(lead, list)) return { action: 'allow' };
+    return { action: 'ask', reason: '每步确认：每条命令都先问' };
+  }
+  return { action: 'allow' };
+}
+
 export function decide(mode: PermissionMode, call: ToolCallBlock, cwd: string, rules?: AllowRule[], extraDirs?: string[]): Decision {
   // lsp is a read, except op "install", which runs a package manager: always a question (no rule
   // skips it), refused where nobody may change the machine
@@ -241,22 +625,11 @@ export function decide(mode: PermissionMode, call: ToolCallBlock, cwd: string, r
   }
   if (mode === 'readonly') return readonlyDecision(call);
   if (mode === 'auto' || READ_TOOLS.has(call.name)) return { action: 'allow' };
+  // bash is decided per program: a covered `rm` stays allowed after `echo &&` or inside `for`,
+  // and a rule for the prefix never smuggles a later program that is still risky.
+  if (call.name === 'bash') return bashDecision(mode, call, rules);
   // persistent allow rules never override readonly (checked above), but beat ask.
-  // bash rules cover only the segments they match: a risky tail still asks (no smuggling).
-  if (rules?.some((r) => ruleMatches(r, call, cwd))) {
-    if (call.name === 'bash') {
-      const segs = bashSegments(String((call.input as Record<string, unknown>)?.command ?? ''));
-      const covered = (seg: string) => rules.some((r) => r.kind === 'bash' && (seg === r.value || seg.startsWith(r.value + ' ')));
-      const riskyTail = segs.find(
-        (seg, i) => i > 0 && !covered(seg) && RISKY_BASH.some(([re]) => re.test(stripHeredocs(seg)))
-      );
-      if (riskyTail) {
-        const why = RISKY_BASH.find(([re]) => re.test(riskyTail))![1];
-        return { action: 'ask', reason: `rule covers the prefix, but a later command ${why}: ${riskyTail.slice(0, 60)}` };
-      }
-    }
-    return { action: 'allow' };
-  }
+  if (rules?.some((r) => ruleMatches(r, call, cwd))) return { action: 'allow' };
   return decideBase(mode, call, cwd, extraDirs);
 }
 
@@ -282,16 +655,6 @@ function decideBase(mode: PermissionMode, call: ToolCallBlock, cwd: string, extr
     if (inside(cwd, path)) return { action: 'allow' };
     if (extraDirs?.some((d) => inside(d, path))) return { action: 'allow' };
     return { action: 'ask', reason: `writes outside the working directory: ${resolve(cwd, path)}` };
-  }
-
-  if (call.name === 'bash') {
-    if (mode === 'readonly') return { action: 'deny', reason: 'read-only mode' };
-    const cmd = String(input.command ?? '');
-    // risk rules read the executable part only — heredoc bodies are file data
-    const scanned = stripHeredocs(cmd);
-    for (const [re, why] of RISKY_BASH) if (re.test(scanned)) return { action: 'ask', reason: why };
-    if (mode === 'confirm') return { action: 'ask', reason: '每步确认：每条命令都先问' };
-    return { action: 'allow' };
   }
 
   // process_stop only ever signals processes this tango started (bash background: true)

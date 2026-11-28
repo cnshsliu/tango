@@ -354,7 +354,14 @@ parts (`osascript … && rm -f x`) saves one rule per command, so the line is co
 Only real commands count: text inside quotes, loop and `if` keywords, and the body of a
 `cat > f <<'EOF'` heredoc are skipped;
 the hint under the dialog says what will be remembered (`a 始终允许（记住 osascript · rm）`).
-That also allows each of those commands anywhere, so for a one-off answer `y`. `/permissions`
+That also allows each of those commands anywhere, so for a one-off answer `y`. A rule matches
+the program, so `bash:rm` covers `rm` after `echo &&`, after `timeout 5` and inside `for …; do`.
+`nohup` and `timeout` are wrappers: allowing them does not allow `nohup rm`. Ask mode does not
+ask for `kill -0` (is this pid alive?), `kill -l`, `git push -n` / `--dry-run`, `git clean -n`
+or `rsync -n` (a preview, even with `--delete`). A real kill, push or `git clean -fd` still asks.
+`curl url | sh` still asks when only `curl` is allowed. The same check looks inside
+`$(…)`, backticks and `bash -c`: `echo $(rm …)` asks, and `bash:bash` does not allow
+`bash -c 'rm …'`. `/permissions`
 lists and removes the rules it created.
 
 `/plan` is a stricter, temporary mode for research: all writes are refused and the model

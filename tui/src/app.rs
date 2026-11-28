@@ -442,6 +442,9 @@ struct Permission {
     reason: String,
     /// plain-language summary of what the command does (serve-side briefCommand)
     brief: String,
+    /// rules "a" saves, computed by serve (suggestRules). Empty on an old server:
+    /// the local parser below is the fallback.
+    rules: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -7840,21 +7843,40 @@ impl App {
 
     /// The rule for one `; && || |` segment of a bash command: the command word
     /// plus its subcommand for known multi-word tools (`git branch -D x` →
-    /// `bash:git branch`; `rm -rf /tmp` → `bash:rm`).
+    /// `bash:git branch`; `rm -rf /tmp` → `bash:rm`). Grammar, assignments and
+    /// quote fragments are not commands (`for …; do echo` remembers `echo` only).
     fn bash_segment_rule(seg: &str) -> Option<String> {
         const SUBCOMMAND_TOOLS: &[&str] = &[
             "git", "npm", "pnpm", "yarn", "bun", "npx", "pip", "pip3", "uv", "brew", "cargo", "go",
             "docker", "kubectl", "helm", "apt", "apt-get", "dnf", "yum", "systemctl", "service",
             "gh", "tango",
         ];
-        let mut toks = seg.split_whitespace();
+        const KEYWORDS: &[&str] = &[
+            "for", "in", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case",
+            "esac", "select", "function", "time", "!", "{", "}", "(", ")", "((", "))", "[[", "]]",
+            "&",
+        ];
+        let trimmed = seg.trim().trim_start_matches(['(', '{']).trim_end_matches([')', '}']);
+        let mut toks = trimmed.split_whitespace();
         // leading `NAME=value` assignments are settings, not the command
         // (`F="a.docx" && python3 …` is a python3 segment, not an `F=` one)
         let cmd = loop {
             let t = toks.next()?;
+            if t == "for" || t == "select" || t == "case" {
+                return None;
+            }
             let name = t.split('=').next().unwrap_or("");
             if t.contains('=') && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
                 continue;
+            }
+            if KEYWORDS.contains(&t) || t.starts_with(['(', '{', ')']) {
+                continue;
+            }
+            // a flag, a quote fragment or a `2>&1` leftover is not a program
+            let ok = t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '+' | '_'))
+                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '+' | '_' | '@' | ':' | '-'));
+            if !ok {
+                return None;
             }
             break t;
         };
@@ -7871,16 +7893,63 @@ impl App {
         Some(format!("bash:{rule}"))
     }
 
-    /// The bash command's segments (`; && || |`), heredoc bodies dropped: they are
-    /// data written to a file, not commands to remember.
+    /// The bash command's segments (`; && || |` and newlines), heredoc bodies dropped.
+    /// `2>&1` stays one redirect: its `&` is not a separator (that used to save `bash:1`).
     fn bash_segments(command: &str) -> Vec<String> {
         let stripped = Self::strip_heredocs(command);
-        stripped
-            .split([';', '|', '&'])
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect()
+        let chars: Vec<char> = stripped.chars().collect();
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut quote: Option<char> = None;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if let Some(q) = quote {
+                cur.push(c);
+                if c == '\\' && q != '\'' && i + 1 < chars.len() {
+                    i += 1;
+                    cur.push(chars[i]);
+                } else if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '\\' && i + 1 < chars.len() {
+                cur.push(c);
+                i += 1;
+                cur.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if c == '\'' || c == '"' || c == '`' {
+                quote = Some(c);
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '&' && i > 0 && chars[i - 1] == '>' {
+                cur.push(c);
+                i += 1;
+                continue;
+            }
+            if c == ';' || c == '|' || c == '&' || c == '\n' {
+                let t = cur.trim().to_string();
+                if !t.is_empty() {
+                    out.push(t);
+                }
+                cur.clear();
+                i += 1;
+                continue;
+            }
+            cur.push(c);
+            i += 1;
+        }
+        let t = cur.trim().to_string();
+        if !t.is_empty() {
+            out.push(t);
+        }
+        out
     }
 
     /// Drop the body of a heredoc that ends the command (`cat > f <<EOF … EOF`,
@@ -7932,6 +8001,9 @@ impl App {
     /// its directory; anything else → the tool itself. Empty when there is
     /// nothing sensible to remember.
     fn always_rules(p: &Permission) -> Vec<String> {
+        if !p.rules.is_empty() {
+            return p.rules.clone();
+        }
         if p.name == "bash" {
             let mut out: Vec<String> = Vec::new();
             for seg in Self::bash_segments(&p.detail) {
@@ -8291,6 +8363,7 @@ impl App {
                     detail,
                     reason,
                     brief: v["brief"].as_str().unwrap_or("").to_string(),
+                    rules: Self::string_array(&v["rules"]),
                 });
                 self.perm_scroll = 0;
                 self.ime_for_dialog(); // y/n/a need a roman keyboard through a CJK IME
@@ -12356,6 +12429,7 @@ mod tests {
             detail: detail.into(),
             reason: "deletes a branch".into(),
             brief: String::new(),
+            rules: Vec::new(),
         };
         let r = |name: &str, detail: &str| App::always_rules(&p(name, detail)).join(" ");
         assert_eq!(r("bash", "git branch -D backup-pre-split"), "bash:git branch");
@@ -12375,6 +12449,13 @@ mod tests {
             "duplicates collapse; order kept"
         );
         assert_eq!(r("bash", "git -C /x branch -D y"), "bash:git");
+        // `2>&1` is a redirect, and loop keywords are not programs
+        assert_eq!(r("bash", "echo hi 2>&1 && rm -f x"), "bash:echo bash:rm");
+        assert_eq!(r("bash", "for n in 1; do echo $n; done"), "bash:echo");
+        // serve sends the rules it will honor; the local parser is only a fallback
+        let mut sent = p("bash", "for n in 1; do echo $n; done");
+        sent.rules = vec!["bash:echo".into(), "bash:rm".into()];
+        assert_eq!(App::always_rules(&sent).join(" "), "bash:echo bash:rm");
         assert_eq!(r("write", "/etc/hosts"), "path:/etc");
         assert_eq!(r("notify", ""), "tool:notify");
         assert_eq!(r("bash", ""), "");
@@ -12395,6 +12476,7 @@ mod tests {
             detail: "git branch -D backup-pre-split".into(),
             reason: "deletes a branch".into(),
             brief: "删除分支 backup-pre-split".into(),
+            rules: Vec::new(),
         });
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -12428,6 +12510,7 @@ mod tests {
             detail: "osascript -e 'tell application \"Word\"'; cd /tmp/ctr && F=\"a.docx\" && rm -f ../out8.docx".into(),
             reason: "rule covers the prefix, but a later command deletes files: rm -f ../out8.docx".into(),
             brief: String::new(),
+            rules: Vec::new(),
         });
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE),
@@ -17699,6 +17782,7 @@ mod tests {
                 detail: "git push origin main".into(),
                 reason: "publishes to a remote".into(),
                 brief: String::new(),
+            rules: Vec::new(),
             });
             let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
@@ -17768,6 +17852,7 @@ mod tests {
             detail: "rm -rf build".into(),
             reason: "deletes files".into(),
             brief: String::new(),
+            rules: Vec::new(),
         };
         let click = |app: &mut App, serve: &mut Serve, r: Rect| {
             app.handle(
@@ -17833,6 +17918,7 @@ mod tests {
             detail: cmd,
             reason: "deletes files".into(),
             brief: "向 docs/handbook.md 追加 40 行文本（首行：第 0 行内容）".into(),
+            rules: Vec::new(),
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -18171,6 +18257,7 @@ mod tests {
             detail: "rm -rf build/".into(),
             reason: "deletes files".into(),
             brief: "删除（递归+强制）：build/".into(),
+            rules: Vec::new(),
         });
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
@@ -18381,6 +18468,7 @@ mod tests {
             detail: String::new(),
             reason: String::new(),
             brief: String::new(),
+            rules: Vec::new(),
         });
         assert_eq!(
             app.program_status(),
