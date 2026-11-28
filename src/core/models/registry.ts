@@ -998,7 +998,8 @@ export const presets: ModelSpec[] = [
     cost: { input: 0, output: 0 }
   },
   // Local Ling-3.2-air (124B total / ~5.5B active) on NovaMLX (127.0.0.1:6590, OpenAI-compatible).
-  // Checked 2026-11-28: the teejer pack matches the official inclusionAI/Ling-3.2-air weights.
+  // novamlx/Ling-3.2-air-mlx is our own 4-bit conversion of the official inclusionAI/Ling-3.2-air
+  // (verified against it 2026-11-28; the quantized tensors are byte-identical to teejer's pack).
   // Through the API: reasoning_content on by default, tool calls and JSON output work; text only
   // (images get HTTP 400). ~12-14 tok/s sustained, first token 0.3 s warm / 5-9 s after idle, one
   // request at a time. The server's default thinking budget (128-256 tokens) force-closes thinking
@@ -1008,7 +1009,7 @@ export const presets: ModelSpec[] = [
     id: 'local/ling-3.2-air',
     region: 'gateway',
     provider: 'novamlx',
-    model: 'teejer/Ling-3.2-air-mlx',
+    model: 'novamlx/Ling-3.2-air-mlx',
     api: 'openai-completions',
     baseUrl: 'http://127.0.0.1:6590/v1',
     apiKey: 'NOVA_API_KEY',
