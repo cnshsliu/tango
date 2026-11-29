@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatDoctor, runDoctor } from '../src/core/doctor.js';
@@ -32,6 +32,7 @@ test('tango doctor prints the /doctor checks and opens no session', { timeout: 6
       'git',
       'TANGO_HOME writable',
       'sessions dir',
+      'snapshots',
       'model key',
       'proxy',
       'node',
@@ -49,6 +50,8 @@ test('tango doctor prints the /doctor checks and opens no session', { timeout: 6
     assert.ok(out.includes(`✓ sessions dir  ${join(home, 'sessions')}`), `the temp home is the one checked:\n${out}`);
     // no key value ever reaches the output, only whether one resolves
     assert.ok(!out.includes('a-test-key-that-is-not-real-0000'));
+    // a fresh home has no snapshots yet; the line says so rather than hiding
+    assert.match(out, /✓ snapshots +none yet/, `the snapshots line:\n${out}`);
     const sessions = await readdir(join(home, 'sessions')).catch(() => [] as string[]);
     assert.deepEqual(sessions.filter((f) => f.endsWith('.jsonl')), [], 'doctor is not a session');
     assert.deepEqual(sessions.filter((f) => f.startsWith('doctor-')), [], 'the scratch directory is removed');
@@ -109,6 +112,11 @@ test('tango doctor with no key anywhere reports it as the model finding and stil
 test('runDoctor and formatDoctor: the same checks serve sends to /doctor', { timeout: 60_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'tango-doctor-unit-'));
   process.env.TANGO_HOME = home;
+  // what the tar fallback leaves: snapshots/<session>/<file>.tar.gz — 3048 bytes over two sessions
+  for (const [s, f, bytes] of [['sess-a', '1-0.tar.gz', 1000], ['sess-a', '1-1.tar.gz', 0], ['sess-b', '2-0.tar.gz', 2048]]) {
+    await mkdir(join(home, 'snapshots', s), { recursive: true });
+    await writeFile(join(home, 'snapshots', s, f), Buffer.alloc(bytes));
+  }
   try {
     const checks = await runDoctor({
       cwd: home,
@@ -116,8 +124,10 @@ test('runDoctor and formatDoctor: the same checks serve sends to /doctor', { tim
       config: { redactSecrets: false, lspDiagnostics: false }
     });
     const names = checks.map((c) => c.name);
-    assert.deepEqual(names.slice(0, 9), ['git', 'TANGO_HOME writable', 'sessions dir', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics', 'remote presets']);
-    assert.equal(checks.length, 9 + 5, 'one line per language server');
+    assert.deepEqual(names.slice(0, 10), ['git', 'TANGO_HOME writable', 'sessions dir', 'snapshots', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics', 'remote presets']);
+    assert.equal(checks.length, 10 + 5, 'one line per language server');
+    assert.equal(checks.find((c) => c.name === 'snapshots')?.ok, true);
+    assert.equal(checks.find((c) => c.name === 'snapshots')?.detail, `3K · 2 sessions · ${join(home, 'snapshots')}`);
     assert.equal(checks.find((c) => c.name === 'secret redaction')?.detail, 'off (redactSecrets: false)');
     assert.equal(checks.find((c) => c.name === 'lsp diagnostics')?.detail, 'off (lspDiagnostics: false)');
     // the line says where the presets come from and nothing is fetched for it: off under the
@@ -126,7 +136,8 @@ test('runDoctor and formatDoctor: the same checks serve sends to /doctor', { tim
     const text = formatDoctor(checks);
     assert.match(text, /^(✓|✗) git  /);
     assert.equal(text.split('\n').length, checks.length, 'one line per check');
-    assert.ok(!/[✓✗] [a-z ]+$/.test(text.split('\n')[3]), 'the model key line carries its detail');
+    assert.ok(!/[✓✗] [a-z ]+$/.test(text.split('\n')[3]), 'the snapshots line carries size, sessions and path');
+    assert.ok(!/[✓✗] [a-z ]+$/.test(text.split('\n')[4]), 'the model key line carries its detail');
   } finally {
     delete process.env.TANGO_HOME;
     await rm(home, { recursive: true, force: true });

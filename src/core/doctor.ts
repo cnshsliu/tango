@@ -4,15 +4,53 @@
  * returns a secret: key checks say whether one resolves, redaction says how many values are
  * watched, the proxy line never carries the credentials of a proxy URL.
  */
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, existsSync, readdirSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { keyProblem, sessionsDir } from './config.js';
+import { keyProblem, sessionsDir, tangoDir } from './config.js';
 import { proxyStatus } from './env-proxy.js';
 import { installCommand, resolveCommand, SERVERS } from './lsp.js';
 import type { ModelSpec } from './types.js';
 import { presetsStatus } from './remote-presets.js';
+
+/** Bytes on disk under the tar-snapshot dir (snapshots/<session>/<file>) and how many sessions it holds. */
+function snapshotUsage(dir: string): { bytes: number; sessions: number } {
+  const out = { bytes: 0, sessions: 0 };
+  let sessionDirs: string[];
+  try {
+    sessionDirs = readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    return out;
+  }
+  out.sessions = sessionDirs.length;
+  for (const s of sessionDirs) {
+    let files: string[];
+    try {
+      files = readdirSync(join(dir, s));
+    } catch {
+      continue;
+    }
+    for (const f of files) {
+      try {
+        out.bytes += statSync(join(dir, s, f)).size;
+      } catch {}
+    }
+  }
+  return out;
+}
+
+function fmtBytes(n: number): string {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 ** 2) return `${Math.round(n / 1024)}K`;
+  if (n < 1024 ** 3) return `${Math.round(n / 1024 ** 2)}M`;
+  return `${(n / 1024 ** 3).toFixed(1)}G`;
+}
+
+/** Past this the tar fallback is piling up faster than any workspace justifies (it reached 31 GB once). */
+const SNAPSHOTS_OVER = 5 * 1024 ** 3;
 
 export interface DoctorCheck {
   name: string;
@@ -63,6 +101,16 @@ export async function runDoctor({ cwd, model, config }: DoctorInput): Promise<Do
   } catch {}
   add('TANGO_HOME writable', homeWritable);
   add('sessions dir', homeWritable, sessionsDir());
+  // what the tar fallback has on disk — the number that grew to 31 GB unnoticed
+  const snapDir = join(tangoDir(), 'snapshots');
+  const usage = snapshotUsage(snapDir);
+  add(
+    'snapshots',
+    usage.bytes <= SNAPSHOTS_OVER,
+    !existsSync(snapDir)
+      ? 'none yet'
+      : `${fmtBytes(usage.bytes)} · ${usage.sessions} session${usage.sessions === 1 ? '' : 's'}${usage.bytes > SNAPSHOTS_OVER ? ' · over 5G, old session dirs can go' : ''} · ${snapDir}`
+  );
 
   if ('problem' in model) {
     add('model key', false, `${model.id}: ${model.problem}`);
