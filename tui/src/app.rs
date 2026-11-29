@@ -12483,7 +12483,8 @@ impl App {
                 .replace("{pct}", &format!("{percent}%"))
                 .replace("{work}", &work);
             return vec![
-                Span::styled(self.history_label(), self.theme.style(Tone::Badge)),
+                // no badge background here: the emoji alone is the /history shortcut
+                Span::styled(self.history_label(), self.theme.style(Tone::Muted)),
                 Span::styled(
                     format!(
                         " {} ",
@@ -12497,9 +12498,10 @@ impl App {
         // model and mode live in the input block's info row now
         let mut segs: Vec<(Span<'static>, u8)> = vec![
             // the history emoji leads the bar; it is only a shortcut, so on a narrow
-            // screen it goes before the cost, the ❓ badge and the problems count
+            // screen it goes before the cost, the ❓ badge and the problems count.
+            // Muted, not Badge: no background box around the emoji.
             (
-                Span::styled(self.history_label(), self.theme.style(Tone::Badge)),
+                Span::styled(self.history_label(), self.theme.style(Tone::Muted)),
                 5,
             ),
             (
