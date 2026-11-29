@@ -38,6 +38,8 @@ function listFiles(root: string, dir: string = root, out: string[] = []): string
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { snapshotsDir } from './config.js';
+import { shortId } from './session.js';
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, ...env }, timeout: 10_000 });
@@ -53,10 +55,6 @@ function gitOk(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string
 /** Repo root for cwd, or null when not inside a git repository. */
 function repoRoot(cwd: string): string | null {
   return gitOk(cwd, ['rev-parse', '--show-toplevel'])?.trim() ?? null;
-}
-
-function tarDir(): string {
-  return join(process.env.TANGO_HOME ?? join(homedir(), '.tango'), 'snapshots');
 }
 
 let tarSeq = 0;
@@ -76,8 +74,104 @@ const TAR_EXCLUDES = [
 /** A workspace bigger than this is skipped: tar would hit its 60 s timeout mid-write. */
 export const TAR_LIMITS = { files: 20_000, bytes: 512 * 1024 * 1024 };
 
-/** Session snapshot dirs with no activity for this long are removed. */
-const STALE_SESSION_MS = 7 * 24 * 3600_000;
+/** Session snapshot dirs with no activity for this long are pruned (/snapshot prune's default). */
+export const STALE_SESSION_MS = 7 * 24 * 3600_000;
+
+/** One session's tar snapshots on disk. */
+export interface SnapshotSession {
+  id: string;
+  bytes: number;
+  files: number;
+  /** newest file in the dir: the session's last snapshot activity */
+  mtimeMs: number;
+}
+
+/** Every session dir under the snapshots dir, biggest first. */
+export function snapshotInventory(base: string = snapshotsDir()): SnapshotSession[] {
+  let names: string[];
+  try {
+    names = readdirSync(base, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    return [];
+  }
+  const out: SnapshotSession[] = [];
+  for (const id of names) {
+    let files: string[];
+    try {
+      files = readdirSync(join(base, id));
+    } catch {
+      continue;
+    }
+    let bytes = 0;
+    let mtimeMs = 0;
+    for (const f of files) {
+      try {
+        const st = statSync(join(base, id, f));
+        bytes += st.size;
+        if (st.mtimeMs > mtimeMs) mtimeMs = st.mtimeMs;
+      } catch {}
+    }
+    out.push({ id, bytes, files: files.length, mtimeMs });
+  }
+  return out.sort((a, b) => b.bytes - a.bytes);
+}
+
+export interface PruneOptions {
+  /** session dirs idle for at least this long (default STALE_SESSION_MS) */
+  minIdleMs?: number;
+  all?: boolean;
+  /** an id prefix as people type it — the id's start or its last '-' part — naming session dirs */
+  session?: string;
+  /** never removed unless `session` names it: the live session */
+  keep?: string;
+}
+
+export interface PruneReport {
+  removed: SnapshotSession[];
+  freedBytes: number;
+  kept: { id: string; bytes: number; reason: 'current' | 'recent' }[];
+}
+
+/**
+ * Remove session snapshot dirs: those idle for `minIdleMs` (the automatic policy,
+ * run before every tar snapshot), everything with `all`, or the one `session` names.
+ * `keep` survives both unless named explicitly — its rewind still works.
+ */
+export async function pruneSnapshots(opts: PruneOptions = {}, base: string = snapshotsDir()): Promise<PruneReport> {
+  let candidates = snapshotInventory(base);
+  if (opts.session) {
+    const p = opts.session;
+    const hits = candidates.filter((s) => s.id.startsWith(p) || (!!p && !p.includes('-') && s.id.endsWith(`-${p}`)));
+    if (!hits.length) throw new Error(`no snapshot session matches "${p}" (/snapshot lists them)`);
+    if (hits.length > 1) throw new Error(`ambiguous "${p}": ${hits.map((s) => shortId(s.id)).sort().join(', ')}`);
+    candidates = hits;
+  }
+  const idleMs = opts.minIdleMs ?? STALE_SESSION_MS;
+  const now = Date.now();
+  const report: PruneReport = { removed: [], freedBytes: 0, kept: [] };
+  for (const s of candidates) {
+    const isCurrent = !!opts.keep && s.id === opts.keep;
+    const take = opts.session ? true : isCurrent ? false : opts.all ? true : now - s.mtimeMs >= idleMs;
+    if (!take) {
+      report.kept.push({ id: s.id, bytes: s.bytes, reason: isCurrent ? 'current' : 'recent' });
+      continue;
+    }
+    await rm(join(base, s.id), { recursive: true, force: true });
+    report.removed.push(s);
+    report.freedBytes += s.bytes;
+  }
+  return report;
+}
+
+/** "922M", "1.1G" — bytes at the precision a size line needs. */
+export function fmtBytes(n: number): string {
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 ** 2) return `${Math.round(n / 1024)}K`;
+  if (n < 1024 ** 3) return `${Math.round(n / 1024 ** 2)}M`;
+  return `${(n / 1024 ** 3).toFixed(1)}G`;
+}
 
 /**
  * What tar would walk from `root`: file count and total bytes, TAR_EXCLUDES applied
@@ -109,25 +203,6 @@ function measureTree(root: string, limits: { files: number; bytes: number }): { 
   };
   walk(root);
   return out;
-}
-
-/** Remove session snapshot dirs idle for over STALE_SESSION_MS — nothing else ever deletes them. */
-async function pruneStaleSessionDirs(base: string): Promise<void> {
-  let sessions: string[];
-  try {
-    sessions = readdirSync(base);
-  } catch {
-    return;
-  }
-  const cutoff = Date.now() - STALE_SESSION_MS;
-  for (const s of sessions) {
-    const dir = join(base, s);
-    try {
-      if (statSync(dir).mtimeMs < cutoff) await rm(dir, { recursive: true, force: true });
-    } catch {
-      // best effort
-    }
-  }
 }
 
 /**
@@ -173,8 +248,8 @@ export async function takeSnapshot(
   const size = measureTree(cwd, limits);
   if (size.files > limits.files || size.bytes > limits.bytes) return null;
   try {
-    const base = tarDir();
-    await pruneStaleSessionDirs(base);
+    const base = snapshotsDir();
+    await pruneSnapshots({ keep: sessionId }, base); // the automatic policy: week-idle dirs go
     const dir = join(base, sessionId);
     await mkdir(dir, { recursive: true });
     const path = join(dir, `${Date.now()}-${tarSeq++}.tar.gz`);

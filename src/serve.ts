@@ -22,8 +22,8 @@ import { MCP_CATALOG } from './core/mcp-catalog.js';
 import { worktreeCreate, worktreeList, worktreeMerge, worktreeRemove } from './core/worktrees.js';
 import { parseRule, suggestRules } from './core/permissions.js';
 import { briefCommand } from './core/bash-brief.js';
-import { restoreSnapshot, snapshotFileList } from './core/git-snapshot.js';
-import { type Config, hasKey, keyProblem, loadConfig, loadModels, parseLanguage, pickModel, saveConfig, sessionsDir, tangoDir } from './core/config.js';
+import { pruneSnapshots, restoreSnapshot, snapshotFileList, snapshotInventory, STALE_SESSION_MS } from './core/git-snapshot.js';
+import { type Config, hasKey, keyProblem, loadConfig, loadModels, parseLanguage, pickModel, saveConfig, sessionsDir, snapshotsDir, tangoDir } from './core/config.js';
 import { loadImages } from './core/images.js';
 import { listDrafts, promoteDraft, saveDraft } from './core/skills.js';
 import { homedir } from 'node:os';
@@ -937,6 +937,51 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       case 'doctor': {
         const checks = await runDoctor({ cwd, model: agent.model, config });
         reply(cmd, true, { checks });
+        return;
+      }
+      case 'snapshot': {
+        // /snapshot [size|prune [7d | <N>d | all | <id>]]: the tar-snapshot dir per session, and its cleanup
+        const action = String(cmd.action ?? 'size');
+        if (action === 'prune') {
+          const arg = String(cmd.arg ?? '').trim();
+          const days = /^(\d+)d$/i.exec(arg);
+          const opts = arg === 'all'
+            ? { all: true }
+            : days
+              ? { minIdleMs: Number(days[1]) * 86_400_000 }
+              : arg
+                ? { session: arg }
+                : {}; // bare prune: the automatic policy's line
+          try {
+            const { removed, freedBytes, kept } = await pruneSnapshots({ ...opts, keep: store.id });
+            reply(cmd, true, {
+              dir: snapshotsDir(),
+              current: store.id,
+              removed,
+              freedBytes,
+              kept,
+              // the line that was drawn: 7 days for a bare prune, N for "<N>d, 0 for all or a named session
+              staleDays: opts.session || opts.all ? 0 : (opts.minIdleMs ?? STALE_SESSION_MS) / 86_400_000,
+            });
+          } catch (e) {
+            return reply(cmd, false, undefined, `snapshot prune: ${(e as Error).message}`);
+          }
+          return;
+        }
+        if (action !== 'size') return reply(cmd, false, undefined, `snapshot: unknown action "${action}" (size | prune)`);
+        const inventory = snapshotInventory();
+        const summaries = await SessionStore.list(sessionsDir(), { includeEmpty: true }).catch(() => []);
+        const now = Date.now();
+        const sessions = inventory.map((s) => {
+          const meta = summaries.find((m) => m.id === s.id);
+          return { ...s, idleMs: Math.max(0, now - s.mtimeMs), cwd: meta?.cwd, name: meta?.name, topic: meta?.topic };
+        });
+        reply(cmd, true, {
+          dir: snapshotsDir(),
+          sessions,
+          totalBytes: sessions.reduce((a, s) => a + s.bytes, 0),
+          staleDays: STALE_SESSION_MS / 86_400_000,
+        });
         return;
       }
       case 'debug_zip': {

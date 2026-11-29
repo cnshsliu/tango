@@ -14,6 +14,9 @@ export function tangoDir(): string {
 
 export const sessionsDir = () => join(tangoDir(), 'sessions');
 
+/** tar fallback snapshots, one dir per session: snapshots/<session>/<ts>-<n>.tar.gz (git-snapshot.ts) */
+export const snapshotsDir = () => join(tangoDir(), 'snapshots');
+
 export interface Config {
   /** default model id, e.g. "deepseek/deepseek-flash" */
   model?: string;

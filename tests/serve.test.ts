@@ -3235,3 +3235,74 @@ test('serve: /effort offers what the current model takes, refuses the rest, and 
     await rm(work, { recursive: true, force: true });
   }
 });
+
+test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>, the live session kept unless named', { timeout: 60_000 }, async () => {
+  const { utimesSync } = await import('node:fs');
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200 }
+  ]));
+  const s = await startServe(home, work, 0);
+  try {
+    const hello = await s.next();
+    assert.equal(hello.type, 'hello');
+    const live = hello.sessionId as string;
+    const snaps = join(home, 'snapshots');
+    for (const [id, bytes] of [['sess-old', 1000], ['sess-other', 500], [live, 700]] as const) {
+      await mkdir(join(snaps, id), { recursive: true });
+      await writeFile(join(snaps, id, '1-0.tar.gz'), Buffer.alloc(bytes));
+    }
+    const past = new Date(Date.now() - 30 * 86_400_000);
+    utimesSync(join(snaps, 'sess-old', '1-0.tar.gz'), past, past);
+
+    // size (the default): per-session rows with the session's cwd when its log still exists
+    s.send({ id: 300, cmd: 'snapshot' });
+    const size = await s.until((f: any) => f.type === 'result' && f.id === 300, 'snapshot size');
+    assert.ok(size.ok, size.error);
+    assert.equal(size.data.dir, snaps);
+    assert.equal(size.data.totalBytes, 2200);
+    assert.equal(size.data.staleDays, 7);
+    assert.deepEqual(size.data.sessions.map((x: any) => x.id).sort(), ['sess-old', 'sess-other', live].sort());
+    assert.equal(size.data.sessions.find((x: any) => x.id === live).cwd, work, 'the live session carries its cwd');
+    assert.equal(size.data.sessions.find((x: any) => x.id === 'sess-old').cwd, undefined, 'a session whose log is gone has no cwd');
+
+    // bare prune: the automatic policy's line (7 days); the live session stays even if idle
+    utimesSync(join(snaps, live, '1-0.tar.gz'), past, past);
+    s.send({ id: 301, cmd: 'snapshot', action: 'prune' });
+    const p1 = await s.until((f: any) => f.type === 'result' && f.id === 301, 'prune 7d');
+    assert.ok(p1.ok, p1.error);
+    assert.deepEqual(p1.data.removed.map((x: any) => x.id), ['sess-old']);
+    assert.equal(p1.data.freedBytes, 1000);
+    assert.deepEqual(p1.data.kept.map((x: any) => `${x.id} ${x.reason}`).sort(), [`sess-other recent`, `${live} current`].sort());
+
+    // all: everything but the live session
+    s.send({ id: 302, cmd: 'snapshot', action: 'prune', arg: 'all' });
+    const p2 = await s.until((f: any) => f.type === 'result' && f.id === 302, 'prune all');
+    assert.deepEqual(p2.data.removed.map((x: any) => x.id), ['sess-other']);
+    assert.deepEqual(p2.data.kept.map((x: any) => x.id), [live]);
+    assert.ok(existsSync(join(snaps, live)), 'all leaves the live session alone');
+
+    // an unknown id and an unknown action are errors, not silent no-ops
+    s.send({ id: 303, cmd: 'snapshot', action: 'prune', arg: 'zzzz' });
+    const p3 = await s.until((f: any) => f.type === 'result' && f.id === 303, 'prune miss');
+    assert.equal(p3.ok, false);
+    assert.match(p3.error, /no snapshot session matches "zzzz"/);
+    s.send({ id: 304, cmd: 'snapshot', action: 'bogus' });
+    const p4 = await s.until((f: any) => f.type === 'result' && f.id === 304, 'unknown action');
+    assert.equal(p4.ok, false);
+
+    // naming the live session by its 12-hex tail removes it: named is informed
+    s.send({ id: 305, cmd: 'snapshot', action: 'prune', arg: live.slice(-12) });
+    const p5 = await s.until((f: any) => f.type === 'result' && f.id === 305, 'prune by id');
+    assert.ok(p5.ok, p5.error);
+    assert.deepEqual(p5.data.removed.map((x: any) => x.id), [live]);
+    assert.deepEqual(readdirSync(snaps), [], 'nothing left');
+  } finally {
+    s.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});

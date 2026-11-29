@@ -517,6 +517,7 @@ enum Pending {
     AddDir,
     Init,
     Doctor,
+    Snapshot,
     DebugZip,
     Plan,
     Effort,
@@ -872,6 +873,142 @@ fn slash_pairs() -> Vec<(&'static str, &'static str)> {
     SLASH.iter().map(|(c, zh, en)| (*c, t(zh, en))).collect()
 }
 
+/// "922M", "1.1G" — bytes at the precision a size line needs (fmtBytes in git-snapshot.ts).
+fn fmt_bytes(n: u64) -> String {
+    if n < 1024 {
+        format!("{n}B")
+    } else if n < 1024 * 1024 {
+        format!("{}K", n / 1024)
+    } else if n < 1024 * 1024 * 1024 {
+        format!("{}M", n / (1024 * 1024))
+    } else {
+        format!("{:.1}G", n as f64 / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+/// "3m", "2h", "5d" — how long ago; language-neutral on purpose.
+fn idle_label(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m", s / 60)
+    } else if s < 86_400 {
+        format!("{}h", s / 3600)
+    } else {
+        format!("{}d", s / 86_400)
+    }
+}
+
+/// A session id as the snapshot lines show it: a uuid's last part, the way /resume and /send
+/// take it; anything else whole.
+fn snapshot_id(id: &str) -> String {
+    let tail = id.rsplit('-').next().unwrap_or(id);
+    if tail.len() == 12 && tail.chars().all(|c| c.is_ascii_hexdigit()) {
+        format!("{tail}…")
+    } else {
+        id.to_string()
+    }
+}
+
+/// First line of `s`, cut to `max` characters with an ellipsis.
+fn head_line(s: &str, max: usize) -> String {
+    let first = s.lines().next().unwrap_or("");
+    if first.chars().count() <= max {
+        first.to_string()
+    } else {
+        format!("{}\u{2026}", first.chars().take(max).collect::<String>())
+    }
+}
+
+/// The /snapshot viewer: the per-session listing (action size) or the prune report (action prune).
+fn snapshot_text(d: &Value) -> String {
+    let dir = d["dir"].as_str().unwrap_or("?");
+    if let Some(sessions) = d["sessions"].as_array() {
+        let total: u64 = sessions.iter().map(|s| s["bytes"].as_u64().unwrap_or(0)).sum();
+        let mut text = tr!(
+            "快照 · {} · {} 个会话 · {dir}\n\n" | "Snapshots · {} · {} sessions · {dir}\n\n",
+            fmt_bytes(total),
+            sessions.len(),
+            dir = dir
+        );
+        if sessions.is_empty() {
+            text.push_str(t("（还没有快照）\n", "(no snapshots yet)\n"));
+        }
+        text.push_str(t(
+            "  会话          大小    文件  最近  目录 · 话题\n",
+            "  session        size   files  idle  cwd · topic\n",
+        ));
+        for s in sessions {
+            let id = snapshot_id(s["id"].as_str().unwrap_or("?"));
+            let files = s["files"].as_u64().unwrap_or(0);
+            let idle = if files == 0 { "\u{2014}".to_string() } else { idle_label(s["idleMs"].as_u64().unwrap_or(0)) };
+            let head = s["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .or_else(|| s["topic"].as_str())
+                .map(|h| head_line(h, 48))
+                .filter(|h| !h.is_empty());
+            let place = match (s["cwd"].as_str(), head) {
+                (Some(cwd), Some(h)) => format!("{cwd} \u{b7} {h}"),
+                (Some(cwd), None) => cwd.to_string(),
+                (None, _) => t("（会话已删）", "(session gone)").to_string(),
+            };
+            text.push_str(&format!(
+                "  {id:<13} {:>6} {files:>5}  {idle:>4}  {place}\n",
+                fmt_bytes(s["bytes"].as_u64().unwrap_or(0))
+            ));
+        }
+        text.push_str(t(
+            "\ngit 仓库的 checkpoint 存在 refs/tango/checkpoints/，不占这里 · /snapshot prune 清理\n",
+            "\ngit repos keep checkpoints under refs/tango/checkpoints/, not here · /snapshot prune cleans up\n",
+        ));
+        return text;
+    }
+    let empty: Vec<Value> = Vec::new();
+    let removed = d["removed"].as_array().unwrap_or(&empty);
+    let kept = d["kept"].as_array().unwrap_or(&empty);
+    let days = d["staleDays"].as_u64().unwrap_or(7);
+    let mut text = tr!(
+        "已清理 {} 个会话 · 释放 {} · {dir}\n\n" | "Pruned {} sessions · freed {} · {dir}\n\n",
+        removed.len(),
+        fmt_bytes(d["freedBytes"].as_u64().unwrap_or(0)),
+        dir = dir
+    );
+    if removed.is_empty() {
+        text.push_str(&tr!(
+            "没有可清理的（\u{2265} {days} 天没动的会话）\n\n" | "Nothing to prune (sessions idle {days}+ days)\n\n",
+            days = days
+        ));
+    }
+    for r in removed {
+        text.push_str(&format!(
+            "  {}  {:<13} {:>6}\n",
+            t("删除", "removed"),
+            snapshot_id(r["id"].as_str().unwrap_or("?")),
+            fmt_bytes(r["bytes"].as_u64().unwrap_or(0))
+        ));
+    }
+    for k in kept {
+        let why = match k["reason"].as_str().unwrap_or("") {
+            "current" => t("当前会话", "current session").to_string(),
+            _ if days > 0 => tr!("{days} 天内有活动" | "active within {days} days", days = days),
+            _ => String::new(),
+        };
+        text.push_str(&format!(
+            "  {}  {:<13} {:>6}  {why}\n",
+            t("保留", "kept"),
+            snapshot_id(k["id"].as_str().unwrap_or("?")),
+            fmt_bytes(k["bytes"].as_u64().unwrap_or(0))
+        ));
+    }
+    text.push_str(t(
+        "\n/snapshot prune [7d|<N>d|all|<id>] · 当前会话只有点名才删\n",
+        "\n/snapshot prune [7d|<N>d|all|<id>] · the current session goes only when named\n",
+    ));
+    text
+}
+
 /// Every slash command as /help and the completion list show it: (as typed, 中文说明, English
 /// description). The description is shown in the interface language.
 const SLASH: &[(&str, &str, &str)] = &[
@@ -1020,6 +1157,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Write an AGENTS.md skeleton for the project (--force appends)",
     ),
     ("/doctor", "环境体检：git/key/目录/版本", "Environment check: git/key/directories/versions"),
+    (
+        "/snapshot [size|prune [...]]",
+        "快照目录按会话看大小（默认 size）；prune [7d|<N>d|all|<id>] 清理，当前会话不动",
+        "Snapshot dir per session (size by default); prune [7d|<N>d|all|<id>] cleans up, the current session stays",
+    ),
     ("/config", "查看当前配置（config.json）", "Show the current config (config.json)"),
     (
         "/debug-zip",
@@ -5243,6 +5385,36 @@ impl App {
             "/doctor" => {
                 let id = serve.command("doctor", vec![]);
                 self.pending.push((id, Pending::Doctor));
+            }
+            "/snapshot" => {
+                // /snapshot [size | prune [7d | <N>d | all | <id>]] — bare /snapshot is size
+                let lower = rest.to_lowercase();
+                let parsed = if rest.is_empty() || lower == "size" {
+                    Some(("size", ""))
+                } else if lower == "prune" {
+                    Some(("prune", ""))
+                } else {
+                    lower.strip_prefix("prune ").map(|a| ("prune", a.trim()))
+                };
+                match parsed {
+                    Some((action, arg)) => {
+                        let id = serve.command(
+                            "snapshot",
+                            vec![
+                                ("action", Value::String(action.to_string())),
+                                ("arg", Value::String(arg.to_string())),
+                            ],
+                        );
+                        self.pending.push((id, Pending::Snapshot));
+                    }
+                    None => self.push(
+                        t(
+                            "/snapshot [size|prune [7d|<N>d|all|<id>]] · 裸 /snapshot 看大小",
+                            "/snapshot [size|prune [7d|<N>d|all|<id>]] · bare /snapshot shows sizes",
+                        ),
+                        Tone::Error,
+                    ),
+                }
             }
             "/debug-zip" | "/feedback" => {
                 let id = serve.command("debug_zip", vec![]);
@@ -9760,6 +9932,9 @@ impl App {
                                 }
                             }
                             self.viewer = Some(Viewer::read_only("doctor", text));
+                        }
+                        (Pending::Snapshot, true) => {
+                            self.viewer = Some(Viewer::read_only("snapshot", snapshot_text(d)));
                         }
                         (Pending::DebugZip, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
@@ -16437,6 +16612,53 @@ mod tests {
             "remove from README.md command list: {}",
             fmt(&stale)
         );
+    }
+
+    #[test]
+    fn snapshot_text_lists_sizes_and_reports_a_prune_in_both_languages() {
+        use crate::lang::Lang;
+        let id = "11111111-2222-3333-4444-aaaaaaaaaaaa";
+        let size = serde_json::json!({
+            "dir": "/h/snapshots",
+            "totalBytes": 3 * 1024 * 1024 * 1024u64,
+            "staleDays": 7,
+            "sessions": [
+                { "id": id, "bytes": 3 * 1024 * 1024 * 1024u64, "files": 5, "mtimeMs": 0, "idleMs": 180_000,
+                  "cwd": "/w", "name": "", "topic": "fix pricing\nmore" },
+                { "id": "gone", "bytes": 2048, "files": 0, "mtimeMs": 0, "idleMs": 86_400_000u64 * 12,
+                  "cwd": null, "name": null, "topic": null }
+            ]
+        });
+        let zh = with_lang(Lang::Zh, || snapshot_text(&size));
+        assert!(zh.starts_with("快照 · 3.0G · 2 个会话 · /h/snapshots\n\n"), "{zh}");
+        // the live row: the id's last part, the size, the file count, how long idle, cwd · first topic line
+        assert!(zh.contains("aaaaaaaaaaaa…") && zh.contains("3.0G") && zh.contains("3m") && zh.contains("/w · fix pricing"), "{zh}");
+        assert!(!zh.contains("more"), "the topic is its first line only");
+        // a session whose log is gone: no cwd; an empty dir has no idle clock either
+        assert!(zh.contains("gone") && zh.contains("2K") && zh.contains("—") && zh.contains("（会话已删）"), "{zh}");
+        assert!(!zh.contains("12d"), "files == 0 shows a dash, not an idle time");
+        let en = with_lang(Lang::En, || snapshot_text(&size));
+        assert!(en.starts_with("Snapshots · 3.0G · 2 sessions · /h/snapshots\n\n"), "{en}");
+        assert!(en.contains("(session gone)") && en.contains("cwd · topic") && en.contains("/snapshot prune cleans up"), "{en}");
+
+        let pruned = serde_json::json!({
+            "dir": "/h/snapshots", "current": "live", "staleDays": 7,
+            "removed": [ { "id": id, "bytes": 1024, "files": 1, "mtimeMs": 0 } ],
+            "freedBytes": 1024,
+            "kept": [ { "id": "live", "bytes": 2048, "reason": "current" }, { "id": "recent", "bytes": 1, "reason": "recent" } ]
+        });
+        let zh = with_lang(Lang::Zh, || snapshot_text(&pruned));
+        assert!(zh.starts_with("已清理 1 个会话 · 释放 1K · /h/snapshots\n\n"), "{zh}");
+        assert!(zh.contains("删除  aaaaaaaaaaaa…") && zh.contains("1K"), "{zh}");
+        assert!(zh.contains("保留  live") && zh.contains("2K") && zh.contains("当前会话"), "{zh}");
+        assert!(zh.contains("保留  recent") && zh.contains("7 天内有活动"), "{zh}");
+        let en = with_lang(Lang::En, || snapshot_text(&pruned));
+        assert!(en.contains("Pruned 1 sessions · freed 1K") && en.contains("removed  aaaaaaaaaaaa…"), "{en}");
+        assert!(en.contains("current session") && en.contains("active within 7 days"), "{en}");
+
+        let nothing = serde_json::json!({ "dir": "/h/snapshots", "current": "live", "staleDays": 3, "removed": [], "freedBytes": 0, "kept": [] });
+        assert!(with_lang(Lang::En, || snapshot_text(&nothing)).contains("Nothing to prune (sessions idle 3+ days)"));
+        assert!(with_lang(Lang::Zh, || snapshot_text(&nothing)).contains("没有可清理的"));
     }
 
     #[test]

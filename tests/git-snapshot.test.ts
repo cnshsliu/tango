@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { takeSnapshot, snapshotFileList, restoreSnapshot } from '../src/core/git-snapshot.js';
+import { takeSnapshot, snapshotFileList, restoreSnapshot, snapshotInventory, pruneSnapshots } from '../src/core/git-snapshot.js';
 
 /** Fresh git repo helper: init, identity, one commit, returns repo path. */
 async function freshRepo(): Promise<string> {
@@ -345,5 +345,104 @@ test('tar fallback: session dirs idle for over STALE_SESSION_MS are pruned', asy
     process.env.TANGO_HOME = prevHome;
     await rm(dir, { recursive: true, force: true });
     await rm(tangoHome, { recursive: true, force: true });
+  }
+});
+
+/** A snapshots dir with the given sessions: name → file sizes (bytes); mtimes set per test. */
+async function fakeSnapshots(base: string, layout: Record<string, number[]>): Promise<string[]> {
+  const { utimesSync } = await import('node:fs');
+  const made: string[] = [];
+  for (const [id, sizes] of Object.entries(layout)) {
+    await mkdir(join(base, id), { recursive: true });
+    for (const [i, bytes] of sizes.entries()) {
+      const f = join(base, id, `${i}-0.tar.gz`);
+      await writeFile(f, Buffer.alloc(bytes));
+      made.push(f);
+    }
+  }
+  return made;
+}
+
+test('snapshotInventory: bytes, files and newest mtime per session, biggest first', async () => {
+  const { utimesSync } = await import('node:fs');
+  const base = await mkdtemp(join(tmpdir(), 'tango-inv-'));
+  try {
+    const files = await fakeSnapshots(base, { 'sess-a': [1000, 500], 'sess-b': [2048], 'sess-empty': [] });
+    const older = new Date(Date.now() - 3600_000);
+    utimesSync(files[0], older, older); // sess-a's first file: the newest (second) file wins
+    const inv = snapshotInventory(base);
+    assert.deepEqual(inv.map((s) => s.id), ['sess-b', 'sess-a', 'sess-empty'], 'sorted by bytes, biggest first');
+    const a = inv.find((s) => s.id === 'sess-a')!;
+    assert.equal(a.bytes, 1500);
+    assert.equal(a.files, 2);
+    assert.ok(Date.now() - a.mtimeMs < 60_000, 'mtime is the newest file in the dir');
+    assert.equal(inv.find((s) => s.id === 'sess-empty')!.bytes, 0);
+    assert.deepEqual(snapshotInventory(join(base, 'missing')), [], 'no snapshots dir yet: empty, not a throw');
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('pruneSnapshots: the automatic line — week-idle dirs go, recent ones and the live session stay', async () => {
+  const { utimesSync } = await import('node:fs');
+  const base = await mkdtemp(join(tmpdir(), 'tango-prune-'));
+  try {
+    const [oldFile] = await fakeSnapshots(base, { old: [1000], recent: [500], live: [700] });
+    const past = new Date(Date.now() - 30 * 24 * 3600_000);
+    utimesSync(oldFile, past, past);
+    utimesSync(join(base, 'live', '0-0.tar.gz'), past, past); // idle for a month, but it is the live session
+    const r = await pruneSnapshots({ keep: 'live' }, base);
+    assert.deepEqual(r.removed.map((s) => s.id), ['old']);
+    assert.equal(r.freedBytes, 1000);
+    assert.deepEqual(r.kept, [
+      { id: 'live', bytes: 700, reason: 'current' },
+      { id: 'recent', bytes: 500, reason: 'recent' },
+    ]); // biggest first, like the inventory
+    assert.ok(!existsSync(join(base, 'old')) && existsSync(join(base, 'recent')) && existsSync(join(base, 'live')));
+    // an explicit day count: everything idle for 2+ days goes
+    const [recentFile] = [join(base, 'recent', '0-0.tar.gz')];
+    const twoDays = new Date(Date.now() - 2 * 86_400_000);
+    utimesSync(recentFile, twoDays, twoDays);
+    const r2 = await pruneSnapshots({ minIdleMs: 2 * 86_400_000, keep: 'live' }, base);
+    assert.deepEqual(r2.removed.map((s) => s.id), ['recent']);
+    assert.deepEqual(r2.kept.map((k) => k.id), ['live']);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('pruneSnapshots: all keeps only the live session; naming the live session removes it too', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'tango-prune2-'));
+  try {
+    await fakeSnapshots(base, { a: [10], b: [20], live: [30] });
+    const r = await pruneSnapshots({ all: true, keep: 'live' }, base);
+    assert.deepEqual(r.removed.map((s) => s.id), ['b', 'a']);
+    assert.equal(r.freedBytes, 30);
+    assert.deepEqual(r.kept, [{ id: 'live', bytes: 30, reason: 'current' }]);
+    const r2 = await pruneSnapshots({ session: 'live', keep: 'live' }, base); // named: informed
+    assert.deepEqual(r2.removed.map((s) => s.id), ['live']);
+    assert.deepEqual(snapshotInventory(base), []);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('pruneSnapshots: a session id resolves by prefix or last part; misses and ambiguity throw', async () => {
+  const base = await mkdtemp(join(tmpdir(), 'tango-prune3-'));
+  try {
+    const a = '11111111-2222-3333-4444-aaaaaaaaaaaa';
+    const b = '11111111-2222-3333-4444-bbbbbbbbbbbb';
+    await fakeSnapshots(base, { [a]: [1], [b]: [2], other: [3] });
+    // a prefix both share is refused before anything goes (the error names the candidates by their tails)
+    await assert.rejects(() => pruneSnapshots({ session: '11111111', keep: 'none' }, base), /ambiguous "11111111": aaaaaaaaaaaa, bbbbbbbbbbbb/);
+    await assert.rejects(() => pruneSnapshots({ session: 'zzzz', keep: 'none' }, base), /no snapshot session matches "zzzz"/);
+    assert.equal(snapshotInventory(base).length, 3, 'a throw removes nothing');
+    const r = await pruneSnapshots({ session: 'bbbbbbbbbbbb', keep: 'none' }, base); // the 12-hex tail
+    assert.deepEqual(r.removed.map((s) => s.id), [b]);
+    const r2 = await pruneSnapshots({ session: 'other', keep: 'none' }, base);
+    assert.deepEqual(r2.removed.map((s) => s.id), ['other']);
+    assert.deepEqual(snapshotInventory(base).map((s) => s.id), [a]);
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });
