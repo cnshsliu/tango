@@ -3304,10 +3304,18 @@ test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>,
     assert.ok(p5.ok, p5.error);
     assert.deepEqual(p5.data.removed.map((x: any) => x.id), [live]);
     assert.deepEqual(readdirSync(snaps), [], 'nothing left');
+    // the picker's "don't ask again" row: set_snapshot_ask writes the config switch (a bad value is refused)
+    s.send({ id: 306, cmd: 'set_snapshot_ask', snapshotAsk: 'nope' });
+    const bad = await s.until((f: any) => f.type === 'result' && f.id === 306, 'set_snapshot_ask bad');
+    assert.equal(bad.ok, false);
+    s.send({ id: 307, cmd: 'set_snapshot_ask', snapshotAsk: false });
+    const set = await s.until((f: any) => f.type === 'result' && f.id === 307, 'set_snapshot_ask');
+    assert.ok(set.ok, set.error);
+    assert.equal(set.data.snapshotAsk, false);
+    assert.equal(JSON.parse(await readFile(join(home, 'config.json'), 'utf8')).snapshotAsk, false, 'written to config.json');
     s.child.kill();
 
     // "snapshotAsk": false in config.json: hello still counts, but says not to ask
-    await writeFile(join(home, 'config.json'), JSON.stringify({ snapshotAsk: false }));
     await mkdir(join(snaps, 'sess-old'), { recursive: true });
     await writeFile(join(snaps, 'sess-old', '1-0.tar.gz'), Buffer.alloc(1000));
     utimesSync(join(snaps, 'sess-old', '1-0.tar.gz'), past, past);

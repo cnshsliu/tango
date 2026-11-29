@@ -739,7 +739,7 @@ per model, `efforts` — the levels `/effort` takes on it, for the picker), `set
 error),
 `set_model` (`modelId`, and optionally `effort`: one of the new model's levels or `off`, applied with the switch — one it does not take is an error and nothing changes; also saved as the default; → `model`, `warning`, `contextWindow`, `effort`, `efforts`, and `effortDropped` when the level in use is not one of the new model's, in which case it is off),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
-`set_theme`, `set_mouse`, `diff` (read-only working-tree/staged patch), `timeline` (turn list with
+`set_theme`, `set_mouse`, `set_snapshot_ask` (`snapshotAsk`; the launch question's 不再询问 row), `diff` (read-only working-tree/staged patch), `timeline` (turn list with
 snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `fork`/`branch`/
 `tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
@@ -1241,7 +1241,7 @@ used as the literal key. Nothing is inferred. `tango --models` shows which varia
 | `keys` | remap TUI actions, e.g. `{ "expandTools": "ctrl+u" }` (see "TUI") | edit |
 | `nvimViewer` | `ask`, `readonly` (Neovim for read-only views) or `internal` (built-in viewer) | Neovim picker |
 | `checkpoint` | `off` disables per-turn workspace snapshots (default on) | edit |
-| `snapshotAsk` | `false` turns off the launch question about other sessions' tar snapshots idle for 7+ days (default on; `/snapshot prune` and the automatic 7-day pruning keep working; see "/snapshot") | edit |
+| `snapshotAsk` | `false` turns off the launch question about other sessions' tar snapshots idle for 7+ days (default on; `/snapshot prune` and the automatic 7-day pruning keep working; see "/snapshot") | edit, or the question's 不再询问 row |
 | `autocompact` | compact when context passes this share of the window (default `0.75`); `off` disables | `/autocompact` |
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |

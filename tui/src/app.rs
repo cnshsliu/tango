@@ -518,6 +518,7 @@ enum Pending {
     Init,
     Doctor,
     Snapshot,
+    SnapshotAsk,
     DebugZip,
     Plan,
     Effort,
@@ -5118,6 +5119,7 @@ impl App {
         let items = vec![
             item("prune", t("清理", "Prune"), t("= /snapshot prune，只删 ≥ 这么多天没动的", "= /snapshot prune: only the ones idle this long")),
             item("keep", t("保留", "Keep"), t("这次不动，/snapshot 随时可清", "Not now; /snapshot prune any time")),
+            item("never", t("不再询问", "Don't ask again"), t("记住选择：config.json 写 snapshotAsk false，/snapshot 仍可用", "Remembers it: config.json gets snapshotAsk false; /snapshot still works")),
         ];
         self.picker = Some(Picker::new(PickerKind::SnapshotPrune, items));
     }
@@ -7327,13 +7329,15 @@ impl App {
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
                 PickerKind::Language => self.run_slash(&format!("/language {}", item.id), serve),
                 PickerKind::Trust => self.run_slash(&format!("/trust {}", item.id), serve),
-                PickerKind::SnapshotPrune => {
-                    if item.id == "prune" {
-                        self.run_slash("/snapshot prune", serve);
-                    } else {
-                        self.push(tr!("已保留 · /snapshot 随时可清" | "Kept · /snapshot prune any time"), Tone::Muted);
+                PickerKind::SnapshotPrune => match item.id.as_str() {
+                    "prune" => self.run_slash("/snapshot prune", serve),
+                    "never" => {
+                        // like /trust's "don't trust": the choice is written, never asked again
+                        let id = serve.command("set_snapshot_ask", vec![("snapshotAsk", Value::Bool(false))]);
+                        self.pending.push((id, Pending::SnapshotAsk));
                     }
-                }
+                    _ => self.push(tr!("已保留 · /snapshot 随时可清" | "Kept · /snapshot prune any time"), Tone::Muted),
+                },
                 PickerKind::History => {
                     if let Ok(index) = item.id.parse::<usize>()
                         && let Some(text) = self.prompt_history.get(index).cloned()
@@ -10002,6 +10006,14 @@ impl App {
                         }
                         (Pending::Snapshot, true) => {
                             self.viewer = Some(Viewer::read_only("snapshot", snapshot_text(d)));
+                        }
+                        (Pending::SnapshotAsk, true) => {
+                            self.push(
+                                tr!(
+                                    "已记住 · 启动时不再询问（config.json snapshotAsk: false · /snapshot 随时可清）" | "Remembered · no launch question anymore (config.json snapshotAsk: false · /snapshot prune any time)"
+                                ),
+                                Tone::Muted,
+                            );
                         }
                         (Pending::DebugZip, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
@@ -16743,6 +16755,27 @@ mod tests {
         assert_eq!(serve.sent.len(), before, "keep sends nothing");
         assert!(app.picker.is_none(), "the question closes");
         assert!(app.lines.iter().any(|l| l.text.contains("已保留") || l.text.contains("Kept")));
+    }
+
+    #[test]
+    fn stale_snapshot_question_dont_ask_again_writes_the_config_switch() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(json!({"type": "hello", "sessionId": "sess-1", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 2, "bytes": 4096, "days": 7}}), &mut serve);
+        assert_eq!(app.picker.as_ref().map(|p| p.items.len()), Some(3), "prune / keep / don't ask again");
+        app.picker.as_mut().unwrap().sel = 2;
+        let before = serve.sent.len();
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
+        let sent: Vec<Value> = serve.sent[before..].iter().map(|x| serde_json::from_str(x).unwrap()).collect();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["cmd"], "set_snapshot_ask");
+        assert_eq!(sent[0]["snapshotAsk"], false);
+        app.frame(json!({"type": "result", "id": sent[0]["id"], "ok": true, "data": {"snapshotAsk": false}}), &mut serve);
+        assert!(app.lines.iter().any(|l| l.text.contains("不再询问") || l.text.contains("no launch question")), "the confirmation is shown");
     }
 
     #[test]

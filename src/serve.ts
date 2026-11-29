@@ -1827,6 +1827,14 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         reply(cmd, true, { mouse: cmd.mouse });
         return;
       }
+      case 'set_snapshot_ask': {
+        // the launch question's "不再询问" row: the switch lives in config.json
+        if (typeof cmd.snapshotAsk !== 'boolean')
+          return reply(cmd, false, undefined, `bad snapshotAsk value "${cmd.snapshotAsk}" (true|false)`);
+        await saveConfig({ ...(await loadConfig()), snapshotAsk: cmd.snapshotAsk });
+        reply(cmd, true, { snapshotAsk: cmd.snapshotAsk });
+        return;
+      }
       case 'set_nvim_viewer': {
         const mode = String(cmd.mode ?? '');
         if (mode !== 'ask' && mode !== 'readonly' && mode !== 'internal')
