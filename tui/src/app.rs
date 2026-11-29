@@ -1542,8 +1542,8 @@ const TIPS: &[(&str, &str)] = &[
         "/todo <text> adds a to-do · bare opens the list (❓ and ?suggest land here too)",
     ),
     (
-        "选项面板按 tab 改写自答 · esc 只收起面板",
-        "Tab on a choice panel answers in your own words · esc only hides the panel",
+        "选项面板最后一行可直接写自己的回答，enter 发送 · esc 只收起面板",
+        "The last line of a choice panel takes your own answer — Enter sends it · esc only hides the panel",
     ),
     ("ctrl+o 展开最近工具输出 · /focus 安静模式", "ctrl+o expands the latest tool output · /focus for quiet mode"),
     (
@@ -4255,6 +4255,105 @@ impl App {
         }
     }
 
+    /// The choices panel's own-answer line (its last row): where the typing shows while the
+    /// panel is open — the input box hides its draft then. Empty, a muted invitation; otherwise
+    /// the words alone (Tab's lead-in is implicit), scrolled so the cursor stays in view, and
+    /// the terminal cursor sits in it. Enter sends; see the own-answer arm in `key`.
+    fn draw_own_answer(&self, f: &mut Frame, row: Rect) {
+        let pen = if self.ascii { "> " } else { "✎ " };
+        let pen_w = display_width(pen) as u16;
+        let muted = self.theme.style(Tone::Muted);
+        let empty = self.input.is_empty();
+        let (text, cursor_col) = if empty {
+            (
+                tr!("其他：直接写你的回答，enter 发送" | "Or write your own answer — enter sends it"),
+                0,
+            )
+        } else {
+            let chars: Vec<char> = self.input.clone();
+            Self::own_answer_window(
+                &chars,
+                self.cursor,
+                row.width.saturating_sub(pen_w).max(1) as usize,
+            )
+        };
+        let style = if empty { muted } else { self.theme.style(Tone::Text) };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(pen, muted),
+                Span::styled(text, style),
+            ])),
+            row,
+        );
+        let cx = row.x + pen_w + cursor_col as u16;
+        if cx < row.x + row.width {
+            f.set_cursor_position(Position::new(cx, row.y));
+        }
+    }
+
+    /// The own-answer line's contents in `width` columns: `(shown, cursor_col)`, the cursor
+    /// (char index `cursor` of `chars`, which may be the end) kept in view. Only the cursor's
+    /// row of a pasted multi-row draft shows, and `…` stands for whatever is cut off — rows
+    /// above or below, or columns scrolled out on either side.
+    fn own_answer_window(chars: &[char], cursor: usize, width: usize) -> (String, usize) {
+        use unicode_width::UnicodeWidthChar;
+        let cw = |c: char| c.width().unwrap_or(0);
+        let cols = |cs: &[char]| cs.iter().map(|&c| cw(c)).sum::<usize>();
+        let cursor = cursor.min(chars.len());
+        // the cursor's row of the draft
+        let (mut start, mut end) = (0, chars.len());
+        for (i, &c) in chars.iter().enumerate() {
+            if c != '\n' {
+                continue;
+            }
+            if i < cursor {
+                start = i + 1;
+            } else {
+                end = i;
+                break;
+            }
+        }
+        let row = &chars[start..end];
+        let cir = cursor - start; // the cursor as an index into the row
+        let lead = usize::from(start > 0);
+        let tail = usize::from(end < chars.len());
+        if lead + cols(row) + tail < width {
+            let mut shown = String::new();
+            if lead > 0 {
+                shown.push('…');
+            }
+            shown.extend(row.iter());
+            if tail > 0 {
+                shown.push('…');
+            }
+            return (shown, lead + cols(&row[..cir]));
+        }
+        // wider than the line: a window around the cursor, "…" on each cut side; two columns
+        // stay free for the leading "…" and for the cursor's own cell at the end
+        let budget = width.saturating_sub(2);
+        let (mut s, mut e) = (cir, cir);
+        let mut right = 0;
+        while e < row.len() && right + cw(row[e]) <= budget {
+            right += cw(row[e]);
+            e += 1;
+        }
+        let mut left = 0;
+        while s > 0 && left + cw(row[s - 1]) + right <= budget {
+            left += cw(row[s - 1]);
+            s -= 1;
+        }
+        let mut shown = String::new();
+        let head = usize::from(s > 0 || lead > 0);
+        if head > 0 {
+            shown.push('…');
+        }
+        shown.extend(&row[s..e]);
+        if e < row.len() || tail > 0 {
+            shown.push('…');
+        }
+        (shown, head + cols(&row[s..cir]))
+    }
+
     /// What Tab puts in the input box so the user can write their own answer
     /// instead of picking an option: the ask as a lead-in that ends in ": ", in the
     /// conversation's language — `关于要改吗，Tango 在等你选择: `, `About: ship it now? The
@@ -4272,13 +4371,18 @@ impl App {
 
     /// `(answer, true)` when `text` is Tab's lead-in followed by the user's answer:
     /// the lead-in is `<about>…<waiting>: ` — cut at the FIRST `<waiting>: ` after
-    /// the `<about>` opener, so an answer that repeats the phrase stays whole.
+    /// the `<about>` opener, so an answer that repeats the phrase stays whole. A stand-in
+    /// ask (nothing was written before `?choice`) leads with `<waiting>: ` alone: that
+    /// opener counts too.
     fn split_tab_lead(text: &str) -> (&str, bool) {
         for lang in ChatLang::ALL {
+            let mark = format!("{}: ", lang.waiting());
+            if let Some(rest) = text.strip_prefix(&mark) {
+                return (rest, true);
+            }
             let Some(head) = text.strip_prefix(lang.about()) else {
                 continue;
             };
-            let mark = format!("{}: ", lang.waiting());
             if let Some(n) = head.find(&mark) {
                 return (&head[n + mark.len()..], true);
             }
@@ -7792,6 +7896,34 @@ impl App {
                 return;
             }
         }
+        // the panel's own-answer line: text that is not an option number is the user's own
+        // answer, and Enter sends it at once — Tab's lead-in goes in front so the model gets
+        // the words alone. The panel steps aside first; during a running turn the usual Enter
+        // rules (queue, auto append) take it from there, exactly as after Tab.
+        if k.code == KeyCode::Enter
+            && k.modifiers.is_empty()
+            && !self.input.is_empty()
+            && self.own_answer_focused()
+            && !self.queue_dialog
+            && !self.todo_dialog
+            && self.popup.is_none()
+            && self.picker.is_none()
+            && self.viewer.is_none()
+            && let Some(c) = &self.choices
+        {
+            let lead = Self::amend_lead(&c.question, self.chat_language());
+            let mut text: Vec<char> = lead.chars().collect();
+            let cursor = text.len() + self.cursor.min(self.input.len());
+            text.extend(self.input.iter().copied());
+            self.input = text;
+            self.cursor = cursor;
+            self.input_sel = None;
+            self.choices_collapsed = true;
+            if !self.busy {
+                self.send_prompt(serve);
+                return;
+            }
+        }
         if ctrl && k.code == KeyCode::Char('t') {
             self.open_transcript();
             return;
@@ -10578,6 +10710,11 @@ impl App {
     /// Input box rows: the work rule, the tinted block (text rows, then the
     /// mode · model info row). No blank padding rows: the draft sits right under the rule.
     fn input_height(&self, width: u16) -> u16 {
+        // the choices panel shows the draft on its own-answer line: the box keeps only its
+        // rule and info row then, so a long answer never grows it under the panel
+        if self.own_answer_focused() {
+            return 2;
+        }
         let text = self.input_layout(Self::input_text_w(width)).lines.len().min(8) as u16;
         text + 2
     }
@@ -10612,9 +10749,18 @@ impl App {
         let iw = (w as usize).saturating_sub(2); // bordered dialog inner width
         let q_rows = wrap_chat_rows(&[c.question.clone()], iw).len() as u16;
         let notes = c.options.iter().filter(|o| o.note.is_some()).count() as u16;
-        let content = q_rows + c.preview.len() as u16 + c.options.len() as u16 + notes + 1; // + explain row
+        // + the explain row and the own-answer line under it: the input box's draft hides
+        // while the panel is open, so the panel is where the typing shows
+        let content = q_rows + c.preview.len() as u16 + c.options.len() as u16 + notes + 2;
         // borders + hint rows; capped so the chat keeps at least half the screen
         (content + 2 + HINT_ROWS).min(term_h / 2).max(3)
+    }
+
+    /// True while the choices panel shows its own-answer line: the input box hides its draft
+    /// and cursor then (the panel carries the typing), and Enter on text that is not an
+    /// option number sends it as the answer.
+    fn own_answer_focused(&self) -> bool {
+        self.choices.is_some() && !self.choices_collapsed
     }
 
     /// True once the conversation has content: anything besides the session banner
@@ -11585,7 +11731,7 @@ impl App {
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
                 &title,
-                t("↑↓/点击 选择 · enter 确认（或输编号+enter） · tab 改写自答 · esc 收起", "↑↓/click select · enter confirm (or type the number + enter) · tab answer in your own words · esc hide"),
+                t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide"),
                 self.theme,
             );
             // the question wraps at the dialog width — long asks stay fully readable
@@ -11690,6 +11836,15 @@ impl App {
                 erow,
             );
             self.choice_rows.push((erow, n));
+            // the own-answer line, last inside the frame: where the typing goes while the
+            // panel is open (the input box below shows no draft then) — Enter sends it
+            let arow = Rect {
+                x: inner.x,
+                y: y + 1,
+                width: inner.width,
+                height: 1,
+            };
+            self.draw_own_answer(f, arow);
         }
 
         // completion popup, glued above the input rule
@@ -11831,15 +11986,18 @@ impl App {
             _ => layout.lines.into_iter().map(Line::from).collect(),
         };
         let text_top = self.input_text_top();
-        f.render_widget(
-            Paragraph::new(input_lines).scroll((input_scroll as u16, 0)),
-            Rect {
-                x: INPUT_X,
-                y: text_top,
-                width: text_w,
-                height: visible as u16,
-            },
-        );
+        // the choices panel carries the typing on its own-answer line: no draft here then
+        if !self.own_answer_focused() {
+            f.render_widget(
+                Paragraph::new(input_lines).scroll((input_scroll as u16, 0)),
+                Rect {
+                    x: INPUT_X,
+                    y: text_top,
+                    width: text_w,
+                    height: visible as u16,
+                },
+            );
+        }
         let info = self.input_info_line(text_w as usize);
         let info_y = block.y + block.height.saturating_sub(1);
         // the mode label and the model part (everything after "mode · ") are click targets
@@ -11871,10 +12029,12 @@ impl App {
                 height: 1,
             },
         );
-        f.set_cursor_position(Position::new(
-            INPUT_X + layout.cursor_col as u16,
-            text_top + (layout.cursor_row - input_scroll) as u16,
-        ));
+        if !self.own_answer_focused() {
+            f.set_cursor_position(Position::new(
+                INPUT_X + layout.cursor_col as u16,
+                text_top + (layout.cursor_row - input_scroll) as u16,
+            ));
+        }
 
         // model/session/command picker overlay
         if let Some(p) = &self.picker {
@@ -19669,6 +19829,144 @@ mod tests {
     }
 
     #[test]
+    fn own_answer_line_sends_typed_text_as_the_answer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("重构解析器");
+        app.stream = "现在就发吗？\n?choice\n1. 发\n2. 不发".into();
+        app.commit_stream();
+        // typing neither picks nor collapses: the words are the answer being written
+        type_str(&mut app, &mut serve, "先跑一遍测试");
+        assert_eq!(typed(&app), "先跑一遍测试");
+        assert!(app.own_answer_focused(), "the panel stays open while the answer is written");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: String = serve.sent.concat();
+        assert!(sent.contains("先跑一遍测试"), "the answer goes out: {sent}");
+        assert!(!sent.contains("Tango 在等你选择"), "the lead-in stays in the box: {sent}");
+        assert!(!sent.contains("关于现在就发吗"), "the lead-in stays in the box: {sent}");
+        assert!(app.choices_collapsed, "the panel stepped aside");
+        assert!(typed(&app).is_empty(), "the line is empty again");
+        // an option number is still a pick: "2" + Enter is option 2, not an answer
+        app.busy = false;
+        app.choices_collapsed = false;
+        type_str(&mut app, &mut serve, "2");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: String = serve.sent.concat();
+        assert!(sent.contains("不发"), "option 2 picked by number: {sent}");
+        assert!(!sent.contains("关于现在就发吗"), "a pick carries no lead-in: {sent}");
+        // a stand-in ask (nothing before ?choice) leads with the waiting phrase alone; the
+        // answer still goes out bare, and a number out of range is an answer too
+        app.busy = false;
+        app.stream = "?choice\n1. a\n2. b".into();
+        app.commit_stream();
+        type_str(&mut app, &mut serve, "9");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "9");
+    }
+
+    #[test]
+    fn own_answer_line_while_busy_queues_like_any_enter() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
+        app.commit_stream();
+        app.busy = true;
+        type_str(&mut app, &mut serve, "改成蓝色");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.choices_collapsed, "the panel stepped aside");
+        let queued = app.local_queue.last().map(|q| q.text.clone()).unwrap_or_default();
+        assert!(
+            queued.starts_with("关于要改吗，Tango 在等你选择: ") && queued.ends_with("改成蓝色"),
+            "queued with Tab's lead-in, as after Tab: {queued}"
+        );
+        assert!(
+            !serve.sent.iter().any(|m| m.contains("\"cmd\":\"prompt\"") || m.contains("\"cmd\": \"prompt\"")),
+            "nothing goes out mid-turn: {:?}",
+            serve.sent
+        );
+    }
+
+    #[test]
+    fn own_answer_line_shows_the_typing_and_the_input_box_stays_empty() {
+        use ratatui::{
+            Terminal,
+            backend::{Backend, TestBackend},
+        };
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
+        app.commit_stream();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let rows = |terminal: &mut Terminal<TestBackend>, app: &mut App| -> Vec<String> {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buffer = terminal.backend().buffer();
+            // wide chars leave a blank cell after them: compare without whitespace
+            (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        // empty: the line invites, as the panel's last content row, and the input box under
+        // the panel keeps only its rule and info row
+        let screen = rows(&mut terminal, &mut app);
+        assert!(
+            screen.iter().any(|r| r.contains("✎其他：直接写你的回答，enter发送")),
+            "invitation missing: {screen:?}"
+        );
+        assert_eq!(app.input_area.height, 2, "no draft rows in the box while the panel is open");
+        // the terminal cursor waits on the line, right after the pen
+        let pen_row = app.choice_rows.last().map(|(r, _)| r.y + 1).unwrap();
+        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(7, pen_row));
+        // typing shows on the panel's line only
+        type_str(&mut app, &mut serve, "改成蓝色");
+        let screen = rows(&mut terminal, &mut app);
+        let pen_row = app.choice_rows.last().map(|(r, _)| r.y + 1).unwrap();
+        assert!(screen[pen_row as usize].contains("✎改成蓝色"), "the answer shows on the line: {screen:?}");
+        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(7 + 8, pen_row));
+        let (top, bottom) = (app.input_area.y as usize, (app.input_area.y + app.input_area.height) as usize);
+        assert!(
+            screen[top..bottom].iter().all(|r| !r.contains("改成蓝色")),
+            "the input box shows no draft under the panel: {:?}",
+            &screen[top..bottom]
+        );
+        // esc keeps its meaning for the words first: the draft clears (as anywhere else), the
+        // panel stays for the next esc — and once it is aside the box is the typing surface again
+        app.key(KeyCode::Esc.into(), &mut serve);
+        assert!(typed(&app).is_empty(), "esc clears the draft as it does anywhere");
+        assert!(app.own_answer_focused(), "the panel itself waits for the next esc");
+        app.key(KeyCode::Esc.into(), &mut serve);
+        assert!(!app.own_answer_focused(), "the second esc steps the panel aside");
+        let screen = rows(&mut terminal, &mut app);
+        assert!(screen.iter().all(|r| !r.contains("✎其他")), "the line is gone with the panel: {screen:?}");
+        assert_eq!(app.input_area.height, 3, "the box holds a draft row again");
+    }
+
+    #[test]
+    fn own_answer_window_keeps_the_cursor_in_view() {
+        let chars = |s: &str| s.chars().collect::<Vec<_>>();
+        // fits: the whole row, the cursor where it is (the end counts)
+        assert_eq!(App::own_answer_window(&chars("abcd"), 4, 10), ("abcd".to_string(), 4));
+        assert_eq!(App::own_answer_window(&chars("abcd"), 2, 10), ("abcd".to_string(), 2));
+        // too wide: a window around the cursor, "…" on every cut side
+        assert_eq!(App::own_answer_window(&chars("abcdefgh"), 8, 5), ("…fgh".to_string(), 4));
+        assert_eq!(App::own_answer_window(&chars("abcdefgh"), 3, 5), ("…def…".to_string(), 1));
+        // wide chars take two columns each
+        assert_eq!(App::own_answer_window(&chars("改成蓝色"), 4, 10), ("改成蓝色".to_string(), 8));
+        assert_eq!(App::own_answer_window(&chars("改成蓝色"), 4, 6), ("…蓝色".to_string(), 5));
+        // a pasted multi-row draft: only the cursor's row, "…" for the rest
+        assert_eq!(App::own_answer_window(&chars("ab\ncd\nef"), 4, 10), ("…cd…".to_string(), 2));
+        assert_eq!(App::own_answer_window(&chars("ab\ncd"), 2, 10), ("ab…".to_string(), 2));
+        assert_eq!(App::own_answer_window(&chars("ab\ncd"), 6, 10), ("…cd".to_string(), 3));
+    }
+
+    #[test]
     fn chat_language_tells_scripts_apart() {
         assert_eq!(ChatLang::of("要改吗？"), Some(ChatLang::Zh));
         assert_eq!(ChatLang::of("Ship it now?"), Some(ChatLang::En));
@@ -19757,7 +20055,8 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert!(sent["text"].as_str().unwrap().starts_with("请逐项详细解释"));
 
-        // out of range, or more than a number: an ordinary prompt
+        // out of range, or more than a number: not a pick but the user's own answer — which
+        // goes out as the bare words, even for a stand-in ask (no question before ?choice)
         for text in ["9", "3 个文件"] {
             app.busy = false;
             app.stream = "?choice\n1. a\n2. b".into();
