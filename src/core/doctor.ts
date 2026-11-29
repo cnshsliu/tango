@@ -6,7 +6,8 @@
  */
 import { accessSync, constants } from 'node:fs';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { keyProblem, sessionsDir } from './config.js';
 import { proxyStatus } from './env-proxy.js';
 import { installCommand, resolveCommand, SERVERS } from './lsp.js';
@@ -41,7 +42,15 @@ export async function runDoctor({ cwd, model, config }: DoctorInput): Promise<Do
       return false;
     }
   })();
-  add('git', gitOk, gitOk ? 'repo detected — time travel checkpoints active' : 'not a git repo — tar fallback snapshots');
+  add(
+    'git',
+    gitOk,
+    gitOk
+      ? 'repo detected — time travel checkpoints active'
+      : resolve(cwd) === resolve(homedir())
+        ? 'home directory, not a git repo — tar snapshots skipped (every project at once is not a workspace)'
+        : 'not a git repo — tar fallback snapshots (deps and caches excluded)'
+  );
 
   let homeWritable = false;
   try {

@@ -233,3 +233,117 @@ test('M5+M6: kept list is bounded; gitlink submodules are reported', async () =>
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test('tar fallback: built-in excludes drop dependency and OS trees at any depth', async () => {
+  const { dirname } = await import('node:path');
+  const tangoHome = await mkdtemp(join(tmpdir(), 'tango-tar5-home-'));
+  const prevHome = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = tangoHome;
+  const dir = await mkdtemp(join(tmpdir(), 'tango-tar5-'));
+  try {
+    await writeFile(join(dir, 'src.txt'), 'mine\n');
+    const skipped = ['node_modules/m.js', 'sub/node_modules/s.js', 'miniconda3/pkgs/p', 'Library/prefs/x', 'venv/bin/py', 'AppData/Local/x'];
+    for (const p of skipped) {
+      await mkdir(dirname(join(dir, p)), { recursive: true });
+      await writeFile(join(dir, p), 'x\n');
+    }
+    const snap = await takeSnapshot(dir);
+    assert.ok(snap?.startsWith('tar:'));
+    const files = await snapshotFileList(dir, snap!);
+    assert.ok(files.has('src.txt'));
+    for (const p of skipped) assert.ok(!files.has(p), `excluded: ${p}`);
+  } finally {
+    process.env.TANGO_HOME = prevHome;
+    await rm(dir, { recursive: true, force: true });
+    await rm(tangoHome, { recursive: true, force: true });
+  }
+});
+
+test('tar fallback: the home directory is never tarred', async (t) => {
+  const { homedir } = await import('node:os');
+  const home = homedir();
+  // where ~ itself is a git repo the git path snapshots it instead
+  if (spawnSync('git', ['rev-parse', '--show-toplevel'], { cwd: home }).status === 0) t.skip('home is a git repo here');
+  const tangoHome = await mkdtemp(join(tmpdir(), 'tango-tar6-home-'));
+  const prevHome = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = tangoHome;
+  try {
+    assert.equal(await takeSnapshot(home, 'sess-home'), null);
+    assert.ok(!existsSync(join(tangoHome, 'snapshots')), 'nothing written for ~');
+  } finally {
+    process.env.TANGO_HOME = prevHome;
+    await rm(tangoHome, { recursive: true, force: true });
+  }
+});
+
+test('tar fallback: a workspace past the limits is skipped, not half-written', async () => {
+  const tangoHome = await mkdtemp(join(tmpdir(), 'tango-tar7-home-'));
+  const prevHome = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = tangoHome;
+  const dir = await mkdtemp(join(tmpdir(), 'tango-tar7-'));
+  try {
+    for (const n of ['a', 'b', 'c', 'd', 'e']) await writeFile(join(dir, `${n}.txt`), 'x\n');
+    assert.equal(await takeSnapshot(dir, 'sess-big', { files: 4, bytes: 1 << 20 }), null, 'file count over the limit');
+    assert.equal(await takeSnapshot(dir, 'sess-big', { files: 100, bytes: 4 }), null, 'bytes over the limit');
+    assert.ok(!existsSync(join(tangoHome, 'snapshots', 'sess-big')), 'no session dir for a skipped workspace');
+    assert.ok((await takeSnapshot(dir, 'sess-big', { files: 100, bytes: 1 << 20 }))?.startsWith('tar:'), 'under the limits it snapshots');
+  } finally {
+    process.env.TANGO_HOME = prevHome;
+    await rm(dir, { recursive: true, force: true });
+    await rm(tangoHome, { recursive: true, force: true });
+  }
+});
+
+const notRoot = process.platform === 'win32' ? 'a POSIX permission thing' : process.getuid?.() === 0 ? 'root reads mode-000 dirs anyway' : false;
+
+test('tar fallback: a failed tar leaves no archive behind', { skip: notRoot }, async () => {
+  const tangoHome = await mkdtemp(join(tmpdir(), 'tango-tar8-home-'));
+  const prevHome = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = tangoHome;
+  const dir = await mkdtemp(join(tmpdir(), 'tango-tar8-'));
+  const locked = join(dir, 'locked');
+  try {
+    await writeFile(join(dir, 'keep.txt'), 'a\n');
+    await mkdir(locked);
+    await writeFile(join(locked, 'f'), 'x\n');
+    spawnSync('chmod', ['000', locked]);
+    assert.equal(await takeSnapshot(dir, 'sess-fail'), null, 'tar exits non-zero on a directory it cannot read');
+    const { readdirSync } = await import('node:fs');
+    const snapDir = join(tangoHome, 'snapshots', 'sess-fail');
+    const left = existsSync(snapDir) ? readdirSync(snapDir).filter((f) => f.endsWith('.tar.gz')) : [];
+    assert.deepEqual(left, [], 'the truncated archive is deleted, not left on disk');
+  } finally {
+    spawnSync('chmod', ['755', locked]);
+    process.env.TANGO_HOME = prevHome;
+    await rm(dir, { recursive: true, force: true });
+    await rm(tangoHome, { recursive: true, force: true });
+  }
+});
+
+test('tar fallback: session dirs idle for over STALE_SESSION_MS are pruned', async () => {
+  const { utimesSync } = await import('node:fs');
+  const tangoHome = await mkdtemp(join(tmpdir(), 'tango-tar9-home-'));
+  const prevHome = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = tangoHome;
+  const dir = await mkdtemp(join(tmpdir(), 'tango-tar9-'));
+  try {
+    await writeFile(join(dir, 'a.txt'), 'a\n');
+    const old = join(tangoHome, 'snapshots', 'old-session');
+    const fresh = join(tangoHome, 'snapshots', 'fresh-session');
+    for (const s of [old, fresh]) {
+      await mkdir(s, { recursive: true });
+      await writeFile(join(s, '1-0.tar.gz'), 'x');
+    }
+    const past = new Date(Date.now() - 30 * 24 * 3600_000);
+    utimesSync(join(old, '1-0.tar.gz'), past, past);
+    utimesSync(old, past, past);
+
+    assert.ok((await takeSnapshot(dir, 'sess-now'))?.startsWith('tar:'));
+    assert.ok(!existsSync(old), 'a month-idle session dir is removed');
+    assert.ok(existsSync(join(fresh, '1-0.tar.gz')), 'a recent session dir stays');
+  } finally {
+    process.env.TANGO_HOME = prevHome;
+    await rm(dir, { recursive: true, force: true });
+    await rm(tangoHome, { recursive: true, force: true });
+  }
+});

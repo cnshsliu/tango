@@ -2,10 +2,16 @@
  * Workspace snapshots for time travel. Git repos: a commit built on a TEMP index
  * (GIT_INDEX_FILE), so the user's branch, index and status are never touched.
  * Non-git dirs: a tar.gz under TANGO_HOME/snapshots, addressed as "tar:<abs path>".
+ *
+ * The tar fallback is bounded: the home directory is never tarred, dependency and
+ * OS trees are excluded, a workspace past TAR_LIMITS is skipped rather than left as
+ * a half-written archive, a failed tar is deleted, and session dirs idle for more
+ * than STALE_SESSION_MS are pruned. Unbounded, a session opened in ~ wrote ~1 GB of
+ * truncated miniconda3 archives per turn and nothing ever deleted them.
  */
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 
 /**
  * Every file under `root`, relative to it, without `.git` — what `find root -type f` listed
@@ -30,7 +36,7 @@ function listFiles(root: string, dir: string = root, out: string[] = []): string
   return out;
 }
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { homedir } from 'node:os';
 
 function git(cwd: string, args: string[], env: NodeJS.ProcessEnv = {}): string {
@@ -56,10 +62,84 @@ function tarDir(): string {
 let tarSeq = 0;
 
 /**
- * Snapshot the workspace at cwd. Returns a commit hash (git repos) or
- * "tar:<path>" (plain directories); null when even the tar fallback fails.
+ * Never tarred at any depth: reproducible dependency/cache trees and OS-managed
+ * state (macOS `Library`, Windows `AppData`) — not workspace files. bsdtar and GNU tar
+ * both match a bare name against every path component.
  */
-export async function takeSnapshot(cwd: string, sessionId = 'adhoc'): Promise<string | null> {
+const TAR_EXCLUDES = [
+  '.git', 'node_modules', '__pycache__', '.venv', 'venv', 'venvs',
+  '.cache', '.npm', '.pnpm-store', '.yarn', '.gradle', '.m2',
+  'miniconda3', 'anaconda3', '.conda',
+  'Library', 'AppData',
+];
+
+/** A workspace bigger than this is skipped: tar would hit its 60 s timeout mid-write. */
+export const TAR_LIMITS = { files: 20_000, bytes: 512 * 1024 * 1024 };
+
+/** Session snapshot dirs with no activity for this long are removed. */
+const STALE_SESSION_MS = 7 * 24 * 3600_000;
+
+/**
+ * What tar would walk from `root`: file count and total bytes, TAR_EXCLUDES applied
+ * and symlinks skipped (tar stores them as links). Stops once either limit is passed.
+ */
+function measureTree(root: string, limits: { files: number; bytes: number }): { files: number; bytes: number } {
+  const out = { files: 0, bytes: 0 };
+  const walk = (dir: string): void => {
+    if (out.files > limits.files || out.bytes > limits.bytes) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const abs = join(dir, e.name);
+      if (e.isDirectory()) {
+        if (!TAR_EXCLUDES.includes(e.name)) walk(abs);
+      } else if (e.isFile()) {
+        out.files++;
+        try {
+          out.bytes += statSync(abs).size;
+        } catch {
+          // unreadable: tar will fail on it and the archive is deleted anyway
+        }
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
+/** Remove session snapshot dirs idle for over STALE_SESSION_MS — nothing else ever deletes them. */
+async function pruneStaleSessionDirs(base: string): Promise<void> {
+  let sessions: string[];
+  try {
+    sessions = readdirSync(base);
+  } catch {
+    return;
+  }
+  const cutoff = Date.now() - STALE_SESSION_MS;
+  for (const s of sessions) {
+    const dir = join(base, s);
+    try {
+      if (statSync(dir).mtimeMs < cutoff) await rm(dir, { recursive: true, force: true });
+    } catch {
+      // best effort
+    }
+  }
+}
+
+/**
+ * Snapshot the workspace at cwd. Returns a commit hash (git repos) or
+ * "tar:<path>" (plain directories); null when the tar fallback is skipped (home
+ * directory, past `limits`) or fails.
+ */
+export async function takeSnapshot(
+  cwd: string,
+  sessionId = 'adhoc',
+  limits: { files: number; bytes: number } = TAR_LIMITS
+): Promise<string | null> {
   const root = repoRoot(cwd);
   if (root) {
     try {
@@ -89,12 +169,17 @@ export async function takeSnapshot(cwd: string, sessionId = 'adhoc'): Promise<st
     }
   }
   // tar fallback for non-git directories
+  if (resolve(cwd) === resolve(homedir())) return null; // every project at once is not a workspace
+  const size = measureTree(cwd, limits);
+  if (size.files > limits.files || size.bytes > limits.bytes) return null;
   try {
-    const dir = join(tarDir(), sessionId);
+    const base = tarDir();
+    await pruneStaleSessionDirs(base);
+    const dir = join(base, sessionId);
     await mkdir(dir, { recursive: true });
     const path = join(dir, `${Date.now()}-${tarSeq++}.tar.gz`);
-    // honor a .gitignore when one exists (best-effort: globs, no negation support)
-    const args = ['-czf', path];
+    // built-in excludes, then a .gitignore when one exists (best-effort: globs, no negation support)
+    const args = ['-czf', path, ...TAR_EXCLUDES.map((x) => `--exclude=${x}`)];
     const ignoreFile = join(cwd, '.gitignore');
     if (existsSync(ignoreFile)) {
       for (const line of (await readFile(ignoreFile, 'utf8')).split('\n')) {
@@ -104,9 +189,12 @@ export async function takeSnapshot(cwd: string, sessionId = 'adhoc'): Promise<st
     }
     args.push('-C', cwd, '.');
     const r = spawnSync('tar', args, { encoding: 'utf8', timeout: 60_000 });
-    if (r.status !== 0) return null;
+    if (r.status !== 0) {
+      // a timed-out or errored tar leaves a truncated archive: unusable, referenced by nothing
+      await rm(path, { force: true });
+      return null;
+    }
     // cleanup policy: keep the newest 50 snapshots per session
-    const { readdirSync, statSync } = await import('node:fs');
     const tars = readdirSync(dir)
       .filter((f) => f.endsWith('.tar.gz'))
       .map((f) => ({ f, m: statSync(join(dir, f)).mtimeMs }))
