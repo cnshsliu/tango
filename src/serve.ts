@@ -420,6 +420,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       const stale = snapshotInventory().filter((s) => s.id !== store.id && Date.now() - s.mtimeMs >= STALE_SESSION_MS);
       return { sessions: stale.length, bytes: stale.reduce((a, s) => a + s.bytes, 0), days: STALE_SESSION_MS / 86_400_000 };
     })(),
+    snapshotAsk: config.snapshotAsk !== false, // config.json's switch for that question
     model: agent.model.id,
     cwd,
     branch: store.meta()?.branch ?? '',

@@ -3256,6 +3256,7 @@ test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>,
     assert.equal(hello.type, 'hello');
     const live = hello.sessionId as string;
     assert.deepEqual(hello.staleSnapshots, { sessions: 1, bytes: 1000, days: 7 }, 'hello says what /snapshot prune would remove');
+    assert.equal(hello.snapshotAsk, true, 'the launch question is on by default');
     for (const [id, bytes] of [['sess-other', 500], [live, 700]] as const) {
       await mkdir(join(snaps, id), { recursive: true });
       await writeFile(join(snaps, id, '1-0.tar.gz'), Buffer.alloc(bytes));
@@ -3303,8 +3304,22 @@ test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>,
     assert.ok(p5.ok, p5.error);
     assert.deepEqual(p5.data.removed.map((x: any) => x.id), [live]);
     assert.deepEqual(readdirSync(snaps), [], 'nothing left');
-  } finally {
     s.child.kill();
+
+    // "snapshotAsk": false in config.json: hello still counts, but says not to ask
+    await writeFile(join(home, 'config.json'), JSON.stringify({ snapshotAsk: false }));
+    await mkdir(join(snaps, 'sess-old'), { recursive: true });
+    await writeFile(join(snaps, 'sess-old', '1-0.tar.gz'), Buffer.alloc(1000));
+    utimesSync(join(snaps, 'sess-old', '1-0.tar.gz'), past, past);
+    const s2 = await startServe(home, work, 0);
+    try {
+      const h2 = await s2.next();
+      assert.equal(h2.snapshotAsk, false);
+      assert.deepEqual(h2.staleSnapshots, { sessions: 1, bytes: 1000, days: 7 }, 'counted regardless; the switch only silences the question');
+    } finally {
+      s2.child.kill();
+    }
+  } finally {
     mock.server.close();
     await rm(home, { recursive: true, force: true });
     await rm(work, { recursive: true, force: true });

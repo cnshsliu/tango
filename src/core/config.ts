@@ -54,6 +54,11 @@ export interface Config {
   nvimViewer?: 'ask' | 'readonly' | 'internal';
   /** Per-turn workspace snapshots for time travel; missing means on */
   checkpoint?: 'on' | 'off';
+  /**
+   * false: the TUI never asks at launch whether to prune other sessions' tar snapshots idle
+   * for 7+ days (`/snapshot prune` and the automatic policy still work). Missing means true.
+   */
+  snapshotAsk?: boolean;
   /** Auto-compact threshold as a window share; 'off'/0 disables. Missing means 0.75. */
   autocompact?: number | 'off';
   /** Max model round-trips per prompt (runaway tool-loop fuse). 1-500, default 64. */

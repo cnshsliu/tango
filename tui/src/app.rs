@@ -8678,13 +8678,18 @@ impl App {
                     self.push(tr!("← /back 返回会话 {short}" | "← /back returns to session {short}"), Tone::Muted);
                 }
                 // once per launch: hello says how many other sessions' tar snapshots sit idle for
-                // 7+ days — ask whether to prune (git-snapshot.ts keeps that policy line)
+                // 7+ days — ask whether to prune (git-snapshot.ts keeps that policy line);
+                // "snapshotAsk": false in config.json turns the question off
                 if !self.snapshot_asked {
                     self.snapshot_asked = true;
                     let stale = &v["staleSnapshots"];
                     let sessions = stale["sessions"].as_u64().unwrap_or(0);
                     // `tango -r` opens the session picker next: that one wins; /snapshot remains
-                    if sessions > 0 && !self.start_picker && self.picker.is_none() {
+                    if sessions > 0
+                        && v["snapshotAsk"].as_bool().unwrap_or(true)
+                        && !self.start_picker
+                        && self.picker.is_none()
+                    {
                         self.ask_snapshot_prune(
                             sessions,
                             stale["bytes"].as_u64().unwrap_or(0),
@@ -16707,6 +16712,12 @@ mod tests {
         app.frame(json!({"type": "hello", "sessionId": "sess-3", "model": "m", "mode": "ask",
             "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 3, "bytes": 1, "days": 7}}), &mut serve);
         assert!(app.picker.is_none(), "asked once per launch");
+        // "snapshotAsk": false in config.json: no question, however many are stale
+        let mut app = App::new();
+        app.frame(json!({"type": "hello", "sessionId": "sess-4", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "snapshotAsk": false,
+            "staleSnapshots": {"sessions": 3, "bytes": 3221225472u64, "days": 7}}), &mut serve);
+        assert!(app.picker.is_none(), "snapshotAsk false: nothing asked");
     }
 
     #[test]

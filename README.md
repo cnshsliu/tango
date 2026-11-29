@@ -750,7 +750,7 @@ skip that queue so they land mid-turn. A client switches sessions by respawning 
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
-sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; the TUI asks once per launch whether to prune them) → `stream`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; `snapshotAsk`, the config switch — the TUI asks once per launch whether to prune them unless it is false) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
@@ -1241,6 +1241,7 @@ used as the literal key. Nothing is inferred. `tango --models` shows which varia
 | `keys` | remap TUI actions, e.g. `{ "expandTools": "ctrl+u" }` (see "TUI") | edit |
 | `nvimViewer` | `ask`, `readonly` (Neovim for read-only views) or `internal` (built-in viewer) | Neovim picker |
 | `checkpoint` | `off` disables per-turn workspace snapshots (default on) | edit |
+| `snapshotAsk` | `false` turns off the launch question about other sessions' tar snapshots idle for 7+ days (default on; `/snapshot prune` and the automatic 7-day pruning keep working; see "/snapshot") | edit |
 | `autocompact` | compact when context passes this share of the window (default `0.75`); `off` disables | `/autocompact` |
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |
