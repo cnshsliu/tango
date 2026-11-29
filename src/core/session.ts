@@ -205,6 +205,15 @@ export class SessionStore {
    */
   async removeIfEmpty(): Promise<boolean> {
     if (this.holdsContent()) return false;
+    return this.remove();
+  }
+
+  /**
+   * Delete the session file whatever it holds. Resolves to whether a file was removed (false
+   * when it was already gone). The caller decides what may be forgotten — a task run that
+   * had nothing to report, say.
+   */
+  async remove(): Promise<boolean> {
     try {
       await unlink(this.file);
       return true;

@@ -27,9 +27,9 @@ import { resolveConfig, updateLocalConfig, type Resolved } from './core/project-
 import { runDoctor } from './core/doctor.js';
 import { tangoBinValue } from './core/shell.js';
 import { suggestRules, type AskFn, type PermissionMode } from './core/permissions.js';
-import { addTask, daemonLoop, feishuWebhook, lastRunAt, loadTasks, parseInterval, removeTask, runDueOnce, sendFeishu, summarizeOutput } from './core/scheduler.js';
+import { addTask, daemonLoop, feishuWebhook, isQuiet, lastRunAt, loadTasks, parseInterval, removeTask, runDueOnce, sendFeishu, summarizeOutput } from './core/scheduler.js';
 import type { Message, ModelSpec, ToolCallBlock } from './core/types.js';
-import type { Task } from './core/scheduler.js';
+import type { RunResult, Task } from './core/scheduler.js';
 import { makeAgent, openAgent, VERSION, type PermState } from './host.js';
 import { runJson } from './headless.js';
 import { serveStdio } from './serve.js';
@@ -571,13 +571,18 @@ async function taskMain(args: Args, rest: string[]): Promise<void> {
   throw new Error(`unknown task command "${sub}" (list | add | rm | run [--loop])`);
 }
 
-async function runTask(t: Task, args: Args): Promise<{ ok: boolean; output: string }> {
+async function runTask(t: Task, args: Args): Promise<RunResult> {
   perm.mode = t.mode === 'auto' ? 'auto' : 'readonly'; // headless: nothing can answer "ask"
-  const { agent } = await openReplAgent({ ...args, input: undefined, resume: undefined, continue: false, cwd: t.cwd ?? args.cwd, yes: t.mode === 'auto' });
+  const { agent, store } = await openReplAgent({ ...args, input: undefined, resume: undefined, continue: false, cwd: t.cwd ?? args.cwd, yes: t.mode === 'auto' });
   const msg = await agent.prompt(t.prompt, () => {});
   await agent.end('exit');
-  const output = summarizeOutput(textOf(msg) || `[no text; stopReason=${msg.stopReason}]`);
-  const hook = await feishuWebhook();
+  const text = (textOf(msg) ?? '').trim();
+  // `…` alone: nothing to report. No card, and the run's session is not kept — a task that
+  // polls and usually finds nothing leaves a line in task-runs.json and nothing else.
+  const quiet = isQuiet(text);
+  if (quiet) await store.remove().catch(() => {});
+  const output = summarizeOutput(text || `[no text; stopReason=${msg.stopReason}]`);
+  const hook = quiet ? undefined : await feishuWebhook();
   if (hook) {
     try {
       await sendFeishu(hook, `tango · ${t.name}`, output);
@@ -585,7 +590,7 @@ async function runTask(t: Task, args: Args): Promise<{ ok: boolean; output: stri
       console.error(red(`feishu: ${e.message}`));
     }
   }
-  return { ok: msg.stopReason !== 'error' && msg.stopReason !== 'aborted', output };
+  return { ok: msg.stopReason !== 'error' && msg.stopReason !== 'aborted', output, quiet };
 }
 
 /** `tango doctor`: the same checks as /doctor, printed, then back to the shell. Opens no

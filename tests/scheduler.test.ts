@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { existsSync } from 'node:fs';
-import { dueTasks, lastRunAt, parseInterval, runDueOnce, sendFeishu, slugify } from '../src/core/scheduler.js';
+import { dueTasks, isQuiet, lastRunAt, parseInterval, runDueOnce, sendFeishu, slugify } from '../src/core/scheduler.js';
+import { SessionStore } from '../src/core/session.js';
 import { addTask, removeTask, loadTasks, summarizeOutput } from '../src/core/scheduler.js';
 
 const home = await mkdtemp(join(tmpdir(), 'tango-task-'));
@@ -86,4 +87,35 @@ test('sendFeishu posts a card and treats body code!=0 as failure', async () => {
   } finally {
     server.close();
   }
+});
+
+test('a quiet run (final text `…`) is a timestamp only: no session, no card, and not due again before the interval', async () => {
+  assert.equal(isQuiet('  … \n'), true);
+  assert.equal(isQuiet('… 待推 2 条'), false, 'anything more is a report');
+  assert.equal(isQuiet(''), false);
+  await addTask({ name: '推送守门', prompt: 'main 领先 origin 就推送，否则只回复 …', everyMinutes: 15, cwd: home, mode: 'auto' });
+  const t0 = Date.UTC(2026, 10, 14, 9, 0, 0);
+  const clock = (at: number) => () => new Date(at);
+  assert.equal(await runDueOnce(async () => ({ ok: true, output: '…', quiet: true }), t0, clock(t0)), 1);
+  const names = await readdir(join(home, 'sessions'));
+  assert.ok(!names.some((f) => f.startsWith('task-推送守门-')), `a quiet run keeps no session: ${names}`);
+  assert.deepEqual(await lastRunAt('推送守门'), { ts: new Date(t0).toISOString(), ok: true });
+  assert.equal((await dueTasks(t0 + 14 * 60_000)).length, 0, 'not due again until the interval passed');
+  // the next run has something to say: that one is a session, as every run used to be
+  const t1 = t0 + 15 * 60_000;
+  assert.equal(await runDueOnce(async () => ({ ok: true, output: '已推送 2 条' }), t1, clock(t1)), 1);
+  const files = (await readdir(join(home, 'sessions'))).filter((f) => f.startsWith('task-推送守门-'));
+  assert.equal(files.length, 1);
+  assert.equal((await lastRunAt('推送守门'))?.ts, new Date(t1).toISOString());
+  assert.equal((await removeTask('推送守门')).name, '推送守门');
+});
+
+test('lastRunAt still reads the task sessions a tango before task-runs.json wrote', async () => {
+  await rm(join(home, 'task-runs.json'), { force: true });
+  const dir = join(home, 'sessions');
+  await mkdir(dir, { recursive: true });
+  const at = new Date('2026-11-14T08:00:00.000Z');
+  const store = await SessionStore.create(dir, home, 'task:旧任务', 'task-旧任务-2026-11-14-08-00-00', () => at);
+  await store.append({ kind: 'task_run', ts: at.toISOString(), ok: true });
+  assert.deepEqual(await lastRunAt('旧任务'), { ts: at.toISOString(), ok: true });
 });

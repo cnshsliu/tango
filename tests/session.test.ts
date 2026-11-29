@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SessionStore } from '../src/core/session.js';
@@ -256,6 +257,22 @@ test('meta() reflects the latest rename (list/meta/fork all agree)', async () =>
     assert.equal(listed.name, 'new-name');
     const fork = await store.forkTo(dir, 'fork-x', store.indexedEntries().length - 1);
     assert.equal(fork.meta()?.name, 'new-name', 'M1: forks inherit the current name');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('remove() deletes a session whatever it holds; removeIfEmpty() keeps one with content', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tango-test-'));
+  try {
+    const used = await SessionStore.create(dir, '/work');
+    await used.appendMessage({ role: 'user', content: [{ type: 'text', text: 'a task had something to say' }] });
+    assert.equal(await used.removeIfEmpty(), false, 'content: kept');
+    assert.equal(await used.remove(), true, 'remove() does not ask what it holds');
+    assert.equal(existsSync(join(dir, `${used.id}.jsonl`)), false);
+    assert.equal(await used.remove(), false, 'already gone');
+    const untouched = await SessionStore.create(dir, '/work');
+    assert.equal(await untouched.removeIfEmpty(), true, 'empty: removeIfEmpty() removes it');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

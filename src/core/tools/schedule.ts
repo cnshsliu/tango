@@ -30,7 +30,8 @@ export const scheduleCreateTool: Tool<{ name: string; every: string; prompt: str
   writeEffect: true,
   description:
     'Schedule a recurring headless prompt (tango task add). It runs in the current directory every `every` ' +
-    '(e.g. 30m, 2h, 1d) and posts the result to Feishu when feishuWebhook is set. mode readonly (default) or ' +
+    '(e.g. 30m, 2h, 1d) and posts the result to Feishu when feishuWebhook is set — a run whose final text is ' +
+    'exactly `…` posts nothing and leaves no session, so a polling task\'s prompt makes an idle run end with `…`. mode readonly (default) or ' +
     'auto (may edit and run commands unattended: only when the user asked for it).',
   input: {
     type: 'object',

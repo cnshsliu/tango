@@ -626,9 +626,12 @@ calls — enable when cache savings outweigh the usage.
 
 `tango task add 新闻摘要 2h 搜集今天的 AI 新闻，写成摘要发飞书 [--mode auto]` stores a task in
 `~/.tango/tasks.json`. `tango task run --loop` is the daemon: every minute it runs tasks whose
-interval has passed, each in its own session (`task-<name>-<time>.jsonl`, visible in `--sessions`).
-Results go to the `feishuWebhook` in config as a card. Headless tasks can't answer prompts, so
-they default to `readonly` (reads, web, writes files); `--mode auto` also allows bash.
+interval has passed. When a task last ran is `~/.tango/task-runs.json`; a run that has something
+to show is also its own session (`task-<name>-<time>.jsonl`, visible in `--sessions`), and goes to
+the `feishuWebhook` in config as a card. A run whose whole final text is `…` had nothing to say: no
+card, no session, only the timestamp — write a polling task's prompt so that an idle run ends with
+exactly `…` (a 15-minute task would otherwise be a card every 15 minutes). Headless tasks can't
+answer prompts, so they default to `readonly` (reads, web, writes files); `--mode auto` also allows bash.
 The model can also push mid-task with the `notify` tool. cron works too — `tango task run` runs
 due tasks once and exits. On macOS, `scripts/com.tango.task.plist` installs the daemon as a
 launchd service (starts at login, respawns on crash): copy it to `~/Library/LaunchAgents/`,
@@ -1149,6 +1152,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
 | `models.json`            | extra/overriding model specs, same shape as built-in presets; `efforts` names the reasoning levels `/effort` may take for that model                                    |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
+| `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok } }`), written by every run; `tango task list` reads it
 | `AGENTS.md`              | global instructions appended to the system prompt. Project ones are read from cwd up to `/`; an `AGENTS.override.md` replaces the `AGENTS.md` of its own directory |
 | `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
 | `sessions/*.jsonl`       | append-only sessions, one line per entry                                                                                                                 |

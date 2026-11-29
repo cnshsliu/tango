@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { loadConfig, sessionsDir, tangoDir } from './config.js';
 import { SessionStore } from './session.js';
@@ -16,6 +16,16 @@ export interface Task {
 }
 
 const FILE = () => join(tangoDir(), 'tasks.json');
+/** When each task last ran: `{ [name]: { ts, ok } }`. A run is a timestamp first, a session only when it has something to show. */
+const RUNS = () => join(tangoDir(), 'task-runs.json');
+
+/**
+ * A run whose whole final text is this had nothing to report: no Feishu card, and no session
+ * is kept for it. For tasks that poll and usually find nothing — a run that wrote a line
+ * every time would be a line every few minutes, forever.
+ */
+export const QUIET_OUTPUT = '…';
+export const isQuiet = (text: string): boolean => text.trim() === QUIET_OUTPUT;
 
 export async function loadTasks(): Promise<Task[]> {
   if (!existsSync(FILE())) return [];
@@ -56,8 +66,28 @@ export async function removeTask(name: string): Promise<Task> {
   return gone;
 }
 
-/** Last run from the task's own session files; undefined when it never ran. */
+/** When each task last ran, from `task-runs.json`; undefined when it never ran. */
+async function runStamps(): Promise<Record<string, { ts: string; ok: boolean }>> {
+  try {
+    return JSON.parse(await readFile(RUNS(), 'utf8')) as Record<string, { ts: string; ok: boolean }>;
+  } catch {
+    return {}; // not there yet, or torn: no task has run
+  }
+}
+
+async function recordRun(name: string, ts: string, ok: boolean): Promise<void> {
+  const stamps = await runStamps();
+  stamps[name] = { ts, ok };
+  await writeFile(RUNS(), JSON.stringify(stamps, null, 2) + '\n');
+}
+
+/**
+ * Last run of a task: the stamp file first; before the stamps existed the run was recorded
+ * in the task's own session files (`task-<name>-<time>`), and those still count.
+ */
 export async function lastRunAt(name: string): Promise<{ ts: string; ok: boolean } | undefined> {
+  const stamp = (await runStamps())[name];
+  if (stamp) return stamp;
   const dir = sessionsDir();
   if (!existsSync(dir)) return;
   const prefix = `task-${slug(name)}-`;
@@ -98,13 +128,19 @@ export function summarizeOutput(text: string, max = 800): string {
 export interface RunResult {
   ok: boolean;
   output: string;
+  /** nothing to report (the final text was `…`): recorded as a time, kept as nothing else */
+  quiet?: boolean;
 }
 
 export interface TaskRunner {
   (task: Task): Promise<RunResult>;
 }
 
-/** Run every due task once; each run is recorded in its own session (clock injectable for tests). */
+/**
+ * Run every due task once. Every run is a line in `task-runs.json` (that is what makes the task
+ * due again later); a run that has something to show is also recorded in its own session
+ * (clock injectable for tests).
+ */
 export async function runDueOnce(run: TaskRunner, now = Date.now(), clock = () => new Date(now)): Promise<number> {
   let ran = 0;
   for (const task of await dueTasks(now)) {
@@ -113,6 +149,11 @@ export async function runDueOnce(run: TaskRunner, now = Date.now(), clock = () =
       res = await run(task);
     } catch (e: any) {
       res = { ok: false, output: String(e?.message ?? e) };
+    }
+    await recordRun(task.name, clock().toISOString(), res.ok);
+    if (res.quiet) {
+      ran++;
+      continue;
     }
     const dir = sessionsDir();
     await mkdir(dir, { recursive: true });
