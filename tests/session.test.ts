@@ -80,9 +80,9 @@ test('lastModel falls back to the model that last answered when no switch was re
     const store = await SessionStore.create(dir, '/work');
     assert.equal(store.lastModel(), undefined);
     await store.appendMessage({ role: 'user', content: [{ type: 'text', text: 'hi' }] });
-    await store.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'yo' }], model: 'tknet/deepseek-v4.1-flash' });
+    await store.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'yo' }], model: 'tknet/claude-sonnet-5-5' });
     const reopened = await SessionStore.open(dir, store.id);
-    assert.equal(reopened.lastModel(), 'tknet/deepseek-v4.1-flash');
+    assert.equal(reopened.lastModel(), 'tknet/claude-sonnet-5-5');
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

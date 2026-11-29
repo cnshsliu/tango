@@ -16,9 +16,11 @@ typed event bus, cost tracking with long-prompt price tiers, `/save-as-skill`, s
 (`tango task`) with Feishu webhook delivery, auto type diagnostics after edits, a JSONL
 serve protocol (`tango serve`), and a Rust TUI client (`tui/`) on top of it.
 
-Through the tknet.ai gateway, tool calling works end to end with `tknet/qwen3.8-flash-next` (the
-default), `tknet/deepseek-v4.1-flash` and `tknet/deepseek-v4-pro` (checked 2026-11-14: one-shot,
-REPL with permission prompts, `-c`, `-r`). Costs are tknet list prices, which is what tknet bills (it has no per-account discounts; custom
+Through the tknet.ai gateway, tool calling works end to end with `tknet/claude-sonnet-5-5` (the
+default), `tknet/claude-opus-5-5` and `tknet/claude-fable-5-1` (checked 2026-11-28: a one-shot run
+with a tool call through tango). The gateway no longer carries Qwen or DeepSeek, and that day every
+GPT and Haiku model on it answered 500 on all three routes, so none of them is a preset;
+`https://tknet.ai/api/v1/models` lists what it has. Costs are tknet list prices, which is what tknet bills (it has no per-account discounts; custom
 prices come from pricing groups, which tango doesn't see). If
 `http(s)_proxy` is set, tango routes its requests through it. Node's fetch ignores those variables
 by itself, and how tango turns them on depends on the Node version (`env-proxy.ts`): Node 25+ has
@@ -37,7 +39,7 @@ stderr. `no_proxy` is honoured (a local model goes direct); `all_proxy` is not r
 
 | Group                                | Presets                                                                                                                   | Key variable                |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| tknet (own gateway)                  | `tknet/qwen3.8-flash-next`, `tknet/deepseek-v4.1-flash`, `tknet/deepseek-v4-pro` (tknet.ai, Tencent Cloud Silicon Valley) | `TKNET_API_KEY`             |
+| tknet (own gateway)                  | `tknet/claude-sonnet-5-5`, `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` (tknet.ai, Tencent Cloud Silicon Valley)     | `TKNET_API_KEY`             |
 | China (mainland endpoints, no proxy) | `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`                                                                     | `DEEPSEEK_API_KEY`          |
 |                                      | `kimi/kimi-k3.1-pro`, `kimi/kimi-k3.1-pro-highspeed` (moonshot.cn)                                                        | `KIMI_API_KEY`              |
 |                                      | `kimi-code/kimi-for-coding` (api.kimi.com/coding, Kimi Code plan)                                                         | `KIMI_CODE_API_KEY`         |
@@ -61,7 +63,7 @@ matches it — `ernie free` finds the free ERNIE). A zero-cost model with no pla
 
 China and international accounts of the same vendor use different keys. `kimi/kimi-k3.1-pro` and
 `kimi-intl/kimi-k3.1-pro` both read `KIMI_API_KEY`, so only the one matching your account works;
-point the other at a different variable in `models.json` if you have both. The default model is the first preset with a key set, which is `tknet/qwen3.8-flash-next`.
+point the other at a different variable in `models.json` if you have both. The default model is the first preset with a key set, which is `tknet/claude-sonnet-5-5`.
 
 Costs follow each vendor's pricing page, including long-prompt tiers: when a request's prompt
 (input plus cache reads and writes) passes the threshold, the whole request is billed at the

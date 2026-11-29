@@ -21,41 +21,51 @@ export function adapterFor(spec: ModelSpec): ModelAdapter {
  * Users override or extend via ~/.tango/models.json.
  */
 export const presets: ModelSpec[] = [
+  // tknet, the user's own gateway. Checked live on 2026-11-28 against its /v1/models (51 entries,
+  // 17 models): the Claude Sonnet, Opus and Fable lines answer through the OpenAI-compatible
+  // endpoint, tool calls included; every GPT and Haiku model on it answered 500 that day, on
+  // the chat-completions, responses and anthropic routes alike, so none of them is listed here.
+  // The first one is the default: the cheapest model that works. Prices are the gateway's list
+  // prices as /v1/models reports them (USD per million tokens; it reports no cache price, and
+  // has no long-input tiers).
   {
-    id: 'tknet/qwen3.8-flash-next',
+    id: 'tknet/claude-sonnet-5-5',
     region: 'gateway',
     provider: 'tknet',
-    model: 'qwen3.8-flash-next',
-    api: 'openai-completions',
-    baseUrl: 'https://tknet.ai/api/v1',
-    apiKey: 'TKNET_API_KEY',
-    contextWindow: 200000,
-    maxTokens: 16384,
-    cost: { input: 0.075, output: 0.235, cacheRead: 0.008 }
-  },
-  {
-    id: 'tknet/deepseek-v4.1-flash',
-    region: 'gateway',
-    provider: 'tknet',
-    model: 'deepseek-v4.1-flash',
+    model: 'claude-sonnet-5-5',
     api: 'openai-completions',
     baseUrl: 'https://tknet.ai/api/v1',
     apiKey: 'TKNET_API_KEY',
     contextWindow: 1000000,
-    maxTokens: 16384,
-    cost: { input: 0.135, output: 0.54, cacheRead: 0.003 }
+    maxTokens: 32768,
+    reasoning: true,
+    cost: { input: 1.73, output: 8.65 }
   },
   {
-    id: 'tknet/deepseek-v4-pro',
+    id: 'tknet/claude-opus-5-5',
     region: 'gateway',
     provider: 'tknet',
-    model: 'deepseek-v4-pro',
+    model: 'claude-opus-5-5',
     api: 'openai-completions',
     baseUrl: 'https://tknet.ai/api/v1',
     apiKey: 'TKNET_API_KEY',
-    contextWindow: 128000,
-    maxTokens: 16384,
-    cost: { input: 0.6525, output: 1.305, cacheRead: 0.005438 }
+    contextWindow: 1000000,
+    maxTokens: 32768,
+    reasoning: true,
+    cost: { input: 3.46, output: 17.3 }
+  },
+  {
+    id: 'tknet/claude-fable-5-1',
+    region: 'gateway',
+    provider: 'tknet',
+    model: 'claude-fable-5-1',
+    api: 'openai-completions',
+    baseUrl: 'https://tknet.ai/api/v1',
+    apiKey: 'TKNET_API_KEY',
+    contextWindow: 1000000,
+    maxTokens: 32768,
+    reasoning: true,
+    cost: { input: 8.65, output: 43.24 }
   },
   // qwen4-tokenplan: the all-protocol token plan endpoint (chat-completions is primary).
   // Checked 2026-11-17: reasoning_content streaming, tool calls over /compatible-mode/v1.

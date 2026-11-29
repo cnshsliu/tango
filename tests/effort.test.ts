@@ -18,7 +18,7 @@ test('effortsFor: the levels differ per model, and come from the preset table', 
   assert.deepEqual(of('openrouter/google/gemma-4-31b-it:free'), [], 'a switch only: nothing to choose');
   // the same model behind another provider
   assert.deepEqual(of('deepseek/deepseek-v4-pro'), ['low', 'high', 'max']);
-  assert.deepEqual(of('tknet/deepseek-v4.1-flash'), ['low', 'high', 'max'], 'not in the table: from the name');
+  assert.deepEqual(of('tknet/claude-sonnet-5-5'), ['low', 'medium', 'high', 'xhigh', 'max'], 'not in the table: from the name');
 });
 
 test('effortsFor: a model nobody described yet is read from its name', () => {

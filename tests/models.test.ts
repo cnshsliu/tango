@@ -26,7 +26,7 @@ test('zhipu coding-plan presets ride the anthropic-compatible endpoint', async (
 test('pickModel resolves fuzzily: subsequence, case-insensitive, multi-word; ambiguous lists candidates', async () => {
   const { pickModel } = await import('../src/core/config.js');
   const m = (id: string) => ({ id, provider: id.split('/')[0], model: id.split('/')[1] ?? id, api: 'openai-completions' as const, baseUrl: 'x' });
-  const models = ['zhipu-plan/glm-5.4', 'zhipu-plan/glm-5.3', 'zhipu/glm-5.3', 'apikeyfan/claude-opus-5-5', 'tknet/qwen3.8-flash-next'].map(m);
+  const models = ['zhipu-plan/glm-5.4', 'zhipu-plan/glm-5.3', 'zhipu/glm-5.3', 'apikeyfan/claude-opus-5-5', 'tknet/claude-sonnet-5-5'].map(m);
   const p = (q: string) => pickModel(models, {}, q).id;
   assert.equal(p('zhipu-plan/glm-5.4'), 'zhipu-plan/glm-5.4', 'exact still wins');
   assert.equal(p('glm54'), 'zhipu-plan/glm-5.4', 'separators may be skipped');
@@ -144,7 +144,14 @@ test('openrouter presets: free and paid share one group, the :free suffix marks 
 
 test('presets: ids stay unique after the opencode batch; existing defaults unchanged', () => {
   assert.equal(new Set(presets.map((m) => m.id)).size, presets.length);
-  assert.equal(presets[0].id, 'tknet/qwen3.8-flash-next', 'tknet stays the first default');
+  assert.equal(presets[0].id, 'tknet/claude-sonnet-5-5', 'tknet stays the first default');
+  // the tknet presets are exactly the models that answered on the gateway when it was last
+  // checked (2026-11-28): its GPT and Haiku lines did not, and the Qwen and DeepSeek ones are gone
+  assert.deepEqual(
+    presets.filter((m) => m.provider === 'tknet').map((m) => m.id),
+    ['tknet/claude-sonnet-5-5', 'tknet/claude-opus-5-5', 'tknet/claude-fable-5-1']
+  );
+  assert.ok(!presets.some((m) => /qwen3\.8-flash-next|deepseek-v4\.(1-)?(flash|pro)/.test(m.id) && m.provider === 'tknet'), 'no retired tknet model');
   // every preset groups under a platform (provider fallback)
   for (const [p, list] of groupModels(presets)) {
     assert.ok(p.length > 0);
