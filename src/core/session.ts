@@ -57,7 +57,8 @@ export function relativeTime(iso: string, now: Date = new Date()): string {
  * in full is never judged empty.
  */
 async function fileHoldsContent(file: string): Promise<boolean> {
-  const lines = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  const input = createReadStream(file, { encoding: 'utf8' });
+  const lines = createInterface({ input, crlfDelay: Infinity });
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
@@ -71,7 +72,12 @@ async function fileHoldsContent(file: string): Promise<boolean> {
     }
     return false;
   } finally {
+    // close() stops the readline but leaves the fs.ReadStream open: a sweep that stops at the
+    // first content line of every session file kept one fd per file for the life of the
+    // process, and the task daemon (which runs every task in-process) hit spawn EBADF after
+    // ~14h. destroy() is what gives the fd back.
     lines.close();
+    input.destroy();
   }
 }
 

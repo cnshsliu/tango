@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, utimesSync } from 'node:fs';
+import { existsSync, readdirSync, utimesSync } from 'node:fs';
 import { chmod, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -93,6 +93,32 @@ test('sweepEmpty removes old empty files and spares fresh, used and kept ones', 
         await chmod(join(dir, 'z.jsonl'), 0o600);
       }
     }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('sweepEmpty gives back every file it reads: a long-lived task daemon does not run out of fds', { skip: process.platform === 'win32' && 'no /dev/fd to count open files on Windows' }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'tango-sweep-fds-'));
+  try {
+    // used sessions: the sweep reads each to its first content line and keeps it. Leaving the
+    // read stream open there cost one fd per file per sweep, and the task daemon (in-process
+    // runs) failed every spawn with EBADF after ~14h of that.
+    for (let i = 0; i < 6; i++) {
+      await writeFile(
+        join(dir, `s${i}.jsonl`),
+        meta(`s${i}`) + JSON.stringify({ kind: 'message', ts: '2026-01-01T00:00:01.000Z', message: { role: 'user', content: [] } }) + '\n'
+      );
+      await aged(join(dir, `s${i}.jsonl`));
+    }
+    const open = () => readdirSync('/dev/fd').length;
+    const settle = () => new Promise((r) => setTimeout(r, 50)); // destroy() closes asynchronously
+    await settle();
+    const before = open();
+    for (let i = 0; i < 8; i++) assert.equal(await SessionStore.sweepEmpty(dir, { keepAgeMs: 0 }), 0);
+    await settle();
+    const after = open();
+    assert.ok(after - before < 10, `open files ${before} -> ${after}: a sweep must not keep the session files it read`);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
