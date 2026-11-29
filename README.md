@@ -904,7 +904,8 @@ is **mouse-clickable** — clicking it in the input box, or double-clicking it i
 base64 upload (`images` field → `ImageBlock` → vendor `image_url`/`image` content), with the chip text
 `[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-supplemented
 prompts carry their images too. Resumed history replays images as double-clickable `[图片 <path>]` chips.
-Models flagged `vision: true` (Claude / Gemini / GPT consumer flagships / Grok-4.7 / qwen4-max presets) accept
+Models flagged `vision: true` (Claude / Gemini / GPT consumer flagships / Grok-4.7 / qwen4-max presets, and the
+`zhipu-plan/glm-5.4` preset — the first GLM flagship with vision) accept
 images silently; an unflagged model still receives the image but prints a heads-up notice — override
 per-model with `"vision": true` in `~/.tango/models.json`. The `read` tool likewise returns image files
 as images. Limits: 10MB per file; external-editor (`/editor`) round-trips flatten chips back to path

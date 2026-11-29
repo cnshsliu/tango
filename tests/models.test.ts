@@ -17,6 +17,11 @@ test('zhipu coding-plan presets ride the anthropic-compatible endpoint', async (
   const next = models.find((m) => m.id === 'zhipu-plan/glm-5.4');
   assert.ok(next, 'coding-plan glm-5.4 preset registered');
   assert.deepEqual([next.api, next.baseUrl, next.apiKey, next.model], [plan.api, plan.baseUrl, plan.apiKey, 'glm-5.4']);
+  // the published spec (docs.bigmodel.cn/cn/guide/models/glm-5.4): 1M context, 128K max output
+  // ceiling, video/image/text/file input. maxTokens keeps the Zhipu preset default.
+  assert.equal(next.contextWindow, 1000000);
+  assert.equal(next.maxTokens, 32768);
+  assert.equal(next.vision, true, 'the first GLM flagship with vision, per the docs');
   const flash = models.find((m) => m.id === 'zhipu-plan/glm-5.3-flash');
   assert.ok(flash, 'flash variant registered');
   // the pay-as-you-go presets stay untouched

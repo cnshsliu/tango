@@ -223,9 +223,10 @@ export const presets: ModelSpec[] = [
     reasoning: true
   },
   {
-    // not yet on the docs (model overview / release notes list 5.3 as newest, 2026-11-23), but the
-    // plan endpoint serves it: a probe answers with "model":"glm-5.4", not a fallback to 5.3.
-    // Window/output copied from glm-5.3 until Zhipu publishes the spec.
+    // on the docs since 2026-11-29 (docs.bigmodel.cn/cn/guide/models/glm-5.4): 1M context,
+    // 128K max output, vision (video/image/text/file input), open to all Coding Plan users —
+    // the plan endpoint serves it (a probe answers "model":"glm-5.4", not a fallback to 5.3).
+    // maxTokens stays at the Zhipu preset default; 128K is the ceiling, not the ask.
     id: 'zhipu-plan/glm-5.4',
     region: 'cn',
     provider: 'zhipu-plan',
@@ -235,7 +236,8 @@ export const presets: ModelSpec[] = [
     apiKey: 'ZHIPU_CODING_PLAN_API_KEY',
     contextWindow: 1000000,
     maxTokens: 32768,
-    reasoning: true
+    reasoning: true,
+    vision: true
   },
   {
     id: 'zhipu-plan/glm-5.3-flash',
