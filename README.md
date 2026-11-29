@@ -808,7 +808,8 @@ prompt; terminals that don't know the sequence ignore it. A `?choice` block from
 pick panel (↑↓/click, Enter, or an option number + Enter). Its last line takes your own answer: type it
 there (the input box below shows no draft while the panel is open) and Enter sends it, framed by the
 ask as a lead-in ending in `": "` (关于…，Tango 在等你选择: …) in the conversation's language — only what
-you write is sent. Tab still preloads that lead-in in the input box for a longer edit; Esc clears the
+you write is sent — and the ask is settled: it leaves `/todo` and never takes the panel again (a `?suggest`
+answered in free text likewise). Tab still preloads that lead-in in the input box for a longer edit; Esc clears the
 typed words first, then hides the panel. Also: mouse wheel scrolling, streaming answers, thinking lines, tool status lines with
 durations, a centered permission modal (y/n/a), and an input block. Every dialog's key hint is its last row inside the frame,
 one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does

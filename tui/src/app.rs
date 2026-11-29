@@ -3197,8 +3197,7 @@ impl App {
         };
         // a suggest panel's options are fixed: 接受 executes, 忽略 just retires it
         if let Some(text) = &c.suggest {
-            self.todos
-                .retain(|t| !matches!(&t.kind, TodoKind::Suggest { text: s } if s == text));
+            self.retire_panel_item(&c);
             if pick.label == t("接受", "Accept") {
                 self.submit_text(serve, tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"), vec![]);
             } else {
@@ -3206,9 +3205,45 @@ impl App {
             }
             return;
         }
+        self.retire_panel_item(&c);
+        self.submit_text(serve, pick.label, vec![]);
+    }
+
+    /// The ask behind a panel leaves the todo list: answered — by picking an option, or in
+    /// the user's own words (see `retire_answered_ask`).
+    fn retire_panel_item(&mut self, c: &Choices) {
+        if let Some(text) = &c.suggest {
+            self.todos
+                .retain(|t| !matches!(&t.kind, TodoKind::Suggest { text: s } if s == text));
+            return;
+        }
         self.todos.retain(|t| !matches!(&t.kind,
             TodoKind::Choice { question, options, .. } if *question == c.question && *options == c.options));
-        self.submit_text(serve, pick.label, vec![]);
+    }
+
+    /// A sent message that carries Tab's lead-in answers the panel it quotes in the user's
+    /// own words — so that ask (or suggestion) is handled and leaves the todo list. Without
+    /// this a suggestion answered in free text took the panel again at the end of the very
+    /// turn that answered it. The lead-in is matched against the panel on screen first, then
+    /// against every parked ask, so a panel replaced since Tab is still retired.
+    fn retire_answered_ask(&mut self, sent: &str, bare: &str) {
+        let Some(lead) = sent.strip_suffix(bare) else { return };
+        let lead = lead.trim_end();
+        let quotes = |q: &str| ChatLang::ALL.iter().any(|&l| Self::amend_lead(q, l).trim_end() == lead);
+        if let Some(c) = self.choices.clone()
+            && quotes(&c.question)
+        {
+            self.retire_panel_item(&c);
+            self.choices = None; // the panel on screen was that ask: it is answered, not parked
+            return;
+        }
+        self.todos.retain(|t| match &t.kind {
+            TodoKind::Choice { question, .. } => !quotes(question),
+            TodoKind::Suggest { text } => {
+                !(quotes(&format!("建议：{text}")) || quotes(&format!("Suggestion: {text}")))
+            }
+            _ => true,
+        });
     }
 
     /// At turn end, the first un-handled suggestion takes the panel with a
@@ -7499,6 +7534,16 @@ impl App {
         self.choices = None;
         self.todos
             .retain(|t| !matches!(t.kind, TodoKind::Question { .. }));
+        // a queued own answer (Tab or the own-answer line while a turn ran) settles its ask
+        // like one sent at once, and the model gets the words alone, lead-in or not
+        let text = match Self::split_tab_lead(text.trim_start()) {
+            (bare, true) => {
+                let bare = bare.trim().to_string();
+                self.retire_answered_ask(text.trim_start(), &bare);
+                bare
+            }
+            _ => text,
+        };
         // pin what we're working on: first line, capped for the status bar
         let first = text.lines().next().unwrap_or("").to_string();
         let shown: String = first.chars().take(48).collect();
@@ -8709,13 +8754,18 @@ impl App {
         let (text, images) = self.take_submission();
         // Tab's lead-in ("关于…Tango 在等你选择: ") frames the answer in the box; the
         // model gets the answer alone — and nothing goes out while it is still empty
-        let (bare, led) = match Self::split_tab_lead(text.trim_start()) {
+        let head = text.trim_start();
+        let (bare, led) = match Self::split_tab_lead(head) {
             (bare, true) => (bare.trim().to_string(), true),
             _ => (text.clone(), false),
         };
         if led && bare.is_empty() && images.is_empty() {
             self.toast(t("请写下你的回答，或直接选一个选项", "Type your answer, or pick an option"));
             return;
+        }
+        if led {
+            // the answer settles the ask it quotes — Tab's, or the panel's own-answer line
+            self.retire_answered_ask(head, &bare);
         }
         let text = if led { bare } else { text };
         if text.trim().is_empty() && images.is_empty() {
@@ -19849,8 +19899,9 @@ mod tests {
         assert!(app.choices_collapsed, "the panel stepped aside");
         assert!(typed(&app).is_empty(), "the line is empty again");
         // an option number is still a pick: "2" + Enter is option 2, not an answer
-        app.busy = false;
-        app.choices_collapsed = false;
+        app.busy = false; // the turn the answer started has ended
+        app.stream = "现在就发吗？\n?choice\n1. 发\n2. 不发".into();
+        app.commit_stream();
         type_str(&mut app, &mut serve, "2");
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: String = serve.sent.concat();
@@ -19865,6 +19916,44 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], "9");
+    }
+
+    #[test]
+    fn an_answer_in_own_words_settles_the_ask_behind_the_panel() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // a suggestion answered in free text must not take the panel again at the end of the
+        // turn that answered it (it used to: the suggestion stayed in todo and re-armed)
+        app.stream = "主体已完成。?suggest 顺手补个回归测试\n继续下一步。".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
+        app.arm_pending_panel(); // what the end of a turn does
+        assert!(app.choices.as_ref().is_some_and(|c| c.suggest.is_some()));
+        app.key(KeyCode::Tab.into(), &mut serve);
+        type_str(&mut app, &mut serve, "好，现在就补");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(serve.sent.concat().contains("好，现在就补"), "the words go out alone");
+        assert!(app.todos.is_empty(), "the answered suggestion leaves the todo list: {:?}", app.todos);
+        assert!(app.choices.is_none(), "and the panel on screen is gone with it");
+        // what the end of any later turn does: nothing is left to re-arm
+        app.busy = false;
+        app.arm_pending_panel();
+        assert!(app.choices.is_none(), "nothing re-arms the panel after that turn");
+        // a choice answered on the own-answer line settles the ask the same way
+        app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "the ask is parked like any other");
+        type_str(&mut app, &mut serve, "先跑测试再改");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.todos.is_empty(), "the answered ask leaves the todo list: {:?}", app.todos);
+        // a plain message typed with the panel aside is a side question, not an answer
+        app.stream = "发吗？\n?choice\n1. 发\n2. 不发".into();
+        app.commit_stream();
+        app.busy = false;
+        app.choices_collapsed = true;
+        type_str(&mut app, &mut serve, "先说说风险");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert_eq!(app.todos.len(), 1, "a side question does not settle the ask");
     }
 
     #[test]
@@ -19887,6 +19976,15 @@ mod tests {
             "nothing goes out mid-turn: {:?}",
             serve.sent
         );
+        // when the queue drains, the words go out alone and the ask is settled — the
+        // panel does not come back for it at the end of that turn
+        assert_eq!(app.todos.len(), 1, "until then the ask stays parked");
+        let queued = app.local_queue.remove(0);
+        app.busy = false;
+        app.submit_text(&mut serve, queued.text, queued.images);
+        let sent = serve.sent.last().unwrap();
+        assert!(sent.contains("改成蓝色") && !sent.contains("Tango 在等你选择"), "bare words: {sent}");
+        assert!(app.todos.is_empty(), "the queued answer settled the ask: {:?}", app.todos);
     }
 
     #[test]
