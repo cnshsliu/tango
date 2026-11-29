@@ -456,6 +456,8 @@ in that directory tango reads the override instead, and the other directories ar
 
 Project hooks, permission rules, MCP servers and extra dirs can run commands or loosen access.
 The first time you open such a repo, tango lists them and asks whether to trust the project.
+The same start-up screen asks, once per launch, whether to prune other sessions' snapshots that
+have been idle for a week (see `/snapshot`); esc keeps them for now.
 Until you say yes they stay off; everything else in the file applies right away. The answer is
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
@@ -574,7 +576,7 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | `/config` | View the merged config and the files it came from |
 | `/trust [yes\|no]` | Whether this project's hooks, rules and MCP servers apply. Bare: show state and ask |
 | `/doctor` | Check the environment: git, API keys, directories, versions. `tango doctor` prints the same checks in the shell |
-| `/snapshot [size\|prune [7d\|<N>d\|all\|<id>]]` | The tar-snapshot dir (`~/.tango/snapshots/`, what sessions in non-git directories leave for rewind), one line per session: size, files, how long idle, its cwd and topic. Bare `/snapshot` is `size`. `prune` removes the session dirs idle for 7 days (the automatic policy's line; `<N>d` changes the count), `prune all` everything, `prune <id>` one session — the current session is never touched unless you name it; the report lists what went and what stayed. Git repos keep their checkpoints as commits under `refs/tango/checkpoints/`, not here |
+| `/snapshot [size\|prune [7d\|<N>d\|all\|<id>]]` | The tar-snapshot dir (`~/.tango/snapshots/`, what sessions in non-git directories leave for rewind), one line per session: size, files, how long idle, its cwd and topic. Bare `/snapshot` is `size`. `prune` removes the session dirs idle for 7 days (the automatic policy's line; `<N>d` changes the count), `prune all` everything, `prune <id>` one session — the current session is never touched unless you name it; the report lists what went and what stayed. Git repos keep their checkpoints as commits under `refs/tango/checkpoints/`, not here. At launch, when other sessions' snapshots have been idle for 7+ days, tango asks once whether to prune them (清理 / 保留; esc = later, `/snapshot` any time) |
 | `/problems` | What the language servers report for the files tango edited in this session: `file:line:col  ✗ message`, files by name, errors first. ↑↓/wheel scroll, Enter puts a fix request for the row in the input (`请修复 @file#12：message`, nothing is sent), `y` copies the list, `x` clears it. While there are errors or warnings the status bar shows ` ✗2 ⚠1 /problems ` — click it to open the list. An empty report drops its file. Needs the file's language server (see "Code navigation"); `"lspDiagnostics": false` turns it off |
 | `/debug-zip` (`/feedback`) | Write a diagnostics zip (webhook redacted) to the working directory |
 

@@ -572,6 +572,8 @@ enum PickerKind {
     Worktree,
     /// first start in a project whose config would run commands or widen access
     Trust,
+    /// launch: tar snapshots of other sessions idle for 7+ days — prune them or keep them
+    SnapshotPrune,
     /// bare /cd, or the session cwd is gone: pick a directory used before, or type one
     Cwd,
 }
@@ -2334,6 +2336,8 @@ pub struct App {
     history_area: Rect,
     /// `tango -r` with no id (TANGO_PICK_SESSION): open the session picker once serve says hello
     start_picker: bool,
+    /// the launch-time question about week-idle tar snapshots was asked (once per run)
+    snapshot_asked: bool,
     /// when the running turn started — drives the elapsed readout and tip rotation
     turn_started: Option<std::time::Instant>,
     /// chars received this turn (text + thinking deltas) — the ↓ readout
@@ -2536,6 +2540,7 @@ impl App {
             problems_area: Rect::default(),
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
+            snapshot_asked: false,
             turn_started: None,
             turn_chars: 0,
             last_output: None,
@@ -5086,6 +5091,37 @@ impl App {
         }
     }
 
+    /// Launch: other sessions' tar snapshots idle for a week or more — prune them or keep them.
+    fn ask_snapshot_prune(&mut self, sessions: u64, bytes: u64, days: u64) {
+        self.push(
+            tr!(
+                "快照 · {sessions} 个会话 ≥{days} 天没动 · {}" | "Snapshots · {sessions} sessions idle {days}+ days · {}",
+                fmt_bytes(bytes)
+            ),
+            Tone::Selected,
+        );
+        self.push(
+            t(
+                "  只是工作区备份：清理不丢任何文件，只丢那些会话的 rewind · /snapshot 看明细",
+                "  Workspace backups only: pruning loses no file, just those sessions' rewind · /snapshot lists them",
+            ),
+            Tone::Muted,
+        );
+        let item = |id: &str, label: &str, note: &str| PickItem {
+            group: String::new(),
+            id: id.into(),
+            label: label.into(),
+            note: note.into(),
+            warn: false,
+            current: false,
+        };
+        let items = vec![
+            item("prune", t("清理", "Prune"), t("= /snapshot prune，只删 ≥ 这么多天没动的", "= /snapshot prune: only the ones idle this long")),
+            item("keep", t("保留", "Keep"), t("这次不动，/snapshot 随时可清", "Not now; /snapshot prune any time")),
+        ];
+        self.picker = Some(Picker::new(PickerKind::SnapshotPrune, items));
+    }
+
     /// Explain what a project's config wants to switch on, then ask yes/no.
     fn ask_trust(&mut self, root: &str, keys: &[String], files: &[String]) {
         self.push(tr!("项目配置 · {root}" | "Project config · {root}"), Tone::Selected);
@@ -7291,6 +7327,13 @@ impl App {
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
                 PickerKind::Language => self.run_slash(&format!("/language {}", item.id), serve),
                 PickerKind::Trust => self.run_slash(&format!("/trust {}", item.id), serve),
+                PickerKind::SnapshotPrune => {
+                    if item.id == "prune" {
+                        self.run_slash("/snapshot prune", serve);
+                    } else {
+                        self.push(tr!("已保留 · /snapshot 随时可清" | "Kept · /snapshot prune any time"), Tone::Muted);
+                    }
+                }
                 PickerKind::History => {
                     if let Ok(index) = item.id.parse::<usize>()
                         && let Some(text) = self.prompt_history.get(index).cloned()
@@ -8634,6 +8677,21 @@ impl App {
                     let short = short_session(prev).to_string();
                     self.push(tr!("← /back 返回会话 {short}" | "← /back returns to session {short}"), Tone::Muted);
                 }
+                // once per launch: hello says how many other sessions' tar snapshots sit idle for
+                // 7+ days — ask whether to prune (git-snapshot.ts keeps that policy line)
+                if !self.snapshot_asked {
+                    self.snapshot_asked = true;
+                    let stale = &v["staleSnapshots"];
+                    let sessions = stale["sessions"].as_u64().unwrap_or(0);
+                    // `tango -r` opens the session picker next: that one wins; /snapshot remains
+                    if sessions > 0 && !self.start_picker && self.picker.is_none() {
+                        self.ask_snapshot_prune(
+                            sessions,
+                            stale["bytes"].as_u64().unwrap_or(0),
+                            stale["days"].as_u64().unwrap_or(7),
+                        );
+                    }
+                }
                 // `tango -r` with no id: pick the session first (Esc in the picker leaves
                 // you in the new session that just opened)
                 if self.start_picker {
@@ -8708,6 +8766,10 @@ impl App {
                         .unwrap_or_default()
                 };
                 let root = v["root"].as_str().unwrap_or("?").to_string();
+                // trust matters more than the launch-time snapshot question: that one steps aside
+                if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::SnapshotPrune) {
+                    self.picker = None;
+                }
                 if self.picker.is_none() {
                     self.ask_trust(&root, &strs("keys"), &strs("files"));
                 } else {
@@ -11849,6 +11911,7 @@ impl App {
                 PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
                 PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
                 PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
+                PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
                 PickerKind::Command => t("命令面板", "Command palette"),
                 PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
                 PickerKind::Theme => t("选择主题", "Pick a theme"),
@@ -11868,6 +11931,7 @@ impl App {
                     PickerKind::NvimBackend => t("↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器", "↑↓/wheel select · enter confirm · esc use the built-in viewer"),
                     PickerKind::EditResolution => t("↑↓ 选择 · enter 提交 · esc 取消", "↑↓ select · enter submit · esc cancel"),
                     PickerKind::Trust => t("↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）", "↑↓ select · enter confirm · esc later (off for now; /trust asks again)"),
+                    PickerKind::SnapshotPrune => t("↑↓ 选择 · enter 确认 · esc 稍后（/snapshot 再处理）", "↑↓ select · enter confirm · esc later (/snapshot)"),
                     _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
                 }
             };
@@ -16612,6 +16676,62 @@ mod tests {
             "remove from README.md command list: {}",
             fmt(&stale)
         );
+    }
+
+    #[test]
+    fn stale_snapshots_ask_once_at_launch_and_enter_prunes() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // nothing stale: no question (and none later in this launch either)
+        app.frame(json!({"type": "hello", "sessionId": "sess-1", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 0, "bytes": 0, "days": 7}}), &mut serve);
+        assert!(app.picker.is_none(), "no stale snapshots: nothing to ask");
+        let mut app = App::new();
+        // a launch that does see them: ask, with the size in the transcript
+        app.frame(json!({"type": "hello", "sessionId": "sess-2", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 3, "bytes": 3221225472u64, "days": 7}}), &mut serve);
+        assert!(app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::SnapshotPrune), "picker open");
+        assert!(app.lines.iter().any(|l| l.text.contains("3.0G")), "{:?}", app.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        let before = serve.sent.len();
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
+        let sent: Vec<Value> = serve.sent[before..].iter().map(|x| serde_json::from_str(x).unwrap()).collect();
+        assert_eq!(sent.len(), 1, "enter sends the bare prune: {sent:?}");
+        assert_eq!(sent[0]["cmd"], "snapshot");
+        assert_eq!(sent[0]["action"], "prune");
+        assert_eq!(sent[0]["arg"], "");
+        // a third hello (another /restart) does not ask again in the same launch
+        app.picker = None;
+        app.frame(json!({"type": "hello", "sessionId": "sess-3", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 3, "bytes": 1, "days": 7}}), &mut serve);
+        assert!(app.picker.is_none(), "asked once per launch");
+    }
+
+    #[test]
+    fn stale_snapshot_question_yields_to_trust_and_keep_sends_nothing() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(json!({"type": "hello", "sessionId": "sess-1", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 1, "bytes": 2048, "days": 7}}), &mut serve);
+        // trust_request arrives while the question is open: it takes the picker over
+        app.frame(json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"], "files": []}), &mut serve);
+        assert!(app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::Trust), "trust wins the picker");
+        // the question again, second row: "keep" sends nothing and says so
+        app.picker = None;
+        app.snapshot_asked = false;
+        app.frame(json!({"type": "hello", "sessionId": "sess-2", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 1, "bytes": 2048, "days": 7}}), &mut serve);
+        app.picker.as_mut().unwrap().sel = 1;
+        let before = serve.sent.len();
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
+        assert_eq!(serve.sent.len(), before, "keep sends nothing");
+        assert!(app.picker.is_none(), "the question closes");
+        assert!(app.lines.iter().any(|l| l.text.contains("已保留") || l.text.contains("Kept")));
     }
 
     #[test]

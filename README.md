@@ -750,7 +750,7 @@ skip that queue so they land mid-turn. A client switches sessions by respawning 
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
-sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, and `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes) → `stream`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; the TUI asks once per launch whether to prune them) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged

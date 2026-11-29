@@ -414,6 +414,12 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     // is deleted when serve closes (SessionStore.removeIfEmpty), so the TUI's /restart opens a
     // new one instead of resuming a file that is gone by then
     holdsContent: store.holdsContent(),
+    // tar snapshots of OTHER sessions idle for 7+ days: what a bare /snapshot prune would remove.
+    // The TUI asks once per launch whether to prune them (git-snapshot.ts keeps the policy line).
+    staleSnapshots: (() => {
+      const stale = snapshotInventory().filter((s) => s.id !== store.id && Date.now() - s.mtimeMs >= STALE_SESSION_MS);
+      return { sessions: stale.length, bytes: stale.reduce((a, s) => a + s.bytes, 0), days: STALE_SESSION_MS / 86_400_000 };
+    })(),
     model: agent.model.id,
     cwd,
     branch: store.meta()?.branch ?? '',

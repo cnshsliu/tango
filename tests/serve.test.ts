@@ -3244,18 +3244,22 @@ test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>,
   await writeFile(join(home, 'models.json'), JSON.stringify([
     { id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200 }
   ]));
+  // a session's snapshots idle for a month are already there when serve starts: hello counts them
+  const snaps = join(home, 'snapshots');
+  await mkdir(join(snaps, 'sess-old'), { recursive: true });
+  await writeFile(join(snaps, 'sess-old', '1-0.tar.gz'), Buffer.alloc(1000));
+  const past = new Date(Date.now() - 30 * 86_400_000);
+  utimesSync(join(snaps, 'sess-old', '1-0.tar.gz'), past, past);
   const s = await startServe(home, work, 0);
   try {
     const hello = await s.next();
     assert.equal(hello.type, 'hello');
     const live = hello.sessionId as string;
-    const snaps = join(home, 'snapshots');
-    for (const [id, bytes] of [['sess-old', 1000], ['sess-other', 500], [live, 700]] as const) {
+    assert.deepEqual(hello.staleSnapshots, { sessions: 1, bytes: 1000, days: 7 }, 'hello says what /snapshot prune would remove');
+    for (const [id, bytes] of [['sess-other', 500], [live, 700]] as const) {
       await mkdir(join(snaps, id), { recursive: true });
       await writeFile(join(snaps, id, '1-0.tar.gz'), Buffer.alloc(bytes));
     }
-    const past = new Date(Date.now() - 30 * 86_400_000);
-    utimesSync(join(snaps, 'sess-old', '1-0.tar.gz'), past, past);
 
     // size (the default): per-session rows with the session's cwd when its log still exists
     s.send({ id: 300, cmd: 'snapshot' });
