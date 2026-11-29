@@ -16,6 +16,7 @@ import { EventBus } from './core/events.js';
 import { mergeHookConfigs, runHooks, type HookConfig, type HookOutcome } from './core/hooks.js';
 import { resolveConfig, type Resolved } from './core/project-config.js';
 import { hookStdin, shellInvocation } from './core/shell.js';
+import { childEnv } from './core/env-file.js';
 import { worktreeRoot } from './core/worktrees.js';
 import { READ_TOOLS, installPermissionGate, parseRule, type AllowRule, type AskFn, type PermissionMode } from './core/permissions.js';
 import { SessionStore, shortId } from './core/session.js';
@@ -64,7 +65,7 @@ function runHook(script: string, payload: unknown): void {
   // async spawn keeps the event loop (and interrupts) alive during hooks
   const sh = shellInvocation(script, { sh: true, stdin: true });
   const stdin = hookStdin(JSON.stringify(payload));
-  const child = spawn(sh.file, sh.args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: { ...process.env, ...stdin.env } });
+  const child = spawn(sh.file, sh.args, { stdio: ['pipe', 'ignore', 'pipe'], windowsHide: true, env: childEnv(stdin.env) });
   const kill = setTimeout(() => child.kill('SIGKILL'), 5000);
   child.on('error', (e) => {
     clearTimeout(kill);

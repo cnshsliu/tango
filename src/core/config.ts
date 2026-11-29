@@ -1,16 +1,13 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
+import { tangoDir } from './paths.js';
 import { presets } from './models/registry.js';
 import { mergePresets, noteRemoteApplied, readPresetsCacheSync, remoteDefault, remotePresetsEnabled } from './remote-presets.js';
 import { resolveApiKey } from './models/util.js';
 
-/** Everything user-specific lives here (override with TANGO_HOME). */
-export function tangoDir(): string {
-  return process.env.TANGO_HOME ?? join(homedir(), '.tango');
-}
+export { tangoDir };
 
 export const sessionsDir = () => join(tangoDir(), 'sessions');
 
@@ -131,36 +128,12 @@ export async function saveConfig(cfg: Config): Promise<void> {
 }
 
 /**
- * ~/.tango/env holds KEY=VALUE lines (same file the task daemon sources).
- * Loaded once before key resolution; real environment variables always win.
- */
-let envFileLoaded = false;
-export async function loadEnvFile(): Promise<void> {
-  if (envFileLoaded) return;
-  envFileLoaded = true;
-  let text: string;
-  try {
-    text = await readFile(join(tangoDir(), 'env'), 'utf8');
-  } catch {
-    return; // no env file
-  }
-  for (const line of text.split('\n')) {
-    if (line.trim().startsWith('#')) continue;
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
-    if (!m) continue;
-    let v = m[2];
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    if (process.env[m[1]] === undefined) process.env[m[1]] = v;
-  }
-}
-
-/**
  * Built-in presets → the cached remote presets file (remove, override, add — see
  * remote-presets.ts) → ~/.tango/models.json; a later layer wins on id collision. Offline-safe:
- * the remote layer is whatever was last fetched, never a request.
+ * the remote layer is whatever was last fetched, never a request. Keys are not loaded here:
+ * resolveApiKey reads `~/.tango/env` itself, whenever it is asked (env-file.ts).
  */
 export async function loadModels(): Promise<ModelSpec[]> {
-  await loadEnvFile();
   const user = await readJson<ModelSpec[]>(join(tangoDir(), 'models.json'));
   const remote = remotePresetsEnabled(await loadConfig()) ? readPresetsCacheSync()?.data : undefined;
   noteRemoteApplied(remote?.default);

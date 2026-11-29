@@ -20,12 +20,14 @@ const SSE = (obj: unknown) => `data: ${JSON.stringify(obj)}\n\n`;
 
 async function startMock() {
   const requests: any[] = [];
+  const auth: string[] = []; // the Authorization header of each request: which key the model was asked with
   let script: () => string = () => '';
   const server = createServer((req, res) => {
     let raw = '';
     req.on('data', (d) => (raw += d));
     req.on('end', () => {
       requests.push(JSON.parse(raw));
+      auth.push(String(req.headers.authorization ?? ''));
       res.writeHead(200, { 'content-type': 'text/event-stream' });
       const body = script();
       const m = /^DELAY:(\d+):/.exec(body);
@@ -34,7 +36,7 @@ async function startMock() {
     });
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return { server, requests, setScript: (f: () => string) => (script = f) };
+  return { server, requests, auth, setScript: (f: () => string) => (script = f) };
 }
 
 async function startServe(home: string, cwd: string, port: number, extraEnv: Record<string, string> = {}) {
@@ -3328,6 +3330,48 @@ test('/snapshot over serve: size lists every session dir; prune 7d | all | <id>,
       s2.child.kill();
     }
   } finally {
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test('serve: a key edited in [tango]/env reaches the running serve on the next prompt; a removed one says where to put it', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const envFile = join(home, 'env');
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'TANGO_EDITED_KEY', contextWindow: 8000 }
+  ]));
+  // the key is only ever in the file: startServe's environment has no TANGO_EDITED_KEY
+  mock.setScript(() => SSE({ choices: [{ delta: { content: 'ok' } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1 } }) + 'data: [DONE]\n\n');
+  const s = await startServe(home, work, 0);
+  const prompt = async (id: number) => {
+    s.send({ id, cmd: 'prompt', text: 'hi' });
+    for (;;) {
+      const f = await s.next();
+      if (f.type === 'error') return f;
+      if (f.type === 'result' && f.id === id) return f;
+    }
+  };
+  try {
+    await s.next(); // hello
+    await writeFile(envFile, '# keys\nTANGO_EDITED_KEY=sk-first-aaaaaaaaaaaaaaaaaaaaaaaaaa\n');
+    assert.equal((await prompt(1)).ok, true);
+    assert.equal(mock.auth[0], 'Bearer sk-first-aaaaaaaaaaaaaaaaaaaaaaaaaa');
+    // the user fixes the key while the session runs: no restart, no new session
+    await writeFile(envFile, '# keys\nTANGO_EDITED_KEY=sk-second-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n');
+    assert.equal((await prompt(2)).ok, true);
+    assert.equal(mock.auth[1], 'Bearer sk-second-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'the next request went out with the edited key');
+    // the line is removed: the next prompt fails at once, and the error names the file
+    await writeFile(envFile, '# keys\n');
+    const failed = await prompt(3);
+    assert.equal(failed.type, 'error');
+    assert.match(String(failed.message), /environment variable TANGO_EDITED_KEY is not set \(export it, or add a TANGO_EDITED_KEY=… line to \S+\/env\)/);
+    assert.ok(!String(failed.message).includes('sk-second'), 'the removed key is not used');
+  } finally {
+    s.child.kill();
     mock.server.close();
     await rm(home, { recursive: true, force: true });
     await rm(work, { recursive: true, force: true });

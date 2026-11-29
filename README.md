@@ -693,8 +693,9 @@ answer prompts, so they default to `readonly` (reads, web, writes files); `--mod
 The model can also push mid-task with the `notify` tool. cron works too — `tango task run` runs
 due tasks once and exits. On macOS, `scripts/com.tango.task.plist` installs the daemon as a
 launchd service (starts at login, respawns on crash): copy it to `~/Library/LaunchAgents/`,
-`launchctl bootstrap gui/$(id -u) <path>`. launchd gets no shell environment, so the wrapper
-sources API keys from `~/.tango/env` (KEY=VALUE, chmod 600); logs go to `~/Library/Logs/tango-task.log`.
+`launchctl bootstrap gui/$(id -u) <path>`. launchd gets no shell environment, and the wrapper
+needs none: the daemon reads API keys from `~/.tango/env` itself (KEY=VALUE, chmod 600) and re-reads the
+file when it changes; logs go to `~/Library/Logs/tango-task.log`.
 
 The model manages the same list with tools, so "每天早上 9 点前帮我看一下 CI" can become a task
 without leaving the chat:
@@ -1210,6 +1211,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | file                     | purpose                                                                                                                                                  |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
+| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task daemon without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
 | `models.json`            | extra/overriding model specs, same shape as built-in presets; `efforts` names the reasoning levels `/effort` may take for that model                                    |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
 | `presets.cache.json`     | the last remote presets file fetched (see "Remote presets"), with when it was last tried; delete it to fall back to the built-ins until the next start |
@@ -1225,6 +1227,8 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 `apiKey` is either an environment variable name or the key itself. A value made only of uppercase
 letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
 used as the literal key. Nothing is inferred. `tango --models` shows which variable each preset reads.
+The variable is looked up in the environment first and then in `~/.tango/env`, each time a request
+is made; a changed file is read again, so fixing a key there takes effect on the next turn.
 
 ### `config.json` keys
 

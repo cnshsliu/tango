@@ -3,7 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
-import { loadEnvFile, tangoDir } from './config.js';
+import { tangoDir } from './config.js';
+import { envValue } from './env-file.js';
 import { presets as builtinPresets } from './models/registry.js';
 import { resolveApiKey } from './models/util.js';
 
@@ -57,12 +58,12 @@ export interface PresetsCache {
 }
 
 export function presetsUrl(): string {
-  return (process.env.TANGO_PRESETS_URL || REMOTE_PRESETS_URL).trim();
+  return (envValue('TANGO_PRESETS_URL') || REMOTE_PRESETS_URL).trim();
 }
 
 /** Off by config (`remotePresets: false`) or by env (`TANGO_PRESETS=off`): built-ins and models.json only. */
 export function remotePresetsEnabled(cfg?: { remotePresets?: boolean }): boolean {
-  if (process.env.TANGO_PRESETS === 'off') return false;
+  if (envValue('TANGO_PRESETS') === 'off') return false;
   return cfg?.remotePresets !== false;
 }
 
@@ -136,7 +137,7 @@ export function verifyPresetsSignature(body: Buffer, signatureBase64: string, pu
 }
 
 export function presetsPublicKey(): string {
-  return (process.env.TANGO_PRESETS_PUBKEY || REMOTE_PRESETS_PUBKEY).trim() + '\n';
+  return (envValue('TANGO_PRESETS_PUBKEY') || REMOTE_PRESETS_PUBKEY).trim() + '\n';
 }
 
 // ---------- merging ----------
@@ -255,7 +256,6 @@ export async function refreshRemotePresets(opts: { force?: boolean; now?: number
     }
   };
   try {
-    await loadEnvFile();
     const res = await fetchWithTimeout(url, FETCH_TIMEOUT_MS);
     // not published yet: a 404, or — on a site whose every path serves its single page — a 200
     // that is not a JSON document. Nothing to apply, and not an error to retry in a minute.
@@ -320,7 +320,6 @@ export function isGatewayAbsent(spec: ModelSpec): boolean {
 
 /** One `/models` call per distinct baseUrl among the tknet presets that have a key. */
 export async function checkGatewayModels(models: ModelSpec[], now = Date.now()): Promise<void> {
-  await loadEnvFile();
   const targets = new Map<string, ModelSpec[]>();
   for (const m of models) {
     if (m.provider !== 'tknet') continue;

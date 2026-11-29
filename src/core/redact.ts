@@ -12,7 +12,10 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { type Config, loadConfig, loadModels, tangoDir } from './config.js';
+import { envFileStamp, parseEnvFile } from './env-file.js';
 import type { ImageBlock, TextBlock } from './types.js';
+
+export { parseEnvFile };
 
 export interface Secret {
   /** what the value is called in the placeholder, e.g. `APIKEY_FAN_API_KEY` */
@@ -36,20 +39,6 @@ export interface SecretSources {
   models?: { id: string; apiKey?: string }[];
   /** the process environment */
   env?: Record<string, string | undefined>;
-}
-
-/** `KEY=VALUE` lines of an env file, quoted or not, `# comments` skipped: the same reading as `loadEnvFile`. */
-export function parseEnvFile(text: string): [string, string][] {
-  const out: [string, string][] = [];
-  for (const line of text.split('\n')) {
-    if (line.trim().startsWith('#')) continue;
-    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/.exec(line);
-    if (!m) continue;
-    let v = m[2];
-    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
-    out.push([m[1], v]);
-  }
-  return out;
 }
 
 /**
@@ -92,18 +81,23 @@ export function redactText(text: string, secrets: Secret[]): string {
   return out;
 }
 
-let cache: { at: number; secrets: Secret[] } | undefined;
+let cache: { at: number; envStamp: string; secrets: Secret[] } | undefined;
 
-/** Every secret this tango can name right now; read at most every five minutes. Empty when `redactSecrets` is off. */
+/**
+ * Every secret this tango can name right now; the files are read at most every five minutes —
+ * unless `~/.tango/env` changed since, so an edited key is redacted from its first appearance.
+ * Empty when `redactSecrets` is off.
+ */
 export async function knownSecrets(): Promise<Secret[]> {
-  if (cache && Date.now() - cache.at < 5 * 60_000) return cache.secrets;
+  const envStamp = envFileStamp();
+  if (cache && cache.envStamp === envStamp && Date.now() - cache.at < 5 * 60_000) return cache.secrets;
   const [cfg, models, envFile] = await Promise.all([
     loadConfig().catch(() => ({} as Config)),
     loadModels().catch(() => []),
     readFile(join(tangoDir(), 'env'), 'utf8').catch(() => '')
   ]);
   const secrets = cfg.redactSecrets === false ? [] : collectSecrets({ envFile, config: cfg, models, env: process.env });
-  cache = { at: Date.now(), secrets };
+  cache = { at: Date.now(), envStamp, secrets };
   return secrets;
 }
 

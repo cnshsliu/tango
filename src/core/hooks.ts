@@ -9,6 +9,7 @@ import { DETACHED, hookStdin, killProcessTree, shellInvocation } from './shell.j
  * object on stdout can say more: { decision: "block", reason } blocks like exit 2,
  * { additionalContext } adds text for the model, { continue: false, stopReason } ends the turn.
  */
+import { childEnv } from './env-file.js';
 export const HOOK_EVENTS = [
   'PreToolUse',
   'PostToolUse',
@@ -168,7 +169,7 @@ export async function runHooks(
   opts: { cwd: string; tool?: string; projectDir?: string }
 ): Promise<HookOutcome> {
   // $TANGO_PROJECT_DIR: project-relative hook scripts work from any subdirectory
-  const env = { ...process.env, TANGO_PROJECT_DIR: opts.projectDir ?? opts.cwd };
+  const env = childEnv({ TANGO_PROJECT_DIR: opts.projectDir ?? opts.cwd });
   const context: string[] = [];
   for (const cmd of cfg[event] ?? []) {
     if (!hookMatches(cmd.matcher, opts.tool)) continue;

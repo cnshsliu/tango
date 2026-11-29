@@ -5,6 +5,7 @@
  * stream whose first `endpoint` event names the URL to POST to; replies arrive on that stream.
  * `auto` tries streamable HTTP and falls back to SSE when initialize gets a 4xx, as the spec says.
  */
+import { envValue } from './env-file.js';
 
 export type RemoteKind = 'http' | 'sse' | 'auto';
 
@@ -13,8 +14,8 @@ export function expandHeaders(headers: Record<string, string> | undefined): Reco
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers ?? {})) {
     out[k] = String(v).replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_, name) => {
-      const val = process.env[name];
-      if (val === undefined) throw new Error(`header ${k}: environment variable ${name} is not set`);
+      const val = envValue(name);
+      if (val === undefined) throw new Error(`header ${k}: environment variable ${name} is not set (export it, or add it to ~/.tango/env)`);
       return val;
     });
   }

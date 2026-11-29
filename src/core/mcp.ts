@@ -8,6 +8,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { VERSION } from '../host.js';
 import { HttpStatusError, RemoteTransport, expandHeaders, type RemoteKind } from './mcp-remote.js';
+import { childEnv } from './env-file.js';
 
 /** stdio: `command` (+ args, env). Remote: `url` (+ headers, transport http | sse | auto). */
 export interface McpServerSpec {
@@ -108,7 +109,7 @@ export class McpServer {
     if (!this.spec.command) throw new Error('needs command (stdio) or url (remote)');
     this.child = spawn(this.spec.command, this.spec.args ?? [], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...(this.spec.env ?? {}) }
+      env: childEnv(this.spec.env ?? {})
     });
     // spawn errors (bad command) arrive async — never let them kill serve (C1)
     this.child.on('error', (e) => {

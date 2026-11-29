@@ -7,6 +7,7 @@ import { DETACHED, IS_WINDOWS, killProcessTree, shellInvocation } from '../shell
 /** What the model writes commands for: PowerShell on Windows, a login bash elsewhere. */
 const SHELL_NAME = IS_WINDOWS ? 'PowerShell' : 'bash, a login shell';
 import { error, text, truncate } from './registry.js';
+import { childEnv } from '../env-file.js';
 
 export const bashTool: Tool<{ command: string; timeout?: number; background?: boolean }> = {
   name: 'bash',
@@ -48,7 +49,7 @@ export const bashTool: Tool<{ command: string; timeout?: number; background?: bo
       const shell = shellInvocation(command); // bash -lc, PowerShell on Windows
       const child = spawn(shell.file, shell.args, {
         cwd: ctx.cwd,
-        env: process.env,
+        env: childEnv(),
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: DETACHED,
         windowsHide: true

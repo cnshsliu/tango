@@ -1,5 +1,6 @@
 import type { CompletionRequest, ModelSpec, RetryInfo, StreamEvent } from '../types.js';
 import { readFileSync } from 'node:fs';
+import { envFilePath, envValue } from '../env-file.js';
 
 /** What tango calls itself over HTTP. Gateways capacity-split by user agent
  * (Zhipu's anthropic endpoint 529s generic `node`/`python-requests` agents on
@@ -21,13 +22,17 @@ export function keyEnvName(spec: ModelSpec): string | undefined {
   return spec.apiKey && ENV_NAME.test(spec.apiKey) ? spec.apiKey : undefined;
 }
 
+/**
+ * The spec's key: the named variable — the user's environment first, then `~/.tango/env`, read
+ * again whenever that file changed (env-file.ts) — or the literal `apiKey`.
+ */
 export function resolveApiKey(spec: ModelSpec): string {
   if (spec.apiKey?.startsWith('$'))
     throw new Error(`${spec.id}: apiKey "${spec.apiKey}": write the variable name without "$" (${spec.apiKey.slice(1)})`);
   const env = keyEnvName(spec);
   if (env) {
-    const v = process.env[env];
-    if (!v) throw new Error(`${spec.id}: environment variable ${env} is not set`);
+    const v = envValue(env);
+    if (!v) throw new Error(`${spec.id}: environment variable ${env} is not set (export it, or add a ${env}=… line to ${envFilePath()})`);
     return v;
   }
   if (spec.apiKey) return spec.apiKey;

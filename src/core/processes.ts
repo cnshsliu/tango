@@ -1,5 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { DETACHED, killProcessTree, shellInvocation } from './shell.js';
+import { childEnv } from './env-file.js';
 
 /**
  * Background shell processes started by `bash` with background: true.
@@ -67,7 +68,7 @@ export function startProcess(command: string, cwd: string): BgProcess {
   const shell = shellInvocation(command);
   const child = spawn(shell.file, shell.args, {
     cwd,
-    env: process.env,
+    env: childEnv(),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: DETACHED,
     windowsHide: true

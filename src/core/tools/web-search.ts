@@ -1,4 +1,5 @@
 import type { Tool } from '../types.js';
+import { envValue } from '../env-file.js';
 import { error, text, truncate } from './registry.js';
 
 const UA =
@@ -75,7 +76,7 @@ export const backends: SearchBackend[] = [
     async search(query, count, signal) {
       const j = await postJson(
         'https://api.tavily.com/search',
-        { authorization: `Bearer ${process.env.TAVILY_API_KEY}` },
+        { authorization: `Bearer ${envValue('TAVILY_API_KEY')}` },
         { query, max_results: count },
         signal
       );
@@ -89,7 +90,7 @@ export const backends: SearchBackend[] = [
     async search(query, count, signal) {
       const j = await postJson(
         'https://api.bochaai.com/v1/web-search',
-        { authorization: `Bearer ${process.env.BOCHA_API_KEY}` },
+        { authorization: `Bearer ${envValue('BOCHA_API_KEY')}` },
         { query, count, summary: true },
         signal
       );
@@ -106,7 +107,7 @@ export const backends: SearchBackend[] = [
     async search(query, count, signal) {
       const res = await fetch(
         `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=${count}`,
-        { headers: { accept: 'application/json', 'x-subscription-token': process.env.BRAVE_API_KEY ?? '' }, signal }
+        { headers: { accept: 'application/json', 'x-subscription-token': envValue('BRAVE_API_KEY') ?? '' }, signal }
       );
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const j: any = await res.json();
@@ -127,15 +128,15 @@ export const backends: SearchBackend[] = [
   }
 ];
 
-/** TANGO_SEARCH picks a backend by name; otherwise the first one whose key is set. */
+/** TANGO_SEARCH picks a backend by name; otherwise the first one whose key is set (environment or `~/.tango/env`). */
 export function pickBackend(list = backends): SearchBackend {
-  const wanted = process.env.TANGO_SEARCH;
+  const wanted = envValue('TANGO_SEARCH');
   if (wanted) {
     const b = list.find((x) => x.name === wanted);
     if (!b) throw new Error(`TANGO_SEARCH=${wanted}: unknown backend (${list.map((x) => x.name).join(', ')})`);
     return b;
   }
-  return list.find((b) => !b.env || process.env[b.env]) ?? list[list.length - 1];
+  return list.find((b) => !b.env || envValue(b.env)) ?? list[list.length - 1];
 }
 
 export function formatResults(results: SearchResult[]): string {

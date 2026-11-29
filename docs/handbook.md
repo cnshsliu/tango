@@ -20,7 +20,9 @@ the [README](../README.md).
    PowerShell `irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex` (it puts
    `tango` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
    options are in the README's Quick start.
-1. Set one API key, for example `export TKNET_API_KEY=...` or `export DEEPSEEK_API_KEY=...`.
+1. Set one API key, for example `export TKNET_API_KEY=...` or `export DEEPSEEK_API_KEY=...`, or put
+     `TKNET_API_KEY=...` on a line of `~/.tango/env` (`KEY=VALUE` lines, chmod 600) — that file is read
+     whenever a key is used and again whenever it changed, so an edited key needs no restart.
    `tango --models` shows every preset and which variable it reads.
    The list is not frozen: tango reads a presets file published by tknet in the background
    (built-ins first, so a fresh install works before anything is fetched), and `/doctor`'s
@@ -245,7 +247,8 @@ limit 429, gateway 502/503/504) is retried automatically. The chat shows
 2s, 4s, 8s, then 15s each. Press Esc to stop waiting. After the last retry the error is shown as
 before, with "gave up after 10 retries". Set the count with `"retries": 5` in `~/.tango/config.json` (0-10,
 default 10; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
-fails at once, since retrying cannot fix it. A reply that breaks off midway is not retried,
+fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` and send again: the file is
+re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
 because tango would have to throw away the text it already showed.
 
 The same covers a gateway that answers HTTP 200 and then fails before its first event: an
