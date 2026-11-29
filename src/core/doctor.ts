@@ -11,6 +11,7 @@ import { keyProblem, sessionsDir } from './config.js';
 import { proxyStatus } from './env-proxy.js';
 import { installCommand, resolveCommand, SERVERS } from './lsp.js';
 import type { ModelSpec } from './types.js';
+import { presetsStatus } from './remote-presets.js';
 
 export interface DoctorCheck {
   name: string;
@@ -25,7 +26,7 @@ export interface DoctorInput {
    *  no key anywhere, an unknown id — with the reason, which doctor reports as the finding */
   model: ModelSpec | { id: string; problem: string };
   /** the merged config, project layers included */
-  config: { redactSecrets?: boolean; lspDiagnostics?: boolean };
+  config: { redactSecrets?: boolean; lspDiagnostics?: boolean; remotePresets?: boolean };
 }
 
 export async function runDoctor({ cwd, model, config }: DoctorInput): Promise<DoctorCheck[]> {
@@ -79,6 +80,19 @@ export async function runDoctor({ cwd, model, config }: DoctorInput): Promise<Do
     'lsp diagnostics',
     config.lspDiagnostics !== false,
     config.lspDiagnostics === false ? 'off (lspDiagnostics: false)' : 'on · after each edit of a file whose server is installed'
+  );
+  // the remote presets file: where the presets in use come from, and whether the last fetch landed
+  const ps = presetsStatus(Date.now(), config);
+  add(
+    'remote presets',
+    !ps.error,
+    !ps.enabled
+      ? 'off (remotePresets: false or TANGO_PRESETS=off) — built-ins and models.json only'
+      : ps.source === 'remote'
+        ? `${ps.url} · fetched ${ps.ageHours}h ago${ps.error ? ` · last fetch failed: ${ps.error}` : ''}`
+        : ps.error
+          ? `fetch failed: ${ps.error} — built-ins only (${ps.url})`
+          : `not fetched yet — built-ins only (${ps.url})`
   );
   // language servers for the lsp tool: what runs, and how to get what doesn't
   for (const def of SERVERS) {

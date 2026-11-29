@@ -65,6 +65,63 @@ China and international accounts of the same vendor use different keys. `kimi/ki
 `kimi-intl/kimi-k3.1-pro` both read `KIMI_API_KEY`, so only the one matching your account works;
 point the other at a different variable in `models.json` if you have both. The default model is the first preset with a key set, which is `tknet/claude-sonnet-5-5`.
 
+### Remote presets: the living list
+
+The built-in presets are a snapshot that works offline. On top of them tango reads a file
+published by tknet — `https://tknet.ai/tango/presets.json` — which is the living one: a model
+the gateway retired, a model it added, which one is the default. A fresh install runs on the
+built-ins; a start applies the last copy that was fetched (`~/.tango/presets.cache.json`) and,
+in the background, fetches a new one when that copy is older than the file's `expiresHours`
+(default 12). The fetch never holds up a start and never breaks one: a 404 (not published yet),
+a timeout, invalid JSON, a newer `schema` or a bad signature all mean "keep what I have".
+`tango doctor`'s `remote presets` line says which copy is in use and how old it is. A changed
+list is announced in the TUI (`⇣ 预设已更新 +1 ~1 −1: …`); the picker reads it the next time it
+opens, and the next start takes the file's default.
+
+```json
+{
+  "schema": 1,
+  "updatedAt": "2026-11-29T12:00:00+08:00",
+  "expiresHours": 12,
+  "default": "tknet/claude-sonnet-5-5",
+  "remove": ["tknet/qwen3.8-flash-next"],
+  "presets": [
+    { "id": "tknet/claude-haiku-5-5", "provider": "tknet", "model": "claude-haiku-5-5",
+      "api": "openai-completions", "baseUrl": "https://tknet.ai/api/v1", "apiKey": "TKNET_API_KEY",
+      "cost": { "input": 0.0865, "output": 0.43 } },
+    { "id": "tknet/claude-sonnet-5-5", "cost": { "input": 1.5, "output": 7 } }
+  ]
+}
+```
+
+- `presets[]` have the fields of `models.json` entries. A new id is added; an id a built-in
+  preset has is merged over it (a patch: `{ "id": "…", "cost": { … } }` changes the price and
+  keeps the rest). A short entry is filled in from a built-in preset for the same `model`
+  (context window, max tokens, reasoning, efforts) — the built-ins are the knowledge table; an
+  entry that ends up without `model`, `api` and `baseUrl` is refused before it is cached.
+- `remove` drops built-in presets by id: the gateway retired them.
+- `default` names the default model; it counts when that model is listed and its key is set,
+  else the first preset with a key (as before).
+- `remove` and `presets` are applied before `~/.tango/models.json`, which still wins.
+- `schema` larger than this tango reads: the whole file is ignored, the previous copy stays.
+
+When `TKNET_API_KEY` is set, a start also asks the gateway's own `/models` once: a tknet preset
+the gateway no longer lists is not offered in the picker (it is not deleted — the listing may
+fail, and then nothing is hidden); `tango --models` marks it `网关上已没有`.
+
+The file is signed, because a preset names a `baseUrl` and an API key by variable: a tampered
+file could send keys elsewhere. `scripts/sign-presets.mjs presets.json` writes `presets.json.sig`
+(Ed25519 over the file's exact bytes; the key is `~/.tango/keys/presets-ed25519.pem`, the public
+half is pinned in `src/core/remote-presets.ts`). Only HTTPS, no redirects; a file without a
+verifying signature is treated as never fetched.
+
+| switch                    | effect                                                                                                                     |
+| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| `remotePresets: false`    | in `config.json`: neither fetch nor apply the file — built-ins and `models.json` only                                      |
+| `TANGO_PRESETS=off`       | the same, for one run                                                                                                      |
+| `TANGO_PRESETS_URL`       | another file (a test, a self-hosted one); it is not redirected from and must be signed like the default                    |
+| `TANGO_PRESETS_PUBKEY`    | the verifying key as SPKI PEM: a rotation, or a test's own pair                                                           |
+
 Costs follow each vendor's pricing page, including long-prompt tiers: when a request's prompt
 (input plus cache reads and writes) passes the threshold, the whole request is billed at the
 higher tier. Claude Haiku 5.5 steps up above 100K tokens, GPT-6 Astra and GPT-6.1 Terra above
@@ -157,8 +214,9 @@ another live tango holds open stay). "Said in" includes a `/send` message or a h
 it. An id you name yourself still resolves.
 
 `tango doctor` prints what `/doctor` shows in the TUI — git, whether the tango home is writable, the
-model's key (whether one resolves, never the key), the proxy handling, node, secret redaction and the
-language servers, with the install command for a missing one — then returns to the shell. It opens no
+model's key (whether one resolves, never the key), the proxy handling, node, secret redaction, the
+remote presets copy in use and the language servers, with the install command for a missing one —
+then returns to the shell. It opens no
 session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` checks another model's key,
 `--cwd <dir>` another directory.
 
@@ -1152,6 +1210,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
 | `models.json`            | extra/overriding model specs, same shape as built-in presets; `efforts` names the reasoning levels `/effort` may take for that model                                    |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
+| `presets.cache.json`     | the last remote presets file fetched (see "Remote presets"), with when it was last tried; delete it to fall back to the built-ins until the next start |
 | `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok } }`), written by every run; `tango task list` reads it
 | `AGENTS.md`              | global instructions appended to the system prompt. Project ones are read from cwd up to `/`; an `AGENTS.override.md` replaces the `AGENTS.md` of its own directory |
 | `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
@@ -1186,6 +1245,7 @@ used as the literal key. Nothing is inferred. `tango --models` shows which varia
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
+| `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |
@@ -1231,6 +1291,7 @@ src/core/
   skills.ts     /save-as-skill drafts → SKILL.md
   diagnostics.ts after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
   scheduler.ts  tango task: due-check, per-run sessions, Feishu webhook, daemon loop
+  remote-presets.ts  the living list: fetch, verify, cache and merge tknet's presets.json; the gateway's /models liveness
   config.ts     ~/.tango loading, model picking, key availability
   permissions.ts  ask / auto / readonly gate on before_tool
   models/       anthropic-messages + openai-completions adapters, presets, cost

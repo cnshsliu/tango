@@ -25,6 +25,7 @@ import { effortsFor } from './core/models/reasoning.js';
 import { SessionStore, shortId, type SessionSummary } from './core/session.js';
 import { resolveConfig, updateLocalConfig, type Resolved } from './core/project-config.js';
 import { runDoctor } from './core/doctor.js';
+import { checkGatewayModels, isGatewayAbsent, refreshRemotePresets } from './core/remote-presets.js';
 import { tangoBinValue } from './core/shell.js';
 import { suggestRules, type AskFn, type PermissionMode } from './core/permissions.js';
 import { addTask, daemonLoop, feishuWebhook, isQuiet, lastRunAt, loadTasks, parseInterval, removeTask, runDueOnce, sendFeishu, summarizeOutput } from './core/scheduler.js';
@@ -86,6 +87,7 @@ const CMD_HELP = `commands:
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
 const cyan = (s: string) => `\x1b[36m${s}\x1b[0m`;
+const yellow = (s: string) => `\x1b[33m${s}\x1b[0m`;
 
 interface Args {
   help: boolean;
@@ -263,10 +265,11 @@ function printModels(models: ModelSpec[], current?: string): void {
       const source = keyEnvName(m) ?? (m.apiKey ? 'literal key' : 'no key');
       const tag = m.region ? `${m.region} · ` : '';
       const note = hasKey(m) ? `  ${tag}${source}` : `  ${tag}(${keyProblem(m)})`;
+      const absent = isGatewayAbsent(m) ? '网关上已没有 · ' : '';
       // the reasoning levels /effort takes on this model (they differ per model)
       const efforts = effortsFor(m);
       const levels = efforts.length ? ` · effort ${efforts.join('/')}` : '';
-      console.log(`  ${mark} ${m.id}${m.id === current ? cyan('  (current)') : ''}${dim(note + levels)}`);
+      console.log(`  ${mark} ${m.id}${m.id === current ? cyan('  (current)') : ''}${dim(note + levels)}${absent ? yellow(`  ${absent}`) : ''}`);
     }
   }
   console.log(dim(`\nconfig: ${tangoDir()}/config.json · model overrides: ${tangoDir()}/models.json`));
@@ -285,6 +288,9 @@ function printSessions(sessions: SessionSummary[]): void {
 
 /** host.openAgent + the REPL's warnings and tool printer (stdout here is human output, not a protocol). */
 async function openReplAgent(args: Args): Promise<{ agent: Agent; store: SessionStore; resolved: Resolved }> {
+  // tknet's presets file: a stale copy is refreshed before the model is chosen (throttled; a
+  // failure never holds up the start) — this is the one-shot, the REPL and every scheduled task
+  await refreshRemotePresets({ cfg: await loadConfig() }).catch(() => {});
   const { agent, store, warning, resolved } = await openAgent(args, perm);
   if (warning) console.error(red(`⚠ ${warning}`));
   for (const src of resolved.sources) if (src.error) console.error(red(`⚠ 配置文件已跳过：${src.path}（${src.error}）`));
@@ -598,6 +604,7 @@ async function runTask(t: Task, args: Args): Promise<RunResult> {
 async function printDoctor(args: Args): Promise<void> {
   const cwd = args.cwd ?? process.cwd();
   const { config } = await resolveConfig(cwd);
+  await refreshRemotePresets({ cfg: config }).catch(() => {});
   let model: Parameters<typeof runDoctor>[0]['model'];
   try {
     model = pickModel(await loadModels(), config, args.model);
@@ -660,7 +667,13 @@ async function main(): Promise<void> {
   if (args.version) return console.log(VERSION);
   if (args.help) return console.log(HELP);
 
-  if (args.listModels) return printModels(await loadModels(), (await loadConfig()).model);
+  if (args.listModels) {
+    const cfg = await loadConfig();
+    await refreshRemotePresets({ cfg }).catch(() => {});
+    const models = await loadModels();
+    await checkGatewayModels(models).catch(() => {});
+    return printModels(models, cfg.model);
+  }
   if (args.listSessions) return printSessions((await SessionStore.list(sessionsDir())).filter((x) => !x.parent));
   if (args.doctor) return printDoctor(args);
 

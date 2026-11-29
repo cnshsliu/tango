@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
 import { presets } from './models/registry.js';
+import { mergePresets, noteRemoteApplied, readPresetsCacheSync, remoteDefault, remotePresetsEnabled } from './remote-presets.js';
 import { resolveApiKey } from './models/util.js';
 
 /** Everything user-specific lives here (override with TANGO_HOME). */
@@ -42,6 +43,8 @@ export interface Config {
   bubble?: boolean;
   /** Input editing mode; missing/unknown values use the default Emacs-like editing */
   editor?: 'default' | 'vim';
+  /** false: never fetch or apply the remote presets file — built-ins and ~/.tango/models.json only */
+  remotePresets?: boolean;
   /** TUI action → key binding, e.g. { "expandTools": "ctrl+u" } */
   keys?: Record<string, string>;
   /** Neovim viewer preference; standard Vim is never used */
@@ -124,7 +127,7 @@ export async function saveConfig(cfg: Config): Promise<void> {
  * Loaded once before key resolution; real environment variables always win.
  */
 let envFileLoaded = false;
-async function loadEnvFile(): Promise<void> {
+export async function loadEnvFile(): Promise<void> {
   if (envFileLoaded) return;
   envFileLoaded = true;
   let text: string;
@@ -143,13 +146,17 @@ async function loadEnvFile(): Promise<void> {
   }
 }
 
-/** Built-in presets + ~/.tango/models.json; user entries win on id collision. */
+/**
+ * Built-in presets → the cached remote presets file (remove, override, add — see
+ * remote-presets.ts) → ~/.tango/models.json; a later layer wins on id collision. Offline-safe:
+ * the remote layer is whatever was last fetched, never a request.
+ */
 export async function loadModels(): Promise<ModelSpec[]> {
   await loadEnvFile();
-  const byId = new Map(presets.map((p) => [p.id, p]));
   const user = await readJson<ModelSpec[]>(join(tangoDir(), 'models.json'));
-  for (const m of user ?? []) byId.set(m.id, { ...byId.get(m.id), ...m });
-  return [...byId.values()];
+  const remote = remotePresetsEnabled(await loadConfig()) ? readPresetsCacheSync()?.data : undefined;
+  noteRemoteApplied(remote?.default);
+  return mergePresets(presets, remote, user ?? []);
 }
 
 export function hasKey(spec: ModelSpec): boolean {
@@ -208,6 +215,12 @@ export function pickModel(models: ModelSpec[], cfg: Config, wanted?: string): Mo
     if (ranked.length > 1) throw new Error(`ambiguous model "${q}": ${ranked.slice(0, 6).map((m) => m.id).join(', ')}${ranked.length > 6 ? ' …' : ''}`);
     const near = models.filter((m) => hit(m.id.split('/').pop() ?? m.id)).map((m) => m.id).slice(0, 6);
     throw new Error(`unknown model "${q}"${near.length ? `. Did you mean: ${near.join(', ')}?` : ''}. Run \`tango --models\` to list what is available.`);
+  }
+  // the remote presets file may name the default; it counts when that model is listed and keyed
+  const named = remoteDefault();
+  if (named) {
+    const d = models.find((m) => m.id === named && hasKey(m));
+    if (d) return d;
   }
   const usable = models.find(hasKey);
   if (usable) return usable;

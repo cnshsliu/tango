@@ -22,6 +22,10 @@ the [README](../README.md).
    options are in the README's Quick start.
 1. Set one API key, for example `export TKNET_API_KEY=...` or `export DEEPSEEK_API_KEY=...`.
    `tango --models` shows every preset and which variable it reads.
+   The list is not frozen: tango reads a presets file published by tknet in the background
+   (built-ins first, so a fresh install works before anything is fetched), and `/doctor`'s
+   `remote presets` line says how old the copy in use is. `remotePresets: false` in config.json
+   or `TANGO_PRESETS=off` keeps the built-ins only; your own `models.json` always wins.
 2. Open a project directory and run `tango`. The fullscreen TUI starts a new session there.
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
    with their durations.

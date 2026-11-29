@@ -116,10 +116,13 @@ test('runDoctor and formatDoctor: the same checks serve sends to /doctor', { tim
       config: { redactSecrets: false, lspDiagnostics: false }
     });
     const names = checks.map((c) => c.name);
-    assert.deepEqual(names.slice(0, 8), ['git', 'TANGO_HOME writable', 'sessions dir', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics']);
-    assert.equal(checks.length, 8 + 5, 'one line per language server');
+    assert.deepEqual(names.slice(0, 9), ['git', 'TANGO_HOME writable', 'sessions dir', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics', 'remote presets']);
+    assert.equal(checks.length, 9 + 5, 'one line per language server');
     assert.equal(checks.find((c) => c.name === 'secret redaction')?.detail, 'off (redactSecrets: false)');
     assert.equal(checks.find((c) => c.name === 'lsp diagnostics')?.detail, 'off (lspDiagnostics: false)');
+    // the line says where the presets come from and nothing is fetched for it: off under the
+    // suite's preload (tests/setup.mjs), "not fetched yet" when the file is run on its own
+    assert.match(String(checks.find((c) => c.name === 'remote presets')?.detail), /^(off \(remotePresets: false or TANGO_PRESETS=off\)|not fetched yet — built-ins only)/);
     const text = formatDoctor(checks);
     assert.match(text, /^(✓|✗) git  /);
     assert.equal(text.split('\n').length, checks.length, 'one line per check');

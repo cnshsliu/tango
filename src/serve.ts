@@ -39,6 +39,7 @@ import { costUsd, displayPlatform, groupModels } from './core/models/registry.js
 import { retryText } from './core/models/util.js';
 import { effortsFor } from './core/models/reasoning.js';
 import { runDoctor } from './core/doctor.js';
+import { checkGatewayModels, isGatewayAbsent, refreshRemotePresets } from './core/remote-presets.js';
 import type { AskFn, PermissionMode } from './core/permissions.js';
 import type { ToolResult } from './core/types.js';
 import { describeSources, localFile, projectFile, projectRoots, readLayerJson, resolveConfig, setTrust, updateLocalConfig, type Resolved } from './core/project-config.js';
@@ -216,6 +217,18 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     void agent.end('sigterm').catch(() => {}).finally(() => process.exit(0));
   });
   const pricedModels = await loadModels();
+  // tknet's living presets file and the gateway's own /models: fetched in the background, never
+  // holding up the start. A changed list is announced here; the picker reads the new one the
+  // next time it opens, the next start takes the file's default.
+  void (async () => {
+    const r = await refreshRemotePresets({ cfg: await loadConfig() });
+    await checkGatewayModels(await loadModels()).catch(() => {});
+    const d = r.diff;
+    if (r.outcome === 'updated' && d && (d.added.length || d.changed.length || d.removed.length)) {
+      const names = [...d.added, ...d.changed, ...d.removed.map((id) => `−${id}`)].slice(0, 8).join(' · ');
+      out({ type: 'notice', text: `⇣ 预设已更新 ${d.summary}：${names}` });
+    }
+  })().catch(() => {});
   let sessionCostUsd = store.allMessages().reduce((sum, m) => {
     if (m.role !== 'assistant' || !m.usage) return sum;
     const model = pricedModels.find((p) => p.id === m.model) ?? agent.model;
@@ -1648,7 +1661,8 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         return;
       }
       case 'models': {
-        const models = groupModels(await loadModels()).flatMap(([, list]) => list);
+        // a tknet preset the gateway no longer lists is not offered (explicit ids still work)
+        const models = groupModels((await loadModels()).filter((m) => !isGatewayAbsent(m))).flatMap(([, list]) => list);
         reply(cmd, true, {
           current: agent.model.id,
           models: models.map((m) => ({
