@@ -14,6 +14,8 @@ pub enum Action {
     PageDown,
     PromptPrev,
     PromptNext,
+    FoldTurn,
+    FoldRun,
 }
 
 impl Action {
@@ -30,6 +32,8 @@ impl Action {
             Action::PageDown => "pageDown",
             Action::PromptPrev => "promptPrev",
             Action::PromptNext => "promptNext",
+            Action::FoldTurn => "foldTurn",
+            Action::FoldRun => "foldRun",
         }
     }
 }
@@ -104,7 +108,7 @@ impl Binding {
 }
 
 pub struct Keymap {
-    bindings: [(Action, Binding); 11],
+    bindings: [(Action, Binding); 13],
 }
 
 impl Keymap {
@@ -160,6 +164,8 @@ impl Keymap {
                         modifiers: KeyModifiers::ALT,
                     },
                 ),
+                (Action::FoldTurn, alt('f')),
+                (Action::FoldRun, alt('g')),
             ],
         };
         let names = [
@@ -174,6 +180,8 @@ impl Keymap {
             "pageDown",
             "promptPrev",
             "promptNext",
+            "foldTurn",
+            "foldRun",
         ];
         if let Some(object) = config.and_then(Value::as_object) {
             for (slot, name) in keys.bindings.iter_mut().zip(names) {

@@ -419,6 +419,29 @@ impl Default for ChatLang {
     }
 }
 
+/// A row chat_lines() adds for a fold (never a source line): a turn's header, or a
+/// folded run's summary. A click on it toggles that fold.
+#[derive(Clone, Copy, PartialEq)]
+enum FoldRow {
+    /// `Worked for 35s ›/⌄`: the turn's reply is folded to this row (level 1) or shown
+    Turn,
+    /// `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓/⌄`: the run's rows are folded
+    /// into it (level 2) or shown (level 3)
+    Run,
+}
+
+/// What the chat shows for one source line, or the fold rows placed among them.
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Line(usize),
+    /// a turn's header: the source index of the user line that started the turn
+    Header(usize),
+    /// the rule under a header
+    Rule,
+    /// a folded run's summary: its first and last source line (inclusive)
+    Summary(usize, usize),
+}
+
 struct ChatLine {
     text: String,
     tone: Tone,
@@ -445,6 +468,8 @@ struct ChatLine {
     /// the splash wordmark kept in the chat once the conversation starts: its 5 rows,
     /// drawn with the gradient instead of the wrapped text; never persisted
     wordmark: bool,
+    /// set on the rows chat_lines() adds for a fold (a turn's header, a run's summary)
+    fold: Option<FoldRow>,
 }
 
 struct Permission {
@@ -2350,6 +2375,12 @@ pub struct App {
     snapshot_asked: bool,
     /// when the running turn started — drives the elapsed readout and tip rotation
     turn_started: Option<std::time::Instant>,
+    /// how long each finished turn took, keyed by the source index of its user line
+    turn_secs: std::collections::HashMap<usize, u64>,
+    /// turns folded to their `Worked for` row (fold level 1), keyed by their user line
+    folded_turns: std::collections::HashSet<usize>,
+    /// tool runs opened back to their rows (level 3), keyed by the run's first line
+    open_runs: std::collections::HashSet<usize>,
     /// chars received this turn (text + thinking deltas) — the ↓ readout
     turn_chars: u64,
     /// when the running turn last produced anything (a delta or a tool
@@ -2552,6 +2583,9 @@ impl App {
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
             snapshot_asked: false,
             turn_started: None,
+            turn_secs: std::collections::HashMap::new(),
+            folded_turns: std::collections::HashSet::new(),
+            open_runs: std::collections::HashSet::new(),
             turn_chars: 0,
             last_output: None,
             last_kind: None,
@@ -2698,6 +2732,9 @@ impl App {
     fn respawn_into(&mut self, target: Option<String>) {
         let keep: Vec<ChatLine> = self.lines.drain(..).last().into_iter().collect();
         self.lines = keep; // the "resuming…/new session" notice just pushed
+        self.turn_secs.clear();
+        self.folded_turns.clear();
+        self.open_runs.clear();
         self.stream.clear();
         self.thinking.clear();
         self.pending.clear();
@@ -2850,6 +2887,26 @@ impl App {
     /// never reach this.
     fn chat_click(&mut self, row: u16, column: u16, chat_y: u16) {
         if let Some((li, full, click_idx)) = self.chat_line_hit(row, column, chat_y) {
+            // a fold row toggles its fold: the header its turn, the summary its run
+            if let Some(l) = self.chat_lines().get(li) {
+                match l.fold {
+                    Some(FoldRow::Turn) => {
+                        let u = l.source_index;
+                        if !self.folded_turns.insert(u) {
+                            self.folded_turns.remove(&u);
+                        }
+                        return;
+                    }
+                    Some(FoldRow::Run) => {
+                        let first = l.source_index;
+                        if !self.open_runs.insert(first) {
+                            self.open_runs.remove(&first);
+                        }
+                        return;
+                    }
+                    None => {}
+                }
+            }
             if let Some(path) = self.image_chip_at(&full, click_idx) {
                 self.open_image(&path);
                 return;
@@ -3940,6 +3997,7 @@ impl App {
                 call: None,
                 frame: None,
                 wordmark: false,
+                fold: None,
             });
         }
     }
@@ -3958,6 +4016,7 @@ impl App {
             call: None,
             frame: None,
             wordmark: false,
+            fold: None,
         });
     }
 
@@ -4175,7 +4234,7 @@ impl App {
         let mut text = String::new();
         let mut prompt_rows = Vec::new();
         let mut row = 0;
-        for line in self.chat_lines() {
+        for line in self.chat_lines_mode(false) {
             if line.wordmark {
                 continue; // decoration, not transcript
             }
@@ -5368,7 +5427,12 @@ impl App {
                     Tone::Muted,
                 );
             }
-            "/clear" => self.lines.clear(),
+            "/clear" => {
+                self.lines.clear();
+                self.turn_secs.clear();
+                self.folded_turns.clear();
+                self.open_runs.clear();
+            }
             "/focus" => {
                 self.focus = !self.focus;
                 self.last_visual_total = 0;
@@ -8142,6 +8206,14 @@ impl App {
         }
         // alt+e: edit the last prompt — interrupt + rewind + preload, two presses
         // because the rewind also rolls back code
+        if self.keys.matches(Action::FoldTurn, k) && self.picker.is_none() && self.popup.is_none() {
+            self.toggle_turn_fold();
+            return;
+        }
+        if self.keys.matches(Action::FoldRun, k) && self.picker.is_none() && self.popup.is_none() {
+            self.toggle_last_run();
+            return;
+        }
         if self.keys.matches(Action::EditLast, k) {
             if self.editlast_armed {
                 self.editlast_armed = false;
@@ -8859,6 +8931,9 @@ impl App {
         self.push_user(&text);
         self.jump_to_bottom();
         self.busy = true;
+        self.turn_started = Some(std::time::Instant::now());
+        self.turn_chars = 0;
+        self.last_output = self.turn_started;
         self.turn_begun();
         self.prompt_sent = true;
         self.prompt_id = serve.command("prompt", prompt_extras(expanded, images));
@@ -9121,6 +9196,7 @@ impl App {
             }
             "turn_end" => {
                 self.running_tools.clear();
+                self.turn_finished();
                 if let Some(c) = v["totalCostUsd"].as_f64() {
                     self.cost = c;
                 }
@@ -9147,6 +9223,7 @@ impl App {
                 let ok = v["ok"].as_bool().unwrap_or(false);
                 if id == self.prompt_id {
                     self.busy = false;
+                    self.turn_finished();
                     self.turn_started = None;
                     self.turn_chars = 0;
                     self.last_kind = None;
@@ -10919,7 +10996,282 @@ impl App {
     }
 
     /// the chat exactly as drawn — scroll math and mouse hit testing use the same lines
+    /// A `⚙ …` row is a tool call. Its result rewrites that row; a failure or an interrupt
+    /// turns it warning-toned, so both tones count.
+    fn is_tool_line(line: &ChatLine) -> bool {
+        line.text.starts_with("⚙ ") && matches!(line.tone, Tone::Muted | Tone::Warning)
+    }
+
+    /// The source index of the newest user prompt: the turn it started is the current one.
+    fn last_prompt(&self) -> Option<usize> {
+        self.lines.iter().rposition(|l| l.tone == Tone::User)
+    }
+
+    /// The running turn is over: remember how long it took, under its prompt's line.
+    fn turn_finished(&mut self) {
+        if let (Some(t0), Some(u)) = (self.turn_started, self.last_prompt()) {
+            self.turn_secs.insert(u, t0.elapsed().as_secs());
+        }
+    }
+
+    /// The chat in three fold levels, the way Grok's transcript does it. A *turn* is
+    /// everything after its user prompt up to the next one; its reply gets a `Worked for`
+    /// header row. Within the reply a *run* — the tool calls with the thinking between
+    /// them, from the stretch's first line to its last finished call, no message text in
+    /// between — folds into one summary row once it holds more than one line. The header
+    /// folds the whole reply to that one row (level 1); the summary opens the run's rows
+    /// again (level 3). A call still in flight and thinking after the last call keep their
+    /// own rows, whatever the fold, so the live turn stays readable.
+    fn fold_plan(&self) -> Vec<Slot> {
+        let mut plan = Vec::new();
+        let mut turn: Option<usize> = None;
+        let mut headed = false; // the current turn's header row is out
+        let mut skipping = false; // the current turn is folded: its reply shows nothing
+        let mut seg: Vec<usize> = Vec::new(); // tool and thinking lines of a possible run
+        for i in 0..self.lines.len() {
+            let line = &self.lines[i];
+            if line.tone == Tone::User {
+                self.flush_run(&mut seg, turn, &mut headed, &mut plan);
+                turn = Some(i);
+                headed = false;
+                skipping = false;
+                plan.push(Slot::Line(i));
+                // level 1: the header row stands for the whole reply
+                if self.folded_turns.contains(&i) && self.turn_timed(i) {
+                    plan.push(Slot::Header(i));
+                    headed = true;
+                    skipping = true;
+                }
+                continue;
+            }
+            if skipping {
+                continue;
+            }
+            if turn.is_some() && (Self::is_tool_line(line) || line.tone == Tone::Thinking) {
+                seg.push(i);
+                continue;
+            }
+            self.flush_run(&mut seg, turn, &mut headed, &mut plan);
+            self.place_header(turn, &mut headed, &mut plan);
+            plan.push(Slot::Line(i));
+        }
+        self.flush_run(&mut seg, turn, &mut headed, &mut plan);
+        plan
+    }
+
+    /// A stretch of tool and thinking lines ends here: fold what folds, row what rows.
+    fn flush_run(&self, seg: &mut Vec<usize>, turn: Option<usize>, headed: &mut bool, plan: &mut Vec<Slot>) {
+        if seg.is_empty() {
+            return;
+        }
+        self.place_header(turn, headed, plan);
+        // the run ends at the last call that already has its result
+        let foldable = seg
+            .iter()
+            .rposition(|&i| Self::is_tool_line(&self.lines[i]) && self.lines[i].tool_id.is_none())
+            .map_or(0, |k| k + 1);
+        // the summary row leads the run either way: `✓` over folded rows, `⌄` over open ones
+        if foldable >= 2 {
+            plan.push(Slot::Summary(seg[0], seg[foldable - 1]));
+            if !self.open_runs.contains(&seg[0]) {
+                seg.drain(..foldable);
+            }
+            plan.extend(seg.drain(..).map(Slot::Line));
+        } else {
+            // a lone call with nothing else to fold keeps its own row
+            plan.extend(seg.drain(..).map(Slot::Line));
+        }
+    }
+
+    /// A turn whose length is known — running now, or timed when it ended — gets a
+    /// header; one restored from history has no time to show and goes without.
+    fn turn_timed(&self, u: usize) -> bool {
+        self.turn_secs.contains_key(&u)
+            || (self.busy && self.turn_started.is_some() && self.last_prompt() == Some(u))
+    }
+
+    /// A turn's header row and its rule, once per turn, before its first reply row.
+    fn place_header(&self, turn: Option<usize>, headed: &mut bool, plan: &mut Vec<Slot>) {
+        if let Some(u) = turn.filter(|_| !*headed)
+            && self.turn_timed(u)
+        {
+            plan.push(Slot::Header(u));
+            plan.push(Slot::Rule);
+            *headed = true;
+        }
+    }
+
+    /// `Worked for 35s ⌄` — `›` while the turn is folded to this row. A turn still
+    /// running shows its age so far.
+    fn header_line(&self, u: usize) -> ChatLine {
+        let mark = if self.folded_turns.contains(&u) { "›" } else { "⌄" };
+        let live = self.busy && self.turn_started.is_some() && self.last_prompt() == Some(u);
+        let text = if live {
+            tr!(
+                "工作中 {} {mark}" | "Working {} {mark}",
+                Self::fmt_elapsed(self.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0))
+            )
+        } else {
+            tr!(
+                "用时 {} {mark}" | "Worked for {} {mark}",
+                Self::fmt_elapsed(self.turn_secs.get(&u).copied().unwrap_or(0))
+            )
+        };
+        ChatLine {
+            text,
+            tone: Tone::Muted,
+            ts: None,
+            output: None,
+            prompt_state: None,
+            tool_id: None,
+            source_index: u,
+            notice: false,
+            expanded: false,
+            call: None,
+            frame: None,
+            wordmark: false,
+            fold: Some(FoldRow::Turn),
+        }
+    }
+
+    /// The rule under a turn header, the chat's width.
+    fn header_rule_row(&self) -> ChatLine {
+        let width = if self.chat_inner_w > 0 { self.chat_inner_w as usize } else { 40 };
+        ChatLine {
+            text: "─".repeat(width.saturating_sub(2).max(10)),
+            tone: Tone::Muted,
+            ts: None,
+            output: None,
+            prompt_state: None,
+            tool_id: None,
+            source_index: usize::MAX,
+            notice: false,
+            expanded: false,
+            call: None,
+            frame: None,
+            wordmark: false,
+            fold: None,
+        }
+    }
+
+    /// One count of a run summary in the interface's language; the English text takes a
+    /// plural `s` (`Used 1 tool` / `Used 2 tools`).
+    fn count_text(n: usize, zh: String, en_singular: String, en_plural: String) -> String {
+        if crate::lang::is_zh() {
+            zh
+        } else if n == 1 {
+            en_singular
+        } else {
+            en_plural
+        }
+    }
+
+    /// `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` — ✓ when every call in the
+    /// run succeeded, ✗ otherwise, ⌄ once the run is open.
+    fn summary_line(&self, first: usize, last: usize) -> ChatLine {
+        let (mut tools, mut searches, mut commands, mut failed) = (0usize, 0usize, 0usize, false);
+        for line in &self.lines[first..=last] {
+            if !Self::is_tool_line(line) {
+                continue;
+            }
+            match line.text["⚙ ".len()..].split(' ').next().unwrap_or("") {
+                "bash" => commands += 1,
+                "web_search" => searches += 1,
+                _ => tools += 1,
+            }
+            failed |= line.tone == Tone::Warning;
+        }
+        let mut parts: Vec<String> = Vec::new();
+        if tools > 0 {
+            parts.push(Self::count_text(tools, format!("使用 {tools} 个工具"), format!("Used {tools} tool"), format!("Used {tools} tools")));
+        }
+        if searches > 0 {
+            parts.push(Self::count_text(searches, format!("搜索 {searches} 次"), format!("searched {searches} time"), format!("searched {searches} times")));
+        }
+        if commands > 0 {
+            parts.push(Self::count_text(commands, format!("运行 {commands} 条命令"), format!("ran {commands} command"), format!("ran {commands} commands")));
+        }
+        let mut text = if crate::lang::is_zh() {
+            parts.join("，")
+        } else {
+            match parts.len() {
+                0 => String::new(),
+                1 => {
+                    let only = parts.pop().unwrap_or_default();
+                    let mut chars: Vec<char> = only.chars().collect();
+                    if let Some(c) = chars.first_mut() {
+                        c.make_ascii_uppercase();
+                    }
+                    chars.into_iter().collect()
+                }
+                2 => parts.join(" and "),
+                _ => {
+                    let last_part = parts.pop().unwrap_or_default();
+                    format!("{}, and {last_part}", parts.join(", "))
+                }
+            }
+        };
+        let mark = if self.open_runs.contains(&first) {
+            "⌄"
+        } else if failed {
+            "✗"
+        } else {
+            "✓"
+        };
+        text = format!("🔧 {text} {mark}");
+        if self.ascii {
+            text = asciify(&text);
+        }
+        ChatLine {
+            text,
+            tone: Tone::Muted,
+            ts: None,
+            output: None,
+            prompt_state: None,
+            tool_id: None,
+            source_index: first,
+            notice: false,
+            expanded: false,
+            call: None,
+            frame: None,
+            wordmark: false,
+            fold: Some(FoldRow::Run),
+        }
+    }
+
+    /// Alt+F: the newest turn folds to its `Worked for` row, or opens again.
+    fn toggle_turn_fold(&mut self) {
+        if let Some(u) = self.last_prompt().filter(|&u| u + 1 < self.lines.len() && self.turn_timed(u))
+            && !self.folded_turns.insert(u)
+        {
+            self.folded_turns.remove(&u);
+        }
+    }
+
+    /// Alt+G: the newest run — the last summary row, or the last run opened — toggles
+    /// between its summary row and its rows.
+    fn toggle_last_run(&mut self) {
+        let newest_folded = self
+            .fold_plan()
+            .into_iter()
+            .rev()
+            .find_map(|s| if let Slot::Summary(first, _) = s { Some(first) } else { None });
+        let target = newest_folded.max(self.open_runs.iter().copied().max());
+        if let Some(first) = target
+            && !self.open_runs.insert(first)
+        {
+            self.open_runs.remove(&first);
+        }
+    }
+
     fn chat_lines(&self) -> Vec<ChatLine> {
+        self.chat_lines_mode(true)
+    }
+
+    /// The chat's rows. `fold` places each turn's header and folds a run of tool calls
+    /// into its summary row (fold_plan); without it every source line is its own row —
+    /// the transcript's view, where nothing is hidden.
+    fn chat_lines_mode(&self, fold: bool) -> Vec<ChatLine> {
         let wordmark = self.kept_wordmark();
         // the expand hint is spelled out on the first collapsed long thinking block only
         let first_folded = self.lines.iter().position(|l| {
@@ -10928,15 +11280,30 @@ impl App {
                 && (l.text.lines().count() > THINK_PREVIEW_LINES
                     || l.text.chars().count() > THINK_PREVIEW_CHARS)
         });
-        let mut lines: Vec<ChatLine> = self.lines
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| {
-                !self.focus
-                    || (line.tone != Tone::Thinking
-                        && !(line.tone == Tone::Muted && line.text.starts_with("⚙ ")))
-            })
-            .map(|(source_index, line)| {
+        let plan: Vec<Slot> = if fold {
+            self.fold_plan()
+        } else {
+            (0..self.lines.len()).map(Slot::Line).collect()
+        };
+        let mut lines: Vec<ChatLine> = plan
+            .into_iter()
+            .filter_map(|slot| {
+                let source_index = match slot {
+                    Slot::Line(i) => i,
+                    Slot::Header(u) => return Some(self.header_line(u)),
+                    Slot::Rule => return Some(self.header_rule_row()),
+                    // focus hides tool activity; the turn's header above it stays
+                    Slot::Summary(first, last) => {
+                        return if self.focus { None } else { Some(self.summary_line(first, last)) };
+                    }
+                };
+                let line = &self.lines[source_index];
+                if self.focus
+                    && (line.tone == Tone::Thinking
+                        || (line.tone == Tone::Muted && line.text.starts_with("⚙ ")))
+                {
+                    return None;
+                }
                 let mut text = if line.tone == Tone::Thinking {
                     thinking_view(&line.text, line.expanded, first_folded == Some(source_index))
                 } else if let (Some(call), Some((head, tail))) = (&line.call, &line.frame) {
@@ -10989,7 +11356,7 @@ impl App {
                 {
                     text = format!("{ts} {text}");
                 }
-                ChatLine {
+                Some(ChatLine {
                     text,
                     tone: line.tone,
                     ts: line.ts.clone(),
@@ -11002,7 +11369,8 @@ impl App {
                     call: line.call.clone(),
                     frame: line.frame.clone(),
                     wordmark: false,
-                }
+                    fold: None,
+                })
             })
             .collect();
         // the wordmark leads the chat
@@ -11022,6 +11390,7 @@ impl App {
                     call: None,
                     frame: None,
                     wordmark: true,
+                    fold: None,
                 },
             );
         }
@@ -22864,5 +23233,239 @@ mod tests {
         assert!(text.contains("[图片 1]"));
         assert!(!text.contains(".png"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---------- folded turns: header, run summary, three levels ----------
+
+    /// A tool call as serve narrates it once it has its result (a result without a seen
+    /// start appends its own row, as in a resumed session).
+    fn tool_done(app: &mut App, serve: &mut Serve, id: &str, name: &str, input: Value, ok: bool) {
+        app.handle(
+            Event::Server(
+                0,
+                json!({"type":"tool_result","call":{"id":id,"name":name,"input":input},"ms":5,"isError":!ok,"output":"out"}),
+            ),
+            serve,
+        );
+    }
+
+    /// The running turn ends after `secs`: turn_end records the length under the prompt.
+    fn turn_ends(app: &mut App, serve: &mut Serve, secs: u64) {
+        app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(secs));
+        app.busy = true;
+        app.handle(Event::Server(0, json!({"type":"turn_end"})), serve);
+        app.busy = false;
+        app.turn_started = None;
+    }
+
+    fn texts(app: &App) -> Vec<String> {
+        app.chat_lines().iter().map(|l| l.text.clone()).collect()
+    }
+
+    #[test]
+    fn a_run_of_tool_calls_folds_into_one_summary_row_under_the_turn_header() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.push_user("look up the dashboard");
+            app.handle(
+                Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":"Opening it now."}})),
+                &mut serve,
+            );
+            app.handle(Event::Server(0, json!({"type":"message"})), &mut serve);
+            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "b", "web_search", json!({"query":"dash"}), true);
+            tool_done(&mut app, &mut serve, "c", "bash", json!({"command":"ls"}), true);
+            // while the turn runs the header shows its age so far
+            app.busy = true;
+            app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
+            assert_eq!(texts(&app)[1], "Working 9s ⌄");
+            app.busy = false;
+            app.turn_started = None;
+            turn_ends(&mut app, &mut serve, 35);
+            let shown = texts(&app);
+            assert_eq!(shown.len(), 5, "{shown:?}");
+            assert_eq!(shown[0], "❯ look up the dashboard");
+            assert_eq!(shown[1], "Worked for 35s ⌄", "level 2: the turn's header");
+            assert!(shown[2].chars().all(|c| c == '─') && shown[2].len() >= 10, "the rule: {}", shown[2]);
+            assert_eq!(shown[3], "Opening it now.", "the reply's text stays");
+            assert_eq!(shown[4], "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓");
+            assert!(!shown.iter().any(|t| t.starts_with("⚙")), "the run's rows are folded");
+        });
+    }
+
+    #[test]
+    fn double_click_opens_the_run_and_folds_the_turn() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.push_user("q");
+            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            turn_ends(&mut app, &mut serve, 35);
+            // short of 20 rows the wordmark stays out; rows: the prompt, the header, the rule, the summary
+            let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
+            let screen_row = |app: &App, prefix: &str| -> u16 {
+                app.chat_rows.iter().position(|r| r.text.starts_with(prefix)).unwrap() as u16 - app.chat_scroll_offset as u16
+            };
+            t.draw(|f| app.draw(f)).unwrap();
+            let summary = screen_row(&app, "🔧");
+            assert_eq!((screen_row(&app, "❯"), screen_row(&app, "Worked")), (0, 1), "the header sits right under the prompt");
+            dblclick(&mut app, summary, 2);
+            let open = texts(&app);
+            assert!(open.iter().any(|t| t.starts_with("⚙ read_file")), "{open:?}");
+            assert!(open.iter().any(|t| t.starts_with("⚙ bash")), "{open:?}");
+            assert!(open[3].ends_with("command ⌄"), "the open run's summary: {open:?}");
+            t.draw(|f| app.draw(f)).unwrap();
+            let summary = screen_row(&app, "🔧");
+            app.chat_last_click = None; // a new double-click, not the third press of the last one
+            dblclick(&mut app, summary, 2);
+            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙")), "folded again");
+            t.draw(|f| app.draw(f)).unwrap();
+            // the header folds the whole reply to its one row (level 1), and opens it again
+            let header = screen_row(&app, "Worked");
+            app.chat_last_click = None;
+            dblclick(&mut app, header, 2);
+            assert_eq!(texts(&app), vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]);
+            t.draw(|f| app.draw(f)).unwrap();
+            let header = screen_row(&app, "Worked");
+            app.chat_last_click = None;
+            dblclick(&mut app, header, 2);
+            assert_eq!(texts(&app).len(), 4, "{:?}", texts(&app));
+        });
+    }
+
+    #[test]
+    fn a_lone_call_keeps_its_row_and_a_running_one_stays_visible() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.push_user("q");
+            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
+            turn_ends(&mut app, &mut serve, 3);
+            assert!(texts(&app).iter().any(|t| t.starts_with("⚙ read_file")), "a lone call is its own row");
+            // a second call starts: with one finished call there is nothing to fold yet
+            app.busy = true;
+            app.turn_started = Some(std::time::Instant::now());
+            app.handle(
+                Event::Server(0, json!({"type":"stream","event":{"type":"tool_call_start","id":"b","name":"bash"}})),
+                &mut serve,
+            );
+            let shown = texts(&app);
+            assert!(shown.iter().any(|t| t.starts_with("⚙ read_file")) && shown.iter().any(|t| t.starts_with("⚙ bash …")), "{shown:?}");
+            // thinking that arrives while the call runs stays a row too
+            app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"thinking","delta":"while it runs"}})), &mut serve);
+            app.handle(Event::Server(0, json!({"type":"message"})), &mut serve);
+            let shown = texts(&app);
+            assert!(shown.iter().any(|t| t.contains("while it runs")), "{shown:?}");
+            // the result lands: two finished calls fold, the thinking after the last one stays
+            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            let shown = texts(&app);
+            assert!(shown.iter().any(|t| t == "🔧 Used 1 tool and ran 1 command ✓"), "{shown:?}");
+            assert!(!shown.iter().any(|t| t.starts_with("⚙")), "{shown:?}");
+            assert!(shown.iter().any(|t| t.contains("while it runs")), "{shown:?}");
+        });
+    }
+
+    #[test]
+    fn alt_f_folds_the_newest_turn_and_alt_g_toggles_the_newest_run() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.push_user("q");
+            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            turn_ends(&mut app, &mut serve, 35);
+            let alt = |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+            app.key(alt('g'), &mut serve);
+            assert!(texts(&app).iter().any(|t| t.starts_with("⚙ ")), "open");
+            app.key(alt('g'), &mut serve);
+            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙ ")), "folded again");
+            app.key(alt('f'), &mut serve);
+            assert_eq!(texts(&app), vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]);
+            app.key(alt('f'), &mut serve);
+            assert_eq!(texts(&app).len(), 4);
+            assert!(app.keys.matches(Action::FoldTurn, alt('f')) && app.keys.matches(Action::FoldRun, alt('g')));
+        });
+    }
+
+    #[test]
+    fn the_summary_counts_in_both_languages_and_marks_a_failed_run() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.push_user("q");
+            tool_done(&mut app, &mut serve, "a", "bash", json!({"command":"ls"}), true);
+            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"pwd"}), true);
+            assert_eq!(texts(&app)[1], "🔧 Ran 2 commands ✓", "one kind of call: no 'Used'");
+            app.push_user("q2");
+            tool_done(&mut app, &mut serve, "c", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "d", "read_file", json!({"path":"y"}), true);
+            assert_eq!(texts(&app)[3], "🔧 Used 2 tools ✓");
+            app.push_user("q3");
+            tool_done(&mut app, &mut serve, "e", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "f", "bash", json!({"command":"false"}), false);
+            assert_eq!(texts(&app)[5], "🔧 Used 1 tool and ran 1 command ✗", "a failed call marks the run");
+        });
+        with_lang(crate::lang::Lang::Zh, || {
+            app.push_user("q4");
+            tool_done(&mut app, &mut serve, "g", "read_file", json!({"path":"x"}), true);
+            tool_done(&mut app, &mut serve, "h", "web_search", json!({"query":"d"}), true);
+            tool_done(&mut app, &mut serve, "i", "bash", json!({"command":"ls"}), true);
+            turn_ends(&mut app, &mut serve, 35);
+            let shown = texts(&app);
+            assert_eq!(shown.len(), 10, "{shown:?}");
+            assert_eq!(shown[7], "用时 35s ⌄", "{shown:?}");
+            assert_eq!(shown[9], "🔧 使用 1 个工具，搜索 1 次，运行 1 条命令 ✓", "{shown:?}");
+        });
+    }
+
+    #[test]
+    fn restored_history_folds_its_runs_but_has_no_turn_header() {
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            app.load_history(&json!({"total": 4, "items": [
+                {"kind": "user", "text": "q"},
+                {"kind": "tool", "name": "read_file", "input": {"path": "a"}, "output": ""},
+                {"kind": "tool", "name": "bash", "input": {"command": "ls"}, "output": ""},
+                {"kind": "assistant", "text": "done"}
+            ]}));
+            let shown = texts(&app);
+            assert_eq!(shown, vec![
+                "❯ q".to_string(),
+                "🔧 Used 1 tool and ran 1 command ✓".to_string(),
+                "done".to_string(),
+                "── resumed ──".to_string()
+            ]);
+            // no time to show, so no header to fold by either
+            let alt_f = crossterm::event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT);
+            let mut serve = Serve::mock();
+            app.key(alt_f, &mut serve);
+            assert!(texts(&app).iter().any(|t| t == "done"), "nothing was hidden");
+        });
+    }
+
+    #[test]
+    fn the_transcript_keeps_every_row_of_a_folded_run() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.push_user("q");
+            tool_done(&mut app, &mut serve, "a", "bash", json!({"command":"ls -la"}), true);
+            tool_done(&mut app, &mut serve, "b", "read_file", json!({"path":"x"}), true);
+            turn_ends(&mut app, &mut serve, 2);
+            assert!(texts(&app).iter().any(|t| t.starts_with("🔧 ")));
+            app.open_transcript();
+            let text = &app.viewer.as_ref().unwrap().text;
+            assert!(text.contains("⚙ bash ls -la") && text.contains("⚙ read_file x"), "{text}");
+            assert!(!text.contains("🔧"), "the transcript has rows, not summaries: {text}");
+        });
     }
 }

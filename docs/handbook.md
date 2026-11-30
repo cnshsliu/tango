@@ -64,6 +64,8 @@ git diff | tango "review this patch"
 | Edit a draft in Neovim | Ctrl+E, or `/nvim` |
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
 | See what a turn produced at a glance | Each finished turn ends with a muted `✓ 本轮：…` line: the answer's whole first line, wrapped when long, never cut. `/recap` instead summarizes the whole conversation |
+| Fold a whole turn to one line, or open it | Alt+F, or double-click its `Worked for 35s ⌄` line: folded, only `Worked for 35s ›` stays under your prompt |
+| Open or fold a run of tool calls | Alt+G (the newest run), or double-click its `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` line |
 | Read the model's full reasoning | Double-click a thinking block to expand / collapse it |
 | Copy over SSH or inside tmux | Works by default: over SSH tango copies through the terminal (OSC 52). In tmux set `set -g set-clipboard on`; if it still fails, try `/clipboard osc52` |
 | Emoji show as boxes or misalign | `/ascii on` draws them (and the thinking robot) as plain ASCII |
@@ -83,6 +85,17 @@ line, cut to the terminal width, with `…（共 N 行）`; the viewer shows the
 (Esc / Ctrl+C) marks its line `· 已中断` in the warning color instead of a red error. A command
 that fails stays one line too, in the warning color, ending `· 出错 · 双击查看`: double-click it
 (or Ctrl+O) to read the error output.
+
+A turn's reply sits under a muted `Worked for 35s ⌄` line with a rule under it (`Working 12s` while
+the turn runs; a turn restored from an old session has no length to show and no such line). The tool
+calls of the turn fold into one summary line, `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓`
+(or `⌄` once it is open): it counts the other tools, the web searches and the bash commands, and shows
+`✗` when a call in the run failed. The thinking between those calls folds with them; the call still
+running and the thinking after the last call keep their rows, and a lone call stays a row. That is the
+middle of three levels: double-click the `Worked for` line (or Alt+F) and the whole reply folds to that
+one line, `Worked for 35s ›`; double-click the summary (or Alt+G) and the run's rows open under it, each
+thinking block still expandable by double-click. The answer text itself is never folded at the middle
+level, and Ctrl+T's transcript always has every row.
 
 Reasoning the model streamed shows as a block headed by an upright `🤖` (the text after it is dim
 italic), with a `┃` bar on its left. The whole

@@ -548,6 +548,16 @@ encodings; or change session files that already exist.
   while the turn runs, the newest thinking block's bar color scrolls down (a dim→bright
   cyan wave, ~8fps, in 24-bit color with `$COLORTERM=truecolor` and xterm 256 colors otherwise,
   and only the block that belongs to the running turn; older blocks and idle chats show a flat dim bar).
+- **Folded turns** (three levels, as Grok's transcript does it): a turn's reply sits under a muted
+  `Worked for 35s ⌄` line with a rule under it — `Working 12s` while the turn runs; a turn restored
+  from an old session has no length to show and gets no line. The tool calls of the turn fold into one
+  summary line, `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` (`⌄` once open; `✗` when a call
+  in the run failed), counting the other tools, the web searches and the bash commands; the thinking
+  between those calls folds with them, the call still running and the thinking after the last call keep
+  their rows, and a lone call stays a row. Double-click the `Worked for` line (Alt+F) and the whole reply
+  folds to that one line, `Worked for 35s ›`; double-click the summary (Alt+G, the newest run) and the
+  run's rows open under it. The answer text is never folded below the summary level, `/focus` hides the
+  summary as it hides tool rows, and Ctrl+T's transcript always has every row.
 - **Running tools**: while a bash/other tool call is in flight its `⚙ …` line keeps the
   gear cycling through the same cyan wave (~2.5 steps/s); when the result lands, that same
   line freezes into `⚙ <tool> <summary> · <ms>` in place — one line per call, never a
@@ -568,7 +578,8 @@ encodings; or change session files that already exist.
   logical lines highlight and release copies them to the system clipboard. In the chat a
   single click only anchors a selection; a **double-click** acts — on a complete local file
   path (absolute, `./…`, `~/…`, `:line` suffix tolerated) it opens the file in the read-only
-  viewer, on tool/thinking/prompt lines it opens the viewer, toggles the block or pops the
+  viewer, on a `Worked for` line or a run's `🔧 …` summary it folds/opens that turn or run, on
+  tool/thinking/prompt lines it opens the viewer, toggles the block or pops the
   prompt menu (mis-clicks stay harmless); in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
@@ -1003,7 +1014,8 @@ nothing. Ctrl+S submits the complete draft in either mode (and in non-Vim mode);
 `:wqa` also submit. Entering `:` expands the input by one row: the draft stays visible above and
 the command has its own bottom line. Esc cancels that line without clearing the draft. The optional `keys`
 object remaps `expandTools`, `editLast` (Alt+E: interrupt and edit the last prompt), `newline`, `interrupt`, `clearInput`,
-`scrollUp`, `scrollDown`, `pageUp`, `pageDown`, `promptPrev`, and `promptNext`, using values such as `ctrl+u` or `alt+enter`.
+`scrollUp`, `scrollDown`, `pageUp`, `pageDown`, `promptPrev`, `promptNext`, `foldTurn` (Alt+F: the newest turn to its
+`Worked for` line) and `foldRun` (Alt+G: the newest run of tool calls), using values such as `ctrl+u` or `alt+enter`.
 Unknown actions, keys, and editor values fall back to defaults. Ctrl+C always remains a safe
 interrupt/clear binding even when `interrupt` is remapped, and Shift+Enter always inserts a
 newline. Shift+Enter needs the Kitty keyboard protocol: at startup the TUI asks the terminal
