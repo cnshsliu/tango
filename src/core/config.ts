@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
 import { tangoDir } from './paths.js';
@@ -121,10 +121,33 @@ export async function loadConfig(): Promise<Config> {
  * `~/.tango/config.json` is created readable by its owner only (mode 600): it can hold a webhook
  * URL. The mode applies when the file is first written; one that already exists keeps whatever
  * mode its owner gave it.
+ *
+ * Settings changes arrive concurrently — serve's immediate lane lands a /theme and an
+ * /autocompact typed in the same moment mid-turn — and every caller is a read-modify-write:
+ * load, change a key, save the whole object. So the writes run one at a time, what is saved is
+ * merged onto what is on disk at that moment (a key another writer set in between is kept, not
+ * lost), and the file is replaced by a rename, so a reader never sees it half written.
  */
-export async function saveConfig(cfg: Config): Promise<void> {
-  await mkdir(tangoDir(), { recursive: true });
-  await writeFile(join(tangoDir(), 'config.json'), JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
+let configWrite: Promise<void> = Promise.resolve();
+export function saveConfig(cfg: Config): Promise<void> {
+  const run = configWrite.then(async () => {
+    const dir = tangoDir();
+    const path = join(dir, 'config.json');
+    let mode = 0o600;
+    try {
+      mode = (await stat(path)).mode & 0o777;
+    } catch {
+      // not there yet: the owner-only mode below applies
+    }
+    await mkdir(dir, { recursive: true });
+    const disk = (await readJson<Config>(path)) ?? {};
+    const tmp = `${path}.${process.pid}.tmp`;
+    await writeFile(tmp, JSON.stringify({ ...disk, ...cfg }, null, 2) + '\n', { encoding: 'utf8', mode });
+    await rename(tmp, path);
+  });
+  // keep the chain alive regardless of failures
+  configWrite = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 /**

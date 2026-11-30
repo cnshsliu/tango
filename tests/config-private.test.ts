@@ -41,3 +41,19 @@ test('config.json: a file that already exists keeps the mode its owner gave it',
     assert.equal(mode(file), 0o644, 'no chmod behind the owner\'s back');
   });
 });
+
+nodeTest('config.json: settings saved at the same moment keep both keys and stay valid JSON', async () => {
+  // serve's immediate lane lands a /theme and an /autocompact typed mid-turn concurrently
+  await withHome(async (_home, file) => {
+    const { saveConfig, loadConfig } = await import('../src/core/config.js');
+    const { readFile } = await import('node:fs/promises');
+    await saveConfig({ theme: 'dark' });
+    await Promise.all([
+      saveConfig({ ...(await loadConfig()), autocompact: 0.5 }),
+      saveConfig({ ...(await loadConfig()), mouse: false }),
+      saveConfig({ ...(await loadConfig()), bubble: false })
+    ]);
+    const text = await readFile(file, 'utf8');
+    assert.deepEqual(JSON.parse(text), { theme: 'dark', autocompact: 0.5, mouse: false, bubble: false });
+  });
+});
