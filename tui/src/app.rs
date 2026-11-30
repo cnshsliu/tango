@@ -6830,7 +6830,7 @@ impl App {
         self.next_paste += 1;
         self.cursor = end;
         self.push(
-            tr!("▣ 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 单击输入框里的 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · click [Image #{id}] in the input to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -6855,7 +6855,7 @@ impl App {
         });
         self.next_paste += 1;
         self.push(
-            tr!("▣ 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 单击输入框里的 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · click [Image #{id}] in the input to view · goes with the next message"),
             Tone::Muted,
         );
     }
