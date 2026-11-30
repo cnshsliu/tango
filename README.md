@@ -808,7 +808,9 @@ runs, `blocked:kind=permission` while the y/n/a dialog is open, `blocked:kind=qu
 `?choice` panel is open, and `clear` while Neovim owns the terminal and on exit. Orca uses this to
 recognize a tango pane and to type `orca orchestration check` mail notes only when tango is at its
 prompt; terminals that don't know the sequence ignore it. A `?choice` block from the model opens a
-pick panel (↑↓/click, Enter, or an option number + Enter). Its last line takes your own answer: type it
+pick panel (↑↓/click, Enter, or an option number + Enter). Long questions and option labels wrap inside the
+panel — it grows to 100 columns on a wide terminal, and on a narrow one its key hint wraps too, so nothing is
+cut off. Its last line takes your own answer: type it
 there (the input box below shows no draft while the panel is open) and Enter sends it, framed by the
 ask as a lead-in ending in `": "` (关于…，Tango 在等你选择: …) in the conversation's language — only what
 you write is sent — and the ask is settled: it leaves `/todo` and never takes the panel again (a `?suggest`

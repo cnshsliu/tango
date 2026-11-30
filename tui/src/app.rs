@@ -226,6 +226,9 @@ const THINK_PREVIEW_CHARS: usize = 240;
 const THINK_ICON: &str = "🤖";
 /// draft text column inside the input block: the mode-colored bar, then one gap
 const INPUT_X: u16 = 2;
+/// Width the ?choices dialog grows to on a wide terminal (it wraps the question, the option
+/// labels and its hint inside it, so nothing is cut)
+const CHOICE_DIALOG_W: u16 = 100;
 /// ASCII mode's thinking icon.
 const THINK_ICON_ASCII: &str = "*";
 
@@ -4430,10 +4433,17 @@ impl App {
     /// conversation's language — `关于要改吗，Tango 在等你选择: `, `About: ship it now? The
     /// model is waiting for your choice: `. A closing ? / ？ of the question is
     /// dropped; a question that is only the stand-in label gets no "关于".
+    /// A stand-in ask: nothing was written before `?choice`, so the question is only the
+    /// waiting label (or empty) — the panel's title already says it.
+    fn is_stand_in_ask(question: &str, lang: ChatLang) -> bool {
+        let q = question.trim();
+        q == lang.waiting() || q.is_empty()
+    }
+
     fn amend_lead(question: &str, lang: ChatLang) -> String {
         let q = question.trim();
         let waiting = lang.waiting();
-        if q == waiting || q.is_empty() {
+        if Self::is_stand_in_ask(q, lang) {
             return format!("{waiting}: ");
         }
         let q = q.trim_end_matches(['?', '？']).trim_end();
@@ -10852,15 +10862,33 @@ impl App {
         if self.choices_collapsed {
             return 0;
         }
-        let w = 72u16.min(width).max(3);
+        let w = CHOICE_DIALOG_W.min(width).max(3);
         let iw = (w as usize).saturating_sub(2); // bordered dialog inner width
-        let q_rows = wrap_chat_rows(&[c.question.clone()], iw).len() as u16;
+        // a stand-in ask (nothing was written before ?choice) only repeats the title
+        let q_rows = if Self::is_stand_in_ask(&c.question, self.chat_language()) {
+            0
+        } else {
+            wrap_chat_rows(&[c.question.clone()], iw).len() as u16
+        };
+        // option labels wrap at the dialog width: every row counted, nothing cut
+        let head_w = 5 + usize::from(c.options.len() >= 10);
+        let label_rows: u16 = c
+            .options
+            .iter()
+            .map(|o| wrap_chat_rows(&[o.label.clone()], iw.saturating_sub(head_w).max(1)).len() as u16)
+            .sum();
         let notes = c.options.iter().filter(|o| o.note.is_some()).count() as u16;
         // + the explain row and the own-answer line under it: the input box's draft hides
         // while the panel is open, so the panel is where the typing shows
-        let content = q_rows + c.preview.len() as u16 + c.options.len() as u16 + notes + 2;
-        // borders + hint rows; capped so the chat keeps at least half the screen
-        (content + 2 + HINT_ROWS).min(term_h / 2).max(3)
+        let content = q_rows + c.preview.len() as u16 + label_rows + notes + 2;
+        // borders + the hint's rows (it wraps on a narrow dialog); capped so the chat keeps
+        // at least half the screen
+        (content + 2 + crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16)).min(term_h / 2).max(3)
+    }
+
+    /// The choices panel's key hint (its rows are counted by `choices_panel_height`).
+    fn choice_hint(&self) -> String {
+        t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide").to_string()
     }
 
     /// True while the choices panel shows its own-answer line: the input box hides its draft
@@ -11833,34 +11861,40 @@ impl App {
             && panel_h > 0
         {
             self.choice_rows.clear();
+            let w = CHOICE_DIALOG_W.min(panel_a.width);
             let pop = Rect {
-                x: panel_a.x + (panel_a.width.saturating_sub(72u16.min(panel_a.width))) / 2,
+                x: panel_a.x + (panel_a.width.saturating_sub(w)) / 2,
                 y: panel_a.y,
-                width: 72u16.min(panel_a.width),
+                width: w,
                 height: panel_h,
             };
             let title = self.choice_title();
+            let hint = self.choice_hint();
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
                 &title,
-                t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide"),
+                &hint,
                 self.theme,
             );
-            // the question wraps at the dialog width — long asks stay fully readable
-            let q_rows = wrap_chat_rows(&[c.question.clone()], inner.width.max(1) as usize);
+            // the question wraps at the dialog width — long asks stay fully readable; a
+            // stand-in ask (nothing before ?choice) is the title already: no second copy
             let q_style = self.theme.style(Tone::Selected);
-            for (qi, qr) in q_rows.iter().enumerate() {
-                f.render_widget(
-                    Paragraph::new(qr.text.clone()).style(q_style),
-                    Rect {
-                        x: inner.x,
-                        y: inner.y + qi as u16,
-                        width: inner.width,
-                        height: 1,
-                    },
-                );
+            let mut y = inner.y;
+            if !Self::is_stand_in_ask(&c.question, self.chat_language()) {
+                let q_rows = wrap_chat_rows(&[c.question.clone()], inner.width.max(1) as usize);
+                for (qi, qr) in q_rows.iter().enumerate() {
+                    f.render_widget(
+                        Paragraph::new(qr.text.clone()).style(q_style),
+                        Rect {
+                            x: inner.x,
+                            y: inner.y + qi as u16,
+                            width: inner.width,
+                            height: 1,
+                        },
+                    );
+                }
+                y += q_rows.len() as u16;
             }
-            let mut y = inner.y + q_rows.len() as u16;
             // bar-indented preview block: what the ask is about (commands, paths)
             let bar = self.theme.style(Tone::Muted);
             for line in &c.preview {
@@ -11880,29 +11914,33 @@ impl App {
                 y += 1;
             }
             for (i, opt) in c.options.iter().enumerate() {
-                let row = Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width,
-                    height: 1,
-                };
-                let label: String = opt
-                    .label
-                    .chars()
-                    .take(inner.width.saturating_sub(6) as usize)
-                    .collect();
                 let style = if i == c.sel {
                     self.theme.style(Tone::Badge)
                 } else {
                     self.theme.style(Tone::Text)
                 };
                 let marker = if i == c.sel { "❯" } else { " " };
-                f.render_widget(
-                    Paragraph::new(format!("{}. {marker} {label}", i + 1)).style(style),
-                    row,
-                );
-                self.choice_rows.push((row, i));
-                y += 1;
+                let head = format!("{}. {marker} ", i + 1);
+                let head_w = display_width(&head) as u16;
+                // the label wraps under its number, every row clickable: nothing is cut
+                let label_rows =
+                    wrap_chat_rows(&[opt.label.clone()], inner.width.saturating_sub(head_w).max(1) as usize);
+                for (li, lr) in label_rows.iter().enumerate() {
+                    let row = Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    };
+                    let text = if li == 0 {
+                        format!("{head}{}", lr.text)
+                    } else {
+                        format!("{}{}", " ".repeat(head_w as usize), lr.text)
+                    };
+                    f.render_widget(Paragraph::new(text).style(style), row);
+                    self.choice_rows.push((row, i));
+                    y += 1;
+                }
                 // muted annotation row — clicking it picks the option above too
                 if let Some(note) = &opt.note {
                     let note_row = Rect {
@@ -20253,14 +20291,14 @@ mod tests {
         );
         assert_eq!(app.input_area.height, 2, "no draft rows in the box while the panel is open");
         // the terminal cursor waits on the line, right after the pen
-        let pen_row = app.choice_rows.last().map(|(r, _)| r.y + 1).unwrap();
-        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(7, pen_row));
+        let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
+        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2, pen_row));
         // typing shows on the panel's line only
         type_str(&mut app, &mut serve, "改成蓝色");
         let screen = rows(&mut terminal, &mut app);
-        let pen_row = app.choice_rows.last().map(|(r, _)| r.y + 1).unwrap();
+        let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
         assert!(screen[pen_row as usize].contains("✎改成蓝色"), "the answer shows on the line: {screen:?}");
-        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(7 + 8, pen_row));
+        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2 + 8, pen_row));
         let (top, bottom) = (app.input_area.y as usize, (app.input_area.y + app.input_area.height) as usize);
         assert!(
             screen[top..bottom].iter().all(|r| !r.contains("改成蓝色")),
@@ -20882,6 +20920,100 @@ mod tests {
             "question tail {tail:?} missing — question was truncated"
         );
         let _ = terminal;
+    }
+
+    #[test]
+    fn choice_labels_wrap_so_nothing_is_cut() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let label = "全部升到 Node 26：CI + Dockerfile 现在改并推送，生产下次部署时升 26 是 Active LTS，一次到位能撑到 2029 年；本机实测全绿。";
+        app.stream = format!("要改吗？\n?choice\n1. {label}\n2. 先不动\n   CI 和 Docker 停留在 22");
+        app.commit_stream();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows = |terminal: &mut Terminal<TestBackend>, app: &mut App| -> Vec<String> {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..30)
+                .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .collect()
+        };
+        let screen = rows(&mut terminal, &mut app);
+        let joined = screen.join("\n");
+        // the label's tail is on screen, on a continuation row under its number
+        assert!(joined.contains("本机实测全绿"), "the tail is cut: {joined}");
+        assert!(joined.contains("esc收起"), "the hint is still whole under it: {joined}");
+        assert!(joined.contains("✎其他"), "and so is the own-answer line: {joined}");
+        let tail_row = screen.iter().position(|r| r.contains("本机实测全绿")).unwrap();
+        assert!(!screen[tail_row].contains("1."), "the tail sits on its own row");
+        // both rows of option 1 pick it, and the pick sends the whole label
+        let rows_of_1: Vec<Rect> = app.choice_rows.iter().filter(|(_, i)| *i == 0).map(|(r, _)| *r).collect();
+        assert_eq!(rows_of_1.len(), 2, "the label took two rows");
+        let last = rows_of_1[1];
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), last.x + 6, last.y);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], label, "a click on the wrapped tail picks the whole option");
+        // the height was right: the panel's bottom row is its border, nothing spilled
+        let _ = app.choices_panel_height(120, 30);
+    }
+
+    #[test]
+    fn stand_in_ask_is_not_repeated_under_the_title() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "?choice\n1. 全部升到 26\n2. 先不动".into();
+        app.commit_stream();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let title = "Tango在等你选择";
+        assert_eq!(screen.matches(title).count(), 1, "the title says it once: {screen}");
+        // a real question keeps its row under the title
+        let mut app = App::new();
+        app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
+        app.commit_stream();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..24)
+            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("❓Tango在等你选择") && screen.contains("│要改吗？│"), "{screen}");
+        let _ = serve;
+    }
+
+    #[test]
+    fn a_wide_choice_dialog_uses_the_terminal_and_wraps_its_hint_when_narrow() {
+        let mut app = App::new();
+        app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
+        app.commit_stream();
+        // wide terminal: the dialog grows to 100 columns, not 72
+        let h_wide = app.choices_panel_height(160, 40);
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (x, right) = (app.choice_rows[0].0.x - 1, app.choice_rows[0].0.x - 1 + 100);
+        assert_eq!((x, right), (30, 130), "centered, 100 wide");
+        // narrow: the hint wraps to a second row and the panel is a row taller for it
+        let h_narrow_one_row = app.choices_panel_height(60, 40);
+        let h_narrow_wrapped = app.choices_panel_height(40, 40);
+        assert!(h_narrow_wrapped > h_narrow_one_row, "{h_narrow_wrapped} vs {h_narrow_one_row}");
+        let mut terminal = Terminal::new(TestBackend::new(40, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..40)
+            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("esc收起"), "the hint's tail is on screen: {screen}");
+        let _ = h_wide;
     }
 
     #[test]

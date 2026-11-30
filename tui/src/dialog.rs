@@ -52,8 +52,8 @@ impl DialogPalette {
     }
 }
 
-/// Rows a dialog's hint takes inside the frame: a blank separator row, then the hint.
-/// Size a dialog `HINT_ROWS` taller than its content plus borders.
+/// Rows a dialog's hint takes inside the frame when it fits one row: a blank separator
+/// row, then the hint. A hint that wraps needs `hint_block_rows` instead.
 pub const HINT_ROWS: u16 = 2;
 
 /// A clickable key in a dialog's bottom hint: where it is drawn and the key it presses.
@@ -89,16 +89,49 @@ pub fn render_dialog_buttons(
     if inner.width == 0 || inner.height == 0 {
         return (inner, Vec::new());
     }
-    // the hint is the last row inside the frame, a blank row above it; the bottom border
-    // stays a plain line. Too short for that, the hint takes the last inner row alone.
-    let reserved = HINT_ROWS.min(inner.height);
-    let row = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    // the hint is the last rows inside the frame, a blank row above them; the bottom border
+    // stays a plain line. A hint wider than the frame breaks between its ` · ` segments and
+    // takes a row more — nothing is cut. Too short for all that, the hint takes the bottom
+    // inner rows alone, from its first row.
+    let rows = hint_rows(hint, inner.width) as u16;
+    let reserved = (1 + rows).min(inner.height);
+    let block = Rect::new(inner.x, inner.y + inner.height - reserved, inner.width, reserved);
     inner.height -= reserved;
     let plain = Style::new().fg(palette.hint).bg(palette.surface);
     let key_style = Style::new().fg(palette.title_fg).bg(palette.title_bg);
-    let (spans, buttons) = hint_layout(hint, row, plain, key_style);
-    f.render_widget(Paragraph::new(Line::from(spans)), row);
+    let blank = u16::from(block.height > rows);
+    let hint_area = Rect::new(block.x, block.y + blank, block.width, block.height - blank);
+    let (lines, buttons) = hint_layout(hint, hint_area, plain, key_style);
+    for (i, spans) in lines.into_iter().enumerate() {
+        f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(hint_area.x, hint_area.y + i as u16, hint_area.width, 1));
+    }
     (inner, buttons)
+}
+
+/// The hint's segments with the columns their ` · ` separator takes (0 before the first).
+fn hint_segments(hint: &str) -> Vec<(u16, &str)> {
+    segments(hint).into_iter().enumerate().map(|(i, seg)| (if i > 0 { 3 } else { 0 }, seg)).collect()
+}
+
+/// Rows a hint needs at `width` columns: its ` · ` segments never split, one that does not
+/// fit starts the next row.
+pub fn hint_rows(hint: &str, width: u16) -> usize {
+    let (mut rows, mut x) = (1usize, 0u16);
+    for (sep, seg) in hint_segments(hint) {
+        let need = 1 + sep + UnicodeWidthStr::width(seg) as u16;
+        if x + need > width && x > 0 {
+            rows += 1;
+            x = 0;
+        }
+        x += need;
+    }
+    rows
+}
+
+/// Rows a dialog's hint takes inside the frame at that inner width: a blank row, then the
+/// hint's rows (`HINT_ROWS` is this for a hint that fits one row).
+pub fn hint_block_rows(hint: &str, inner_width: u16) -> u16 {
+    1 + hint_rows(hint, inner_width) as u16
 }
 
 /// Draws a dialog box with no hint row — the title, rounded borders, the themed surface —
@@ -194,18 +227,21 @@ fn segments(hint: &str) -> Vec<&str> {
     out
 }
 
-/// Lay the hint out on `row`: spans to draw plus a button per key alternative.
-/// Segments are split on ` · `; each segment's first word is its key token.
+/// Lay the hint out over the rows of `area`: spans per row plus a button per key
+/// alternative. Segments are split on ` · `; each segment's first word is its key token; a
+/// segment never splits — one that does not fit starts the next row, and rows the area
+/// does not have are not laid out (a dialog too short for its hint keeps its first rows).
 fn hint_layout(
     hint: &str,
-    row: Rect,
+    area: Rect,
     plain: Style,
     key_style: Style,
-) -> (Vec<Span<'static>>, Vec<HintButton>) {
-    let mut spans = vec![Span::styled(" ", plain)];
+) -> (Vec<Vec<Span<'static>>>, Vec<HintButton>) {
+    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
     let mut buttons = Vec::new();
-    let mut x = row.x + 1;
-    let end = row.x + row.width;
+    let end = area.x + area.width;
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let (mut x, mut y) = (area.x, area.y);
     let push = |spans: &mut Vec<Span<'static>>, text: String, style: Style, x: &mut u16| {
         let w = UnicodeWidthStr::width(text.as_str()) as u16;
         spans.push(Span::styled(text, style));
@@ -213,8 +249,23 @@ fn hint_layout(
         *x = x.saturating_add(w);
         (at, w)
     };
-    for (i, seg) in segments(hint).into_iter().enumerate() {
-        if i > 0 {
+    for (i, (sep, seg)) in hint_segments(hint).into_iter().enumerate() {
+        let need = 1 + sep + UnicodeWidthStr::width(seg) as u16;
+        // a segment that does not fit starts a new row (the first stays: nothing precedes it)
+        if x + need > end && x > area.x {
+            spans.push(Span::styled(" ", plain));
+            lines.push(std::mem::take(&mut spans));
+            y += 1;
+            x = area.x;
+            if y >= area.bottom() {
+                return (lines, buttons);
+            }
+        }
+        if x == area.x {
+            spans.push(Span::styled(" ", plain));
+            x += 1;
+        }
+        if sep > 0 {
             push(&mut spans, " · ".into(), plain, &mut x);
         }
         let (head, rest) = match seg.split_once(' ') {
@@ -241,16 +292,18 @@ fn hint_layout(
                 };
                 if at < end {
                     let width = (w + label_w).min(end - at);
-                    buttons.push((Rect::new(at, row.y, width, 1), *k));
+                    buttons.push((Rect::new(at, y, width, 1), *k));
                 }
             }
         }
         if let Some(r) = rest {
             push(&mut spans, format!(" {r}"), plain, &mut x);
         }
+        let _ = i;
     }
     spans.push(Span::styled(" ", plain));
-    (spans, buttons)
+    lines.push(spans);
+    (lines, buttons)
 }
 
 /// A modal dialog's backdrop: everything outside `keep` goes to the scrim color, its text to
@@ -313,12 +366,14 @@ mod tests {
     fn hint_keys_become_buttons() {
         let row = Rect::new(10, 5, 120, 1);
         let s = Style::new();
-        let (spans, buttons) = hint_layout(
+        let (lines, buttons) = hint_layout(
             "↑↓/滚轮 滚动 · y 允许 · tab/enter 选择 · 输入 过滤 · ctrl+e 用 nvim 打开 · esc 关闭",
             row,
             s,
             s,
         );
+        assert_eq!(lines.len(), 1, "fits one row at 120 columns");
+        let spans = &lines[0];
         let text: String = spans.iter().map(|sp| sp.content.as_ref()).collect();
         assert_eq!(
             text,
@@ -345,6 +400,32 @@ mod tests {
         assert_eq!((y_rect.x, y_rect.width), (col("y 允许"), 6), "允许 is two wide chars");
         assert_eq!(buttons[6].0.x, col("esc 关闭"));
         assert!(buttons.iter().all(|(r, _)| r.y == 5));
+    }
+
+    #[test]
+    fn a_wide_hint_breaks_between_segments_instead_of_being_cut() {
+        let s = Style::new();
+        let hint = "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide";
+        assert_eq!(hint_rows(hint, 98), 1, "the choices dialog's hint fits a wide frame");
+        assert_eq!(hint_rows(hint, 70), 2, "on a narrow frame it takes two rows");
+        assert_eq!(hint_block_rows(hint, 70), 3, "plus the blank row above it");
+        let area = Rect::new(10, 5, 70, 2);
+        let (lines, buttons) = hint_layout(hint, area, s, s);
+        assert_eq!(lines.len(), 2);
+        let row = |i: usize| lines[i].iter().map(|sp| sp.content.as_ref()).collect::<String>();
+        assert!(row(0).contains("enter confirm") && !row(0).contains("esc"), "{:?}", row(0));
+        assert!(row(1).contains("esc hide"), "the tail is on the second row: {:?}", row(1));
+        // the keys of the second row are buttons on that row
+        let esc = buttons.iter().find(|(_, k)| k.code == KeyCode::Esc).unwrap();
+        assert_eq!(esc.0.y, 6);
+        // every row's width fits the area
+        for line in &lines {
+            let w: usize = line.iter().map(|sp| UnicodeWidthStr::width(sp.content.as_ref())).sum();
+            assert!(w <= 70, "row {w} columns wide");
+        }
+        // a frame one row short keeps the hint's first row only
+        let (lines, _) = hint_layout(hint, Rect::new(10, 5, 70, 1), s, s);
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]
