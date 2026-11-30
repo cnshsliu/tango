@@ -921,8 +921,7 @@ Pasting an **image** works like the CLI agents: terminals drop a clipboard image
 paste its path (e.g. `/var/folders/…/orca-paste-….png`); tango recognizes a single-line paste naming an
 existing `.png/.jpg/.jpeg/.gif/.webp` file and turns it into a compact `[图片 #N]` chip instead of the
 long path. The chip is atomic (Backspace/Delete removes it whole), survives Alt+S draft stashing, and
-is **mouse-clickable** — clicking it in the input box, or double-clicking it in the chat transcript,
-  opens the image in the system viewer (macOS `open` / Linux `xdg-open`). On submit the image rides the next prompt as a
+is **mouse-clickable** — double-clicking it, in the input box or in the chat transcript, opens the image in the system viewer (macOS `open` / Linux `xdg-open`). On submit the image rides the next prompt as a
 base64 upload (`images` field → `ImageBlock` → vendor `image_url`/`image` content), with the chip text
 `[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-supplemented
 prompts carry their images too. Resumed history replays images as double-clickable `[图片 <path>]` chips.

@@ -6830,7 +6830,7 @@ impl App {
         self.next_paste += 1;
         self.cursor = end;
         self.push(
-            tr!("▣ 已附加图片 #{id} · 单击输入框里的 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · click [Image #{id}] in the input to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 双击 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click [Image #{id}] to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -6855,7 +6855,7 @@ impl App {
         });
         self.next_paste += 1;
         self.push(
-            tr!("▣ 已附加图片 #{id} · 单击输入框里的 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · click [Image #{id}] in the input to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 双击 [图片 #{id}] 查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click [Image #{id}] to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -7435,12 +7435,20 @@ impl App {
                                 self.open_command_palette();
                                 return false;
                             }
-                            // a click on an input-box image chip opens the image
+                            // a double-click on an input-box image chip opens the image, like a
+                            // chip in the chat; the first click is an ordinary press
                             self.input_sel = None;
                             if self.input_area.contains(pos) {
                                 if let Some(path) = self.input_image_at(m.row, m.column) {
-                                    self.open_image(&path);
-                                    return false;
+                                    let double = self.input_last_click.is_some_and(|(t, r, _)| {
+                                        r == m.row && t.elapsed().as_millis() < 400
+                                    });
+                                    if double {
+                                        self.input_last_click = None;
+                                        self.input_dragging = false;
+                                        self.open_image(&path);
+                                        return false;
+                                    }
                                 }
                                 // the rule row is decoration; text rows start a selection
                                 if m.row > self.input_area.y {
@@ -23405,7 +23413,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_input_chip_opens_the_image() {
+    fn double_clicking_the_input_chip_opens_the_image() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -23415,21 +23423,20 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         // chip sits on the first input text row; click inside the label
         let row = app.input_area.y + 1;
-        app.handle(
-            Event::Mouse(crossterm::event::MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: 2,
-                row,
-                modifiers: KeyModifiers::NONE,
-            }),
-            &mut serve,
-        );
-        assert!(
-            app.lines
-                .iter()
-                .any(|l| l.text.contains(&format!("打开图片 {img}"))),
-            "click opened the image"
-        );
+        let click = |app: &mut App, serve: &mut Serve| {
+            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+                app.handle(
+                    Event::Mouse(crossterm::event::MouseEvent { kind, column: 2, row, modifiers: KeyModifiers::NONE }),
+                    serve,
+                );
+            }
+        };
+        let opened = |app: &App| app.lines.iter().any(|l| l.text.contains(&format!("打开图片 {img}")));
+        click(&mut app, &mut serve);
+        assert!(!opened(&app), "one click does not open it");
+        click(&mut app, &mut serve);
+        assert!(opened(&app), "a double-click opens the image, like a chat chip");
+        assert_eq!(app.input_sel.map(|(a, b)| b - a).unwrap_or(0), 0, "and selects nothing");
         let _ = std::fs::remove_file(&img);
     }
 
