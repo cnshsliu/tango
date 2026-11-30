@@ -1139,7 +1139,8 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       }
       case 'stop_task': {
         try {
-          const t = await stopTask(String(cmd.id ?? ''), cwd);
+          // "task" names the task; "id" is the request's own (an older client sent it there instead)
+          const t = await stopTask(String(cmd.task ?? cmd.id ?? ''), cwd);
           reply(cmd, true, { task: { id: t.id, status: t.status } });
         } catch (e: any) {
           reply(cmd, false, undefined, String(e?.message ?? e));
@@ -1670,8 +1671,12 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       }
       case 'session_rename': {
         try {
-          const other = await SessionStore.open(sessionsDir(), await resolveSessionId(String(cmd.session ?? '')));
-          await other.rename(String(cmd.name ?? '').trim());
+          const name = String(cmd.name ?? '').trim();
+          const id = await resolveSessionId(String(cmd.session ?? ''));
+          // the live session renames through the open store: mid-turn, a second handle on the
+          // file a turn is writing is the one thing to avoid
+          if (id === store.id) await store.rename(name);
+          else await (await SessionStore.open(sessionsDir(), id)).rename(name);
           reply(cmd, true, {});
         } catch (e: any) {
           reply(cmd, false, { error: String(e?.message ?? e) });
@@ -2222,6 +2227,30 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
   };
   // bumped on interrupt: queued prompts captured under an older generation never run
   let interruptGen = 0;
+  // the immediate lane (see the dispatch below): every command that does not touch the
+  // running context. Keep in step with README "Serve protocol" and the TUI's WAITS_FOR_TURN.
+  const IMMEDIATE = new Set([
+    // mode flips, status reads, the timeline
+    'set_mode', 'set_plan', 'set_effort', 'status', 'timeline', 'context', 'queue', 'goal', 'loop',
+    // models and agents
+    'models', 'set_model', 'agents_show', 'agents_set',
+    // settings: all plain config writes
+    'set_language', 'set_theme', 'set_mouse', 'set_bubble', 'set_animations', 'set_ascii', 'set_clipboard',
+    'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask',
+    // config and trust
+    'config_show', 'trust_status', 'set_trust', 'permissions_list', 'permissions_add', 'permissions_remove', 'import',
+    // directories
+    'cd', 'pwd', 'cwds', 'add_dir',
+    // background work and worktrees: their own sessions, never this turn
+    'bg', 'subtask', 'tasks', 'stop_task',
+    'worktree_create', 'worktree_list', 'worktree_merge', 'worktree_remove',
+    // reads of other sessions and of the disk
+    'sessions', 'session_preview', 'session_resolve', 'session_rename', 'find', 'transcript', 'export', 'rename',
+    'handoff_list', 'handoff_cancel', 'send', 'diff', 'snapshot', 'history', 'version',
+    // usage, diagnostics, memory, skills, presets, MCP, plugins
+    'usage', 'stats', 'insights', 'doctor', 'debug_zip', 'init', 'memory', 'remember', 'skills',
+    'preset_save', 'preset_list', 'preset_get', 'mcp_list', 'mcp_add', 'plugins_list'
+  ]);
   const rl = createInterface({ input: process.stdin });
   rl.on('line', (line) => {
     line = line.trim();
@@ -2318,11 +2347,15 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       }
       return;
     }
-    // mode flips and status reads are instant state ops: they must land mid-turn
-    // (e.g. "always allow" from a permission dialog), so they skip the prompt queue too
+    // Everything that does not touch the running context is an instant state op and must land
+    // mid-turn ("always allow" from a permission dialog, /model, /theme, /diff, a session
+    // listing, a background task). What waits in the prompt queue is the short list that asks
+    // the model about the context or splices into it: compact, btw and recap (agent.ask shares
+    // the turn's abort controller), review and security_review, save_skill (a draft of this
+    // session), handoff and takeover (which refuse mid-turn anyway) — and prompts themselves.
     const guarded = (p: Promise<unknown>) =>
       void p.catch((e) => out({ type: 'error', message: String(e?.message ?? e) }));
-    if (['set_mode', 'status', 'timeline', 'context', 'queue', 'usage', 'stats', 'insights', 'preset_save', 'preset_list', 'preset_get', 'permissions_list', 'permissions_add', 'permissions_remove', 'mcp_add', 'import', 'cd', 'pwd', 'cwds', 'add_dir', 'config_show', 'init', 'doctor', 'debug_zip', 'set_plan', 'set_effort', 'memory', 'remember', 'skills', 'goal', 'loop', 'worktree_create', 'worktree_list', 'worktree_remove', 'worktree_merge', 'tasks', 'agents_show', 'agents_set', 'mcp_list', 'plugins_list', 'send'].includes(cmd.cmd)) {
+    if (IMMEDIATE.has(String(cmd.cmd))) {
       guarded(handle(cmd));
       void checkSubtasks(); // immediate lane only: never between a prompt line and its turn start
       return;

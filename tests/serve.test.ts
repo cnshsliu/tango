@@ -70,7 +70,24 @@ async function startServe(home: string, cwd: string, port: number, extraEnv: Rec
     throw new Error(`no "${what}" frame`);
   };
   const send = (cmd: object) => child.stdin.write(JSON.stringify(cmd) + '\n');
-  return { child, send, next, until };
+  // true when no frame arrives within ms; a frame that does come is kept for the next next(),
+  // and the waiter is withdrawn on timeout so nothing is lost either way
+  const quiet = (ms: number) =>
+    new Promise<boolean>((resolve) => {
+      if (frames.length) return resolve(false);
+      let waiter: ((f: any) => void) | undefined;
+      const timer = setTimeout(() => {
+        if (waiter) waiters.splice(waiters.indexOf(waiter), 1);
+        resolve(true);
+      }, ms);
+      waiter = (f: any) => {
+        clearTimeout(timer);
+        frames.push(f);
+        resolve(false);
+      };
+      waiters.push(waiter);
+    });
+  return { child, send, next, until, quiet };
 }
 
 test('serve: hello, status, prompt with a permission denial, session persistence', async () => {
@@ -361,6 +378,91 @@ test('serve: set_mode lands mid-turn while a permission dialog is open ("always 
     }, 'prompt result');
     assert.equal(seen.filter((t) => t === 'permission_request').length, 0);
     assert.equal(seen.filter((t) => t === 'tool_result').length, 2);
+  } finally {
+    s.child.kill();
+    mock.server.close();
+  }
+});
+
+test('serve: settings, model switches, reads and background work land mid-turn; compact, btw and review wait for it', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  await writeFile(
+    join(home, 'models.json'),
+    JSON.stringify([
+      { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY' }
+    ])
+  );
+  // a clean git repo, so /diff and /review have something to look at without a model call
+  const git = (args: string[]) => spawnSync('git', args, { cwd: work, encoding: 'utf8' });
+  git(['init', '-q']); git(['config', 'user.email', 't@t']); git(['config', 'user.name', 't']);
+  const rm = (id: string, f: string) =>
+    SSE({ choices: [{ delta: { tool_calls: [{ index: 0, id, function: { name: 'bash', arguments: JSON.stringify({ command: `rm -f ${f}` }) } }] }, finish_reason: 'tool_calls' }] }) + 'data: [DONE]\n\n';
+  let call = 0;
+  mock.setScript(() => {
+    call++;
+    if (call === 1) return rm('c1', 'a.txt');
+    if (call === 2) return rm('c2', 'b.txt');
+    return SSE({ choices: [{ delta: { content: 'done' }, finish_reason: 'stop' }] }) + 'data: [DONE]\n\n';
+  });
+
+  const s = await startServe(home, work, 0);
+  try {
+    await s.next(); // hello
+    s.send({ id: 1, cmd: 'prompt', text: '删两个文件' });
+    await s.until((f) => f.type === 'permission_request', 'permission_request');
+    // the turn is in flight behind the open dialog: state ops and reads answer before it does
+    const immediate = [
+      { id: 10, cmd: 'models' },
+      { id: 11, cmd: 'set_model', modelId: 'mock/mock' },
+      { id: 12, cmd: 'set_theme', theme: 'dark' },
+      { id: 13, cmd: 'set_autocompact', value: 50 },
+      { id: 14, cmd: 'trust_status' },
+      { id: 15, cmd: 'diff' },
+      { id: 16, cmd: 'sessions' },
+      { id: 17, cmd: 'snapshot', action: 'size', arg: '' },
+      { id: 18, cmd: 'handoff_list' },
+      { id: 19, cmd: 'stop_task', task: 'no-such-task' }
+    ];
+    for (const c of immediate) s.send(c);
+    // they answer in whatever order they finish: collect until every one has
+    const got = new Map<number, any>();
+    await s.until((f) => {
+      if (f.type === 'result' && immediate.some((c) => c.id === f.id)) got.set(f.id, f);
+      return got.size === immediate.length;
+    }, 'every immediate result');
+    for (const c of immediate) {
+      const r = got.get(c.id);
+      if (c.cmd !== 'stop_task') assert.equal(r.ok, true, `${c.cmd}: ${JSON.stringify(r)}`);
+      else assert.equal(r.ok, false, 'the task id rides under "task"; the request id comes back');
+    }
+    // what touches the context waits for the turn: the dialog is still open, so nothing comes back
+    for (const c of [
+      { id: 20, cmd: 'compact' },
+      { id: 21, cmd: 'btw', text: 'why?' },
+      { id: 22, cmd: 'review' }
+    ])
+      s.send(c);
+    assert.equal(await s.quiet(800), true, 'compact/btw/review must not run while the turn does');
+    // the dialog is answered, the turn runs out — and only then do the three run, in order
+    s.send({ cmd: 'permission', request: 1, allow: true });
+    await s.until((f) => {
+      if (f.type === 'permission_request') {
+        s.send({ cmd: 'permission', request: f.request, allow: true });
+        return false;
+      }
+      return f.type === 'result' && f.id === 1;
+    }, 'prompt result');
+    const order: number[] = [];
+    for (const id of [20, 21, 22]) {
+      const r = await s.until((f) => {
+        if (f.type === 'result' && [20, 21, 22].includes(f.id)) order.push(f.id);
+        return f.type === 'result' && f.id === id;
+      }, `result ${id} after the turn`);
+      assert.equal(r.ok, true, `${r.id}: ${JSON.stringify(r)}`);
+    }
+    assert.deepEqual(order, [20, 21, 22], 'the order they were sent');
   } finally {
     s.child.kill();
     mock.server.close();

@@ -485,7 +485,9 @@ or `/trust no` changes it and restarts the session's backend.
 ## Slash-command reference
 
 Arguments in `<angle brackets>` are required, `[square brackets]` optional. Commands work
-while a turn is running unless noted. `/help` prints a short list inside the TUI.
+while a turn is running unless noted: the ones marked *waits for the turn* need the running turn
+over — typed during one, they answer `⏳ … 等当前回合结束后执行` at once and run, in the order typed,
+when it ends. `/help` prints a short list inside the TUI.
 
 ### Sessions and navigation
 
@@ -499,15 +501,15 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | `/editlast` (Alt+E) | Interrupt the running turn, roll the conversation **and code** back to before your last prompt, and load that prompt verbatim into the input box for editing. Two presses: the first arms (rollback touches code), the second executes; Esc cancels |
 | `/find [text]` | Search all sessions, including abandoned turns, and jump to a hit |
 | `/send [session] [消息]` | Send a short message to another session's user: it shows in that session's chat (within ~2s when idle, or on its next open) and joins the model's context from its next prompt. Bare: pick the session, then type the message. Reply with `/send <from>` (the sender id is in the notice). No auto-reply — a message never starts a turn by itself | 
-| `/handoff [session] [note]` | Send a brief of this session's work to another session. Bare: pick one |
+| `/handoff [session] [note]` | Send a brief of this session's work to another session. Bare: pick one. *Waits for the turn* |
 | `/handoff list` | Show queued briefs with their queue ids. Briefs not merged within 7 days expire |
 | `/handoff cancel <queue id>` | Withdraw a queued brief |
-| `/takeover [session] [note]` | Pull a brief of another session's work into this one |
+| `/takeover [session] [note]` | Pull a brief of another session's work into this one. *Waits for the turn* |
 | `/export [md\|html]` | Write the full transcript to `~/.tango/exports/` |
 | `/transcript` | View the raw transcript, including abandoned futures |
 | `/history` | List the prompts you typed in this conversation, one per line, oldest at the top and the newest selected, in the popup where slash completion appears. ↑↓ (wheel, click) picks one, Enter scrolls the chat to that prompt and closes the list, Esc closes without moving. The 🕘 at the left end of the status bar opens it too (`H` in ASCII mode) |
 | `/copy [N]` | Copy the last (or Nth-last) assistant reply to the clipboard. A copy is confirmed by a toast in the chat's top-right corner that goes away after 2 seconds; it never adds a chat line |
-| `/recap` | One-line summary of the conversation. Not saved to the session |
+| `/recap` | One-line summary of the conversation. Not saved to the session. *Waits for the turn* |
 | `/restart` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn. A session you have not said anything in yet is not reopened — it no longer exists once serve closes — a new one opens instead, with the same model |
 | `/exit` (`/quit`) | Leave tango |
 
@@ -525,7 +527,7 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 
 | Command | What it does |
 | --- | --- |
-| `/model [id]` | Switch model and save it as the default. Bare: open the model picker (its filter is fuzzy too). Each row shows its reasoning level on the right (`200k · effort max`): `←`/`→` step it on the highlighted row, Enter switches to the model and that level together (grok's way). The level is remembered per model until Tango exits; the input box's info row shows it (`glm-5.4 zhipu-plan · effort max`) clicking the model name in the input box's info row opens the same picker, the current model selected (click it again to close; click a row to pick). The id matches fuzzily, case-insensitive: `glm54` → `zhipu-plan/glm-5.4`; with several words each must match (`zp glm5.4`); several matches list the candidates instead of guessing. `-m` on the command line uses the same matching |
+| `/model [id]` | Switch model and save it as the default — during a turn too, at once: the running turn's next request goes to the new model. Bare: open the model picker (its filter is fuzzy too). Each row shows its reasoning level on the right (`200k · effort max`): `←`/`→` step it on the highlighted row, Enter switches to the model and that level together (grok's way). The level is remembered per model until Tango exits; the input box's info row shows it (`glm-5.4 zhipu-plan · effort max`) clicking the model name in the input box's info row opens the same picker, the current model selected (click it again to close; click a row to pick). The id matches fuzzily, case-insensitive: `glm54` → `zhipu-plan/glm-5.4`; with several words each must match (`zp glm5.4`); several matches list the candidates instead of guessing. `-m` on the command line uses the same matching |
 | `/agents [role model]` | Show or set role models: `driver`, `subagent` (`/bg`, `/subagent`, `task` sub-agents), `longContext` (`/bg --long`), `plan` (plan mode thinks with it, then switches back); also lists the `task` sub-agents |
 | `/mode [confirm\|ask\|auto\|readonly]` | Show or set the permission mode. Bare: a picker with all modes (clicking the mode label in the input box's info row opens it too, the current mode selected; click it again to close, or click the model name to swap to the model picker); switching to auto asks for the risk acknowledgement first |
 | `/auto` | Short for `/mode auto` (完全放行): opens the same risk acknowledgement. Its checkbox row and `启用` button are clickable |
@@ -555,12 +557,12 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 
 | Command | What it does |
 | --- | --- |
-| `/review [paths]` | Code review of the working-tree diff |
-| `/security-review` | Security review of the working-tree diff |
-| `/commit-push` | Ask the model to commit this piece of work and push the current branch. The commit message follows the repository's existing commits (language and style). `git push` still goes through the permission dialog in ask mode |
+| `/review [paths]` | Code review of the working-tree diff. *Waits for the turn* |
+| `/security-review` | Security review of the working-tree diff. *Waits for the turn* |
+| `/commit-push` | Ask the model to commit this piece of work and push the current branch. During a turn it queues like a prompt. The commit message follows the repository's existing commits (language and style). `git push` still goes through the permission dialog in ask mode |
 | `/commit-pr` | The same commit, then a pull request opened with `gh pr create`; the URL comes back in the reply. On the default branch it creates a feature branch first |
 | `/diff [--staged] [paths]` | Read-only view of the working-tree (or staged) patch |
-| `/btw <question>` | Ask about the current context without tools. The answer isn't saved |
+| `/btw <question>` | Ask about the current context without tools. The answer isn't saved. *Waits for the turn* |
 | `/todo [内容]` | `/todo 买菜` adds a note and opens the list on it. The list holds your notes and the model's pending choices (❓) and suggestions, and you act on them one by one: click a row's buttons, or ↑↓/`j` `k`/1-9 to pick a row, Enter to act on it (完成 ticks a note or unticks it, 展开 a choice, 执行 a suggestion, 答复 a question), `d` to drop it, Esc/`q` to close. Notes come first, open ones before ticked ones, and are saved per directory in `~/.tango/todos.json` |
 
 ### Context, memory and skills
@@ -568,13 +570,13 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | Command | What it does |
 | --- | --- |
 | `/context` | Token breakdown of the next request: system prompt, skills, tool schemas, history |
-| `/compact` | Summarize older history to free up context |
+| `/compact` | Summarize older history to free up context. *Waits for the turn* |
 | `/autocompact [N%\|0.N\|off]` | Show or set the auto-compaction threshold (default 75%, saved) |
 | `/remember <text>` | Add a line to the global memory `~/.tango/AGENTS.md`, used by every session |
 | `/memory` | View the global memory. Ctrl+E edits it |
 | `/init [--force]` | Create a project `AGENTS.md` scaffold (`--force` appends to an existing one) |
 | `/skills` | List global and project skills (`~/.tango/skills`, `.tango/skills`, `.agents/skills`) |
-| `/skill [title]` (`/save-as-skill`) | Turn this session into a skill draft in `~/.tango/skill-drafts/` |
+| `/skill [title]` (`/save-as-skill`) | Turn this session into a skill draft in `~/.tango/skill-drafts/`. *Waits for the turn* (`/skill finish` too) |
 | `/skill finish <file>` | Install an edited draft as a project skill |
 | `/preset save <name>` | Save the current input as a reusable prompt template |
 | `/preset [name]` | Fill the input with a saved template (bare: open the picker). Doesn't send |

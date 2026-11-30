@@ -600,7 +600,7 @@ encodings; or change session files that already exist.
   missing macism are left untouched.
 
 - **Prompt queue** (while a turn runs): Enter enqueues locally (sent in order when the turn
-  ends); the queue shows as a **Queued** panel fixed above the input (grok's queue), one line per
+  ends; so do `/commit-push` and `/commit-pr`); the queue shows as a **Queued** panel fixed above the input (grok's queue), one line per
   prompt with a `↳ Steer` button each — Steer hands that prompt to the running turn at its next
   step instead of waiting for the turn to end (with no turn running it goes out at once), and the
   title row collapses the list to one line; `/queue` opens a clickable dialog (per-item [并入当前]/[删], footer [全部并入]/[清空]);
@@ -760,8 +760,11 @@ snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs)
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
 (flattened transcript with paired tool calls/results, latest 300 items by default), `save_skill`,
-`compact`, `status`. Prompts run one at a time; `interrupt`, `permission`, `set_mode` and `status`
-skip that queue so they land mid-turn. A client switches sessions by respawning the child with
+`compact`, `status`. Prompts run one at a time. Every other command lands mid-turn unless it touches
+the running context: `compact`, `btw`, `recap`, `review`, `security_review`, `save_skill`, `handoff` and
+`takeover` wait in that queue for the running turn to end (the TUI names them and sends them when it
+does); time travel and forking (`rewind`/`undo`/`redo`, `fork`/`branch`) answer at once with a refusal
+instead. A client switches sessions by respawning the child with
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
@@ -788,7 +791,7 @@ has used that still exist; the TUI opens a picker, and `/cd` or a typed `/路径
 decision yet; answer with `set_trust`).
 
 The remaining commands, grouped. Fields in parentheses are the command's inputs; `→` names the
-reply data. Most of these also skip the prompt queue.
+reply data. All of these skip the prompt queue except `review` and `security_review`, which wait for the running turn.
 
 | group | commands |
 | --- | --- |
@@ -797,7 +800,7 @@ reply data. Most of these also skip the prompt queue.
 | permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | version | `version` (→ `version`, `protocol`, `commit` + `dirty` for a git checkout else null, `node`, `platform`, `root`, `model`) |
 | directories | `cd` (`dir` → `cwd`, `branch`; `~` expands), `pwd` (→ `cwd`), `cwds` (→ `dirs`, directories used before that still exist), `add_dir` (`dir` → `extraDirs`, `path`) |
-| background work | `bg` (`prompt`, `name`, `long`), `subtask` (`prompt`, `name`; runs in its own worktree), `tasks` (→ `tasks`), `stop_task` (task `id`) |
+| background work | `bg` (`prompt`, `name`, `long`), `subtask` (`prompt`, `name`; runs in its own worktree), `tasks` (→ `tasks`), `stop_task` (`task`; an older client's `id` is read too) |
 | worktrees | `worktree_create` (`name`, `base`), `worktree_list`, `worktree_merge` (`name`), `worktree_remove` (`name`, `force`) |
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
@@ -882,7 +885,7 @@ wordmark as the first line of the chat, pinned to the top with blank rows under 
 holds both the logo and the first exchange; it scrolls away as the chat grows. It is display-only (not
 in the session file, transcript or exports), cannot be selected or clicked, and is skipped on terminals
 under 20 rows or 30 columns.
-A custom `/statusline` template can still place `{work}` in the status bar. A prompt that starts with an existing file or directory path is sent as `文件：<path>` (or `目录：`) plus the rest of the text, or a request to read it when nothing follows; known slash commands still win. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style) and `@file` inlining (contents ride along in the
+A custom `/statusline` template can still place `{work}` in the status bar. A prompt that starts with an existing file or directory path is sent as `文件：<path>` (or `目录：`) plus the rest of the text, or a request to read it when nothing follows; known slash commands still win. Slash commands run while a turn runs too: settings and reads (`/model`, `/mode`, `/theme`, `/diff`, `/resume`, `/bg`, …) land at once — a model switch applies from the running turn's next request — while the few that need the turn over (`/compact`, `/btw`, `/recap`, `/review`, `/skill`, `/handoff`, `/takeover`) say so with a `⏳ … 等当前回合结束后执行` line and go out, in the order typed, when it ends; `/commit-push` and `/commit-pr` queue like a prompt. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style) and `@file` inlining (contents ride along in the
 prompt, 6KB cap), fences render as indented gray blocks, and long pasted prompts collapse to a
 short summary (over 600 chars or 8 lines). Ctrl+O opens the latest full prompt/tool output in an
 independent scrollable viewer; double-clicking a specific summary/tool line opens that item. That viewer

@@ -905,6 +905,31 @@ fn slash_pairs() -> Vec<(&'static str, &'static str)> {
     SLASH.iter().map(|(c, zh, en)| (*c, t(zh, en))).collect()
 }
 
+/// Slash commands serve keeps for after the running turn (they ask the model about the context,
+/// or splice into it). Keep in step with serve's IMMEDIATE set (README "Serve protocol"): a
+/// command that is not served mid-turn and not listed here waits in silence, which is the bug
+/// this list exists to prevent.
+const WAITS_FOR_TURN: &[&str] = &[
+    "/compact",
+    "/btw",
+    "/recap",
+    "/review",
+    "/security-review",
+    "/skill",
+    "/save-as-skill",
+    "/handoff",
+    "/takeover",
+];
+
+/// Whether this typed command has to wait for the running turn: `rest` is the typed argument.
+fn waits_for_turn(head: &str, rest: &str) -> bool {
+    if !WAITS_FOR_TURN.contains(&head) {
+        return false;
+    }
+    // /handoff list and /handoff cancel only read or trim the brief queue: those go out at once
+    !(head == "/handoff" && matches!(rest.split_whitespace().next(), Some("list" | "cancel")))
+}
+
 /// "922M", "1.1G" — bytes at the precision a size line needs (fmtBytes in git-snapshot.ts).
 fn fmt_bytes(n: u64) -> String {
     if n < 1024 {
@@ -2351,6 +2376,9 @@ pub struct App {
     current_prompt: Option<String>,
     /// prompts entered while a turn runs: sent locally in order when it finishes
     local_queue: Vec<QueuedPrompt>,
+    /// slash commands serve runs only once the running turn is over (WAITS_FOR_TURN), typed
+    /// while it ran: sent in the order typed when it ends
+    deferred: Vec<String>,
     /// /queue dialog open (clickable per-item actions)
     queue_dialog: bool,
     /// keyboard-selected row in the /queue dialog
@@ -2590,6 +2618,7 @@ impl App {
             chat_last_click: None,
             current_prompt: None,
             local_queue: Vec::new(),
+            deferred: Vec::new(),
             queue_dialog: false,
             queue_sel: 0,
             todo_sel: 0,
@@ -2777,6 +2806,8 @@ impl App {
         self.images.clear();
         self.next_image = 1;
         self.busy = false;
+        self.turn_started = None; // the old session's timer must not read as a running turn
+        self.deferred.clear(); // kept slash commands belonged to the session left behind
         self.cost = 0.0;
         self.context_tokens = 0;
         self.context_window = 0;
@@ -5429,6 +5460,19 @@ impl App {
             Some((h, r)) => (h.to_lowercase(), r.trim()),
             None => (trimmed.to_lowercase(), ""),
         };
+        // serve runs these only once the running turn is over: while one runs, say so and keep
+        // the command — it goes out, in the order typed, when the turn ends
+        if self.busy && waits_for_turn(&head, &rest) {
+            self.push(
+                tr!(
+                    "⏳ {head} 等当前回合结束后执行" | "⏳ {head} runs once the current turn ends",
+                    head = head
+                ),
+                Tone::Muted,
+            );
+            self.deferred.push(trimmed.to_string());
+            return;
+        }
         match head.as_str() {
             "/exit" | "/quit" | ":q" => self.quit = true,
             "/restart" => {
@@ -5852,7 +5896,8 @@ impl App {
                     self.push(t("用法：/stop <任务id或名字>（/tasks 里看）", "usage: /stop <task id or name> (see /tasks)"), Tone::Muted);
                 } else {
                     let id =
-                        serve.command("stop_task", vec![("id", Value::String(rest.trim().into()))]);
+                        // the task id rides under "task": "id" is the request's own, which the reply carries back
+                        serve.command("stop_task", vec![("task", Value::String(rest.trim().into()))]);
                     self.pending.push((id, Pending::StopTask));
                 }
             }
@@ -5959,12 +6004,8 @@ impl App {
             }
             // preset prompts (grok's /commit-push, /commit-pr): the model runs git with its
             // usual tools, so the permission mode still gates `git push`
-            "/commit-push" => {
-                self.submit_text(serve, COMMIT_PUSH_PROMPT.to_string(), vec![]);
-            }
-            "/commit-pr" => {
-                self.submit_text(serve, COMMIT_PR_PROMPT.to_string(), vec![]);
-            }
+            "/commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT),
+            "/commit-pr" => self.commit_prompt(serve, COMMIT_PR_PROMPT),
             "/review" | "/security-review" => {
                 let cmd = if head == "/review" {
                     "review"
@@ -7686,6 +7727,58 @@ impl App {
         }
     }
 
+    /// /commit-push and /commit-pr go out as a prompt: during a turn they queue the way Enter
+    /// does, instead of a second prompt overwriting the running one's id
+    fn commit_prompt(&mut self, serve: &mut Serve, prompt: &str) {
+        if self.busy {
+            self.enqueue_prompt(prompt.to_string(), Vec::new());
+        } else {
+            self.submit_text(serve, prompt.to_string(), vec![]);
+        }
+    }
+
+    /// A prompt joins the local queue: sent in order when the running turn finishes
+    fn enqueue_prompt(&mut self, text: String, images: Vec<String>) {
+        let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
+        self.local_queue.push(QueuedPrompt { text, images });
+        self.push(
+            tr!(
+                "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
+                self.local_queue.len(),
+                head = head
+            ),
+            Tone::Muted,
+        );
+    }
+
+    /// Slash commands kept while a turn ran (WAITS_FOR_TURN) go out now, in the order typed;
+    /// one that starts a turn of its own (/review, /btw) makes the rest wait again — run_slash
+    /// puts them back on the list, and that turn's end calls this again
+    fn run_deferred(&mut self, serve: &mut Serve) {
+        for cmd in std::mem::take(&mut self.deferred) {
+            self.run_slash(&cmd, serve);
+        }
+    }
+
+    /// A turn (or side question) ended: slash commands kept while it ran go out first, in the
+    /// order typed, then the next queued prompt — unless one of those started a turn, which
+    /// ends the same way and drains the rest then
+    fn turn_over(&mut self, serve: &mut Serve) {
+        self.run_deferred(serve);
+        if self.busy {
+            return;
+        }
+        if let Some(next) = self.local_queue.first().cloned() {
+            self.local_queue.remove(0);
+            self.submit_text(serve, next.text, next.images);
+            // the last queued ask just went out: an open /queue dialog has nothing left
+            if self.local_queue.is_empty() {
+                self.queue_dialog = false;
+                self.queue_buttons.clear();
+            }
+        }
+    }
+
     fn submit_text(&mut self, serve: &mut Serve, text: String, images: Vec<String>) {
         self.turn_started = Some(std::time::Instant::now());
         self.turn_chars = 0;
@@ -8598,19 +8691,8 @@ impl App {
                 let (text, images) = self.take_submission();
                 let draft = self.take_history_draft();
                 self.clear_input();
-                self.local_queue.push(QueuedPrompt {
-                    text: text.clone(),
-                    images,
-                });
+                self.enqueue_prompt(text, images);
                 self.restore_draft(draft);
-                let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
-                self.push(
-                    tr!(
-                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
-                        self.local_queue.len()
-                    ),
-                    Tone::Muted,
-                );
             }
             KeyCode::Enter => {}
             KeyCode::Char(c) if !ctrl && (!self.vim || self.edit_mode == EditMode::Insert) => {
@@ -9260,16 +9342,8 @@ impl App {
                     self.last_kind = None;
                     self.last_retry = None;
                     self.current_prompt = None; // the pin retires with the turn
-                    // the local queue drains in order: the next ask goes out now
-                    if let Some(next) = self.local_queue.first().cloned() {
-                        self.local_queue.remove(0);
-                        self.submit_text(serve, next.text, next.images);
-                        // the last queued ask just went out: an open /queue dialog has nothing left
-                        if self.local_queue.is_empty() {
-                            self.queue_dialog = false;
-                            self.queue_buttons.clear();
-                        }
-                    }
+                    // kept slash commands, then the local queue: the next ask goes out now
+                    self.turn_over(serve);
                     // auto recap: the answer's whole first line, so a glance reconstructs
                     // what this long turn actually produced. Never cut: the chat wraps it,
                     // and a cut mid-sentence ("…同事如果现在就看这份文档，可") reads as a bug
@@ -9665,7 +9739,8 @@ impl App {
                         }
                         (Pending::Btw, true) => {
                             self.btw_id = None;
-                            self.busy = false;
+                            // a prompt queued behind the side question is still running
+                            self.busy = self.turn_started.is_some();
                             let title = self.btw_title.take().unwrap_or_else(|| "临时提问".into());
                             let text = d["text"].as_str().unwrap_or("");
                             if !text.is_empty() {
@@ -9679,6 +9754,8 @@ impl App {
                                     self.viewer = Some(Viewer::read_only(title, text));
                                 }
                             }
+                            // kept slash commands, then the next queued prompt
+                            self.turn_over(serve);
                         }
                         (Pending::Timeline, true) => {
                             let mut items: Vec<PickItem> = d["nodes"]
@@ -18764,9 +18841,19 @@ mod tests {
         app.run_slash("/review", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "review");
+        assert!(app.busy, "a review runs as a turn");
+        // a second review while the first runs waits for it, like any command that needs the
+        // turn over — it goes out when the review ends
         app.run_slash("/security-review", &mut serve);
+        assert_eq!(serve.sent.len(), 1);
+        assert_eq!(app.deferred, vec!["/security-review"]);
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {"done": true, "reviewed": false}}),
+            &mut serve,
+        );
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent2["cmd"], "security_review");
+        assert!(app.deferred.is_empty());
     }
 
     #[test]
@@ -18922,7 +19009,15 @@ mod tests {
         app.run_slash("/stop abc", &mut serve);
         let sent3: Value = serde_json::from_str(&serve.sent[2]).unwrap();
         assert_eq!(sent3["cmd"], "stop_task");
-        assert_eq!(sent3["id"], "abc");
+        assert_eq!(sent3["task"], "abc", "the task id has its own field");
+        assert!(sent3["id"].is_u64(), "the request id stays the request's: {}", sent3["id"]);
+        // and so the reply finds its request
+        app.frame(
+            json!({"type": "result", "id": sent3["id"], "ok": true, "data": {"task": {"id": "abc", "status": "stopped"}}}),
+            &mut serve,
+        );
+        assert!(app.pending.is_empty(), "the reply was matched");
+        assert!(app.lines.iter().any(|l| l.text.contains("后台任务已停止")), "and said so");
     }
 
     #[test]
@@ -21996,6 +22091,182 @@ mod tests {
             "queue survives"
         );
         assert!(app.lines.iter().any(|l| l.text.contains("排队保留 1 条")));
+    }
+
+    /// A turn runs: a model switch is a state op and goes out at once; the commands serve keeps
+    /// for after the turn are named and held, then sent in the order typed — one that starts a
+    /// turn of its own makes the rest wait for that turn
+    #[test]
+    fn held_slash_commands_wait_for_the_turn_and_run_when_it_ends() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.run_slash("/model glm-5.4", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "set_model", "mid-turn, not held");
+        assert_eq!(sent["modelId"], "glm-5.4");
+        // the reply lands while the turn still runs: the status bar shows the new model
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"model": "zhipu-plan/glm-5.4", "effort": "off", "efforts": []}}),
+            &mut serve,
+        );
+        assert!(app.busy);
+        assert_eq!(app.model, "zhipu-plan/glm-5.4");
+        app.run_slash("/handoff list", &mut serve);
+        assert_eq!(serve.sent.len(), 2, "/handoff list reads the brief queue: at once");
+
+        // the ones that need the turn over are said and kept, not sent
+        for cmd in ["/compact", "/btw why?", "/review src/", "/handoff abc123 next: add tests"] {
+            app.run_slash(cmd, &mut serve);
+        }
+        assert_eq!(serve.sent.len(), 2, "nothing held goes out while the turn runs");
+        assert_eq!(
+            app.deferred,
+            vec!["/compact", "/btw why?", "/review src/", "/handoff abc123 next: add tests"]
+        );
+        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /compact 等当前回合结束后执行")));
+        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /review 等当前回合结束后执行")));
+        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /handoff 等当前回合结束后执行")));
+
+        // the turn ends: /compact goes out, /btw opens its turn — /review and /handoff wait again
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+        let cmds = |serve: &Serve, from: usize| -> Vec<String> {
+            serve.sent[from..]
+                .iter()
+                .map(|s| serde_json::from_str::<Value>(s).unwrap()["cmd"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(cmds(&serve, 2), ["compact", "btw"]);
+        assert!(app.busy, "the side question runs as a turn");
+        assert_eq!(app.deferred, vec!["/review src/", "/handoff abc123 next: add tests"]);
+        let btw = serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
+        app.frame(json!({"type": "result", "id": btw, "ok": true, "data": {"text": "because"}}), &mut serve);
+        assert_eq!(cmds(&serve, 4), ["review"]);
+        assert!(app.busy, "/review runs as a turn");
+        assert_eq!(app.deferred, vec!["/handoff abc123 next: add tests"]);
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+        assert_eq!(cmds(&serve, 5), ["handoff"]);
+        assert!(app.deferred.is_empty());
+        assert!(!app.busy);
+    }
+
+    /// /commit-push during a turn is a prompt like any other: queued, not sent over the running one
+    #[test]
+    fn commit_push_while_a_turn_runs_queues_like_enter() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.run_slash("/commit-push", &mut serve);
+        assert!(serve.sent.is_empty(), "no second prompt over the running one");
+        assert_eq!(app.local_queue.len(), 1);
+        assert!(app.lines.iter().any(|l| l.text.contains("已排队 1")));
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], COMMIT_PUSH_PROMPT);
+        // idle: it goes out at once
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+        app.run_slash("/commit-pr", &mut serve);
+        assert_eq!(serve.sent.len(), 2);
+        assert!(app.local_queue.is_empty());
+    }
+
+    /// The serve commands sent from inside each `"/x" | "/y" =>` arm of run_slash, with the
+    /// arm's heads — a textual scan, so a helper that sends (send_transfer, cd_to) is not seen.
+    fn arm_commands() -> Vec<(Vec<String>, Vec<String>)> {
+        let src = include_str!("app.rs");
+        let body = src.split("    fn run_slash(").nth(1).unwrap();
+        let body = body.split("\n    fn ").next().unwrap();
+        let mut arms: Vec<(Vec<String>, String)> = Vec::new();
+        for line in body.lines() {
+            let t = line.trim();
+            if t.starts_with("\"/") && t.contains("=>") {
+                let heads = t
+                    .split("=>")
+                    .next()
+                    .unwrap()
+                    .split('|')
+                    .map(|h| h.trim().trim_matches('"').to_string())
+                    .filter(|h| h.starts_with('/'))
+                    .collect();
+                arms.push((heads, String::new()));
+            } else if let Some((_, text)) = arms.last_mut() {
+                text.push_str(t);
+                text.push('\n');
+            }
+        }
+        arms.into_iter()
+            .map(|(heads, text)| {
+                let mut cmds = Vec::new();
+                let mut rest = text.as_str();
+                while let Some(i) = rest.find("serve.command(") {
+                    rest = &rest[i + "serve.command(".len()..];
+                    // up to the call's closing paren: the name may sit on the next line
+                    let call = &rest[..rest.find(')').unwrap_or(rest.len())];
+                    if let Some(q) = call.find('"')
+                        && let Some(end) = call[q + 1..].find('"')
+                    {
+                        cmds.push(call[q + 1..q + 1 + end].to_string());
+                    }
+                }
+                (heads, cmds)
+            })
+            .collect()
+    }
+
+    /// A command serve keeps for after the running turn, sent by an arm that is not in
+    /// WAITS_FOR_TURN, is the silent-wait bug again: every such arm is named there
+    #[test]
+    fn every_command_serve_holds_mid_turn_is_named_in_waits_for_turn() {
+        let serve = include_str!("../../src/serve.ts");
+        let set = serve
+            .split("const IMMEDIATE = new Set([")
+            .nth(1)
+            .and_then(|s| s.split("]);").next())
+            .expect("serve.ts: the IMMEDIATE set");
+        let immediate: BTreeSet<&str> = set
+            .split(|c| c == ',' || c == '\n')
+            .map(str::trim)
+            .filter(|s| s.starts_with('\''))
+            .map(|s| s.trim_matches('\''))
+            .collect();
+        assert!(immediate.contains("set_model"), "parsed serve's immediate lane: {immediate:?}");
+        // dispatched on their own path before the immediate lane
+        let own = [
+            "supplement", "editlast", "shutdown", "interrupt", "permission", "prompt", "rewind", "undo", "redo",
+            "fork", "branch", "tree",
+        ];
+        let src = include_str!("app.rs");
+        let body = src.split("    fn run_slash(").nth(1).unwrap();
+        let body = body.split("\n    fn ").next().unwrap();
+        for h in WAITS_FOR_TURN {
+            assert!(body.contains(&format!("\"{h}\"")), "{h} is in WAITS_FOR_TURN but run_slash does not handle it");
+        }
+        for (heads, cmds) in arm_commands() {
+            let held: Vec<&String> = cmds
+                .iter()
+                .filter(|c| !immediate.contains(c.as_str()) && !own.contains(&c.as_str()))
+                .collect();
+            if held.is_empty() {
+                continue;
+            }
+            assert!(
+                heads.iter().any(|h| WAITS_FOR_TURN.contains(&h.as_str())),
+                "{heads:?} send {held:?}, which serve keeps for after the running turn — name the command in WAITS_FOR_TURN, or move it into serve's IMMEDIATE set"
+            );
+        }
     }
 
     #[test]
