@@ -242,7 +242,7 @@ fn asciify(s: &str) -> String {
             '❓' | '❔' => '?',
             '➕' => '+',
             '📂' | '📁' => '>',
-            '📋' => '#',
+            '📋' | '≡' => '#',
             '✅' | '✔' => 'v',
             '❌' => 'x',
             '⚠' => '!',
@@ -7743,7 +7743,7 @@ impl App {
         self.local_queue.push(QueuedPrompt { text, images });
         self.push(
             tr!(
-                "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
+                "≡ 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "≡ Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
                 self.local_queue.len(),
                 head = head
             ),
@@ -8267,7 +8267,7 @@ impl App {
                 let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
                 self.push(
                     tr!(
-                        "📋 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "📋 Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
+                        "≡ 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "≡ Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
                         self.local_queue.len()
                     ),
                     Tone::Muted,
@@ -16700,7 +16700,7 @@ mod tests {
 
     #[test]
     fn ascii_mode_plainifies_emoji() {
-        assert_eq!(asciify("❓ 选 · ➕ 并入 · 📋 排队 · 📂 目录 · 🎉✅"), "? 选 · + 并入 · # 排队 · > 目录 · *v");
+        assert_eq!(asciify("❓ 选 · ➕ 并入 · 📋 排队 · ≡ 排队 · 📂 目录 · 🎉✅"), "? 选 · + 并入 · # 排队 · # 排队 · > 目录 · *v");
         assert_eq!(asciify("中文 ⚙ ❯ ▍"), "中文 ⚙ ❯ ▍", "non-emoji symbols stay");
         let mut app = App::new();
         let mut serve = Serve::mock();
