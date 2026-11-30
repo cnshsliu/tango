@@ -11484,6 +11484,13 @@ impl App {
                 })
             })
             .collect();
+        // a run summary with nothing under it yet (the turn is still working on it) gets one
+        // empty row below, so it does not sit flush on the input; text after it replaces the gap
+        if lines.last().is_some_and(|l| l.fold == Some(FoldRow::Run)) {
+            let mut gap = self.header_rule_row();
+            gap.text = String::new();
+            lines.push(gap);
+        }
         // the wordmark leads the chat
         if let Some(text) = wordmark {
             lines.insert(
@@ -23603,7 +23610,12 @@ mod tests {
             app.turn_started = None;
             turn_ends(&mut app, &mut serve, 35);
             let shown = texts(&app);
-            assert_eq!(shown.len(), 5, "{shown:?}");
+            assert_eq!(shown.len(), 6, "{shown:?}");
+            assert_eq!(shown[5], "", "a run summary that ends the chat gets an empty row under it");
+            app.push("Done.", Tone::Text);
+            let after = texts(&app);
+            assert_eq!(after[after.len() - 2..], ["🔧 Used 1 tool, searched 1 time, and ran 1 command ✓".to_string(), "Done.".to_string()], "text after it takes the gap's place");
+            app.lines.pop();
             assert_eq!(shown[0], "❯ look up the dashboard");
             assert_eq!(shown[1], "Worked for 35s ⌄", "level 2: the turn's header");
             assert!(shown[2].chars().all(|c| c == '─') && shown[2].len() >= 10, "the rule: {}", shown[2]);
@@ -23652,7 +23664,7 @@ mod tests {
             let header = screen_row(&app, "Worked");
             app.chat_last_click = None;
             dblclick(&mut app, header, 2);
-            assert_eq!(texts(&app).len(), 4, "{:?}", texts(&app));
+            assert_eq!(texts(&app).len(), 5, "{:?}", texts(&app));
         });
     }
 
@@ -23707,7 +23719,7 @@ mod tests {
             app.key(alt('f'), &mut serve);
             assert_eq!(texts(&app), vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]);
             app.key(alt('f'), &mut serve);
-            assert_eq!(texts(&app).len(), 4);
+            assert_eq!(texts(&app).len(), 5);
             assert!(app.keys.matches(Action::FoldTurn, alt('f')) && app.keys.matches(Action::FoldRun, alt('g')));
         });
     }
@@ -23738,7 +23750,7 @@ mod tests {
             tool_done(&mut app, &mut serve, "i", "bash", json!({"command":"ls"}), true);
             turn_ends(&mut app, &mut serve, 35);
             let shown = texts(&app);
-            assert_eq!(shown.len(), 10, "{shown:?}");
+            assert_eq!(shown.len(), 11, "{shown:?}");
             assert_eq!(shown[7], "用时 35s ⌄", "{shown:?}");
             assert_eq!(shown[9], "🔧 使用 1 个工具，搜索 1 次，运行 1 条命令 ✓", "{shown:?}");
         });
