@@ -584,6 +584,7 @@ while a turn is running unless noted. `/help` prints a short list inside the TUI
 | Command | What it does |
 | --- | --- |
 | `/status` | Session info: id, model, mode, cache hit rate |
+| `/version` | Version details: tango core and TUI versions (warns when they differ), git commit of a source checkout, Node, platform, serve protocol, model, install paths |
 | `/cost` | This session's cost and message count |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |

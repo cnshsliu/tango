@@ -1354,6 +1354,14 @@ test('cd/pwd/add_dir/config_show: cwd moves live and extra dirs allow writes', a
     const pwd = await s.until((f: any) => f.type === 'result' && f.id === 200, 'pwd');
     assert.equal(pwd.data.cwd, work);
 
+    // /version: the running core's version and where it is installed
+    s.send({ id: 199, cmd: 'version' });
+    const ver = await s.until((f: any) => f.type === 'result' && f.id === 199, 'version');
+    assert.ok(ver.ok);
+    assert.equal(ver.data.version, JSON.parse(readFileSync(join(process.cwd(), 'package.json'), 'utf8')).version);
+    assert.equal(ver.data.platform, `${process.platform}-${process.arch}`);
+    assert.equal(ver.data.node, process.version);
+
     // cd into sub: writes inside sub now pass without asking
     s.send({ id: 201, cmd: 'cd', dir: sub });
     const cd = await s.until((f: any) => f.type === 'result' && f.id === 201, 'cd');

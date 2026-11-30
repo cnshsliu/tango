@@ -27,7 +27,8 @@ import { type Config, hasKey, keyProblem, loadConfig, loadModels, parseLanguage,
 import { loadImages } from './core/images.js';
 import { listDrafts, promoteDraft, saveDraft } from './core/skills.js';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { listCwds, rememberCwd } from './core/cwds.js';
 import { SessionStore, relativeTime, shortId } from './core/session.js';
 import { allSubAgents } from './core/tools/task.js';
@@ -1369,6 +1370,28 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         // the TUI footer shows `dir:branch`: report the branch of the new cwd ('' outside git)
         const branch = String(spawnSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: target, encoding: 'utf8' }).stdout ?? '').trim();
         reply(cmd, true, { cwd: target, branch });
+        return;
+      }
+      case 'version': {
+        // /version: what is running. The install root is this package (dist/..); its git commit is
+        // only there for a source checkout, release bundles have no .git
+        const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+        const git = (...a: string[]) => {
+          const r = spawnSync('git', ['-C', root, ...a], { encoding: 'utf8' });
+          return r.status === 0 ? String(r.stdout).trim() : '';
+        };
+        const commit = existsSync(join(root, '.git')) ? git('log', '-1', '--format=%h %cs') : '';
+        const dirty = commit ? git('status', '--porcelain', '--untracked-files=no') !== '' : false;
+        reply(cmd, true, {
+          version: VERSION,
+          protocol: PROTOCOL,
+          commit: commit || null,
+          dirty,
+          node: process.version,
+          platform: `${process.platform}-${process.arch}`,
+          root,
+          model: agent.model.id
+        });
         return;
       }
       case 'pwd': {

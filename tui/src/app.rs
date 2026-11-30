@@ -541,6 +541,7 @@ enum Pending {
     PermissionsRemove,
     ConfigShow,
     Pwd,
+    Version,
     Cd,
     AddDir,
     Init,
@@ -1042,6 +1043,31 @@ fn snapshot_text(d: &Value) -> String {
 
 /// Every slash command as /help and the completion list show it: (as typed, 中文说明, English
 /// description). The description is shown in the interface language.
+/// /version: the serve side's facts plus this binary's own version and path (they can differ:
+/// the TUI is a separate build, and a stale one shows up here)
+fn version_text(d: &Value) -> String {
+    let s = |k: &str| d[k].as_str().unwrap_or("?").to_string();
+    let mut out = format!("tango {}", s("version"));
+    let tui = env!("CARGO_PKG_VERSION");
+    out.push_str(&format!("\n  TUI       {tui}"));
+    if tui != s("version") {
+        out.push_str(&t("（与核心版本不一致，重编 tui 后 /restart）", " (differs from the core; rebuild tui, then /restart)"));
+    }
+    if let Some(c) = d["commit"].as_str() {
+        let dirty = if d["dirty"].as_bool() == Some(true) { t(" +未提交改动", " +uncommitted changes") } else { "" };
+        out.push_str(&format!("\n  commit    {c}{dirty}"));
+    }
+    out.push_str(&format!("\n  node      {}", s("node")));
+    out.push_str(&format!("\n  platform  {}", s("platform")));
+    out.push_str(&format!("\n  protocol  {}", d["protocol"].as_u64().map(|p| p.to_string()).unwrap_or("?".into())));
+    out.push_str(&format!("\n  model     {}", s("model")));
+    out.push_str(&format!("\n  core      {}", s("root")));
+    if let Ok(exe) = std::env::current_exe() {
+        out.push_str(&format!("\n  binary    {}", exe.display()));
+    }
+    out
+}
+
 const SLASH: &[(&str, &str, &str)] = &[
     (
         "/branch",
@@ -1341,6 +1367,7 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/save-as-skill", "同 /skill", "Same as /skill"),
     ("/skills", "列出全局/项目技能", "List global and project skills"),
     ("/status", "会话信息", "Session information"),
+    ("/version", "版本详情：tango/TUI/Node/平台/提交/安装位置", "Version details: tango, TUI, Node, platform, commit, install location"),
     (
         "/subagent <task>",
         "派子代理在独立 worktree 干活，完成后摘要写回本会话",
@@ -5714,6 +5741,10 @@ impl App {
             "/insights" => {
                 let id = serve.command("insights", vec![]);
                 self.pending.push((id, Pending::Insights));
+            }
+            "/version" => {
+                let id = serve.command("version", vec![]);
+                self.pending.push((id, Pending::Version));
             }
             "/pwd" => {
                 let id = serve.command("pwd", vec![]);
@@ -10275,6 +10306,9 @@ impl App {
                                     "{head}\n合并结果：\n{cfg}\n\n（全局 {path}；项目共享 .tango/config.json 随仓库提交，个人 .tango/config.local.json 不进 git）" | "{head}\nMerged result:\n{cfg}\n\n(global {path}; the shared project .tango/config.json is committed with the repo, the personal .tango/config.local.json stays out of git)"
                                 ),
                             ));
+                        }
+                        (Pending::Version, true) => {
+                            self.push(version_text(d), Tone::Muted);
                         }
                         (Pending::Pwd, true) => {
                             let cwd = d["cwd"].as_str().unwrap_or("?");
@@ -17954,6 +17988,19 @@ mod tests {
             json!({"type": "result", "id": sent3["id"], "ok": true, "data": {"cwd": "/w"}}),
             &mut serve,
         );
+        app.run_slash("/version", &mut serve);
+        let sentv: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sentv["cmd"], "version");
+        app.frame(
+            json!({"type": "result", "id": sentv["id"], "ok": true, "data": {"version": "0.0.1", "protocol": 1,
+                "commit": "abc1234 2026-11-30", "dirty": true, "node": "v22.0.0", "platform": "darwin-arm64",
+                "root": "/opt/tango", "model": "mock/mock"}}),
+            &mut serve,
+        );
+        let text = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("tango 0.0.1") && text.contains("abc1234") && text.contains("/opt/tango"), "{text}");
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "TUI version shown: {text}");
+        serve.sent.pop();
         app.run_slash("/cd sub", &mut serve);
         let sent4: Value = serde_json::from_str(&serve.sent[2]).unwrap();
         assert_eq!(sent4["cmd"], "cd");
