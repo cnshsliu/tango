@@ -5,7 +5,8 @@
 #
 # A push of a tag `vX.Y.Z` is the release decision: the same packages then become a GitHub
 # Release with SHA256SUMS, which is what install.sh downloads. Bump the version first (the
-# three places tests/release.test.ts keeps in sync), then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+# three places tests/release.test.ts keeps in sync), write docs/releases/vX.Y.Z.md, then
+# `git tag vX.Y.Z && git push origin vX.Y.Z`.
 #
 # Manual run (workflow_dispatch): checks and packages only, no release.
 name: ci
@@ -177,9 +178,20 @@ jobs:
           cd out
           sha256sum tango-*.tar.gz tango-*.zip > SHA256SUMS
           cat SHA256SUMS
+      # the notes ship with the tag: docs/releases/vX.Y.Z.md (zh + en). A tag without that file
+      # falls back to the one-line install hint; GitHub's generated commit list is never used.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: docs/releases
+          sparse-checkout-cone-mode: false
       - name: GitHub release
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" out/tango-*.tar.gz out/tango-*.zip out/SHA256SUMS \
-            --title "tango $version" --generate-notes \
-            --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh\` — or download the package for your platform below and unpack it (needs Node 20+)."
+          notes="docs/releases/${GITHUB_REF_NAME}.md"
+          assets=(out/tango-*.tar.gz out/tango-*.zip out/SHA256SUMS)
+          if [ -f "$notes" ]; then
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" --notes-file "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" \
+              --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh\` — or download the package for your platform below and unpack it (needs Node 20+)."
+          fi

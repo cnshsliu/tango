@@ -36,7 +36,7 @@ import { webSearchTool } from './core/tools/web-search.js';
 import { makeTaskTool, type SubAgentDef, type TaskDeps, type TaskInput } from './core/tools/task.js';
 import type { Message, ModelSpec } from './core/types.js';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.2.0';
 
 export function buildTools(): ToolRegistry {
   const tools = new ToolRegistry();
