@@ -3368,7 +3368,7 @@ test('serve: a key edited in [tango]/env reaches the running serve on the next p
     await writeFile(envFile, '# keys\n');
     const failed = await prompt(3);
     assert.equal(failed.type, 'error');
-    assert.match(String(failed.message), /environment variable TANGO_EDITED_KEY is not set \(export it, or add a TANGO_EDITED_KEY=… line to \S+\/env\)/);
+    assert.match(String(failed.message), /environment variable TANGO_EDITED_KEY is not set \(export it, or add a TANGO_EDITED_KEY=… line to \S+[\\/]env\)/);
     assert.ok(!String(failed.message).includes('sk-second'), 'the removed key is not used');
   } finally {
     s.child.kill();

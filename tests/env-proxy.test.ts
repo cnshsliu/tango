@@ -55,7 +55,7 @@ function runTango(program: string, env: Record<string, string | undefined>) {
   `.replace("'./src/core/env-proxy.ts'", JSON.stringify(new URL('../src/core/env-proxy.ts', import.meta.url).href)));
   const child = spawn(process.execPath, ['--import', 'tsx', file], {
     cwd: ROOT,
-    env: { ...process.env, ...NO_PROXY_VARS, ...env }
+    env: { ...process.env, ...NO_PROXY_VARS, TANGO_PRESETS: 'off', ...env }
   }) as ChildProcessWithoutNullStreams;
   let out = '';
   let err = '';
@@ -152,7 +152,7 @@ test("end to end: a model request goes through http(s)_proxy (and no_proxy still
   const tango = (proxyEnv: Record<string, string | undefined>) => {
     const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', '-m', 'mock/mock', '--cwd', work, 'say ok'], {
       cwd: ROOT,
-      env: { ...process.env, ...NO_PROXY_VARS, TANGO_HOME: home, ...proxyEnv }
+      env: { ...process.env, ...NO_PROXY_VARS, TANGO_PRESETS: 'off', TANGO_HOME: home, ...proxyEnv } // presets off: the only tunnel is the model's
     });
     let out = '';
     let err = '';

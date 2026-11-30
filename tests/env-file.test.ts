@@ -57,7 +57,7 @@ test('env file: an edited key is seen by the next lookup in the same process; a 
     assert.notEqual(envFileStamp(), before, 'a write changes the stamp');
     assert.equal(resolveApiKey(spec), 'sk-new-1111111111111111111', 'no restart, no cache to reset');
     await writeFile(file, `# the line is gone\n${NAME}_X=sk-other-2222222222222222\n`);
-    assert.throws(() => resolveApiKey(spec), /environment variable TANGO_ENV_FILE_TEST_KEY is not set \(export it, or add a TANGO_ENV_FILE_TEST_KEY=… line to \S+\/env\)/);
+    assert.throws(() => resolveApiKey(spec), /environment variable TANGO_ENV_FILE_TEST_KEY is not set \(export it, or add a TANGO_ENV_FILE_TEST_KEY=… line to \S+[\\/]env\)/);
   }));
 
 test('env file: no file is empty, not an error; the first line with a name wins', async () =>
@@ -78,7 +78,9 @@ test('childEnv: children get the file’s current values, the user’s environme
     assert.equal(env.OTHER_TOKEN, 'sk-file-4444444444444444', 'not exported: the file’s');
     assert.equal(env.TANGO_ENV_FROM_FILE, 'OTHER_TOKEN');
     assert.equal(env.TANGO_PROJECT_DIR, '/p');
-    assert.equal(env.PATH, process.env.PATH, 'the rest of the environment is passed on');
+    // Windows keeps PATH as `Path`: the copy is a plain object (case-sensitive), the child is not
+    const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
+    assert.equal(env[pathKey], process.env.PATH, 'the rest of the environment is passed on');
   }));
 
 test('child tango: a key a parent tango passed down is the file’s, so the file is asked again and a stale copy never wins', async () =>
