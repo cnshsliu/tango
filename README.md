@@ -552,7 +552,8 @@ encodings; or change session files that already exist.
   `Worked for 35s ⌄` line with a rule under it — `Working 12s` while the turn runs; a turn restored
   from an old session has no length to show and gets no line. The tool calls of the turn fold into one
   summary line, `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` (`⌄` once open; `✗` when a call
-  in the run failed), counting the other tools, the web searches and the bash commands; the thinking
+  in the run failed), counting the other tools, the web searches and the bash commands (a summary that is
+  the chat's last line gets an empty row under it until text follows); the thinking
   between those calls folds with them, the call still running and the thinking after the last call keep
   their rows, and a lone call stays a row. Double-click the `Worked for` line (Alt+F) and the whole reply
   folds to that one line, `Worked for 35s ›`; double-click the summary (Alt+G, the newest run) and the
