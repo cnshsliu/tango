@@ -791,7 +791,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
           if (images?.length && agent.model.vision !== true) {
             out({
               type: 'notice',
-              text: `🖼 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型`
+              text: `▣ 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型`
             });
           }
           const msg = await agent.prompt(text, (ev) => {

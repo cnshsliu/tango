@@ -243,6 +243,7 @@ fn asciify(s: &str) -> String {
             '➕' => '+',
             '📂' | '📁' => '>',
             '📋' | '≡' => '#',
+            '🖼' | '▣' => '@',
             '✅' | '✔' => 'v',
             '❌' => 'x',
             '⚠' => '!',
@@ -3913,7 +3914,7 @@ impl App {
     /// chip; clicking it is the deliberate "let me see it" gesture.
     fn open_image(&mut self, path: &str) {
         if cfg!(test) {
-            self.push(tr!("🖼 打开图片 {path}" | "🖼 Opening image {path}"), Tone::Muted);
+            self.push(tr!("▣ 打开图片 {path}" | "▣ Opening image {path}"), Tone::Muted);
             return;
         }
         #[cfg(target_os = "macos")]
@@ -3927,7 +3928,7 @@ impl App {
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_) => self.push(tr!("🖼 已用系统查看器打开图片：{path}" | "🖼 Opened the image in the system viewer: {path}"), Tone::Muted),
+            Ok(_) => self.push(tr!("▣ 已用系统查看器打开图片：{path}" | "▣ Opened the image in the system viewer: {path}"), Tone::Muted),
             Err(e) => self.push(tr!("无法打开图片 {path}：{e}" | "Cannot open image {path}: {e}"), Tone::Error),
         }
     }
@@ -6829,7 +6830,7 @@ impl App {
         self.next_paste += 1;
         self.cursor = end;
         self.push(
-            tr!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "🖼 Image #{id} attached · double-click to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -6854,7 +6855,7 @@ impl App {
         });
         self.next_paste += 1;
         self.push(
-            tr!("🖼 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "🖼 Image #{id} attached · double-click to view · goes with the next message"),
+            tr!("▣ 已附加图片 #{id} · 双击查看 · 随下一条消息发送" | "▣ Image #{id} attached · double-click to view · goes with the next message"),
             Tone::Muted,
         );
     }
@@ -16707,7 +16708,7 @@ mod tests {
 
     #[test]
     fn ascii_mode_plainifies_emoji() {
-        assert_eq!(asciify("❓ 选 · ➕ 并入 · 📋 排队 · ≡ 排队 · 📂 目录 · 🎉✅"), "? 选 · + 并入 · # 排队 · # 排队 · > 目录 · *v");
+        assert_eq!(asciify("❓ 选 · ➕ 并入 · 📋 排队 · ≡ 排队 · ▣ 图片 · 📂 目录 · 🎉✅"), "? 选 · + 并入 · # 排队 · # 排队 · @ 图片 · > 目录 · *v");
         assert_eq!(asciify("中文 ⚙ ❯ ▍"), "中文 ⚙ ❯ ▍", "non-emoji symbols stay");
         let mut app = App::new();
         let mut serve = Serve::mock();

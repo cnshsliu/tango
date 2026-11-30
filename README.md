@@ -542,7 +542,7 @@ encodings; or change session files that already exist.
   collapsed block only, later ones end in just `…（还有 N 字 · 共 M 行）`. A double-click on the block expands / collapses it
   in place; Ctrl+T's transcript always has the full text.
 - **ASCII mode** (`/ascii`, config `ascii`): 🤖 becomes `*` and emoji in chat, the ❓ panel,
-  `/todo` and the status bar become ASCII (`❓`→`?`, `➕`→`+`, `≡`→`#`, `📂`→`>`, other emoji →`*`),
+  `/todo` and the status bar become ASCII (`❓`→`?`, `➕`→`+`, `≡`→`#`, `▣`→`@`, `📂`→`>`, other emoji →`*`),
   for terminals that show tofu boxes or misalign emoji.
 - **Thinking bar**: committed reasoning (robot-headed blocks) carries a `┃` gutter on its left;
   while the turn runs, the newest thinking block's bar color scrolls down (a dim→bright
@@ -1265,7 +1265,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `mouse` | mouse capture; `false` keeps native selection (default `true`) | `/mouse` |
 | `animations` | busy-rule, thinking and splash motion (default `true`) | `/animations` |
 | `clipboard` | copy path: `auto` (OSC 52 over SSH, else native command, then OSC 52), `osc52` or `native` (default `auto`) | `/clipboard` |
-| `ascii` | draw emoji (❓ ➕ ≡ 📂 💡 …) and the thinking robot as ASCII (`?` `+` `#` `>` `*`) for terminals without an emoji font (default `false`) | `/ascii` |
+| `ascii` | draw emoji (❓ ➕ ≡ ▣ 📂 💡 …) and the thinking robot as ASCII (`?` `+` `#` `@` `>` `*`) for terminals without an emoji font (default `false`) | `/ascii` |
 | `bubble` | user messages as right-aligned bubbles (default `true`) or full width | `/bubble` |
 | `editor` | `default` or `vim` input editing | `/vim` |
 | `keys` | remap TUI actions, e.g. `{ "expandTools": "ctrl+u" }` (see "TUI") | edit |
