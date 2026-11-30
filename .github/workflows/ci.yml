@@ -168,6 +168,13 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      # the notes ship with the tag: docs/releases/vX.Y.Z.md (zh + en). A tag without that file
+      # falls back to the one-line install hint; GitHub's generated commit list is never used.
+      # The checkout comes first: it cleans the workspace, which would take the packages with it.
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: docs/releases
+          sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@v8
         with:
           path: out
@@ -178,12 +185,6 @@ jobs:
           cd out
           sha256sum tango-*.tar.gz tango-*.zip > SHA256SUMS
           cat SHA256SUMS
-      # the notes ship with the tag: docs/releases/vX.Y.Z.md (zh + en). A tag without that file
-      # falls back to the one-line install hint; GitHub's generated commit list is never used.
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: docs/releases
-          sparse-checkout-cone-mode: false
       - name: GitHub release
         run: |
           version="${GITHUB_REF_NAME#v}"
