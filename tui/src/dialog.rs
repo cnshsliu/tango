@@ -101,6 +101,28 @@ pub fn render_dialog_buttons(
     (inner, buttons)
 }
 
+/// Draws a dialog box with no hint row — the title, rounded borders, the themed surface —
+/// and returns the whole inner rectangle for content (the Queued panel above the input).
+pub fn render_dialog_plain(f: &mut Frame, area: Rect, title: &str, theme: Theme) -> Rect {
+    let palette = DialogPalette::for_theme(theme);
+    let surface = Style::new().bg(palette.surface);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(palette.border).bg(palette.surface))
+        .style(surface)
+        .title(Span::styled(
+            format!(" {title} "),
+            Style::new()
+                .fg(palette.title_fg)
+                .bg(palette.title_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let inner = block.inner(area);
+    f.render_widget(Clear, area);
+    f.render_widget(block, area);
+    inner
+}
+
 /// One hint key token → the key it stands for; None when it isn't a key (`输入`, `滚轮`).
 pub fn parse_key(token: &str) -> Option<KeyEvent> {
     let (mods, name) = match token.split_once('+') {

@@ -93,7 +93,10 @@ turn runs, that bar's color scrolls down the newest thinking block (in 256 color
 terminals without 24-bit color; once idle, or with `/animations off`, it is a flat dim bar).
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
-are sent in order when the turn ends. `/queue` shows them, and its `[并入当前]` button merges
+are sent in order when the turn ends. They show in a **Queued** panel right above the input box,
+one line each with a `↳ Steer` button: click Steer and that prompt joins the running turn at its
+next step instead of waiting for the turn to end (when nothing runs, it is sent at once). Click the
+panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button merges
 one into the running turn. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
 picks a row, Enter merges it, `d` deletes it, `a` merges all, `c` clears, Esc closes. Once the
 queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the text joins the

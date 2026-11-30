@@ -2306,6 +2306,12 @@ pub struct App {
     ime_restore: Option<String>,
     /// clickable button rects, rebuilt every draw
     queue_buttons: Vec<(Rect, QueueAction)>,
+    /// the Queued panel fixed above the input (grok's queue): its title row is the
+    /// collapse toggle, each prompt row carries a Steer button — rects rebuilt every draw
+    queue_area: Rect,
+    queue_header_area: Rect,
+    queue_steer_buttons: Vec<(Rect, usize)>,
+    queue_collapsed: bool,
     /// the model's pending ?choice — an option panel above the input box
     choices: Option<Choices>,
     /// Esc collapses the panel; the todo entry (and badge) keep it findable
@@ -2574,6 +2580,10 @@ impl App {
             queue_auto_append: false,
             ime_restore: None,
             queue_buttons: Vec::new(),
+            queue_area: Rect::default(),
+            queue_header_area: Rect::default(),
+            queue_steer_buttons: Vec::new(),
+            queue_collapsed: false,
             plan_mode: false,
             goal_text: None,
             pending: Vec::new(),
@@ -3753,6 +3763,32 @@ impl App {
             serve.command("supplement", prompt_extras(q.text, q.images));
         }
         self.push(tr!("➕ 已把 {n} 条排队全部并入当前回合" | "➕ Added all {n} queued prompts to the current turn"), Tone::Success);
+    }
+
+    /// grok's Steer on a queued prompt: the running turn takes the words at its next step
+    /// instead of waiting for the turn to end; with no turn running they go out now, as Enter
+    /// would have sent them (steering wakes the session either way).
+    fn steer_queued(&mut self, serve: &mut Serve, idx: usize) {
+        if self.busy {
+            self.queue_supplement_one(serve, idx);
+            return;
+        }
+        if let Some(q) = self.local_queue.get(idx).cloned() {
+            self.local_queue.remove(idx);
+            self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
+            self.submit_text(serve, q.text, q.images);
+        }
+    }
+
+    /// Height of the Queued panel as a layout row: 0 with nothing queued; its title row
+    /// alone when collapsed; otherwise one row per prompt, six at most (the title then
+    /// counts them). Never more than a third of the screen.
+    fn queue_panel_height(&self, term_h: u16) -> u16 {
+        if self.local_queue.is_empty() {
+            return 0;
+        }
+        let rows = if self.queue_collapsed { 0 } else { self.local_queue.len().min(6) as u16 };
+        (rows + 2).min(term_h / 3).max(3)
     }
 
     /// Open an image in the system viewer (macOS Preview / xdg-open). The TUI shows a
@@ -6967,6 +7003,27 @@ impl App {
                     self.queue_dialog = false;
                     self.queue_buttons.clear();
                     return false;
+                }
+                // the Queued panel above the input: Steer hands that prompt to the running
+                // turn at once; the title row collapses/expands the list
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind
+                    && !self.local_queue.is_empty()
+                {
+                    let pos = Position::new(m.column, m.row);
+                    if let Some((_, idx)) = self
+                        .queue_steer_buttons
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
+                    {
+                        self.steer_queued(serve, idx);
+                        return false;
+                    }
+                    if self.queue_header_area.contains(pos) {
+                        self.queue_collapsed = !self.queue_collapsed;
+                        return false;
+                    }
                 }
                 // the prompt menu's clickable rows
                 if self.prompt_menu.is_some()
@@ -11033,20 +11090,25 @@ impl App {
         // jump-to-bottom pill: its own row above the input, never over the chat or the
         // status bar; the chat shrinks by one so nothing gets covered
         let jump_h = u16::from(self.scroll_back > 0);
+        // the Queued panel sits right above the input, under the choices panel; the chat
+        // gives up the rows (grok's queue)
+        let queue_h = self.queue_panel_height(area.height);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
         let footer_h = u16::from(area.height >= 24);
         let chat_h = self
             .chat_height(area, input_h)
-            .saturating_sub(panel_h as usize + jump_h as usize + footer_h as usize);
-        let [chat_a, jump_a, panel_a, input_a, footer_a, status_a] = Layout::vertical([
+            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + footer_h as usize);
+        let [chat_a, jump_a, panel_a, queue_a, input_a, footer_a, status_a] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(jump_h),
             Constraint::Length(panel_h),
+            Constraint::Length(queue_h),
             Constraint::Length(input_h),
             Constraint::Length(footer_h),
             Constraint::Length(1),
         ])
         .areas(area);
+        self.queue_area = queue_a;
         self.footer_mode_area = Rect::default();
         self.footer_palette_area = Rect::default();
         if footer_h > 0 {
@@ -11897,12 +11959,68 @@ impl App {
             self.draw_own_answer(f, arow);
         }
 
-        // completion popup, glued above the input rule
+        // the Queued panel: a fixed row right above the input, one line per queued prompt
+        // and a Steer button each (grok's queue). Steer hands the prompt to the running turn
+        // at its next step instead of waiting for the turn to end; the title collapses it.
+        self.queue_steer_buttons.clear();
+        self.queue_header_area = Rect::default();
+        if queue_h > 0 && !self.local_queue.is_empty() {
+            let n = self.local_queue.len();
+            let title = if self.queue_collapsed {
+                tr!("已排队 {n} ⌄" | "Queued ({n}) ⌄")
+            } else if n > 6 {
+                tr!("已排队 ({n}) ⌃" | "Queued ({n}) ⌃")
+            } else {
+                tr!("已排队 ⌃" | "Queued ⌃")
+            };
+            let inner = crate::dialog::render_dialog_plain(f, queue_a, &title, self.theme);
+            self.queue_header_area = Rect {
+                x: queue_a.x,
+                y: queue_a.y,
+                width: (display_width(&title) as u16 + 4).min(queue_a.width),
+                height: 1,
+            };
+            if !self.queue_collapsed && inner.width > 0 {
+                let steer = if self.ascii { "> Steer" } else { "↳ Steer" };
+                let icon = if self.ascii { "> " } else { "⤷ " };
+                let steer_w = display_width(steer) as u16;
+                let text_w = inner.width.saturating_sub(steer_w + 3);
+                for (i, q) in self.local_queue.iter().take(inner.height as usize).enumerate() {
+                    let y = inner.y + i as u16;
+                    let text = fit_call(&q.text, text_w.saturating_sub(2) as usize);
+                    f.render_widget(
+                        Paragraph::new(Line::from(vec![
+                            Span::styled(icon, self.theme.style(Tone::Muted)),
+                            Span::styled(text, self.theme.style(Tone::Text)),
+                        ])),
+                        Rect {
+                            x: inner.x,
+                            y,
+                            width: text_w,
+                            height: 1,
+                        },
+                    );
+                    let button = Rect {
+                        x: inner.x + inner.width - steer_w,
+                        y,
+                        width: steer_w,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled(steer, self.theme.style(Tone::Muted))),
+                        button,
+                    );
+                    self.queue_steer_buttons.push((button, i));
+                }
+            }
+        }
+
+        // completion popup, glued above the input rule (above the Queued panel when it shows)
         if let Some(p) = &self.popup {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
                 x: 0,
-                y: input_a.y.saturating_sub(ph),
+                y: if queue_h > 0 { queue_a.y } else { input_a.y }.saturating_sub(ph),
                 width: area.width,
                 height: ph,
             };
@@ -16555,6 +16673,119 @@ mod tests {
         );
         assert!(!app.queue_dialog);
     }
+    #[test]
+    fn queued_panel_sits_above_the_input_with_a_steer_button_per_prompt() {
+        use ratatui::{
+            Terminal,
+            backend::{Backend, TestBackend},
+        };
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        // nothing queued: no panel, the input where it always is
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 0, "no panel for an empty queue");
+        let (input_y, chat_h) = (app.input_area.y, app.chat_area.height);
+        app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 4, "title row + two prompts + borders");
+        assert_eq!(app.queue_area.bottom(), app.input_area.y, "right on the input rule");
+        assert_eq!(app.input_area.y, input_y, "the input stays where it is");
+        assert_eq!(app.chat_area.height, chat_h - 4, "the chat gives up the rows instead");
+        assert_eq!(app.queue_steer_buttons.len(), 2, "one Steer per prompt");
+        // the screen as compact rows (wide chars leave a blank cell after them)
+        let screen = |terminal: &mut Terminal<TestBackend>, app: &mut App| -> Vec<String> {
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..24)
+                .map(|y| {
+                    (0..80)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                })
+                .collect()
+        };
+        let top = app.queue_area.y;
+        let rows = screen(&mut terminal, &mut app);
+        assert!(rows[top as usize].contains("已排队⌃"), "{rows:?}");
+        assert!(rows[top as usize + 1].contains("⤷请部署") && rows[top as usize + 1].contains("↳Steer"), "{rows:?}");
+        assert!(rows[top as usize + 2].contains("⤷部署完后测试") && rows[top as usize + 2].contains("↳Steer"), "{rows:?}");
+        // every Steer button sits on its own row, flush right
+        let ((r0, i0), (r1, i1)) = (app.queue_steer_buttons[0], app.queue_steer_buttons[1]);
+        assert_eq!((i0, i1), (0, 1));
+        assert_eq!((r0.y, r1.y), (top + 1, top + 2));
+        assert_eq!(r0.right(), app.queue_area.right() - 1, "one column off the border");
+        // more than six: six rows show, the title counts them
+        for i in 3..=9 {
+            app.local_queue.push(QueuedPrompt::text_only(&format!("第 {i} 条")));
+        }
+        let rows = screen(&mut terminal, &mut app);
+        assert_eq!(app.queue_area.height, 8, "six rows + borders");
+        assert_eq!(app.queue_steer_buttons.len(), 6);
+        // the panel grows upward into the chat: its title row is not where it was
+        assert!(rows[app.queue_area.y as usize].contains("已排队(9)⌃"), "{rows:?}");
+        // a click on the title collapses it to the title row; the buttons go with the rows
+        let h = app.queue_header_area;
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), h.x + 2, h.y);
+        assert!(app.queue_collapsed);
+        // a fresh backend: wide chars leave stale cells in a reused TestBackend buffer
+        let mut fresh = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        fresh.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 3, "collapsed: borders + title row");
+        assert!(app.queue_steer_buttons.is_empty(), "no Steer buttons while collapsed");
+        let buffer = fresh.backend().buffer();
+        let title: String = (0..80)
+            .map(|x| buffer[(x, app.queue_area.y)].symbol())
+            .collect::<String>()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(title.contains("已排队9⌄"), "{title:?}");
+        assert!(app.queue_area.bottom() == app.input_area.y, "still right on the input rule");
+        // and the panel is gone once the queue is
+        app.local_queue.clear();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 0);
+        assert_eq!(app.input_area.y, input_y, "the input is back where it was");
+    }
+
+    #[test]
+    fn steer_hands_a_queued_prompt_to_the_running_turn_or_sends_it_when_idle() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        // click Steer on the second prompt: it leaves the queue and rides the running turn
+        let (rect, _) = app.queue_steer_buttons[1];
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("请部署")]);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("supplement"), Some("部署完后测试")));
+        assert!(app.lines.iter().any(|l| l.text.contains("已并入当前回合：部署完后测试")));
+        // idle: Steer sends the prompt now — steering wakes the session either way
+        app.busy = false;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (rect, _) = app.queue_steer_buttons[0];
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        assert!(app.local_queue.is_empty());
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("请部署")));
+        assert!(app.busy, "that prompt started a turn");
+        // a click elsewhere on the panel steers nothing
+        app.local_queue.push(QueuedPrompt::text_only("第三条"));
+        app.busy = false;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let q = app.queue_area;
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), q.x + q.width / 2, q.y + 1);
+        assert_eq!(app.local_queue.len(), 1, "the row's text is not a button");
+    }
+
     #[test]
     fn queue_dialog_is_fully_keyboard_driven() {
         let mut app = App::new();
