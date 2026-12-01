@@ -953,8 +953,9 @@ when idle, the input rule's right end grows the labels `commit` and `push` for u
 changes and unpushed commits (checked when each turn ends, and after a commit or a push) and
 always `下一步` — clicking `commit` sends the `/commit` preset prompt (the model looks at the
 diff and writes the commit message itself, the input box's draft is untouched), clicking `push`
-runs `git push`, and clicking `下一步` opens the quick-reply picker: the short answers that end
-most turns, picking one sends it as its own turn — `下一步` (`/next`, what should happen next?),
+runs `git push`, and clicking `下一步` opens the quick-reply picker — glued above the input rule,
+where the completions sit: the short answers that end most turns, picking one sends it as its own
+turn — `下一步` (`/next`, what should happen next?),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
 first, act after approval);
