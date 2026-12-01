@@ -621,8 +621,10 @@ encodings; or change session files that already exist.
   removes it, `a` merges all, `c` clears, Esc/`q` closes. The dialog closes by itself once the
   queue is empty (merge all, clear, or the last item merged, removed or sent). `/todo` (your notes, pending ❓ choices and
   suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
-  **goes and does it** (the note's text is sent as the next prompt and leaves the list), 展开 / 执行 / 答复
-  the rest; `x` ticks a note done/undone, `d`/Delete drops it, Esc/`q` closes; the row buttons ([去做] [完成]) stay clickable. `/todo 买菜` adds a note
+  **goes and does it** (the note's text is sent as the next prompt; the note stays on the list,
+  marked ⚙, until the model's reply carries `?done` — completion is judged by the actual work, not
+  by the Enter that sent it), 展开 / 执行 / 答复 the rest; `x` ticks a note done/undone by hand (a
+  fallback), `d`/Delete drops it, Esc/`q` closes; the row buttons ([去做] [完成]) stay clickable. `/todo 买菜` adds a note
   (`/todo <text>`) and opens the list on it; notes sit above the model's items, open ones first, and are saved
   per working directory in `~/.tango/todos.json`, so they survive `/restart` and `/new` and `/cd` switches to
   the new directory's notes. `/queue` also accepts `rm <n>`/`all`/`clear`;
@@ -965,7 +967,8 @@ diff and writes the commit message itself, the input box's draft is untouched), 
 runs `git push`, and clicking `下一步` opens the quick-reply picker — glued above the input rule,
 where the completions sit: the short answers that end most turns, picking one sends it as its own
 turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
-`/todo` and go do it — its text becomes the prompt; the row previews the task),
+`/todo` and go do it — its text becomes the prompt and it stays on the list until the model
+answers `?done`; the row previews the task),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
 first, act after approval). Hovering a row lights it and moves the ▸ pointer there, so a

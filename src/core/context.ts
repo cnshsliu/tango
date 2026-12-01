@@ -137,7 +137,16 @@ For minor suggestions raised while other work continues (nothing blocking), emit
 ?suggest <one-line suggestion>
 
 These collect into the user's review list and may be acted on much later. Never use ?choice
-for rhetorical questions, and never propose a ?choice whose options all mean "keep waiting".`;
+for rhetorical questions, and never propose a ?choice whose options all mean "keep waiting".
+
+When the user sends a to-do task (a prompt marked as a to-do), it stays on their list while you
+work on it. Judge completion by the actual work, not by being asked: only when the task is really
+finished, end your reply with a line
+
+?done
+
+The terminal then takes it off the list. If the task is not done (stuck, partial, or you need
+the user), do not emit ?done — say what remains instead.`;
 
 /** Assemble the system prompt: base + AGENTS.md + skills index + environment. */
 export async function buildContext(cwd: string): Promise<ContextInfo> {

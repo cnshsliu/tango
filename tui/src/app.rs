@@ -2490,6 +2490,9 @@ pub struct App {
     choice_rows: Vec<(Rect, usize)>,
     /// unanswered choices + side suggestions, handled per-item via /todo
     todos: Vec<TodoItem>,
+    /// the note sent to be worked: it stays in the list until the model's reply carries
+    /// ?done — completion is judged by the actual work, not by the Enter that sent it
+    working_todo: Option<String>,
     /// saved notes were read for this session (see load_notes)
     notes_loaded: bool,
     /// overrides the tango home for todos.json (tests; set before load_notes)
@@ -2719,6 +2722,7 @@ impl App {
             choices_collapsed: false,
             choice_rows: Vec::new(),
             todos: Vec::new(),
+            working_todo: None,
             notes_loaded: false,
             notes_home: None,
             todo_dialog: false,
@@ -3561,6 +3565,22 @@ impl App {
     }
 
     /// Act on a suggestion from todo: send it as the next prompt, drop the entry.
+    /// ?done arrived: the note being worked is actually finished — take it off the list.
+    fn complete_working_todo(&mut self) {
+        if let Some(text) = self.working_todo.take() {
+            if let Some(i) = self
+                .todos
+                .iter()
+                .position(|t| matches!(&t.kind, TodoKind::Note { text: t, .. } if *t == text))
+            {
+                self.todos.remove(i);
+                self.save_notes();
+                let head: String = text.chars().take(40).collect();
+                self.push(tr!("✓ 待办完成：{head}" | "✓ To-do done: {head}"), Tone::Success);
+            }
+        }
+    }
+
     fn run_suggestion(&mut self, serve: &mut Serve, idx: usize) {
         if let Some(TodoKind::Suggest { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
             self.todos.remove(idx);
@@ -3820,12 +3840,16 @@ impl App {
                 }
             }
             TodoAction::Work(i) => {
-                // go do it: the note's own words become the next prompt, and it leaves the
-                // list (it is being worked now, like a run suggestion)
+                // go do it: the note's words become the next prompt, but it STAYS in the list
+                // while it is worked — the model marks it done (?done) when the work is
+                // actually finished, not the Enter that sent it
                 if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone()) {
-                    self.todos.remove(i);
-                    self.save_notes();
-                    self.submit_text(serve, text, vec![]);
+                    self.working_todo = Some(text.clone());
+                    let prompt = tr!(
+                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾单独一行输出 ?done，未完成不要输出。）" |
+                        "{text}\n\n(To-do task: actually complete it; when it is done, end your reply with a line `?done` — do not emit it if it is not done.)"
+                    );
+                    self.submit_text(serve, prompt, vec![]);
                 }
             }
             TodoAction::Drop(i) => {
@@ -4828,6 +4852,16 @@ impl App {
             }
             // side suggestion: strip the marker (wherever it sits in the line), keep the
             // text in context, park it in todo
+            // ?done: the model judged the worked to-do actually finished — remove it now
+            if let Some(pos) = line.find("?done") {
+                let before = line[..pos].trim_end();
+                if !before.is_empty() {
+                    self.push(before.to_string(), Tone::Text);
+                }
+                self.complete_working_todo();
+                i += 1;
+                continue;
+            }
             if let Some(pos) = line.find("?suggest") {
                 let before = line[..pos].trim_end();
                 let rest = line[pos + "?suggest".len()..].trim();
@@ -12764,9 +12798,11 @@ impl App {
                     ),
                     TodoKind::Note { text, done } => (
                         if ascii {
-                            if *done { "x" } else { "o" }
+                            if *done { "x" } else if self.working_todo.as_deref() == Some(text.as_str()) { "~" } else { "o" }
                         } else if *done {
                             "☑"
+                        } else if self.working_todo.as_deref() == Some(text.as_str()) {
+                            "⚙"
                         } else {
                             "☐"
                         },
@@ -20718,13 +20754,18 @@ mod tests {
         // the todo row previews the first open note
         let todo = app.picker.as_ref().unwrap().items.iter().find(|i| i.id == "todo").unwrap();
         assert!(todo.note.contains("修复登录 bug"), "note previews the task: {}", todo.note);
-        // 2 = 下个待办: it sends the note's text and removes it from the list
+        // 2 = 下个待办: it sends the note as a prompt; the note stays while it is worked
         app.key(KeyCode::Char('2').into(), &mut serve);
         assert!(app.picker.is_none());
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
-        assert_eq!(sent["text"], "修复登录 bug");
-        assert!(app.todos.is_empty(), "the note is being worked");
+        assert!(sent["text"].as_str().unwrap().starts_with("修复登录 bug"));
+        assert_eq!(app.todos.len(), 1, "the note stays while it is worked");
+        assert_eq!(app.working_todo.as_deref(), Some("修复登录 bug"));
+        // the model judges it finished (?done) → it leaves the list
+        app.stream = "完成。?done".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty());
         // no open todo left: picking it again says so and sends nothing
         app.busy = false;
         app.open_quick_picker();
@@ -22900,43 +22941,35 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_note_works_on_it_sends_the_text_as_a_prompt() {
-        use ratatui::{Terminal, backend::TestBackend};
+    fn enter_on_a_note_works_on_it_and_done_is_judged_by_the_model() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/todo 修复登录 bug", &mut serve);
         assert!(app.todo_dialog);
-        assert_eq!(app.todo_sel, 0);
-        // Enter goes do it: the note's own words become the prompt, and it leaves the list
+        // Enter sends the note as a prompt, but it STAYS in the list while it is worked
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
-        assert_eq!(sent["text"], "修复登录 bug");
-        assert!(app.todos.is_empty(), "the note is being worked, so it leaves the list");
-        // the [去做] button does the same as Enter
+        let text = sent["text"].as_str().unwrap();
+        assert!(text.starts_with("修复登录 bug"), "the note's words lead: {text}");
+        assert!(text.contains("?done"), "the prompt asks for a ?done judgement: {text}");
+        assert_eq!(app.todos.len(), 1, "the note stays while it is worked");
+        assert_eq!(app.working_todo.as_deref(), Some("修复登录 bug"));
+        // the model's reply carries ?done only when the work is really finished → it leaves
+        app.stream = "改好了，测试通过。?done".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty(), "?done takes the finished note off the list");
+        assert!(app.working_todo.is_none());
+        assert!(app.lines.iter().any(|l| l.text.contains("待办完成")));
+        // a reply WITHOUT ?done keeps the note (work not finished)
         app.run_slash("/todo 写回归测试", &mut serve);
-        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
-        t.draw(|f| app.draw(f)).unwrap();
-        let work_btn = app
-            .todo_buttons
-            .iter()
-            .find(|(_, a)| matches!(a, TodoAction::Work(_)))
-            .map(|(r, _)| *r)
-            .expect("a [去做] button");
-        app.handle(
-            Event::Mouse(crossterm::event::MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: work_btn.x,
-                row: work_btn.y,
-                modifiers: KeyModifiers::NONE,
-            }),
-            &mut serve,
-        );
-        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["text"], "写回归测试");
-        assert!(app.todos.is_empty());
-        // x still ticks done instead (local, sends nothing)
-        app.run_slash("/todo 另一条", &mut serve);
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert_eq!(app.todos.len(), 1);
+        app.stream = "先做了一半，还差边界情况。".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "no ?done → still on the list");
+        assert_eq!(app.working_todo.as_deref(), Some("写回归测试"));
+        // x still ticks a note done manually (a fallback, local, sends nothing)
         let before = serve.sent.len();
         app.key(KeyCode::Char('x').into(), &mut serve);
         assert_eq!(serve.sent.len(), before, "x is local");
