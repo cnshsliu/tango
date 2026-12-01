@@ -7447,6 +7447,29 @@ impl App {
                         }
                     }
                     match m.kind {
+                        // hover: the ▸ pointer and the highlight follow the mouse, so a click
+                        // lands on exactly the row that is lit — tight one-line rows stay
+                        // safe to click (↑↓ already move the same pointer)
+                        MouseEventKind::Moved
+                            if kind == PickerKind::QuickReply
+                                && self.picker_area.contains(Position::new(m.column, m.row)) =>
+                        {
+                            let row = m.row.saturating_sub(self.picker_area.y + 1) as usize;
+                            let index = {
+                                let p = self.picker.as_ref().unwrap();
+                                let query_rows = usize::from(p.filterable());
+                                row.checked_sub(query_rows)
+                                    .and_then(|r| self.picker_rows.get(r))
+                                    .copied()
+                                    .flatten()
+                            };
+                            if let Some(index) = index {
+                                let p = self.picker.as_mut().unwrap();
+                                if index < p.filtered_items().len() {
+                                    p.sel = index;
+                                }
+                            }
+                        }
                         MouseEventKind::ScrollUp => {
                             let p = self.picker.as_mut().unwrap();
                             p.sel = p.sel.saturating_sub(1);
@@ -21793,6 +21816,26 @@ mod tests {
             !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language the user writes in")),
             "not the whole preset"
         );
+        // hover moves the pointer and highlight to the row under the mouse
+        down(&mut app, &mut serve, next_r); // reopen after the pick
+        app.busy = false; // idle again, so the hover-click submits instead of queueing
+        t.draw(|f| app.draw(f)).unwrap();
+        let pop = app.picker_area;
+        assert_eq!(app.picker.as_ref().unwrap().sel, 0);
+        // the third item's row: frame row 1 + index 2 (no headers, not filterable)
+        let hover_y = pop.y + 1 + 2;
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, pop.x + 3, hover_y);
+        assert_eq!(app.picker.as_ref().unwrap().sel, 2, "hover selects the row under the mouse");
+        // a click on that row picks exactly the hovered item
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), pop.x + 3, hover_y);
+        assert!(app.picker.is_none(), "the click picked");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], KEEP_GOING_PROMPT, "the hovered row (做完为止) went out");
+        // hover outside the box changes nothing
+        down(&mut app, &mut serve, next_r);
+        t.draw(|f| app.draw(f)).unwrap();
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, 2, 2);
+        assert_eq!(app.picker.as_ref().unwrap().sel, 0, "outside: selection stays");
         // /next stays the direct keyboard path to what's next (idle: it goes out at once)
         app.busy = false;
         app.run_slash("/next", &mut serve);
