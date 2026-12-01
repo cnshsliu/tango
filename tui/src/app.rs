@@ -7461,14 +7461,17 @@ impl App {
                             }
                             return false;
                         }
+                        // any other click outside closes it — the same dropdown rule as the
+                        // quick replies and the prompt menu (the label shortcuts above still swap)
+                        self.picker = None;
+                        return false;
                     }
                     match m.kind {
                         // hover: the ▸ pointer and the highlight follow the mouse, so a click
                         // lands on exactly the row that is lit — tight one-line rows stay
                         // safe to click (↑↓ already move the same pointer)
                         MouseEventKind::Moved
-                            if kind == PickerKind::QuickReply
-                                && self.picker_area.contains(Position::new(m.column, m.row)) =>
+                            if self.picker_area.contains(Position::new(m.column, m.row)) =>
                         {
                             let row = m.row.saturating_sub(self.picker_area.y + 1) as usize;
                             let index = {
@@ -8783,11 +8786,13 @@ impl App {
                     }
                     self.accept_picker(serve);
                 }
-                // the quick replies take number hotkeys like the prompt menu: 1-5 pick at once
+                // number hotkeys pick at once — only for pickers with no query line, so a
+                // bare digit can never be the start of a typed filter (the quick replies,
+                // mode/theme/language/trust/… lists). Filterable pickers keep digits as typing.
                 KeyCode::Char(c)
                     if !ctrl
-                        && self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::QuickReply)
-                        && ('1'..='5').contains(&c) =>
+                        && self.picker.as_ref().is_some_and(|p| !p.filterable())
+                        && ('1'..='9').contains(&c) =>
                 {
                     let idx = (c as usize) - ('1' as usize);
                     if let Some(p) = self.picker.as_mut() {
@@ -19095,6 +19100,35 @@ mod tests {
         assert_eq!(auto.language, Language::Auto);
         assert_eq!(exit_hint(), "Press Ctrl+C again to exit", "auto keeps what the environment told this thread");
         crate::lang::set(Lang::Zh);
+    }
+
+    #[test]
+    fn pickers_share_hover_number_and_click_outside() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // the language picker is a plain list (no query line): hover + instant numbers apply
+        app.run_slash("/language", &mut serve);
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.picker.as_ref().unwrap().sel, 0);
+        // hover lights the row under the mouse
+        let pop = app.picker_area;
+        let row2 = pop.y + 1 + 2; // third item (en), no query row
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, pop.x + 3, row2);
+        assert_eq!(app.picker.as_ref().unwrap().sel, 2, "hover selects");
+        // a click outside closes it (the unified dropdown rule)
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 1, 1);
+        assert!(app.picker.is_none(), "click outside closes");
+        // reopen: an instant number key picks at once (3 = en)
+        app.run_slash("/language", &mut serve);
+        app.key(KeyCode::Char('3').into(), &mut serve);
+        assert!(app.picker.is_none(), "the number picked and closed");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["language"].as_str()), (Some("set_language"), Some("en")));
+        // a filterable picker (model) keeps digits as typing, not instant picks
+        app.run_slash("/theme", &mut serve);
+        assert!(app.picker.as_ref().is_some_and(|p| !p.filterable()), "theme is a plain list too");
     }
 
     #[test]
