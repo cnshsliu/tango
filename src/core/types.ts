@@ -192,7 +192,10 @@ export interface Tool<TInput = unknown> extends ToolSchema {
 
 export type SessionEntry =
   | { kind: 'meta'; id: string; createdAt: string; cwd: string; name?: string; branch?: string; forkOf?: { sessionId: string; entryIndex: number }; parent?: string }
-  | { kind: 'message'; ts: string; message: Message }
+  | { kind: 'message'; ts: string; message: Message;
+      /** what a UI shows instead of the message text: a preset prompt's short label, sent
+       *  with the prompt and replayed with the history (the model always got the text) */
+      display?: string }
   | { kind: 'model'; ts: string; modelId: string }
   | { kind: 'task_run'; ts: string; ok: boolean }
   /** keep: how many of the latest context messages before this entry stay verbatim after it

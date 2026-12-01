@@ -256,8 +256,8 @@ export class SessionStore {
     return removed;
   }
 
-  appendMessage(message: Message): Promise<void> {
-    return this.append({ kind: 'message', ts: this.now(), message });
+  appendMessage(message: Message, display?: string): Promise<void> {
+    return this.append({ kind: 'message', ts: this.now(), message, ...(display ? { display } : {}) });
   }
 
   /** Entry count of the whole log, visible or not (index bookkeeping for rewinds). */

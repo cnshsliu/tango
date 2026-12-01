@@ -801,9 +801,17 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
               text: `▣ 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型`
             });
           }
-          const msg = await agent.prompt(text, (ev) => {
-            if (ev.type !== 'done') out({ type: 'stream', event: ev });
-          }, images);
+          // a preset prompt arrives with the short label its UI row should show; the model
+          // gets the text either way, and the label replays with the history after a restart
+          const display = typeof cmd.display === 'string' && cmd.display.trim() ? String(cmd.display).trim() : undefined;
+          const msg = await agent.prompt(
+            text,
+            (ev) => {
+              if (ev.type !== 'done') out({ type: 'stream', event: ev });
+            },
+            images,
+            display
+          );
           const blocked = msg.stopReason === 'content_filter';
           reply(cmd, true, {
             stopReason: msg.stopReason ?? 'stop',
@@ -1786,7 +1794,14 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           if (e.kind !== 'message') continue;
           const m = e.message;
           for (const b of m.content) {
-            if (b.type === 'text' && b.text.trim()) items.push({ kind: m.role, text: b.text });
+            if (b.type === 'text' && b.text.trim()) {
+              const disp = (e as { display?: string }).display;
+              items.push({
+                kind: m.role,
+                text: b.text,
+                ...(m.role === 'user' && disp ? { display: disp } : {})
+              });
+            }
             else if (b.type === 'image')
               // a clickable chip in the UI: the path lets it reopen the original file
               items.push({ kind: m.role, text: b.path ? `[图片 ${b.path}]` : `[图片 ${b.mimeType}]` });

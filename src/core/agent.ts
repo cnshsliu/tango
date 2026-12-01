@@ -206,7 +206,12 @@ export class Agent {
   }
 
   /** Append a user message and loop (model → tools → model) until the model stops. */
-  async prompt(text: string, onStream?: (ev: StreamEvent) => void, images?: ImageBlock[]): Promise<Message> {
+  async prompt(
+    text: string,
+    onStream?: (ev: StreamEvent) => void,
+    images?: ImageBlock[],
+    display?: string
+  ): Promise<Message> {
     if (!existsSync(this.cwd)) throw new Error(cwdMissingMessage(this.cwd));
     this.prompted = true;
     const rejected = await this.events.emit('before_prompt', { text });
@@ -215,7 +220,7 @@ export class Agent {
       role: 'user',
       content: [{ type: 'text', text }, ...(images ?? [])]
     };
-    await this.store.appendMessage(user);
+    await this.store.appendMessage(user, display);
     // the log index of the prompt this call owns: a content-policy refusal rewinds to it,
     // dropping the prompt — and any tool traffic it caused — from the context to come
     const promptAt = this.store.entryCount() - 1;

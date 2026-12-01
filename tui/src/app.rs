@@ -8036,13 +8036,17 @@ impl App {
             .clone()
             .unwrap_or_else(|| first.chars().take(48).collect());
         self.current_prompt = Some(shown);
-        let chat_row = display.unwrap_or(text.clone());
+        let chat_row = display.clone().unwrap_or_else(|| text.clone());
         self.push_user(&chat_row);
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
         self.prompt_sent = true;
-        self.prompt_id = serve.command("prompt", prompt_extras(text, images));
+        let mut extras = prompt_extras(text, images);
+        if let Some(d) = display {
+            extras.push(("display", Value::String(d)));
+        }
+        self.prompt_id = serve.command("prompt", extras);
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
         }
@@ -11283,7 +11287,10 @@ impl App {
                 Some("user") => {
                     self.choices = None;
                     self.todos.truncate(todos_before);
-                    self.push_user(text);
+                    // a preset prompt replays as its label: the text went to the model,
+                    // the label is what the chat showed when it was sent
+                    let shown = it["display"].as_str().unwrap_or(text);
+                    self.push_user(shown);
                     // backfill the ↑/↓ input-box history so recall works right
                     // after resume too (same dedup rule as a live send)
                     if self.prompt_history.last().map(String::as_str) != Some(text) {
@@ -21492,6 +21499,29 @@ mod tests {
             {"kind": "user", "text": "继续"}
         ]}));
         assert_eq!(app.prompt_history, vec!["继续"]);
+    }
+
+    #[test]
+    fn a_resumed_preset_prompt_replays_as_its_label() {
+        let mut app = App::new();
+        app.load_history(&json!({"total": 2, "items": [
+            {"kind": "user", "text": "(Go ahead) Do what you proposed in your last reply. Start now, work through it, and report the result briefly, in the language the user writes in.", "display": "去做"},
+            {"kind": "assistant", "text": "做完了"}
+        ]}));
+        assert!(
+            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("去做")),
+            "the label replays"
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language")),
+            "not the whole preset: {:?}",
+            app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
+        // recall still recalls the prompt text itself
+        assert_eq!(
+            app.prompt_history.last().map(String::as_str),
+            Some("(Go ahead) Do what you proposed in your last reply. Start now, work through it, and report the result briefly, in the language the user writes in.")
+        );
     }
 
     #[test]
