@@ -585,7 +585,9 @@ encodings; or change session files that already exist.
   path (absolute, `./…`, `~/…`, `:line` suffix tolerated) it opens the file in the read-only
   viewer, on a `Worked for` line or a run's `🔧 …` summary it folds/opens that turn or run, on
   tool/thinking/prompt lines it opens the viewer, toggles the block or pops the
-  prompt menu (mis-clicks stay harmless); in the input box, a click moves the cursor there, drag selects text and release copies it, and a
+  prompt menu (mis-clicks stay harmless). The prompt menu and the quick-reply picker share one
+  interaction: hover or ↑↓ lights a row and moves the ▸ pointer, Enter / a number key / a click
+  runs it, and a click outside or Esc closes it; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
   answering y/n/a. `/mouse off` still hands selection back to the terminal natively.
@@ -959,7 +961,7 @@ turn — `下一步` (`/next`, what should happen next?),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
 first, act after approval). Hovering a row lights it and moves the ▸ pointer there, so a
-click lands on exactly the lit row. A preset prompt is sent in full but shown as its short
+click lands on exactly the lit row; number keys 1-5 pick at once. A preset prompt is sent in full but shown as its short
 label (`❯ 去做`, `❯ /commit-push`) — the model reads the instructions, the chat reads the intent;
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be

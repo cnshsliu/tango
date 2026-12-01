@@ -59,7 +59,7 @@ git diff | tango "review this patch"
 | Interrupt the running turn | Esc or Ctrl+C. If a dialog is open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it and the turn keeps running; press Esc again to interrupt. Ctrl+C interrupts right away |
 | Use a dialog with the mouse | Click a key in its bottom hint (`y 允许`, `n 拒绝`, `esc 关闭`, `enter 确认` …): it does what pressing that key does. Every dialog works this way: permission, pickers, viewers, `/queue`, `/todo`, `/problems`, `?choice` |
 | Reply without typing | When a turn ends, the line above the input (`─ idle ─`) always grows a `下一步` label on its right end. Click it and the quick-reply picker opens right above the input box's right end, where the command completions sit, as wide as its rows need — the short answers that end most turns; hovering a row lights it and moves the ▸ pointer there (↑↓ do the same), so a click lands on
-exactly the row that is lit; picking one sends it as its own turn (the chat shows the short label —
+exactly the row that is lit; a number key 1-5 picks at once; picking one sends it as its own turn (the chat shows the short label —
 `❯ 去做` — while the model receives the full preset); a click outside the box closes it. The rows: 下一步 (what should happen next?), 去做 (go ahead — do what you just proposed), 做完为止 (keep going to the end without checkpoint questions), 重试 (try again, a different way if it fails again), 先讲计划 (the plan first, act after approval) |
 | Commit / push without typing | When a turn ends, the same line also grows `commit` / `push` labels when the repo has uncommitted changes or unpushed commits. Click `commit` and the model summarizes the work, writes the message and commits — one turn, nothing to type, the draft in the input box stays; click `push` and it pushes at once |
 | Search earlier prompts | Ctrl+R |
@@ -71,6 +71,7 @@ exactly the row that is lit; picking one sends it as its own turn (the chat show
 | Fold a whole turn to one line, or open it | Alt+F, or double-click its `Worked for 35s ⌄` line: folded, only `Worked for 35s ›` stays under your prompt |
 | Open or fold a run of tool calls | Alt+G (the newest run), or double-click its `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` line |
 | Read the model's full reasoning | Double-click a thinking block to expand / collapse it |
+| Act on one of your prompts | Double-click your prompt bubble: the "This message" menu opens (copy the original, edit & resend, resend as it was, quote into the input). Hover or ↑↓ lights a row and moves the ▸ pointer; Enter, a number key 1-4, or a click runs it; a click outside or Esc closes it |
 | Quote chat text into a question | Drag to select it: release copies it to the clipboard and leaves a small `[ 发送到输入框 ]` label where the drag ended. Click the label and the text is quoted into the input box — a single clean line as `` `text` ``, longer text (or text with a backtick) as a Markdown `> ` quote block — so the model knows it is quoted, not yours. Any key or other click dismisses the label |
 | Copy over SSH or inside tmux | Works by default: over SSH tango copies through the terminal (OSC 52). In tmux set `set -g set-clipboard on`; if it still fails, try `/clipboard osc52` |
 | Emoji show as boxes or misalign | `/ascii on` draws them (and the thinking robot) as plain ASCII |

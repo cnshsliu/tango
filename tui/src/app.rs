@@ -2587,6 +2587,8 @@ pub struct App {
     prompt_menu: Option<usize>,
     /// clickable rows of the prompt menu, rebuilt every draw
     prompt_menu_buttons: Vec<(Rect, u8)>,
+    /// the lit row of the prompt menu: hover and ↑↓ move it, Enter/number/click act on it
+    prompt_menu_sel: usize,
     /// the first line of the turn targeted by 编辑重发 (timeline matching)
     edit_target_head: Option<String>,
     /// /queue auto append: busy-Enter supplements the running turn instead of
@@ -2759,6 +2761,7 @@ impl App {
             exit_armed: None,
             prompt_menu: None,
             prompt_menu_buttons: Vec::new(),
+            prompt_menu_sel: 0,
             edit_target_head: None,
             queue_auto_append: false,
             ime_restore: None,
@@ -3079,6 +3082,7 @@ impl App {
                 .is_some_and(|l| l.tone == Tone::User && l.output.is_none())
             {
                 self.prompt_menu = source;
+                self.prompt_menu_sel = 0;
                 return;
             }
             // only a line that actually carries collapsed output opens the transcript
@@ -3143,9 +3147,8 @@ impl App {
         if let Some(original) = self.prompt_original() {
             self.push(t("↻ 原样重发（忙碌时自动排队）", "↻ Resent as it was (queued while busy)"), Tone::Muted);
             self.submit_text(serve, original, vec![]);
-        } else {
-            self.prompt_menu = None;
         }
+        self.prompt_menu = None;
     }
 
     /// 4 引用到输入框
@@ -7322,6 +7325,19 @@ impl App {
                         return false;
                     }
                 }
+                // the prompt menu: hover lights the row under the mouse (pointer follows)
+                if self.prompt_menu.is_some()
+                    && let MouseEventKind::Moved = m.kind
+                {
+                    let pos = Position::new(m.column, m.row);
+                    if let Some(i) = self
+                        .prompt_menu_buttons
+                        .iter()
+                        .position(|(rect, _)| rect.contains(pos))
+                    {
+                        self.prompt_menu_sel = i;
+                    }
+                }
                 // the prompt menu's clickable rows
                 if self.prompt_menu.is_some()
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
@@ -8567,6 +8583,23 @@ impl App {
         // the prompt menu grabs number keys; anything else closes it first
         if self.prompt_menu.is_some() {
             match k.code {
+                KeyCode::Up => {
+                    self.prompt_menu_sel = self.prompt_menu_sel.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.prompt_menu_sel = (self.prompt_menu_sel + 1).min(3);
+                    return;
+                }
+                KeyCode::Enter => {
+                    match self.prompt_menu_sel {
+                        0 => self.prompt_menu_copy(serve),
+                        1 => self.prompt_menu_edit(serve),
+                        2 => self.prompt_menu_resend(serve),
+                        _ => self.prompt_menu_quote(),
+                    }
+                    return;
+                }
                 KeyCode::Char('1') => {
                     self.prompt_menu_copy(serve);
                     return;
@@ -8747,6 +8780,20 @@ impl App {
                             self.push(tr!("✓ 会话已重命名：{name}" | "✓ Session renamed: {name}"), Tone::Success);
                         }
                         return;
+                    }
+                    self.accept_picker(serve);
+                }
+                // the quick replies take number hotkeys like the prompt menu: 1-5 pick at once
+                KeyCode::Char(c)
+                    if !ctrl
+                        && self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::QuickReply)
+                        && ('1'..='5').contains(&c) =>
+                {
+                    let idx = (c as usize) - ('1' as usize);
+                    if let Some(p) = self.picker.as_mut() {
+                        if idx < p.filtered_items().len() {
+                            p.sel = idx;
+                        }
                     }
                     self.accept_picker(serve);
                 }
@@ -12699,22 +12746,33 @@ impl App {
                 height: h,
             };
             self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f, pop, t("这条消息", "This message"), t("数字键或点击 · esc 关闭", "Number key or click · esc close"), self.theme);
+            let inner = dialog_frame(&mut self.hint_buttons, f, pop, t("这条消息", "This message"), t("↑↓/悬停 选择 · enter/数字/点击 执行 · esc 关闭", "↑↓/hover select · enter/number/click run · esc close"), self.theme);
             self.prompt_menu_buttons.clear();
             let mut y = inner.y;
-            for (n, label) in [
+            for (i, (n, label)) in [
                 (1u8, t("复制原文（还原换行）", "Copy the original (line breaks restored)")),
                 (2u8, t("编辑重发（回滚到这句之前）", "Edit and resend (rewind to before it)")),
                 (3u8, t("原样重发", "Resend as it was")),
                 (4u8, t("引用到输入框", "Quote into the input box")),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 let row = Rect {
                     x: inner.x,
                     y,
                     width: inner.width,
                     height: 1,
                 };
-                f.render_widget(Paragraph::new(format!("{n}. {label}")), row);
+                // the lit row: ▸ pointer + highlight, like the quick-reply picker
+                let lit = i == self.prompt_menu_sel;
+                let style = if lit {
+                    self.theme.style(Tone::Selected)
+                } else {
+                    self.theme.style(Tone::Text)
+                };
+                let mark = if lit { "▸" } else { " " };
+                f.render_widget(Paragraph::new(format!("{mark} {n}. {label}")).style(style), row);
                 self.prompt_menu_buttons.push((row, n));
                 y += 1;
             }
@@ -20408,6 +20466,63 @@ mod tests {
         }
         assert_eq!(app.prompt_menu_buttons.len(), 4, "four clickable menu rows");
         let _ = serve;
+    }
+
+    #[test]
+    fn prompt_menu_unified_hover_keys_and_click_outside() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("帮我看看这个");
+        app.prompt_menu = Some(0);
+        app.prompt_menu_sel = 0;
+        let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.prompt_menu_buttons.len(), 4);
+        // hover lights the row under the mouse and moves the pointer
+        let row2 = app.prompt_menu_buttons[2].0;
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row2.x + 2, row2.y);
+        assert_eq!(app.prompt_menu_sel, 2, "hover selects the row");
+        // ↑↓ move the same pointer
+        app.key(KeyCode::Up.into(), &mut serve);
+        assert_eq!(app.prompt_menu_sel, 1);
+        app.key(KeyCode::Down.into(), &mut serve);
+        assert_eq!(app.prompt_menu_sel, 2);
+        // Enter acts on the lit row (3 = resend)
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.prompt_menu.is_none(), "Enter ran the action and closed");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        // number hotkey still works: reopen and press 1 (copy)
+        app.prompt_menu = Some(0);
+        app.prompt_menu_sel = 3;
+        app.key(KeyCode::Char('1').into(), &mut serve);
+        assert!(app.prompt_menu.is_none());
+        assert!(app.toast.as_ref().is_some_and(|(txt, _)| txt.contains("已复制")));
+        // a click outside closes it
+        app.prompt_menu = Some(0);
+        t.draw(|f| app.draw(f)).unwrap();
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 1, 1);
+        assert!(app.prompt_menu.is_none(), "click outside closes");
+    }
+
+    #[test]
+    fn quick_reply_picker_takes_number_hotkeys() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.open_quick_picker();
+        // 3 = 做完为止 (keep going)
+        app.key(KeyCode::Char('3').into(), &mut serve);
+        assert!(app.picker.is_none(), "the number picked and closed");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], KEEP_GOING_PROMPT);
+        // 1 = 下一步
+        app.busy = false;
+        app.open_quick_picker();
+        app.key(KeyCode::Char('1').into(), &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], NEXT_PROMPT);
     }
 
     #[test]
