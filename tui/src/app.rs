@@ -2418,6 +2418,13 @@ pub struct App {
     /// uncommitted changes / unpushed commits — the idle rule's commit·push labels
     git_dirty: bool,
     git_ahead: bool,
+    /// fingerprint of the working tree from the last git_state (serve's `sig`)
+    git_sig: Option<String>,
+    /// the tree a commit-family turn started from; its ending refresh compares against this
+    commit_turn_sig: Option<String>,
+    /// the tree at which the last commit turn found nothing of this work: the commit label
+    /// stays retired while the tree still matches it
+    commit_judged_sig: Option<String>,
     /// the idle rule's commit/push label rects from the last draw, clickable
     rule_label_areas: Vec<(RuleLabel, Rect)>,
     btw_id: Option<u64>,
@@ -2692,6 +2699,9 @@ impl App {
             prompt_id: 0,
             git_dirty: false,
             git_ahead: false,
+            git_sig: None,
+            commit_turn_sig: None,
+            commit_judged_sig: None,
             rule_label_areas: Vec::new(),
             btw_id: None,
             btw_title: None,
@@ -6466,9 +6476,42 @@ impl App {
                     let id = serve.command("models", vec![]);
                     self.pending.push((id, Pending::Models));
                 } else {
-                    let id =
-                        serve.command("set_model", vec![("modelId", Value::String(rest.into()))]);
-                    self.pending.push((id, Pending::Model));
+                    // /model <model…> [effort] [--session|-s]: a trailing effort level rides
+                    // along; --session switches this session only, without a new global default
+                    let mut session_only = false;
+                    let mut tokens: Vec<&str> = rest.split_whitespace().collect();
+                    tokens.retain(|w| {
+                        if *w == "--session" || *w == "-s" {
+                            session_only = true;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    let mut effort: Option<&str> = None;
+                    if let Some(&last) = tokens.last() {
+                        if matches!(last, "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+                            effort = Some(last);
+                            tokens.pop();
+                        }
+                    }
+                    let model_id = tokens.join(" ");
+                    if model_id.is_empty() {
+                        self.push(
+                            t("用法：/model <模型> [力度] [--session]", "usage: /model <model> [effort] [--session]"),
+                            Tone::Muted,
+                        );
+                    } else {
+                        let mut args = vec![
+                            ("modelId", Value::String(model_id)),
+                            ("save", Value::Bool(!session_only)),
+                        ];
+                        if let Some(e) = effort {
+                            args.push(("effort", Value::String(e.into())));
+                        }
+                        let id = serve.command("set_model", args);
+                        self.pending.push((id, Pending::Model));
+                    }
                 }
             }
             "/trust" => match rest {
@@ -8176,6 +8219,12 @@ impl App {
             .clone()
             .unwrap_or_else(|| first.chars().take(48).collect());
         self.current_prompt = Some(shown);
+        // a commit-family turn remembers the tree it started from: ending with that tree
+        // unchanged means the model found nothing of this work to commit, and the idle
+        // rule's commit label retires until the tree changes again
+        if matches!(display.as_deref(), Some("/commit" | "/commit-push" | "/commit-pr")) {
+            self.commit_turn_sig = self.git_sig.clone();
+        }
         let chat_row = display.clone().unwrap_or_else(|| text.clone());
         self.push_user(&chat_row);
         self.jump_to_bottom();
@@ -9849,6 +9898,11 @@ impl App {
                     // the panel with 接受/忽略
                     if !self.busy {
                         self.arm_pending_panel();
+                        // an interrupted or failed turn judges nothing: a commit it never
+                        // finished must not retire the label
+                        if !ok {
+                            self.commit_turn_sig = None;
+                        }
                         // the turn may have changed git: refresh the rule's labels
                         self.refresh_git_state(serve);
                     }
@@ -10147,8 +10201,13 @@ impl App {
                             self.effort = d["effort"].as_str().unwrap_or("off").into();
                             self.remember_effort();
                             self.efforts = Self::string_array(&d["efforts"]);
+                            let saved = d["saved"].as_bool().unwrap_or(true);
                             self.push(
-                                tr!("模型 → {}（已存为默认）" | "model → {} (saved as default)", self.model),
+                                if saved {
+                                    tr!("模型 → {}（已存为默认）" | "model → {} (saved as default)", self.model)
+                                } else {
+                                    tr!("模型 → {}（仅本会话）" | "model → {} (this session only)", self.model)
+                                },
                                 Tone::Muted,
                             );
                             if let Some(w) = d["warning"].as_str() {
@@ -10895,9 +10954,20 @@ impl App {
                             self.push(version_text(d), Tone::Muted);
                         }
                         (Pending::GitState, _) => {
-                            // {inside, dirty, ahead, branch}: what the idle rule's labels show
+                            // {inside, dirty, ahead, branch, sig}: what the idle rule's labels show
                             self.git_dirty = v["data"]["dirty"].as_bool() == Some(true);
                             self.git_ahead = v["data"]["ahead"].as_u64().is_some_and(|n| n > 0);
+                            self.git_sig = v["data"]["sig"].as_str().map(str::to_string);
+                            // the refresh that ends a commit-family turn: a tree identical to
+                            // the turn's start means nothing of this work was committed — retire
+                            // the commit label until the tree changes (the dirt left over is
+                            // other sessions' WIP, which /commit rightly leaves alone)
+                            if !self.busy
+                                && let Some(before) = self.commit_turn_sig.take()
+                                && self.git_sig.as_deref() == Some(before.as_str())
+                            {
+                                self.commit_judged_sig = self.git_sig.clone();
+                            }
                         }
                         (Pending::GitCommit, ok) => {
                             if ok {
@@ -10934,7 +11004,10 @@ impl App {
                             self.problems.clear();
                             self.problems_sel = 0;
                             self.push(format!("cwd → {cwd}"), Tone::Success);
-                            // another directory is another repo: the labels follow
+                            // another directory is another repo: the labels follow, and a
+                            // verdict about the old repo's tree means nothing here
+                            self.commit_turn_sig = None;
+                            self.commit_judged_sig = None;
                             self.refresh_git_state(serve);
                         }
                         (Pending::Cwds, true) => {
@@ -13187,7 +13260,12 @@ impl App {
                     items.push(Span::styled(" · ", dash));
                 }
             };
-            if self.git_dirty {
+            // the commit label retires once a commit turn found nothing of this work: the
+            // remaining dirt is other sessions' WIP, and the button would only answer
+            // "nothing to commit" again — until the tree changes
+            let commit_retired =
+                self.commit_judged_sig.is_some() && self.commit_judged_sig == self.git_sig;
+            if self.git_dirty && !commit_retired {
                 items.push(Span::styled("commit", label));
             }
             if self.git_ahead {
@@ -19469,6 +19547,39 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((sent["cmd"].as_str(), sent["modelId"].as_str()), (Some("set_model"), Some("x/gemma")));
         assert!(sent.get("effort").is_none(), "nothing chosen beside it: no effort field");
+    }
+
+    #[test]
+    fn model_command_takes_an_effort_and_a_session_only_flag() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let last = |serve: &Serve| serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap();
+        // /model <model> <effort>: both ride along, saved as the default
+        app.run_slash("/model glm54 high", &mut serve);
+        let sent = last(&serve);
+        assert_eq!(sent["cmd"], "set_model");
+        assert_eq!(sent["modelId"], "glm54");
+        assert_eq!(sent["effort"], "high");
+        assert_eq!(sent["save"], true);
+        // /model <model>: no effort (the model's default), still global
+        app.run_slash("/model glm54", &mut serve);
+        let sent = last(&serve);
+        assert_eq!(sent["modelId"], "glm54");
+        assert!(sent.get("effort").is_none(), "no effort arg");
+        assert_eq!(sent["save"], true);
+        // -s / --session: this session only, with or without an effort
+        app.run_slash("/model -s glm54", &mut serve);
+        let sent = last(&serve);
+        assert_eq!(sent["modelId"], "glm54");
+        assert_eq!(sent["save"], false);
+        app.run_slash("/model glm54 max --session", &mut serve);
+        let sent = last(&serve);
+        assert_eq!(sent["modelId"], "glm54");
+        assert_eq!(sent["effort"], "max");
+        assert_eq!(sent["save"], false);
+        // the reply says which it was
+        app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"model":"zhipu-plan/glm-5.4","effort":"max","efforts":["low","high","max"],"saved":false}}), &mut serve);
+        assert!(app.lines.iter().any(|l| l.text.contains("仅本会话")), "session-only noted");
     }
 
     #[test]

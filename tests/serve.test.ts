@@ -3342,6 +3342,16 @@ test('serve: /effort offers what the current model takes, refuses the rest, and 
     const byId = Object.fromEntries(r.data.models.map((m: any) => [m.id, m.efforts]));
     assert.deepEqual(byId['mock/glm-x'], ['low', 'high', 'max']);
     assert.deepEqual(byId['mock/mock'], ['low', 'medium', 'high']);
+    // session-only (save:false): the model switches, but the saved default is untouched
+    const cfgBefore = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')).model;
+    r = await call({ cmd: 'set_model', modelId: 'mock/mock', save: false });
+    assert.deepEqual([r.ok, r.data.model, r.data.saved], [true, 'mock/mock', false]);
+    const cfgAfter = JSON.parse(await readFile(join(home, 'config.json'), 'utf8')).model;
+    assert.equal(cfgAfter, cfgBefore, 'a session-only switch writes no default');
+    // and a normal switch still saves
+    r = await call({ cmd: 'set_model', modelId: 'mock/glm-x' });
+    assert.equal(r.data.saved, true);
+    assert.equal(JSON.parse(await readFile(join(home, 'config.json'), 'utf8')).model, 'mock/glm-x');
   } finally {
     s.child.kill();
     mock.server.close();

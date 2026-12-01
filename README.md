@@ -262,7 +262,10 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
 `/redo`, `/fork`, `/handoff`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
-`/help`, `/exit`. `/model <id>` also saves the choice as the default for new sessions. Model ids
+`/help`, `/exit`. `/model <id> [effort] [--session]` switches model (a trailing effort level — `low`,
+`high`, `max`, `off`, … — is applied with it; without one the model's default is used) and saves the
+choice as the default for new sessions; `--session` (or `-s`) switches this session only, leaving the
+saved default alone. Model ids
 match fuzzily everywhere (`-m` too): case-insensitive subsequence — `glm54` finds `zhipu-plan/glm-5.4`,
 `zp glm5.4` needs every word to match, several matches list the candidates — and the pickers' filters
 (including the model picker's) match the same way.

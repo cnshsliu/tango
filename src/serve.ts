@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire as nodeCreateRequire } from 'node:module';
 import { createInterface } from 'node:readline';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { cwdMissingMessage } from './core/agent.js';
 import { buildContext } from './core/context.js';
 import { reconcileTasks, startBgTask, stopTask, updateTask, type BgTask } from './core/bgtask.js';
@@ -1452,14 +1452,20 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         // the TUI idle rule's commit/push labels: cheap read-only git questions
         const g = (...a: string[]) => spawnSync('git', ['-C', cwd, ...a], { encoding: 'utf8' });
         if (g('rev-parse', '--is-inside-work-tree').status !== 0) {
-          return reply(cmd, true, { inside: false, dirty: false, ahead: null, branch: '' });
+          return reply(cmd, true, { inside: false, dirty: false, ahead: null, branch: '', sig: null });
         }
-        const dirty = String(g('status', '--porcelain').stdout ?? '').trim().length > 0;
+        const status = String(g('status', '--porcelain').stdout ?? '');
+        const dirty = status.trim().length > 0;
+        // sig fingerprints the working tree: the TUI compares it across a /commit turn, and
+        // an unchanged tree means the model found nothing of this work to commit — the idle
+        // rule's commit label then retires until the tree changes (other sessions' WIP alone
+        // is not something the button should keep advertising)
+        const sig = createHash('sha1').update(status).digest('hex').slice(0, 16);
         // ahead = commits on HEAD the upstream does not have; null when there is no upstream
         const aheadRun = g('rev-list', '--count', '@{upstream}..HEAD');
         const ahead = aheadRun.status === 0 ? Number(String(aheadRun.stdout ?? '').trim() || 0) : null;
         const branch = String(g('rev-parse', '--abbrev-ref', 'HEAD').stdout ?? '').trim();
-        reply(cmd, true, { inside: true, dirty, ahead, branch });
+        reply(cmd, true, { inside: true, dirty, ahead, branch, sig });
         return;
       }
       case 'git_commit': {
@@ -1864,20 +1870,23 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           const wanted = cmd.effort === undefined ? undefined : String(cmd.effort).trim().toLowerCase();
           if (wanted !== undefined && wanted !== 'off' && !efforts.includes(wanted))
             return reply(cmd, false, undefined, `effort "${wanted}": ${model.id} takes ${efforts.join(' | ') || 'none'} | off`);
-          // a level chosen for the previous model may not exist on this one: then it is off, and said
-          const effortDropped = agent.effort && !efforts.includes(agent.effort) ? agent.effort : undefined;
-          if (effortDropped || wanted !== undefined) agent.effort = undefined;
-          if (wanted && wanted !== 'off') agent.effort = wanted;
+          // no effort given → the model's default (off); a level chosen for the previous model
+          // that this one does not take is reported as dropped
+          const prevEffort = agent.effort;
+          const effortDropped = wanted === undefined && prevEffort && !efforts.includes(prevEffort) ? prevEffort : undefined;
+          agent.effort = wanted && wanted !== 'off' ? wanted : undefined;
           agent.setModel(model);
-          // same as the REPL: an explicit switch becomes the default for new sessions
-          await saveConfig({ ...(await loadConfig()), model: model.id });
+          // an explicit switch becomes the default for new sessions — unless it is session-only
+          const save = cmd.save !== false;
+          if (save) await saveConfig({ ...(await loadConfig()), model: model.id });
           reply(cmd, true, {
             model: model.id,
             warning: keyProblem(model),
             contextWindow: model.contextWindow ?? 128_000,
             effort: agent.effort ?? 'off',
             efforts,
-            ...(effortDropped && wanted === undefined ? { effortDropped } : {})
+            saved: save,
+            ...(effortDropped ? { effortDropped } : {})
           });
         } catch (e: any) {
           reply(cmd, false, undefined, e.message);
