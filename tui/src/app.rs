@@ -1204,8 +1204,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/handoff [session] [note]",
-        "把当前会话的交接摘要发给已有会话（不切换），裸 /handoff 选会话",
-        "Send this session's handoff brief to an existing session (no switch) · bare /handoff picks the session",
+        "把当前会话的交接摘要发给已有会话（当前会话照常继续，不切换），裸 /handoff 选会话",
+        "Send this session's handoff brief to an existing session (you keep working here, no switch) · bare /handoff picks the session",
     ),
     (
         "/handoff list | cancel <id>",
