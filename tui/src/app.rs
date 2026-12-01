@@ -7379,6 +7379,26 @@ impl App {
                     self.todo_buttons.clear();
                     return false;
                 }
+                // hover lights the option under the mouse — the ❯ pointer and highlight
+                // follow, like the pickers. The own-answer line is not a choice row, so
+                // typing an answer there is untouched; number+Enter still picks (it has a
+                // free-text line, so digits are never instant hotkeys).
+                if self.choices.is_some()
+                    && !self.choices_collapsed
+                    && let MouseEventKind::Moved = m.kind
+                {
+                    let pos = Position::new(m.column, m.row);
+                    if let Some((_, idx)) = self
+                        .choice_rows
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                        .cloned()
+                    {
+                        if let Some(c) = self.choices.as_mut() {
+                            c.sel = idx;
+                        }
+                    }
+                }
                 // a click on a choices-panel row picks that option
                 if !self.choice_rows.is_empty()
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
@@ -7557,6 +7577,18 @@ impl App {
                     // the wheel scrolls the /problems list, never the chat behind it
                     let n = self.problem_count();
                     match m.kind {
+                        // hover lights the row under the mouse, like the pickers
+                        MouseEventKind::Moved => {
+                            let pos = Position::new(m.column, m.row);
+                            if let Some(i) = self
+                                .problems_rows
+                                .iter()
+                                .find(|(r, _)| r.contains(pos))
+                                .map(|(_, i)| *i)
+                            {
+                                self.problems_sel = i;
+                            }
+                        }
                         MouseEventKind::ScrollUp => {
                             self.problems_sel = self.problems_sel.saturating_sub(3)
                         }
@@ -22312,6 +22344,38 @@ mod tests {
         // option rows are clickable in the new geometry
         assert!(app.choice_rows.len() >= 2);
         let _ = serve;
+    }
+
+    #[test]
+    fn choice_panel_hover_lights_the_option_pointer_follows() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.choices = Some(Choices {
+            question: "下一步做什么？".into(),
+            preview: vec![],
+            options: vec![
+                ChoiceOption { label: "继续".into(), note: None },
+                ChoiceOption { label: "停下".into(), note: None },
+            ],
+            sel: 0,
+            suggest: None,
+        });
+        let mut t = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        assert!(app.choice_rows.len() >= 2);
+        // hover the second option's row: the ❯ pointer / highlight follow (sel moves)
+        let row1 = app.choice_rows.iter().find(|(_, i)| *i == 1).unwrap().0;
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 2, row1.y);
+        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "hover lights the option");
+        // hovering the own-answer line (below the options) does not move the pointer
+        let last_opt_y = app.choice_rows.iter().map(|(r, _)| r.y).max().unwrap();
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 2, last_opt_y + 2);
+        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "the answer line is not an option");
+        // it stays a number+Enter panel (free-text line): typing a digit is not an instant pick
+        app.input = "2".chars().collect();
+        app.cursor = 1;
+        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "a typed digit did not pick");
     }
 
     #[test]
