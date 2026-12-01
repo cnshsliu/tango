@@ -101,12 +101,16 @@ test('serve: git_state → git_commit → git_push over a real temp repo', async
     let r = await result(1);
     assert.equal(r.ok, true);
     assert.deepEqual([r.data.inside, r.data.dirty, r.data.ahead, r.data.branch], [true, false, 0, 'main']);
+    // sig fingerprints the working tree for the TUI's "nothing to commit" verdict
+    const cleanSig = r.data.sig;
+    assert.match(cleanSig, /^[0-9a-f]{16}$/);
 
     // a change plus a commit ahead of the remote: both labels
     await writeFile(join(work, 'b.txt'), 'two\n');
     send(2, 'git_state');
     r = await result(2);
     assert.equal(r.data.dirty, true, 'the new file counts as uncommitted');
+    assert.notEqual(r.data.sig, cleanSig, 'the fingerprint moves with the tree');
 
     send(3, 'git_commit', { message: 'add b' });
     r = await result(3);
@@ -117,6 +121,7 @@ test('serve: git_state → git_commit → git_push over a real temp repo', async
     send(4, 'git_state');
     r = await result(4);
     assert.deepEqual([r.data.dirty, r.data.ahead], [false, 1], 'one unpushed commit now');
+    assert.equal(r.data.sig, cleanSig, 'committed back to clean: the fingerprint returns');
 
     // push: the remote's tip moves to it
     send(5, 'git_push');
@@ -135,6 +140,7 @@ test('serve: git_state → git_commit → git_push over a real temp repo', async
     send(9, 'git_state');
     r = await result(9);
     assert.deepEqual([r.data.inside, r.data.dirty, r.data.ahead], [false, false, null]);
+    assert.equal(r.data.sig, null, 'no tree outside a repo: no fingerprint');
 
     // a bare /commit refuses instead of committing junk
     send(7, 'git_commit', { message: '  ' });

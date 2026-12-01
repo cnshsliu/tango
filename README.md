@@ -826,7 +826,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | config and trust | `config_show` (→ merged `config`, `sources`, `line`), `trust_status` (→ `root`, `trusted`, `gated`, `line`), `set_trust` (`trusted` → `reload`: restart serve to apply) |
 | permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | version | `version` (→ `version`, `protocol`, `commit` + `dirty` for a git checkout else null, `node`, `platform`, `root`, `model`) |
-| git | `git_state` (→ `inside`, `dirty`, `ahead` — null without an upstream —, `branch`; the TUI's idle-rule labels), `git_commit` (`message` → `short`, `message`; the typed-`/commit <message>` path: `git add -A` first, new files included), `git_push` (→ `pushed`) |
+| git | `git_state` (→ `inside`, `dirty`, `ahead` — null without an upstream —, `branch`, `sig` — a fingerprint of the working tree, null outside a repo; the TUI's idle-rule labels, and `sig` lets the `commit` label retire after a `/commit` turn that changed nothing), `git_commit` (`message` → `short`, `message`; the typed-`/commit <message>` path: `git add -A` first, new files included), `git_push` (→ `pushed`) |
 | directories | `cd` (`dir` → `cwd`, `branch`; `~` expands), `pwd` (→ `cwd`), `cwds` (→ `dirs`, directories used before that still exist), `add_dir` (`dir` → `extraDirs`, `path`) |
 | background work | `bg` (`prompt`, `name`, `long`), `subtask` (`prompt`, `name`; runs in its own worktree), `tasks` (→ `tasks`), `stop_task` (`task`; an older client's `id` is read too) |
 | worktrees | `worktree_create` (`name`, `base`), `worktree_list`, `worktree_merge` (`name`), `worktree_remove` (`name`, `force`) |
@@ -966,7 +966,11 @@ running turn (as often as you like, it never quits mid-turn); when idle, the fir
 when idle, the input rule's right end grows the labels `commit` and `push` for uncommitted
 changes and unpushed commits (checked when each turn ends, and after a commit or a push) and
 always `下一步` — clicking `commit` sends the `/commit` preset prompt (the model looks at the
-diff and writes the commit message itself, the input box's draft is untouched), clicking `push`
+diff and writes the commit message itself, the input box's draft is untouched). When a
+`/commit` turn ends with the working tree unchanged, the model found nothing of this work to
+commit (the dirt left over is other sessions' WIP): the `commit` label then retires until the
+tree changes again, so the button never advertises a commit that would only answer "nothing
+to commit". Clicking `push`
 runs `git push`, and clicking `下一步` opens the quick-reply picker — glued above the input rule,
 where the completions sit: the short answers that end most turns, picking one sends it as its own
 turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from

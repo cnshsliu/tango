@@ -22386,6 +22386,77 @@ mod tests {
     }
 
     #[test]
+    fn a_commit_turn_that_finds_nothing_retires_the_commit_label_until_the_tree_changes() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        // answer a git_state refresh with a dirty tree carrying the given fingerprint
+        let state = |app: &mut App, serve: &mut Serve, sig: &str| {
+            app.refresh_git_state(serve);
+            let id = serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
+            app.frame(
+                json!({"type": "result", "id": id, "ok": true,
+                    "data": {"inside": true, "dirty": true, "ahead": 0, "branch": "main", "sig": sig}}),
+                serve,
+            );
+        };
+        let rule_row = |app: &mut App, t: &mut Terminal<TestBackend>| -> String {
+            t.draw(|f| app.draw(f)).unwrap();
+            let y = app.input_area.y;
+            (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect()
+        };
+        // the tree is dirty — other sessions' WIP — so the commit label shows
+        state(&mut app, &mut serve, "s0");
+        assert!(rule_row(&mut app, &mut t).contains("commit"), "dirty tree: the label shows");
+        // /commit goes out; the turn remembers the tree it started from
+        app.run_slash("/commit", &mut serve);
+        let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(p["cmd"], "prompt");
+        assert_eq!(app.commit_turn_sig.as_deref(), Some("s0"));
+        // the turn ends having committed nothing: the ending refresh answers with the same tree
+        app.frame(json!({"type": "result", "id": p["id"], "ok": true, "data": {}}), &mut serve);
+        assert!(!app.busy);
+        let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(g["cmd"], "git_state", "the turn's end refreshes the state");
+        app.frame(
+            json!({"type": "result", "id": g["id"], "ok": true,
+                "data": {"inside": true, "dirty": true, "ahead": 0, "branch": "main", "sig": "s0"}}),
+            &mut serve,
+        );
+        assert_eq!(app.commit_judged_sig.as_deref(), Some("s0"));
+        let row = rule_row(&mut app, &mut t);
+        assert!(!row.contains("commit"), "nothing of this work to commit: the label retires: {row}");
+        assert!(row.contains('下') || row.contains("next"), "下一步 stays: {row}");
+        // the tree changes (any session edits a file): the label comes back
+        state(&mut app, &mut serve, "s1");
+        assert!(rule_row(&mut app, &mut t).contains("commit"), "a changed tree re-arms the label");
+        // a commit turn that DID commit (the tree changed under it) keeps the label
+        app.run_slash("/commit", &mut serve);
+        let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(json!({"type": "result", "id": p["id"], "ok": true, "data": {}}), &mut serve);
+        let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": g["id"], "ok": true,
+                "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
+            &mut serve,
+        );
+        assert!(rule_row(&mut app, &mut t).contains("commit"), "a turn that committed keeps the label");
+        // an interrupted commit turn judges nothing: the label stays
+        app.run_slash("/commit", &mut serve);
+        let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(json!({"type": "result", "id": p["id"], "ok": false, "error": "interrupted"}), &mut serve);
+        assert_eq!(app.commit_turn_sig, None, "an interrupted turn is not judged");
+        let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": g["id"], "ok": true,
+                "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
+            &mut serve,
+        );
+        assert!(rule_row(&mut app, &mut t).contains("commit"), "the label stays after an interrupt");
+    }
+
+    #[test]
     fn a_blocked_prompt_comes_back_into_the_input_box() {
         let mut app = App::new();
         let mut serve = Serve::mock();
