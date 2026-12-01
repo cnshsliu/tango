@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import type { Agent } from './core/agent.js';
 import {
   hasKey,
+  interfaceLanguage,
   keyProblem,
   loadConfig,
   loadModels,
@@ -656,12 +657,20 @@ async function main(): Promise<void> {
     return;
   }
   const args = parseArgs(process.argv.slice(2));
-  const rescued = rescueLaunchDir();
+  // the launch notice follows the interface language too: --language (TANGO_LANGUAGE) over the
+  // saved setting over the locale — the same resolution serve and the TUI use
+  const launchCfg = await loadConfig().catch(() => ({}) as Config);
+  const langOverride = parseLanguage(process.env.TANGO_LANGUAGE ?? '');
+  const launchLang = interfaceLanguage(langOverride && langOverride !== 'auto' ? langOverride : launchCfg.language);
+  const rescued = rescueLaunchDir(launchLang);
   if (rescued) {
     // serve (and so the TUI) shows it as a chat line: serve.ts reads the variable; a
     // one-shot or REPL run prints it here
     process.env.TANGO_LAUNCH_NOTICE = rescued;
-    if (!args.serve && !args.tui) console.error(dim(`${rescued} — 本次改用 ${homedir()}`));
+    if (!args.serve && !args.tui) {
+      const tail = launchLang === 'zh' ? `本次改用 ${homedir()}` : `using ${homedir()} this run`;
+      console.error(dim(`${rescued} — ${tail}`));
+    }
   }
   if (args.task) return taskMain(args, args.task);
   if (args.version) return console.log(VERSION);

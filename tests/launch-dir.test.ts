@@ -16,7 +16,7 @@ const realFakeHome = realpathSync(fakeHome);
 const realCwd = process.cwd();
 const realCwdFn = process.cwd;
 const realHome = process.env.HOME;
-const notice = () => rescueLaunchDir();
+const notice = () => rescueLaunchDir('zh');
 
 test.after(async () => {
   process.cwd = realCwdFn;
@@ -53,5 +53,15 @@ test('launch directory deleted (Linux: cwd() still answers with a path that is g
   assert.ok(text, 'a notice is returned');
   process.cwd = realCwdFn;
   assert.equal(process.cwd(), realFakeHome);
+  process.chdir(realCwd);
+});
+
+test('the launch notice follows the interface language', { skip: process.platform === 'win32' && 'POSIX cwd semantics' }, () => {
+  process.env.HOME = fakeHome;
+  process.cwd = () => join(fakeHome, 'gone');
+  const en = rescueLaunchDir('en');
+  assert.ok(en && en.includes('no longer exists'), `English notice: ${en}`);
+  assert.ok(!en.includes('已不存在'), 'no Chinese when the language is English');
+  process.cwd = realCwdFn;
   process.chdir(realCwd);
 });

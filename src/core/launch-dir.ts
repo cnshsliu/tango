@@ -7,10 +7,11 @@ import { homedir } from 'node:os';
  * at startup with `ENOENT … uv_cwd` (the TUI: "tango serve exited"). Move to the home directory
  * once, before any subcommand asks.
  *
- * Returns the first half of the notice (what happened), or null when the launch directory is
- * fine; what is used instead depends on the session, so the caller finishes the sentence.
+ * Returns the first half of the notice (what happened) in the interface language, or null when
+ * the launch directory is fine; what is used instead depends on the session, so the caller
+ * finishes the sentence.
  */
-export function rescueLaunchDir(): string | null {
+export function rescueLaunchDir(lang: 'zh' | 'en'): string | null {
   let gone = true;
   try {
     gone = !existsSync(process.cwd());
@@ -20,5 +21,7 @@ export function rescueLaunchDir(): string | null {
   try {
     process.chdir(home);
   } catch {}
-  return '⚠ tango 是在一个已不存在的目录里启动的（比如终端还停在已删除的 worktree 里）';
+  return lang === 'zh'
+    ? '⚠ tango 是在一个已不存在的目录里启动的（比如终端还停在已删除的 worktree 里）'
+    : '⚠ tango was started in a directory that no longer exists (e.g. the terminal still sits in a removed worktree)';
 }
