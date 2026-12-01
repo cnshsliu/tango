@@ -864,8 +864,12 @@ struct ImageAttachment {
 /// A prompt waiting in the local queue: text plus any image paths riding with it.
 #[derive(Clone, Debug, PartialEq)]
 struct QueuedPrompt {
+    /// what goes to the model
     text: String,
     images: Vec<String>,
+    /// what the queue and the chat show instead of the text: a preset prompt's short label
+    /// (same field drives the ❯ row when the queue drains)
+    label: Option<String>,
 }
 
 impl QueuedPrompt {
@@ -875,6 +879,7 @@ impl QueuedPrompt {
         Self {
             text: text.to_string(),
             images: Vec::new(),
+            label: None,
         }
     }
 }
@@ -5923,12 +5928,12 @@ impl App {
                 self.pending.push((id, Pending::Version));
             }
             "/next" => {
-                self.commit_prompt(serve, NEXT_PROMPT);
+                self.commit_prompt(serve, NEXT_PROMPT, Some("/next".into()));
             }
             "/commit" => {
                 if rest.trim().is_empty() {
                     // bare: the model summarizes the work and writes the message
-                    self.commit_prompt(serve, COMMIT_PROMPT);
+                    self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into()));
                 } else {
                     // a typed message is the user's own wording: instant git plumbing, no turn
                     let id = serve.command("git_commit", vec![("message", Value::String(rest.trim().into()))]);
@@ -6150,8 +6155,8 @@ impl App {
             }
             // preset prompts (grok's /commit-push, /commit-pr): the model runs git with its
             // usual tools, so the permission mode still gates `git push`
-            "/commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT),
-            "/commit-pr" => self.commit_prompt(serve, COMMIT_PR_PROMPT),
+            "/commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into())),
+            "/commit-pr" => self.commit_prompt(serve, COMMIT_PR_PROMPT, Some("/commit-pr".into())),
             "/review" | "/security-review" => {
                 let cmd = if head == "/review" {
                     "review"
@@ -7604,7 +7609,7 @@ impl App {
                                         RuleLabel::Commit => {
                                             // the model summarizes and writes the message; the
                                             // draft in the input box stays untouched
-                                            self.commit_prompt(serve, COMMIT_PROMPT);
+                                            self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into()));
                                         }
                                         RuleLabel::Push => {
                                             let id = serve.command("git_push", vec![]);
@@ -7870,7 +7875,7 @@ impl App {
                         "plan" => PLAN_FIRST_PROMPT,
                         _ => NEXT_PROMPT,
                     };
-                    self.commit_prompt(serve, prompt);
+                    self.commit_prompt(serve, prompt, Some(item.label.clone()));
                 }
                 PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
@@ -7934,18 +7939,21 @@ impl App {
 
     /// /commit-push and /commit-pr go out as a prompt: during a turn they queue the way Enter
     /// does, instead of a second prompt overwriting the running one's id
-    fn commit_prompt(&mut self, serve: &mut Serve, prompt: &str) {
+    fn commit_prompt(&mut self, serve: &mut Serve, prompt: &str, label: Option<String>) {
         if self.busy {
-            self.enqueue_prompt(prompt.to_string(), Vec::new());
+            self.enqueue_prompt(prompt.to_string(), vec![], label);
         } else {
-            self.submit_text(serve, prompt.to_string(), vec![]);
+            self.submit_prompt_display(serve, prompt.to_string(), label, vec![]);
         }
     }
 
     /// A prompt joins the local queue: sent in order when the running turn finishes
-    fn enqueue_prompt(&mut self, text: String, images: Vec<String>) {
-        let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
-        self.local_queue.push(QueuedPrompt { text, images });
+    fn enqueue_prompt(&mut self, text: String, images: Vec<String>, label: Option<String>) {
+        let head: String = label
+            .clone()
+            .or_else(|| text.lines().next().map(|l| l.chars().take(40).collect()))
+            .unwrap_or_default();
+        self.local_queue.push(QueuedPrompt { text, images, label });
         self.push(
             tr!(
                 "≡ 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "≡ Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
@@ -7975,7 +7983,7 @@ impl App {
         }
         if let Some(next) = self.local_queue.first().cloned() {
             self.local_queue.remove(0);
-            self.submit_text(serve, next.text, next.images);
+            self.submit_prompt_display(serve, next.text, next.label, next.images);
             // the last queued ask just went out: an open /queue dialog has nothing left
             if self.local_queue.is_empty() {
                 self.queue_dialog = false;
@@ -7985,6 +7993,18 @@ impl App {
     }
 
     fn submit_text(&mut self, serve: &mut Serve, text: String, images: Vec<String>) {
+        self.submit_prompt_display(serve, text, None, images);
+    }
+
+    /// submit_text with an optional display override: preset prompts send their full
+    /// instructions to the model but read as one short labeled line in the chat.
+    fn submit_prompt_display(
+        &mut self,
+        serve: &mut Serve,
+        text: String,
+        display: Option<String>,
+        images: Vec<String>,
+    ) {
         self.turn_started = Some(std::time::Instant::now());
         self.turn_chars = 0;
         self.last_output = self.turn_started;
@@ -8004,11 +8024,14 @@ impl App {
             }
             _ => text,
         };
-        // pin what we're working on: first line, capped for the status bar
+        // pin what we're working on: the label, or the first line capped for the status bar
         let first = text.lines().next().unwrap_or("").to_string();
-        let shown: String = first.chars().take(48).collect();
+        let shown: String = display
+            .clone()
+            .unwrap_or_else(|| first.chars().take(48).collect());
         self.current_prompt = Some(shown);
-        self.push_user(&text);
+        let chat_row = display.unwrap_or(text.clone());
+        self.push_user(&chat_row);
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
@@ -8469,6 +8492,7 @@ impl App {
                 self.local_queue.push(QueuedPrompt {
                     text: text.clone(),
                     images,
+                    label: None,
                 });
                 self.restore_draft(draft);
                 let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
@@ -8898,7 +8922,7 @@ impl App {
                 let (text, images) = self.take_submission();
                 let draft = self.take_history_draft();
                 self.clear_input();
-                self.enqueue_prompt(text, images);
+                self.enqueue_prompt(text, images, None);
                 self.restore_draft(draft);
             }
             KeyCode::Enter => {}
@@ -12383,12 +12407,18 @@ impl App {
                     break;
                 }
                 let head: String = q
-                    .text
-                    .lines()
-                    .next()
-                    .unwrap_or("")
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| {
+                        q.text
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .chars()
+                            .take(iw.saturating_sub(26))
+                            .collect()
+                    })
                     .chars()
-                    .take(iw.saturating_sub(26))
                     .collect();
                 let text_area = Rect {
                     x: inner.x,
@@ -12825,7 +12855,8 @@ impl App {
                 let text_w = inner.width.saturating_sub(steer_w + 3);
                 for (i, q) in self.local_queue.iter().take(inner.height as usize).enumerate() {
                     let y = inner.y + i as u16;
-                    let text = fit_call(&q.text, text_w.saturating_sub(2) as usize);
+                    let shown = q.label.clone().unwrap_or_else(|| q.text.clone());
+                    let text = fit_call(&shown, text_w.saturating_sub(2) as usize);
                     f.render_widget(
                         Paragraph::new(Line::from(vec![
                             Span::styled(icon, self.theme.style(Tone::Muted)),
@@ -15479,9 +15510,10 @@ mod tests {
             assert!(text.contains(rule), "missing: {rule}");
         }
         assert!(!text.contains("gh pr create"), "no pull request from /commit-push");
-        // shown as the user's line (collapsed: it is long), like any preset prompt
-        assert!(app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("粘贴")));
-        assert!(app.current_prompt.as_deref().is_some_and(|p| p.starts_with("(/commit-push) Commit the current changes")));
+        // shown as the user's line: the short label — the model still gets the full preset
+        assert!(app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("/commit-push")));
+        assert!(!app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("粘贴")), "not the whole preset");
+        assert_eq!(app.current_prompt.as_deref(), Some("/commit-push"));
 
         app.busy = false;
         app.run_slash("/commit-pr", &mut serve);
@@ -21641,6 +21673,10 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], COMMIT_PROMPT, "the commit turn is the preset prompt");
+        assert!(
+            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("/commit")),
+            "the bubble shows the short label"
+        );
         assert_eq!(
             app.input.iter().collect::<String>(),
             "草稿还在",
@@ -21681,7 +21717,17 @@ mod tests {
         assert!(app.picker.is_none(), "picker closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
-        assert_eq!(sent["text"], GO_AHEAD_PROMPT);
+        assert_eq!(sent["text"], GO_AHEAD_PROMPT, "the model gets the full preset");
+        // the chat row shows the short label, not the whole English prompt
+        assert!(
+            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("去做")),
+            "the bubble reads as the picked reply: {:?}",
+            app.lines.last().map(|l| l.text.clone())
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language the user writes in")),
+            "not the whole preset"
+        );
         // /next stays the direct keyboard path to what's next (idle: it goes out at once)
         app.busy = false;
         app.run_slash("/next", &mut serve);
