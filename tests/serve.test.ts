@@ -2856,10 +2856,9 @@ test('handoff/takeover: briefs merge into existing sessions without switching', 
     assert.equal(ho.data.targetLive?.pid, b.child.pid, 'B is open in another window: the reply says so');
     const briefReq = JSON.stringify(mock.requests.at(-1));
     assert.ok(briefReq.includes('A-TASK-TEXT') && briefReq.includes('A-NOTE'));
-    // the target's log is untouched until its owner merges
-    assert.ok(!(await readFile(join(home, 'sessions', `${bId}.jsonl`), 'utf8')).includes('A-BRIEF'));
-
-    // live B merges on its next prompt: keeps its own history, gains the brief
+    // live idle B merges on its own within ~2s (idle poll) or at the latest on its next
+    // prompt — either way the merge notice arrives and the next turn carries the brief, so
+    // the timing of the merge is not asserted here (it raced on slow CI runners)
     mock.setScript(say('ok'));
     b.send({ id: 6, cmd: 'prompt', text: 'B-NEXT' });
     await b.until((f: any) => f.type === 'notice' && String(f.text).includes(aId.split('-').at(-1)), 'merge notice');
