@@ -13292,6 +13292,26 @@ impl App {
                     width: w,
                     height: h,
                 }
+            } else if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
+                // a dropdown anchored to the label that opens it (the input info row),
+                // growing upward: left edge at the label, bottom edge just above it,
+                // clamped so it never runs off the right edge or the top
+                let anchor = if p.kind == PickerKind::Mode { self.mode_area } else { self.model_area };
+                if anchor.y > 0 {
+                    Rect {
+                        x: anchor.x.min(area.width.saturating_sub(w)),
+                        y: anchor.y.saturating_sub(h),
+                        width: w,
+                        height: h,
+                    }
+                } else {
+                    Rect {
+                        x: (area.width.saturating_sub(w)) / 2,
+                        y: (area.height.saturating_sub(h)) / 2,
+                        width: w,
+                        height: h,
+                    }
+                }
             } else {
                 Rect {
                     x: (area.width.saturating_sub(w)) / 2,
@@ -17411,6 +17431,48 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "set_model");
         assert_eq!(sent["modelId"], "zhipu-plan/glm-5.4");
+    }
+
+    #[test]
+    fn mode_and_model_pickers_anchor_to_their_label_not_center() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.mode = "auto".into();
+        app.model = "apikeyfan/claude-opus-5-5".into();
+        let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let mode = app.mode_area;
+        let model = app.model_area;
+        assert!(mode.y > 0 && model.y > 0, "anchors populated");
+        // mode picker: bottom edge just above the mode label, left edge at the label
+        app.run_slash("/mode", &mut serve);
+        t.draw(|f| app.draw(f)).unwrap();
+        let pop = app.picker_area;
+        assert_eq!(pop.y + pop.height, mode.y, "mode picker sits right above its label: {pop:?} vs {mode:?}");
+        assert_eq!(pop.x, mode.x.min(100u16.saturating_sub(pop.width)), "left edge at the label, clamped");
+        assert!(pop.y < mode.y, "opens upward, not centered");
+        // model picker: same, anchored to the model label
+        app.picker = None;
+        app.run_slash("/model", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{"current":"apikeyfan/claude-opus-5-5","models":[
+                {"id":"zhipu-plan/glm-5.4","platform":"zhipu","keyed":true},
+                {"id":"apikeyfan/claude-opus-5-5","platform":"apikeyfan","keyed":true}
+            ]}}),
+            &mut serve,
+        );
+        t.draw(|f| app.draw(f)).unwrap();
+        let pop = app.picker_area;
+        assert_eq!(pop.y + pop.height, model.y, "model picker sits right above its label: {pop:?} vs {model:?}");
+        assert_eq!(pop.x, model.x.min(100u16.saturating_sub(pop.width)), "left edge at the label, clamped");
+        // a centered picker (theme) stays centered — only mode/model anchor
+        app.picker = None;
+        app.run_slash("/theme", &mut serve);
+        t.draw(|f| app.draw(f)).unwrap();
+        let pop = app.picker_area;
+        assert_eq!(pop.y, (30u16.saturating_sub(pop.height)) / 2, "theme stays centered");
     }
 
     #[test]

@@ -592,7 +592,8 @@ encodings; or change session files that already exist.
   list has no text-input line**; a list with one (the `?choice` panel's own-answer line, a
   filterable picker's query) takes a number **plus Enter**, so a bare digit can be the start of
   typed text. The `?choice` panel is an inline row, not a floating modal, so a click in the chat
-  does not dismiss it; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
+  does not dismiss it. The mode and model pickers anchor to their label in the input info row
+  and open upward (a dropdown beside the button), while the other pickers stay centered; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
   answering y/n/a. `/mouse off` still hands selection back to the terminal natively.
