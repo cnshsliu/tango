@@ -13115,11 +13115,23 @@ impl App {
             let shown = if two_line { 14 / per } else { 14 };
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = (area.width.min(72)).max(44).min(area.width);
-            let pop = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
+            let pop = if p.kind == PickerKind::QuickReply {
+                // glued above the input rule (above the Queued panel), where the completions
+                // sit: it opened from a click on that line, so the replies belong right there
+                let anchor = if queue_h > 0 { queue_a.y } else { input_a.y };
+                Rect {
+                    x: 0,
+                    y: anchor.saturating_sub(h),
+                    width: area.width,
+                    height: h,
+                }
+            } else {
+                Rect {
+                    x: (area.width.saturating_sub(w)) / 2,
+                    y: (area.height.saturating_sub(h)) / 2,
+                    width: w,
+                    height: h,
+                }
             };
             let title = match p.kind {
                 PickerKind::Model => t("选择模型", "Pick a model"),
@@ -21650,6 +21662,16 @@ mod tests {
         let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["next", "go", "finish", "retry", "plan"]);
         assert_eq!(p.sel, 0, "what's next preselected");
+        // glued above the input rule like the completions, not centered over the chat
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(
+            app.picker_area.y + app.picker_area.height,
+            app.input_area.y,
+            "sits right on the input rule: {:?} vs input {:?}",
+            app.picker_area,
+            app.input_area
+        );
+        assert_eq!(app.picker_area.x, 0, "full width, like the completion popup");
         // picking go-ahead sends that preset prompt as its own turn
         {
             let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == "go").unwrap();
