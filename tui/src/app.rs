@@ -421,11 +421,13 @@ impl Default for ChatLang {
 }
 
 /// A row chat_lines() adds for a fold (never a source line): a turn's header, or a
-/// What a click on the idle rule's right end does: preload `/commit` or run `git push`.
+/// What a click on the idle rule's right end does: commit or push run git, next asks the
+/// model for the next step.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum GitLabel {
+enum RuleLabel {
     Commit,
     Push,
+    Next,
 }
 
 /// folded run's summary. A click on it toggles that fold.
@@ -1408,6 +1410,7 @@ const SLASH: &[(&str, &str, &str)] = &[
         "让模型总结并提交当前改动；带 <message> 则用你的信息直接提交（git add -A）",
         "The model summarizes and commits the changes; with a <message>, commits it directly (git add -A)",
     ),
+    ("/next", "问模型：下一步做什么？", "Ask the model: what's next?"),
     (
         "/subagent <task>",
         "派子代理在独立 worktree 干活，完成后摘要写回本会话",
@@ -1508,6 +1511,18 @@ languages.
 
 Report briefly, in the language the user writes in: the branch and the commit (hash and message), \
 or why you stopped.";
+
+/// The idle rule's 下一步 label, and `/next`: asks the model for the next step, so the user
+/// does not have to type "what's next?" after every turn.
+pub const NEXT_PROMPT: &str = "\
+(/next) What's next?
+
+Suggest the user's next step from where the work stands now.
+1. One concrete action — what to do and how (the command to run, the file to edit, what to ask) \
+— short, in the language the user writes in.
+2. Several open threads: name the most important one, list the rest in one line.
+3. Nothing left to do: say so plainly, and mention what is worth verifying or tidying up \
+(uncommitted changes, failing checks, docs that did not ship with the change).";
 
 /// `/commit-pr`: the same commit, then a pull request. Unlike /commit-push it may create a
 /// branch, because a pull request cannot come from the default branch.
@@ -2375,7 +2390,7 @@ pub struct App {
     git_dirty: bool,
     git_ahead: bool,
     /// the idle rule's commit/push label rects from the last draw, clickable
-    rule_git_areas: Vec<(GitLabel, Rect)>,
+    rule_label_areas: Vec<(RuleLabel, Rect)>,
     btw_id: Option<u64>,
     btw_title: Option<String>,
     vim_override: Option<bool>,
@@ -2643,7 +2658,7 @@ impl App {
             prompt_id: 0,
             git_dirty: false,
             git_ahead: false,
-            rule_git_areas: Vec::new(),
+            rule_label_areas: Vec::new(),
             btw_id: None,
             btw_title: None,
             vim_override: None,
@@ -5884,6 +5899,9 @@ impl App {
                 let id = serve.command("version", vec![]);
                 self.pending.push((id, Pending::Version));
             }
+            "/next" => {
+                self.commit_prompt(serve, NEXT_PROMPT);
+            }
             "/commit" => {
                 if rest.trim().is_empty() {
                     // bare: the model summarizes the work and writes the message
@@ -7556,19 +7574,24 @@ impl App {
                             }
                             // the input rule's git labels (idle only): commit preloads
                             // `/commit <message>` for typing, push runs git push at once
-                            if m.row == self.input_area.y && !self.rule_git_areas.is_empty() {
-                                let hit = self.rule_git_areas.iter().find(|(_, r)| r.contains(pos));
+                            if m.row == self.input_area.y && !self.rule_label_areas.is_empty() {
+                                let hit = self.rule_label_areas.iter().find(|(_, r)| r.contains(pos));
                                 if let Some((label, _)) = hit.copied() {
                                     match label {
-                                        GitLabel::Commit => {
+                                        RuleLabel::Commit => {
                                             // the model summarizes and writes the message; the
                                             // draft in the input box stays untouched
                                             self.commit_prompt(serve, COMMIT_PROMPT);
                                         }
-                                        GitLabel::Push => {
+                                        RuleLabel::Push => {
                                             let id = serve.command("git_push", vec![]);
                                             self.pending.push((id, Pending::GitPush));
                                             self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
+                                        }
+                                        RuleLabel::Next => {
+                                            // "what's next?" without typing it: the preset
+                                            // prompt goes out as its own turn
+                                            self.commit_prompt(serve, NEXT_PROMPT);
                                         }
                                     }
                                     return false;
@@ -11793,7 +11816,7 @@ impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hint_buttons.clear();
-        self.rule_git_areas.clear();
+        self.rule_label_areas.clear();
         self.modal_rect = None;
         // short terminals give the rows to the conversation: no wordmark in the chat
         self.chat_roomy = area.height >= 20;
@@ -12819,20 +12842,26 @@ impl App {
         let dash = self.theme.style(Tone::Muted);
         let rule_right: Vec<Span<'static>> = if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
-        } else if !self.busy && (self.git_dirty || self.git_ahead) {
+        } else if !self.busy {
+            // idle: the git labels (when there is work in them) and always 下一步
             let label = self.theme.style(Tone::Success);
-            let mut v: Vec<Span<'static>> = Vec::new();
+            let mut items: Vec<Span<'static>> = Vec::new();
+            let mut sep = |items: &mut Vec<Span<'static>>| {
+                if !items.is_empty() {
+                    items.push(Span::styled(" · ", dash));
+                }
+            };
             if self.git_dirty {
-                v.push(Span::styled("commit", label));
-            }
-            if self.git_dirty && self.git_ahead {
-                v.push(Span::styled(" · ", dash));
+                items.push(Span::styled("commit", label));
             }
             if self.git_ahead {
-                v.push(Span::styled("push", label));
+                sep(&mut items);
+                items.push(Span::styled("push", label));
             }
-            v.push(Span::styled(" ─", dash));
-            v
+            sep(&mut items);
+            items.push(Span::styled(t("下一步", "next"), label));
+            items.push(Span::styled(" ─", dash));
+            items
         } else {
             Vec::new()
         };
@@ -12855,9 +12884,11 @@ impl App {
         for sp in rule_row.spans.iter() {
             let w = display_width(sp.content.as_ref()) as u16;
             if sp.content == "commit" {
-                self.rule_git_areas.push((GitLabel::Commit, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+                self.rule_label_areas.push((RuleLabel::Commit, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
             } else if sp.content == "push" {
-                self.rule_git_areas.push((GitLabel::Push, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+                self.rule_label_areas.push((RuleLabel::Push, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+            } else if sp.content == "下一步" || sp.content == "next" {
+                self.rule_label_areas.push((RuleLabel::Next, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
             }
             rule_x = rule_x.saturating_add(w);
         }
@@ -21480,14 +21511,20 @@ mod tests {
         let row: String = (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect();
         assert!(row.contains("commit") && row.contains("push"), "rule row: {row}");
         assert!(row.starts_with('─') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
-        assert_eq!(app.rule_git_areas.len(), 2, "both labels hit-testable");
-        let (first, commit_r) = app.rule_git_areas[0];
-        assert_eq!(first, GitLabel::Commit);
-        let (_, push_r) = app.rule_git_areas[1];
-        // dirty only → commit label alone
+        // both git labels plus the always-on 下一步
+        assert!(row.contains('下') || row.contains("next"), "rule row: {row}");
+        assert_eq!(app.rule_label_areas.len(), 3, "commit, push and next hit-testable");
+        let (first, commit_r) = app.rule_label_areas[0];
+        assert_eq!(first, RuleLabel::Commit);
+        let (_, push_r) = app.rule_label_areas[1];
+        let (third, next_r) = app.rule_label_areas[2];
+        assert_eq!(third, RuleLabel::Next);
+        // clean tree → only 下一步 stays
+        app.git_dirty = false;
         app.git_ahead = false;
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.rule_git_areas.len(), 1);
+        assert_eq!(app.rule_label_areas.len(), 1);
+        app.git_dirty = true;
         app.git_ahead = true;
         t.draw(|f| app.draw(f)).unwrap();
         // click commit: the model summarizes — a prompt turn goes out, the draft stays put
@@ -21520,6 +21557,11 @@ mod tests {
         down(&mut app, &mut serve, push_r);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "git_push");
+        // click 下一步: the what's-next prompt goes out as its own turn
+        down(&mut app, &mut serve, next_r);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], NEXT_PROMPT);
     }
 
     #[test]

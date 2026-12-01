@@ -260,7 +260,7 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
-`/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/clear`, `/rewind`, `/undo`,
+`/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
 `/redo`, `/fork`, `/handoff`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
 `/help`, `/exit`. `/model <id>` also saves the choice as the default for new sessions. Model ids
 match fuzzily everywhere (`-m` too): case-insensitive subsequence — `glm54` finds `zhipu-plan/glm-5.4`,
@@ -949,10 +949,12 @@ one rule: only `/exit` (or `/quit`) or a deliberate double Ctrl+C leaves the ses
 staged: with text in the input it clears the input first; with an empty input it interrupts the
 running turn (as often as you like, it never quits mid-turn); when idle, the first press shows
 "再按一次 Ctrl+C 退出" on the input rule and a second one within 2s quits (any other key cancels);
-when idle, the input rule's right end grows `commit` and `push` labels for uncommitted changes and
-unpushed commits (checked when each turn ends, and after a commit or a push): clicking `commit`
-sends the `/commit` preset prompt — the model looks at the diff and writes the commit message
-itself, the input box's draft is untouched; clicking `push` runs `git push`;
+when idle, the input rule's right end grows the labels `commit` and `push` for uncommitted
+changes and unpushed commits (checked when each turn ends, and after a commit or a push) and
+always `下一步` — clicking `commit` sends the `/commit` preset prompt (the model looks at the
+diff and writes the commit message itself, the input box's draft is untouched), clicking `push`
+runs `git push`, and clicking `下一步` sends the `/next` preset prompt — "what's next?" — as its
+own turn;
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be
 double-quoted, as the launcher writes it on Windows: `"C:\Program Files\nodejs\node.exe" "C:\Users\My Name\tango\bin\tango.js"`).
