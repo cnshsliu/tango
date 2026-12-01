@@ -2290,6 +2290,9 @@ pub struct App {
     theme: Theme,
     /// transient confirmation ("已复制 …") drawn over the chat's top-right corner, never a chat line
     toast: Option<(String, std::time::Instant)>,
+    /// a finished chat selection and the rect of its "发送到输入框" affordance: one click
+    /// quotes the text into the input box; any key or other click dismisses it
+    sel_send: Option<(String, Rect)>,
     /// argument completion candidates, fetched quietly on hello (models) and after each
     /// turn (sessions: new ones appear while this one runs)
     arg_models: Vec<String>,
@@ -2570,6 +2573,7 @@ impl App {
         Self {
             theme: Theme::dark(),
             toast: None,
+            sel_send: None,
             arg_models: Vec::new(),
             arg_sessions: Vec::new(),
             mouse: true,
@@ -3198,7 +3202,48 @@ impl App {
                 }
                 Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
             }
+            // the copy also arms "send to input" right where the drag ended: quoting beats
+            // copy-paste when the next step is asking about what was selected
+            let label = t("发送到输入框", "Send to input");
+            let w = (display_width(label) + 4) as u16; // "[ " + label + " ]"
+            let right = self.chat_area.x + self.chat_area.width.saturating_sub(w);
+            let x = column.saturating_add(1).clamp(self.chat_area.x, right.max(self.chat_area.x));
+            let y = if row + 1 < self.chat_area.bottom() {
+                row + 1
+            } else {
+                row.saturating_sub(1)
+            };
+            self.sel_send = Some((text, Rect { x, y, width: w, height: 1 }));
         }
+    }
+
+    /// A selection sent to the input box: marked so the model reads it as a quote, not as
+    /// the user's own words — inline backticks for one clean line, a `> ` block for the rest
+    /// (Markdown's quote conventions; every model knows them).
+    fn quote_for_input(text: &str) -> String {
+        let trimmed = text.trim();
+        if !trimmed.contains('`') && !trimmed.contains('\n') && display_width(trimmed) <= 80 {
+            format!("`{trimmed}` ")
+        } else {
+            let mut out = String::new();
+            for line in trimmed.split('\n') {
+                out.push_str("> ");
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+            out
+        }
+    }
+
+    /// The "发送到输入框" click: the quote lands at the end of the draft, cursor after it.
+    fn send_selection_to_input(&mut self, text: &str) {
+        let quote = Self::quote_for_input(text);
+        if !self.input.is_empty() && self.input.last().is_some_and(|&c| c != '\n') {
+            self.input.push('\n');
+        }
+        self.input.extend(quote.chars());
+        self.cursor = self.input.len();
+        self.toast(t("引用已加入输入框", "quote added to the input box"));
     }
 
     /// The display char index under a screen position in the input box, using the
@@ -7423,13 +7468,28 @@ impl App {
                     }
                 } else {
                     match m.kind {
-                        MouseEventKind::ScrollUp => self.scroll_back += 3,
-                        MouseEventKind::ScrollDown => self.scroll_chat_down(3),
+                        MouseEventKind::ScrollUp => {
+                            self.sel_send = None; // the text under it scrolled away
+                            self.scroll_back += 3
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.sel_send = None;
+                            self.scroll_chat_down(3)
+                        }
                         // one ordered click handler: input-box image chip → jump badge →
                         // chat press (selection anchor; chips/paths/viewers wait for
                         // release so a drag from anywhere can select text)
                         MouseEventKind::Down(MouseButton::Left) => {
                             let pos = Position::new(m.column, m.row);
+                            // the selection's "发送到输入框" label: quote into the input box
+                            if let Some((text, rect)) = self.sel_send.clone() {
+                                if rect.contains(pos) {
+                                    self.sel_send = None;
+                                    self.send_selection_to_input(&text);
+                                    return false;
+                                }
+                                self.sel_send = None; // any other press dismisses it
+                            }
                             // clicking the history emoji at the left of the status bar opens /history
                             if self.history_area.width > 0 && self.history_area.contains(pos) {
                                 self.run_slash("/history", serve);
@@ -8022,6 +8082,8 @@ impl App {
     fn key(&mut self, k: crossterm::event::KeyEvent, serve: &mut Serve) {
         // any key may edit the input, which would make the display indices stale
         self.input_sel = None;
+        // …and retires the selection's "发送到输入框" affordance with it
+        self.sel_send = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // any other key cancels a pending "press Ctrl+C again to exit"
         let exit_armed = self.exit_armed.take();
@@ -12126,6 +12188,14 @@ impl App {
                 height: 1,
             };
             f.render_widget(Paragraph::new(label).style(success.reversed()), area);
+        }
+        // the selection's "发送到输入框" label, right where the drag ended
+        if let Some((_, rect)) = &self.sel_send {
+            let label = format!("[ {} ]", t("发送到输入框", "Send to input"));
+            f.render_widget(
+                Paragraph::new(label).style(self.theme.style(Tone::Success).reversed()),
+                *rect,
+            );
         }
         self.jump_area = Rect::default();
         if jump_h == 1 {
@@ -20515,6 +20585,66 @@ mod tests {
         dblclick(&mut app, 0, 3);
         assert!(app.viewer.is_none(), "double-click off the path opens nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chat_selection_quotes_into_the_input_box() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // a terminal draw sizes chat_area, which the release clamps the label into;
+        // it also rebuilds chat_rows, so the rows are laid in after it
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        app.chat_inner_w = 200;
+        app.chat_scroll_offset = 0;
+        app.chat_rows = wrap_chat_rows(&["看这条错误 Error: boom at line 3".to_string()], 200);
+        app.chat_press(0, 4);
+        app.chat_drag(0, 30);
+        app.chat_release(0, 0, 30);
+        let (text, rect) = app.sel_send.clone().expect("the affordance armed");
+        assert!(text.contains("Error: boom"), "{text}");
+        assert!(
+            rect.y == app.chat_area.y + 1 && rect.width >= 6,
+            "right under the release: {rect:?}"
+        );
+        // clicking it quotes into the input box
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
+        assert!(app.sel_send.is_none(), "used up");
+        let input: String = app.input.iter().collect();
+        assert!(
+            input.starts_with("`条错误 Error: boom at line`"),
+            "single clean line gets inline backticks: {input}"
+        );
+        assert_eq!(app.cursor, app.input.len(), "cursor sits after the quote");
+        // any key dismisses a fresh one
+        app.input.clear();
+        app.cursor = 0;
+        app.chat_press(0, 4);
+        app.chat_drag(0, 30);
+        app.chat_release(0, 0, 30);
+        assert!(app.sel_send.is_some());
+        app.key(KeyCode::Char('x').into(), &mut serve);
+        assert!(app.sel_send.is_none(), "any key dismisses");
+        let input: String = app.input.iter().collect();
+        assert_eq!(input, "x", "the keypress itself, nothing inserted");
+    }
+
+    #[test]
+    fn quote_for_input_marks_multi_line_and_backticked_text_as_a_block() {
+        assert_eq!(App::quote_for_input("boom"), "`boom` ");
+        assert_eq!(App::quote_for_input("  a b  "), "`a b` ");
+        // multi-line: a Markdown quote block, one `> ` per line
+        assert_eq!(App::quote_for_input("line 1\nline 2"), "> line 1\n> line 2\n");
+        // contains a backtick: the inline form would break
+        assert_eq!(App::quote_for_input("use `x`"), "> use `x`\n");
+        // existing input is kept, the quote follows on its own line
+        let mut app = App::new();
+        app.input = "这是什么".chars().collect();
+        app.cursor = app.input.len();
+        app.send_selection_to_input("line 1\nline 2");
+        let input: String = app.input.iter().collect();
+        assert_eq!(input, "这是什么\n> line 1\n> line 2\n");
     }
 
     #[test]

@@ -576,7 +576,11 @@ encodings; or change session files that already exist.
   the draft returns to the box. Inside a multi-line entry Up/Down move the cursor between
   lines first. With no history at all, Up/Down still scroll the chat.
 - **Mouse basics** (Claude Code / OpenCode parity): drag in the chat to select — whole
-  logical lines highlight and release copies them to the system clipboard. In the chat a
+  logical lines highlight and release copies them to the system clipboard, and leaves a small
+  **`[ 发送到输入框 ]`** label where the drag ended: click it and the text is quoted into the input
+  box — one clean line as `` `text` ``, anything longer (or containing a backtick) as a Markdown
+  `> ` quote block, so the model reads it as quoted text rather than your own words. Any key or
+  other click dismisses the label. In the chat a
   single click only anchors a selection; a **double-click** acts — on a complete local file
   path (absolute, `./…`, `~/…`, `:line` suffix tolerated) it opens the file in the read-only
   viewer, on a `Worked for` line or a run's `🔧 …` summary it folds/opens that turn or run, on

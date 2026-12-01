@@ -68,6 +68,7 @@ git diff | tango "review this patch"
 | Fold a whole turn to one line, or open it | Alt+F, or double-click its `Worked for 35s ⌄` line: folded, only `Worked for 35s ›` stays under your prompt |
 | Open or fold a run of tool calls | Alt+G (the newest run), or double-click its `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` line |
 | Read the model's full reasoning | Double-click a thinking block to expand / collapse it |
+| Quote chat text into a question | Drag to select it: release copies it to the clipboard and leaves a small `[ 发送到输入框 ]` label where the drag ended. Click the label and the text is quoted into the input box — a single clean line as `` `text` ``, longer text (or text with a backtick) as a Markdown `> ` quote block — so the model knows it is quoted, not yours. Any key or other click dismisses the label |
 | Copy over SSH or inside tmux | Works by default: over SSH tango copies through the terminal (OSC 52). In tmux set `set -g set-clipboard on`; if it still fails, try `/clipboard osc52` |
 | Emoji show as boxes or misalign | `/ascii on` draws them (and the thinking robot) as plain ASCII |
 | Screen tears or flickers while streaming | Use a terminal with synchronized output (iTerm2, Kitty, WezTerm, Ghostty, Alacritty, Windows Terminal, recent tmux); tango sends each frame as one update |
