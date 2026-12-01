@@ -13525,14 +13525,12 @@ impl App {
                                     Some(level) => format!("{} · effort {level}", it.note),
                                     None => it.note.clone(),
                                 };
-                                let note: String = note
-                                    .chars()
-                                    .take((inner.width as usize).saturating_sub(label_w + 9))
-                                    .collect();
-                                vec![Line::from(Span::styled(
-                                    format!(" {marks} {}{} {}", it.label, " ".repeat(pad), note),
-                                    style,
-                                ))]
+                                // clip the note by DISPLAY width to the room actually left after
+                                // the label (char-count truncation cut CJK/English notes short)
+                                let prefix = format!(" {marks} {}{} ", it.label, " ".repeat(pad));
+                                let avail = (inner.width as usize).saturating_sub(display_width(&prefix));
+                                let note = clip_to_width(&note, avail);
+                                vec![Line::from(Span::styled(format!("{prefix}{note}"), style))]
                             }
                         }
                     }
@@ -20773,6 +20771,29 @@ mod tests {
         app.key(KeyCode::Char('2').into(), &mut serve);
         assert_eq!(serve.sent.len(), n, "nothing to work on");
         assert!(app.lines.iter().any(|l| l.text.contains("没有未完成的待办")));
+    }
+
+    #[test]
+    fn quick_reply_notes_show_full_text_not_truncated() {
+        use ratatui::{Terminal, backend::TestBackend};
+        with_lang(crate::lang::Lang::En, || {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            app.open_quick_picker();
+            let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let screen: String = (0..24)
+                .map(|y| (0..100).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            // the longest option's description must be fully present (it used to be cut short)
+            assert!(
+                screen.contains("No checkpoint questions; report when it is done"),
+                "full note shown: {screen}"
+            );
+            assert!(screen.contains("One concrete suggestion"), "next note shown: {screen}");
+            let _ = serve;
+        });
     }
 
     #[test]
