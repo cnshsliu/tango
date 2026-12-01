@@ -812,7 +812,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | config and trust | `config_show` (→ merged `config`, `sources`, `line`), `trust_status` (→ `root`, `trusted`, `gated`, `line`), `set_trust` (`trusted` → `reload`: restart serve to apply) |
 | permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | version | `version` (→ `version`, `protocol`, `commit` + `dirty` for a git checkout else null, `node`, `platform`, `root`, `model`) |
-| git | `git_state` (→ `inside`, `dirty`, `ahead` — null without an upstream —, `branch`; the TUI's idle-rule labels), `git_commit` (`message` → `short`, `message`; `git add -A` first, new files included), `git_push` (→ `pushed`) |
+| git | `git_state` (→ `inside`, `dirty`, `ahead` — null without an upstream —, `branch`; the TUI's idle-rule labels), `git_commit` (`message` → `short`, `message`; the typed-`/commit <message>` path: `git add -A` first, new files included), `git_push` (→ `pushed`) |
 | directories | `cd` (`dir` → `cwd`, `branch`; `~` expands), `pwd` (→ `cwd`), `cwds` (→ `dirs`, directories used before that still exist), `add_dir` (`dir` → `extraDirs`, `path`) |
 | background work | `bg` (`prompt`, `name`, `long`), `subtask` (`prompt`, `name`; runs in its own worktree), `tasks` (→ `tasks`), `stop_task` (`task`; an older client's `id` is read too) |
 | worktrees | `worktree_create` (`name`, `base`), `worktree_list`, `worktree_merge` (`name`), `worktree_remove` (`name`, `force`) |
@@ -951,7 +951,8 @@ running turn (as often as you like, it never quits mid-turn); when idle, the fir
 "再按一次 Ctrl+C 退出" on the input rule and a second one within 2s quits (any other key cancels);
 when idle, the input rule's right end grows `commit` and `push` labels for uncommitted changes and
 unpushed commits (checked when each turn ends, and after a commit or a push): clicking `commit`
-preloads `/commit ` for the message, clicking `push` runs `git push`;
+sends the `/commit` preset prompt — the model looks at the diff and writes the commit message
+itself, the input box's draft is untouched; clicking `push` runs `git push`;
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be
 double-quoted, as the launcher writes it on Windows: `"C:\Program Files\nodejs\node.exe" "C:\Users\My Name\tango\bin\tango.js"`).

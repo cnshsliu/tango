@@ -1404,9 +1404,9 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/status", "会话信息", "Session information"),
     ("/version", "版本详情：tango/TUI/Node/平台/提交/安装位置", "Version details: tango, TUI, Node, platform, commit, install location"),
     (
-        "/commit <message>",
-        "提交工作区全部改动（含新文件，git add -A 后 commit）",
-        "Commit all working-tree changes, new files included (git add -A, then commit)",
+        "/commit [message]",
+        "让模型总结并提交当前改动；带 <message> 则用你的信息直接提交（git add -A）",
+        "The model summarizes and commits the changes; with a <message>, commits it directly (git add -A)",
     ),
     (
         "/subagent <task>",
@@ -1488,6 +1488,26 @@ Never force-push, never push tags or other branches.
 
 Report briefly, in the language the user writes in: the branch, the commit (hash and message) \
 and the remote it went to, or why you stopped.";
+
+/// `/commit` bare, and the idle rule's `commit` label: the model summarizes the work and
+/// writes the message — the same rules as /commit-push, minus the push.
+pub const COMMIT_PROMPT: &str = "(/commit) Commit the current changes.
+
+1. Look first: git status, git diff (staged and unstaged), and git log --oneline -20.
+2. Commit only what belongs to this piece of work. Stage by explicit path (git add <paths>), \
+never `git add -A` or `git add .`: leave unrelated modified files and unrelated untracked files \
+alone. Never commit secrets or credentials (.env, tokens, keys), nor build output the repository \
+does not already track.
+3. Run the repository's check first when it has a quick one (AGENTS.md, package.json or the \
+Makefile say which). If it fails because of these changes, stop and report: do not commit.
+4. Stay on the current branch. Write one commit that says what changed and why. Its message \
+follows this repository's existing commits in language and style (an English history gets an \
+English message, a 中文 history gets 中文; the same kind of prefix and length) and never mixes \
+languages.
+5. Nothing to commit: say so.
+
+Report briefly, in the language the user writes in: the branch and the commit (hash and message), \
+or why you stopped.";
 
 /// `/commit-pr`: the same commit, then a pull request. Unlike /commit-push it may create a
 /// branch, because a pull request cannot come from the default branch.
@@ -5866,11 +5886,10 @@ impl App {
             }
             "/commit" => {
                 if rest.trim().is_empty() {
-                    self.push(
-                        t("/commit <message> · 提交工作区全部改动（含新文件）", "/commit <message> · commits all working-tree changes, new files included"),
-                        Tone::Muted,
-                    );
+                    // bare: the model summarizes the work and writes the message
+                    self.commit_prompt(serve, COMMIT_PROMPT);
                 } else {
+                    // a typed message is the user's own wording: instant git plumbing, no turn
                     let id = serve.command("git_commit", vec![("message", Value::String(rest.trim().into()))]);
                     self.pending.push((id, Pending::GitCommit));
                     self.push(t("⎇ git commit 提交中 …", "⎇ git commit running …"), Tone::Muted);
@@ -7542,14 +7561,9 @@ impl App {
                                 if let Some((label, _)) = hit.copied() {
                                     match label {
                                         GitLabel::Commit => {
-                                            if self.input.is_empty() {
-                                                let draft: Vec<char> = "/commit ".chars().collect();
-                                                self.cursor = draft.len();
-                                                self.input = draft;
-                                                self.toast(t("写下提交信息后回车", "type the commit message and press Enter"));
-                                            } else {
-                                                self.toast(t("输入框里有文字 — 提交请用 /commit <信息>", "the input box has text — commit with /commit <message>"));
-                                            }
+                                            // the model summarizes and writes the message; the
+                                            // draft in the input box stays untouched
+                                            self.commit_prompt(serve, COMMIT_PROMPT);
                                         }
                                         GitLabel::Push => {
                                             let id = serve.command("git_push", vec![]);
@@ -21476,7 +21490,7 @@ mod tests {
         assert_eq!(app.rule_git_areas.len(), 1);
         app.git_ahead = true;
         t.draw(|f| app.draw(f)).unwrap();
-        // click commit: the input box takes the /commit draft
+        // click commit: the model summarizes — a prompt turn goes out, the draft stays put
         let down = |app: &mut App, serve: &mut Serve, r: Rect| {
             app.handle(
                 Event::Mouse(crossterm::event::MouseEvent {
@@ -21488,20 +21502,24 @@ mod tests {
                 serve,
             );
         };
+        app.input = "草稿还在".chars().collect();
+        app.cursor = app.input.len();
         down(&mut app, &mut serve, commit_r);
-        let input: String = app.input.iter().collect();
-        assert_eq!(input, "/commit ", "commit click preloads the draft");
-        // click push: the command goes out at once
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], COMMIT_PROMPT, "the commit turn is the preset prompt");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "草稿还在",
+            "the draft is untouched"
+        );
         app.input.clear();
         app.cursor = 0;
+        app.busy = false;
+        // click push: the command goes out at once
         down(&mut app, &mut serve, push_r);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "git_push");
-        // typed input is not clobbered by a commit click
-        app.input = "我在写".chars().collect();
-        app.cursor = app.input.len();
-        down(&mut app, &mut serve, commit_r);
-        assert_eq!(app.input.iter().collect::<String>(), "我在写");
     }
 
     #[test]
@@ -21537,11 +21555,11 @@ mod tests {
             "git_state",
             "state refreshed after a commit"
         );
-        // a bare /commit explains itself and sends nothing
-        let before = serve.sent.len();
+        // a bare /commit is the model turn: the preset prompt goes out
         app.run_slash("/commit", &mut serve);
-        assert_eq!(serve.sent.len(), before);
-        assert!(app.lines.iter().any(|l| l.text.contains("/commit <message>")));
+        let bare: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(bare["cmd"], "prompt");
+        assert_eq!(bare["text"], COMMIT_PROMPT);
     }
 
     #[test]
