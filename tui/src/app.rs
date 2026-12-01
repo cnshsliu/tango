@@ -7414,6 +7414,12 @@ impl App {
                     if let MouseEventKind::Down(MouseButton::Left) = m.kind
                         && !self.picker_area.contains(pos)
                     {
+                        // the quick replies are a dropdown: a click anywhere outside closes
+                        // it and does nothing else
+                        if kind == PickerKind::QuickReply {
+                            self.picker = None;
+                            return false;
+                        }
                         let on_label = self.mode_area.width > 0 && self.mode_area.contains(pos);
                         let on_hint = self.footer_mode_area.width > 0 && self.footer_mode_area.contains(pos);
                         if on_label || on_hint {
@@ -21728,6 +21734,15 @@ mod tests {
         let inner_w = app.picker_area.width.saturating_sub(2) as usize;
         let label_w = app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.label)).max().unwrap();
         assert!(inner_w >= 6 + label_w + 1 + app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.note)).max().unwrap(), "the widest row fits: inner {inner_w}");
+        // a click outside closes it and does nothing else (dropdown behavior)
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 2, 2);
+        assert!(app.picker.is_none(), "click outside closes");
+        let sent_after_close = serve.sent.len();
+        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 2, 2);
+        assert_eq!(serve.sent.len(), sent_after_close, "nothing went out");
+        // open again from the label
+        down(&mut app, &mut serve, next_r);
+        assert!(app.picker.is_some(), "the label opens it again");
         // picking go-ahead sends that preset prompt as its own turn
         {
             let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == "go").unwrap();
