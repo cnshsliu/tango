@@ -1795,6 +1795,7 @@ enum TodoAction {
     Reply(usize),  // preload a heuristic question into the input box for answering
     Drop(usize),   // dismiss without acting
     Done(usize),   // a note: tick / untick
+    Work(usize),   // a note: send its text as the next prompt — go do it
 }
 
 /// How bad a language-server problem is; the order is the list's (errors first).
@@ -3818,6 +3819,15 @@ impl App {
                     self.save_notes();
                 }
             }
+            TodoAction::Work(i) => {
+                // go do it: the note's own words become the next prompt, and it leaves the
+                // list (it is being worked now, like a run suggestion)
+                if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone()) {
+                    self.todos.remove(i);
+                    self.save_notes();
+                    self.submit_text(serve, text, vec![]);
+                }
+            }
             TodoAction::Drop(i) => {
                 if i < self.todos.len() {
                     let was_note = matches!(self.todos[i].kind, TodoKind::Note { .. });
@@ -3854,9 +3864,14 @@ impl App {
                     TodoKind::Choice { .. } => TodoAction::Expand(sel),
                     TodoKind::Suggest { .. } => TodoAction::Run(sel),
                     TodoKind::Question { .. } => TodoAction::Reply(sel),
-                    TodoKind::Note { .. } => TodoAction::Done(sel),
+                    // a note: go do it (send its text), not tick it done
+                    TodoKind::Note { .. } => TodoAction::Work(sel),
                 };
                 self.todo_action(serve, act);
+            }
+            // x ticks a note done / undone (the [完成] button); enter works on it instead
+            KeyCode::Char('x') if n > 0 => {
+                self.todo_action(serve, TodoAction::Done(sel))
             }
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if n > 0 => {
                 self.todo_action(serve, TodoAction::Drop(sel))
@@ -12671,7 +12686,7 @@ impl App {
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
                 t("待办 · Todo", "To-do"),
-                t("↑↓ 选择 · enter 完成/展开/执行/答复 · d 删除/忽略 · esc 关闭", "↑↓ select · enter done/expand/run/answer · d delete/dismiss · esc close"),
+                t("↑↓ 选择 · enter 去做/展开/执行/答复 · x 完成 · d 删除/忽略 · esc 关闭", "↑↓ select · enter work/expand/run/answer · x done · d delete/dismiss · esc close"),
                 self.theme,
             );
             self.todo_buttons.clear();
@@ -12718,12 +12733,14 @@ impl App {
                             "☐"
                         },
                         text.clone(),
+                        t("[去做]", "[Work]"),
                         if *done { t("[取消]", "[Cancel]") } else { t("[完成]", "[Done]") },
-                        t("[删除]", "[Delete]"),
+                        TodoAction::Work(i),
                         TodoAction::Done(i),
-                        TodoAction::Drop(i),
                     ),
                 };
+                // a note's second button is [完成] (not a delete), so it is not warning-red
+                let b2_style = if matches!(&item.kind, TodoKind::Note { .. }) { btn_style } else { del_style };
                 // a finished note reads as struck through and dim
                 let head_style = if matches!(&item.kind, TodoKind::Note { done: true, .. }) {
                     Style::default().add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
@@ -12759,7 +12776,7 @@ impl App {
                     height: 1,
                 };
                 f.render_widget(Paragraph::new(b1_label).style(btn_style), b1);
-                f.render_widget(Paragraph::new(b2_label).style(del_style), b2);
+                f.render_widget(Paragraph::new(b2_label).style(b2_style), b2);
                 self.todo_buttons.push((b1, act1));
                 self.todo_buttons.push((b2, act2));
                 y += 1;
@@ -22799,11 +22816,11 @@ mod tests {
         };
         assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
         assert_eq!(note(&app, 1), ("回复邮件".into(), false));
-        app.key(KeyCode::Enter.into(), &mut serve);
+        app.key(KeyCode::Char('x').into(), &mut serve);
         assert_eq!(note(&app, 1), ("回复邮件".into(), true));
         assert!(serve.sent.is_empty(), "ticking is local");
-        app.key(KeyCode::Enter.into(), &mut serve);
-        assert_eq!(note(&app, 1), ("回复邮件".into(), false), "enter unticks too");
+        app.key(KeyCode::Char('x').into(), &mut serve);
+        assert_eq!(note(&app, 1), ("回复邮件".into(), false), "x unticks too");
         // d deletes the selected note and leaves the rest
         app.key(KeyCode::Char('d').into(), &mut serve);
         assert_eq!(app.todos.len(), 2);
@@ -22816,6 +22833,50 @@ mod tests {
         // a new prompt does not retire notes (only heuristic questions retire)
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         assert!(app.todos.iter().any(|t| matches!(t.kind, TodoKind::Note { .. })));
+    }
+
+    #[test]
+    fn enter_on_a_note_works_on_it_sends_the_text_as_a_prompt() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修复登录 bug", &mut serve);
+        assert!(app.todo_dialog);
+        assert_eq!(app.todo_sel, 0);
+        // Enter goes do it: the note's own words become the prompt, and it leaves the list
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], "修复登录 bug");
+        assert!(app.todos.is_empty(), "the note is being worked, so it leaves the list");
+        // the [去做] button does the same as Enter
+        app.run_slash("/todo 写回归测试", &mut serve);
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let work_btn = app
+            .todo_buttons
+            .iter()
+            .find(|(_, a)| matches!(a, TodoAction::Work(_)))
+            .map(|(r, _)| *r)
+            .expect("a [去做] button");
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: work_btn.x,
+                row: work_btn.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "写回归测试");
+        assert!(app.todos.is_empty());
+        // x still ticks done instead (local, sends nothing)
+        app.run_slash("/todo 另一条", &mut serve);
+        let before = serve.sent.len();
+        app.key(KeyCode::Char('x').into(), &mut serve);
+        assert_eq!(serve.sent.len(), before, "x is local");
+        assert!(matches!(&app.todos[0].kind, TodoKind::Note { done: true, .. }));
     }
 
     #[test]
@@ -22840,7 +22901,7 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/todo 甲一", &mut serve);
         app.run_slash("/todo 甲二", &mut serve);
-        app.key(KeyCode::Enter.into(), &mut serve); // 甲二 done
+        app.key(KeyCode::Char('x').into(), &mut serve); // 甲二 done
         app.serve_cwd = Some(dir.join("b"));
         app.run_slash("/todo 乙一", &mut serve);
         // a fresh app in a sees a's notes as they were left (open first, done after)

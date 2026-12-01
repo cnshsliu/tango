@@ -580,7 +580,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/commit-pr` | The same commit, then a pull request opened with `gh pr create`; the URL comes back in the reply. On the default branch it creates a feature branch first |
 | `/diff [--staged] [paths]` | Read-only view of the working-tree (or staged) patch |
 | `/btw <question>` | Ask about the current context without tools. The answer isn't saved. *Waits for the turn* |
-| `/todo [内容]` | `/todo 买菜` adds a note and opens the list on it. The list holds your notes and the model's pending choices (❓) and suggestions, and you act on them one by one: click a row's buttons, or ↑↓/`j` `k`/1-9 to pick a row, Enter to act on it (完成 ticks a note or unticks it, 展开 a choice, 执行 a suggestion, 答复 a question), `d` to drop it, Esc/`q` to close. Notes come first, open ones before ticked ones, and are saved per directory in `~/.tango/todos.json` |
+| `/todo [内容]` | `/todo 买菜` adds a note and opens the list on it. The list holds your notes and the model's pending choices (❓) and suggestions, and you act on them one by one: click a row's buttons, or ↑↓/`j` `k`/1-9 to pick a row, Enter to act on it — on a note it **goes and does it** (the note's text is sent as the next prompt and leaves the list; the [去做] button does the same), 展开 a choice, 执行 a suggestion, 答复 a question; `x` ticks a note done/undone ([完成]), `d` to drop it, Esc/`q` to close. Notes come first, open ones before ticked ones, and are saved per directory in `~/.tango/todos.json` |
 
 ### Context, memory and skills
 

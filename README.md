@@ -620,8 +620,9 @@ encodings; or change session files that already exist.
   it also works from the keyboard: ↑↓/`j` `k` or `1`–`9` select a row, Enter/`m` merges it, `d`/Delete
   removes it, `a` merges all, `c` clears, Esc/`q` closes. The dialog closes by itself once the
   queue is empty (merge all, clear, or the last item merged, removed or sent). `/todo` (your notes, pending ❓ choices and
-  suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it (完成 ticks a note, 展开 / 执行 / 答复
-  the rest), `d`/Delete drops it, Esc/`q` closes; the row buttons stay clickable. `/todo 买菜` adds a note
+  suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
+  **goes and does it** (the note's text is sent as the next prompt and leaves the list), 展开 / 执行 / 答复
+  the rest; `x` ticks a note done/undone, `d`/Delete drops it, Esc/`q` closes; the row buttons ([去做] [完成]) stay clickable. `/todo 买菜` adds a note
   (`/todo <text>`) and opens the list on it; notes sit above the model's items, open ones first, and are saved
   per working directory in `~/.tango/todos.json`, so they survive `/restart` and `/new` and `/cd` switches to
   the new directory's notes. `/queue` also accepts `rm <n>`/`all`/`clear`;
