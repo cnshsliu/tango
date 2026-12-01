@@ -585,9 +585,14 @@ encodings; or change session files that already exist.
   path (absolute, `./…`, `~/…`, `:line` suffix tolerated) it opens the file in the read-only
   viewer, on a `Worked for` line or a run's `🔧 …` summary it folds/opens that turn or run, on
   tool/thinking/prompt lines it opens the viewer, toggles the block or pops the
-  prompt menu (mis-clicks stay harmless). The prompt menu and the quick-reply picker share one
-  interaction: hover or ↑↓ lights a row and moves the ▸ pointer, Enter / a number key / a click
-  runs it, and a click outside or Esc closes it; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
+  prompt menu (mis-clicks stay harmless). The pop-up lists share one interaction: hover or ↑↓
+  lights a row and moves the ▸/❯ pointer, Enter or a click runs it, and a click outside or Esc
+  closes it — the prompt menu, the quick-reply picker, every `/…` picker (model, mode, theme,
+  language, session, trust, …) and the `/problems` list. Number keys pick at once **only when the
+  list has no text-input line**; a list with one (the `?choice` panel's own-answer line, a
+  filterable picker's query) takes a number **plus Enter**, so a bare digit can be the start of
+  typed text. The `?choice` panel is an inline row, not a floating modal, so a click in the chat
+  does not dismiss it; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
   answering y/n/a. `/mouse off` still hands selection back to the terminal natively.
