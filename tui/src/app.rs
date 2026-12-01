@@ -7532,6 +7532,8 @@ impl App {
                 }
                 // a click on a choices-panel row picks that option
                 if !self.choice_rows.is_empty()
+                    && self.choices.is_some()
+                    && !self.choices_collapsed
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
                 {
                     let pos = Position::new(m.column, m.row);
@@ -12274,6 +12276,9 @@ impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hint_buttons.clear();
+        // the choices panel re-adds its rows when it draws; a closed or collapsed panel
+        // must not leave stale hit rects over the chat (they ate clicks meant for it)
+        self.choice_rows.clear();
         self.rule_label_areas.clear();
         self.modal_rect = None;
         // short terminals give the rows to the conversation: no wordmark in the chat
@@ -21479,6 +21484,27 @@ mod tests {
         dblclick(&mut app, 0, 3);
         assert!(app.viewer.is_none(), "double-click off the path opens nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_closed_choices_panel_leaves_no_click_targets_over_the_chat() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        app.stream = "?choice\n1. 提交\n2. 再看看".into();
+        app.commit_stream();
+        t.draw(|f| app.draw(f)).unwrap();
+        let (row, _) = *app.choice_rows.first().expect("the panel drew its rows");
+        // the panel goes away; the chat grows back over where its rows were
+        app.choices = None;
+        t.draw(|f| app.draw(f)).unwrap();
+        assert!(app.choice_rows.is_empty(), "stale rows: {:?}", app.choice_rows);
+        // a "Send to input" label sitting on that old row takes the click
+        app.sel_send = Some(("boom".into(), Rect { x: row.x + 10, y: row.y, width: 17, height: 1 }));
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), row.x + 12, row.y);
+        assert!(app.sel_send.is_none());
+        assert_eq!(app.input.iter().collect::<String>(), "`boom` ");
     }
 
     #[test]
