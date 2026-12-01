@@ -260,6 +260,11 @@ export class SessionStore {
     return this.append({ kind: 'message', ts: this.now(), message });
   }
 
+  /** Entry count of the whole log, visible or not (index bookkeeping for rewinds). */
+  entryCount(): number {
+    return this.entries.length;
+  }
+
   setModel(modelId: string): Promise<void> {
     return this.append({ kind: 'model', ts: this.now(), modelId });
   }

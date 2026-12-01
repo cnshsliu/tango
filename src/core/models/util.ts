@@ -140,6 +140,8 @@ export async function postJson(
 
 async function fail(spec: ModelSpec, url: string, res: Response, retried: number): Promise<never> {
   const text = (await res.text().catch(() => '')).slice(0, 2000);
+  const blocked = contentBlockDetail(text);
+  if (blocked) throw new BlockedError(spec.id, blocked);
   const env = keyEnvName(spec);
   const host = new URL(url).host;
   const after = retried ? ` (gave up after ${retried} ${retried === 1 ? 'retry' : 'retries'})` : '';
@@ -258,6 +260,45 @@ export class StreamError extends Error {
   }
 }
 
+/**
+ * A China-provider content-policy refusal: zhipu 1301 "不安全或敏感内容", qwen/dashscope
+ * data_inspection_failed, deepseek "Content Exists Risk", kimi "request is declined … high
+ * risk", OpenAI/Azure `content_filter`. No retry can fix it — the prompt text itself is the
+ * problem — but a rephrased prompt or another model gets through.
+ */
+export class BlockedError extends Error {
+  constructor(
+    readonly specId: string,
+    readonly detail: string
+  ) {
+    super(`${specId}: content policy refusal (${detail})`);
+    this.name = 'BlockedError';
+  }
+}
+
+/** Error-body fragments that mark a content-policy refusal rather than a transport failure. */
+const CONTENT_BLOCK =
+  /data_inspection_failed|content_filter|content\s?policy|content\s?exists\s?risk|"code"\s*:\s*"?1301"?|errcode"?.{0,4}1301|sensitive_words|不安全或敏感|敏感词|内容审查|请求被拒绝|request\s+.{0,30}declined|high.?risk/i;
+
+/**
+ * The human-readable reason when `text` (an HTTP error body or a stringified stream error)
+ * is a content-policy refusal, else null.
+ */
+export function contentBlockDetail(text: string): string | null {
+  const hit = CONTENT_BLOCK.exec(text);
+  if (!hit) return null;
+  try {
+    const e = JSON.parse(text);
+    const err = e?.error ?? e;
+    const msg = typeof err?.message === 'string' ? err.message : '';
+    const code = err?.code ?? err?.err_code;
+    if (msg || code !== undefined) return [code, msg].filter((v) => v !== undefined && v !== '').join(' · ').slice(0, 160);
+  } catch {
+    // not JSON — the matched fragment is all there is
+  }
+  return hit[0].slice(0, 80);
+}
+
 /** What a retry cannot fix: the request itself, the key, the model or the balance is wrong. */
 const PERMANENT_ERROR =
   /invalid.?request|invalid.?prompt|authenticat|unauthori[sz]ed|permission|forbidden|not.?found|unknown model|no such model|does not exist|billing|insufficient|balance|quota|credit|unsupported|context.?length|too (long|large)|max.?tokens|content.?(filter|policy)|safety|moderation|risk|deprecat/i;
@@ -280,9 +321,13 @@ export function apiErrorRetry(err: unknown): RetryClass {
   return 'maybe';
 }
 
-/** The error thrown for an `error` event inside a stream; its message is the JSON the API sent. */
-export function streamApiError(spec: ModelSpec, err: unknown): StreamError {
+/** The error thrown for an `error` event inside a stream; its message is the JSON the API sent.
+ *  A content-policy refusal becomes a BlockedError — never retried, and recognizable upstream. */
+export function streamApiError(spec: ModelSpec, err: unknown): Error {
   const e = err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+  const raw = typeof err === 'string' ? err : JSON.stringify(err);
+  const blocked = contentBlockDetail(raw);
+  if (blocked) return new BlockedError(spec.id, blocked);
   const type = [e.type, e.code].find((v): v is string => typeof v === 'string') ?? 'error';
   const message = typeof e.message === 'string' ? e.message : typeof err === 'string' ? err : JSON.stringify(err);
   return new StreamError(`${spec.id}: ${JSON.stringify(err)}`, apiErrorRetry(err), `${type}: ${message}`.slice(0, 120));

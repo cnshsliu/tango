@@ -37,7 +37,7 @@ import { drainMail, sendMail } from './core/mail.js';
 import { cleanStaleLocks, holdSessionLock, sessionHolder } from './core/session-lock.js';
 import { stillHolds } from './core/liveness.js';
 import { costUsd, displayPlatform, groupModels } from './core/models/registry.js';
-import { retryText } from './core/models/util.js';
+import { BlockedError, retryText } from './core/models/util.js';
 import { effortsFor } from './core/models/reasoning.js';
 import { runDoctor } from './core/doctor.js';
 import { checkGatewayModels, isGatewayAbsent, refreshRemotePresets } from './core/remote-presets.js';
@@ -531,8 +531,15 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
 
   const reply = (cmd: Command, ok: boolean, data?: unknown, error?: string) => {
     if (cmd.id === undefined) return;
-    out(ok ? { type: 'result', id: cmd.id, ok: true, data } : { type: 'result', id: cmd.id, ok: false, error });
+    // data rides a failed result too: the content-policy refusal below puts the prompt text
+    // there so the UI can hand it back for rephrasing
+    out(ok ? { type: 'result', id: cmd.id, ok: true, data } : { type: 'result', id: cmd.id, ok: false, error, data });
   };
+
+  /** The error text a content-policy refusal gets: what happened, and the two ways out. */
+  const blockedReply = (e: BlockedError) =>
+    `${e.specId} 的内容审查拒绝了这条提问（${e.detail}）。\n` +
+    '原文已移出后续上下文（会话文件仍保留，/find 可找回）；原句已放回输入框，改写后重发，或 /model 换一个模型。';
 
   // ---------- time travel: turns, rewind, undo, redo ----------
 
@@ -797,9 +804,18 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
           const msg = await agent.prompt(text, (ev) => {
             if (ev.type !== 'done') out({ type: 'stream', event: ev });
           }, images);
-          reply(cmd, true, { stopReason: msg.stopReason ?? 'stop' });
+          const blocked = msg.stopReason === 'content_filter';
+          reply(cmd, true, {
+            stopReason: msg.stopReason ?? 'stop',
+            // a refusal: the prompt left the context (the log keeps it); the UI preloads it
+            ...(blocked ? { blocked: true, text } : {})
+          });
         } catch (e: any) {
-          reply(cmd, false, undefined, String(e?.message ?? e));
+          if (e instanceof BlockedError) {
+            reply(cmd, false, { blocked: true, text }, blockedReply(e));
+          } else {
+            reply(cmd, false, undefined, String(e?.message ?? e));
+          }
         } finally {
           // promote the next queued prompt (the interrupt handler drains the queue itself)
           const next = queuedTexts.shift();

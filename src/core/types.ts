@@ -42,7 +42,7 @@ export interface Message {
   stopReason?: StopReason;
 }
 
-export type StopReason = 'stop' | 'tool_use' | 'length' | 'error' | 'aborted';
+export type StopReason = 'stop' | 'tool_use' | 'length' | 'error' | 'aborted' | 'content_filter';
 
 export interface Usage {
   /** all prompt tokens, including cacheRead and cacheWrite */

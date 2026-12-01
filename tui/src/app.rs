@@ -9374,11 +9374,30 @@ impl App {
                         self.arm_pending_panel();
                     }
                     self.refresh_popup();
+                    // a content-policy refusal: serve dropped the prompt from the context and
+                    // sent it back — preload it for rephrasing (never over typed text)
+                    if v["data"]["blocked"].as_bool() == Some(true) {
+                        let text = v["data"]["text"].as_str().unwrap_or("").to_string();
+                        if !text.is_empty() && self.input.is_empty() {
+                            self.input = text.chars().collect();
+                            self.cursor = self.input.len();
+                            self.push(
+                                t("✎ 原句已放回输入框：改写后重发，或 /model 换一个模型", "✎ The original is back in the input box: rephrase and resend, or switch with /model"),
+                                Tone::Muted,
+                            );
+                        }
+                    }
                     if !ok {
                         // the same failure usually arrived a moment ago as an `error` frame
                         let msg = format!("error: {}", v["error"].as_str().unwrap_or("?"));
                         if self.lines.last().map(|l| l.text.as_str()) != Some(msg.as_str()) {
-                            self.push(msg, Tone::Error);
+                            // the refusal's own explanation already says what happened
+                            let blocked = v["data"]["blocked"].as_bool() == Some(true);
+                            if !blocked {
+                                self.push(msg, Tone::Error);
+                            } else {
+                                self.push(v["error"].as_str().unwrap_or("?").to_string(), Tone::Error);
+                            }
                         }
                     }
                     return;
@@ -21173,6 +21192,52 @@ mod tests {
         assert_eq!(app.chat_line_hit(0, 3, 0).map(|(_, _, i)| i), Some(2));
         assert_eq!(app.chat_line_hit(0, 4, 0).map(|(_, _, i)| i), Some(2));
         assert_eq!(app.chat_line_hit(0, 5, 0).map(|(_, _, i)| i), Some(3));
+    }
+
+    #[test]
+    fn a_blocked_prompt_comes_back_into_the_input_box() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.prompt_id = 7;
+        app.frame(
+            json!({"type": "result", "id": 7, "ok": false,
+                "error": "fake/m 的内容审查拒绝了这条提问（1301 · 不安全或敏感内容）。\n原文已移出后续上下文；原句已放回输入框，改写后重发，或 /model 换一个模型。",
+                "data": {"blocked": true, "text": "帮我把这段改写得更委婉"}}),
+            &mut serve,
+        );
+        let input: String = app.input.iter().collect();
+        assert_eq!(input, "帮我把这段改写得更委婉");
+        assert_eq!(app.cursor, app.input.len());
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("原句已放回输入框")),
+            "the hint line is pushed"
+        );
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("内容审查拒绝")),
+            "the refusal's own explanation shows, not a bare error: line"
+        );
+        // a blocked turn that answered with the note (ok result) preloads too
+        app.input.clear();
+        app.cursor = 0; // sending cleared the input: cursor is home again
+        app.busy = true;
+        app.frame(
+            json!({"type": "result", "id": 7, "ok": true,
+                "data": {"stopReason": "content_filter", "blocked": true, "text": "另一句被拦的话"}}),
+            &mut serve,
+        );
+        let input2: String = app.input.iter().collect();
+        assert_eq!(input2, "另一句被拦的话");
+        // typed text is never clobbered
+        app.input = vec!['我'.into(), '正'.into(), '在'.into(), '写'.into()];
+        app.cursor = 4;
+        app.busy = true;
+        app.frame(
+            json!({"type": "result", "id": 7, "ok": false, "error": "x", "data": {"blocked": true, "text": "不会覆盖"}}),
+            &mut serve,
+        );
+        let input3: String = app.input.iter().collect();
+        assert_eq!(input3, "我正在写");
     }
 
     #[test]

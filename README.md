@@ -777,6 +777,14 @@ window/tokens + running cost) → `result` (per command). Side questions use req
 work too. This is the seam the TUI —
 and later web/IDE shells — plug into; the core never knows which face is attached.
 
+A content-policy refusal (zhipu `1301`, qwen `data_inspection_failed`, deepseek "Content Exists Risk",
+kimi high-risk declines, `content_filter`) is not retried: the refused `prompt` replies `ok: false` with
+`data: {blocked: true, text}` (the prompt back, for the UI to preload for rephrasing) — serve has
+already rewound the prompt and the tool traffic it caused out of the context to come (the log keeps
+them; `/find` finds them), because every later request would carry the refused text and fail the same
+way. A refusal that ends the stream instead (`finish_reason: sensitive/content_filter`) finishes the
+turn with `stopReason: "content_filter"` and the same reply data.
+
 Other frames: `notice` (a chat-line message such as a skipped config file or goal status),
 `retry` (`attempt`, `max`, `reason`, `delayMs`, `text`: a model request failed before any output —
 including an `error` event or a stall inside an HTTP 200 stream — and is retried after `delayMs`;

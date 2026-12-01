@@ -181,8 +181,11 @@ async function* streamOnce(spec: ModelSpec, req: CompletionRequest): AsyncIterab
       ...(c.extra ? { extra: c.extra } : {})
     });
   }
+  // qwen "sensitive"/dashscope data_inspection_failed and OpenAI/Azure "content_filter": the
+  // model refused the content rather than answering; surfaced so the agent can drop the prompt
+  const blocked = finish === 'sensitive' || finish === 'content_filter' || finish === 'data_inspection_failed';
   const stopReason: Message['stopReason'] =
-    calls.size > 0 ? 'tool_use' : finish === 'length' ? 'length' : 'stop';
+    calls.size > 0 ? 'tool_use' : finish === 'length' ? 'length' : blocked ? 'content_filter' : 'stop';
 
   yield { type: 'done', message: { role: 'assistant', content, usage, model: spec.id, stopReason } };
 }

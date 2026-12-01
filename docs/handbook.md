@@ -274,6 +274,14 @@ The same covers a gateway that answers HTTP 200 and then fails before its first 
 event tango cannot classify gets at most 3 retries; one that says the request, key, model or
 balance is wrong (an `invalid_request_error`, a 4xx code, "insufficient balance") is not retried.
 
+**内容审查（国内模型的敏感内容拦截）**。智谱（`1301` 不安全或敏感内容）、通义
+（`data_inspection_failed`）、DeepSeek（`Content Exists Risk`）、Kimi（high risk 拒答）这类拒绝
+不是网络问题，重试没有意义。tango 认出它们后：这条提问（连同它引发的工具输出）被自动移出
+后续上下文——原文仍留在会话文件里（`/find` 能找到），否则之后每一句话都会带着被拒文本再次
+被拦；原句会放回输入框，改写后重发即可，或者 `/model` 换一个模型后重发。流式返回
+`finish_reason: sensitive/content_filter`（答了个寂寞）同样处理：回合一封说明结束，
+`stopReason` 为 `content_filter`。
+
 Some gateways change what you send. Measured on 2026-11-25: `slb.apikey.fan` (the
 `apikeyfan/claude-opus-5-5` model) turns every `<` and `>` in the request into `[` and `]`
 before the model sees it, whether sent raw or JSON-escaped; the direct `zhipu-plan/glm-5.4`

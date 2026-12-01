@@ -3,6 +3,7 @@ import { buildContext, findAgentsFiles } from './context.js';
 import { redactContent } from './redact.js';
 import { EventBus } from './events.js';
 import { adapterFor, costUsd } from './models/registry.js';
+import { BlockedError } from './models/util.js';
 import { SUMMARY_OPEN, type SessionStore } from './session.js';
 import type { ToolRegistry } from './tools/registry.js';
 import type {
@@ -215,6 +216,9 @@ export class Agent {
       content: [{ type: 'text', text }, ...(images ?? [])]
     };
     await this.store.appendMessage(user);
+    // the log index of the prompt this call owns: a content-policy refusal rewinds to it,
+    // dropping the prompt — and any tool traffic it caused — from the context to come
+    const promptAt = this.store.entryCount() - 1;
     await this.events.emit('prompt_start', { text });
 
     this.controller = new AbortController();
@@ -239,6 +243,9 @@ export class Agent {
         if (!message) throw new Error(`${this.model.id}: stream ended without a final message`);
 
         await this.store.appendMessage(message);
+        if (message.stopReason === 'content_filter') {
+          message = await this.contentFiltered(promptAt, message, onStream);
+        }
         await this.events.emit('message', { message });
 
         const usage = message.usage ?? { input: 0, output: 0 };
@@ -278,6 +285,13 @@ export class Agent {
         await this.store.appendMessage(msg);
         return msg;
       }
+      if (e instanceof BlockedError) {
+        // the provider refused the content: every later request would fail the same way while
+        // the prompt rides along, so rewind it out of the context (the log keeps it; /find
+        // finds it). No generic `error` event — the caller's own reply explains the refusal.
+        await this.store.rewindTo(Math.max(0, promptAt - 1));
+        throw e;
+      }
       await this.events.emit('error', { error: e instanceof Error ? e : new Error(String(e)) });
       throw e;
     } finally {
@@ -295,6 +309,28 @@ export class Agent {
     if (key === this.instructionsKey) return;
     this.instructionsKey = key;
     await this.events.emit('instructions_loaded', { files });
+  }
+
+  /**
+   * A refusal that arrived as a finish reason (qwen `sensitive`, Azure `content_filter`): the
+   * stream ends normally but answers nothing. Same treatment as a refused request — the prompt
+   * and its tool traffic leave the context to come, a note replaces the empty reply — with one
+   * difference: the turn ends successfully, so the note also streams as the visible answer.
+   */
+  private async contentFiltered(promptAt: number, message: Message, onStream?: (ev: StreamEvent) => void): Promise<Message> {
+    await this.store.rewindTo(Math.max(0, promptAt - 1));
+    const text =
+      `⚠️ ${this.model.id} 的内容审查拦截了这条提问，没有作答。原文已移出后续上下文（会话文件仍保留，/find 可找回）；` +
+      '改写后重发，或 /model 换一个模型。';
+    const note: Message = {
+      role: 'assistant',
+      model: message.model,
+      content: [{ type: 'text', text }],
+      stopReason: 'content_filter'
+    };
+    await this.store.appendMessage(note);
+    onStream?.({ type: 'text', delta: text });
+    return note;
   }
 
   /** End the turn for a hook's continue: false; the reason is the visible last word. */
