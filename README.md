@@ -953,8 +953,11 @@ when idle, the input rule's right end grows the labels `commit` and `push` for u
 changes and unpushed commits (checked when each turn ends, and after a commit or a push) and
 always `下一步` — clicking `commit` sends the `/commit` preset prompt (the model looks at the
 diff and writes the commit message itself, the input box's draft is untouched), clicking `push`
-runs `git push`, and clicking `下一步` sends the `/next` preset prompt — "what's next?" — as its
-own turn;
+runs `git push`, and clicking `下一步` opens the quick-reply picker: the short answers that end
+most turns, picking one sends it as its own turn — `下一步` (`/next`, what should happen next?),
+`去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
+checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
+first, act after approval);
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be
 double-quoted, as the launcher writes it on Windows: `"C:\Program Files\nodejs\node.exe" "C:\Users\My Name\tango\bin\tango.js"`).

@@ -619,6 +619,8 @@ enum PickerKind {
     SnapshotPrune,
     /// bare /cd, or the session cwd is gone: pick a directory used before, or type one
     Cwd,
+    /// the idle rule's 下一步 label: the high-frequency replies, picking one sends it
+    QuickReply,
 }
 
 #[derive(Clone)]
@@ -1523,6 +1525,27 @@ Suggest the user's next step from where the work stands now.
 2. Several open threads: name the most important one, list the rest in one line.
 3. Nothing left to do: say so plainly, and mention what is worth verifying or tidying up \
 (uncommitted changes, failing checks, docs that did not ship with the change).";
+
+/// (Go ahead) — approve the proposal the model just ended its reply with.
+pub const GO_AHEAD_PROMPT: &str = "\
+(Go ahead) Do what you proposed in your last reply. Start now, work through it, and report the \
+result briefly, in the language the user writes in.";
+
+/// (Keep going) — no checkpoint questions: all the way to the end.
+pub const KEEP_GOING_PROMPT: &str = "\
+(Keep going) Continue the work to the end without pausing to ask about individual steps. When a \
+call is genuinely yours to make, pick the reasonable one and note it in the report. Report once, \
+briefly, when it is done — in the language the user writes in.";
+
+/// (Retry) — the last attempt failed.
+pub const RETRY_PROMPT: &str = "\
+(Retry) The last attempt failed. Try it again; if it fails the same way, take a different \
+approach and say what you changed. Reply in the user's language.";
+
+/// (Plan first) — nothing changes until the plan is approved.
+pub const PLAN_FIRST_PROMPT: &str = "\
+(Plan first) Change nothing yet. Write the concrete plan — the steps, the files you would touch, \
+the commands you would run — and wait for my approval. Reply in the user's language.";
 
 /// `/commit-pr`: the same commit, then a pull request. Unlike /commit-push it may create a
 /// branch, because a pull request cannot come from the default branch.
@@ -7589,9 +7612,9 @@ impl App {
                                             self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
                                         }
                                         RuleLabel::Next => {
-                                            // "what's next?" without typing it: the preset
-                                            // prompt goes out as its own turn
-                                            self.commit_prompt(serve, NEXT_PROMPT);
+                                            // the high-frequency replies, "what's next?"
+                                            // first — picking one sends it
+                                            self.open_quick_picker();
                                         }
                                     }
                                     return false;
@@ -7837,6 +7860,17 @@ impl App {
                     } else {
                         self.cd_to(&item.id, serve);
                     }
+                }
+                PickerKind::QuickReply => {
+                    let prompt = match item.id.as_str() {
+                        "next" => NEXT_PROMPT,
+                        "go" => GO_AHEAD_PROMPT,
+                        "finish" => KEEP_GOING_PROMPT,
+                        "retry" => RETRY_PROMPT,
+                        "plan" => PLAN_FIRST_PROMPT,
+                        _ => NEXT_PROMPT,
+                    };
+                    self.commit_prompt(serve, prompt);
                 }
                 PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
@@ -9122,6 +9156,55 @@ impl App {
 
     /// The zcode-style permission-mode picker: plan, confirm, ask, auto, readonly,
     /// one line each, the current one marked.
+    /// The idle rule's 下一步 label: the replies that end most turns — what's next, the
+    /// approval, the run-to-the-end, the retry, the plan-first. Picking one sends it.
+    fn open_quick_picker(&mut self) {
+        let rows: [(&str, &str, &str, &str); 5] = [
+            (
+                "next",
+                t("下一步", "next"),
+                t("下一步做什么？给一个具体建议", "What should happen next? One concrete suggestion"),
+                NEXT_PROMPT,
+            ),
+            (
+                "go",
+                t("去做", "go ahead"),
+                t("同意上一条提议，现在就做", "Approve the last proposal, do it now"),
+                GO_AHEAD_PROMPT,
+            ),
+            (
+                "finish",
+                t("做完为止", "all the way"),
+                t("不用中途确认，做完再汇报", "No checkpoint questions; report when it is done"),
+                KEEP_GOING_PROMPT,
+            ),
+            (
+                "retry",
+                t("重试", "retry"),
+                t("再试一次；再失败就换办法", "Try again; a different way if it fails again"),
+                RETRY_PROMPT,
+            ),
+            (
+                "plan",
+                t("先讲计划", "plan first"),
+                t("先给计划，批准后再动手", "The plan first; act after I approve it"),
+                PLAN_FIRST_PROMPT,
+            ),
+        ];
+        let items = rows
+            .into_iter()
+            .map(|(id, label, note, _)| PickItem {
+                group: String::new(),
+                id: id.into(),
+                label: label.into(),
+                note: note.into(),
+                warn: false,
+                current: id == "next",
+            })
+            .collect();
+        self.picker = Some(Picker::new(PickerKind::QuickReply, items));
+    }
+
     fn open_mode_picker(&mut self) {
         let modes: [(&str, &str, &str); 5] = [
             ("plan", t("💡 只出计划", "💡 Plan only"), t("只研究、写计划，不改文件也不跑命令", "Research and write a plan; no file changes, no commands")),
@@ -13053,6 +13136,7 @@ impl App {
                 PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
                 PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
                 PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
+                PickerKind::QuickReply => t("高频回复 · 选中即发送", "Quick replies · picking one sends it"),
                 PickerKind::Command => t("命令面板", "Command palette"),
                 PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
                 PickerKind::Theme => t("选择主题", "Pick a theme"),
@@ -21557,11 +21641,35 @@ mod tests {
         down(&mut app, &mut serve, push_r);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "git_push");
-        // click 下一步: the what's-next prompt goes out as its own turn
+        // click 下一步: the quick-reply picker opens, no command goes out
+        let sent_before = serve.sent.len();
         down(&mut app, &mut serve, next_r);
+        assert_eq!(serve.sent.len(), sent_before, "the picker only opens");
+        let p = app.picker.as_ref().expect("the picker opened");
+        assert_eq!(p.kind, PickerKind::QuickReply);
+        let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["next", "go", "finish", "retry", "plan"]);
+        assert_eq!(p.sel, 0, "what's next preselected");
+        // picking go-ahead sends that preset prompt as its own turn
+        {
+            let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == "go").unwrap();
+            app.picker.as_mut().unwrap().sel = i;
+            app.accept_picker(&mut serve);
+        }
+        assert!(app.picker.is_none(), "picker closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], GO_AHEAD_PROMPT);
+        // /next stays the direct keyboard path to what's next (idle: it goes out at once)
+        app.busy = false;
+        app.run_slash("/next", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], NEXT_PROMPT);
+        // while a turn runs it queues like any prompt
+        app.busy = true;
+        app.run_slash("/next", &mut serve);
+        let queued = app.local_queue.last().unwrap().text.clone();
+        assert_eq!(queued, NEXT_PROMPT);
     }
 
     #[test]
