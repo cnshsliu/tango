@@ -13147,13 +13147,18 @@ impl App {
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = (area.width.min(72)).max(44).min(area.width);
             let pop = if p.kind == PickerKind::QuickReply {
-                // glued above the input rule (above the Queued panel), where the completions
-                // sit: it opened from a click on that line, so the replies belong right there
+                // content-width, right-aligned, glued above the input rule (above the Queued
+                // panel): it opened from the line's right end, so the replies hang from there
+                // — wide enough that every label and note shows whole
+                let max_label = p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0);
+                let max_note = p.items.iter().map(|i| display_width(&i.note)).max().unwrap_or(0);
+                let need = (6 + max_label + 1 + max_note + 2) as u16; // marks, gaps, frame
+                let w = need.max(36).min(area.width);
                 let anchor = if queue_h > 0 { queue_a.y } else { input_a.y };
                 Rect {
-                    x: 0,
+                    x: area.width.saturating_sub(w),
                     y: anchor.saturating_sub(h),
-                    width: area.width,
+                    width: w,
                     height: h,
                 }
             } else {
@@ -13205,7 +13210,12 @@ impl App {
             };
             self.modal_rect = Some(pop);
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
-            let label_w = (inner.width as usize).saturating_sub(28);
+            let label_w = if p.kind == PickerKind::QuickReply {
+                // sized to the labels above, so notes start right after the longest one
+                p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0)
+            } else {
+                (inner.width as usize).saturating_sub(28)
+            };
             let sel_row = display
                 .iter()
                 .position(|r| matches!(r, PickRow::Item(i) if *i == p.sel))
@@ -21707,7 +21717,17 @@ mod tests {
             app.picker_area,
             app.input_area
         );
-        assert_eq!(app.picker_area.x, 0, "full width, like the completion popup");
+        // content-width and right-aligned: hugging the terminal's right edge, above the rule
+        assert!(
+            app.picker_area.x + app.picker_area.width == 80,
+            "right edge: {:?}",
+            app.picker_area
+        );
+        assert!(app.picker_area.width < 80, "no wider than the text needs: {:?}", app.picker_area);
+        // every note column starts after the longest label, nothing clipped
+        let inner_w = app.picker_area.width.saturating_sub(2) as usize;
+        let label_w = app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.label)).max().unwrap();
+        assert!(inner_w >= 6 + label_w + 1 + app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.note)).max().unwrap(), "the widest row fits: inner {inner_w}");
         // picking go-ahead sends that preset prompt as its own turn
         {
             let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == "go").unwrap();
