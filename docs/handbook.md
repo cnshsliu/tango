@@ -58,6 +58,7 @@ git diff | tango "review this patch"
 | Answer a `?choice` panel | ↑↓/click + Enter, or type the option number + Enter. Long questions and option labels wrap inside the panel (every wrapped row is clickable); on a narrow terminal the key hint wraps too, nothing is cut off. The panel's last line takes your own answer: type it there and Enter sends it (the input box below shows no draft while the panel is open); the words go out framed by the ask as a lead-in (`关于…，Tango 在等你选择: `) in the conversation's language — only what you write is sent, and the ask is settled: it leaves `/todo` and never takes the panel again (a `?suggest` answered in free text likewise). Tab still preloads that lead-in in the input box for a longer edit. Esc clears the typed words first, then collapses the panel; the panel's title uses the same language |
 | Interrupt the running turn | Esc or Ctrl+C. If a dialog is open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it and the turn keeps running; press Esc again to interrupt. Ctrl+C interrupts right away |
 | Use a dialog with the mouse | Click a key in its bottom hint (`y 允许`, `n 拒绝`, `esc 关闭`, `enter 确认` …): it does what pressing that key does. Every dialog works this way: permission, pickers, viewers, `/queue`, `/todo`, `/problems`, `?choice` |
+| Commit / push without typing | When a turn ends, the line above the input (`─ idle ─`) grows `commit` / `push` labels on its right end when the repo has uncommitted changes or unpushed commits. Click `commit` and type the message (`/commit ` is preloaded); click `push` and it pushes at once |
 | Search earlier prompts | Ctrl+R |
 | Jump to an earlier prompt in the chat | `/history`, or click the 🕘 at the left end of the status bar (`H` in ASCII mode). This conversation's prompts are listed where slash completion appears, oldest at the top and the newest selected; ↑↓ picks one, Enter (or a click on the row) scrolls the chat to that prompt, Esc closes without moving. Ctrl+R instead puts an old prompt back into the input |
 | Park a half-written draft | Alt+S (press again to restore) |
@@ -567,6 +568,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | --- | --- |
 | `/review [paths]` | Code review of the working-tree diff. *Waits for the turn* |
 | `/security-review` | Security review of the working-tree diff. *Waits for the turn* |
+| `/commit <message>` | Commit all working-tree changes, new files included (`git add -A` then `git commit`). Instant git plumbing, no model turn — the message is yours |
 | `/commit-push` | Ask the model to commit this piece of work and push the current branch. During a turn it queues like a prompt. The commit message follows the repository's existing commits (language and style). `git push` still goes through the permission dialog in ask mode |
 | `/commit-pr` | The same commit, then a pull request opened with `gh pr create`; the URL comes back in the reply. On the default branch it creates a feature branch first |
 | `/diff [--staged] [paths]` | Read-only view of the working-tree (or staged) patch |

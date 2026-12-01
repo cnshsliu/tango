@@ -9,7 +9,7 @@
  *            set_theme | set_mouse | set_animations | set_ascii | set_clipboard | diff | compact | sessions | history | save_skill | status
  * frames:    hello | stream | btw_stream | message | notice (chat line) | tool_result | permission_request | turn_end | error | result
  */
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire as nodeCreateRequire } from 'node:module';
 import { createInterface } from 'node:readline';
@@ -1415,6 +1415,48 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         reply(cmd, true, { cwd });
         return;
       }
+      case 'git_state': {
+        // the TUI idle rule's commit/push labels: cheap read-only git questions
+        const g = (...a: string[]) => spawnSync('git', ['-C', cwd, ...a], { encoding: 'utf8' });
+        if (g('rev-parse', '--is-inside-work-tree').status !== 0) {
+          return reply(cmd, true, { inside: false, dirty: false, ahead: null, branch: '' });
+        }
+        const dirty = String(g('status', '--porcelain').stdout ?? '').trim().length > 0;
+        // ahead = commits on HEAD the upstream does not have; null when there is no upstream
+        const aheadRun = g('rev-list', '--count', '@{upstream}..HEAD');
+        const ahead = aheadRun.status === 0 ? Number(String(aheadRun.stdout ?? '').trim() || 0) : null;
+        const branch = String(g('rev-parse', '--abbrev-ref', 'HEAD').stdout ?? '').trim();
+        reply(cmd, true, { inside: true, dirty, ahead, branch });
+        return;
+      }
+      case 'git_commit': {
+        // /commit <message>: everything in the working tree, new files included
+        const message = String(cmd.message ?? '').trim();
+        if (!message) return reply(cmd, false, undefined, 'commit: empty message — /commit <message>');
+        const add = spawnSync('git', ['-C', cwd, 'add', '-A'], { encoding: 'utf8' });
+        if (add.status !== 0) return reply(cmd, false, undefined, `commit: git add -A: ${String(add.stderr ?? '').trim().slice(0, 300)}`);
+        const c = spawnSync('git', ['-C', cwd, 'commit', '-m', message], { encoding: 'utf8' });
+        if (c.status !== 0) {
+          return reply(cmd, false, undefined, `commit: ${String(c.stderr || c.stdout || '').trim().slice(0, 400)}`);
+        }
+        const short = String(spawnSync('git', ['-C', cwd, 'rev-parse', '--short', 'HEAD'], { encoding: 'utf8' }).stdout ?? '').trim();
+        reply(cmd, true, { short, message });
+        return;
+      }
+      case 'git_push': {
+        // network work: async, so a slow push never freezes the stream
+        const child = spawn('git', ['-C', cwd, 'push'], { stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        let err = '';
+        child.stdout?.on('data', (d) => (out += String(d)));
+        child.stderr?.on('data', (d) => (err += String(d)));
+        child.on('error', (e) => reply(cmd, false, undefined, `push: ${e.message}`));
+        child.on('close', (code) => {
+          if (code === 0) reply(cmd, true, { pushed: true });
+          else reply(cmd, false, undefined, `push: ${(err || out).trim().slice(0, 400)}`);
+        });
+        return;
+      }
       case 'cwds': {
         reply(cmd, true, { dirs: await cwdChoices() });
         return;
@@ -2265,7 +2307,9 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     'handoff_list', 'handoff_cancel', 'send', 'diff', 'snapshot', 'history', 'version',
     // usage, diagnostics, memory, skills, presets, MCP, plugins
     'usage', 'stats', 'insights', 'doctor', 'debug_zip', 'init', 'memory', 'remember', 'skills',
-    'preset_save', 'preset_list', 'preset_get', 'mcp_list', 'mcp_add', 'plugins_list'
+    'preset_save', 'preset_list', 'preset_get', 'mcp_list', 'mcp_add', 'plugins_list',
+    // git for the idle rule's labels: reads, and add/commit/push — none touch the running context
+    'git_state', 'git_commit', 'git_push'
   ]);
   const rl = createInterface({ input: process.stdin });
   rl.on('line', (line) => {

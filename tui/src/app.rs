@@ -421,6 +421,13 @@ impl Default for ChatLang {
 }
 
 /// A row chat_lines() adds for a fold (never a source line): a turn's header, or a
+/// What a click on the idle rule's right end does: preload `/commit` or run `git push`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum GitLabel {
+    Commit,
+    Push,
+}
+
 /// folded run's summary. A click on it toggles that fold.
 #[derive(Clone, Copy, PartialEq)]
 enum FoldRow {
@@ -543,6 +550,9 @@ enum Pending {
     ConfigShow,
     Pwd,
     Version,
+    GitState,
+    GitCommit,
+    GitPush,
     Cd,
     AddDir,
     Init,
@@ -1069,7 +1079,6 @@ fn snapshot_text(d: &Value) -> String {
 
 /// Every slash command as /help and the completion list show it: (as typed, 中文说明, English
 /// description). The description is shown in the interface language.
-/// /version: the serve side's facts plus this binary's own version and path (they can differ:
 /// the TUI is a separate build, and a stale one shows up here)
 fn version_text(d: &Value) -> String {
     let s = |k: &str| d[k].as_str().unwrap_or("?").to_string();
@@ -1394,6 +1403,11 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/skills", "列出全局/项目技能", "List global and project skills"),
     ("/status", "会话信息", "Session information"),
     ("/version", "版本详情：tango/TUI/Node/平台/提交/安装位置", "Version details: tango, TUI, Node, platform, commit, install location"),
+    (
+        "/commit <message>",
+        "提交工作区全部改动（含新文件，git add -A 后 commit）",
+        "Commit all working-tree changes, new files included (git add -A, then commit)",
+    ),
     (
         "/subagent <task>",
         "派子代理在独立 worktree 干活，完成后摘要写回本会话",
@@ -2334,6 +2348,11 @@ pub struct App {
     /// thinking-bar animation frame (~120ms steps); only advances while busy
     think_frame: u128,
     prompt_id: u64,
+    /// uncommitted changes / unpushed commits — the idle rule's commit·push labels
+    git_dirty: bool,
+    git_ahead: bool,
+    /// the idle rule's commit/push label rects from the last draw, clickable
+    rule_git_areas: Vec<(GitLabel, Rect)>,
     btw_id: Option<u64>,
     btw_title: Option<String>,
     vim_override: Option<bool>,
@@ -2598,6 +2617,9 @@ impl App {
             full_access: None,
             full_access_buttons: Vec::new(),
             prompt_id: 0,
+            git_dirty: false,
+            git_ahead: false,
+            rule_git_areas: Vec::new(),
             btw_id: None,
             btw_title: None,
             vim_override: None,
@@ -3902,6 +3924,12 @@ impl App {
     /// Height of the Queued panel as a layout row: 0 with nothing queued; its title row
     /// alone when collapsed; otherwise one row per prompt, six at most (the title then
     /// counts them). Never more than a third of the screen.
+    /// Ask serve what git holds (uncommitted changes, unpushed commits) for the idle rule.
+    fn refresh_git_state(&mut self, serve: &mut Serve) {
+        let id = serve.command("git_state", vec![]);
+        self.pending.push((id, Pending::GitState));
+    }
+
     fn queue_panel_height(&self, term_h: u16) -> u16 {
         if self.local_queue.is_empty() {
             return 0;
@@ -5791,6 +5819,18 @@ impl App {
                 let id = serve.command("version", vec![]);
                 self.pending.push((id, Pending::Version));
             }
+            "/commit" => {
+                if rest.trim().is_empty() {
+                    self.push(
+                        t("/commit <message> · 提交工作区全部改动（含新文件）", "/commit <message> · commits all working-tree changes, new files included"),
+                        Tone::Muted,
+                    );
+                } else {
+                    let id = serve.command("git_commit", vec![("message", Value::String(rest.trim().into()))]);
+                    self.pending.push((id, Pending::GitCommit));
+                    self.push(t("⎇ git commit 提交中 …", "⎇ git commit running …"), Tone::Muted);
+                }
+            }
             "/pwd" => {
                 let id = serve.command("pwd", vec![]);
                 self.pending.push((id, Pending::Pwd));
@@ -7434,6 +7474,31 @@ impl App {
                             {
                                 self.open_command_palette();
                                 return false;
+                            }
+                            // the input rule's git labels (idle only): commit preloads
+                            // `/commit <message>` for typing, push runs git push at once
+                            if m.row == self.input_area.y && !self.rule_git_areas.is_empty() {
+                                let hit = self.rule_git_areas.iter().find(|(_, r)| r.contains(pos));
+                                if let Some((label, _)) = hit.copied() {
+                                    match label {
+                                        GitLabel::Commit => {
+                                            if self.input.is_empty() {
+                                                let draft: Vec<char> = "/commit ".chars().collect();
+                                                self.cursor = draft.len();
+                                                self.input = draft;
+                                                self.toast(t("写下提交信息后回车", "type the commit message and press Enter"));
+                                            } else {
+                                                self.toast(t("输入框里有文字 — 提交请用 /commit <信息>", "the input box has text — commit with /commit <message>"));
+                                            }
+                                        }
+                                        GitLabel::Push => {
+                                            let id = serve.command("git_push", vec![]);
+                                            self.pending.push((id, Pending::GitPush));
+                                            self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
+                                        }
+                                    }
+                                    return false;
+                                }
                             }
                             // a double-click on an input-box image chip opens the image, like a
                             // chip in the chat; the first click is an ordinary press
@@ -9153,6 +9218,8 @@ impl App {
                     self.start_picker = false;
                     self.run_slash("/resume", serve);
                 }
+                // the idle rule's commit/push labels start from the real state
+                self.refresh_git_state(serve);
             }
             "stream" => {
                 let ev = &v["event"];
@@ -9372,6 +9439,8 @@ impl App {
                     // the panel with 接受/忽略
                     if !self.busy {
                         self.arm_pending_panel();
+                        // the turn may have changed git: refresh the rule's labels
+                        self.refresh_git_state(serve);
                     }
                     self.refresh_popup();
                     // a content-policy refusal: serve dropped the prompt from the context and
@@ -10415,6 +10484,29 @@ impl App {
                         (Pending::Version, true) => {
                             self.push(version_text(d), Tone::Muted);
                         }
+                        (Pending::GitState, _) => {
+                            // {inside, dirty, ahead, branch}: what the idle rule's labels show
+                            self.git_dirty = v["data"]["dirty"].as_bool() == Some(true);
+                            self.git_ahead = v["data"]["ahead"].as_u64().is_some_and(|n| n > 0);
+                        }
+                        (Pending::GitCommit, ok) => {
+                            if ok {
+                                let short = d["short"].as_str().unwrap_or("");
+                                let message = d["message"].as_str().unwrap_or("");
+                                self.push(tr!("✓ 已提交 {short}：{message}" | "✓ committed {short}: {message}"), Tone::Success);
+                            } else {
+                                self.push(format!("commit: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                            }
+                            self.refresh_git_state(serve);
+                        }
+                        (Pending::GitPush, ok) => {
+                            if ok {
+                                self.push(t("✓ 已推送到远端", "✓ pushed to the remote"), Tone::Success);
+                            } else {
+                                self.push(format!("push: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                            }
+                            self.refresh_git_state(serve);
+                        }
                         (Pending::Pwd, true) => {
                             let cwd = d["cwd"].as_str().unwrap_or("?");
                             self.push(format!("cwd {cwd}"), Tone::Muted);
@@ -10432,6 +10524,8 @@ impl App {
                             self.problems.clear();
                             self.problems_sel = 0;
                             self.push(format!("cwd → {cwd}"), Tone::Success);
+                            // another directory is another repo: the labels follow
+                            self.refresh_git_state(serve);
                         }
                         (Pending::Cwds, true) => {
                             let dirs = d["dirs"]
@@ -11623,6 +11717,7 @@ impl App {
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
         self.hint_buttons.clear();
+        self.rule_git_areas.clear();
         self.modal_rect = None;
         // short terminals give the rows to the conversation: no wordmark in the chat
         self.chat_roomy = area.height >= 20;
@@ -12635,9 +12730,31 @@ impl App {
         } else {
             None
         };
+        // the rule's right end: a rotating tip on long turns, and while idle the git labels —
+        // `─ idle ─────── commit · push ─` — one click each (commit preloads /commit, push runs)
+        let dash = self.theme.style(Tone::Muted);
+        let rule_right: Vec<Span<'static>> = if let Some(tp) = tip {
+            vec![Span::styled(format!(" {tp} ─"), dash)]
+        } else if !self.busy && (self.git_dirty || self.git_ahead) {
+            let label = self.theme.style(Tone::Success);
+            let mut v: Vec<Span<'static>> = Vec::new();
+            if self.git_dirty {
+                v.push(Span::styled("commit", label));
+            }
+            if self.git_dirty && self.git_ahead {
+                v.push(Span::styled(" · ", dash));
+            }
+            if self.git_ahead {
+                v.push(Span::styled("push", label));
+            }
+            v.push(Span::styled(" ─", dash));
+            v
+        } else {
+            Vec::new()
+        };
         let rule_row = Self::rule_line(
             &self.work_text(),
-            tip,
+            rule_right,
             area.width as usize,
             self.theme.style(Tone::Muted),
             self.theme.style(if self.busy {
@@ -12649,6 +12766,17 @@ impl App {
             }),
             anim,
         );
+        // the git labels' rects: walk the spans the rule is made of
+        let mut rule_x = 0u16;
+        for sp in rule_row.spans.iter() {
+            let w = display_width(sp.content.as_ref()) as u16;
+            if sp.content == "commit" {
+                self.rule_git_areas.push((GitLabel::Commit, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+            } else if sp.content == "push" {
+                self.rule_git_areas.push((GitLabel::Push, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+            }
+            rule_x = rule_x.saturating_add(w);
+        }
         f.render_widget(
             Paragraph::new(rule_row),
             Rect {
@@ -13541,22 +13669,23 @@ impl App {
     /// and a stalled turn greys the dot and freezes the band out.
     fn rule_line(
         work: &str,
-        tip: Option<&str>,
+        right: Vec<Span<'static>>,
         width: usize,
         dash: Style,
         live: Style,
         anim: Option<(u64, Band)>,
     ) -> Line<'static> {
         let mut work = work.to_string();
-        let mut tip = tip.map(str::to_string);
+        let mut right = right;
+        let right_w = |r: &[Span]| r.iter().map(|s| display_width(s.content.as_ref())).sum::<usize>();
         let room = width.saturating_sub(4); // "─ " left, " ─" right
         loop {
-            let need = display_width(&work) + tip.as_ref().map_or(0, |t| display_width(t) + 3);
-            if need <= room || (tip.is_none() && display_width(&work) <= room) {
+            let need = display_width(&work) + right_w(&right);
+            if need <= room || (right.is_empty() && display_width(&work) <= room) {
                 break;
             }
-            if tip.is_some() {
-                tip = None;
+            if !right.is_empty() {
+                right.clear(); // the tip/labels go before the work text shrinks
             } else if let Some((head, _)) = work.rsplit_once(" · ") {
                 work = head.to_string();
             } else if let Some((dancer, _)) = work.split_once(' ') {
@@ -13565,15 +13694,12 @@ impl App {
                 break;
             }
         }
-        let right = tip.map(|t| format!(" {t} ─")).unwrap_or_default();
         let Some((head, band)) = anim else {
             let left = format!("─ {work} ");
-            let fill = width.saturating_sub(display_width(&left) + display_width(&right));
-            return Line::from(vec![
-                Span::styled(left, live),
-                Span::styled("─".repeat(fill), dash),
-                Span::styled(right, dash),
-            ]);
+            let fill = width.saturating_sub(display_width(&left) + right_w(&right));
+            let mut spans = vec![Span::styled(left, live), Span::styled("─".repeat(fill), dash)];
+            spans.extend(right);
+            return Line::from(spans);
         };
         let mut spans = vec![Span::styled("─ ", dash)];
         let stalled = band == Band::Stalled;
@@ -13592,7 +13718,7 @@ impl App {
         };
         spans.push(Span::styled(format!("{rest} "), if stalled { dash } else { live }));
         let used = 2 + display_width(&work) + 1;
-        let fill = width.saturating_sub(used + display_width(&right));
+        let fill = width.saturating_sub(used + right_w(&right));
         // the dashes, cell by cell where the band lights them, merged runs elsewhere
         let mut run = 0usize;
         for x in 0..fill {
@@ -13610,7 +13736,7 @@ impl App {
         if run > 0 {
             spans.push(Span::styled("─".repeat(run), dash));
         }
-        spans.push(Span::styled(right, dash));
+        spans.extend(right);
         Line::from(spans)
     }
 
@@ -18214,7 +18340,10 @@ mod tests {
         app.input = "review @target.txt".chars().collect();
         app.cursor = app.input.len();
         app.send_prompt(&mut serve);
-        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let sent: Value = serde_json::from_str(
+            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+        )
+        .unwrap();
         assert!(
             sent["text"].to_string().contains("content-from-sub"),
             "@target.txt must resolve against the serve cwd, got: {}",
@@ -21195,6 +21324,97 @@ mod tests {
     }
 
     #[test]
+    fn idle_rule_labels_commit_and_push_click_to_act() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.git_dirty = true;
+        app.git_ahead = true;
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let y = app.input_area.y;
+        let row: String = (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect();
+        assert!(row.contains("commit") && row.contains("push"), "rule row: {row}");
+        assert!(row.starts_with('─') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
+        assert_eq!(app.rule_git_areas.len(), 2, "both labels hit-testable");
+        let (first, commit_r) = app.rule_git_areas[0];
+        assert_eq!(first, GitLabel::Commit);
+        let (_, push_r) = app.rule_git_areas[1];
+        // dirty only → commit label alone
+        app.git_ahead = false;
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.rule_git_areas.len(), 1);
+        app.git_ahead = true;
+        t.draw(|f| app.draw(f)).unwrap();
+        // click commit: the input box takes the /commit draft
+        let down = |app: &mut App, serve: &mut Serve, r: Rect| {
+            app.handle(
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: r.x,
+                    row: r.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                serve,
+            );
+        };
+        down(&mut app, &mut serve, commit_r);
+        let input: String = app.input.iter().collect();
+        assert_eq!(input, "/commit ", "commit click preloads the draft");
+        // click push: the command goes out at once
+        app.input.clear();
+        app.cursor = 0;
+        down(&mut app, &mut serve, push_r);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "git_push");
+        // typed input is not clobbered by a commit click
+        app.input = "我在写".chars().collect();
+        app.cursor = app.input.len();
+        down(&mut app, &mut serve, commit_r);
+        assert_eq!(app.input.iter().collect::<String>(), "我在写");
+    }
+
+    #[test]
+    fn git_state_results_set_the_labels_and_commit_push_report_back() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.refresh_git_state(&mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "git_state");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"inside": true, "dirty": true, "ahead": 2, "branch": "main"}}),
+            &mut serve,
+        );
+        assert!(app.git_dirty && app.git_ahead, "labels armed");
+        // a non-repo answer clears both
+        app.frame(
+            json!({"type": "result", "id": 999999, "ok": true, "data": {"inside": false}}),
+            &mut serve,
+        );
+        // commit reports and refreshes
+        app.run_slash("/commit 修复显示", &mut serve);
+        let c: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(c["cmd"], "git_commit");
+        assert_eq!(c["message"], "修复显示");
+        app.frame(
+            json!({"type": "result", "id": c["id"], "ok": true, "data": {"short": "ab12cd3", "message": "修复显示"}}),
+            &mut serve,
+        );
+        assert!(app.lines.iter().any(|l| l.text.contains("ab12cd3")), "the commit line shows the sha");
+        assert_eq!(
+            serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["cmd"],
+            "git_state",
+            "state refreshed after a commit"
+        );
+        // a bare /commit explains itself and sends nothing
+        let before = serve.sent.len();
+        app.run_slash("/commit", &mut serve);
+        assert_eq!(serve.sent.len(), before);
+        assert!(app.lines.iter().any(|l| l.text.contains("/commit <message>")));
+    }
+
+    #[test]
     fn a_blocked_prompt_comes_back_into_the_input_box() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -21276,7 +21496,10 @@ mod tests {
             &mut serve,
         );
         app.pick_choice(&mut serve, 0);
-        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let sent: Value = serde_json::from_str(
+            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+        )
+        .unwrap();
         assert_eq!(sent["text"], "请执行这条建议：换个备份盘");
         assert!(app.todos.is_empty(), "accepted suggestion retires");
         assert!(app.choices.is_none());
@@ -21296,7 +21519,10 @@ mod tests {
             &mut serve,
         );
         app.pick_choice(&mut serve, 1); // 忽略 the first
-        assert!(serve.sent.is_empty(), "ignoring sends nothing");
+        assert!(
+            !serve.sent.iter().any(|s| !s.contains("git_state")),
+            "ignoring sends nothing (the idle rule's git_state refresh aside)"
+        );
         assert_eq!(app.todos.len(), 1, "ignored suggestion retires");
         let c = app
             .choices
@@ -22218,6 +22444,8 @@ mod tests {
             serve.sent[from..]
                 .iter()
                 .map(|s| serde_json::from_str::<Value>(s).unwrap()["cmd"].as_str().unwrap().to_string())
+                // the idle rule's git_state refresh rides along on every turn end
+                .filter(|c| c != "git_state")
                 .collect()
         };
         assert_eq!(cmds(&serve, 2), ["compact", "btw"]);
@@ -22251,7 +22479,10 @@ mod tests {
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,
         );
-        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let sent: Value = serde_json::from_str(
+            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+        )
+        .unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], COMMIT_PUSH_PROMPT);
         // idle: it goes out at once
@@ -22260,7 +22491,8 @@ mod tests {
             &mut serve,
         );
         app.run_slash("/commit-pr", &mut serve);
-        assert_eq!(serve.sent.len(), 2);
+        let prompts = serve.sent.iter().filter(|s| s.contains("\"cmd\":\"prompt\"")).count();
+        assert_eq!(prompts, 2, "exactly the two prompts; the rest is the git_state refresh");
         assert!(app.local_queue.is_empty());
     }
 
@@ -22535,11 +22767,11 @@ mod tests {
                 .collect::<String>()
         };
 
-        let l = App::rule_line("idle", None, 40, plain, plain, None);
+        let l = App::rule_line("idle", vec![], 40, plain, plain, None);
         assert_eq!(display_width(&text(&l)), 40);
         assert!(text(&l).starts_with("─ idle ─"), "{}", text(&l));
 
-        let l = App::rule_line("\\o/ 12s · ↓14.0k", Some("ctrl+o 看工具"), 60, plain, plain, None);
+        let l = App::rule_line("\\o/ 12s · ↓14.0k", vec![Span::styled(" ctrl+o 看工具 ─", plain)], 60, plain, plain, None);
         let t = text(&l);
         assert_eq!(display_width(&t), 60);
         assert!(t.starts_with("─ \\o/ 12s · ↓14.0k ─"), "{t}");
@@ -22548,16 +22780,16 @@ mod tests {
         // too narrow for both: the tip goes, then the counter, then the timer
         let t = text(&App::rule_line(
             "\\o/ 12s · ↓14.0k",
-            Some("ctrl+o 看工具"),
+            vec![Span::styled(" ctrl+o 看工具 ─", plain)],
             24,
             plain,
             plain,
             None,
         ));
         assert!(t.contains("12s") && !t.contains("看工具"), "{t}");
-        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", None, 12, plain, plain, None));
+        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", vec![], 12, plain, plain, None));
         assert!(t.contains("\\o/") && !t.contains("↓"), "{t}");
-        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", None, 8, plain, plain, None));
+        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", vec![], 8, plain, plain, None));
         assert_eq!(display_width(&t), 8, "{t}");
 
         // on screen it is the input box's first row
@@ -22973,7 +23205,7 @@ mod tests {
             assert!(work.starts_with("● 等待中 · 1m05s · ↓"), "{work}");
             let plain = Style::default();
             let text = |w: usize| -> String {
-                App::rule_line(&work, None, w, plain, plain, None)
+                App::rule_line(&work, vec![], w, plain, plain, None)
                     .spans
                     .iter()
                     .map(|s| s.content.to_string())
@@ -23025,7 +23257,7 @@ mod tests {
     fn a_narrow_rule_keeps_the_phase_and_drops_the_counter_then_the_timer() {
         let plain = Style::default();
         let text = |w: usize| -> String {
-            App::rule_line("● running bash · 12s · ↓1.2k", None, w, plain, plain, None)
+            App::rule_line("● running bash · 12s · ↓1.2k", vec![], w, plain, plain, None)
                 .spans
                 .iter()
                 .map(|s| s.content.to_string())
@@ -23102,7 +23334,7 @@ mod tests {
         let live = Style::default().fg(Color::Green);
         let l = App::rule_line(
             "● 12s · ↓1.0k",
-            None,
+            vec![],
             40,
             plain,
             live,
@@ -23114,7 +23346,7 @@ mod tests {
         assert!(t.starts_with("─ ● 12s · ↓1.0k ─"), "{t}");
         assert_eq!(display_width(&t), 40);
         // live: the dot is steady bold live color
-        let l = App::rule_line("● 12s", None, 30, plain, live, Some((5, Band::Waiting)));
+        let l = App::rule_line("● 12s", vec![], 30, plain, live, Some((5, Band::Waiting)));
         let dot = l.spans.iter().find(|s| s.content == "●").unwrap();
         assert_eq!(dot.style.fg, Some(Color::Green));
         let t: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
