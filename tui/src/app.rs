@@ -3795,6 +3795,10 @@ impl App {
         if let Some(d) = &self.notes_home {
             return Some(d.clone());
         }
+        // unit tests never touch the real ~/.tango: without an explicit notes_home, notes stay in memory
+        if cfg!(test) {
+            return None;
+        }
         match std::env::var_os("TANGO_HOME") {
             Some(d) => Some(std::path::PathBuf::from(d)),
             None => Some(std::path::PathBuf::from(home_dir()?).join(".tango")),
