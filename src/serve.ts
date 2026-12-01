@@ -10,6 +10,8 @@
  * frames:    hello | stream | btw_stream | message | notice (chat line) | tool_result | permission_request | turn_end | error | result
  */
 import { spawn, spawnSync } from 'node:child_process';
+import { shellInvocation } from './core/shell.js';
+import { childEnv } from './core/env-file.js';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire as nodeCreateRequire } from 'node:module';
 import { createInterface } from 'node:readline';
@@ -1482,6 +1484,26 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         reply(cmd, true, { short, message });
         return;
       }
+      case 'shell': {
+        // !cmd: run a command in the local shell — user-initiated, no model turn, no permission
+        // gate (they typed it themselves). Output and exit code come back for the chat to show.
+        const command = String(cmd.command ?? '').trim();
+        if (!command) return reply(cmd, false, undefined, 'shell: empty command');
+        const shell = shellInvocation(command);
+        const child = spawn(shell.file, shell.args, { cwd, env: childEnv(), stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        let out = '';
+        const push = (b: Buffer) => { out += b.toString(); };
+        child.stdout?.on('data', push);
+        child.stderr?.on('data', push);
+        const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} out += '\n[killed after 120s]'; }, 120_000);
+        child.on('error', (e) => { clearTimeout(timer); reply(cmd, false, undefined, `shell: ${e.message}`); });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          if (out.length > 200_000) out = out.slice(0, 200_000) + '\n[output truncated]';
+          reply(cmd, true, { output: out, code: code ?? -1 });
+        });
+        return;
+      }
       case 'git_push': {
         // network work: async, so a slow push never freezes the stream
         const child = spawn('git', ['-C', cwd, 'push'], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -2362,7 +2384,9 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     'usage', 'stats', 'insights', 'doctor', 'debug_zip', 'init', 'memory', 'remember', 'skills',
     'preset_save', 'preset_list', 'preset_get', 'mcp_list', 'mcp_add', 'plugins_list',
     // git for the idle rule's labels: reads, and add/commit/push — none touch the running context
-    'git_state', 'git_commit', 'git_push'
+    'git_state', 'git_commit', 'git_push',
+    // !cmd: a local shell run, independent of the model turn
+    'shell'
   ]);
   const rl = createInterface({ input: process.stdin });
   rl.on('line', (line) => {

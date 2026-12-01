@@ -555,6 +555,7 @@ enum Pending {
     GitState,
     GitCommit,
     GitPush,
+    Shell,
     Cd,
     AddDir,
     Init,
@@ -9564,6 +9565,18 @@ impl App {
             self.restore_draft(draft);
             return;
         }
+        // !cmd: run it in the local shell, not as a prompt to the model
+        if let Some(cmd) = text.trim().strip_prefix('!') {
+            let cmd = cmd.trim();
+            if !cmd.is_empty() {
+                self.push_user(&format!("! {cmd}"));
+                self.jump_to_bottom();
+                let id = serve.command("shell", vec![("command", Value::String(cmd.into()))]);
+                self.pending.push((id, Pending::Shell));
+            }
+            self.restore_draft(draft);
+            return;
+        }
         if self.prompt_history.last() != Some(&text) {
             self.prompt_history.push(text.clone());
         }
@@ -10986,6 +10999,26 @@ impl App {
                                 self.push(format!("push: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
                             }
                             self.refresh_git_state(serve);
+                        }
+                        (Pending::Shell, ok) => {
+                            if ok {
+                                let output = d["output"].as_str().unwrap_or("").to_string();
+                                let code = d["code"].as_i64().unwrap_or(0);
+                                let tone = if code == 0 { Tone::Muted } else { Tone::Warning };
+                                let lines = output.lines().filter(|l| !l.trim().is_empty()).count();
+                                let head = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                                let summary = if output.trim().is_empty() {
+                                    tr!("（无输出 · 退出码 {code}）" | "(no output · exit {code})")
+                                } else if lines > 1 {
+                                    let more = lines - 1;
+                                    tr!("{head} …（还有 {more} 行 · 双击查看 · 退出码 {code}）" | "{head} … ({more} more lines · double-click · exit {code})")
+                                } else {
+                                    format!("{head}  (exit {code})")
+                                };
+                                self.push_tool(summary, tone, Some(output));
+                            } else {
+                                self.push(format!("shell: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                            }
                         }
                         (Pending::Pwd, true) => {
                             let cwd = d["cwd"].as_str().unwrap_or("?");
@@ -19547,6 +19580,30 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((sent["cmd"].as_str(), sent["modelId"].as_str()), (Some("set_model"), Some("x/gemma")));
         assert!(sent.get("effort").is_none(), "nothing chosen beside it: no effort field");
+    }
+
+    #[test]
+    fn bang_prefix_runs_a_local_shell_command_not_a_prompt() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.input = "!echo hi".chars().collect();
+        app.cursor = app.input.len();
+        app.send_prompt(&mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "shell");
+        assert_eq!(sent["command"], "echo hi");
+        assert!(app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("! echo hi")));
+        assert!(!app.busy, "a shell escape is not a model turn");
+        assert!(app.input.is_empty(), "the input cleared");
+        // the result shows the output
+        app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"output":"hi\n","code":0}}), &mut serve);
+        assert!(app.lines.iter().any(|l| l.text.contains("hi")), "output shown");
+        // a lone ! sends nothing
+        let n = serve.sent.len();
+        app.input = "!".chars().collect();
+        app.cursor = 1;
+        app.send_prompt(&mut serve);
+        assert_eq!(serve.sent.len(), n);
     }
 
     #[test]

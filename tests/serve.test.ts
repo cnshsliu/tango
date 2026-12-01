@@ -3559,3 +3559,37 @@ test('serve notices follow the interface language, not hardcoded Chinese', async
     await rm(work, { recursive: true, force: true });
   }
 });
+
+
+test('serve: !cmd runs in the local shell and returns output + exit code', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-shell-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-shell-work-'));
+  await writeFile(
+    join(home, 'models.json'),
+    JSON.stringify([{ id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY' }])
+  );
+  const s = await startServe(home, work, 0);
+  try {
+    await s.until((f: any) => f.type === 'hello', 'hello');
+    s.send({ id: 1, cmd: 'shell', command: 'echo tango-shell-ok' });
+    const r = await s.until((f: any) => f.type === 'result' && f.id === 1, 'shell result');
+    assert.equal(r.ok, true, r.error);
+    assert.match(r.data.output, /tango-shell-ok/);
+    assert.equal(r.data.code, 0);
+    // a failing command reports its non-zero exit, not an error frame
+    s.send({ id: 2, cmd: 'shell', command: 'exit 3' });
+    const f = await s.until((f: any) => f.type === 'result' && f.id === 2, 'shell exit');
+    assert.equal(f.ok, true);
+    assert.equal(f.data.code, 3);
+    // empty command is refused
+    s.send({ id: 3, cmd: 'shell', command: '   ' });
+    const e = await s.until((f: any) => f.type === 'result' && f.id === 3, 'shell empty');
+    assert.equal(e.ok, false);
+  } finally {
+    s.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
