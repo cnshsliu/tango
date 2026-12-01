@@ -673,8 +673,9 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
 - `/handoff [session] [note]` sends the current session's work to an existing session: a
   tool-free call writes a brief (goal, done, decisions, files touched, current state, next steps,
   open questions; `note` steers it) and queues it under `~/.tango/handoffs/<target>/`. You stay
-  where you are. The target merges the brief into its context when it is next opened, or before
-  its next prompt if it is already open in another window; its own history is kept. A brief
+  where you are. The target picks the brief up on its own: merged when it is next opened, or on
+  its idle poll within ~2s if it is already open in another window (a running turn finishes first);
+  its own history is kept, and receiving never starts a turn by itself. A brief
   still unmerged after 7 days is discarded with a notice instead. `/handoff list` shows every
   queued brief with its queue id and deletes expired ones (so briefs for sessions never reopened
   don't pile up); `/handoff cancel <queue id>` withdraws one. If the target is

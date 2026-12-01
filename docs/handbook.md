@@ -163,7 +163,10 @@ early decisions are not lost after several compactions.
 
 To move work between sessions, use `/handoff <session>` to send a brief of this session to
 another one, or `/takeover <session>` to pull another session's work into this one. Neither
-command rewrites the other session's history.
+command rewrites the other session's history. A handed-off brief is picked up by the target
+on its own: if that session is open and idle it merges within ~2s (no message needs to be sent
+there); a running turn finishes first, and a closed session merges it when reopened. Like mail,
+receiving never starts a turn by itself.
 
 For a quick word instead of a full brief, `/send <session> <消息>` messages the other session's
 user: it appears in that session's chat while it is idle (within ~2s; a running turn finishes

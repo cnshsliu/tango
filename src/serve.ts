@@ -603,7 +603,12 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   let modelBeforePlan: { prev: string; plan: string } | undefined;
   // idle poll for /send mail (declared here: the callback reads promptInFlight)
   const mailTimer = setInterval(() => {
-    if (!promptInFlight) void receiveMail();
+    if (!promptInFlight) {
+      void receiveMail();
+      // a live idle session picks up queued handoff briefs on its own, within ~2s — no need
+      // to wait for the user to send a message there (same idle lane as /send mail)
+      void mergeInbox();
+    }
     void checkSubtasks().catch(() => {}); // runs TaskCompleted checks too; write-backs wait for idle
   }, 2000);
   mailTimer.unref?.();
@@ -2269,7 +2274,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
             const brief = await agent.handoffBrief(store.messages(), note);
             if (!brief) return reply(cmd, false, undefined, 'handoff: nothing to hand over yet');
             const queueId = await queueHandoff(otherId, { from: store.id, summary: brief });
-            // live target: merged before its next prompt there; closed: merged when reopened
+            // live target: merged on its idle poll within ~2s; closed: merged when reopened
             const holder = await sessionHolder(otherId);
             reply(cmd, true, { target: otherId, brief, queueId, targetLive: holder ? { pid: holder.pid } : null });
           } else {

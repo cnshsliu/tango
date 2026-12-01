@@ -3593,3 +3593,41 @@ test('serve: !cmd runs in the local shell and returns output + exit code', async
     await rm(work, { recursive: true, force: true });
   }
 });
+
+
+test('serve: a live idle session auto-merges a queued handoff within ~2s (no prompt needed)', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-handoff-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-handoff-work-'));
+  await writeFile(
+    join(home, 'models.json'),
+    JSON.stringify([{ id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY' }])
+  );
+  const s = await startServe(home, work, 0);
+  try {
+    const hello = await s.until((f: any) => f.type === 'hello', 'hello');
+    const { queueHandoff } = await import('../src/core/handoff.js');
+    // a brief queued for this session by "another" one; nothing is sent to this session.
+    // queueHandoff resolves tangoDir() from TANGO_HOME, so point it at the serve's home
+    const savedHome = process.env.TANGO_HOME;
+    process.env.TANGO_HOME = home;
+    try {
+      await queueHandoff(hello.sessionId, { from: 'deadbeef0000', summary: '接手：把登录 bug 修完' });
+    } finally {
+      if (savedHome === undefined) delete process.env.TANGO_HOME;
+      else process.env.TANGO_HOME = savedHome;
+    }
+    // the idle poll picks it up on its own — no prompt command is issued
+    const note = await s.until((f: any) => f.type === 'notice' && /已并入上下文|merged into the context/.test(String(f.text)), 'handoff auto-merge notice');
+    assert.match(note.text, /交接摘要|Handoff brief/);
+    // and it is part of the context now
+    s.send({ id: 1, cmd: 'history' });
+    const h = await s.until((f: any) => f.type === 'result' && f.id === 1, 'history');
+    assert.ok(h.data.items.some((i: any) => i.kind === 'handoff'), 'the brief is in the context');
+  } finally {
+    s.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});

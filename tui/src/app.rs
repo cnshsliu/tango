@@ -10487,7 +10487,7 @@ impl App {
                             );
                             if let Some(pid) = d["targetLive"]["pid"].as_u64() {
                                 self.push(
-                                    tr!("  ⚠ 会话 {target} 正在另一个窗口打开（pid {pid}）· 在那边发下一条消息前并入" | "  ⚠ Session {target} is open in another window (pid {pid}) · it joins before the next message is sent there"),
+                                    tr!("  ⚠ 会话 {target} 正在另一个窗口打开（pid {pid}）· 那边空闲时约 2 秒内自动并入" | "  ⚠ Session {target} is open in another window (pid {pid}) · it joins automatically while that session is idle (within ~2s)"),
                                     Tone::Warning,
                                 );
                             }
