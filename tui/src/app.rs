@@ -7962,15 +7962,32 @@ impl App {
                     }
                 }
                 PickerKind::QuickReply => {
-                    let prompt = match item.id.as_str() {
-                        "next" => NEXT_PROMPT,
-                        "go" => GO_AHEAD_PROMPT,
-                        "finish" => KEEP_GOING_PROMPT,
-                        "retry" => RETRY_PROMPT,
-                        "plan" => PLAN_FIRST_PROMPT,
-                        _ => NEXT_PROMPT,
-                    };
-                    self.commit_prompt(serve, prompt, Some(item.label.clone()));
+                    if item.id == "todo" {
+                        // take the first open note and go do it — the same as Enter on it in
+                        // /todo: its text becomes the next prompt and it leaves the list
+                        if let Some(i) = self
+                            .todos
+                            .iter()
+                            .position(|t| matches!(t.kind, TodoKind::Note { done: false, .. }))
+                        {
+                            self.todo_action(serve, TodoAction::Work(i));
+                        } else {
+                            self.push(
+                                t("没有未完成的待办 · /todo <内容> 记一条", "No open todo · /todo <text> adds one"),
+                                Tone::Muted,
+                            );
+                        }
+                    } else {
+                        let prompt = match item.id.as_str() {
+                            "next" => NEXT_PROMPT,
+                            "go" => GO_AHEAD_PROMPT,
+                            "finish" => KEEP_GOING_PROMPT,
+                            "retry" => RETRY_PROMPT,
+                            "plan" => PLAN_FIRST_PROMPT,
+                            _ => NEXT_PROMPT,
+                        };
+                        self.commit_prompt(serve, prompt, Some(item.label.clone()));
+                    }
                 }
                 PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
@@ -9347,7 +9364,7 @@ impl App {
                 PLAN_FIRST_PROMPT,
             ),
         ];
-        let items = rows
+        let mut items: Vec<PickItem> = rows
             .into_iter()
             .map(|(id, label, note, _)| PickItem {
                 group: String::new(),
@@ -9358,6 +9375,27 @@ impl App {
                 current: id == "next",
             })
             .collect();
+        // take the next task from the todo list and go do it: the note previews the first
+        // open note, so the row says what will be worked before it is picked
+        let next_todo = self.todos.iter().find_map(|t| match &t.kind {
+            TodoKind::Note { text, done: false } => Some(text.clone()),
+            _ => None,
+        });
+        let todo_note = match &next_todo {
+            Some(text) => text.chars().take(22).collect::<String>(),
+            None => t("没有未完成的待办", "No open todo").to_string(),
+        };
+        items.insert(
+            1,
+            PickItem {
+                group: String::new(),
+                id: "todo".into(),
+                label: t("下个待办", "next todo").into(),
+                note: todo_note,
+                warn: false,
+                current: false,
+            },
+        );
         self.picker = Some(Picker::new(PickerKind::QuickReply, items));
     }
 
@@ -20656,8 +20694,8 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.open_quick_picker();
-        // 3 = 做完为止 (keep going)
-        app.key(KeyCode::Char('3').into(), &mut serve);
+        // 4 = 做完为止 (keep going); 2 is now 下个待办
+        app.key(KeyCode::Char('4').into(), &mut serve);
         assert!(app.picker.is_none(), "the number picked and closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
@@ -20668,6 +20706,32 @@ mod tests {
         app.key(KeyCode::Char('1').into(), &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], NEXT_PROMPT);
+    }
+
+    #[test]
+    fn quick_reply_next_todo_works_on_the_first_open_note() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修复登录 bug", &mut serve);
+        app.todo_dialog = false; // the picker is opened from the idle rule, not the dialog
+        app.open_quick_picker();
+        // the todo row previews the first open note
+        let todo = app.picker.as_ref().unwrap().items.iter().find(|i| i.id == "todo").unwrap();
+        assert!(todo.note.contains("修复登录 bug"), "note previews the task: {}", todo.note);
+        // 2 = 下个待办: it sends the note's text and removes it from the list
+        app.key(KeyCode::Char('2').into(), &mut serve);
+        assert!(app.picker.is_none());
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], "修复登录 bug");
+        assert!(app.todos.is_empty(), "the note is being worked");
+        // no open todo left: picking it again says so and sends nothing
+        app.busy = false;
+        app.open_quick_picker();
+        let n = serve.sent.len();
+        app.key(KeyCode::Char('2').into(), &mut serve);
+        assert_eq!(serve.sent.len(), n, "nothing to work on");
+        assert!(app.lines.iter().any(|l| l.text.contains("没有未完成的待办")));
     }
 
     #[test]
@@ -22025,7 +22089,7 @@ mod tests {
         let p = app.picker.as_ref().expect("the picker opened");
         assert_eq!(p.kind, PickerKind::QuickReply);
         let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["next", "go", "finish", "retry", "plan"]);
+        assert_eq!(ids, ["next", "todo", "go", "finish", "retry", "plan"]);
         assert_eq!(p.sel, 0, "what's next preselected");
         // glued above the input rule like the completions, not centered over the chat
         t.draw(|f| app.draw(f)).unwrap();
@@ -22082,10 +22146,10 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let pop = app.picker_area;
         assert_eq!(app.picker.as_ref().unwrap().sel, 0);
-        // the third item's row: frame row 1 + index 2 (no headers, not filterable)
-        let hover_y = pop.y + 1 + 2;
+        // the finish item's row: frame row 1 + index 3 (no headers, not filterable)
+        let hover_y = pop.y + 1 + 3;
         mouse(&mut app, &mut serve, MouseEventKind::Moved, pop.x + 3, hover_y);
-        assert_eq!(app.picker.as_ref().unwrap().sel, 2, "hover selects the row under the mouse");
+        assert_eq!(app.picker.as_ref().unwrap().sel, 3, "hover selects the row under the mouse");
         // a click on that row picks exactly the hovered item
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), pop.x + 3, hover_y);
         assert!(app.picker.is_none(), "the click picked");

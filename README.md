@@ -964,7 +964,8 @@ always `下一步` — clicking `commit` sends the `/commit` preset prompt (the 
 diff and writes the commit message itself, the input box's draft is untouched), clicking `push`
 runs `git push`, and clicking `下一步` opens the quick-reply picker — glued above the input rule,
 where the completions sit: the short answers that end most turns, picking one sends it as its own
-turn — `下一步` (`/next`, what should happen next?),
+turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
+`/todo` and go do it — its text becomes the prompt; the row previews the task),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
 first, act after approval). Hovering a row lights it and moves the ▸ pointer there, so a
