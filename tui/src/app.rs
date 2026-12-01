@@ -13519,7 +13519,7 @@ impl App {
                 // — wide enough that every label and note shows whole
                 let max_label = p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0);
                 let max_note = p.items.iter().map(|i| display_width(&i.note)).max().unwrap_or(0);
-                let need = (6 + max_label + 1 + max_note + 2) as u16; // marks, gaps, frame
+                let need = (7 + max_label + 1 + max_note + 2) as u16; // number, marks, gaps, frame
                 let w = need.max(36).min(area.width);
                 let anchor = if queue_h > 0 { queue_a.y } else { input_a.y };
                 Rect {
@@ -13632,12 +13632,24 @@ impl App {
                         ))],
                         PickRow::Item(i) => {
                             let it = filtered[*i];
-                            let marks = format!(
-                                "{}{} {}",
-                                if it.warn { "⚠" } else { " " },
-                                if it.current { "✓" } else { " " },
-                                if *i == p.sel { "▸" } else { " " }
-                            );
+                            // pickers with number hotkeys (no query line) show the digit that
+                            // picks the row, beside the current mark and the pointer; the warn
+                            // slot is always blank here (only the filterable model picker warns)
+                            let marks = if p.filterable() {
+                                format!(
+                                    "{}{} {}",
+                                    if it.warn { "⚠" } else { " " },
+                                    if it.current { "✓" } else { " " },
+                                    if *i == p.sel { "▸" } else { " " }
+                                )
+                            } else {
+                                format!(
+                                    "{:>2}{} {}",
+                                    i + 1,
+                                    if it.current { "✓" } else { " " },
+                                    if *i == p.sel { "▸" } else { " " }
+                                )
+                            };
                             let style = if it.warn {
                                 self.theme.style(Tone::Muted)
                             } else if *i == p.sel {
@@ -20978,6 +20990,41 @@ mod tests {
         app.key(KeyCode::Char('1').into(), &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], NEXT_PROMPT);
+    }
+
+    #[test]
+    fn quick_reply_rows_show_the_number_that_picks_them() {
+        use ratatui::{backend::TestBackend, Terminal};
+        with_lang(crate::lang::Lang::En, || {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            app.open_quick_picker();
+            let labels: Vec<String> = app.picker.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect();
+            t.draw(|f| app.draw(f)).unwrap();
+            let pop = app.picker_area;
+            let rows: Vec<String> = (pop.y..pop.y + pop.height)
+                .map(|y| (pop.x..pop.x + pop.width).map(|x| t.backend().buffer()[(x, y)].symbol()).collect())
+                .collect();
+            // every row carries the digit that picks it (1-based), before its label
+            for (n, label) in labels.iter().enumerate() {
+                let row = rows.iter().find(|r| r.contains(label.as_str())).unwrap_or_else(|| panic!("no row for {label}: {rows:?}"));
+                let num = format!("{}", n + 1);
+                assert!(row.contains(&num), "row {} shows its number {num}: {row}", n + 1);
+                assert!(row.find(&num).unwrap() < row.find(label.as_str()).unwrap(), "the number leads the label: {row}");
+            }
+            // a filterable picker (mode) keeps digits for typing: no number column
+            app.picker = None;
+            app.open_mode_picker();
+            t.draw(|f| app.draw(f)).unwrap();
+            let pop = app.picker_area;
+            let rows: Vec<String> = (pop.y..pop.y + pop.height)
+                .map(|y| (pop.x..pop.x + pop.width).map(|x| t.backend().buffer()[(x, y)].symbol()).collect())
+                .collect();
+            let row = rows.iter().find(|r| r.contains("Plan only")).expect("mode row");
+            assert!(!row.trim_start_matches('│').trim_start().starts_with('1'), "filterable rows show no number: {row}");
+            let _ = serve;
+        });
     }
 
     #[test]

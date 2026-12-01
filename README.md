@@ -984,7 +984,8 @@ answers `?done`; the row previews the task),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
 first, act after approval). Hovering a row lights it and moves the ▸ pointer there, so a
-click lands on exactly the lit row; number keys 1-5 pick at once. A preset prompt is sent in full but shown as its short
+click lands on exactly the lit row; each row shows the number that picks it — press 1-9 (no
+Enter) to pick at once, and the same numbers show on the other plain lists (theme, language, …). A preset prompt is sent in full but shown as its short
 label (`❯ 去做`, `❯ /commit-push`) — the model reads the instructions, the chat reads the intent;
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be
