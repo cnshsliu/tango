@@ -2910,6 +2910,64 @@ test('handoff/takeover: briefs merge into existing sessions without switching', 
   }
 });
 
+test('handoff --full: the transcript is copied with no model call; the sender keeps its session', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000 }
+  ]));
+  const say = (text: string) => () =>
+    SSE({ choices: [{ delta: { content: text } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  const result = (s: any, id: number, what: string) => s.until((f: any) => f.type === 'result' && f.id === id, what);
+  mock.setScript(say('A-REPLY-TEXT'));
+  const b = await startServe(home, work, port);
+  let a: Awaited<ReturnType<typeof startServe>> | undefined;
+  try {
+    const bId = (await b.until((f: any) => f.type === 'hello', 'hello b')).sessionId as string;
+    b.send({ id: 1, cmd: 'prompt', text: 'B-OWN-WORK' });
+    await result(b, 1, 'b turn');
+    a = await startServe(home, work, port);
+    const aId = (await a.until((f: any) => f.type === 'hello', 'hello a')).sessionId as string;
+    a.send({ id: 2, cmd: 'handoff', session: bId.slice(0, 8), full: true });
+    assert.match((await result(a, 2, 'empty copy')).error, /nothing to copy/);
+    a.send({ id: 3, cmd: 'prompt', text: 'A-TASK-TEXT' });
+    await result(a, 3, 'a turn');
+    const calls = mock.requests.length;
+    a.send({ id: 4, cmd: 'handoff', session: bId.slice(0, 8), full: true, note: 'A-NOTE' });
+    const r = await result(a, 4, 'copy');
+    assert.ok(r.ok, r.error);
+    assert.equal(r.data.full, true);
+    assert.equal(r.data.target, bId);
+    assert.equal(mock.requests.length, calls, 'no model call for a copy');
+    // the sender carries on in its own session
+    a.send({ id: 5, cmd: 'prompt', text: 'A-AFTER' });
+    await result(a, 5, 'a keeps going');
+    const aReq = JSON.stringify(mock.requests.at(-1));
+    assert.ok(aReq.includes('A-TASK-TEXT') && aReq.includes('A-AFTER'), 'sender history intact');
+    // B merges it (idle poll or next prompt) and its next request carries the transcript
+    mock.setScript(say('ok'));
+    b.send({ id: 6, cmd: 'prompt', text: 'B-NEXT' });
+    await b.until((f: any) => f.type === 'notice' && String(f.text).includes('完整对话记录'), 'copy merge notice');
+    await result(b, 6, 'b turn 2');
+    const bReq = JSON.stringify(mock.requests.at(-1));
+    assert.ok(bReq.includes('B-OWN-WORK'), 'target keeps its history');
+    assert.ok(bReq.includes(`<transcript from session ${aId}`), 'wrapped as a transcript');
+    assert.ok(bReq.includes('user: A-TASK-TEXT') && bReq.includes('assistant: A-REPLY-TEXT') && bReq.includes('A-NOTE'));
+    assert.ok(!bReq.includes('A-AFTER'), 'a snapshot of when it was sent');
+    b.send({ id: 7, cmd: 'history' });
+    const h = await result(b, 7, 'history');
+    assert.ok(h.data.items.some((x: any) => x.kind === 'handoff' && x.via === 'copy' && x.from === aId));
+  } finally {
+    a?.child.kill();
+    b.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('handoff list/cancel and expiry: queued briefs can be listed, withdrawn, and go stale', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

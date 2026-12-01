@@ -34,7 +34,7 @@ import { fileURLToPath } from 'node:url';
 import { listCwds, rememberCwd } from './core/cwds.js';
 import { SessionStore, relativeTime, shortId } from './core/session.js';
 import { allSubAgents } from './core/tools/task.js';
-import { cancelHandoff, drainHandoffs, listHandoffs, purgeExpiredHandoffs, queueHandoff } from './core/handoff.js';
+import { cancelHandoff, drainHandoffs, fullTranscript, listHandoffs, purgeExpiredHandoffs, queueHandoff } from './core/handoff.js';
 import { drainMail, sendMail } from './core/mail.js';
 import { cleanStaleLocks, holdSessionLock, sessionHolder } from './core/session-lock.js';
 import { stillHolds } from './core/liveness.js';
@@ -407,7 +407,12 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   const mergeInbox = async () => {
     const got = await drainHandoffs(store).catch(() => ({ merged: [], expired: [] }));
     for (const h of got.merged)
-      out({ type: 'notice', text: uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的交接摘要，已并入上下文`, `⇠ Handoff brief from session ${shortId(h.from)} received and merged into the context`) });
+      out({
+        type: 'notice',
+        text: h.via === 'copy'
+          ? uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的完整对话记录，已并入上下文`, `⇠ Full transcript from session ${shortId(h.from)} received and merged into the context`)
+          : uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的交接摘要，已并入上下文`, `⇠ Handoff brief from session ${shortId(h.from)} received and merged into the context`)
+      });
     for (const h of got.expired)
       out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(h.from)} 的过期交接摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired handoff brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)`) });
   };
@@ -2242,7 +2247,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           });
         const items = await listHandoffs();
         reply(cmd, true, {
-          handoffs: items.map((h) => ({ queueId: h.queueId, from: h.from, target: h.target, queuedAt: h.queuedAt, expired: h.expired, preview: h.summary.slice(0, 200) }))
+          handoffs: items.map((h) => ({ queueId: h.queueId, from: h.from, target: h.target, queuedAt: h.queuedAt, expired: h.expired, via: h.via ?? 'handoff', preview: h.summary.slice(0, 200) }))
         });
         return;
       }
@@ -2261,16 +2266,27 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       case 'takeover': {
         // handoff: brief of THIS session → queued for an existing target (merged by its owner).
         // takeover: brief of an existing source → merged into this session. No switching.
-        if (promptInFlight) return reply(cmd, false, undefined, 'a turn is running — interrupt it first');
         const what = cmd.cmd as 'handoff' | 'takeover';
+        // --full copies the transcript without a model call: a snapshot is fine mid-turn
+        const full = what === 'handoff' && cmd.full === true;
+        if (promptInFlight && !full) return reply(cmd, false, undefined, 'a turn is running — interrupt it first');
         const ref = String(cmd.session ?? '').trim();
         if (!ref) return reply(cmd, false, undefined, `${what}: which session? (id or prefix)`);
-        runningText = `/${what}`;
+        // (--full is instant and may run mid-turn: it must not overwrite the turn's runningText)
+        if (!full) runningText = `/${what}`;
         try {
           const otherId = await resolveSessionId(ref);
           if (otherId === store.id) return reply(cmd, false, undefined, `${what}: that is the current session`);
           const note = cmd.note ? String(cmd.note) : undefined;
-          if (what === 'handoff') {
+          if (full) {
+            // the transcript as it stands; the note rides on top for the receiving side
+            const body = fullTranscript(store.messages());
+            if (!body) return reply(cmd, false, undefined, 'handoff: nothing to copy yet');
+            const transcript = note ? `Note from the sender: ${note}\n\n${body}` : body;
+            const queueId = await queueHandoff(otherId, { from: store.id, summary: transcript, via: 'copy' });
+            const holder = await sessionHolder(otherId);
+            reply(cmd, true, { target: otherId, full: true, chars: transcript.length, queueId, targetLive: holder ? { pid: holder.pid } : null });
+          } else if (what === 'handoff') {
             const brief = await agent.handoffBrief(store.messages(), note);
             if (!brief) return reply(cmd, false, undefined, 'handoff: nothing to hand over yet');
             const queueId = await queueHandoff(otherId, { from: store.id, summary: brief });
@@ -2289,7 +2305,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         } catch (e: any) {
           reply(cmd, false, undefined, String(e?.message ?? e));
         } finally {
-          runningText = null;
+          if (!full) runningText = null;
         }
         return;
       }

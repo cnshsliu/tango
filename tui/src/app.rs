@@ -950,7 +950,8 @@ fn waits_for_turn(head: &str, rest: &str) -> bool {
         return false;
     }
     // /handoff list and /handoff cancel only read or trim the brief queue: those go out at once
-    !(head == "/handoff" && matches!(rest.split_whitespace().next(), Some("list" | "cancel")))
+    // …and /handoff --full copies the transcript as it stands, no model call to wait for
+    !(head == "/handoff" && matches!(rest.split_whitespace().next(), Some("list" | "cancel" | "--full")))
 }
 
 /// "922M", "1.1G" — bytes at the precision a size line needs (fmtBytes in git-snapshot.ts).
@@ -1206,6 +1207,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/handoff [session] [note]",
         "把当前会话的交接摘要发给已有会话（当前会话照常继续，不切换），裸 /handoff 选会话",
         "Send this session's handoff brief to an existing session (you keep working here, no switch) · bare /handoff picks the session",
+    ),
+    (
+        "/handoff --full [session] [note]",
+        "把当前会话的完整对话记录（不含工具输出，超约 40k token 截掉最早的轮次）复制给已有会话，不调用模型，当前会话照常继续",
+        "Copy this session's conversation (tool output left out, oldest turns cut past ~40k tokens) to an existing session, no model call · you keep working here",
     ),
     (
         "/handoff list | cancel <id>",
@@ -2644,6 +2650,8 @@ pub struct App {
     pub respawn: Option<Option<String>>,
     /// set while a /handoff or /takeover session list is in flight: picker purpose
     session_pick: Option<PickerKind>,
+    /// `/handoff --full` without a session: the picked target gets the full transcript
+    transfer_full: bool,
     pub err: Option<String>,
 }
 
@@ -2810,6 +2818,7 @@ impl App {
             session_holds_content: false,
             prompt_sent: false,
             session_pick: None,
+            transfer_full: false,
             err: None,
         }
     }
@@ -2935,8 +2944,11 @@ impl App {
     }
 
     /// Send /handoff (`HandoffTarget`) or /takeover (`TakeoverSource`) for `session`.
-    fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, serve: &mut Serve) {
-        let (cmd, pending, msg) = if purpose == PickerKind::HandoffTarget {
+    fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, full: bool, serve: &mut Serve) {
+        let full = full && purpose == PickerKind::HandoffTarget;
+        let (cmd, pending, msg) = if full {
+            ("handoff", Pending::Handoff, t("⇢ 正在复制完整对话记录…", "⇢ Copying the full transcript…"))
+        } else if purpose == PickerKind::HandoffTarget {
             ("handoff", Pending::Handoff, t("⇢ 正在生成交接摘要…", "⇢ Writing the handoff brief…"))
         } else {
             ("takeover", Pending::Takeover, t("⇠ 正在读取并总结该会话…", "⇠ Reading and summarizing that session…"))
@@ -2944,6 +2956,9 @@ impl App {
         let mut extra = vec![("session", Value::String(session.to_string()))];
         if !note.is_empty() {
             extra.push(("note", Value::String(note.to_string())));
+        }
+        if full {
+            extra.push(("full", Value::Bool(true)));
         }
         let id = serve.command(cmd, extra);
         self.pending.push((id, pending));
@@ -5804,6 +5819,12 @@ impl App {
                     PickerKind::TakeoverSource
                 };
                 let rest = rest.trim();
+                // `/handoff --full …`: copy the transcript instead of writing a brief
+                let (full, rest) = match rest.strip_prefix("--full") {
+                    Some(r) if head == "/handoff" && (r.is_empty() || r.starts_with(char::is_whitespace)) => (true, r.trim()),
+                    _ => (false, rest),
+                };
+                self.transfer_full = full;
                 // session ids are hex UUIDs, so "list"/"cancel" never collide with a prefix
                 let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 if head == "/handoff" && sub == "list" {
@@ -5829,7 +5850,8 @@ impl App {
                 } else {
                     let (session, note) =
                         rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                    self.send_transfer(purpose, session, note.trim(), serve);
+                    self.transfer_full = false;
+                    self.send_transfer(purpose, session, note.trim(), full, serve);
                 }
             }
             "/branch" => {
@@ -7998,7 +8020,8 @@ impl App {
                     }
                 },
                 PickerKind::HandoffTarget | PickerKind::TakeoverSource => {
-                    self.send_transfer(kind, &item.id, "", serve);
+                    let full = std::mem::take(&mut self.transfer_full);
+                    self.send_transfer(kind, &item.id, "", full, serve);
                 }
                 PickerKind::SendTarget => {
                     // the target is fixed; the message still needs typing
@@ -10487,10 +10510,18 @@ impl App {
                                 .take(8)
                                 .collect();
                             let q = d["queueId"].as_str().unwrap_or("?");
-                            self.push(
-                                tr!("⇢ 交接摘要已发给会话 {target} · 它下次运行时并入上下文（7 天内）" | "⇢ Handoff brief sent to session {target} · it joins that context the next time it runs (within 7 days)"),
-                                Tone::Success,
-                            );
+                            if d["full"].as_bool().unwrap_or(false) {
+                                let n = d["chars"].as_u64().unwrap_or(0);
+                                self.push(
+                                    tr!("⇢ 完整对话记录（{n} 字符，不含工具输出）已发给会话 {target} · 当前会话照常继续" | "⇢ Full transcript ({n} chars, tool output left out) sent to session {target} · you keep working here"),
+                                    Tone::Success,
+                                );
+                            } else {
+                                self.push(
+                                    tr!("⇢ 交接摘要已发给会话 {target} · 它下次运行时并入上下文（7 天内）" | "⇢ Handoff brief sent to session {target} · it joins that context the next time it runs (within 7 days)"),
+                                    Tone::Success,
+                                );
+                            }
                             if let Some(pid) = d["targetLive"]["pid"].as_u64() {
                                 self.push(
                                     tr!("  ⚠ 会话 {target} 正在另一个窗口打开（pid {pid}）· 那边空闲时约 2 秒内自动并入" | "  ⚠ Session {target} is open in another window (pid {pid}) · it joins automatically while that session is idle (within ~2s)"),
@@ -10517,11 +10548,13 @@ impl App {
                                     .chars()
                                     .take(16)
                                     .collect();
-                                let tag = if h["expired"].as_bool().unwrap_or(false) {
-                                    t(" · 已过期（打开时丢弃）", " · expired (dropped when opened)")
-                                } else {
-                                    ""
-                                };
+                                let mut tag = String::new();
+                                if h["via"] == "copy" {
+                                    tag.push_str(t(" · 完整记录", " · full transcript"));
+                                }
+                                if h["expired"].as_bool().unwrap_or(false) {
+                                    tag.push_str(t(" · 已过期（打开时丢弃）", " · expired (dropped when opened)"));
+                                }
                                 self.push(
                                     format!(
                                         "  {}  {} ⇢ {}  {}{tag}",
@@ -11658,6 +11691,16 @@ impl App {
                 Some("handoff") => {
                     let short: String =
                         short_session(it["from"].as_str().unwrap_or("?")).to_string();
+                    if it["via"] == "copy" {
+                        // a whole transcript: one folded line, double-click opens it
+                        let n = text.lines().count();
+                        self.push_tool(
+                            tr!("⇠ 收到会话 {short} 的完整对话记录（{n} 行 · 双击展开）" | "⇠ Full transcript from session {short} ({n} lines · double-click to expand)"),
+                            Tone::Muted,
+                            Some(text.to_string()),
+                        );
+                        continue;
+                    }
                     let head = if it["via"] == "takeover" {
                         tr!("⇠ 已接管会话 {short} · 摘要：" | "⇠ Took over session {short} · brief:")
                     } else {
@@ -16571,6 +16614,58 @@ mod tests {
                 .iter()
                 .any(|l| l.text.contains("另一个窗口") && l.text.contains("4242"))
         );
+    }
+
+    #[test]
+    fn handoff_full_copies_the_transcript_at_once_and_says_you_stay() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/handoff --full abc123 read the auth part", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "handoff");
+        assert_eq!(sent["session"], "abc123");
+        assert_eq!(sent["note"], "read the auth part");
+        assert_eq!(sent["full"], true);
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"target": "abc12345-x", "full": true, "chars": 1234, "queueId": "q1"}}),
+            &mut serve,
+        );
+        assert!(app.lines.iter().any(|l| l.text.contains("完整对话记录") && l.text.contains("1234") && l.text.contains("当前会话照常继续")));
+        // a plain /handoff never carries the flag; --full needs no finished turn
+        let mut serve = Serve::mock();
+        app.run_slash("/handoff abc123", &mut serve);
+        assert!(serde_json::from_str::<Value>(&serve.sent[0]).unwrap().get("full").is_none());
+        assert!(waits_for_turn("/handoff", "abc123"));
+        assert!(!waits_for_turn("/handoff", "--full abc123"));
+
+        // bare /handoff --full: the picked session gets the copy
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/handoff --full", &mut serve);
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
+                {"id": "ffff0000", "topic": "另一个会话", "at": "2026-11-23T10:00:00Z", "current": false}
+            ]}}),
+            &mut serve,
+        );
+        assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::HandoffTarget);
+        app.picker.as_mut().unwrap().sel = 0;
+        app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some("ffff0000"), Some(true)));
+        assert!(!app.transfer_full, "used up: the next picker pick is a plain handoff");
+
+        // history: a received transcript is one folded line, its text behind it
+        let mut app = App::new();
+        app.load_history(&json!({
+            "items": [{"kind": "handoff", "via": "copy", "from": "abcdef1234", "text": "user: a\nassistant: b"}],
+            "total": 1
+        }));
+        let line = app.lines.iter().find(|l| l.text.contains("完整对话记录")).expect("folded line");
+        assert!(line.text.contains("2 行"));
+        assert_eq!(line.output.as_deref(), Some("user: a\nassistant: b"));
     }
 
     #[test]

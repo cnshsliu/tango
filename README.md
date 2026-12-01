@@ -674,7 +674,14 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
   tool-free call writes a brief (goal, done, decisions, files touched, current state, next steps,
   open questions; `note` steers it) and queues it under `~/.tango/handoffs/<target>/`. You stay
   where you are: the current session is not ended, cleared or switched, so you keep working in it
-  after the brief is sent (it is a copy of the state, not a transfer of the task). The target picks the brief up on its own: merged when it is next opened, or on
+  after the brief is sent (it is a copy of the state, not a transfer of the task).
+  `/handoff --full [session] [note]` sends the conversation itself instead of a brief: no model
+  call, so it goes out at once, mid-turn too. User and assistant text are copied in full, each
+  tool call becomes one line (`→ bash: npm test`), tool output and thinking are left out, images
+  become `[image]`, and a compaction summary stays at the head. Past ~40k tokens the oldest turns
+  are dropped and a line says how many. It rides the same queue (`/handoff list` tags it, cancel and
+  the 7-day expiry apply) and merges as a `<transcript from session …>` block; the target's chat
+  shows it as one folded line, double-click to read it. The target picks the brief up on its own: merged when it is next opened, or on
   its idle poll within ~2s if it is already open in another window (a running turn finishes first);
   its own history is kept, and receiving never starts a turn by itself. A brief
   still unmerged after 7 days is discarded with a notice instead. `/handoff list` shows every
@@ -777,12 +784,12 @@ error),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
 `set_theme`, `set_mouse`, `set_snapshot_ask` (`snapshotAsk`; the launch question's 不再询问 row), `diff` (read-only working-tree/staged patch), `timeline` (turn list with
 snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `fork`/`branch`/
-`tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
+`tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
 (flattened transcript with paired tool calls/results, latest 300 items by default), `save_skill`,
 `compact`, `status`. Prompts run one at a time. Every other command lands mid-turn unless it touches
-the running context: `compact`, `btw`, `recap`, `review`, `security_review`, `save_skill`, `handoff` and
+the running context: `compact`, `btw`, `recap`, `review`, `security_review`, `save_skill`, `handoff` (except `full: true`) and
 `takeover` wait in that queue for the running turn to end (the TUI names them and sends them when it
 does); time travel and forking (`rewind`/`undo`/`redo`, `fork`/`branch`) answer at once with a refusal
 instead. A client switches sessions by respawning the child with

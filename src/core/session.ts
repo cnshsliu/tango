@@ -314,7 +314,7 @@ export class SessionStore {
   }
 
   /** Merge a brief of session `from` into this session's context. */
-  addHandoff(from: string, summary: string, via: 'handoff' | 'takeover'): Promise<void> {
+  addHandoff(from: string, summary: string, via: 'handoff' | 'takeover' | 'copy'): Promise<void> {
     return this.append({ kind: 'handoff', ts: this.now(), from, summary, via });
   }
 
@@ -398,6 +398,11 @@ export class SessionStore {
     }
     const asMessage = (e: SessionEntry): Message | undefined => {
       if (e.kind === 'message') return e.message;
+      if (e.kind === 'handoff' && e.via === 'copy')
+        return {
+          role: 'user',
+          content: [{ type: 'text', text: `<transcript from session ${e.from} — a copy of that session's conversation (tool output left out), sent here for context; that session keeps going on its own>\n${e.summary}\n</transcript>` }]
+        };
       if (e.kind === 'handoff')
         return { role: 'user', content: [{ type: 'text', text: `<handoff from session ${e.from}>\n${e.summary}\n</handoff>` }] };
       if (e.kind === 'mail')

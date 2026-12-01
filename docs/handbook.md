@@ -165,7 +165,10 @@ To move work between sessions, use `/handoff <session>` to send a brief of this 
 another one, or `/takeover <session>` to pull another session's work into this one. Neither
 command rewrites the other session's history, and neither ends the session you send from:
 after `/handoff` you stay in the current session and keep working, so it doubles as "copy what I
-have so far into that session". The brief is a summary, not the full transcript. A handed-off brief is picked up by the target
+have so far into that session". The brief is a summary, not the full transcript. To send the
+conversation itself, use `/handoff --full <session>`: it copies every user and assistant message
+(tool calls as one line each, tool output left out) without asking the model, so it is instant and
+works while a turn runs. Over ~40k tokens the oldest turns are dropped first. A handed-off brief is picked up by the target
 on its own: if that session is open and idle it merges within ~2s (no message needs to be sent
 there); a running turn finishes first, and a closed session merges it when reopened. Like mail,
 receiving never starts a turn by itself.
@@ -524,6 +527,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/find [text]` | Search all sessions, including abandoned turns, and jump to a hit |
 | `/send [session] [消息]` | Send a short message to another session's user: it shows in that session's chat (within ~2s when idle, or on its next open) and joins the model's context from its next prompt. Bare: pick the session, then type the message. Reply with `/send <from>` (the sender id is in the notice). No auto-reply — a message never starts a turn by itself | 
 | `/handoff [session] [note]` | Send a brief of this session's work to another session. You stay here and keep working; nothing is ended or switched. Bare: pick one. *Waits for the turn* |
+| `/handoff --full [session] [note]` | Copy this session's conversation (tool output left out, oldest turns cut past ~40k tokens) into another session instead of a brief. No model call: goes out at once, even mid-turn. You stay here |
 | `/handoff list` | Show queued briefs with their queue ids. Briefs not merged within 7 days expire |
 | `/handoff cancel <queue id>` | Withdraw a queued brief |
 | `/takeover [session] [note]` | Pull a brief of another session's work into this one. *Waits for the turn* |
