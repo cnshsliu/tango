@@ -852,6 +852,8 @@ struct PastedSpan {
     extra_lines: usize,
     /// Some(image id) when this span is a pasted image chip rather than collapsed text
     image: Option<usize>,
+    /// a text paste shown in full instead of as its chip label (double-click toggles)
+    expanded: bool,
 }
 
 /// A pasted image: the original local path, kept so the chip can reopen it and the
@@ -3397,6 +3399,16 @@ impl App {
 
     /// Left press in the input box: a second press within 400 ms selects the whole
     /// input and copies it; otherwise it anchors a drag selection.
+    /// The text-paste span under a display char index (collapsed label or expanded text),
+    /// for the double-click expand/collapse toggle. Image chips are excluded.
+    fn text_paste_at_display(&self, d: usize) -> Option<usize> {
+        let map = self.rendered_input().display_raw;
+        let raw = map.get(d)?.0;
+        self.pastes
+            .iter()
+            .position(|p| p.image.is_none() && p.start <= raw && raw < p.end)
+    }
+
     fn input_press(&mut self, row: u16, column: u16) {
         let now = std::time::Instant::now();
         let double = self
@@ -3405,6 +3417,13 @@ impl App {
         if double && !self.input.is_empty() {
             self.input_last_click = None;
             self.input_dragging = false;
+            // double-click on a pasted-text chip (or its expanded text) toggles it open/shut
+            let idx = self.input_index_at(row, column);
+            if let Some(pi) = self.text_paste_at_display(idx) {
+                self.pastes[pi].expanded = !self.pastes[pi].expanded;
+                self.input_sel = None;
+                return;
+            }
             let total = self.rendered_input().text.chars().count();
             self.input_sel = Some((0, total));
             let text: String = self.input.iter().collect();
@@ -7030,6 +7049,7 @@ impl App {
             id: self.next_paste,
             extra_lines,
             image: None,
+            expanded: false,
         });
         self.next_paste += 1;
     }
@@ -7072,6 +7092,7 @@ impl App {
             id: self.next_paste,
             extra_lines: 0,
             image: Some(id),
+            expanded: false,
         });
         self.next_paste += 1;
         self.cursor = end;
@@ -7098,6 +7119,7 @@ impl App {
             id: self.next_paste,
             extra_lines: 0,
             image: Some(id),
+            expanded: false,
         });
         self.next_paste += 1;
         self.push(
@@ -7172,7 +7194,7 @@ impl App {
         if let Some(paste) = self
             .pastes
             .iter()
-            .find(|paste| paste.end == self.cursor)
+            .find(|paste| paste.end == self.cursor && !paste.expanded)
             .copied()
         {
             self.replace_input_range(paste.start, paste.end, &[]);
@@ -7186,7 +7208,7 @@ impl App {
         if let Some(paste) = self
             .pastes
             .iter()
-            .find(|paste| paste.start == self.cursor)
+            .find(|paste| paste.start == self.cursor && !paste.expanded)
             .copied()
         {
             self.replace_input_range(paste.start, paste.end, &[]);
@@ -7200,12 +7222,12 @@ impl App {
         self.cursor = if left {
             self.pastes
                 .iter()
-                .find(|paste| paste.end == self.cursor)
+                .find(|paste| paste.end == self.cursor && !paste.expanded)
                 .map_or(self.cursor.saturating_sub(1), |paste| paste.start)
         } else {
             self.pastes
                 .iter()
-                .find(|paste| paste.start == self.cursor)
+                .find(|paste| paste.start == self.cursor && !paste.expanded)
                 .map_or(min(self.cursor + 1, self.input.len()), |paste| paste.end)
         };
     }
@@ -7228,6 +7250,18 @@ impl App {
                 display += 1;
             }
             positions[raw] = display;
+            // an expanded text paste shows its raw text in full, not the chip label
+            if paste.image.is_none() && paste.expanded {
+                while raw < paste.end {
+                    positions[raw] = display;
+                    display_raw.push((raw, raw + 1));
+                    text.push(self.input[raw]);
+                    raw += 1;
+                    display += 1;
+                }
+                positions[raw] = display;
+                continue;
+            }
             let label = if let Some(id) = paste.image {
                 tr!("[图片 #{id}]" | "[Image #{id}]")
             } else if paste.extra_lines > 0 {
@@ -16200,6 +16234,7 @@ mod tests {
             id: 1,
             extra_lines: 2,
             image: None,
+            expanded: false,
         });
         app.cursor = 3;
         app.move_input_vertical(true);
@@ -16212,6 +16247,40 @@ mod tests {
     }
 
     #[test]
+    fn double_click_expands_and_collapses_a_pasted_text_chip() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.insert_paste(&"x".repeat(300));
+        assert_eq!(app.pastes.len(), 1);
+        assert!(!app.pastes[0].expanded);
+        let rendered = app.rendered_input().text;
+        assert!(rendered.contains("粘贴文本") || rendered.contains("Pasted text"), "chip label: {rendered}");
+        assert!(!rendered.contains(&"x".repeat(50)), "collapsed hides the text");
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let y = app.input_text_top();
+        let x = INPUT_X + 2;
+        let click = |app: &mut App, serve: &mut Serve| {
+            mouse(app, serve, MouseEventKind::Down(MouseButton::Left), x, y);
+            mouse(app, serve, MouseEventKind::Up(MouseButton::Left), x, y);
+        };
+        // first click anchors, second within the window is the double-click → expand
+        click(&mut app, &mut serve);
+        click(&mut app, &mut serve);
+        assert!(app.pastes[0].expanded, "double-click expands the chip");
+        assert!(app.rendered_input().text.contains(&"x".repeat(50)), "expanded shows the raw text");
+        // double-click again collapses it back
+        app.input_last_click = None;
+        click(&mut app, &mut serve);
+        click(&mut app, &mut serve);
+        assert!(!app.pastes[0].expanded, "double-click again collapses");
+        assert!(!app.rendered_input().text.contains(&"x".repeat(50)));
+        // the raw input always kept the full text (it is what gets sent)
+        assert_eq!(app.input.iter().filter(|c| **c == 'x').count(), 300);
+    }
+
+    #[test]
     fn a_range_touching_part_of_a_paste_consumes_the_whole_block() {
         let mut app = App::new();
         app.input = "abPASTEDcd".chars().collect();
@@ -16221,6 +16290,7 @@ mod tests {
             id: 1,
             extra_lines: 0,
             image: None,
+            expanded: false,
         });
         app.replace_input_range(3, 5, &['x']);
         assert_eq!(app.input.iter().collect::<String>(), "abxcd");
