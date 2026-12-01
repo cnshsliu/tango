@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createInterface } from 'node:readline';
 import { SessionStore } from '../src/core/session.js';
-import { parseLanguage } from '../src/core/config.js';
+import { interfaceLanguage, parseLanguage } from '../src/core/config.js';
 
 /**
  * End-to-end protocol test: real `tango serve` child process against a local
@@ -40,7 +40,9 @@ async function startMock() {
 }
 
 async function startServe(home: string, cwd: string, port: number, extraEnv: Record<string, string> = {}) {
-  const env: NodeJS.ProcessEnv = { ...process.env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test' };
+  // serve's notices follow the interface language; pin zh so the assertions below are stable
+  // regardless of the host's LANG (a dedicated test below covers the English side)
+  const env: NodeJS.ProcessEnv = { ...process.env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh' };
   for (const k of ['HTTP_PROXY', 'http_proxy', 'HTTPS_PROXY', 'https_proxy', 'TANGO_RESUME', 'TANGO_MODE', 'TANGO_MODEL']) delete env[k];
   Object.assign(env, extraEnv);
   const child = spawn(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'serve', '-m', 'mock/mock', '--cwd', cwd], {
@@ -3482,6 +3484,66 @@ test('serve: a key edited in [tango]/env reaches the running serve on the next p
     assert.ok(!String(failed.message).includes('sk-second'), 'the removed key is not used');
   } finally {
     s.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+
+test('interfaceLanguage resolves like the TUI: setting over locale, en when LANG is English', () => {
+  const saved = { LC_ALL: process.env.LC_ALL, LC_MESSAGES: process.env.LC_MESSAGES, LANG: process.env.LANG };
+  try {
+    delete process.env.LC_ALL;
+    delete process.env.LC_MESSAGES;
+    process.env.LANG = 'en_US.UTF-8';
+    assert.equal(interfaceLanguage('auto'), 'en', 'an English locale is English');
+    assert.equal(interfaceLanguage(undefined), 'en');
+    process.env.LANG = 'zh_CN.UTF-8';
+    assert.equal(interfaceLanguage('auto'), 'zh');
+    assert.equal(interfaceLanguage('en'), 'en', 'an explicit setting wins over the locale');
+    process.env.LANG = 'en_US.UTF-8';
+    assert.equal(interfaceLanguage('zh'), 'zh');
+    process.env.LANG = 'C';
+    assert.equal(interfaceLanguage('auto'), 'en', 'the bare C locale says nothing');
+    process.env.LC_ALL = 'zh_CN.UTF-8';
+    process.env.LANG = 'en_US.UTF-8';
+    assert.equal(interfaceLanguage('auto'), 'zh', 'LC_ALL outranks LANG');
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+});
+
+test('serve notices follow the interface language, not hardcoded Chinese', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-lang-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-lang-work-'));
+  await writeFile(
+    join(home, 'models.json'),
+    JSON.stringify([
+      { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY' }
+    ])
+  );
+  // the first serve holds the cwd lock; a second one in the same directory warns about it
+  const a = await startServe(home, work, 0, { TANGO_PRESETS: 'off' });
+  const kids = [a];
+  try {
+    await a.until((f: any) => f.type === 'hello', 'first hello'); // a now holds the cwd lock
+    // b stays alive so it keeps holding the lock for c to see in turn
+    const b = await startServe(home, work, 0, { TANGO_LANGUAGE: 'en', TANGO_PRESETS: 'off' });
+    kids.push(b);
+    const en = await b.until((f: any) => f.type === 'notice' && /Another tango session/.test(String(f.text)), 'english lock notice');
+    assert.match(en.text, /single-writer/);
+    assert.ok(!/另一个 tango 会话/.test(en.text), 'no Chinese when the language is English');
+    const c = await startServe(home, work, 0, { TANGO_PRESETS: 'off' }); // the helper pins zh
+    kids.push(c);
+    const zh = await c.until((f: any) => f.type === 'notice' && /另一个 tango 会话/.test(String(f.text)), 'chinese lock notice');
+    assert.match(zh.text, /单写者/);
+  } finally {
+    for (const k of kids) k.child.kill();
     mock.server.close();
     await rm(home, { recursive: true, force: true });
     await rm(work, { recursive: true, force: true });

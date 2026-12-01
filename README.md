@@ -992,7 +992,8 @@ instead, with the model and the mode in use (`hello`'s `holdsContent` says which
 prompt sent since counts). `/trust yes` reloading serve takes the same road.
 **Interface language.** Every string the TUI writes itself — menus, pickers, hints, notices —
 exists in Chinese and in English (`t("参数补全", "Argument completion")` where it is used), and so
-do the few instructions tango puts in front of a prompt. Which one is shown: `tango --language
+do the few instructions tango puts in front of a prompt, and serve's own chat notices (the
+concurrent-session warning, sub-agent/background reports, handoff/mail, preset updates, …). Which one is shown: `tango --language
 zh|en|auto` for this run, else the `language` setting in config.json, else `auto` — `LC_ALL`, then
 `LC_MESSAGES`, then `LANG`; a `zh*` locale is Chinese, any other named locale English, nothing set
 (`C`, a bare server) English. `/language` without an argument picks (自动 · 中文 · English) and with

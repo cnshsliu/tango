@@ -113,6 +113,23 @@ export function parseLanguage(value: string): 'auto' | 'zh' | 'en' | null {
   return null;
 }
 
+/**
+ * The interface language actually shown, resolved the way the TUI resolves it: an explicit
+ * `zh`/`en` wins; `auto` (or unset) reads the first of LC_ALL / LC_MESSAGES / LANG that names a
+ * locale other than C/POSIX — a zh* locale is Chinese, any other named locale English; nothing
+ * set falls back to English. Serve uses it so its own notices match the TUI's text.
+ */
+export function interfaceLanguage(setting: 'auto' | 'zh' | 'en' | undefined): 'zh' | 'en' {
+  if (setting === 'zh' || setting === 'en') return setting;
+  for (const name of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
+    const v = (process.env[name] ?? '').trim();
+    if (!v || v.toUpperCase() === 'C' || v.toUpperCase() === 'POSIX') continue;
+    const base = v.split('.')[0].split('@')[0].trim().toLowerCase().replace(/_/g, '-');
+    return base === 'zh' || base.startsWith('zh-') ? 'zh' : 'en';
+  }
+  return 'en';
+}
+
 export async function loadConfig(): Promise<Config> {
   return (await readJson<Config>(join(tangoDir(), 'config.json'))) ?? {};
 }

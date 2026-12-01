@@ -23,7 +23,7 @@ import { worktreeCreate, worktreeList, worktreeMerge, worktreeRemove } from './c
 import { parseRule, suggestRules } from './core/permissions.js';
 import { briefCommand } from './core/bash-brief.js';
 import { pruneSnapshots, restoreSnapshot, snapshotFileList, snapshotInventory, STALE_SESSION_MS } from './core/git-snapshot.js';
-import { type Config, hasKey, keyProblem, loadConfig, loadModels, parseLanguage, pickModel, saveConfig, sessionsDir, snapshotsDir, tangoDir } from './core/config.js';
+import { type Config, hasKey, interfaceLanguage, keyProblem, loadConfig, loadModels, parseLanguage, pickModel, saveConfig, sessionsDir, snapshotsDir, tangoDir } from './core/config.js';
 import { loadImages } from './core/images.js';
 import { listDrafts, promoteDraft, saveDraft } from './core/skills.js';
 import { homedir } from 'node:os';
@@ -99,6 +99,16 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   const { agent, store } = opened;
   let cwd = opened.cwd; // /cd moves it (agent.cwd is the same truth)
   const resolvedAtStart = opened.resolved;
+  // The interface language for serve's own notices, resolved the way the TUI resolves it:
+  // TANGO_LANGUAGE (--language) over the setting over auto (LC_ALL/LC_MESSAGES/LANG). /language
+  // updates langSetting below, so a mid-session switch is reflected in the next notice.
+  let langSetting: 'auto' | 'zh' | 'en' = resolvedAtStart.config.language ?? 'auto';
+  const uiZh = () => {
+    const override = parseLanguage(process.env.TANGO_LANGUAGE ?? '');
+    const setting = override && override !== 'auto' ? override : langSetting;
+    return interfaceLanguage(setting) === 'zh';
+  };
+  const uiText = (zh: string, en: string) => (uiZh() ? zh : en);
   // Hooks and MCP stay those of the directory the session opened in (/restart re-reads). The live
   // keys — permission rules, extra write roots, what /permissions and /trust show — follow the
   // directory the session is in now, so they agree with each other and with every decision.
@@ -121,7 +131,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
         // violation, not a protocol failure
         out({
           type: 'notice',
-          text: `⚠ 另一个 tango 会话正在此目录运行（pid ${prev.pid}${prev.sessionId ? ', session ' + shortId(String(prev.sessionId)) : ''}）— 主工作区是单写者约定，回滚/快照可能互相冲突；建议在不同 worktree 里并行（/worktree、/bg）`
+          text: uiText(
+            `⚠ 另一个 tango 会话正在此目录运行（pid ${prev.pid}${prev.sessionId ? ', session ' + shortId(String(prev.sessionId)) : ''}）— 主工作区是单写者约定，回滚/快照可能互相冲突；建议在不同 worktree 里并行（/worktree、/bg）`,
+            `⚠ Another tango session is running in this directory (pid ${prev.pid}${prev.sessionId ? ', session ' + shortId(String(prev.sessionId)) : ''}) — the main workspace is single-writer by convention; rewinds/snapshots could conflict. Run in separate worktrees (/worktree, /bg) instead.`
+          )
         });
       }
     } catch {}
@@ -227,7 +240,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     const d = r.diff;
     if (r.outcome === 'updated' && d && (d.added.length || d.changed.length || d.removed.length)) {
       const names = [...d.added, ...d.changed, ...d.removed.map((id) => `−${id}`)].slice(0, 8).join(' · ');
-      out({ type: 'notice', text: `⇣ 预设已更新 ${d.summary}：${names}` });
+      out({ type: 'notice', text: uiText(`⇣ 预设已更新 ${d.summary}：${names}`, `⇣ Presets updated ${d.summary}: ${names}`) });
     }
   })().catch(() => {});
   let sessionCostUsd = store.allMessages().reduce((sum, m) => {
@@ -321,10 +334,13 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   const notifySubtask = (t: BgTask, s: { name: string; summary: string | null; shown: boolean }, later: boolean) => {
     s.shown = true;
     if (s.summary != null) {
-      const tail = later ? ' · 本回合结束后写入会话' : '';
-      out({ type: 'notice', text: `⑂ subagent ${s.name} 完成：${s.summary || '（没有文字回复）'}（/resume ${t.sessionId} 看全程${tail}）` });
+      const tail = later ? uiText(' · 本回合结束后写入会话', ' · written to the session after this turn') : '';
+      out({ type: 'notice', text: uiText(
+        `⑂ subagent ${s.name} 完成：${s.summary || '（没有文字回复）'}（/resume ${t.sessionId} 看全程${tail}）`,
+        `⑂ subagent ${s.name} done: ${s.summary || '(no text reply)'} (/resume ${t.sessionId} for the full run${tail})`
+      ) });
     } else {
-      out({ type: 'notice', text: `⑂ subagent ${s.name} ${t.status === 'failed' ? '失败' : '停止'}` });
+      out({ type: 'notice', text: uiText(`⑂ subagent ${s.name} ${t.status === 'failed' ? '失败' : '停止'}`, `⑂ subagent ${s.name} ${t.status === 'failed' ? 'failed' : 'stopped'}`) });
     }
   };
 
@@ -358,8 +374,11 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   agent.events.on('task_done', (e) => {
     sessionCostUsd += e.costUsd;
     if (!e.background) return;
-    const tail = agent.busy ? '报告已交给模型' : '报告已写入会话，下一条消息时模型会读到';
-    out({ type: 'notice', text: `⑂ 后台 ${e.agent} ${e.id}「${e.description}」${e.ok ? '完成' : '失败'} · ${tail} · /resume ${shortId(e.sessionId)} 看全程` });
+    const tail = agent.busy ? uiText('报告已交给模型', 'report handed to the model') : uiText('报告已写入会话，下一条消息时模型会读到', 'report written to the session; the model reads it with the next message');
+    out({ type: 'notice', text: uiText(
+      `⑂ 后台 ${e.agent} ${e.id}「${e.description}」${e.ok ? '完成' : '失败'} · ${tail} · /resume ${shortId(e.sessionId)} 看全程`,
+      `⑂ background ${e.agent} ${e.id} "${e.description}" ${e.ok ? 'done' : 'failed'} · ${tail} · /resume ${shortId(e.sessionId)} for the full run`
+    ) });
   });
   // a running `task` sub-agent's steps: the UI shows the latest under that task's line
   agent.events.on('task_progress', (e) => out({ type: 'task_progress', ...e }));
@@ -386,9 +405,9 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   const mergeInbox = async () => {
     const got = await drainHandoffs(store).catch(() => ({ merged: [], expired: [] }));
     for (const h of got.merged)
-      out({ type: 'notice', text: `⇠ 收到来自会话 ${shortId(h.from)} 的交接摘要，已并入上下文` });
+      out({ type: 'notice', text: uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的交接摘要，已并入上下文`, `⇠ Handoff brief from session ${shortId(h.from)} received and merged into the context`) });
     for (const h of got.expired)
-      out({ type: 'notice', text: `⌛ 丢弃来自会话 ${shortId(h.from)} 的过期交接摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）` });
+      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(h.from)} 的过期交接摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired handoff brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)`) });
   };
   await mergeInbox();
 
@@ -399,10 +418,13 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     const got = await drainMail(store).catch(() => ({ received: [], expired: [] }));
     for (const m of got.received) {
       const head = m.text.split('\n')[0].slice(0, 160);
-      out({ type: 'notice', text: `✉ 来自会话 ${shortId(m.from)} 的消息：${head}${m.text.length > head.length ? '…' : ''}（下次提问时并入上下文 · /send ${shortId(m.from)} 可回复）` });
+      out({ type: 'notice', text: uiText(
+        `✉ 来自会话 ${shortId(m.from)} 的消息：${head}${m.text.length > head.length ? '…' : ''}（下次提问时并入上下文 · /send ${shortId(m.from)} 可回复）`,
+        `✉ Message from session ${shortId(m.from)}: ${head}${m.text.length > head.length ? '…' : ''} (merged into the context with your next prompt · reply with /send ${shortId(m.from)})`
+      ) });
     }
     for (const m of got.expired)
-      out({ type: 'notice', text: `⌛ 丢弃来自会话 ${shortId(m.from)} 的过期消息（排队于 ${m.queuedAt.slice(0, 10)}，超过 7 天）` });
+      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(m.from)} 的过期消息（排队于 ${m.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired message from session ${shortId(m.from)} (queued ${m.queuedAt.slice(0, 10)}, over 7 days)`) });
   };
   await receiveMail();
 
@@ -453,21 +475,21 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   // directory is gone (`movedFrom`): say what happened, and what this session runs in now.
   const movedFrom = opened.movedFrom;
   if (rescued || movedFrom) {
-    const what = [rescued, movedFrom && `会话目录 ${movedFrom} 已不存在`].filter(Boolean).join('；');
+    const what = [rescued, movedFrom && uiText(`会话目录 ${movedFrom} 已不存在`, `the session directory ${movedFrom} no longer exists`)].filter(Boolean).join(uiText('；', '; '));
     let here = '';
     try {
       here = realpathSync(cwd);
     } catch {}
     const tail =
       movedFrom || here === process.cwd()
-        ? `— 本次改用 ${cwd}；/cd <目录> 可切换`
-        : `— 会话仍在 ${cwd} 里运行，不受影响`;
+        ? uiText(`— 本次改用 ${cwd}；/cd <目录> 可切换`, `— using ${cwd} this run; switch with /cd <dir>`)
+        : uiText(`— 会话仍在 ${cwd} 里运行，不受影响`, `— the session still runs in ${cwd}, unaffected`);
     out({ type: 'notice', text: `⚠ ${what.replace(/^⚠ /, '')} ${tail}` });
   }
   if (existsSync(cwd)) rememberCwd(cwd);
   else out({ type: 'cwd_missing', cwd, dirs: await cwdChoices() });
   for (const src of opened.resolved.sources) {
-    if (src.error) out({ type: 'notice', text: `⚠ 配置文件已跳过：${src.path}（${src.error}）` });
+    if (src.error) out({ type: 'notice', text: uiText(`⚠ 配置文件已跳过：${src.path}（${src.error}）`, `⚠ Config file skipped: ${src.path} (${src.error})`) });
   }
   askTrust(opened.resolved);
 
@@ -475,7 +497,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   async function maybeContinueGoal(): Promise<void> {
     if (!goal.text || goal.paused) return;
     if (goal.rounds >= goal.maxRounds) {
-      out({ type: 'notice', text: `目标未在 ${goal.maxRounds} 轮内完成，已停止自动继续（/goal max N 调整）` });
+      out({ type: 'notice', text: uiText(`目标未在 ${goal.maxRounds} 轮内完成，已停止自动继续（/goal max N 调整）`, `Goal not finished within ${goal.maxRounds} rounds; auto-continue stopped (adjust with /goal max N)`) });
       goal.text = null;
       goal.rounds = 0;
       return;
@@ -486,7 +508,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       // the ask may have been aborted or the goal cleared/paused while it was in flight — re-check
       if (!goal.text || goal.paused || check.stopReason === 'aborted' || !ans.trim()) return;
       if (/\bYES\b|是|完成|达成|DONE/.test(ans.toUpperCase())) {
-        out({ type: 'notice', text: `✓ 目标完成：${goal.text}` });
+        out({ type: 'notice', text: uiText(`✓ 目标完成：${goal.text}`, `✓ Goal done: ${goal.text}`) });
         goal.text = null;
         goal.rounds = 0;
         return;
@@ -495,7 +517,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       return; // ask failed (aborted/no key): stop auto-continuing
     }
     goal.rounds++;
-    out({ type: 'notice', text: `● goal 自动继续（第 ${goal.rounds}/${goal.maxRounds} 轮）：${goal.text}` });
+    out({ type: 'notice', text: uiText(`● goal 自动继续（第 ${goal.rounds}/${goal.maxRounds} 轮）：${goal.text}`, `● goal auto-continue (round ${goal.rounds}/${goal.maxRounds}): ${goal.text}`) });
     enqueue({ id: undefined, cmd: 'prompt', text: `继续推进目标：${goal.text}。完成后明确说明。` });
   }
 
@@ -798,7 +820,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
           if (images?.length && agent.model.vision !== true) {
             out({
               type: 'notice',
-              text: `▣ 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型`
+              text: uiText(
+                `▣ 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型`,
+                `▣ The current model ${agent.model.id} is not marked vision-capable; images are still sent with the message. If the API errors, switch to a vision model with /model.`
+              )
             });
           }
           // a preset prompt arrives with the short label its UI row should show; the model
@@ -1872,6 +1897,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         const language = parseLanguage(String(cmd.language ?? ''));
         if (!language) return reply(cmd, false, undefined, `bad language "${cmd.language}" (zh|en|auto)`);
         await saveConfig({ ...(await loadConfig()), language });
+        langSetting = language; // serve's own notices follow the switch too
         reply(cmd, true, { language });
         return;
       }
@@ -2173,7 +2199,10 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         if (purged.length)
           out({
             type: 'notice',
-            text: `⌛ 已删除 ${purged.length} 条过期交接摘要（超过 7 天未并入）：${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join('，')}`
+            text: uiText(
+              `⌛ 已删除 ${purged.length} 条过期交接摘要（超过 7 天未并入）：${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join('，')}`,
+              `⌛ Removed ${purged.length} expired handoff brief(s) (unmerged for over 7 days): ${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join(', ')}`
+            )
           });
         const items = await listHandoffs();
         reply(cmd, true, {

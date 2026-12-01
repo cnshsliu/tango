@@ -97,7 +97,7 @@ test('serve: resuming a session whose directory is gone → one notice, and a pr
   const gone = join(home, 'removed-worktree-2'); // never created
   const store = await SessionStore.create(sessionsDir(), gone, '在已删除的 worktree 里');
   const launch = await mkdtemp(join(tmpdir(), 'tango-launch-'));
-  const env: NodeJS.ProcessEnv = { ...process.env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_RESUME: store.id };
+  const env: NodeJS.ProcessEnv = { ...process.env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_RESUME: store.id, TANGO_LANGUAGE: 'zh' };
   for (const k of ['TANGO_MODE', 'TANGO_MODEL', 'TANGO_LAUNCH_NOTICE']) delete env[k];
   // `--import tsx` is resolved against the working directory, which is not the repo here
   const tsx = pathToFileURL(join(import.meta.dirname, '..', 'node_modules', 'tsx', 'dist', 'loader.mjs')).href;
