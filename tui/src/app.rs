@@ -1263,8 +1263,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/cd <dir>",
-        "切换工作目录。裸 /cd 弹出用过的目录；/cd /路径 或 ~/路径 直接切换",
-        "Change the working directory · bare /cd lists the ones you used; /cd /path or ~/path switches straight to it",
+        "切换工作目录。裸 /cd 或 /cd+Tab 弹出用过的目录；/cd <部分路径>+Tab 补全并列出候选目录，回车切换",
+        "Change the working directory · bare /cd or /cd+Tab lists the ones you used; /cd <partial path>+Tab completes and lists candidate dirs, Enter switches",
     ),
     ("/pwd", "显示当前工作目录", "Show the working directory"),
     (
@@ -2677,6 +2677,8 @@ pub struct App {
     transfer_full: bool,
     /// `/share --run` / `/send --run` without a session: the picked target gets a wake request
     transfer_run: bool,
+    /// remembered working directories (from /cd bare), offered by /cd path completion
+    cwds_cache: Vec<String>,
     pub err: Option<String>,
 }
 
@@ -2845,6 +2847,7 @@ impl App {
             session_pick: None,
             transfer_full: false,
             transfer_run: false,
+            cwds_cache: Vec::new(),
             err: None,
         }
     }
@@ -5226,6 +5229,24 @@ impl App {
                 .iter()
                 .map(|m| (m.clone(), String::new(), m.clone()))
                 .collect(),
+            "/cd" => {
+                // path completion: remembered dirs that match, then filesystem dirs under the prefix
+                let mut all: Vec<(String, String, String)> = Vec::new();
+                for d in &self.cwds_cache {
+                    if d.starts_with(arg) {
+                        all.push((d.clone(), t("用过的目录", "used before").to_string(), d.clone()));
+                    }
+                }
+                for c in Self::file_candidates_limited(&format!("@{arg}"), self.serve_cwd.as_deref(), 40) {
+                    if c.ends_with('/') {
+                        let p = c[1..].to_string();
+                        if !all.iter().any(|(s, _, _)| *s == p) {
+                            all.push((p.clone(), String::new(), p));
+                        }
+                    }
+                }
+                all
+            }
             "/send" | "/resume" => self
                 .arg_sessions
                 .iter()
@@ -5323,6 +5344,10 @@ impl App {
     }
 
     fn file_candidates(token: &str, base: Option<&Path>) -> Vec<String> {
+        Self::file_candidates_limited(token, base, 12)
+    }
+
+    fn file_candidates_limited(token: &str, base: Option<&Path>, limit: usize) -> Vec<String> {
         let body = &token[1..];
         let (dir, frag) = match body.rfind('/') {
             Some(i) => (&body[..=i], &body[i + 1..]),
@@ -5350,7 +5375,7 @@ impl App {
                 }
                 let is_dir = e.path().is_dir();
                 out.push(format!("@{dir}{name}{}", if is_dir { "/" } else { "" }));
-                if out.len() >= 12 {
+                if out.len() >= limit {
                     break;
                 }
             }
@@ -5392,6 +5417,9 @@ impl App {
         let Some((cmd, arg)) = text.split_once(' ') else {
             return false;
         };
+        if cmd == "/cd" {
+            return self.popup.is_some();
+        }
         if !matches!(cmd, "/effort" | "/mode") {
             return false;
         }
@@ -8024,6 +8052,7 @@ impl App {
     }
 
     fn open_cwd_picker(&mut self, dirs: &[String]) {
+        self.cwds_cache = dirs.to_vec();
         let mut items: Vec<PickItem> = dirs
             .iter()
             .map(|dir| PickItem {
@@ -9352,7 +9381,13 @@ impl App {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
             // the argument menu of the command being typed, when it is not open
-            KeyCode::Tab if self.picker.is_none() && self.viewer.is_none() => self.open_arg_popup(),
+            KeyCode::Tab if self.picker.is_none() && self.viewer.is_none() => {
+                if self.input.iter().collect::<String>().trim() == "/cd" {
+                    self.run_slash("/cd", serve);
+                } else {
+                    self.open_arg_popup();
+                }
+            }
             _ => {}
         }
     }
@@ -19458,6 +19493,38 @@ mod tests {
             "深圳\u{00a0}靠「试错」崛起\u{3000}@target.txt"
         );
         assert_eq!(app.cursor, app.input.len());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cd_tab_completes_paths_and_lists_dirs_enter_switches() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let base = std::env::temp_dir().join("tango-cd-complete");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("alpha")).unwrap();
+        std::fs::create_dir_all(base.join("beta")).unwrap();
+        std::fs::write(base.join("alpha.txt"), "x").unwrap();
+        app.serve_cwd = Some(base.clone());
+        app.input = "/cd al".chars().collect();
+        app.cursor = app.input.len();
+        app.key(KeyCode::Tab.into(), &mut serve);
+        let p = app.popup.as_ref().expect("path list");
+        assert!(matches!(p.kind, PopKind::Arg));
+        assert!(p.items.iter().any(|i| i == "alpha/"), "{:?}", p.items);
+        assert!(!p.items.iter().any(|i| i.contains("alpha.txt")), "files are not cd targets");
+        // Enter switches to the highlighted dir
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "cd");
+        assert_eq!(sent["dir"], "alpha/");
+        // bare /cd + Tab opens the remembered-dir picker (asks serve for cwds)
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.input = "/cd".chars().collect();
+        app.cursor = app.input.len();
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert!(serve.sent.last().unwrap().contains("\"cwds\""));
         let _ = std::fs::remove_dir_all(&base);
     }
 

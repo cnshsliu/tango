@@ -588,7 +588,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/stop <id or name>` | Kill a running background task |
 | `/worktree` | List managed worktrees |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |
-| `/cd <dir>` | Move the session's working directory. Tools and snapshots follow. Bare `/cd` lists directories you have used and lets you type a `/path` or `~/path`. A turn does not start when that directory is gone; the same picker opens |
+| `/cd <dir>` | Move the session's working directory. Tools and snapshots follow. Bare `/cd` (or `/cd` + Tab) lists directories you have used and lets you type a `/path` or `~/path`. Typing `/cd <partial path>` + Tab completes the path shell-style and shows a selection list of matching directories (remembered ones first, then filesystem dirs); Tab cycles, Enter switches to the highlighted one. A turn does not start when that directory is gone; the same picker opens |
 | `/pwd` | Show the working directory |
 | `/add_dir <dir>` | Add a writable directory outside the project (saved) |
 
