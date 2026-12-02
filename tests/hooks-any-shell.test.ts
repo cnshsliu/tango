@@ -47,6 +47,8 @@ test('hooks in any shell: the payload reaches the command, exit 2 blocks with it
     const slow = await runHooks({ Stop: [{ command: `node -e "setTimeout(() => {}, 5000)"`, timeout: 0.5 }] }, 'Stop', {}, { cwd: dir });
     assert.deepEqual(slow, {}, 'a timed-out hook is killed and does not block');
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Windows: the killed slow hook's shell can hold the cwd for a moment after the kill
+    // (EBUSY on rmdir); rm's retry rides that out instead of failing the test
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 });
   }
 });
