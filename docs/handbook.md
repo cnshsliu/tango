@@ -172,7 +172,13 @@ works while a turn runs. Over ~40k tokens the oldest turns are dropped first. `/
 `/handoff` before; the old name still works but is no longer offered. `/orch` is a single entry point
 for the whole family: bare `/orch` (or `/orch` + Tab) lists the modes and prefills the one you pick,
 and `/orch share …` / `/orch send …` / `/orch takeover …` / `/orch fork …` behave exactly like the
-standalone commands. A handed-off brief is picked up by the target
+standalone commands.
+
+Add `--run` to `/send` or `/share` (including `--full`) to ask the target to **auto-start** a turn on it
+and **auto-feedback** the result. The target's `/autorun` policy decides: default `auto` runs it while
+idle, `ask` confirms first, `off` ignores the flag. Auto-runs are bounded: a wake carries a depth and
+stops at `autoRunMaxDepth` (default 2), the feedback carries depth+1 and is non-wake at the cap, and
+`autoRunPerHour` (default 6) caps auto-starts per hour — two sessions cannot reply-loop. A handed-off brief is picked up by the target
 on its own: if that session is open and idle it merges within ~2s (no message needs to be sent
 there); a running turn finishes first, and a closed session merges it when reopened. Like mail,
 receiving never starts a turn by itself.
@@ -535,6 +541,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/share list` | Show queued briefs with their queue ids. Briefs not merged within 7 days expire |
 | `/share cancel <queue id>` | Withdraw a queued brief or transcript |
 | `/handoff` | Old name of `/share`; still works, no longer offered |
+| `/autorun [auto\|ask\|off]` | Consent for cross-session wake requests (`/send --run`, `/share --run`). Default auto: auto-recv, auto-start, auto-feedback, bounded by depth and hourly caps so sessions cannot loop. ask confirms first; off ignores |
 | `/orch [share\|send\|takeover\|fork] …` | One entry point for the collaboration family. Bare `/orch` (or `/orch` + Tab) opens a picker of the modes and prefills the chosen command; `/orch <sub> …` is exactly `/<sub> …` with the same arguments. The standalone commands all stay |
 | `/takeover [session] [note]` | Pull a brief of another session's work into this one. *Waits for the turn* |
 | `/export [md\|html]` | Write the full transcript to `~/.tango/exports/` |

@@ -202,9 +202,9 @@ export type SessionEntry =
    * (absent on pre-v2 entries = 0: everything was summarized) */
   | { kind: 'compaction'; ts: string; summary: string; droppedCount: number; keep?: number }
   /** a brief of session `from` merged into this one (/handoff from there, or /takeover from here) */
-  | { kind: 'handoff'; ts: string; from: string; summary: string; via: 'handoff' | 'takeover' | 'copy' }
+  | { kind: 'handoff'; ts: string; from: string; summary: string; via: 'handoff' | 'takeover' | 'copy'; wake?: boolean; depth?: number }
   /** a short message from another session's user (/send): shown in the chat, in the model's context from the next request on */
-  | { kind: 'mail'; ts: string; from: string; text: string }
+  | { kind: 'mail'; ts: string; from: string; text: string; wake?: boolean; depth?: number }
   | { kind: 'checkpoint'; ts: string; hash: string; note?: string }
   | { kind: 'rewind'; ts: string; to: number };
 

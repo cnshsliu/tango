@@ -261,7 +261,7 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
-`/redo`, `/fork`, `/share`, `/orch`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
+`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
 `/help`, `/exit`. `/model <id> [effort] [--session]` switches model (a trailing effort level — `low`,
 `high`, `max`, `off`, … — is applied with it; without one the model's default is used) and saves the
 choice as the default for new sessions; `--session` (or `-s`) switches this session only, leaving the
@@ -679,6 +679,13 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
   `/orch` is one entry point for the family: bare `/orch` (or `/orch` + Tab) opens a picker of the
   collaboration modes and prefills the chosen command; `/orch <share|send|takeover|fork> …` is exactly
   the standalone command with the same arguments. It is a menu/alias layer, not automation.
+- `/autorun [auto|ask|off]` sets this session's consent for cross-session wake requests (`/send --run`,
+  `/share --run`, including `--full`). Default **auto**: auto-recv, auto-start, auto-feedback. A wake
+  only starts a turn while idle; it carries a depth and auto-start stops at `autoRunMaxDepth` (default 2),
+  the auto-feedback sent back carries depth+1 and is non-wake at the cap, so two sessions cannot loop;
+  `autoRunPerHour` (default 6) caps auto-starts per hour; a `--run` issued inside an auto-started turn is
+  downgraded to non-wake. `ask` shows a permission-style confirm first; `off` ignores wake flags.
+  Config keys: `autoRun`, `autoRunMaxDepth`, `autoRunPerHour`.
   `/share --full [session] [note]` sends the conversation itself instead of a brief: no model
   call, so it goes out at once, mid-turn too. User and assistant text are copied in full, each
   tool call becomes one line (`→ bash: npm test`), tool output and thinking are left out, images
@@ -788,7 +795,7 @@ error),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
 `set_theme`, `set_mouse`, `set_snapshot_ask` (`snapshotAsk`; the launch question's 不再询问 row), `diff` (read-only working-tree/staged patch), `timeline` (turn list with
 snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `fork`/`branch`/
-`tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
+`tree` (session forking and ancestry), `send` (`session`, `text`, `run?` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`; `run: true` on send/handoff marks a wake request), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `autorun` (`policy?`: auto/ask/off → `policy`, `maxDepth`, `perHour`, `runsLastHour`, `queued`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
 (flattened transcript with paired tool calls/results, latest 300 items by default), `save_skill`,

@@ -20,6 +20,9 @@ export interface QueuedHandoff {
   queuedAt: string;
   /** 'copy' = /handoff --full (verbatim transcript, no model call); absent = a written brief */
   via?: 'handoff' | 'copy';
+  /** /share --run: the receiver may auto-start a turn on this (policy autoRun, default auto) */
+  wake?: boolean;
+  depth?: number;
 }
 
 export const handoffInbox = (targetId: string) => join(tangoDir(), 'handoffs', targetId);
@@ -73,7 +76,7 @@ export async function drainHandoffs(store: SessionStore, now = Date.now()): Prom
     if (expired(h, now)) {
       res.expired.push(h);
     } else {
-      await store.addHandoff(h.from, h.summary, h.via ?? 'handoff');
+      await store.addHandoff(h.from, h.summary, h.via ?? 'handoff', h.wake, h.depth);
       res.merged.push(h);
     }
     await unlink(claimed).catch(() => {});

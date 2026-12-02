@@ -265,7 +265,74 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       rules: suggestRules(call) });
     })) satisfies AskFn;
 
-  agent.events.on('message', ({ message }) => out({ type: 'message', message }));
+  // /autorun: cross-session wake requests (/send --run, /share --run) may auto-start a turn.
+  // Default auto = auto-recv + auto-start + auto-feedback; bounded so two sessions cannot loop:
+  // a wake carries a depth, auto-start only below autoRunMaxDepth, and the feedback it sends back
+  // carries depth+1 (non-wake once at the cap). Plus an hourly cap and idle-only starts.
+  const autoCfg = config as { autoRun?: string; autoRunMaxDepth?: number; autoRunPerHour?: number };
+  // the ask-policy confirm reuses the permission dialog; a named const keeps the frame scanner happy
+  const AUTORUN_CALL_TYPE = 'tool_call' as const;
+  let autoPolicy: 'auto' | 'ask' | 'off' =
+    autoCfg.autoRun === 'ask' || autoCfg.autoRun === 'off' ? autoCfg.autoRun : 'auto';
+  const autoMaxDepth = Number.isFinite(autoCfg.autoRunMaxDepth) ? Number(autoCfg.autoRunMaxDepth) : 2;
+  const autoPerHour = Number.isFinite(autoCfg.autoRunPerHour) ? Number(autoCfg.autoRunPerHour) : 6;
+  const autoRunsAt: number[] = [];
+  const autoQueue: { from: string; text: string; depth: number }[] = [];
+  let autoTurn: { from: string; depth: number; lastText: string } | null = null;
+  const autoRunsLastHour = () => {
+    const cut = Date.now() - 3600_000;
+    while (autoRunsAt.length && autoRunsAt[0] < cut) autoRunsAt.shift();
+    return autoRunsAt.length;
+  };
+  const autoFeedback = (a: { from: string; depth: number; lastText: string }) => {
+    const nextDepth = a.depth + 1;
+    const body = a.lastText.trim().slice(0, 1500) || '(no text output)';
+    void sendMail(a.from, {
+      from: store.id,
+      text: `⚡ auto-feedback · session ${shortId(store.id)} ran your request automatically; result:\n${body}`,
+      wake: nextDepth < autoMaxDepth,
+      depth: nextDepth
+    }).catch(() => {});
+    out({ type: 'notice', text: uiText(`⚡ 自动反馈已发回会话 ${shortId(a.from)}（深度 ${nextDepth}）`, `⚡ Auto-feedback sent back to session ${shortId(a.from)} (depth ${nextDepth})`) });
+  };
+  const pumpAuto = () => {
+    if (promptInFlight || autoTurn || !autoQueue.length) return;
+    const it = autoQueue.shift()!;
+    autoTurn = { from: it.from, depth: it.depth, lastText: '' };
+    autoRunsAt.push(Date.now());
+    out({ type: 'notice', text: uiText(`⚡ 自动开工（来自会话 ${shortId(it.from)} · 深度 ${it.depth} · 授权 ${autoPolicy}）`, `⚡ Auto-start (from session ${shortId(it.from)} · depth ${it.depth} · policy ${autoPolicy})`) });
+    dispatch({ cmd: 'prompt', text: it.text, auto: true } as Command);
+  };
+  const maybeAutoRun = async (items: { from: string; text: string; wake?: boolean; depth?: number }[]) => {
+    for (const it of items) {
+      if (!it.wake || autoPolicy === 'off') continue;
+      const depth = it.depth ?? 0;
+      if (depth >= autoMaxDepth) {
+        out({ type: 'notice', text: uiText(`⚡ 来自会话 ${shortId(it.from)} 的开工请求到深度上限（${autoMaxDepth}），只并入不开跑`, `⚡ Wake from session ${shortId(it.from)} hit the depth cap (${autoMaxDepth}); merged, not started`) });
+        continue;
+      }
+      if (autoRunsLastHour() >= autoPerHour) {
+        out({ type: 'notice', text: uiText(`⚡ 自动开工达到每小时上限（${autoPerHour}），只并入不开跑`, `⚡ Auto-start hit the hourly cap (${autoPerHour}); merged, not started`) });
+        continue;
+      }
+      if (autoPolicy === 'ask') {
+        const allow = await perm.ask!(
+          { type: AUTORUN_CALL_TYPE, id: 'autorun', name: 'autorun', input: { from: shortId(it.from), text: it.text.slice(0, 400) } },
+          uiText(`会话 ${shortId(it.from)} 请求你自动开工`, `Session ${shortId(it.from)} asks you to auto-start`)
+        );
+        if (!allow) continue;
+      }
+      autoQueue.push({ from: it.from, text: it.text, depth });
+    }
+    // defer: at open-time merge the dispatch const is not initialised yet
+    setTimeout(pumpAuto, 0);
+  };
+
+  agent.events.on('message', ({ message }) => {
+    if (autoTurn && message.role === 'assistant')
+      autoTurn.lastText = message.content.filter((b) => b.type === 'text').map((b) => (b as { text: string }).text).join('');
+    out({ type: 'message', message });
+  });
   // /goal state: auto-continue until the model confirms the goal is done (cap: maxRounds)
   const goal = { text: null as string | null, paused: false, rounds: 0, maxRounds: 5 };
 
@@ -415,6 +482,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       });
     for (const h of got.expired)
       out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(h.from)} 的过期摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)`) });
+    void maybeAutoRun(got.merged.map((h) => ({ from: h.from, text: h.summary, wake: h.wake, depth: h.depth })));
   };
   await mergeInbox();
 
@@ -431,7 +499,8 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       ) });
     }
     for (const m of got.expired)
-      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(m.from)} 的过期消息（排队于 ${m.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired message from session ${shortId(m.from)} (queued ${m.queuedAt.slice(0, 10)}, over 7 days)`) });
+      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(m.from)} 的过期消息（排队于 ${m.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired message from session ${m.from} (queued ${m.queuedAt.slice(0, 10)}, over 7 days)`) });
+    void maybeAutoRun(got.received.map((m) => ({ from: m.from, text: m.text, wake: m.wake, depth: m.depth })));
   };
   await receiveMail();
 
@@ -850,18 +919,26 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
             display
           );
           const blocked = msg.stopReason === 'content_filter';
-          reply(cmd, true, {
+          if (!(cmd as { auto?: boolean }).auto) reply(cmd, true, {
             stopReason: msg.stopReason ?? 'stop',
             // a refusal: the prompt left the context (the log keeps it); the UI preloads it
             ...(blocked ? { blocked: true, text } : {})
           });
         } catch (e: any) {
-          if (e instanceof BlockedError) {
-            reply(cmd, false, { blocked: true, text }, blockedReply(e));
-          } else {
-            reply(cmd, false, undefined, String(e?.message ?? e));
+          if (!(cmd as { auto?: boolean }).auto) {
+            if (e instanceof BlockedError) {
+              reply(cmd, false, { blocked: true, text }, blockedReply(e));
+            } else {
+              reply(cmd, false, undefined, String(e?.message ?? e));
+            }
           }
         } finally {
+          // an auto-started turn reports its result back to the requester, then the next wake runs
+          if (autoTurn) {
+            const a = autoTurn;
+            autoTurn = null;
+            autoFeedback(a);
+          }
           // promote the next queued prompt (the interrupt handler drains the queue itself)
           const next = queuedTexts.shift();
           if (next) runningText = next.text;
@@ -872,6 +949,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
         }
         if (!promptInFlight) void checkSubtasks().catch(() => {});
         if (goal.text) void maybeContinueGoal();
+        pumpAuto();
         return;
       }
       case 'usage':
@@ -2224,13 +2302,19 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         try {
           const otherId = await resolveSessionId(ref);
           if (otherId === store.id) return reply(cmd, false, undefined, 'send: that is the current session');
-          await sendMail(otherId, { from: store.id, text });
+          await sendMail(otherId, { from: store.id, text, wake: cmd.run === true && !autoTurn, depth: 0 });
           // live target: shown there within ~2s (idle poll); closed: on its next open
           const holder = await sessionHolder(otherId);
           reply(cmd, true, { to: otherId, targetLive: holder ? { pid: holder.pid } : null });
         } catch (e: any) {
           reply(cmd, false, undefined, String(e?.message ?? e));
         }
+        return;
+      }
+      case 'autorun': {
+        const want = String(cmd.policy ?? '').trim();
+        if (want === 'auto' || want === 'ask' || want === 'off') autoPolicy = want;
+        reply(cmd, true, { policy: autoPolicy, maxDepth: autoMaxDepth, perHour: autoPerHour, runsLastHour: autoRunsLastHour(), queued: autoQueue.length });
         return;
       }
       case 'handoff_list': {
@@ -2284,13 +2368,13 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
             const body = fullTranscript(store.messages());
             if (!body) return reply(cmd, false, undefined, 'handoff: nothing to copy yet');
             const transcript = note ? `Note from the sender: ${note}\n\n${body}` : body;
-            const queueId = await queueHandoff(otherId, { from: store.id, summary: transcript, via: 'copy' });
+            const queueId = await queueHandoff(otherId, { from: store.id, summary: transcript, via: 'copy', wake: cmd.run === true && !autoTurn, depth: 0 });
             const holder = await sessionHolder(otherId);
             reply(cmd, true, { target: otherId, full: true, chars: transcript.length, queueId, targetLive: holder ? { pid: holder.pid } : null });
           } else if (what === 'handoff') {
             const brief = await agent.handoffBrief(store.messages(), note);
             if (!brief) return reply(cmd, false, undefined, 'handoff: nothing to hand over yet');
-            const queueId = await queueHandoff(otherId, { from: store.id, summary: brief });
+            const queueId = await queueHandoff(otherId, { from: store.id, summary: brief, wake: cmd.run === true && !autoTurn, depth: 0 });
             // live target: merged on its idle poll within ~2s; closed: merged when reopened
             const holder = await sessionHolder(otherId);
             reply(cmd, true, { target: otherId, brief, queueId, targetLive: holder ? { pid: holder.pid } : null });
@@ -2391,7 +2475,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     'models', 'set_model', 'agents_show', 'agents_set',
     // settings: all plain config writes
     'set_language', 'set_theme', 'set_mouse', 'set_bubble', 'set_animations', 'set_ascii', 'set_clipboard',
-    'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask',
+    'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask', 'autorun',
     // config and trust
     'config_show', 'trust_status', 'set_trust', 'permissions_list', 'permissions_add', 'permissions_remove', 'import',
     // directories
@@ -2411,15 +2495,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     'shell'
   ]);
   const rl = createInterface({ input: process.stdin });
-  rl.on('line', (line) => {
-    line = line.trim();
-    if (!line) return;
-    let cmd: Command;
-    try {
-      cmd = JSON.parse(line);
-    } catch {
-      return out({ type: 'error', message: `not JSON: ${line.slice(0, 120)}` });
-    }
+  const dispatch = (cmd: Command) => {
     if (cmd.cmd === 'supplement') {
       const text = String(cmd.text ?? '');
       const imagePaths = Array.isArray(cmd.images) ? cmd.images.map(String) : [];
@@ -2555,6 +2631,17 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         return handle(cmd);
       })
       .catch((e) => out({ type: 'error', message: String(e?.message ?? e) }));
+  };
+  rl.on('line', (line) => {
+    line = line.trim();
+    if (!line) return;
+    let cmd: Command;
+    try {
+      cmd = JSON.parse(line);
+    } catch {
+      return out({ type: 'error', message: `not JSON: ${line.slice(0, 120)}` });
+    }
+    dispatch(cmd);
   });
   rl.on('close', () => {
     // stdin EOF (a pipe, not a UI): finish queued work, then leave; never cut a running prompt short

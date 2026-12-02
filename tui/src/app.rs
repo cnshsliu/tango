@@ -526,6 +526,7 @@ enum Pending {
     Send,
     HandoffList,
     HandoffCancel,
+    Autorun,
     Takeover,
     Branch,
     Tree,
@@ -1230,6 +1231,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
     ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
+    (
+        "/autorun [auto|ask|off]",
+        "跨会话自动开工授权（默认 auto：自动收、自动跑、自动反馈；深度/次数上限防环）",
+        "Cross-session auto-run consent (default auto: auto-recv, auto-start, auto-feedback; depth/rate caps prevent loops)",
+    ),
     (
         "/orch [share|send|takeover|fork] …",
         "协作入口：裸 /orch 或 /orch+Tab 选模式；/orch <子命令> 与单独命令完全相同",
@@ -2669,6 +2675,8 @@ pub struct App {
     session_pick: Option<PickerKind>,
     /// `/handoff --full` without a session: the picked target gets the full transcript
     transfer_full: bool,
+    /// `/share --run` / `/send --run` without a session: the picked target gets a wake request
+    transfer_run: bool,
     pub err: Option<String>,
 }
 
@@ -2836,6 +2844,7 @@ impl App {
             prompt_sent: false,
             session_pick: None,
             transfer_full: false,
+            transfer_run: false,
             err: None,
         }
     }
@@ -2961,8 +2970,9 @@ impl App {
     }
 
     /// Send /handoff (`HandoffTarget`) or /takeover (`TakeoverSource`) for `session`.
-    fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, full: bool, serve: &mut Serve) {
+    fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, full: bool, run: bool, serve: &mut Serve) {
         let full = full && purpose == PickerKind::HandoffTarget;
+        let run = run && purpose == PickerKind::HandoffTarget;
         let (cmd, pending, msg) = if full {
             ("handoff", Pending::Handoff, t("⇢ 正在复制完整对话记录…", "⇢ Copying the full transcript…"))
         } else if purpose == PickerKind::HandoffTarget {
@@ -2976,6 +2986,9 @@ impl App {
         }
         if full {
             extra.push(("full", Value::Bool(true)));
+        }
+        if run {
+            extra.push(("run", Value::Bool(true)));
         }
         let id = serve.command(cmd, extra);
         self.pending.push((id, pending));
@@ -5818,7 +5831,14 @@ impl App {
                 self.pending.push((id, Pending::Fork));
             }
             "/send" => {
-                let rest = rest.trim();
+                let mut rest = rest.trim();
+                let run = match rest.strip_prefix("--run") {
+                    Some(r) if r.is_empty() || r.starts_with(char::is_whitespace) => {
+                        rest = r.trim();
+                        true
+                    }
+                    _ => false,
+                };
                 if rest.is_empty() {
                     // pick the target first; the message is typed after the id
                     let id = serve.command("sessions", vec![]);
@@ -5831,17 +5851,27 @@ impl App {
                     if text.trim().is_empty() {
                         self.push(t("用法：/send <会话> <消息>", "usage: /send <session> <message>"), Tone::Muted);
                     } else {
-                        let id = serve.command(
-                            "send",
-                            vec![
-                                ("session", Value::String(session.into())),
-                                ("text", Value::String(text.trim().into())),
-                            ],
-                        );
+                        let mut extra = vec![
+                            ("session", Value::String(session.into())),
+                            ("text", Value::String(text.trim().into())),
+                        ];
+                        if run {
+                            extra.push(("run", Value::Bool(true)));
+                        }
+                        let id = serve.command("send", extra);
                         self.pending.push((id, Pending::Send));
                         self.push(t("✉ 发送中 …", "✉ Sending …"), Tone::Muted);
                     }
                 }
+            }
+            "/autorun" => {
+                let want = rest.trim();
+                let mut extra = vec![];
+                if !want.is_empty() {
+                    extra.push(("policy", Value::String(want.into())));
+                }
+                let id = serve.command("autorun", extra);
+                self.pending.push((id, Pending::Autorun));
             }
             "/orch" => {
                 // one entry point for the collaboration family: bare (or Tab) picks a mode,
@@ -5867,13 +5897,28 @@ impl App {
                 } else {
                     PickerKind::HandoffTarget
                 };
-                let rest = rest.trim();
-                // `/share --full …`: copy the transcript instead of writing a brief
-                let (full, rest) = match rest.strip_prefix("--full") {
-                    Some(r) if head != "/takeover" && (r.is_empty() || r.starts_with(char::is_whitespace)) => (true, r.trim()),
-                    _ => (false, rest),
-                };
+                let mut rest = rest.trim();
+                // leading flags: --full copies the transcript; --run asks the target to auto-start
+                let (mut full, mut run) = (false, false);
+                if head != "/takeover" {
+                    loop {
+                        if let Some(r) = rest.strip_prefix("--full")
+                            && (r.is_empty() || r.starts_with(char::is_whitespace))
+                        {
+                            full = true;
+                            rest = r.trim();
+                        } else if let Some(r) = rest.strip_prefix("--run")
+                            && (r.is_empty() || r.starts_with(char::is_whitespace))
+                        {
+                            run = true;
+                            rest = r.trim();
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 self.transfer_full = full;
+                self.transfer_run = run;
                 // session ids are hex UUIDs, so "list"/"cancel" never collide with a prefix
                 let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                 if head != "/takeover" && sub == "list" {
@@ -5900,7 +5945,8 @@ impl App {
                     let (session, note) =
                         rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                     self.transfer_full = false;
-                    self.send_transfer(purpose, session, note.trim(), full, serve);
+                    self.transfer_run = false;
+                    self.send_transfer(purpose, session, note.trim(), full, run, serve);
                 }
             }
             "/branch" => {
@@ -8070,7 +8116,8 @@ impl App {
                 },
                 PickerKind::HandoffTarget | PickerKind::TakeoverSource => {
                     let full = std::mem::take(&mut self.transfer_full);
-                    self.send_transfer(kind, &item.id, "", full, serve);
+                    let run = std::mem::take(&mut self.transfer_run);
+                    self.send_transfer(kind, &item.id, "", full, run, serve);
                 }
                 PickerKind::SendTarget => {
                     // the target is fixed; the message still needs typing
@@ -10618,6 +10665,20 @@ impl App {
                                 Tone::Muted,
                             );
                         }
+                        (Pending::Autorun, true) => {
+                            let pol = d["policy"].as_str().unwrap_or("?");
+                            let n = d["runsLastHour"].as_u64().unwrap_or(0);
+                            let cap = d["perHour"].as_u64().unwrap_or(0);
+                            let depth = d["maxDepth"].as_u64().unwrap_or(0);
+                            self.push(
+                                tr!("⚡ 自动开工授权：{pol} · 深度上限 {depth} · 本小时已自动开工 {n}/{cap}" | "⚡ Auto-run policy: {pol} · depth cap {depth} · auto-starts this hour {n}/{cap}"),
+                                Tone::Selected,
+                            );
+                            self.push(
+                                t("  /autorun auto|ask|off · 跨会话 /send --run、/share --run 请求对方自动开工并自动反馈", "  /autorun auto|ask|off · cross-session /send --run, /share --run ask the target to auto-start and auto-feedback"),
+                                Tone::Muted,
+                            );
+                        }
                         (Pending::HandoffList, true) => {
                             let list = d["handoffs"].as_array().cloned().unwrap_or_default();
                             if list.is_empty() {
@@ -11599,7 +11660,8 @@ impl App {
                         (Pending::Handoff, false)
                         | (Pending::Takeover, false)
                         | (Pending::HandoffList, false)
-                        | (Pending::HandoffCancel, false) => {
+                        | (Pending::HandoffCancel, false)
+                        | (Pending::Autorun, false) => {
                             self.push(
                                 format!("{}", v["error"].as_str().unwrap_or("?")),
                                 Tone::Error,
@@ -16700,6 +16762,29 @@ mod tests {
                 .iter()
                 .any(|l| l.text.contains("另一个窗口") && l.text.contains("4242"))
         );
+    }
+
+    #[test]
+    fn run_flag_and_autorun_command_reach_serve() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/send --run abc123 wake up", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["run"].as_bool(), sent["text"].as_str()), (Some("send"), Some(true), Some("wake up")));
+        app.run_slash("/share --run --full abc123", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["run"].as_bool(), sent["full"].as_bool()), (Some("handoff"), Some(true), Some(true)));
+        app.run_slash("/send abc123 plain", &mut serve);
+        assert!(serde_json::from_str::<Value>(&serve.sent[2]).unwrap().get("run").is_none(), "no flag, no wake");
+        app.run_slash("/autorun off", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[3]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["policy"].as_str()), (Some("autorun"), Some("off")));
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"policy": "off", "maxDepth": 2, "perHour": 6, "runsLastHour": 0, "queued": 0}}),
+            &mut serve,
+        );
+        assert!(app.lines.iter().any(|l| l.text.contains("自动开工授权") && l.text.contains("off")));
     }
 
     #[test]

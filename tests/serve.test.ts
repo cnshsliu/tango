@@ -2968,6 +2968,67 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
   }
 });
 
+test('autorun: --run auto-starts and auto-feedbacks, bounded by depth; off and the depth cap stop it', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000 }
+  ]));
+  const say = (text: string) => () =>
+    SSE({ choices: [{ delta: { content: text } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  mock.setScript(say('AUTO-OK'));
+  const result = (s: any, id: number, what: string) => s.until((f: any) => f.type === 'result' && f.id === id, what);
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  const a = await startServe(home, work, port);
+  const b = await startServe(home, work, port);
+  try {
+    const aId = (await a.until((f: any) => f.type === 'hello', 'hello a')).sessionId as string;
+    const bId = (await b.until((f: any) => f.type === 'hello', 'hello b')).sessionId as string;
+    // default auto: A's wake starts B, B's feedback (depth1, still wake) starts A, A's feedback
+    // (depth2) is non-wake so B only merges it — exactly two auto turns, no loop
+    a.send({ id: 1, cmd: 'send', session: bId, text: 'WAKE-REQUEST', run: true });
+    await result(a, 1, 'wake send');
+    for (let i = 0; i < 40 && mock.requests.length < 2; i++) await sleep(300);
+    assert.equal(mock.requests.length, 2, 'B auto-started and A auto-started on the feedback');
+    await sleep(3000);
+    assert.equal(mock.requests.length, 2, 'the depth-2 feedback is non-wake: no third turn');
+    const bLog = await readFile(join(home, 'sessions', `${bId}.jsonl`), 'utf8');
+    assert.ok(bLog.includes('WAKE-REQUEST'), 'B ran the wake text as a prompt');
+    const aLog = await readFile(join(home, 'sessions', `${aId}.jsonl`), 'utf8');
+    assert.ok(aLog.includes('auto-feedback'), 'A received the feedback');
+    // off: a further wake merges but never starts
+    b.send({ id: 2, cmd: 'autorun', policy: 'off' });
+    assert.equal((await result(b, 2, 'autorun off')).data.policy, 'off');
+    a.send({ id: 3, cmd: 'send', session: bId, text: 'WAKE-OFF', run: true });
+    await result(a, 3, 'wake off');
+    await sleep(3000);
+    assert.equal(mock.requests.length, 2, 'off ignores the wake flag');
+    // depth cap: a wake already at the cap merges but never starts, even with policy auto
+    b.send({ id: 4, cmd: 'autorun', policy: 'auto' });
+    await result(b, 4, 'autorun auto');
+    const { sendMail } = await import('../src/core/mail.js');
+    // sendMail runs in THIS process: point it at the test home, not the real ~/.tango
+    const savedHome = process.env.TANGO_HOME;
+    process.env.TANGO_HOME = home;
+    try {
+      await sendMail(bId, { from: aId, text: 'WAKE-CAPPED', wake: true, depth: 2 });
+    } finally {
+      if (savedHome === undefined) delete process.env.TANGO_HOME; else process.env.TANGO_HOME = savedHome;
+    }
+    await sleep(4000);
+    assert.equal(mock.requests.length, 2, 'depth cap stops the auto-start');
+    assert.ok((await readFile(join(home, 'sessions', `${bId}.jsonl`), 'utf8')).includes('WAKE-CAPPED'), 'still merged');
+  } finally {
+    a.child.kill();
+    b.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('handoff list/cancel and expiry: queued briefs can be listed, withdrawn, and go stale', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

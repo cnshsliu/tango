@@ -314,13 +314,13 @@ export class SessionStore {
   }
 
   /** Merge a brief of session `from` into this session's context. */
-  addHandoff(from: string, summary: string, via: 'handoff' | 'takeover' | 'copy'): Promise<void> {
-    return this.append({ kind: 'handoff', ts: this.now(), from, summary, via });
+  addHandoff(from: string, summary: string, via: 'handoff' | 'takeover' | 'copy', wake?: boolean, depth?: number): Promise<void> {
+    return this.append({ kind: 'handoff', ts: this.now(), from, summary, via, wake, depth });
   }
 
   /** Merge a message from session `from` (/send) into this session's context. */
-  addMail(from: string, text: string): Promise<void> {
-    return this.append({ kind: 'mail', ts: this.now(), from, text });
+  addMail(from: string, text: string, wake?: boolean, depth?: number): Promise<void> {
+    return this.append({ kind: 'mail', ts: this.now(), from, text, wake, depth });
   }
 
   /** Messages currently visible to the model (summary + everything after last compaction). */

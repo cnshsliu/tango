@@ -17,6 +17,10 @@ export interface QueuedMail {
   from: string;
   text: string;
   queuedAt: string;
+  /** /send --run: the receiver may auto-start a turn on this (policy autoRun, default auto) */
+  wake?: boolean;
+  /** auto-run chain depth: a wake at depth >= autoRunMaxDepth merges but never starts */
+  depth?: number;
 }
 
 /** Messages are capped (the /send command refuses longer text); a brief is /handoff's job. */
@@ -81,7 +85,7 @@ export async function drainMail(store: SessionStore, now = Date.now()): Promise<
     if (expired(m, now)) {
       res.expired.push(m);
     } else {
-      await store.addMail(m.from, String(m.text ?? '').slice(0, MAIL_MAX_CHARS));
+      await store.addMail(m.from, String(m.text ?? '').slice(0, MAIL_MAX_CHARS), m.wake, m.depth);
       res.received.push(m);
     }
     await unlink(claimed).catch(() => {});
