@@ -255,7 +255,7 @@ one-shot runs permission asks are refused, as in text mode, unless `--yes` is gi
 `tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'`.
 
 TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
-`/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
+`/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
@@ -369,6 +369,9 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   `budget_tokens` on Claude 3.7 and 4.0–4.5.
 - `/review [paths]` / `/security-review` — the working diff inlined into a instructed
   correctness/security audit prompt.
+- `/commit-push-test` / `/test` — preset prompts: acceptance-test the changes just made (run the
+  covering tests/checks, re-read the diff, exercise the behaviour) then commit and push once they
+  pass; `/test` only runs and reports, never commits. Both are rows of the idle rule's actions button.
 - `/commit-push` / `/commit-pr` — preset prompts: the model looks at the diff and the log, commits
   this piece of work and pushes the branch (`/commit-pr`: then opens a pull request with `gh pr
   create` and returns its URL). They are prompts, not git plumbing: the model runs git with its
@@ -994,15 +997,17 @@ one rule: only `/exit` (or `/quit`) or a deliberate double Ctrl+C leaves the ses
 staged: with text in the input it clears the input first; with an empty input it interrupts the
 running turn (as often as you like, it never quits mid-turn); when idle, the first press shows
 "再按一次 Ctrl+C 退出" on the input rule and a second one within 2s quits (any other key cancels);
-when idle, the input rule's right end grows the labels `commit` and `push` for uncommitted
-changes and unpushed commits (checked when each turn ends, and after a commit or a push) and
-always `下一步` — clicking `commit` sends the `/commit` preset prompt (the model looks at the
-diff and writes the commit message itself, the input box's draft is untouched). When a
-`/commit` turn ends with the working tree unchanged, the model found nothing of this work to
-commit (the dirt left over is other sessions' WIP): the `commit` label then retires until the
-tree changes again, so the button never advertises a commit that would only answer "nothing
-to commit". Clicking `push`
-runs `git push`, and clicking `下一步` opens the quick-reply picker — glued above the input rule,
+when idle, the input rule's right end grows a single `动作 ▾` (actions) button whenever there are
+uncommitted changes or unpushed commits (checked when each turn ends, and after a commit or a
+push), plus always `下一步`. Clicking the actions button opens a list — commit, push, commit+push,
+commit+push+acceptance (`/commit-push-test`: verify the changes just made, then commit and push),
+run tests (`/test`), review (`/review`), commit+PR (`/commit-pr`) — and picking one runs exactly
+that command or preset; commit sends the `/commit` preset prompt (the model looks at the diff and
+writes the commit message itself, the input box's draft is untouched). When a `/commit` turn ends
+with the working tree unchanged, the model found nothing of this work to commit (the dirt left
+over is other sessions' WIP): the actions button then hides until the tree changes again or there
+is something to push, so it never advertises a commit that would only answer "nothing to commit".
+Clicking `下一步` opens the quick-reply picker — glued above the input rule,
 where the completions sit: the short answers that end most turns, picking one sends it as its own
 turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
 `/todo` and go do it — its text becomes the prompt and it stays on the list until the model

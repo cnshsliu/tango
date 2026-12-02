@@ -425,8 +425,8 @@ impl Default for ChatLang {
 /// model for the next step.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum RuleLabel {
-    Commit,
-    Push,
+    /// the single actions button: opens the commit/push/… list
+    Actions,
     Next,
 }
 
@@ -625,6 +625,8 @@ enum PickerKind {
     QuickReply,
     /// /orch bare or /orch + Tab: the collaboration family; picking one prefills its command
     Orch,
+    /// the idle rule's actions button: commit/push/acceptance/… ; picking one runs it
+    IdleActions,
 }
 
 #[derive(Clone)]
@@ -1406,6 +1408,16 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Commit this piece of work and push the current branch (the message follows the repository's language)",
     ),
     (
+        "/commit-push-test",
+        "先对刚做的改动做验收测试，通过后提交并推送",
+        "Acceptance-test the changes just made, then commit and push once they pass",
+    ),
+    (
+        "/test",
+        "跑本项目的测试与检查并报告结果（不提交不推送）",
+        "Run the project's tests and checks and report (no commit, no push)",
+    ),
+    (
         "/commit-pr",
         "提交本次改动并开 PR（在默认分支上会先建功能分支）",
         "Commit this piece of work and open a PR (on the default branch a feature branch is created first)",
@@ -1553,6 +1565,25 @@ or why you stopped.";
 
 /// The idle rule's 下一步 label, and `/next`: asks the model for the next step, so the user
 /// does not have to type "what's next?" after every turn.
+pub const COMMIT_PUSH_TEST_PROMPT: &str = "\
+(/commit-push-test) Acceptance-test the changes just made, then commit and push.
+
+1. Verify first: run the project's own tests and checks that cover what changed (test suite, \
+typecheck/lint, docs check), re-read the diff against the intended behaviour, and exercise the \
+changed behaviour end-to-end where practical. Report what passed and what did not.
+2. If acceptance fails, fix it and re-verify before committing; never commit known-broken work.
+3. Then commit only what belongs to this piece of work (stage by explicit path, never -A) and \
+push this branch, with the same guards as /commit-push: no secrets, no build output, fast-forward, \
+no force.
+4. Report the acceptance result and the commit/push outcome briefly.";
+
+pub const TEST_PROMPT: &str = "\
+(/test) Run this project's tests and checks and report the result.
+
+1. Find the project's own test/check commands (package.json scripts, Makefile, cargo test, \
+pytest, go test …) and run the ones that cover the current changes; run the full suite when cheap.
+2. Report pass/fail counts and the first lines of any failure; do not commit or push anything.";
+
 pub const NEXT_PROMPT: &str = "\
 (/next) What's next?
 
@@ -6482,6 +6513,8 @@ impl App {
             // preset prompts (grok's /commit-push, /commit-pr): the model runs git with its
             // usual tools, so the permission mode still gates `git push`
             "/commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into())),
+            "/commit-push-test" => self.commit_prompt(serve, COMMIT_PUSH_TEST_PROMPT, Some("/commit-push-test".into())),
+            "/test" => self.commit_prompt(serve, TEST_PROMPT, Some("/test".into())),
             "/commit-pr" => self.commit_prompt(serve, COMMIT_PR_PROMPT, Some("/commit-pr".into())),
             "/review" | "/security-review" => {
                 let cmd = if head == "/review" {
@@ -8068,15 +8101,9 @@ impl App {
                                 let hit = self.rule_label_areas.iter().find(|(_, r)| r.contains(pos));
                                 if let Some((label, _)) = hit.copied() {
                                     match label {
-                                        RuleLabel::Commit => {
-                                            // the model summarizes and writes the message; the
-                                            // draft in the input box stays untouched
-                                            self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into()));
-                                        }
-                                        RuleLabel::Push => {
-                                            let id = serve.command("git_push", vec![]);
-                                            self.pending.push((id, Pending::GitPush));
-                                            self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
+                                        RuleLabel::Actions => {
+                                            // commit / push / commit+push / acceptance / … in one list
+                                            self.open_idle_actions_picker();
                                         }
                                         RuleLabel::Next => {
                                             // the high-frequency replies, "what's next?"
@@ -8264,6 +8291,19 @@ impl App {
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
                 }
+                PickerKind::IdleActions => match item.id.as_str() {
+                    "commit" => self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into())),
+                    "push" => {
+                        let id = serve.command("git_push", vec![]);
+                        self.pending.push((id, Pending::GitPush));
+                        self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
+                    }
+                    "commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into())),
+                    "commit-push-test" => self.commit_prompt(serve, COMMIT_PUSH_TEST_PROMPT, Some("/commit-push-test".into())),
+                    "test" => self.commit_prompt(serve, TEST_PROMPT, Some("/test".into())),
+                    "review" => self.run_slash("/review", serve),
+                    _ => self.commit_prompt(serve, COMMIT_PR_PROMPT, Some("/commit-pr".into())),
+                },
                 PickerKind::Session => {
                     self.push(tr!("↻ 恢复会话 {} …" | "↻ resuming session {} …", item.id), Tone::Muted);
                     self.switch_session(Some(item.id));
@@ -8521,7 +8561,7 @@ impl App {
         // a commit-family turn remembers the tree it started from: ending with that tree
         // unchanged means the model found nothing of this work to commit, and the idle
         // rule's commit label retires until the tree changes again
-        if matches!(display.as_deref(), Some("/commit" | "/commit-push" | "/commit-pr")) {
+        if matches!(display.as_deref(), Some("/commit" | "/commit-push" | "/commit-pr" | "/commit-push-test")) {
             self.commit_turn_sig = self.git_sig.clone();
         }
         let chat_row = display.clone().unwrap_or_else(|| text.clone());
@@ -9823,6 +9863,32 @@ impl App {
             }
         }
         self.picker = Some(picker);
+    }
+
+    /// The idle rule's single actions button: commit, push, commit+push, acceptance, tests,
+    /// review, PR — picking one runs exactly the matching command/preset.
+    fn open_idle_actions_picker(&mut self) {
+        let rows: [(&str, &str, &str); 7] = [
+            ("commit", t("提交", "commit"), t("/commit · 模型总结并写提交信息", "/commit · the model writes the message")),
+            ("push", t("推送", "push"), t("git push · 立即推送当前分支", "git push · push the branch now")),
+            ("commit-push", t("提交并推送", "commit + push"), t("/commit-push", "/commit-push")),
+            ("commit-push-test", t("提交·推送·验收", "commit + push + accept"), t("/commit-push-test · 先验收刚做的改动再提交推送", "/commit-push-test · verify first")),
+            ("test", t("跑测试与检查", "run tests"), t("/test · 只跑不提交", "/test · run only, no commit")),
+            ("review", t("审查改动", "review"), t("/review", "/review")),
+            ("pr", t("提交并开 PR", "commit + PR"), t("/commit-pr", "/commit-pr")),
+        ];
+        let items: Vec<PickItem> = rows
+            .into_iter()
+            .map(|(id, label, note)| PickItem {
+                group: String::new(),
+                id: id.into(),
+                label: label.into(),
+                note: note.into(),
+                warn: false,
+                current: false,
+            })
+            .collect();
+        self.picker = Some(Picker::new(PickerKind::IdleActions, items));
     }
 
     fn open_mode_picker(&mut self) {
@@ -13714,12 +13780,9 @@ impl App {
             // "nothing to commit" again — until the tree changes
             let commit_retired =
                 self.commit_judged_sig.is_some() && self.commit_judged_sig == self.git_sig;
-            if self.git_dirty && !commit_retired {
-                items.push(Span::styled("commit", label));
-            }
-            if self.git_ahead {
-                sep(&mut items);
-                items.push(Span::styled("push", label));
+            // one actions button collapses commit/push/…; next stays its own label
+            if (self.git_dirty && !commit_retired) || self.git_ahead {
+                items.push(Span::styled(t("动作 ▾", "actions ▾"), label));
             }
             sep(&mut items);
             items.push(Span::styled(t("下一步", "next"), label));
@@ -13746,10 +13809,8 @@ impl App {
         let mut rule_x = 0u16;
         for sp in rule_row.spans.iter() {
             let w = display_width(sp.content.as_ref()) as u16;
-            if sp.content == "commit" {
-                self.rule_label_areas.push((RuleLabel::Commit, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
-            } else if sp.content == "push" {
-                self.rule_label_areas.push((RuleLabel::Push, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+            if sp.content == "动作 ▾" || sp.content == "actions ▾" {
+                self.rule_label_areas.push((RuleLabel::Actions, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
             } else if sp.content == "下一步" || sp.content == "next" {
                 self.rule_label_areas.push((RuleLabel::Next, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
             }
@@ -13946,6 +14007,7 @@ impl App {
                 PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
                 PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
                 PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
+                PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
                 PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
                 PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
                 PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
@@ -23026,16 +23088,15 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let y = app.input_area.y;
         let row: String = (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect();
-        assert!(row.contains("commit") && row.contains("push"), "rule row: {row}");
+        assert!(row.contains('动') || row.contains("actions"), "rule row: {row}");
         assert!(row.starts_with('─') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
-        // both git labels plus the always-on 下一步
+        // one actions button plus the always-on 下一步
         assert!(row.contains('下') || row.contains("next"), "rule row: {row}");
-        assert_eq!(app.rule_label_areas.len(), 3, "commit, push and next hit-testable");
-        let (first, commit_r) = app.rule_label_areas[0];
-        assert_eq!(first, RuleLabel::Commit);
-        let (_, push_r) = app.rule_label_areas[1];
-        let (third, next_r) = app.rule_label_areas[2];
-        assert_eq!(third, RuleLabel::Next);
+        assert_eq!(app.rule_label_areas.len(), 2, "actions and next hit-testable");
+        let (first, actions_r) = app.rule_label_areas[0];
+        assert_eq!(first, RuleLabel::Actions);
+        let (second, next_r) = app.rule_label_areas[1];
+        assert_eq!(second, RuleLabel::Next);
         // clean tree → only 下一步 stays
         app.git_dirty = false;
         app.git_ahead = false;
@@ -23056,9 +23117,17 @@ mod tests {
                 serve,
             );
         };
+        // click actions: the list opens, nothing goes out yet
+        down(&mut app, &mut serve, actions_r);
+        let p = app.picker.as_ref().expect("actions picker");
+        assert_eq!(p.kind, PickerKind::IdleActions);
+        let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["commit", "push", "commit-push", "commit-push-test", "test", "review", "pr"]);
+        // pick commit: the preset prompt goes out, the draft stays put
         app.input = "草稿还在".chars().collect();
         app.cursor = app.input.len();
-        down(&mut app, &mut serve, commit_r);
+        app.picker.as_mut().unwrap().sel = 0;
+        app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], COMMIT_PROMPT, "the commit turn is the preset prompt");
@@ -23074,10 +23143,20 @@ mod tests {
         app.input.clear();
         app.cursor = 0;
         app.busy = false;
-        // click push: the command goes out at once
-        down(&mut app, &mut serve, push_r);
+        // pick push: the command goes out at once
+        down(&mut app, &mut serve, actions_r);
+        app.picker.as_mut().unwrap().sel = 1;
+        app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "git_push");
+        // the acceptance action sends its own preset
+        app.busy = false;
+        down(&mut app, &mut serve, actions_r);
+        app.picker.as_mut().unwrap().sel = 3;
+        app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], COMMIT_PUSH_TEST_PROMPT);
+        app.busy = false;
         // click 下一步: the quick-reply picker opens, no command goes out
         let sent_before = serve.sent.len();
         down(&mut app, &mut serve, next_r);
@@ -23231,7 +23310,7 @@ mod tests {
         };
         // the tree is dirty — other sessions' WIP — so the commit label shows
         state(&mut app, &mut serve, "s0");
-        assert!(rule_row(&mut app, &mut t).contains("commit"), "dirty tree: the label shows");
+        assert!(rule_row(&mut app, &mut t).contains('动'), "dirty tree: the actions button shows");
         // /commit goes out; the turn remembers the tree it started from
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
@@ -23249,11 +23328,11 @@ mod tests {
         );
         assert_eq!(app.commit_judged_sig.as_deref(), Some("s0"));
         let row = rule_row(&mut app, &mut t);
-        assert!(!row.contains("commit"), "nothing of this work to commit: the label retires: {row}");
+        assert!(!row.contains('动') && !row.contains("actions"), "nothing of this work to commit: the button hides: {row}");
         assert!(row.contains('下') || row.contains("next"), "下一步 stays: {row}");
         // the tree changes (any session edits a file): the label comes back
         state(&mut app, &mut serve, "s1");
-        assert!(rule_row(&mut app, &mut t).contains("commit"), "a changed tree re-arms the label");
+        assert!(rule_row(&mut app, &mut t).contains('动'), "a changed tree re-arms the button");
         // a commit turn that DID commit (the tree changed under it) keeps the label
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
@@ -23264,7 +23343,7 @@ mod tests {
                 "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
             &mut serve,
         );
-        assert!(rule_row(&mut app, &mut t).contains("commit"), "a turn that committed keeps the label");
+        assert!(rule_row(&mut app, &mut t).contains('动'), "a turn that committed keeps the button (ahead)");
         // an interrupted commit turn judges nothing: the label stays
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
@@ -23276,7 +23355,7 @@ mod tests {
                 "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
             &mut serve,
         );
-        assert!(rule_row(&mut app, &mut t).contains("commit"), "the label stays after an interrupt");
+        assert!(rule_row(&mut app, &mut t).contains('动'), "the button stays after an interrupt");
     }
 
     #[test]
