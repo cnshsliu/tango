@@ -626,6 +626,9 @@ encodings; or change session files that already exist.
   suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
   **goes and does it** (the note's text is sent as the next prompt; the note stays on the list,
   marked ⚙, until the model's reply carries `?done` — completion is judged by the actual work, not
+  by the Enter that sent it. A `?todos` block from the model (one item per line) is rendered as a
+  numbered list and auto-added to `/todo` without per-item confirmation, so detected problems are
+  never lost while you work through them; `?choice` still decides only the immediate next step.
   by the Enter that sent it), 展开 / 执行 / 答复 the rest; `x` ticks a note done/undone by hand (a
   fallback), `d`/Delete drops it, Esc/`q` closes; the row buttons ([去做] [完成]) stay clickable. `/todo 买菜` adds a note
   (`/todo <text>`) and opens the list on it; notes sit above the model's items, open ones first, and are saved

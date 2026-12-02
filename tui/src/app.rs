@@ -1728,8 +1728,8 @@ const TIPS: &[(&str, &str)] = &[
     ("alt+enter 把补充文字并入当前进行中的回合", "alt+enter adds what you typed to the turn in progress"),
     ("忙碌时回车自动排队 · /queue 管理队列", "Enter while busy queues the prompt · /queue manages the queue"),
     (
-        "/todo <内容> 记待办 · 不带内容打开列表（❓ 和 ?suggest 也收在这里）",
-        "/todo <text> adds a to-do · bare opens the list (❓ and ?suggest land here too)",
+        "/todo <内容> 记待办 · 不带内容打开列表（❓、?suggest、?todos 也收在这里）",
+        "/todo <text> adds a to-do · bare opens the list (❓, ?suggest and ?todos land here too)",
     ),
     (
         "选项面板最后一行可直接写自己的回答，enter 发送 · esc 只收起面板",
@@ -4942,6 +4942,64 @@ impl App {
                 }
                 self.complete_working_todo();
                 i += 1;
+                continue;
+            }
+            if let Some(pos) = line.find("?todos") {
+                let before = line[..pos].trim_end();
+                if !before.is_empty() {
+                    self.push(before.to_string(), Tone::Text);
+                }
+                // one item per following line until a blank line / another marker / end;
+                // rendered as a numbered list AND auto-added to /todo (no per-item confirm)
+                let mut items: Vec<String> = Vec::new();
+                let first = line[pos + "?todos".len()..].trim();
+                if !first.is_empty() {
+                    items.push(first.to_string());
+                }
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let l = lines[j].trim();
+                    if l.is_empty()
+                        || l.contains("?choice")
+                        || l.contains("?suggest")
+                        || l.contains("?todos")
+                        || l.contains("?done")
+                    {
+                        break;
+                    }
+                    let mut text = l.to_string();
+                    if let Some(r) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
+                        text = r.to_string();
+                    } else {
+                        let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if !digits.is_empty() {
+                            let rest = &text[digits.len()..];
+                            if rest.starts_with(". ") || rest.starts_with(") ") {
+                                text = rest[2..].to_string();
+                            }
+                        }
+                    }
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        items.push(text.to_string());
+                    }
+                    j += 1;
+                }
+                if !items.is_empty() {
+                    let n = items.len();
+                    self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
+                    for (k, text) in items.iter().enumerate() {
+                        self.push(format!("  {}. {}", k + 1, text), Tone::Muted);
+                        if !self
+                            .todos
+                            .iter()
+                            .any(|t| matches!(&t.kind, TodoKind::Suggest { text: s } if s == text))
+                        {
+                            self.todos.push(TodoItem { kind: TodoKind::Suggest { text: text.clone() } });
+                        }
+                    }
+                }
+                i = j;
                 continue;
             }
             if let Some(pos) = line.find("?suggest") {
@@ -13231,7 +13289,7 @@ impl App {
             }
             if n == 0 {
                 f.render_widget(
-                    Paragraph::new(t("（空 · /todo <内容> 记一条；Tango 的 ?choice/?suggest 也收进这里）", "(empty · /todo <text> adds one; Tango's ?choice/?suggest land here too)")),
+                    Paragraph::new(t("（空 · /todo <内容> 记一条；Tango 的 ?choice/?suggest/?todos 也收进这里）", "(empty · /todo <text> adds one; Tango's ?choice/?suggest/?todos land here too)")),
                     inner,
                 );
             }
@@ -19494,6 +19552,33 @@ mod tests {
         );
         assert_eq!(app.cursor, app.input.len());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn todos_block_auto_adds_and_renders_without_the_raw_marker() {
+        let mut app = App::new();
+        app.stream = "核对日志发现三件事。\n?todos\n- 修冷启动挂起\n- 修 bge-m3 探测失败\n- 查 decode 变慢\n".into();
+        app.commit_stream();
+        let sugg: Vec<String> = app
+            .todos
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TodoKind::Suggest { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sugg, vec!["修冷启动挂起", "修 bge-m3 探测失败", "查 decode 变慢"]);
+        assert!(app.lines.iter().any(|l| l.text.contains("已记入待办 3 项")));
+        assert!(app.lines.iter().any(|l| l.text.contains("1. 修冷启动挂起")));
+        assert!(!app.lines.iter().any(|l| l.text.contains("?todos")), "the marker never shows raw");
+        // numbered items work too, and a replay does not duplicate
+        app.stream = "?todos\n1. 修冷启动挂起\n2. 补回归测试\n".into();
+        app.commit_stream();
+        assert_eq!(
+            app.todos.iter().filter(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "修冷启动挂起")).count(),
+            1
+        );
+        assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
     }
 
     #[test]

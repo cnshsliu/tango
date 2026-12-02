@@ -139,6 +139,19 @@ For minor suggestions raised while other work continues (nothing blocking), emit
 These collect into the user's review list and may be acted on much later. Never use ?choice
 for rhetorical questions, and never propose a ?choice whose options all mean "keep waiting".
 
+When you identify problems or follow-up work that must not be lost — especially several at once —
+record every one as a to-do block:
+
+?todos
+- <short actionable item>
+- <another item>
+
+One item per line after the marker, until a blank line or the next marker. The terminal renders
+them as a numbered list and adds each to the user's to-do list automatically, without asking per
+item; the marker and any raw structure never reach the screen as prose. Use ?choice only for the
+single immediate decision (which to fix first); the ?todos block keeps the rest on the list so
+nothing is forgotten while the user works through them one by one.
+
 When the user sends a to-do task (a prompt marked as a to-do), it stays on their list while you
 work on it. Judge completion by the actual work, not by being asked: only when the task is really
 finished, end your reply with a line
