@@ -940,6 +940,7 @@ const WAITS_FOR_TURN: &[&str] = &[
     "/security-review",
     "/skill",
     "/save-as-skill",
+    "/share",
     "/handoff",
     "/takeover",
 ];
@@ -949,9 +950,9 @@ fn waits_for_turn(head: &str, rest: &str) -> bool {
     if !WAITS_FOR_TURN.contains(&head) {
         return false;
     }
-    // /handoff list and /handoff cancel only read or trim the brief queue: those go out at once
-    // …and /handoff --full copies the transcript as it stands, no model call to wait for
-    !(head == "/handoff" && matches!(rest.split_whitespace().next(), Some("list" | "cancel" | "--full")))
+    // /share list and /share cancel only read or trim the brief queue: those go out at once
+    // …and /share --full copies the transcript as it stands, no model call to wait for
+    !(matches!(head, "/share" | "/handoff") && matches!(rest.split_whitespace().next(), Some("list" | "cancel" | "--full")))
 }
 
 /// "922M", "1.1G" — bytes at the precision a size line needs (fmtBytes in git-snapshot.ts).
@@ -1204,20 +1205,21 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Message another tango session; an idle one gets it into its context at once · bare /send picks the session",
     ),
     (
-        "/handoff [session] [note]",
-        "把当前会话的交接摘要发给已有会话（当前会话照常继续，不切换），裸 /handoff 选会话",
-        "Send this session's handoff brief to an existing session (you keep working here, no switch) · bare /handoff picks the session",
+        "/share [session] [note]",
+        "把当前会话的进展摘要分享给已有会话（当前会话照常继续，不切换），裸 /share 选会话",
+        "Share a brief of this session with an existing session (you keep working here, no switch) · bare /share picks the session",
     ),
     (
-        "/handoff --full [session] [note]",
+        "/share --full [session] [note]",
         "把当前会话的完整对话记录（不含工具输出，超约 40k token 截掉最早的轮次）复制给已有会话，不调用模型，当前会话照常继续",
         "Copy this session's conversation (tool output left out, oldest turns cut past ~40k tokens) to an existing session, no model call · you keep working here",
     ),
     (
-        "/handoff list | cancel <id>",
-        "查看排队中的交接摘要 / 撤回一条（未并入的摘要 7 天后过期丢弃）",
-        "List the handoff briefs waiting / withdraw one (a brief nobody merged expires after 7 days)",
+        "/share list | cancel <id>",
+        "查看排队中的摘要/记录 / 撤回一条（未并入的 7 天后过期丢弃）",
+        "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
+    ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
     (
         "/takeover [session] [note]",
         "把已有会话的工作接到当前会话（摘要并入上下文），裸 /takeover 选会话",
@@ -2949,7 +2951,7 @@ impl App {
         let (cmd, pending, msg) = if full {
             ("handoff", Pending::Handoff, t("⇢ 正在复制完整对话记录…", "⇢ Copying the full transcript…"))
         } else if purpose == PickerKind::HandoffTarget {
-            ("handoff", Pending::Handoff, t("⇢ 正在生成交接摘要…", "⇢ Writing the handoff brief…"))
+            ("handoff", Pending::Handoff, t("⇢ 正在生成进展摘要…", "⇢ Writing the brief…"))
         } else {
             ("takeover", Pending::Takeover, t("⇠ 正在读取并总结该会话…", "⇠ Reading and summarizing that session…"))
         };
@@ -5812,29 +5814,29 @@ impl App {
                     }
                 }
             }
-            "/handoff" | "/takeover" => {
-                let purpose = if head == "/handoff" {
-                    PickerKind::HandoffTarget
-                } else {
+            "/share" | "/handoff" | "/takeover" => {
+                let purpose = if head == "/takeover" {
                     PickerKind::TakeoverSource
+                } else {
+                    PickerKind::HandoffTarget
                 };
                 let rest = rest.trim();
-                // `/handoff --full …`: copy the transcript instead of writing a brief
+                // `/share --full …`: copy the transcript instead of writing a brief
                 let (full, rest) = match rest.strip_prefix("--full") {
-                    Some(r) if head == "/handoff" && (r.is_empty() || r.starts_with(char::is_whitespace)) => (true, r.trim()),
+                    Some(r) if head != "/takeover" && (r.is_empty() || r.starts_with(char::is_whitespace)) => (true, r.trim()),
                     _ => (false, rest),
                 };
                 self.transfer_full = full;
                 // session ids are hex UUIDs, so "list"/"cancel" never collide with a prefix
                 let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                if head == "/handoff" && sub == "list" {
+                if head != "/takeover" && sub == "list" {
                     let id = serve.command("handoff_list", vec![]);
                     self.pending.push((id, Pending::HandoffList));
-                } else if head == "/handoff" && sub == "cancel" {
+                } else if head != "/takeover" && sub == "cancel" {
                     let q = sub_arg.trim();
                     if q.is_empty() {
                         self.push(
-                            t("用法：/handoff cancel <queue id> · /handoff list 查看", "usage: /handoff cancel <queue id> · /handoff list to see them"),
+                            t("用法：/share cancel <queue id> · /share list 查看", "usage: /share cancel <queue id> · /share list to see them"),
                             Tone::Warning,
                         );
                     } else {
@@ -10518,7 +10520,7 @@ impl App {
                                 );
                             } else {
                                 self.push(
-                                    tr!("⇢ 交接摘要已发给会话 {target} · 它下次运行时并入上下文（7 天内）" | "⇢ Handoff brief sent to session {target} · it joins that context the next time it runs (within 7 days)"),
+                                    tr!("⇢ 进展摘要已分享给会话 {target} · 它下次运行时并入上下文（7 天内）" | "⇢ Brief shared with session {target} · it joins that context the next time it runs (within 7 days)"),
                                     Tone::Success,
                                 );
                             }
@@ -10529,14 +10531,14 @@ impl App {
                                 );
                             }
                             self.push(
-                                tr!("  撤回：/handoff cancel {q} · 查看：/handoff list" | "  Withdraw: /handoff cancel {q} · list: /handoff list"),
+                                tr!("  撤回：/share cancel {q} · 查看：/share list" | "  Withdraw: /share cancel {q} · list: /share list"),
                                 Tone::Muted,
                             );
                         }
                         (Pending::HandoffList, true) => {
                             let list = d["handoffs"].as_array().cloned().unwrap_or_default();
                             if list.is_empty() {
-                                self.push(t("没有排队中的交接摘要", "No handoff briefs are waiting"), Tone::Muted);
+                                self.push(t("没有排队中的摘要或记录", "No briefs or transcripts are waiting"), Tone::Muted);
                             }
                             for h in &list {
                                 let short = |k: &str| -> String {
@@ -10579,7 +10581,7 @@ impl App {
                                 }
                             }
                             if !list.is_empty() {
-                                self.push(t("  撤回：/handoff cancel <queue id>", "  Withdraw: /handoff cancel <queue id>"), Tone::Muted);
+                                self.push(t("  撤回：/share cancel <queue id>", "  Withdraw: /share cancel <queue id>"), Tone::Muted);
                             }
                         }
                         (Pending::HandoffCancel, true) => {
@@ -10591,7 +10593,7 @@ impl App {
                                 .collect();
                             self.push(
                                 tr!(
-                                    "✕ 已撤回交接摘要 {}（目标会话 {target}）" | "✕ Handoff brief {} withdrawn (target session {target})",
+                                    "✕ 已撤回 {}（目标会话 {target}）" | "✕ Brief {} withdrawn (target session {target})",
                                     d["queueId"].as_str().unwrap_or("?")
                                 ),
                                 Tone::Success,
@@ -11704,7 +11706,7 @@ impl App {
                     let head = if it["via"] == "takeover" {
                         tr!("⇠ 已接管会话 {short} · 摘要：" | "⇠ Took over session {short} · brief:")
                     } else {
-                        tr!("⇠ 收到会话 {short} 的交接摘要：" | "⇠ Handoff brief from session {short}:")
+                        tr!("⇠ 收到会话 {short} 的进展摘要：" | "⇠ Brief from session {short}:")
                     };
                     self.push(head, Tone::Muted);
                     self.stream = text.to_string();
@@ -13612,7 +13614,7 @@ impl App {
                 PickerKind::Model => t("选择模型", "Pick a model"),
                 PickerKind::Mode => t("执行授权 · 选中即切换", "Execution access · picking one switches to it"),
                 PickerKind::Session => t("选择会话", "Pick a session"),
-                PickerKind::HandoffTarget => t("交接给哪个会话 · 当前会话的摘要会并入它", "Hand off to which session · this session's brief is merged into it"),
+                PickerKind::HandoffTarget => t("分享给哪个会话 · 当前会话的摘要会并入它", "Share to which session · this session's brief is merged into it"),
                 PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
                 PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
                 PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
@@ -16579,7 +16581,7 @@ mod tests {
     fn handoff_with_id_sends_session_and_note_and_does_not_switch() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.run_slash("/handoff abc123 next: add tests", &mut serve);
+        app.run_slash("/share abc123 next: add tests", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "handoff");
         assert_eq!(sent["session"], "abc123");
@@ -16620,7 +16622,7 @@ mod tests {
     fn handoff_full_copies_the_transcript_at_once_and_says_you_stay() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.run_slash("/handoff --full abc123 read the auth part", &mut serve);
+        app.run_slash("/share --full abc123 read the auth part", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "handoff");
         assert_eq!(sent["session"], "abc123");
@@ -16636,13 +16638,14 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/handoff abc123", &mut serve);
         assert!(serde_json::from_str::<Value>(&serve.sent[0]).unwrap().get("full").is_none());
-        assert!(waits_for_turn("/handoff", "abc123"));
-        assert!(!waits_for_turn("/handoff", "--full abc123"));
+        assert!(waits_for_turn("/share", "abc123"));
+        assert!(!waits_for_turn("/share", "--full abc123"));
+        assert!(waits_for_turn("/handoff", "abc123"), "old name still waits");
 
         // bare /handoff --full: the picked session gets the copy
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.run_slash("/handoff --full", &mut serve);
+        app.run_slash("/share --full", &mut serve);
         let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
@@ -16672,7 +16675,7 @@ mod tests {
     fn handoff_list_and_cancel_send_their_own_commands() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.run_slash("/handoff list", &mut serve);
+        app.run_slash("/share list", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "handoff_list");
         let id = sent["id"].as_u64().unwrap();
@@ -16690,13 +16693,13 @@ mod tests {
         );
         assert!(app.lines.iter().any(|l| l.text.contains("ship it")));
 
-        app.run_slash("/handoff cancel q1w2", &mut serve);
+        app.run_slash("/share cancel q1w2", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent["cmd"], "handoff_cancel");
         assert_eq!(sent["queueId"], "q1w2");
 
         // bare cancel is a usage hint, not a command
-        app.run_slash("/handoff cancel", &mut serve);
+        app.run_slash("/share cancel", &mut serve);
         assert_eq!(serve.sent.len(), 2);
     }
 
@@ -19686,6 +19689,17 @@ mod tests {
             let items: Vec<String> = app.popup.as_ref().unwrap().items.clone();
             assert!(items.contains(&"/subagent <task>".to_string()), "{lang:?}: {items:?}");
             assert!(!items.contains(&"/subtask".to_string()), "{lang:?}: {items:?}");
+            // /handoff is the old name of /share: works, but not offered
+            app.input = "/hand".chars().collect();
+            app.cursor = app.input.len();
+            app.refresh_popup();
+            let items: Vec<String> = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+            assert!(!items.iter().any(|i| i.starts_with("/handoff")), "{lang:?}: {items:?}");
+            app.input = "/sha".chars().collect();
+            app.cursor = app.input.len();
+            app.refresh_popup();
+            let items: Vec<String> = app.popup.as_ref().unwrap().items.clone();
+            assert!(items.iter().any(|i| i.starts_with("/share")), "{lang:?}: {items:?}");
         }
         crate::lang::set(Lang::Zh);
     }
@@ -23828,23 +23842,23 @@ mod tests {
         );
         assert!(app.busy);
         assert_eq!(app.model, "zhipu-plan/glm-5.4");
-        app.run_slash("/handoff list", &mut serve);
-        assert_eq!(serve.sent.len(), 2, "/handoff list reads the brief queue: at once");
+        app.run_slash("/share list", &mut serve);
+        assert_eq!(serve.sent.len(), 2, "/share list reads the brief queue: at once");
 
         // the ones that need the turn over are said and kept, not sent
-        for cmd in ["/compact", "/btw why?", "/review src/", "/handoff abc123 next: add tests"] {
+        for cmd in ["/compact", "/btw why?", "/review src/", "/share abc123 next: add tests"] {
             app.run_slash(cmd, &mut serve);
         }
         assert_eq!(serve.sent.len(), 2, "nothing held goes out while the turn runs");
         assert_eq!(
             app.deferred,
-            vec!["/compact", "/btw why?", "/review src/", "/handoff abc123 next: add tests"]
+            vec!["/compact", "/btw why?", "/review src/", "/share abc123 next: add tests"]
         );
         assert!(app.lines.iter().any(|l| l.text.contains("⏳ /compact 等当前回合结束后执行")));
         assert!(app.lines.iter().any(|l| l.text.contains("⏳ /review 等当前回合结束后执行")));
-        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /handoff 等当前回合结束后执行")));
+        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /share 等当前回合结束后执行")));
 
-        // the turn ends: /compact goes out, /btw opens its turn — /review and /handoff wait again
+        // the turn ends: /compact goes out, /btw opens its turn — /review and /share wait again
         app.frame(
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,
@@ -23859,12 +23873,12 @@ mod tests {
         };
         assert_eq!(cmds(&serve, 2), ["compact", "btw"]);
         assert!(app.busy, "the side question runs as a turn");
-        assert_eq!(app.deferred, vec!["/review src/", "/handoff abc123 next: add tests"]);
+        assert_eq!(app.deferred, vec!["/review src/", "/share abc123 next: add tests"]);
         let btw = serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
         app.frame(json!({"type": "result", "id": btw, "ok": true, "data": {"text": "because"}}), &mut serve);
         assert_eq!(cmds(&serve, 4), ["review"]);
         assert!(app.busy, "/review runs as a turn");
-        assert_eq!(app.deferred, vec!["/handoff abc123 next: add tests"]);
+        assert_eq!(app.deferred, vec!["/share abc123 next: add tests"]);
         app.frame(
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,

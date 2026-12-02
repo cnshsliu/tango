@@ -2882,7 +2882,7 @@ test('handoff/takeover: briefs merge into existing sessions without switching', 
     assert.ok(ho2.ok);
     assert.equal(ho2.data.targetLive, null, 'closed target: stale lock (killed pid) is not reported as live');
     b2 = await startServe(home, work, port, { TANGO_RESUME: bId });
-    await b2.until((f: any) => f.type === 'notice' && String(f.text).includes('交接'), 'merge on open');
+    await b2.until((f: any) => f.type === 'notice' && String(f.text).includes('摘要'), 'merge on open');
     assert.ok((await readFile(join(home, 'sessions', `${bId}.jsonl`), 'utf8')).includes('SECOND-BRIEF'));
 
     // takeover: A pulls B's work into itself, B's file unchanged
@@ -2930,7 +2930,7 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
     await result(b, 1, 'b turn');
     a = await startServe(home, work, port);
     const aId = (await a.until((f: any) => f.type === 'hello', 'hello a')).sessionId as string;
-    a.send({ id: 2, cmd: 'handoff', session: bId.slice(0, 8), full: true });
+    a.send({ id: 2, cmd: 'share', session: bId.slice(0, 8), full: true }); // 'share' is the alias of 'handoff'
     assert.match((await result(a, 2, 'empty copy')).error, /nothing to copy/);
     a.send({ id: 3, cmd: 'prompt', text: 'A-TASK-TEXT' });
     await result(a, 3, 'a turn');
@@ -3676,7 +3676,7 @@ test('serve: a live idle session auto-merges a queued handoff within ~2s (no pro
     }
     // the idle poll picks it up on its own — no prompt command is issued
     const note = await s.until((f: any) => f.type === 'notice' && /已并入上下文|merged into the context/.test(String(f.text)), 'handoff auto-merge notice');
-    assert.match(note.text, /交接摘要|Handoff brief/);
+    assert.match(note.text, /摘要|Brief/);
     // and it is part of the context now
     s.send({ id: 1, cmd: 'history' });
     const h = await s.until((f: any) => f.type === 'result' && f.id === 1, 'history');

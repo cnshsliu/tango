@@ -261,7 +261,7 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
-`/redo`, `/fork`, `/handoff`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
+`/redo`, `/fork`, `/share`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
 `/help`, `/exit`. `/model <id> [effort] [--session]` switches model (a trailing effort level — `low`,
 `high`, `max`, `off`, … — is applied with it; without one the model's default is used) and saves the
 choice as the default for new sessions; `--session` (or `-s`) switches this session only, leaving the
@@ -670,24 +670,25 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
 - `/fork [name]` copies the session up to the current (or picked) turn into a new session —
   try another direction; the original is untouched. `/branch` is the in-place variant: keep the
   named turn, drop the rest, original future stays recoverable. `/tree` shows the fork tree.
-- `/handoff [session] [note]` sends the current session's work to an existing session: a
+- `/share [session] [note]` sends the current session's work to an existing session: a
   tool-free call writes a brief (goal, done, decisions, files touched, current state, next steps,
   open questions; `note` steers it) and queues it under `~/.tango/handoffs/<target>/`. You stay
   where you are: the current session is not ended, cleared or switched, so you keep working in it
-  after the brief is sent (it is a copy of the state, not a transfer of the task).
-  `/handoff --full [session] [note]` sends the conversation itself instead of a brief: no model
+  after the brief is sent (it is a copy of the state, not a transfer of the task). The old name
+  `/handoff` still works (the serve command is still `handoff`; `share` is accepted as an alias).
+  `/share --full [session] [note]` sends the conversation itself instead of a brief: no model
   call, so it goes out at once, mid-turn too. User and assistant text are copied in full, each
   tool call becomes one line (`→ bash: npm test`), tool output and thinking are left out, images
   become `[image]`, and a compaction summary stays at the head. Past ~40k tokens the oldest turns
-  are dropped and a line says how many. It rides the same queue (`/handoff list` tags it, cancel and
+  are dropped and a line says how many. It rides the same queue (`/share list` tags it, cancel and
   the 7-day expiry apply) and merges as a `<transcript from session …>` block; the target's chat
   shows it as one folded line, double-click to read it. The target picks the brief up on its own: merged when it is next opened, or on
   its idle poll within ~2s if it is already open in another window (a running turn finishes first);
   its own history is kept, and receiving never starts a turn by itself. A brief
-  still unmerged after 7 days is discarded with a notice instead. `/handoff list` shows every
+  still unmerged after 7 days is discarded with a notice instead. `/share list` shows every
   queued brief with its queue id and deletes expired ones (so briefs for sessions never reopened
-  don't pile up); `/handoff cancel <queue id>` withdraws one. If the target is
-  open in another window, `/handoff` says so (and `/takeover` warns that a live source keeps
+  don't pile up); `/share cancel <queue id>` withdraws one. If the target is
+  open in another window, `/share` says so (and `/takeover` warns that a live source keeps
   moving after the snapshot). Each open session holds `~/.tango/locks/sessions/<id>.json`, with the serve's pid and the time
   it opened the session. A lock counts only while that pid is still that process: the kernel recycles
   pids, so a stale lock whose number now belongs to an unrelated program is treated as closed
@@ -784,7 +785,7 @@ error),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
 `set_theme`, `set_mouse`, `set_snapshot_ask` (`snapshotAsk`; the launch question's 不再询问 row), `diff` (read-only working-tree/staged patch), `timeline` (turn list with
 snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `fork`/`branch`/
-`tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
+`tree` (session forking and ancestry), `send` (`session`, `text` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
 (flattened transcript with paired tool calls/results, latest 300 items by default), `save_skill`,
@@ -925,7 +926,7 @@ in the session file, transcript or exports), cannot be selected or clicked, and 
 under 20 rows or 30 columns.
 A custom `/statusline` template can still place `{work}` in the status bar. A prompt that starts with an existing file or directory path is sent as `文件：<path>` (or `目录：`) plus the rest of the text, or a request to read it when nothing follows; known slash commands still win. A line starting with `!` is a shell escape: `!git status` runs
 in the local shell at once (no model turn, no permission gate) and shows the output and exit code.
-Slash commands run while a turn runs too: settings and reads (`/model`, `/mode`, `/theme`, `/diff`, `/resume`, `/bg`, …) land at once — a model switch applies from the running turn's next request — while the few that need the turn over (`/compact`, `/btw`, `/recap`, `/review`, `/skill`, `/handoff`, `/takeover`) say so with a `⏳ … 等当前回合结束后执行` line and go out, in the order typed, when it ends; `/commit-push` and `/commit-pr` queue like a prompt. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style) and `@file` inlining (contents ride along in the
+Slash commands run while a turn runs too: settings and reads (`/model`, `/mode`, `/theme`, `/diff`, `/resume`, `/bg`, …) land at once — a model switch applies from the running turn's next request — while the few that need the turn over (`/compact`, `/btw`, `/recap`, `/review`, `/skill`, `/share`, `/takeover`) say so with a `⏳ … 等当前回合结束后执行` line and go out, in the order typed, when it ends; `/commit-push` and `/commit-pr` queue like a prompt. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style) and `@file` inlining (contents ride along in the
 prompt, 6KB cap), fences render as indented gray blocks, and long pasted prompts collapse to a
 short summary (over 600 chars or 8 lines). Ctrl+O opens the latest full prompt/tool output in an
 independent scrollable viewer; double-clicking a specific summary/tool line opens that item. That viewer

@@ -411,10 +411,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
         type: 'notice',
         text: h.via === 'copy'
           ? uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的完整对话记录，已并入上下文`, `⇠ Full transcript from session ${shortId(h.from)} received and merged into the context`)
-          : uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的交接摘要，已并入上下文`, `⇠ Handoff brief from session ${shortId(h.from)} received and merged into the context`)
+          : uiText(`⇠ 收到来自会话 ${shortId(h.from)} 的进展摘要，已并入上下文`, `⇠ Brief from session ${shortId(h.from)} received and merged into the context`)
       });
     for (const h of got.expired)
-      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(h.from)} 的过期交接摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired handoff brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)`) });
+      out({ type: 'notice', text: uiText(`⌛ 丢弃来自会话 ${shortId(h.from)} 的过期摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）`, `⌛ Dropped an expired brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)`) });
   };
   await mergeInbox();
 
@@ -2241,8 +2241,8 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           out({
             type: 'notice',
             text: uiText(
-              `⌛ 已删除 ${purged.length} 条过期交接摘要（超过 7 天未并入）：${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join('，')}`,
-              `⌛ Removed ${purged.length} expired handoff brief(s) (unmerged for over 7 days): ${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join(', ')}`
+              `⌛ 已删除 ${purged.length} 条过期摘要/记录（超过 7 天未并入）：${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join('，')}`,
+              `⌛ Removed ${purged.length} expired brief(s)/transcript(s) (unmerged for over 7 days): ${purged.map((h) => `${h.queueId} ⇢ ${shortId(h.target)}`).join(', ')}`
             )
           });
         const items = await listHandoffs();
@@ -2253,7 +2253,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       }
       case 'handoff_cancel': {
         const ref = String(cmd.queueId ?? '').trim();
-        if (!ref) return reply(cmd, false, undefined, 'handoff cancel: which one? (queue id from /handoff list)');
+        if (!ref) return reply(cmd, false, undefined, 'share cancel: which one? (queue id from /share list)');
         try {
           const h = await cancelHandoff(ref);
           reply(cmd, true, { queueId: h.queueId, target: h.target });
@@ -2262,11 +2262,12 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         }
         return;
       }
+      case 'share': // the TUI's new name for handoff; the wire command stays 'handoff'
       case 'handoff':
       case 'takeover': {
-        // handoff: brief of THIS session → queued for an existing target (merged by its owner).
+        // handoff/share: brief of THIS session → queued for an existing target (merged by its owner).
         // takeover: brief of an existing source → merged into this session. No switching.
-        const what = cmd.cmd as 'handoff' | 'takeover';
+        const what: 'handoff' | 'takeover' = cmd.cmd === 'takeover' ? 'takeover' : 'handoff';
         // --full copies the transcript without a model call: a snapshot is fine mid-turn
         const full = what === 'handoff' && cmd.full === true;
         if (promptInFlight && !full) return reply(cmd, false, undefined, 'a turn is running — interrupt it first');
