@@ -1799,6 +1799,9 @@ impl TodoItem {
     }
 }
 
+/// how many ?todos items the chat previews; the rest are listed only in /todo
+const TODOS_RENDER_CAP: usize = 5;
+
 /// One ?choice option: the scannable label plus an optional muted annotation
 /// (the indented line under it) explaining consequences.
 #[derive(Clone, Debug, PartialEq)]
@@ -4988,8 +4991,12 @@ impl App {
                 if !items.is_empty() {
                     let n = items.len();
                     self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
+                    // every item lands in /todo; the chat only previews the first few so a long
+                    // block does not flood the conversation
                     for (k, text) in items.iter().enumerate() {
-                        self.push(format!("  {}. {}", k + 1, text), Tone::Muted);
+                        if k < TODOS_RENDER_CAP {
+                            self.push(format!("  {}. {}", k + 1, text), Tone::Muted);
+                        }
                         if !self
                             .todos
                             .iter()
@@ -4997,6 +5004,13 @@ impl App {
                         {
                             self.todos.push(TodoItem { kind: TodoKind::Suggest { text: text.clone() } });
                         }
+                    }
+                    if n > TODOS_RENDER_CAP {
+                        let rest = n - TODOS_RENDER_CAP;
+                        self.push(
+                            tr!("  … 其余 {rest} 项已入待办 · /todo 查看" | "  … {rest} more in /todo"),
+                            Tone::Muted,
+                        );
                     }
                 }
                 i = j;
@@ -19579,6 +19593,20 @@ mod tests {
             1
         );
         assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
+    }
+
+    #[test]
+    fn a_long_todos_block_previews_five_in_chat_but_all_land_in_todo() {
+        let mut app = App::new();
+        let block: String = (1..=7).map(|i| format!("- 问题{i}\n")).collect();
+        app.stream = format!("?todos\n{block}");
+        app.commit_stream();
+        let sugg = app.todos.iter().filter(|t| matches!(&t.kind, TodoKind::Suggest { .. })).count();
+        assert_eq!(sugg, 7, "all items land in /todo");
+        assert!(app.lines.iter().any(|l| l.text.contains("已记入待办 7 项")));
+        assert!(app.lines.iter().any(|l| l.text.contains("5. 问题5")));
+        assert!(!app.lines.iter().any(|l| l.text.contains("6. 问题6")), "chat previews only five");
+        assert!(app.lines.iter().any(|l| l.text.contains("其余 2 项已入待办")));
     }
 
     #[test]
