@@ -633,7 +633,8 @@ encodings; or change session files that already exist.
   numbered list and auto-added to `/todo` without per-item confirmation, so detected problems are
   never lost while you work through them; `?choice` still decides only the immediate next step.
   The chat previews the first five items and folds the rest into a `… N more in /todo` line, so a
-  long block does not flood the conversation; every item is still in `/todo`.
+  long block does not flood the conversation; every item is still in `/todo`, and clicking that fold
+  line opens `/todo` directly.
   by the Enter that sent it), 展开 / 执行 / 答复 the rest; `x` ticks a note done/undone by hand (a
   fallback), `d`/Delete drops it, Esc/`q` closes; the row buttons ([去做] [完成]) stay clickable. `/todo 买菜` adds a note
   (`/todo <text>`) and opens the list on it; notes sit above the model's items, open ones first, and are saved

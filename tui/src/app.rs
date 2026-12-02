@@ -2466,6 +2466,8 @@ pub struct App {
     paste_hover: Option<usize>,
     /// the paste preview box drawn above the input this frame (empty when none)
     paste_preview_area: Rect,
+    /// the ?todos fold line (… N more in /todo): a click on it opens /todo
+    todos_fold_area: Rect,
     picker_area: Rect,
     /// visible picker window rows → item index (None = group header row)
     picker_rows: Vec<Option<usize>>,
@@ -2759,6 +2761,7 @@ impl App {
             input_area: Rect::default(),
             paste_hover: None,
             paste_preview_area: Rect::default(),
+            todos_fold_area: Rect::default(),
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
             popup_area: Rect::default(),
@@ -8141,6 +8144,9 @@ impl App {
                                 self.scroll_back = back;
                             } else if self.jump_area.contains(pos) {
                                 self.jump_to_bottom();
+                            } else if self.todos_fold_area.contains(pos) {
+                                self.todo_dialog = true;
+                                self.todo_sel = 0;
                             } else if self.chat_area.contains(pos) {
                                 self.chat_press(m.row, m.column);
                             }
@@ -12683,6 +12689,7 @@ impl App {
         // must not leave stale hit rects over the chat (they ate clicks meant for it)
         self.choice_rows.clear();
         self.rule_label_areas.clear();
+        self.todos_fold_area = Rect::default();
         self.modal_rect = None;
         // short terminals give the rows to the conversation: no wordmark in the chat
         self.chat_roomy = area.height >= 20;
@@ -12904,6 +12911,15 @@ impl App {
             let Some(row) = self.chat_rows.get(g) else {
                 continue;
             };
+            // the ?todos fold line is a button: clicking it opens /todo
+            if row.text.contains("项已入待办") || row.text.contains("more in /todo") {
+                self.todos_fold_area = Rect {
+                    x: chat_a.x,
+                    y: chat_a.y + (g - offset) as u16,
+                    width: inner_w as u16,
+                    height: 1,
+                };
+            }
             // a wordmark row draws its gradient line (the nth of the 5 rows of the
             // wordmark line); it is decoration: not selected, not clicked
             if row.wordmark {
@@ -19731,6 +19747,23 @@ mod tests {
             1
         );
         assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
+    }
+
+    #[test]
+    fn the_todos_fold_line_clicks_open_todo() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let block: String = (1..=7).map(|i| format!("- 问题{i}\n")).collect();
+        app.stream = format!("?todos\n{block}");
+        app.commit_stream();
+        t.draw(|f| app.draw(f)).unwrap();
+        let r = app.todos_fold_area;
+        assert!(r.width > 0, "the fold line is hit-testable");
+        let (x, y) = (r.x + 2, r.y);
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), x, y);
+        assert!(app.todo_dialog, "clicking the fold line opens /todo");
     }
 
     #[test]
