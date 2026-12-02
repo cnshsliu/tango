@@ -2431,6 +2431,10 @@ pub struct App {
     chat_area: Rect,
     /// input box rect, captured each draw so chip clicks map back to image ids
     input_area: Rect,
+    /// mouse hovering a collapsed paste chip in the input box (preview trigger)
+    paste_hover: Option<usize>,
+    /// the paste preview box drawn above the input this frame (empty when none)
+    paste_preview_area: Rect,
     picker_area: Rect,
     /// visible picker window rows → item index (None = group header row)
     picker_rows: Vec<Option<usize>>,
@@ -2722,6 +2726,8 @@ impl App {
             viewer: None,
             chat_area: Rect::default(),
             input_area: Rect::default(),
+            paste_hover: None,
+            paste_preview_area: Rect::default(),
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
             popup_area: Rect::default(),
@@ -3458,6 +3464,23 @@ impl App {
         self.pastes
             .iter()
             .position(|p| p.image.is_none() && p.start <= raw && raw < p.end)
+    }
+
+    /// The collapsed text paste the cursor rests on (pastes are atomic, so the leading
+    /// edge counts as "on" it): Enter expands it and the preview box shows it.
+    fn cursor_paste(&self) -> Option<usize> {
+        self.pastes
+            .iter()
+            .position(|p| p.image.is_none() && !p.expanded && self.cursor >= p.start && self.cursor < p.end)
+    }
+
+    /// Which paste gets the hover/cursor preview box: the cursor's first, else the mouse's.
+    fn paste_preview(&self) -> Option<usize> {
+        if let Some(i) = self.cursor_paste() {
+            return Some(i);
+        }
+        self.paste_hover
+            .filter(|&i| self.pastes.get(i).is_some_and(|p| p.image.is_none() && !p.expanded))
     }
 
     fn input_press(&mut self, row: u16, column: u16) {
@@ -7963,6 +7986,15 @@ impl App {
                     }
                 } else {
                     match m.kind {
+                        MouseEventKind::Moved => {
+                            let pos = Position::new(m.column, m.row);
+                            self.paste_hover = if self.input_area.contains(pos) {
+                                let d = self.input_index_at(m.row, m.column);
+                                self.text_paste_at_display(d)
+                            } else {
+                                None
+                            };
+                        }
                         MouseEventKind::ScrollUp => {
                             self.sel_send = None; // the text under it scrolled away
                             self.scroll_back += 3
@@ -9403,7 +9435,15 @@ impl App {
                 self.insert_char('\n');
                 self.refresh_popup();
             }
-            KeyCode::Enter if !self.busy => self.send_prompt(serve),
+            KeyCode::Enter if !self.busy => {
+                // on a collapsed paste chip Enter expands it (like double-click), not sends
+                if let Some(pi) = self.cursor_paste() {
+                    self.pastes[pi].expanded = true;
+                    self.input_sel = None;
+                } else {
+                    self.send_prompt(serve);
+                }
+            }
             KeyCode::Enter if !self.input.is_empty() && self.queue_auto_append => {
                 // /queue auto append: ride the running turn instead of queueing
                 let text: String = self.input.iter().collect();
@@ -12993,6 +13033,42 @@ impl App {
                 Paragraph::new(label).style(self.theme.style(Tone::Success).reversed()),
                 *rect,
             );
+        }
+        // the paste preview: cursor on (or mouse over) a collapsed chip shows head+tail in a
+        // box above the input (grok-style); Enter or double-click expands it in place
+        self.paste_preview_area = Rect::default();
+        if let Some(pi) = self.paste_preview()
+            && let Some(p) = self.pastes.get(pi)
+        {
+            let raw: String = self.input[p.start..p.end].iter().collect();
+            let all: Vec<&str> = raw.split('\n').collect();
+            let mut body: Vec<Line> = Vec::new();
+            let head = if all.len() > 6 { 3 } else { all.len() };
+            for l in &all[..head] {
+                body.push(Line::from((*l).to_string()));
+            }
+            if all.len() > 6 {
+                body.push(Line::styled(format!("… ({} more lines)", all.len() - 6), self.theme.style(Tone::Muted)));
+                for l in &all[all.len() - 3..] {
+                    body.push(Line::from((*l).to_string()));
+                }
+            }
+            body.push(Line::styled(t("回车 / 双击 展开为可编辑原文", "Enter / double-click to expand"), self.theme.style(Tone::Muted)));
+            let h = (body.len() as u16 + 2).min(self.input_area.y);
+            if h >= 4 && self.input_area.width > 0 {
+                let area = Rect {
+                    x: self.input_area.x,
+                    y: self.input_area.y - h,
+                    width: self.input_area.width.min(100),
+                    height: h,
+                };
+                let block = ratatui::widgets::Block::bordered().border_style(self.theme.style(Tone::Muted));
+                let inner = block.inner(area);
+                f.render_widget(block, area);
+                let lines: Vec<Line> = body.into_iter().take(inner.height as usize).collect();
+                f.render_widget(Paragraph::new(lines), inner);
+                self.paste_preview_area = area;
+            }
         }
         self.jump_area = Rect::default();
         if jump_h == 1 {
@@ -19593,6 +19669,41 @@ mod tests {
             1
         );
         assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
+    }
+
+    #[test]
+    fn paste_chip_shows_a_preview_on_cursor_and_enter_expands_it() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let text = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8";
+        app.input = text.chars().collect();
+        app.pastes.push(PastedSpan { start: 0, end: app.input.len(), id: 1, extra_lines: 7, image: None, expanded: false });
+        app.cursor = 0;
+        t.draw(|f| app.draw(f)).unwrap();
+        assert!(app.paste_preview_area.width > 0, "cursor on the chip draws the preview");
+        // Enter expands instead of sending
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.pastes[0].expanded);
+        assert!(serve.sent.is_empty(), "Enter on a chip expands, not sends");
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.paste_preview_area.width, 0, "expanded text needs no preview");
+        // hover previews too, even with the cursor elsewhere
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        app.input = text.chars().collect();
+        app.pastes.push(PastedSpan { start: 0, end: app.input.len(), id: 1, extra_lines: 7, image: None, expanded: false });
+        app.cursor = app.input.len();
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.paste_preview_area.width, 0);
+        let (hx, hy) = (app.input_area.x + 3, app.input_area.y);
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, hx, hy);
+        t.draw(|f| app.draw(f)).unwrap();
+        assert!(app.paste_preview_area.width > 0, "hover draws the preview");
     }
 
     #[test]

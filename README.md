@@ -969,7 +969,9 @@ current unsubmitted draft in external Neovim; bare `/nvim` starts with an empty 
 quitting returns the edited text to the input without submitting it or opening the diff-resolution
 picker; Enter or Ctrl+S sends it explicitly. If Neovim is unavailable, the draft stays in place.
 Bracketed paste never submits by itself: multi-line and long pasted text is
-shown as `[Pasted text #N +M lines]` followed by a fresh input line — double-click the chip to
+shown as `[Pasted text #N +M lines]` followed by a fresh input line. Resting the cursor on the chip
+(or hovering it) opens a preview box above the input with the first/last lines and `… (N more lines)`;
+Enter or double-click the chip to
 expand it into the full text in place, double-click again to collapse it back — while the full original text is
 kept for submission. Further typing stays visible, and the input scrolls to keep the cursor in view.
 
