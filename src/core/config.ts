@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { renameRetry } from './fs-retry.js';
 import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
 import { tangoDir } from './paths.js';
@@ -160,7 +161,7 @@ export function saveConfig(cfg: Config): Promise<void> {
     const disk = (await readJson<Config>(path)) ?? {};
     const tmp = `${path}.${process.pid}.tmp`;
     await writeFile(tmp, JSON.stringify({ ...disk, ...cfg }, null, 2) + '\n', { encoding: 'utf8', mode });
-    await rename(tmp, path);
+    await renameRetry(tmp, path);
   });
   // keep the chain alive regardless of failures
   configWrite = run.then(() => undefined, () => undefined);
