@@ -622,6 +622,8 @@ enum PickerKind {
     Cwd,
     /// the idle rule's 下一步 label: the high-frequency replies, picking one sends it
     QuickReply,
+    /// /orch bare or /orch + Tab: the collaboration family; picking one prefills its command
+    Orch,
 }
 
 #[derive(Clone)]
@@ -947,6 +949,14 @@ const WAITS_FOR_TURN: &[&str] = &[
 
 /// Whether this typed command has to wait for the running turn: `rest` is the typed argument.
 fn waits_for_turn(head: &str, rest: &str) -> bool {
+    // /orch <sub> … waits exactly as /<sub> … does
+    if head == "/orch" {
+        return match rest.split_once(char::is_whitespace) {
+            Some((sub, more)) => waits_for_turn(&format!("/{sub}"), more.trim()),
+            None if !rest.is_empty() => waits_for_turn(&format!("/{rest}"), ""),
+            None => false,
+        };
+    }
     if !WAITS_FOR_TURN.contains(&head) {
         return false;
     }
@@ -1220,6 +1230,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
     ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
+    (
+        "/orch [share|send|takeover|fork] …",
+        "协作入口：裸 /orch 或 /orch+Tab 选模式；/orch <子命令> 与单独命令完全相同",
+        "Collaboration entry: bare /orch or /orch+Tab picks a mode; /orch <sub> is exactly the standalone command",
+    ),
     (
         "/takeover [session] [note]",
         "把已有会话的工作接到当前会话（摘要并入上下文），裸 /takeover 选会话",
@@ -5375,6 +5390,20 @@ impl App {
     /// from it (the menu as it would show while typing narrows to what is typed)
     fn open_arg_popup(&mut self) {
         let text: String = self.input.iter().collect();
+        // /orch (bare or with a partial subcommand) + Tab: the collaboration family picker
+        if self.pastes.is_empty() && self.cursor == self.input.len() && self.popup.is_none() {
+            let t = text.trim();
+            if t == "/orch" {
+                self.open_orch_picker("");
+                return;
+            }
+            if let Some(arg) = t.strip_prefix("/orch ")
+                && !arg.contains(char::is_whitespace)
+            {
+                self.open_orch_picker(arg);
+                return;
+            }
+        }
         if self.pastes.is_empty()
             && self.cursor == self.input.len()
             && let Some((cmd, arg)) = text.split_once(' ')
@@ -5811,6 +5840,24 @@ impl App {
                         );
                         self.pending.push((id, Pending::Send));
                         self.push(t("✉ 发送中 …", "✉ Sending …"), Tone::Muted);
+                    }
+                }
+            }
+            "/orch" => {
+                // one entry point for the collaboration family: bare (or Tab) picks a mode,
+                // /orch <sub> … is exactly /<sub> … with the same arguments
+                let rest = rest.trim();
+                if rest.is_empty() {
+                    self.open_orch_picker("");
+                } else {
+                    let (sub, more) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                    if matches!(sub, "share" | "send" | "takeover" | "fork") {
+                        self.run_slash(&format!("/{sub} {more}").trim().to_string(), serve);
+                    } else {
+                        self.push(
+                            t("用法：/orch <share|send|takeover|fork> … · 裸 /orch 或 /orch+Tab 选模式", "usage: /orch <share|send|takeover|fork> … · bare /orch or /orch+Tab picks a mode"),
+                            Tone::Warning,
+                        );
                     }
                 }
             }
@@ -8031,6 +8078,12 @@ impl App {
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
                 }
+                PickerKind::Orch => {
+                    // prefill the standalone command; its arguments complete as usual
+                    let lead = format!("/{} ", item.id);
+                    self.input = lead.chars().collect();
+                    self.cursor = self.input.len();
+                }
                 PickerKind::Session => {
                     self.push(tr!("↻ 恢复会话 {} …" | "↻ resuming session {} …", item.id), Tone::Muted);
                     self.switch_session(Some(item.id));
@@ -9546,6 +9599,36 @@ impl App {
             },
         );
         self.picker = Some(Picker::new(PickerKind::QuickReply, items));
+    }
+
+    /// /orch: the collaboration family as a picker; picking one prefills its standalone
+    /// command (arguments then complete exactly as for that command).
+    fn open_orch_picker(&mut self, partial: &str) {
+        let rows: [(&str, &str, &str); 5] = [
+            ("share", t("分享进展摘要", "share a brief"), t("/share <会话> · 模型写摘要递给对方，自己继续", "/share <session> · a model-written brief; you keep working")),
+            ("share --full", t("分享完整记录", "share full transcript"), t("/share --full <会话> · 整段对话复制过去，不含工具输出", "/share --full <session> · the whole conversation, tool output left out")),
+            ("send", t("一句话通知", "send a note"), t("/send <会话> <消息> · 轻量协调，不打断对方回合", "/send <session> <text> · light coordination, never interrupts")),
+            ("takeover", t("拉取对方进展", "take over"), t("/takeover <会话> · 把对方的摘要并入自己", "/takeover <session> · pull that session's brief into this one")),
+            ("fork", t("复制到新会话", "fork"), t("/fork [名字] · 完整复制到新会话，原会话不变", "/fork [name] · copy into a new session; the original stays")),
+        ];
+        let items: Vec<PickItem> = rows
+            .into_iter()
+            .map(|(id, label, note)| PickItem {
+                group: String::new(),
+                id: id.into(),
+                label: label.into(),
+                note: note.into(),
+                warn: false,
+                current: false,
+            })
+            .collect();
+        let mut picker = Picker::new(PickerKind::Orch, items);
+        if !partial.is_empty() {
+            if let Some(i) = picker.items.iter().position(|it| it.id.starts_with(partial)) {
+                picker.sel = i;
+            }
+        }
+        self.picker = Some(picker);
     }
 
     fn open_mode_picker(&mut self) {
@@ -13617,6 +13700,7 @@ impl App {
                 PickerKind::HandoffTarget => t("分享给哪个会话 · 当前会话的摘要会并入它", "Share to which session · this session's brief is merged into it"),
                 PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
                 PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
+                PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
                 PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
                 PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
                 PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
@@ -16616,6 +16700,56 @@ mod tests {
                 .iter()
                 .any(|l| l.text.contains("另一个窗口") && l.text.contains("4242"))
         );
+    }
+
+    #[test]
+    fn orch_dispatches_to_the_standalone_commands_and_bare_picks_a_mode() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/orch share abc123 note here", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["note"].as_str()), (Some("handoff"), Some("abc123"), Some("note here")));
+        app.run_slash("/orch share --full abc123", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some(true)));
+        app.run_slash("/orch send abc123 hello there", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("send"), Some("hello there")));
+        app.run_slash("/orch takeover abc123", &mut serve);
+        assert_eq!(serde_json::from_str::<Value>(&serve.sent[3]).unwrap()["cmd"], "takeover");
+        app.run_slash("/orch fork exp", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[4]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("fork"), Some("exp")));
+        let before = serve.sent.len();
+        app.run_slash("/orch bogus", &mut serve);
+        assert_eq!(serve.sent.len(), before, "unknown sub sends nothing");
+        assert!(app.lines.iter().any(|l| l.text.contains("用法：/orch")));
+        // waiting rules follow the subcommand
+        assert!(waits_for_turn("/orch", "share x"));
+        assert!(!waits_for_turn("/orch", "share --full x"));
+        assert!(!waits_for_turn("/orch", "send x y"));
+        assert!(!waits_for_turn("/orch", ""));
+
+        // bare /orch: the family picker; picking prefills the standalone command
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/orch", &mut serve);
+        assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::Orch);
+        app.picker.as_mut().unwrap().sel = 1; // share --full
+        app.accept_picker(&mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/share --full ");
+        assert_eq!(app.cursor, app.input.len());
+        assert!(serve.sent.is_empty(), "prefill only, nothing sent");
+
+        // /orch + a partial subcommand + Tab: the picker opens on that mode
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.input = "/orch se".chars().collect();
+        app.cursor = app.input.len();
+        app.key(KeyCode::Tab.into(), &mut serve);
+        let p = app.picker.as_ref().expect("picker");
+        assert_eq!(p.kind, PickerKind::Orch);
+        assert_eq!(p.items[p.sel].id, "send");
     }
 
     #[test]

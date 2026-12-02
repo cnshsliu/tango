@@ -169,7 +169,10 @@ have so far into that session". The brief is a summary, not the full transcript.
 conversation itself, use `/share --full <session>`: it copies every user and assistant message
 (tool calls as one line each, tool output left out) without asking the model, so it is instant and
 works while a turn runs. Over ~40k tokens the oldest turns are dropped first. `/share` was called
-`/handoff` before; the old name still works but is no longer offered. A handed-off brief is picked up by the target
+`/handoff` before; the old name still works but is no longer offered. `/orch` is a single entry point
+for the whole family: bare `/orch` (or `/orch` + Tab) lists the modes and prefills the one you pick,
+and `/orch share …` / `/orch send …` / `/orch takeover …` / `/orch fork …` behave exactly like the
+standalone commands. A handed-off brief is picked up by the target
 on its own: if that session is open and idle it merges within ~2s (no message needs to be sent
 there); a running turn finishes first, and a closed session merges it when reopened. Like mail,
 receiving never starts a turn by itself.
@@ -532,6 +535,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/share list` | Show queued briefs with their queue ids. Briefs not merged within 7 days expire |
 | `/share cancel <queue id>` | Withdraw a queued brief or transcript |
 | `/handoff` | Old name of `/share`; still works, no longer offered |
+| `/orch [share\|send\|takeover\|fork] …` | One entry point for the collaboration family. Bare `/orch` (or `/orch` + Tab) opens a picker of the modes and prefills the chosen command; `/orch <sub> …` is exactly `/<sub> …` with the same arguments. The standalone commands all stay |
 | `/takeover [session] [note]` | Pull a brief of another session's work into this one. *Waits for the turn* |
 | `/export [md\|html]` | Write the full transcript to `~/.tango/exports/` |
 | `/transcript` | View the raw transcript, including abandoned futures |

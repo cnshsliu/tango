@@ -261,7 +261,7 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
-`/redo`, `/fork`, `/share`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
+`/redo`, `/fork`, `/share`, `/orch`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
 `/help`, `/exit`. `/model <id> [effort] [--session]` switches model (a trailing effort level — `low`,
 `high`, `max`, `off`, … — is applied with it; without one the model's default is used) and saves the
 choice as the default for new sessions; `--session` (or `-s`) switches this session only, leaving the
@@ -676,6 +676,9 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
   where you are: the current session is not ended, cleared or switched, so you keep working in it
   after the brief is sent (it is a copy of the state, not a transfer of the task). The old name
   `/handoff` still works (the serve command is still `handoff`; `share` is accepted as an alias).
+  `/orch` is one entry point for the family: bare `/orch` (or `/orch` + Tab) opens a picker of the
+  collaboration modes and prefills the chosen command; `/orch <share|send|takeover|fork> …` is exactly
+  the standalone command with the same arguments. It is a menu/alias layer, not automation.
   `/share --full [session] [note]` sends the conversation itself instead of a brief: no model
   call, so it goes out at once, mid-turn too. User and assistant text are copied in full, each
   tool call becomes one line (`→ bash: npm test`), tool output and thinking are left out, images
