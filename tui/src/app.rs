@@ -2468,6 +2468,8 @@ pub struct App {
     paste_preview_area: Rect,
     /// the ?todos fold line (… N more in /todo): a click on it opens /todo
     todos_fold_area: Rect,
+    /// mouse resting on the fold line: it lights up like the other clickable rows
+    todos_fold_hover: bool,
     picker_area: Rect,
     /// visible picker window rows → item index (None = group header row)
     picker_rows: Vec<Option<usize>>,
@@ -2758,6 +2760,7 @@ impl App {
             paste_hover: None,
             paste_preview_area: Rect::default(),
             todos_fold_area: Rect::default(),
+            todos_fold_hover: false,
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
             popup_area: Rect::default(),
@@ -8014,6 +8017,8 @@ impl App {
                             } else {
                                 None
                             };
+                            self.todos_fold_hover =
+                                self.chat_area.contains(pos) && self.todos_fold_area.contains(pos);
                         }
                         MouseEventKind::ScrollUp => {
                             self.sel_send = None; // the text under it scrolled away
@@ -12876,8 +12881,9 @@ impl App {
             let Some(row) = self.chat_rows.get(g) else {
                 continue;
             };
-            // the ?todos fold line is a button: clicking it opens /todo
-            if row.text.contains("项已入待办") || row.text.contains("more in /todo") {
+            // the ?todos fold line is a button: clicking it opens /todo, hover lights it
+            let is_fold = row.text.contains("项已入待办") || row.text.contains("more in /todo");
+            if is_fold {
                 self.todos_fold_area = Rect {
                     x: chat_a.x,
                     y: chat_a.y + (g - offset) as u16,
@@ -12904,7 +12910,11 @@ impl App {
                 continue;
             }
             let tone = tones.get(row.line).copied().unwrap_or(Tone::Text);
-            let style = self.theme.style(tone);
+            let style = if is_fold && self.todos_fold_hover {
+                self.theme.style(Tone::Selected)
+            } else {
+                self.theme.style(tone)
+            };
             let chars: Vec<char> = row.text.chars().collect();
             let (s_from, s_to) = match sel {
                 Some((ra, ca, rb, cb)) if ra <= g && g <= rb => {
@@ -19676,6 +19686,17 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let r = app.todos_fold_area;
         assert!(r.width > 0, "the fold line is hit-testable");
+        // hover lights the fold row like the other clickable rows
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, r.x + 2, r.y);
+        assert!(app.todos_fold_hover);
+        t.draw(|f| app.draw(f)).unwrap();
+        let cell = &t.backend().buffer()[(r.x + 2, r.y)];
+        assert!(cell.style().add_modifier.contains(Modifier::BOLD), "hover tone on the fold row");
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, r.x + 2, r.y + 1);
+        assert!(!app.todos_fold_hover, "moving off clears the hover");
+        t.draw(|f| app.draw(f)).unwrap();
+        let cell = &t.backend().buffer()[(r.x + 2, r.y)];
+        assert!(!cell.style().add_modifier.contains(Modifier::BOLD), "hover tone gone off the row");
         let (x, y) = (r.x + 2, r.y);
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), x, y);
         assert!(app.todo_dialog, "clicking the fold line opens /todo");
