@@ -37,7 +37,7 @@ import { allSubAgents } from './core/tools/task.js';
 import { cancelHandoff, drainHandoffs, fullTranscript, listHandoffs, purgeExpiredHandoffs, queueHandoff } from './core/handoff.js';
 import { estTokens, itemAgeDays, loadUsage, markSeen, markUsed, type HygieneItem } from './core/hygiene.js';
 import { drainMail, sendMail } from './core/mail.js';
-import { cleanStaleLocks, holdSessionLock, sessionHolder } from './core/session-lock.js';
+import { cleanStaleLocks, holdSessionLock, liveSessionLocks, sessionHolder } from './core/session-lock.js';
 import { stillHolds } from './core/liveness.js';
 import { costUsd, displayPlatform, groupModels } from './core/models/registry.js';
 import { BlockedError, retryText } from './core/models/util.js';
@@ -1953,7 +1953,13 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       }
       case 'sessions': {
         // task sub-agent sessions stay out of the picker (/resume <id> still opens them)
-        const list = (await SessionStore.list(sessionsDir())).filter((x) => !x.parent);
+        let list = (await SessionStore.list(sessionsDir())).filter((x) => !x.parent);
+        // /share, /send, /takeover pick among LIVE windows (the id each shows), not history
+        if (cmd.live === true) {
+          // liveSessionLocks includes this window; sessionHolder would exclude self
+          const live = new Set((await liveSessionLocks()).map((l) => l.sessionId));
+          list = list.filter((s) => live.has(s.id));
+        }
         reply(cmd, true, {
           sessions: list.slice(0, 40).map((s) => ({
             id: s.id,

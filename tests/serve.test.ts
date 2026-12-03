@@ -2968,6 +2968,46 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
   }
 });
 
+test('sessions live:true lists only open windows, so /share targets a running tango', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000 }
+  ]));
+  const say = (text: string) => () =>
+    SSE({ choices: [{ delta: { content: text } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  mock.setScript(say('ok'));
+  const result = (s: any, id: number, what: string) => s.until((f: any) => f.type === 'result' && f.id === id, what);
+  const a = await startServe(home, work, port);
+  let b: Awaited<ReturnType<typeof startServe>> | undefined;
+  try {
+    const aId = (await a.until((f: any) => f.type === 'hello', 'hello a')).sessionId as string;
+    a.send({ id: 0, cmd: 'prompt', text: 'keep a on disk' });
+    await result(a, 0, 'a turn');
+    const aExited = new Promise((r) => a.child.once('exit', r));
+    a.child.kill();
+    await aExited;
+    b = await startServe(home, work, port);
+    const bId = (await b.until((f: any) => f.type === 'hello', 'hello b')).sessionId as string;
+    b.send({ id: 0, cmd: 'prompt', text: 'keep b listed' });
+    await result(b, 0, 'b turn');
+    b.send({ id: 1, cmd: 'sessions', live: true });
+    const live = (await result(b, 1, 'live sessions')).data.sessions.map((s: any) => s.id);
+    assert.deepEqual(live, [bId], 'the closed window is not a share target');
+    b.send({ id: 2, cmd: 'sessions' });
+    const all = (await result(b, 2, 'all sessions')).data.sessions.map((s: any) => s.id);
+    assert.ok(all.includes(aId) && all.includes(bId), 'resume still sees history');
+  } finally {
+    a.child.kill();
+    b?.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('hygiene: idle skills/MCP are flagged with their cost, closable reversibly, and snoozeable', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

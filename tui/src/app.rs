@@ -6076,8 +6076,9 @@ impl App {
                     _ => false,
                 };
                 if rest.is_empty() {
-                    // pick the target first; the message is typed after the id
-                    let id = serve.command("sessions", vec![]);
+                    // pick the target first; the message is typed after the id.
+                    // only live windows: a closed session would just queue the mail
+                    let id = serve.command("sessions", vec![("live", Value::Bool(true))]);
                     self.pending.push((id, Pending::Sessions));
                     self.session_pick = Some(PickerKind::SendTarget);
                 } else {
@@ -6178,8 +6179,8 @@ impl App {
                         self.pending.push((id, Pending::HandoffCancel));
                     }
                 } else if rest.is_empty() {
-                    // no id: list sessions, the picker sends the command
-                    let id = serve.command("sessions", vec![]);
+                    // no id: list the LIVE windows (the ids they display), not resumable history
+                    let id = serve.command("sessions", vec![("live", Value::Bool(true))]);
                     self.pending.push((id, Pending::Sessions));
                     self.session_pick = Some(purpose);
                 } else {
@@ -10660,7 +10661,8 @@ impl App {
                                             // tasks and role prompts read as half sentences, and
                                             // repeats are indistinguishable. Show a short id plus
                                             // what kind of session it is on the meta line instead.
-                                            let id8: String = id.chars().take(8).collect();
+                                            // the same short id the target window shows in its status bar
+                                            let id8: String = short_session(&id).to_string();
                                             let (scheduled, cleaned) = match topic.strip_prefix("[scheduled task \"") {
                                                 Some(rest) => match rest.split_once("\"]") {
                                                     Some((task, tail)) => (Some(task.to_string()), tail.trim_start().to_string()),
@@ -10712,7 +10714,7 @@ impl App {
                                     items.into_iter().filter(|i| !i.current).collect()
                                 };
                                 if items.is_empty() {
-                                    self.push(t("没有其他会话", "no other sessions"), Tone::Muted);
+                                    self.push(t("没有其他正在运行的会话 · /resume 可看历史会话", "no other live session · /resume lists history"), Tone::Muted);
                                 } else {
                                     let mut picker = Picker::new(kind, items);
                                     picker.cwd = self
@@ -17512,6 +17514,21 @@ mod tests {
     }
 
     #[test]
+    fn share_and_send_pick_live_windows_while_resume_lists_history() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/share", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["live"].as_bool()), (Some("sessions"), Some(true)));
+        app.run_slash("/send", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(sent["live"], true);
+        app.run_slash("/resume", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
+        assert!(sent.get("live").is_none(), "resume keeps the full history");
+    }
+
+    #[test]
     fn session_rows_carry_id_and_kind_so_repeats_are_tellable_apart() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -17519,14 +17536,14 @@ mod tests {
         let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
-                {"id": "abcd1234-aaaa", "createdAt": "2026-12-02T09:00", "ago": "1 分钟前", "messages": 6,
+                {"id": "427f7386-2f24-4923-93f7-0ad2040a8182", "createdAt": "2026-12-02T09:00", "ago": "1 分钟前", "messages": 6,
                  "cwd": "/Users/lucas/tango", "name": "", "topic": "[scheduled task \"晨间摘要\"] 总结 ~/tango 仓库昨日改动，三行以内", "current": false, "branch": "main"}
             ]}}),
             &mut serve,
         );
         let p = app.picker.as_ref().expect("picker");
         assert_eq!(p.items[0].label, "总结 ~/tango 仓库昨日改动，三行以内", "the task prefix is not part of the title");
-        assert!(p.items[0].note.contains("abcd1234"), "short id tells repeats apart: {}", p.items[0].note);
+        assert!(p.items[0].note.contains("0ad2040a8182"), "the id matches the target window's status bar: {}", p.items[0].note);
         assert!(p.items[0].note.contains("定时 晨间摘要"), "kind names the scheduled task: {}", p.items[0].note);
     }
 
