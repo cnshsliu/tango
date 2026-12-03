@@ -10656,31 +10656,41 @@ impl App {
                                                     ago.to_string()
                                                 }
                                             };
-                                            let label = if topic.is_empty() {
-                                                format!(
-                                                    "{} · {} msgs · {}",
-                                                    s["id"]
-                                                        .as_str()
-                                                        .unwrap_or("")
-                                                        .chars()
-                                                        .take(8)
-                                                        .collect::<String>(),
-                                                    s["messages"].as_u64().unwrap_or(0),
-                                                    date
-                                                )
+                                            // the raw first prompt is a poor identity: scheduled
+                                            // tasks and role prompts read as half sentences, and
+                                            // repeats are indistinguishable. Show a short id plus
+                                            // what kind of session it is on the meta line instead.
+                                            let id8: String = id.chars().take(8).collect();
+                                            let (scheduled, cleaned) = match topic.strip_prefix("[scheduled task \"") {
+                                                Some(rest) => match rest.split_once("\"]") {
+                                                    Some((task, tail)) => (Some(task.to_string()), tail.trim_start().to_string()),
+                                                    None => (None, topic.to_string()),
+                                                },
+                                                None => (None, topic.to_string()),
+                                            };
+                                            let kind = match &scheduled {
+                                                Some(task) => tr!("定时 {task}" | "task {task}"),
+                                                None => t("会话", "chat").to_string(),
+                                            };
+                                            let name = s["name"].as_str().unwrap_or("");
+                                            let label = if !name.is_empty() {
+                                                name.to_string()
+                                            } else if cleaned.is_empty() {
+                                                id8.clone()
                                             } else {
-                                                topic.to_string()
+                                                let mut c: String = cleaned.chars().take(48).collect();
+                                                if cleaned.chars().count() > 48 {
+                                                    c.push('…');
+                                                }
+                                                c
                                             };
                                             let cwd = s["cwd"].as_str().unwrap_or("");
                                             let cwd_base = cwd.rsplit('/').next().unwrap_or(cwd);
-                                            let name = s["name"].as_str().unwrap_or("");
                                             Some(PickItem {
                                                 group: String::new(),
                                                 note: tr!(
-                                                    "{} · {} 条 · {}" | "{} · {} items · {}",
-                                                    if name.is_empty() { cwd_base } else { name },
-                                                    s["messages"].as_u64().unwrap_or(0),
-                                                    date
+                                                    "{id8} · {kind} · {cwd_base} · {} 条 · {date}" | "{id8} · {kind} · {cwd_base} · {} msgs · {date}",
+                                                    s["messages"].as_u64().unwrap_or(0)
                                                 ),
                                                 warn: false,
                                                 current: s["current"].as_bool().unwrap_or(false),
@@ -17499,6 +17509,25 @@ mod tests {
             "two-line layout: title and meta on separate rows"
         );
         assert!(meta_y > topic_y, "meta below the title");
+    }
+
+    #[test]
+    fn session_rows_carry_id_and_kind_so_repeats_are_tellable_apart() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/resume", &mut serve);
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
+                {"id": "abcd1234-aaaa", "createdAt": "2026-12-02T09:00", "ago": "1 分钟前", "messages": 6,
+                 "cwd": "/Users/lucas/tango", "name": "", "topic": "[scheduled task \"晨间摘要\"] 总结 ~/tango 仓库昨日改动，三行以内", "current": false, "branch": "main"}
+            ]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().expect("picker");
+        assert_eq!(p.items[0].label, "总结 ~/tango 仓库昨日改动，三行以内", "the task prefix is not part of the title");
+        assert!(p.items[0].note.contains("abcd1234"), "short id tells repeats apart: {}", p.items[0].note);
+        assert!(p.items[0].note.contains("定时 晨间摘要"), "kind names the scheduled task: {}", p.items[0].note);
     }
 
     #[test]

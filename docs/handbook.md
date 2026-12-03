@@ -567,7 +567,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | Command | What it does |
 | --- | --- |
 | `/new` | Start a new session with the same model and permission mode |
-| `/resume` (`/sessions`) | Open the session picker and switch to the one you pick; `/resume <id or prefix>` switches directly (Tab completes the id; the id's last `-` part, e.g. `0ad2040a8182`, works too). An id that matches no session, or a prefix that matches several, prints an error and keeps the current session |
+| `/resume` (`/sessions`) | Open the session picker and switch to the one you pick; `/resume <id or prefix>` switches directly (Tab completes the id; the id's last `-` part, e.g. `0ad2040a8182`, works too). An id that matches no session, or a prefix that matches several, prints an error and keeps the current session. Each row is two lines: the title is the session's name, else its first prompt (a scheduled task's `[scheduled task "…"]` prefix is lifted out of the title); the meta line is `short-id · kind · directory · N msgs · relative time`, where kind is `定时 <task>` for scheduled runs and `会话`/`chat` otherwise — the id and kind tell repeated topics apart |
 | `/back` | Return to the session you were in before the last switch (`/resume`, a picker pick, `/new`, `/fork`, or a step of `/forward`), like a browser's back button. After `/resume`-ing into a subagent's session, `/back` takes you to the parent. The welcome line names the way back (`← /back 返回会话 …`) |
 | `/forward` | Undo a `/back`. A new switch clears the forward history, as in a browser. The history lasts until the TUI quits or `/restart`s |
 | `/rename [name]` (`/name`) | Show or set the session name. In the picker, Ctrl+R renames any session |
