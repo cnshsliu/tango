@@ -517,6 +517,44 @@ Until you say yes they stay off; everything else in the file applies right away.
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
 
+## Terminal fonts and fallback
+
+Tango is a terminal UI: it writes characters and colours, and **the terminal's font draws every
+glyph**. Tango cannot select a font of its own — no escape sequence lets an app override the
+terminal's font family. What it can do is choose codepoints that common fonts cover, and degrade
+when they are missing.
+
+What Tango draws, and where each family usually comes from:
+
+| Family | Examples | Usually provided by |
+|---|---|---|
+| Box drawing & rules | `─ │ ╭ ╮  ┐ └ ┘` (the input rule, panels, tables) | any decent monospace font |
+| Pointers & arrows | `▸ ❯ ↑ ↓  ⇢ →` (pickers, handoff/mail notices) | monospace font or its symbol fallback |
+| Status emoji | `📋 ⚡ ⚙ ✉ ⏳ ✓ ✕ ● ⚠ 🤖` (to-dos, auto-run, tools, turns) | an emoji font / Nerd Font fallback |
+| Shaded blocks | the wordmark gradient and the progress band | monospace font (block elements) |
+| Misc | `… · ×` | everywhere |
+| CJK text | 中文 notes, replies, labels | a CJK monospace with correct **wide-cell** widths |
+
+Recommended setup: a monospace font you like (JetBrains Mono, Fira Code, MesloLGS NF, …) **plus**
+an emoji/symbol fallback, and for Chinese a CJK monospace whose wide cells are exactly two columns
+(Sarasa Mono SC, Noto Sans Mono CJK SC) so bubbles and tables stay aligned. A Nerd Font patch covers
+the icon families in one font if you prefer a single family.
+
+Per-terminal fallback knobs (set once in the terminal, not in Tango):
+
+- **kitty**: `font_family` plus `symbol_map` ranges pointing at an emoji/Nerd font.
+- **WezTerm**: `font_with_fallback` listing the monospace then an emoji/CJK font.
+- **Ghostty**: `font-family` plus `font-codepoint-map` for the icon ranges.
+- **iTerm2 / macOS Terminal**: pick a Nerd Font, or rely on the system emoji fallback.
+
+When glyphs are missing or misaligned:
+
+- `/ascii on` (saved) redraws the emoji/pictographs — including the 🤖 thinking icon — as plain
+  ASCII (`?` `+` `#` `*` `v` `x` `!`). Box drawing and arrows are **not** emoji, so they stay; if
+  those show as tofu, fix the terminal's font/fallback rather than Tango.
+- Colour degrades separately: without 24-bit colour Tango falls back to the 16-colour/mono theme.
+- The troubleshooting table's "Emoji show as boxes or misalign" row is the same `/ascii on` switch.
+
 ## Slash-command reference
 
 Arguments in `<angle brackets>` are required, `[square brackets]` optional. Commands work
