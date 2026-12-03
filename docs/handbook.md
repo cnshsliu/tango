@@ -696,6 +696,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/focus` | Hide successful tool calls and thinking. Errors stay visible |
 | `/density [0\|1\|2]` | Tool detail level: compact, default (one line per call, failures too), full (every call's output previewed inline) |
 | `/timestamps` | Toggle `[HH:MM]` timestamps |
+| `/bubble-fill [on\|off]` | Tint the user bubble's background (config `bubbleFill`). Default off: the bubble is a rounded border only, no fill; bare toggles |
 | `/bubble [on\|off]` | User messages as right-aligned bubbles (on) or full-width (off) |
 | `/statusline [tpl\|off]` | Custom status bar, e.g. `/statusline '{model} {pct} {cost}'` |
 | `/language [zh\|en\|auto]` | The language of Tango's own text — menus, pickers, hints, notices, the words of the work text above the input — in Chinese or English; the model's answers, tool output and command names are never translated. Bare: a picker (自动 · 中文 · English). With an argument it switches at once and saves it to config.json, so the next start keeps it; what is already on screen stays as it was. `auto` (the default) reads `LC_ALL`, `LC_MESSAGES`, `LANG` in that order: a `zh` locale is Chinese, anything else English — a shell with `LANG=en_US.UTF-8` gets English until you say `/language zh`. `tango --language zh` covers one run without saving |

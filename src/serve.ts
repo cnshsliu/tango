@@ -534,6 +534,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     language: config.language ?? 'auto', // the interface language setting (--language may override it for this run)
     mouse: config.mouse ?? true,
     bubble: config.bubble ?? true,
+    bubbleFill: config.bubbleFill ?? false,
     animations: config.animations ?? true,
     ascii: config.ascii ?? false,
     clipboard: config.clipboard ?? 'auto',
@@ -2040,6 +2041,13 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         reply(cmd, true, { language });
         return;
       }
+      case 'set_bubble_fill': {
+        if (typeof cmd.fill !== 'boolean')
+          return reply(cmd, false, undefined, `bad bubbleFill value "${cmd.fill}" (true|false)`);
+        await saveConfig({ ...(await loadConfig()), bubbleFill: cmd.fill });
+        reply(cmd, true, { fill: cmd.fill });
+        return;
+      }
       case 'set_bubble': {
         if (typeof cmd.bubble !== 'boolean')
           return reply(cmd, false, undefined, `bad bubble value "${cmd.bubble}" (true|false)`);
@@ -2495,7 +2503,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     'models', 'set_model', 'agents_show', 'agents_set',
     // settings: all plain config writes
     'set_language', 'set_theme', 'set_mouse', 'set_bubble', 'set_animations', 'set_ascii', 'set_clipboard',
-    'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask', 'autorun',
+    'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask', 'autorun', 'set_bubble_fill',
     // config and trust
     'config_show', 'trust_status', 'set_trust', 'permissions_list', 'permissions_add', 'permissions_remove', 'import',
     // directories

@@ -852,7 +852,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 
 | group | commands |
 | --- | --- |
-| settings | `set_language` (`language`: `auto`, `zh` or `en`, also a locale such as `zh-CN`; saved to config.json; → `language`), `set_effort` (`level`: one the current model takes, or `off`; → `effort`, `efforts`; one it does not take is an error naming those it does), `set_plan` (`on`; → `plan`, `model`, `contextWindow`, `warning` when `roles.plan` is unknown), `set_autocompact` (`value`, 0 = off), `set_statusline` (`template`, null clears), `set_bubble` (`bubble`), `set_animations` (`animations`), `set_ascii` (`ascii`), `set_clipboard` (`clipboard`: auto, osc52 or native) |
+| settings | `set_language` (`language`: `auto`, `zh` or `en`, also a locale such as `zh-CN`; saved to config.json; → `language`), `set_effort` (`level`: one the current model takes, or `off`; → `effort`, `efforts`; one it does not take is an error naming those it does), `set_plan` (`on`; → `plan`, `model`, `contextWindow`, `warning` when `roles.plan` is unknown), `set_autocompact` (`value`, 0 = off), `set_statusline` (`template`, null clears), `set_bubble_fill` (`fill`: tint the user bubble's background; default false = rounded border only), `set_bubble` (`bubble`), `set_animations` (`animations`), `set_ascii` (`ascii`), `set_clipboard` (`clipboard`: auto, osc52 or native) |
 | config and trust | `config_show` (→ merged `config`, `sources`, `line`), `trust_status` (→ `root`, `trusted`, `gated`, `line`), `set_trust` (`trusted` → `reload`: restart serve to apply) |
 | permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | version | `version` (→ `version`, `protocol`, `commit` + `dirty` for a git checkout else null, `node`, `platform`, `root`, `model`) |
@@ -1355,6 +1355,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `animations` | busy-rule, thinking and splash motion (default `true`) | `/animations` |
 | `clipboard` | copy path: `auto` (OSC 52 over SSH, else native command, then OSC 52), `osc52` or `native` (default `auto`) | `/clipboard` |
 | `ascii` | draw emoji (❓ ➕ ≡ ▣ 📂 💡 …) and the thinking robot as ASCII (`?` `+` `#` `@` `>` `*`) for terminals without an emoji font (default `false`) | `/ascii` |
+| `bubbleFill` | tint the user bubble's background; missing/false (default) = rounded border only | `/bubble-fill [on\|off]` |
 | `bubble` | user messages as right-aligned bubbles (default `true`) or full width | `/bubble` |
 | `editor` | `default` or `vim` input editing | `/vim` |
 | `keys` | remap TUI actions, e.g. `{ "expandTools": "ctrl+u" }` (see "TUI") | edit |

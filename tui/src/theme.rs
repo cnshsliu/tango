@@ -50,7 +50,11 @@ impl Theme {
     /// The user-message bubble: the line's own fg over a contrasty bg + bold, so
     /// it never blends into the agent's text. Wrapped rows all carry it, forming
     /// one rectangle hugging the right margin.
-    pub fn user_bubble(self, base: Style) -> Style {
+    pub fn user_bubble(self, base: Style, fill: bool) -> Style {
+        // default: border only, no tinted background (config bubbleFill)
+        if !fill {
+            return base;
+        }
         if self.light {
             base.bg(Color::Rgb(205, 222, 240))
                 .add_modifier(Modifier::BOLD)

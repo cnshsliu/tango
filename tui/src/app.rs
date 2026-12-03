@@ -548,6 +548,7 @@ enum Pending {
     HandoffList,
     HandoffCancel,
     Autorun,
+    BubbleFill,
     Takeover,
     Branch,
     Tree,
@@ -1253,6 +1254,7 @@ const SLASH: &[(&str, &str, &str)] = &[
         "查看排队中的摘要/记录 / 撤回一条（未并入的 7 天后过期丢弃）",
         "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
+    ("/bubble-fill [on|off]", "用户气泡底色开关（缺省 off：只留圆角边框）", "User-bubble background fill (default off: rounded border only)"),
     ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
     (
         "/autorun [auto|ask|off]",
@@ -2671,6 +2673,8 @@ pub struct App {
     /// user-message style: true = right-positioned bubble (default),
     /// false = Claude Code style (same theme, left, full-width bg) — /bubble
     user_bubble: bool,
+    /// tint the user bubble's background (config bubbleFill); default false = rounded border only
+    bubble_fill: bool,
     /// motion on (default): rule sweep, thinking wave, gear, splash
     /// twinkle. Off keeps the same text with static colors — /animations
     pub animations: bool,
@@ -2870,6 +2874,7 @@ impl App {
             hint_buttons: Vec::new(),
             modal_rect: None,
             user_bubble: true,
+            bubble_fill: false,
             animations: true,
             ascii: false,
             perm_scroll: 0,
@@ -6940,6 +6945,15 @@ impl App {
                 self.pending.push((id, Pending::Mouse));
                 self.mouse_capture = Some(enabled);
             }
+            "/bubble-fill" => {
+                let want = match rest.trim() {
+                    "on" | "true" => true,
+                    "off" | "false" => false,
+                    _ => !self.bubble_fill,
+                };
+                let id = serve.command("set_bubble_fill", vec![("fill", Value::Bool(want))]);
+                self.pending.push((id, Pending::BubbleFill));
+            }
             "/bubble" => {
                 let enabled = match rest {
                     "" => !self.user_bubble,
@@ -10085,6 +10099,7 @@ impl App {
                 self.serve_branch = v["branch"].as_str().unwrap_or("").to_string();
                 self.session_name = v["sessionName"].as_str().unwrap_or("").to_string();
                 self.user_bubble = v["bubble"].as_bool().unwrap_or(true);
+                self.bubble_fill = v["bubbleFill"].as_bool().unwrap_or(false);
                 self.animations = v["animations"].as_bool().unwrap_or(true);
                 self.ascii = v["ascii"].as_bool().unwrap_or(false);
                 crate::clipboard::set_mode(
@@ -10909,6 +10924,17 @@ impl App {
                             self.push(
                                 tr!("  撤回：/share cancel {q} · 查看：/share list" | "  Withdraw: /share cancel {q} · list: /share list"),
                                 Tone::Muted,
+                            );
+                        }
+                        (Pending::BubbleFill, true) => {
+                            self.bubble_fill = d["fill"].as_bool().unwrap_or(false);
+                            self.push(
+                                if self.bubble_fill {
+                                    t("用户气泡：圆角边框 + 底色", "User bubble: rounded border + tinted background")
+                                } else {
+                                    t("用户气泡：只留圆角边框，无底色", "User bubble: rounded border only, no background")
+                                },
+                                Tone::Success,
                             );
                         }
                         (Pending::Autorun, true) => {
@@ -13019,7 +13045,7 @@ impl App {
                 );
                 shown.push(Line::from(vec![
                     Span::raw(" ".repeat(row.x as usize)),
-                    Span::styled(frame, self.theme.user_bubble(style)),
+                    Span::styled(frame, if self.bubble_fill { self.theme.user_bubble(style, true) } else { self.theme.style(Tone::Muted) }),
                 ]));
                 continue;
             }
@@ -13041,7 +13067,7 @@ impl App {
                 pad.push(Span::raw(" "));
             }
             let base = if row.user {
-                self.theme.user_bubble(style)
+                self.theme.user_bubble(style, self.bubble_fill)
             } else {
                 style
             };
@@ -23592,6 +23618,41 @@ mod tests {
             "off-path click opens nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_bubble_default_is_border_only_and_fill_is_opt_in() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        app.push_user("你好世界");
+        t.draw(|f| app.draw(f)).unwrap();
+        let find_side = |t: &Terminal<TestBackend>| -> (u16, u16) {
+            let b = t.backend().buffer();
+            for y in 0..20 {
+                for x in 0..60 {
+                    if b[(x, y)].symbol() == "│" {
+                        return (x, y);
+                    }
+                }
+            }
+            panic!("no bubble side border");
+        };
+        let (x, y) = find_side(&t);
+        assert!(
+            matches!(t.backend().buffer()[(x + 1, y)].style().bg, None | Some(ratatui::style::Color::Reset)),
+            "default: no background fill"
+        );
+        app.bubble_fill = true;
+        t.draw(|f| app.draw(f)).unwrap();
+        let (x, y) = find_side(&t);
+        assert_eq!(
+            t.backend().buffer()[(x + 1, y)].style().bg,
+            app.theme.user_bubble(Style::default(), true).bg,
+            "bubbleFill on: tinted background"
+        );
+        let _ = serve;
     }
 
     #[test]

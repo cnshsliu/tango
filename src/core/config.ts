@@ -44,6 +44,8 @@ export interface Config {
   clipboard?: 'auto' | 'osc52' | 'native';
   /** User-message style: true = right-positioned bubble (default), false = full-width left. */
   bubble?: boolean;
+  /** Tint the user bubble's background; missing/false = rounded border only (default). */
+  bubbleFill?: boolean;
   /** Input editing mode; missing/unknown values use the default Emacs-like editing */
   editor?: 'default' | 'vim';
   /** false: never fetch or apply the remote presets file — built-ins and ~/.tango/models.json only */
