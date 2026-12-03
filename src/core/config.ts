@@ -46,6 +46,12 @@ export interface Config {
   bubble?: boolean;
   /** Tint the user bubble's background; missing/false = rounded border only (default). */
   bubbleFill?: boolean;
+  /** Context hygiene: days without use before a skill/MCP is flagged (default 14). */
+  hygieneDays?: number;
+  /** Context hygiene: stop the idle reminder (the /hygiene list still works). */
+  hygieneSnooze?: boolean;
+  /** Skills kept out of the system prompt by /hygiene (reversible). */
+  disabledSkills?: string[];
   /** Input editing mode; missing/unknown values use the default Emacs-like editing */
   editor?: 'default' | 'vim';
   /** false: never fetch or apply the remote presets file — built-ins and ~/.tango/models.json only */

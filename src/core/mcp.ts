@@ -12,6 +12,8 @@ import { childEnv } from './env-file.js';
 
 /** stdio: `command` (+ args, env). Remote: `url` (+ headers, transport http | sse | auto). */
 export interface McpServerSpec {
+  /** false keeps the server (and its tool definitions) out of every request; /hygiene sets it */
+  enabled?: boolean;
   command?: string;
   args?: string[];
   env?: Record<string, string>;
@@ -266,7 +268,7 @@ export class McpServer {
 export async function connectServers(servers: Record<string, McpServerSpec> | undefined): Promise<McpServer[]> {
   // in parallel: one slow remote server must not delay the others (order is kept)
   return Promise.all(
-    Object.entries(servers ?? {}).map(async ([name, spec]) => {
+    Object.entries(servers ?? {}).filter(([, spec]) => spec.enabled !== false).map(async ([name, spec]) => {
       const s = new McpServer(name, spec);
       try {
         await s.start();

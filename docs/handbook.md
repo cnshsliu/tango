@@ -696,6 +696,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/focus` | Hide successful tool calls and thinking. Errors stay visible |
 | `/density [0\|1\|2]` | Tool detail level: compact, default (one line per call, failures too), full (every call's output previewed inline) |
 | `/timestamps` | Toggle `[HH:MM]` timestamps |
+| `/hygiene` | Context hygiene: lists skills/MCP unused ≥ `hygieneDays` (default 14) with their estimated token cost; pick a row to close it (or reopen a closed one), 一键关闭全部闲置 closes all idle items reversibly, 不再提醒 snoozes the idle reminder. Closing a skill drops it from the system prompt at once; an MCP server's close/reopen applies after `/restart` |
 | `/bubble-fill [on\|off]` | Tint the user bubble's background (config `bubbleFill`). Default off: the bubble is a rounded border only, no fill; bare toggles |
 | `/bubble [on\|off]` | User messages as right-aligned bubbles (on) or full-width (off) |
 | `/statusline [tpl\|off]` | Custom status bar, e.g. `/statusline '{model} {pct} {cost}'` |

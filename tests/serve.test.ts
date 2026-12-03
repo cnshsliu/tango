@@ -2968,6 +2968,68 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
   }
 });
 
+test('hygiene: idle skills/MCP are flagged with their cost, closable reversibly, and snoozeable', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000 }
+  ]));
+  const old = Date.now() - 20 * 86_400_000;
+  await mkdir(join(home, 'skills', 'oldskill'), { recursive: true });
+  await writeFile(join(home, 'skills', 'oldskill', 'SKILL.md'), '---\nname: oldskill\ndescription: an idle skill\n---\nbody\n');
+  await writeFile(join(home, 'usage.json'), JSON.stringify({ skills: {}, mcp: {}, seen: { skills: { oldskill: old }, mcp: { oldsrv: old } } }));
+  await writeFile(join(home, 'config.json'), JSON.stringify({ mcpServers: { oldsrv: { command: 'definitely-not-a-real-binary' } } }));
+  const say = (text: string) => () =>
+    SSE({ choices: [{ delta: { content: text } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  mock.setScript(say('ok'));
+  const result = (s: any, id: number, what: string) => s.until((f: any) => f.type === 'result' && f.id === id, what);
+  const a = await startServe(home, work, port);
+  let c: Awaited<ReturnType<typeof startServe>> | undefined;
+  try {
+    await a.until((f: any) => f.type === 'hello', 'hello');
+    const note = await a.until((f: any) => f.type === 'notice' && String(f.text).includes('🧹'), 'hygiene notice');
+    assert.match(note.text, /2 项/);
+    a.send({ id: 1, cmd: 'hygiene' });
+    const list = (await result(a, 1, 'hygiene list')).data;
+    assert.equal(list.items.length, 2);
+    assert.ok(list.items.every((i: any) => i.stale && i.days >= 14));
+    a.send({ id: 2, cmd: 'hygiene_set', kind: 'skill', name: 'oldskill', enabled: false });
+    await result(a, 2, 'close skill');
+    const cfg1 = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    assert.deepEqual(cfg1.disabledSkills, ['oldskill']);
+    a.send({ id: 3, cmd: 'hygiene' });
+    const l2 = (await result(a, 3, 'list after close')).data;
+    const sk = l2.items.find((i: any) => i.kind === 'skill');
+    assert.equal(sk.enabled, false);
+    assert.equal(sk.stale, false, 'a closed item is not idle-flagged');
+    a.send({ id: 4, cmd: 'hygiene_set', kind: 'skill', name: 'oldskill', enabled: true });
+    await result(a, 4, 'reopen skill');
+    const cfg2 = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    assert.deepEqual(cfg2.disabledSkills, [], 'reversible');
+    a.send({ id: 5, cmd: 'hygiene_close_all' });
+    const closed = (await result(a, 5, 'close all')).data;
+    assert.equal(closed.closed, 2);
+    const cfg3 = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    assert.equal(cfg3.mcpServers.oldsrv.enabled, false);
+    a.send({ id: 6, cmd: 'hygiene_snooze' });
+    await result(a, 6, 'snooze');
+    const aExited = new Promise((r) => a.child.once('exit', r));
+    a.child.kill();
+    await aExited;
+    c = await startServe(home, work, port);
+    await c.until((f: any) => f.type === 'hello', 'hello c');
+    assert.ok(await c.quiet(1500), 'snoozed: no reminder on the next start');
+  } finally {
+    a.child.kill();
+    c?.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('effort survives a restart: hello reports it and the level stays in force', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

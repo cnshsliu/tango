@@ -17,7 +17,7 @@ import { createRequire as nodeCreateRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
 import { cwdMissingMessage } from './core/agent.js';
-import { buildContext } from './core/context.js';
+import { buildContext, discoverSkills } from './core/context.js';
 import { reconcileTasks, startBgTask, stopTask, updateTask, type BgTask } from './core/bgtask.js';
 import { bridgeName, connectServers } from './core/mcp.js';
 import { MCP_CATALOG } from './core/mcp-catalog.js';
@@ -35,6 +35,7 @@ import { listCwds, rememberCwd } from './core/cwds.js';
 import { SessionStore, relativeTime, shortId } from './core/session.js';
 import { allSubAgents } from './core/tools/task.js';
 import { cancelHandoff, drainHandoffs, fullTranscript, listHandoffs, purgeExpiredHandoffs, queueHandoff } from './core/handoff.js';
+import { estTokens, itemAgeDays, loadUsage, markSeen, markUsed, type HygieneItem } from './core/hygiene.js';
 import { drainMail, sendMail } from './core/mail.js';
 import { cleanStaleLocks, holdSessionLock, sessionHolder } from './core/session-lock.js';
 import { stillHolds } from './core/liveness.js';
@@ -206,10 +207,12 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   else if (typeof config.autocompact === 'number') agent.compactAt = config.autocompact;
   // MCP servers: connect before hello so their tools ride the tool list
   const mcpServers = await connectServers(config.mcpServers);
+  const mcpChars: Record<string, number> = {};
   const takenBridgedNames = new Set<string>();
   for (const server of mcpServers) {
     if (!server.connected) continue;
     for (const t of await server.listTools().catch(() => [])) {
+      mcpChars[server.name] = (mcpChars[server.name] ?? 0) + t.description.length + JSON.stringify(t.inputSchema ?? {}).length;
       agent.tools.register({
         name: bridgeName(server.name, t.name, takenBridgedNames),
         description: t.description,
@@ -228,6 +231,34 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     }
   }
   process.on('exit', () => mcpServers.forEach((s) => s.stop()));
+  // context hygiene: remember first sight so "never used" has an age; mark real uses below
+  const hygieneSkills = await discoverSkills(cwd, true);
+  const hygieneDisabled = new Set(config.disabledSkills ?? []);
+  const hygieneDays = typeof config.hygieneDays === 'number' ? config.hygieneDays : 14;
+  await markSeen('skills', hygieneSkills.map((k) => k.name));
+  await markSeen('mcp', Object.keys(config.mcpServers ?? {}));
+  const hygieneItems = (): HygieneItem[] => {
+    const u = loadUsage();
+    const cfgH = config;
+    const skills: HygieneItem[] = hygieneSkills.map((k) => ({
+      kind: 'skill',
+      name: k.name,
+      enabled: !hygieneDisabled.has(k.name),
+      days: itemAgeDays(u, 'skills', k.name),
+      tokens: estTokens(k.name.length + k.description.length + k.path.length + 8),
+      stale: false
+    }));
+    const mcps: HygieneItem[] = Object.entries(cfgH.mcpServers ?? {}).map(([name, spec]) => ({
+      kind: 'mcp',
+      name,
+      enabled: spec.enabled !== false,
+      days: itemAgeDays(u, 'mcp', name),
+      tokens: estTokens(mcpChars[name] ?? 0),
+      stale: false
+    }));
+    for (const it of [...skills, ...mcps]) it.stale = it.enabled && it.days >= hygieneDays;
+    return [...skills, ...mcps];
+  };
   // a polite kill (not the UI's SIGKILL fallback) still lets SessionEnd hooks run
   process.once('SIGTERM', () => {
     void agent.end('sigterm').catch(() => {}).finally(() => process.exit(0));
@@ -451,7 +482,16 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   });
   // a running `task` sub-agent's steps: the UI shows the latest under that task's line
   agent.events.on('task_progress', (e) => out({ type: 'task_progress', ...e }));
-  agent.events.on('after_tool', ({ call, result, ms }) =>
+  agent.events.on('after_tool', ({ call, result, ms }) => {
+    // context hygiene: a touch counts as a use (MCP by bridged name, skills by path)
+    if (call.name.startsWith('mcp_')) {
+      const server = call.name.split('_')[1];
+      if (server) void markUsed('mcp', server).catch(() => {});
+    } else {
+      const path = String((call.input as any)?.path ?? (call.input as any)?.file_path ?? '');
+      const hit = hygieneSkills.find((k) => path && path.startsWith(k.path.slice(0, k.path.lastIndexOf('/'))));
+      if (hit) void markUsed('skills', hit.name).catch(() => {});
+    }
     out({
       type: 'tool_result',
       call: { id: call.id, name: call.name, input: call.input },
@@ -459,8 +499,8 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       ms,
       // the UI shows a peek; the model already saw the full text in its context
       output: resultText(result).slice(0, 4_000)
-    })
-  );
+    });
+  });
   agent.events.on('error', ({ error }) => out({ type: 'error', message: error.message }));
   agent.events.on('retry', (info) => out({ type: 'retry', ...info, text: retryText(info) }));
   agent.events.on('diagnostics', (d) => out({ type: 'diagnostics', ...d }));
@@ -545,6 +585,20 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     statusline: config.statusline,
     tools: agent.tools.schemas().map(({ name, description }) => ({ name, description }))
   });
+  // context hygiene: idle skills/MCP still ride every request; say so once, non-blocking
+  {
+    const idle = hygieneItems().filter((i) => i.stale);
+    if (idle.length && !config.hygieneSnooze) {
+      const tok = idle.reduce((a, i) => a + i.tokens, 0);
+      out({
+        type: 'notice',
+        text: uiText(
+          `🧹 ${idle.length} 项技能/MCP 已 ≥${hygieneDays} 天未使用，约 ${tok} token 随每次请求携带 · /hygiene 查看或一键关闭`,
+          `🧹 ${idle.length} skill(s)/MCP unused for ≥${hygieneDays} days, ~${tok} tokens riding every request · /hygiene to review or close them`
+        )
+      });
+    }
+  }
   // started from a directory that no longer exists: the CLI moved to the home directory first
   const rescued = process.env.TANGO_LAUNCH_NOTICE;
   delete process.env.TANGO_LAUNCH_NOTICE; // the tools' children don't need it
@@ -2339,6 +2393,62 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         }
         return;
       }
+      case 'hygiene': {
+        reply(cmd, true, { items: hygieneItems(), days: hygieneDays, snoozed: !!config.hygieneSnooze });
+        return;
+      }
+      case 'hygiene_set': {
+        const kind = String(cmd.kind ?? '');
+        const name = String(cmd.name ?? '');
+        const enabled = cmd.enabled === true;
+        const cfgH = await loadConfig();
+        if (kind === 'skill') {
+          const set = new Set(cfgH.disabledSkills ?? []);
+          if (enabled) set.delete(name);
+          else set.add(name);
+          await saveConfig({ ...cfgH, disabledSkills: [...set] });
+          config.disabledSkills = [...set];
+          if (enabled) hygieneDisabled.delete(name);
+          else hygieneDisabled.add(name);
+        } else if (kind === 'mcp') {
+          const servers = { ...(cfgH.mcpServers ?? {}) };
+          if (!servers[name]) return reply(cmd, false, undefined, `hygiene: no MCP server "${name}"`);
+          servers[name] = { ...servers[name], enabled };
+          await saveConfig({ ...cfgH, mcpServers: servers });
+          config.mcpServers = servers;
+        } else {
+          return reply(cmd, false, undefined, `hygiene: bad kind "${kind}" (skill|mcp)`);
+        }
+        reply(cmd, true, { kind, name, enabled, restart: kind === 'mcp' });
+        return;
+      }
+      case 'hygiene_close_all': {
+        const idle = hygieneItems().filter((i) => i.stale);
+        const cfgH = await loadConfig();
+        const set = new Set(cfgH.disabledSkills ?? []);
+        const servers = { ...(cfgH.mcpServers ?? {}) };
+        let mcpTouched = false;
+        for (const it of idle) {
+          if (it.kind === 'skill') {
+            set.add(it.name);
+            hygieneDisabled.add(it.name);
+          } else if (servers[it.name]) {
+            servers[it.name] = { ...servers[it.name], enabled: false };
+            mcpTouched = true;
+          }
+        }
+        await saveConfig({ ...cfgH, disabledSkills: [...set], mcpServers: servers });
+        config.disabledSkills = [...set];
+        config.mcpServers = servers;
+        reply(cmd, true, { closed: idle.length, restart: mcpTouched });
+        return;
+      }
+      case 'hygiene_snooze': {
+        await saveConfig({ ...(await loadConfig()), hygieneSnooze: true });
+        config.hygieneSnooze = true;
+        reply(cmd, true, { snoozed: true });
+        return;
+      }
       case 'autorun': {
         const want = String(cmd.policy ?? '').trim();
         if (want === 'auto' || want === 'ask' || want === 'off') autoPolicy = want;
@@ -2504,6 +2614,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
     // settings: all plain config writes
     'set_language', 'set_theme', 'set_mouse', 'set_bubble', 'set_animations', 'set_ascii', 'set_clipboard',
     'set_statusline', 'set_autocompact', 'set_nvim_viewer', 'set_snapshot_ask', 'autorun', 'set_bubble_fill',
+    'hygiene', 'hygiene_set', 'hygiene_close_all', 'hygiene_snooze',
     // config and trust
     'config_show', 'trust_status', 'set_trust', 'permissions_list', 'permissions_add', 'permissions_remove', 'import',
     // directories

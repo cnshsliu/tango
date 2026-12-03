@@ -1,7 +1,7 @@
 import { readFile, readdir } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { tangoDir } from './config.js';
+import { loadConfig, tangoDir } from './config.js';
 import { skillsDir } from './skills.js';
 
 export interface SkillInfo {
@@ -42,7 +42,9 @@ function frontmatter(src: string): Record<string, string> {
  * Projects may also use the shared location .agents/skills.
  * Only name + description go into the system prompt; the model reads the file when it matches.
  */
-export async function discoverSkills(cwd: string): Promise<SkillInfo[]> {
+export async function discoverSkills(cwd: string, includeDisabled = false): Promise<SkillInfo[]> {
+  // /hygiene can keep a skill out of the prompt without deleting it (reversible)
+  const disabled = new Set((await loadConfig()).disabledSkills ?? []);
   // .agents/skills is the project location several agent CLIs share; the first skill of a name
   // wins. ~/.agents/skills is not read: skill installers fill it with dozens of entries, and every
   // one would ride along in each request's system prompt.
@@ -56,7 +58,7 @@ export async function discoverSkills(cwd: string): Promise<SkillInfo[]> {
       if (!existsSync(file)) continue;
       const fm = frontmatter(await readFile(file, 'utf8'));
       const name = fm.name || dir;
-      if (seen.has(name)) continue;
+      if (seen.has(name) || (!includeDisabled && disabled.has(name))) continue;
       seen.add(name);
       skills.push({ name, description: fm.description ?? '', path: file });
     }

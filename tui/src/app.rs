@@ -549,6 +549,8 @@ enum Pending {
     HandoffCancel,
     Autorun,
     BubbleFill,
+    Hygiene,
+    HygieneAck,
     Takeover,
     Branch,
     Tree,
@@ -649,6 +651,8 @@ enum PickerKind {
     Orch,
     /// the idle rule's actions button: commit/push/acceptance/… ; picking one runs it
     IdleActions,
+    /// /hygiene: idle skills/MCP; pick a row to close/reopen it, or the two bulk actions
+    Hygiene,
 }
 
 #[derive(Clone)]
@@ -1254,6 +1258,7 @@ const SLASH: &[(&str, &str, &str)] = &[
         "查看排队中的摘要/记录 / 撤回一条（未并入的 7 天后过期丢弃）",
         "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
+    ("/hygiene", "上下文卫生：列出 ≥14 天未用的技能/MCP 及其占用，可一键关闭（可逆）或不再提醒", "Context hygiene: skills/MCP idle ≥14d and their cost; close all (reversible) or snooze"),
     ("/bubble-fill [on|off]", "用户气泡底色开关（缺省 off：只留圆角边框）", "User-bubble background fill (default off: rounded border only)"),
     ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
     (
@@ -6062,6 +6067,10 @@ impl App {
                     }
                 }
             }
+            "/hygiene" => {
+                let id = serve.command("hygiene", vec![]);
+                self.pending.push((id, Pending::Hygiene));
+            }
             "/autorun" => {
                 let want = rest.trim();
                 let mut extra = vec![];
@@ -8338,6 +8347,26 @@ impl App {
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
                 }
+                PickerKind::Hygiene => {
+                    if item.id == "close-all" {
+                        let id = serve.command("hygiene_close_all", vec![]);
+                        self.pending.push((id, Pending::HygieneAck));
+                    } else if item.id == "snooze" {
+                        let id = serve.command("hygiene_snooze", vec![]);
+                        self.pending.push((id, Pending::HygieneAck));
+                    } else if let Some((kind, name)) = item.id.split_once(':') {
+                        let enabled = item.current; // a closed row reopens; an open one closes
+                        let id = serve.command(
+                            "hygiene_set",
+                            vec![
+                                ("kind", Value::String(kind.into())),
+                                ("name", Value::String(name.into())),
+                                ("enabled", Value::Bool(enabled)),
+                            ],
+                        );
+                        self.pending.push((id, Pending::HygieneAck));
+                    }
+                }
                 PickerKind::IdleActions => match item.id.as_str() {
                     "commit" => self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into())),
                     "push" => {
@@ -9914,6 +9943,54 @@ impl App {
 
     /// The idle rule's single actions button: commit, push, commit+push, acceptance, tests,
     /// review, PR — picking one runs exactly the matching command/preset.
+    /// /hygiene list: idle (or closed) skills/MCP with their age and context cost, plus the
+    /// two bulk actions. Picking an item closes it (or reopens a closed one) — reversible.
+    fn open_hygiene_picker(&mut self, items: &[Value], days: u64) {
+        let mut rows: Vec<PickItem> = Vec::new();
+        for it in items {
+            let kind = it["kind"].as_str().unwrap_or("?");
+            let name = it["name"].as_str().unwrap_or("?");
+            let enabled = it["enabled"].as_bool().unwrap_or(true);
+            let stale = it["stale"].as_bool().unwrap_or(false);
+            if !stale && enabled {
+                continue; // only idle or already-closed items belong in this list
+            }
+            let d = it["days"].as_u64().unwrap_or(0);
+            let tok = it["tokens"].as_u64().unwrap_or(0);
+            let note = if enabled {
+                tr!("{kind} · {d} 天未用 · ~{tok} token · 点击关闭" | "{kind} · {d}d idle · ~{tok} tok · click to close")
+            } else {
+                tr!("{kind} · 已关闭 · 点击重新启用" | "{kind} · closed · click to reopen")
+            };
+            rows.push(PickItem {
+                group: String::new(),
+                id: format!("{kind}:{name}"),
+                label: name.to_string(),
+                note,
+                warn: false,
+                current: !enabled,
+            });
+        }
+        let idle = rows.iter().filter(|r| r.current == false).count();
+        rows.push(PickItem {
+            group: String::new(),
+            id: "close-all".into(),
+            label: t("一键关闭全部闲置", "close all idle").into(),
+            note: tr!("{idle} 项 · 可逆，随时重开" | "{idle} items · reversible, reopen anytime"),
+            warn: false,
+            current: false,
+        });
+        rows.push(PickItem {
+            group: String::new(),
+            id: "snooze".into(),
+            label: t("不再提醒", "don't remind again").into(),
+            note: tr!("阈值 {days} 天 · /hygiene 仍可查看" | "threshold {days}d · /hygiene still lists"),
+            warn: false,
+            current: false,
+        });
+        self.picker = Some(Picker::new(PickerKind::Hygiene, rows));
+    }
+
     fn open_idle_actions_picker(&mut self) {
         let rows: [(&str, &str, &str); 7] = [
             ("commit", t("提交", "commit"), t("/commit · 模型总结并写提交信息", "/commit · the model writes the message")),
@@ -10925,6 +11002,27 @@ impl App {
                                 tr!("  撤回：/share cancel {q} · 查看：/share list" | "  Withdraw: /share cancel {q} · list: /share list"),
                                 Tone::Muted,
                             );
+                        }
+                        (Pending::Hygiene, true) => {
+                            let items = d["items"].as_array().cloned().unwrap_or_default();
+                            let days = d["days"].as_u64().unwrap_or(14);
+                            self.open_hygiene_picker(&items, days);
+                        }
+                        (Pending::HygieneAck, true) => {
+                            if d["snoozed"].as_bool().unwrap_or(false) {
+                                self.picker = None;
+                                self.push(t("🧹 已不再自动提醒 · /hygiene 仍可查看", "🧹 Reminders off · /hygiene still lists"), Tone::Success);
+                            } else {
+                                let closed = d["closed"].as_u64().unwrap_or(0);
+                                if closed > 0 {
+                                    self.push(tr!("🧹 已关闭 {closed} 项闲置技能/MCP" | "🧹 Closed {closed} idle skill(s)/MCP"), Tone::Success);
+                                }
+                                if d["restart"].as_bool().unwrap_or(false) {
+                                    self.push(t("  MCP 的关闭/重开在 /restart 后生效", "  MCP close/reopen takes effect after /restart"), Tone::Muted);
+                                }
+                                let id = serve.command("hygiene", vec![]);
+                                self.pending.push((id, Pending::Hygiene));
+                            }
                         }
                         (Pending::BubbleFill, true) => {
                             self.bubble_fill = d["fill"].as_bool().unwrap_or(false);
@@ -14061,6 +14159,7 @@ impl App {
                 PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
                 PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
                 PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
+                PickerKind::Hygiene => t("上下文卫生 · 闲置技能/MCP · 选中关闭或重开", "Context hygiene · idle skills/MCP · pick to close or reopen"),
                 PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
                 PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
                 PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
@@ -23618,6 +23717,51 @@ mod tests {
             "off-path click opens nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hygiene_picker_lists_idle_items_and_closes_reversibly() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/hygiene", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "hygiene");
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"days": 14, "snoozed": false, "items": [
+                {"kind": "skill", "name": "oldskill", "enabled": true, "days": 20, "tokens": 30, "stale": true},
+                {"kind": "mcp", "name": "oldsrv", "enabled": false, "days": 20, "tokens": 10, "stale": false}
+            ]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().expect("hygiene picker");
+        assert_eq!(p.kind, PickerKind::Hygiene);
+        let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["skill:oldskill", "mcp:oldsrv", "close-all", "snooze"]);
+        // an open idle row closes; a closed row reopens
+        let items = json!([
+            {"kind": "skill", "name": "oldskill", "enabled": true, "days": 20, "tokens": 30, "stale": true},
+            {"kind": "mcp", "name": "oldsrv", "enabled": false, "days": 20, "tokens": 10, "stale": false}
+        ]);
+        let rows = items.as_array().unwrap().clone();
+        app.picker.as_mut().unwrap().sel = 0;
+        app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["kind"].as_str(), sent["enabled"].as_bool()), (Some("hygiene_set"), Some("skill"), Some(false)));
+        // the list refreshes after each action (serve answers hygiene again)
+        app.open_hygiene_picker(&rows, 14);
+        app.picker.as_mut().unwrap().sel = 1;
+        app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["enabled"], true, "a closed row reopens");
+        app.open_hygiene_picker(&rows, 14);
+        app.picker.as_mut().unwrap().sel = 2;
+        app.accept_picker(&mut serve);
+        assert_eq!(serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"], "hygiene_close_all");
+        app.open_hygiene_picker(&rows, 14);
+        app.picker.as_mut().unwrap().sel = 3;
+        app.accept_picker(&mut serve);
+        assert_eq!(serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"], "hygiene_snooze");
     }
 
     #[test]
