@@ -686,6 +686,9 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
   where you are: the current session is not ended, cleared or switched, so you keep working in it
   after the brief is sent (it is a copy of the state, not a transfer of the task). The old name
   `/handoff` still works (the serve command is still `handoff`; `share` is accepted as an alias).
+  Tab completes the flow: `/share` + Tab lists sessions, picking one prefills `/share <id> `,
+  a further Tab offers the arguments (`--full`, `--run`, `--full --run`), Enter sends; flags may
+  sit before or after the id.
   `/orch` is one entry point for the family: bare `/orch` (or `/orch` + Tab) opens a picker of the
   collaboration modes and prefills the chosen command; `/orch <share|send|takeover|fork> …` is exactly
   the standalone command with the same arguments. It is a menu/alias layer, not automation.

@@ -574,7 +574,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/editlast` (Alt+E) | Interrupt the running turn, roll the conversation **and code** back to before your last prompt, and load that prompt verbatim into the input box for editing. Two presses: the first arms (rollback touches code), the second executes; Esc cancels |
 | `/find [text]` | Search all sessions, including abandoned turns, and jump to a hit |
 | `/send [session] [消息]` | Send a short message to another session's user: it shows in that session's chat (within ~2s when idle, or on its next open) and joins the model's context from its next prompt. Bare: pick the session, then type the message. Reply with `/send <from>` (the sender id is in the notice). No auto-reply — a message never starts a turn by itself | 
-| `/share [session] [note]` | Send a brief of this session's work to another session. You stay here and keep working; nothing is ended or switched. Bare: pick one. *Waits for the turn* |
+| `/share [session] [note]` | Send a brief of this session's work to another session. You stay here and keep working; nothing is ended or switched. Bare (or `/share` + Tab): pick a session — the pick prefills `/share <id> `; Tab then offers the argument list (`--full`, `--run`, `--full --run`), Enter sends. Flags may sit before or after the id. *Waits for the turn* |
 | `/share --full [session] [note]` | Copy this session's conversation (tool output left out, oldest turns cut past ~40k tokens) into another session instead of a brief. No model call: goes out at once, even mid-turn. You stay here |
 | `/share list` | Show queued briefs with their queue ids. Briefs not merged within 7 days expire |
 | `/share cancel <queue id>` | Withdraw a queued brief or transcript |

@@ -1245,8 +1245,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/share [session] [note]",
-        "把当前会话的进展摘要分享给已有会话（当前会话照常继续，不切换），裸 /share 选会话",
-        "Share a brief of this session with an existing session (you keep working here, no switch) · bare /share picks the session",
+        "把当前会话的进展摘要分享给已有会话（当前会话照常继续）；/share+Tab 选会话→预填→再 Tab 选 --full/--run→回车发送",
+        "Share a brief of this session (you keep working here); /share+Tab picks a session, prefills, Tab again offers --full/--run, Enter sends",
     ),
     (
         "/share --full [session] [note]",
@@ -5595,6 +5595,9 @@ impl App {
         if cmd == "/cd" {
             return self.popup.is_some();
         }
+        if matches!(cmd, "/share" | "/handoff") {
+            return self.popup.is_some();
+        }
         if !matches!(cmd, "/effort" | "/mode") {
             return false;
         }
@@ -5618,6 +5621,36 @@ impl App {
             {
                 self.open_orch_picker(arg);
                 return;
+            }
+        }
+        // /share <session> + Tab: the argument list (--full / --run); /share <partial> + Tab
+        // completes the session id. Inserts keep the session so cycling replaces only the tail.
+        if self.pastes.is_empty() && self.cursor == self.input.len() && self.popup.is_none() {
+            if let Some(rest) = text.strip_prefix("/share ").or_else(|| text.strip_prefix("/handoff ")) {
+                if rest.ends_with(' ') && !rest.trim().is_empty() && !rest.trim_end().contains(char::is_whitespace) {
+                    let session = rest.trim_end().to_string();
+                    let rows: [(&str, &str); 3] = [
+                        ("--full", t("完整对话记录（不含工具输出）", "the full transcript (tool output left out)")),
+                        ("--run", t("请求对方自动开工并反馈", "ask the target to auto-start and feedback")),
+                        ("--full --run", t("完整记录 + 自动开工", "full transcript + auto-start")),
+                    ];
+                    self.popup = Some(Popup {
+                        items: rows.iter().map(|(f, _)| f.to_string()).collect(),
+                        descs: rows.iter().map(|(_, d)| d.to_string()).collect(),
+                        sel: 0,
+                        kind: PopKind::Arg,
+                        inserts: rows.iter().map(|(f, _)| format!("{session} {f} ")).collect(),
+                        cycling: false,
+                        lines: Vec::new(),
+                    });
+                    return;
+                }
+                if !rest.is_empty() && !rest.contains(char::is_whitespace) {
+                    if let Some(pop) = self.arg_popup("/send", rest) {
+                        self.popup = Some(pop);
+                        return;
+                    }
+                }
             }
         }
         if self.pastes.is_empty()
@@ -6104,30 +6137,31 @@ impl App {
                 } else {
                     PickerKind::HandoffTarget
                 };
-                let mut rest = rest.trim();
-                // leading flags: --full copies the transcript; --run asks the target to auto-start
+                let mut rest = rest.trim().to_string();
+                // flags may sit before or after the session: --full copies the transcript,
+                // --run asks the target to auto-start (the Tab flow appends them after the id)
                 let (mut full, mut run) = (false, false);
                 if head != "/takeover" {
-                    loop {
-                        if let Some(r) = rest.strip_prefix("--full")
-                            && (r.is_empty() || r.starts_with(char::is_whitespace))
-                        {
-                            full = true;
-                            rest = r.trim();
-                        } else if let Some(r) = rest.strip_prefix("--run")
-                            && (r.is_empty() || r.starts_with(char::is_whitespace))
-                        {
-                            run = true;
-                            rest = r.trim();
-                        } else {
-                            break;
-                        }
-                    }
+                    let kept: Vec<&str> = rest
+                        .split_whitespace()
+                        .filter(|w| match *w {
+                            "--full" => {
+                                full = true;
+                                false
+                            }
+                            "--run" => {
+                                run = true;
+                                false
+                            }
+                            _ => true,
+                        })
+                        .collect();
+                    rest = kept.join(" ");
                 }
                 self.transfer_full = full;
                 self.transfer_run = run;
                 // session ids are hex UUIDs, so "list"/"cancel" never collide with a prefix
-                let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest.as_str(), ""));
                 if head != "/takeover" && sub == "list" {
                     let id = serve.command("handoff_list", vec![]);
                     self.pending.push((id, Pending::HandoffList));
@@ -6150,7 +6184,7 @@ impl App {
                     self.session_pick = Some(purpose);
                 } else {
                     let (session, note) =
-                        rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                        rest.split_once(char::is_whitespace).unwrap_or((rest.as_str(), ""));
                     self.transfer_full = false;
                     self.transfer_run = false;
                     self.send_transfer(purpose, session, note.trim(), full, run, serve);
@@ -8330,7 +8364,23 @@ impl App {
                         self.pending.push((mid, Pending::Mode));
                     }
                 },
-                PickerKind::HandoffTarget | PickerKind::TakeoverSource => {
+                PickerKind::HandoffTarget => {
+                    // the session is only the first argument: prefill it, Tab offers the rest
+                    let full = std::mem::take(&mut self.transfer_full);
+                    let run = std::mem::take(&mut self.transfer_run);
+                    let mut lead = String::from("/share ");
+                    if full {
+                        lead.push_str("--full ");
+                    }
+                    if run {
+                        lead.push_str("--run ");
+                    }
+                    lead.push_str(&item.id);
+                    lead.push(' ');
+                    self.input = lead.chars().collect();
+                    self.cursor = self.input.len();
+                }
+                PickerKind::TakeoverSource => {
                     let full = std::mem::take(&mut self.transfer_full);
                     let run = std::mem::take(&mut self.transfer_run);
                     self.send_transfer(kind, &item.id, "", full, run, serve);
@@ -9610,8 +9660,15 @@ impl App {
             KeyCode::End => self.cursor = self.input.len(),
             // the argument menu of the command being typed, when it is not open
             KeyCode::Tab if self.picker.is_none() && self.viewer.is_none() => {
-                if self.input.iter().collect::<String>().trim() == "/cd" {
+                let t = self.input.iter().collect::<String>();
+                let tt = t.trim();
+                let share_head = tt == "/share" || tt == "/handoff";
+                let share_flags = (tt.starts_with("/share ") || tt.starts_with("/handoff "))
+                    && tt.split_whitespace().skip(1).all(|w| w == "--full" || w == "--run");
+                if tt == "/cd" {
                     self.run_slash("/cd", serve);
+                } else if share_head || share_flags {
+                    self.run_slash(&t, serve);
                 } else {
                     self.open_arg_popup();
                 }
@@ -17273,9 +17330,12 @@ mod tests {
         assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::HandoffTarget);
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/share --full ffff0000 ", "pick prefills with the flags");
+        assert_eq!(serve.sent.len(), 1, "nothing sent until Enter");
+        assert!(!app.transfer_full, "used up: the next picker pick is a plain handoff");
+        app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some("ffff0000"), Some(true)));
-        assert!(!app.transfer_full, "used up: the next picker pick is a plain handoff");
 
         // history: a received transcript is one folded line, its text behind it
         let mut app = App::new();
@@ -23717,6 +23777,38 @@ mod tests {
             "off-path click opens nothing"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn share_tab_flow_picks_session_then_arguments() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.input = "/share ".chars().collect();
+        app.cursor = app.input.len();
+        app.key(KeyCode::Tab.into(), &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "sessions", "Tab on /share lists sessions");
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
+                {"id": "ffff0000", "topic": "另一个会话", "at": "2026-12-02T10:00:00Z", "current": false}
+            ]}}),
+            &mut serve,
+        );
+        assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::HandoffTarget);
+        app.picker.as_mut().unwrap().sel = 0;
+        app.accept_picker(&mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/share ffff0000 ", "pick prefills, does not send");
+        assert_eq!(serve.sent.len(), 1);
+        // Tab now offers the argument list
+        app.key(KeyCode::Tab.into(), &mut serve);
+        let p = app.popup.as_ref().expect("argument list");
+        assert_eq!(p.items, vec!["--full", "--run", "--full --run"]);
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/share ffff0000 --full ");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some("ffff0000"), Some(true)));
     }
 
     #[test]
