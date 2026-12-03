@@ -338,7 +338,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   execute. Shift+Tab in the TUI switches modes directly, no dialog, one step per press:
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
-  access stays an explicit `/mode auto` or picker choice. The input block's bar and info row turn orange while plan is on.
+  access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
 - `/goal <text>` — keep working toward a goal: after each turn tango asks (tool-free) whether
   the goal is done; NO → one auto-continuation, YES → cleared with a notice. Hard cap
   (`/goal max N`, default 5), interrupt stops it, ●goal badge while active.
@@ -598,7 +598,7 @@ encodings; or change session files that already exist.
   list has no text-input line**; a list with one (the `?choice` panel's own-answer line, a
   filterable picker's query) takes a number **plus Enter**, so a bare digit can be the start of
   typed text. The `?choice` panel is an inline row, not a floating modal, so a click in the chat
-  does not dismiss it. The mode and model pickers anchor to their label in the input info row
+  does not dismiss it. The mode and model pickers anchor to their button on the footer
   and open upward (a dropdown beside the button), while the other pickers stay centered; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
@@ -893,17 +893,17 @@ durations, a centered permission modal (y/n/a), and an input block. Every dialog
 one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does
 what pressing the key does; words that aren't keys (`输入`, `滚轮`) stay plain. The input block has a tinted background (its own
 shade in the light theme) with a left bar colored by risk — plan orange, auto red, readonly gray,
-ask blue (plan wins) — the draft, and an info row `mode · model provider` (e.g.
-`ask · claude-opus-5-5 apikeyfan`; with a level set the row reads `ask · glm-5.4 zhipu-plan ·
-effort max`; a narrow screen drops the level, then the provider, then clips the model).
-Clicking the model there opens the model picker (same as `/model`) with the current model selected;
-clicking the mode label opens the mode picker (same as `/mode`) on the current mode. Clicking the
-same label again closes its picker, clicking the other one swaps to that picker, and a click on a
-picker row picks it.
-The draft starts right under the rule, with no blank padding rows around it. Under the block, on
-terminals of 24+ rows, a footer shows `~/dir:branch` on the left (refreshed by `/cd`) and key hints
-(`shift+tab mode`, `ctrl+p commands`) on the right when they fit. Both hints are clickable: `shift+tab mode`
-opens the mode picker on the current mode (like clicking the mode label; pressing Shift+Tab itself switches to the next mode), `ctrl+p commands` opens the command palette. The bottom status bar (cost ·
+ask blue (plan wins) — and the draft. The draft starts right under the rule, with no blank padding
+rows around it and no info row: the mode and model live on the footer instead.
+Under the block, on terminals of 24+ rows, a footer shows `~/dir:branch` on the left (refreshed by
+`/cd`) and the current **mode and model as two clickable buttons** on the right (e.g.
+`auto · claude-opus-5-5 apikeyfan`; with a level set `auto · glm-5.4 zhipu-plan · effort max`). The
+buttons keep priority: on a narrow screen the place clips first, then the level/provider drop and
+the model clips. Clicking the model button opens the model picker (same as `/model`) with the
+current model selected; clicking the mode button opens the mode picker (same as `/mode`) on the
+current mode; clicking the same button again closes its picker and clicking the other swaps to it.
+(The old `shift+tab mode` / `ctrl+p commands` footer hints are gone; the keys themselves still work.)
+The bottom status bar (cost ·
 session · ctx, fitted to the terminal width — on a narrow screen ctx and sess go first, then the
 pinned ▶, while cost and the ❓ badge stay) no longer repeats the model and mode. The bar starts with 🕘 (`H` in ASCII mode), the input history: a
 click runs `/history`. It is only a shortcut, so a narrow screen drops it before the cost. With

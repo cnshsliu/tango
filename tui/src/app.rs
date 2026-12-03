@@ -2637,10 +2637,6 @@ pub struct App {
     /// the mode label (`auto`, `plan` …) at the start of that row: a click opens
     /// the mode picker
     mode_area: Rect,
-    /// the footer's key hints: a click on `shift+tab mode` opens the mode picker (like a click
-    /// on the mode label; the key itself cycles), `ctrl+p commands` the command palette
-    footer_mode_area: Rect,
-    footer_palette_area: Rect,
     /// every open dialog's bottom-hint keys as buttons, drawn this frame: a click on
     /// one is handled as that key press, so every dialog key is also clickable
     hint_buttons: Vec<HintButton>,
@@ -2844,8 +2840,6 @@ impl App {
             session_id_area: Rect::default(),
             model_area: Rect::default(),
             mode_area: Rect::default(),
-            footer_mode_area: Rect::default(),
-            footer_palette_area: Rect::default(),
             hint_buttons: Vec::new(),
             modal_rect: None,
             user_bubble: true,
@@ -7866,20 +7860,10 @@ impl App {
                             return false;
                         }
                         let on_label = self.mode_area.width > 0 && self.mode_area.contains(pos);
-                        let on_hint = self.footer_mode_area.width > 0 && self.footer_mode_area.contains(pos);
-                        if on_label || on_hint {
+                        if on_label {
                             self.picker = None;
                             if kind != PickerKind::Mode {
                                 self.open_mode_picker();
-                            }
-                            return false;
-                        }
-                        if self.footer_palette_area.width > 0
-                            && self.footer_palette_area.contains(pos)
-                        {
-                            self.picker = None;
-                            if kind != PickerKind::Command {
-                                self.open_command_palette();
                             }
                             return false;
                         }
@@ -8081,21 +8065,10 @@ impl App {
                                 self.run_slash("/model", serve);
                                 return false;
                             }
-                            // …the mode label (or the footer's shift+tab hint) opens the mode
-                            // picker on the current mode; the Shift+Tab key itself cycles
-                            if self.mode_area.width > 0 && self.mode_area.contains(pos)
-                                || self.footer_mode_area.width > 0
-                                    && self.footer_mode_area.contains(pos)
-                            {
+                            // …the footer's mode button opens the mode picker on the current
+                            // mode; the Shift+Tab key itself cycles
+                            if self.mode_area.width > 0 && self.mode_area.contains(pos) {
                                 self.open_mode_picker();
-                                return false;
-                            }
-                            // the footer's ctrl+p hint opens the command palette
-                            if self.footer_palette_area.width > 0
-                                && self.footer_palette_area.contains(pos)
-                                && self.viewer.is_none()
-                            {
-                                self.open_command_palette();
                                 return false;
                             }
                             // the input rule's git labels (idle only): commit preloads
@@ -12108,10 +12081,10 @@ impl App {
         // the choices panel shows the draft on its own-answer line: the box keeps only its
         // rule and info row then, so a long answer never grows it under the panel
         if self.own_answer_focused() {
-            return 2;
+            return 1;
         }
         let text = self.input_layout(Self::input_text_w(width)).lines.len().min(8) as u16;
-        text + 2
+        text + 1
     }
 
     /// Width the draft wraps at: the block's left bar + gap take INPUT_X columns.
@@ -12126,7 +12099,7 @@ impl App {
 
     /// Draft rows visible in the block.
     fn input_visible(&self) -> usize {
-        self.input_area.height.saturating_sub(2).max(1) as usize
+        self.input_area.height.saturating_sub(1).max(1) as usize
     }
 
     fn chat_height(&self, area: Rect, input_h: u16) -> usize {
@@ -12719,36 +12692,28 @@ impl App {
         ])
         .areas(area);
         self.queue_area = queue_a;
-        self.footer_mode_area = Rect::default();
-        self.footer_palette_area = Rect::default();
+        self.mode_area = Rect::default();
+        self.model_area = Rect::default();
         if footer_h > 0 {
-            let line = self.footer_line(footer_a.width as usize);
-            // each hint is a "  key" span + a " desc" span: the clickable rect covers both
-            let mut x = 0u16;
-            let mut spans = line.spans.iter().peekable();
-            while let Some(sp) = spans.next() {
-                let mut w = display_width(sp.content.as_ref()) as u16;
-                let start = x;
-                let hit = match sp.content.trim() {
-                    "shift+tab" => Some(true),
-                    "ctrl+p" => Some(false),
-                    _ => None,
-                };
-                if let Some(is_mode) = hit {
-                    if let Some(desc) = spans.next() {
-                        w += display_width(desc.content.as_ref()) as u16;
-                    }
-                    // skip the two-space gap so the rect starts at the key text
-                    let rect = Rect { x: footer_a.x + start + 2, y: footer_a.y, width: w - 2, height: 1 };
-                    if is_mode {
-                        self.footer_mode_area = rect;
-                    } else {
-                        self.footer_palette_area = rect;
-                    }
-                }
-                x = x.saturating_add(w);
+            let width = footer_a.width as usize;
+            // the mode/model buttons keep priority; the place clips to whatever is left
+            let (right, mode_w, total_w) = self.mode_model_spans(width);
+            let place_room = width.saturating_sub(total_w);
+            let place = clip_to_width(&self.place_string(), place_room);
+            let pad = place_room.saturating_sub(display_width(&place));
+            let mut spans = vec![
+                Span::styled(place, self.theme.style(Tone::Muted)),
+                Span::raw(" ".repeat(pad)),
+            ];
+            spans.extend(right);
+            f.render_widget(Paragraph::new(Line::from(spans)), footer_a);
+            let sep = usize::from(mode_w > 0 && total_w > mode_w) * 3;
+            if mode_w > 0 {
+                self.mode_area = Rect { x: footer_a.x + place_room as u16, y: footer_a.y, width: mode_w as u16, height: 1 };
             }
-            f.render_widget(Paragraph::new(line), footer_a);
+            if total_w > mode_w + sep {
+                self.model_area = Rect { x: footer_a.x + (place_room + mode_w + sep) as u16, y: footer_a.y, width: (total_w - mode_w - sep) as u16, height: 1 };
+            }
         }
 
         self.chat_area = chat_a;
@@ -13902,37 +13867,6 @@ impl App {
                 },
             );
         }
-        let info = self.input_info_line(text_w as usize);
-        let info_y = block.y + block.height.saturating_sub(1);
-        // the mode label and the model part (everything after "mode · ") are click targets
-        let mode_w = display_width(&self.mode_label()) as u16;
-        self.mode_area = Rect {
-            x: INPUT_X,
-            y: info_y,
-            width: mode_w.min(text_w),
-            height: 1,
-        };
-        self.model_area = Rect::default();
-        if !self.model.is_empty() {
-            let skip = usize::from(!self.mode_label().is_empty()) * 2;
-            let before: usize = info.spans.iter().take(skip).map(|s| display_width(&s.content)).sum();
-            let model_w: usize = info.spans.iter().skip(skip).map(|s| display_width(&s.content)).sum();
-            self.model_area = Rect {
-                x: INPUT_X + before as u16,
-                y: info_y,
-                width: (model_w as u16).min(text_w.saturating_sub(before as u16)),
-                height: 1,
-            };
-        }
-        f.render_widget(
-            Paragraph::new(info),
-            Rect {
-                x: INPUT_X,
-                y: info_y,
-                width: text_w,
-                height: 1,
-            },
-        );
         if !self.own_answer_focused() {
             f.set_cursor_position(Position::new(
                 INPUT_X + layout.cursor_col as u16,
@@ -15095,46 +15029,9 @@ impl App {
 
     /// `ask · claude-opus-5-5 apikeyfan · effort max` — mode in its accent, model and level
     /// bright, provider dim. Narrow widths drop the level, then the provider, then clip the model.
-    fn input_info_line(&self, width: usize) -> Line<'static> {
-        let (provider, name) = match self.model.split_once('/') {
-            Some((p, n)) => (p.to_string(), n.to_string()),
-            None => (String::new(), self.model.clone()),
-        };
-        let mode = self.mode_label();
-        let mut spans = Vec::new();
-        // before `hello` arrives mode/model are empty: show only what is known
-        if !mode.is_empty() {
-            spans.push(Span::styled(mode.clone(), Style::default().fg(self.mode_color())));
-            if !name.is_empty() {
-                spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
-            }
-        }
-        if name.is_empty() {
-            return Line::from(spans);
-        }
-        let used = if mode.is_empty() { 0 } else { display_width(&mode) + 3 };
-        let room = width.saturating_sub(used);
-        let full = display_width(&name) + 1 + display_width(&provider);
-        if !provider.is_empty() && full <= room {
-            spans.push(Span::styled(name, self.theme.style(Tone::Text)));
-            spans.push(Span::styled(format!(" {provider}"), self.theme.style(Tone::Muted)));
-        } else {
-            spans.push(Span::styled(clip_to_width(&name, room), self.theme.style(Tone::Text)));
-        }
-        // the reasoning level in use, when one is set: ` · effort max`, bright as the model.
-        // It goes when the row is too narrow for it (the model keeps its place).
-        if self.effort != "off" {
-            let shown = format!(" · effort {}", self.effort);
-            let left = room.saturating_sub(full.min(room));
-            if !self.model.is_empty() && display_width(&shown) <= left {
-                spans.push(Span::styled(shown, self.theme.style(Tone::Text)));
-            }
-        }
-        Line::from(spans)
-    }
 
     /// Footer under the input block: `~/dir:branch` on the left (dim), key hints on the right.
-    fn footer_line(&self, width: usize) -> Line<'static> {
+    fn place_string(&self) -> String {
         let home = std::env::var("HOME").unwrap_or_default();
         let dir = self
             .serve_cwd
@@ -15145,30 +15042,55 @@ impl App {
             Some(rest) if !home.is_empty() => format!("~{rest}"),
             _ => dir,
         };
-        let place = if self.serve_branch.is_empty() {
+        if self.serve_branch.is_empty() {
             dir
         } else {
             format!("{dir}:{}", self.serve_branch)
+        }
+    }
+
+    /// The footer's right end: the current mode and model as clickable buttons (they moved
+    /// here from the input box's old info row). Returns the spans plus the mode width and the
+    /// total width so draw() can lay out their hit rects; the buttons keep priority over place.
+    fn mode_model_spans(&self, room: usize) -> (Vec<Span<'static>>, usize, usize) {
+        let (provider, name) = match self.model.split_once('/') {
+            Some((p, n)) => (p.to_string(), n.to_string()),
+            None => (String::new(), self.model.clone()),
         };
-        let hints: [(&str, &str); 2] = [("shift+tab", "mode"), ("ctrl+p", "commands")];
-        let hint_w: usize = hints.iter().map(|(k, d)| display_width(k) + 1 + display_width(d) + 2).sum();
-        let key = self.theme.style(Tone::Text);
-        let muted = self.theme.style(Tone::Muted);
-        let mut spans = Vec::new();
-        // the place keeps priority; hints only when they fit beside it
-        let show_hints = width >= display_width(&place) + 1 + hint_w;
-        let place_room = if show_hints { width - hint_w } else { width };
-        let place = clip_to_width(&place, place_room);
-        let pad = place_room.saturating_sub(display_width(&place));
-        spans.push(Span::styled(place, muted));
-        spans.push(Span::raw(" ".repeat(pad)));
-        if show_hints {
-            for (k, d) in hints {
-                spans.push(Span::styled(format!("  {k}"), key));
-                spans.push(Span::styled(format!(" {d}"), muted));
+        let mode = self.mode_label();
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        let mut total = 0usize;
+        let mode_w = display_width(&mode).min(room);
+        if !mode.is_empty() {
+            spans.push(Span::styled(clip_to_width(&mode, mode_w).trim_end().to_string(), Style::default().fg(self.mode_color())));
+            total += mode_w;
+        }
+        if !name.is_empty() {
+            if !mode.is_empty() && total + 3 <= room {
+                spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
+                total += 3;
+            }
+            let left = room.saturating_sub(total);
+            let full = display_width(&name) + 1 + display_width(&provider);
+            if !provider.is_empty() && full <= left {
+                spans.push(Span::styled(name, self.theme.style(Tone::Text)));
+                spans.push(Span::styled(format!(" {provider}"), self.theme.style(Tone::Muted)));
+                total += full;
+            } else {
+                let n = clip_to_width(&name, left).trim_end().to_string();
+                total += display_width(&n);
+                spans.push(Span::styled(n, self.theme.style(Tone::Text)));
+            }
+            // the reasoning level in use, when set and it fits: ` · effort max`
+            if self.effort != "off" {
+                let shown = format!(" · effort {}", self.effort);
+                if display_width(&shown) <= room.saturating_sub(total) {
+                    total += display_width(&shown);
+                    spans.push(Span::styled(shown, self.theme.style(Tone::Text)));
+                }
             }
         }
-        Line::from(spans)
+        (spans, mode_w, total)
     }
 
     /// plain text of the status bar (tests and /statusline preview)
@@ -15731,17 +15653,17 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(14, 10)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
 
-        // rule + 2 text rows + info row; no pad/footer on a 10-row terminal
-        assert_eq!(app.input_height(14), 4);
-        assert_eq!(app.input_area.y, 5);
+        // rule + 2 text rows; no pad/footer on a 10-row terminal
+        assert_eq!(app.input_height(14), 3);
+        assert_eq!(app.input_area.y, 6);
         assert_eq!(
             terminal.backend_mut().get_cursor_position().unwrap(),
-            Position::new(INPUT_X + 11, 7)
+            Position::new(INPUT_X + 11, 8)
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..14).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        assert_eq!(row(6), "▌ one two thre");
-        assert_eq!(row(7), "▌ e four five ");
+        assert_eq!(row(7), "▌ one two thre");
+        assert_eq!(row(8), "▌ e four five ");
     }
 
     #[test]
@@ -15784,13 +15706,12 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(
             terminal.backend_mut().get_cursor_position().unwrap(),
-            Position::new(INPUT_X + 7, 11)
+            Position::new(INPUT_X + 7, 12)
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        assert!(row(4).starts_with("▌ line-3"));
-        assert!(row(11).starts_with("▌ line-10"));
-        assert!(row(12).starts_with("▌ ask · opus fan"), "info row: {}", row(12));
+        assert!(row(5).starts_with("▌ line-3"));
+        assert!(row(12).starts_with("▌ line-10"));
     }
 
     #[test]
@@ -16142,9 +16063,8 @@ mod tests {
             (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>()
         };
         // scrolling up shows the pill row, shrinking the chat by one row
-        // (the input block's info row costs one more than the old bare input)
         assert!(
-            row(&terminal, 0).starts_with("line-08"),
+            row(&terminal, 0).starts_with("line-07"),
             "unexpected first row: {:?}",
             row(&terminal, 0)
         );
@@ -16153,7 +16073,7 @@ mod tests {
         app.push("line-21", Tone::Text);
         app.push("line-22", Tone::Text);
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert!(row(&terminal, 0).starts_with("line-08"));
+        assert!(row(&terminal, 0).starts_with("line-07"));
         // fresh backend: TestBackend's cell diff mangles wide chars when a label grows in place
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -17340,20 +17260,22 @@ mod tests {
     }
 
     #[test]
-    fn footer_hints_are_clickable() {
+    fn footer_mode_and_model_buttons_are_clickable() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.mode = "auto".into();
+        app.model = "zhipu-plan/glm-5.4".into();
         app.serve_cwd = Some("/work/x".into());
         let mut term = Terminal::new(TestBackend::new(80, 40)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
-        let (m, p) = (app.footer_mode_area, app.footer_palette_area);
-        assert!(m.width > 0 && p.width > 0, "both hints have a rect");
+        let (m, p) = (app.mode_area, app.model_area);
+        assert!(m.width > 0 && p.width > 0, "both buttons have a rect");
+        assert_eq!(m.y, app.input_area.y + app.input_area.height, "they sit on the footer, not in the input box");
         let b = term.backend().buffer();
         let at = |r: Rect| (r.x..r.x + r.width).map(|x| b[(x, r.y)].symbol()).collect::<String>();
-        assert_eq!(at(m), "shift+tab mode");
-        assert_eq!(at(p), "ctrl+p commands");
+        assert_eq!(at(m), "auto");
+        assert!(at(p).contains("glm-5.4"), "model button: {}", at(p));
         let click = |app: &mut App, serve: &mut Serve, r: Rect| {
             app.handle(
                 Event::Mouse(crossterm::event::MouseEvent {
@@ -17365,25 +17287,18 @@ mod tests {
                 serve,
             );
         };
-        // ctrl+p hint opens the command palette; a second click closes it
+        // the model button asks serve for the model list (the picker opens on the answer)
         click(&mut app, &mut serve, p);
-        assert_eq!(app.picker.as_ref().map(|p| p.kind), Some(PickerKind::Command));
-        click(&mut app, &mut serve, p);
-        assert!(app.picker.is_none());
-        assert!(serve.sent.is_empty(), "the palette hint does not talk to serve");
-        // shift+tab hint → the mode picker on the current mode (the key cycles; a click asks)
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "models");
+        // the mode button → the mode picker on the current mode (the key cycles; a click asks)
         click(&mut app, &mut serve, m);
-        let picker = app.picker.as_ref().expect("a click on the hint opens the picker");
+        let picker = app.picker.as_ref().expect("a click on the button opens the picker");
         assert_eq!(picker.kind, PickerKind::Mode);
         assert_eq!(picker.items[picker.sel].id, "auto", "the current mode is selected");
-        assert!(serve.sent.is_empty(), "nothing switches until a mode is picked");
-        // a second click closes it; from the command palette it swaps to the mode picker
+        // a second click closes it
         click(&mut app, &mut serve, m);
         assert!(app.picker.is_none());
-        click(&mut app, &mut serve, p);
-        click(&mut app, &mut serve, m);
-        assert_eq!(app.picker.as_ref().map(|p| p.kind), Some(PickerKind::Mode));
-        assert!(serve.sent.is_empty());
     }
 
     #[test]
@@ -18201,7 +18116,7 @@ mod tests {
     }
 
     #[test]
-    fn clicking_the_model_in_the_info_row_opens_the_model_picker_on_the_current_model() {
+    fn clicking_the_model_in_the_footer_opens_the_model_picker_on_the_current_model() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -18237,7 +18152,7 @@ mod tests {
         };
         // the mode label beside it opens the mode picker instead, on the current mode
         let mode = app.mode_area;
-        assert_eq!((mode.x, mode.y, mode.width), (INPUT_X, area.y, 4), "covers `auto`");
+        assert_eq!((mode.x, mode.y, mode.width), (area.x - 7, area.y, 4), "covers `auto` on the footer");
         click(&mut app, &mut serve, mode.x + 1);
         assert!(serve.sent.iter().all(|s| !s.contains("\"models\"")));
         let p = app.picker.take().expect("mode picker opens");
@@ -19987,22 +19902,21 @@ mod tests {
 
         let mut tall = Terminal::new(TestBackend::new(80, 40)).unwrap();
         tall.draw(|f| app.draw(f)).unwrap();
-        // rule, 1 text row, info row — no blank pads around the draft
-        assert_eq!(app.input_area.height, 3);
+        // rule + 1 text row — the mode/model moved to the footer, no info row
+        assert_eq!(app.input_area.height, 2);
         let top = app.input_area.y;
         assert_eq!(app.input_text_top(), top + 1);
-        assert!(text(&tall, top + 2).starts_with("▌ auto · claude-opus-5-5 apikeyfan"));
-        let footer = text(&tall, top + 3);
+        let footer = text(&tall, top + 2);
         assert!(footer.starts_with("/work/x:tango/x"), "footer: {footer}");
-        assert!(footer.contains("shift+tab mode"), "footer: {footer}");
+        assert!(footer.contains("auto") && footer.contains("claude-opus-5-5"), "footer buttons: {footer}");
         let b = tall.backend().buffer();
         assert_eq!(b[(0, top + 1)].fg, app.theme.mode_color("auto", false));
         assert_eq!(b[(40, top + 1)].bg, app.theme.input_bg());
 
         let mut short = Terminal::new(TestBackend::new(80, 20)).unwrap();
         short.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.input_area.height, 3, "same block on short terminals");
-        assert_eq!(app.input_area.y + 3 + 1, 20, "no footer under 24 rows");
+        assert_eq!(app.input_area.height, 2, "same block on short terminals");
+        assert_eq!(app.input_area.y + 2 + 1, 20, "no footer under 24 rows");
     }
 
     #[test]
@@ -20019,12 +19933,12 @@ mod tests {
         );
         assert!(app.plan_mode);
         let text: String = app
-            .input_info_line(80)
-            .spans
+            .mode_model_spans(80)
+            .0
             .iter()
             .map(|s| s.content.to_string())
             .collect();
-        assert!(text.starts_with("plan · "), "input block shows plan mode: {text}");
+        assert!(text.starts_with("plan · "), "footer shows plan mode: {text}");
         app.run_slash("/plan", &mut serve);
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent2["on"], false);
@@ -20469,7 +20383,7 @@ mod tests {
         );
         assert!(app.picker.is_none());
         let info = |app: &App| {
-            app.input_info_line(80).spans.iter().map(|s| s.content.to_string()).collect::<String>()
+            app.mode_model_spans(80).0.iter().map(|s| s.content.to_string()).collect::<String>()
         };
         assert!(!info(&app).contains("effort"), "still off until serve answers: {}", info(&app));
         let answer = |data: Value| json!({"type": "result", "id": sent["id"], "ok": true, "data": data});
@@ -22722,13 +22636,13 @@ mod tests {
                 .collect()
         };
         // empty: the line invites, as the panel's last content row, and the input box under
-        // the panel keeps only its rule and info row
+        // the panel keeps only its rule
         let screen = rows(&mut terminal, &mut app);
         assert!(
             screen.iter().any(|r| r.contains("✎其他：直接写你的回答，enter发送")),
             "invitation missing: {screen:?}"
         );
-        assert_eq!(app.input_area.height, 2, "no draft rows in the box while the panel is open");
+        assert_eq!(app.input_area.height, 1, "no draft rows in the box while the panel is open");
         // the terminal cursor waits on the line, right after the pen
         let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
         assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2, pen_row));
@@ -22753,7 +22667,7 @@ mod tests {
         assert!(!app.own_answer_focused(), "the second esc steps the panel aside");
         let screen = rows(&mut terminal, &mut app);
         assert!(screen.iter().all(|r| !r.contains("✎其他")), "the line is gone with the panel: {screen:?}");
-        assert_eq!(app.input_area.height, 3, "the box holds a draft row again");
+        assert_eq!(app.input_area.height, 2, "the box holds a draft row again");
     }
 
     #[test]
