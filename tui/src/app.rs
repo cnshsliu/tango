@@ -2491,6 +2491,8 @@ pub struct App {
     todos_fold_area: Rect,
     /// mouse resting on the fold line: it lights up like the other clickable rows
     todos_fold_hover: bool,
+    /// the footer's reasoning-level button (the level alone, no `effort` word)
+    effort_area: Rect,
     picker_area: Rect,
     /// visible picker window rows → item index (None = group header row)
     picker_rows: Vec<Option<usize>>,
@@ -2782,6 +2784,7 @@ impl App {
             paste_preview_area: Rect::default(),
             todos_fold_area: Rect::default(),
             todos_fold_hover: false,
+            effort_area: Rect::default(),
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
             popup_area: Rect::default(),
@@ -7913,6 +7916,11 @@ impl App {
                             }
                             return false;
                         }
+                        if self.effort_area.width > 0 && self.effort_area.contains(pos) {
+                            self.picker = None;
+                            self.run_slash("/effort", serve);
+                            return false;
+                        }
                         // any other click outside closes it — the same dropdown rule as the
                         // quick replies and the prompt menu (the label shortcuts above still swap)
                         self.picker = None;
@@ -8110,6 +8118,11 @@ impl App {
                             // mode; the Shift+Tab key itself cycles
                             if self.mode_area.width > 0 && self.mode_area.contains(pos) {
                                 self.open_mode_picker();
+                                return false;
+                            }
+                            // the footer's level button opens the effort picker
+                            if self.effort_area.width > 0 && self.effort_area.contains(pos) {
+                                self.run_slash("/effort", serve);
                                 return false;
                             }
                             // the input rule's git labels (idle only): commit preloads
@@ -12735,10 +12748,11 @@ impl App {
         self.queue_area = queue_a;
         self.mode_area = Rect::default();
         self.model_area = Rect::default();
+        self.effort_area = Rect::default();
         if footer_h > 0 {
             let width = footer_a.width as usize;
             // the mode/model buttons keep priority; the place clips to whatever is left
-            let (right, mode_w, total_w) = self.mode_model_spans(width);
+            let (right, segs, total_w) = self.mode_model_spans(width);
             let place_room = width.saturating_sub(total_w);
             let place = clip_to_width(&self.place_string(), place_room);
             let pad = place_room.saturating_sub(display_width(&place));
@@ -12748,12 +12762,29 @@ impl App {
             ];
             spans.extend(right);
             f.render_widget(Paragraph::new(Line::from(spans)), footer_a);
-            let sep = usize::from(mode_w > 0 && total_w > mode_w) * 3;
-            if mode_w > 0 {
-                self.mode_area = Rect { x: footer_a.x + place_room as u16, y: footer_a.y, width: mode_w as u16, height: 1 };
-            }
-            if total_w > mode_w + sep {
-                self.model_area = Rect { x: footer_a.x + (place_room + mode_w + sep) as u16, y: footer_a.y, width: (total_w - mode_w - sep) as u16, height: 1 };
+            let mut x = place_room;
+            let mut k = 0;
+            while k < segs.len() {
+                let (tag, w) = segs[k];
+                if tag == 3 {
+                    x += w;
+                    k += 1;
+                    continue;
+                }
+                let mut ww = w;
+                let mut j = k + 1;
+                while j < segs.len() && segs[j].0 == tag {
+                    ww += segs[j].1;
+                    j += 1;
+                }
+                let r = Rect { x: footer_a.x + x as u16, y: footer_a.y, width: ww as u16, height: 1 };
+                match tag {
+                    0 => self.mode_area = r,
+                    1 => self.model_area = r,
+                    _ => self.effort_area = r,
+                }
+                x += ww;
+                k = j;
             }
         }
 
@@ -15098,45 +15129,60 @@ impl App {
     /// The footer's right end: the current mode and model as clickable buttons (they moved
     /// here from the input box's old info row). Returns the spans plus the mode width and the
     /// total width so draw() can lay out their hit rects; the buttons keep priority over place.
-    fn mode_model_spans(&self, room: usize) -> (Vec<Span<'static>>, usize, usize) {
+    fn mode_model_spans(&self, room: usize) -> (Vec<Span<'static>>, Vec<(u8, usize)>, usize) {
         let (provider, name) = match self.model.split_once('/') {
             Some((p, n)) => (p.to_string(), n.to_string()),
             None => (String::new(), self.model.clone()),
         };
         let mode = self.mode_label();
         let mut spans: Vec<Span<'static>> = Vec::new();
+        // tags: 0 mode, 1 model, 2 reasoning level, 3 separator — draw() turns them into rects
+        let mut segs: Vec<(u8, usize)> = Vec::new();
         let mut total = 0usize;
+        let mut sep = |spans: &mut Vec<Span<'static>>, segs: &mut Vec<(u8, usize)>, total: &mut usize, room: usize| {
+            if *total > 0 && *total + 3 <= room {
+                spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
+                segs.push((3, 3));
+                *total += 3;
+            }
+        };
         let mode_w = display_width(&mode).min(room);
         if !mode.is_empty() {
             spans.push(Span::styled(clip_to_width(&mode, mode_w).trim_end().to_string(), Style::default().fg(self.mode_color())));
+            segs.push((0, mode_w));
             total += mode_w;
         }
         if !name.is_empty() {
-            if !mode.is_empty() && total + 3 <= room {
-                spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
-                total += 3;
-            }
+            sep(&mut spans, &mut segs, &mut total, room);
             let left = room.saturating_sub(total);
             let full = display_width(&name) + 1 + display_width(&provider);
             if !provider.is_empty() && full <= left {
+                let nw = display_width(&name);
                 spans.push(Span::styled(name, self.theme.style(Tone::Text)));
+                segs.push((1, nw));
                 spans.push(Span::styled(format!(" {provider}"), self.theme.style(Tone::Muted)));
+                segs.push((1, 1 + display_width(&provider)));
                 total += full;
             } else {
                 let n = clip_to_width(&name, left).trim_end().to_string();
-                total += display_width(&n);
+                let w = display_width(&n);
                 spans.push(Span::styled(n, self.theme.style(Tone::Text)));
-            }
-            // the reasoning level in use, when set and it fits: ` · effort max`
-            if self.effort != "off" {
-                let shown = format!(" · effort {}", self.effort);
-                if display_width(&shown) <= room.saturating_sub(total) {
-                    total += display_width(&shown);
-                    spans.push(Span::styled(shown, self.theme.style(Tone::Text)));
-                }
+                segs.push((1, w));
+                total += w;
             }
         }
-        (spans, mode_w, total)
+        // the level alone is its own button — no `effort` word on screen
+        if self.effort != "off" && !self.effort.is_empty() {
+            sep(&mut spans, &mut segs, &mut total, room);
+            let left = room.saturating_sub(total);
+            let w = display_width(&self.effort).min(left);
+            if w > 0 {
+                spans.push(Span::styled(clip_to_width(&self.effort, w).trim_end().to_string(), self.theme.style(Tone::Text)));
+                segs.push((2, w));
+                total += w;
+            }
+        }
+        (spans, segs, total)
     }
 
     /// plain text of the status bar (tests and /statusline preview)
@@ -17333,6 +17379,21 @@ mod tests {
                 serve,
             );
         };
+        // the level is its own button, shown without the word "effort"
+        app.effort = "medium".into();
+        term.draw(|f| app.draw(f)).unwrap();
+        let e = app.effort_area;
+        assert!(e.width > 0, "level button has a rect");
+        let b = term.backend().buffer();
+        let at_e: String = (e.x..e.x + e.width).map(|x| b[(x, e.y)].symbol()).collect();
+        assert_eq!(at_e, "medium");
+        let whole: String = (0..80).map(|x| b[(x, e.y)].symbol()).collect();
+        assert!(!whole.contains("effort"), "no `effort` word on screen: {whole}");
+        click(&mut app, &mut serve, e);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "status", "the level button opens the effort picker");
+        // adding the level button shifts the footer: re-read the rects
+        let (m, p) = (app.mode_area, app.model_area);
         // the model button asks serve for the model list (the picker opens on the answer)
         click(&mut app, &mut serve, p);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -20462,12 +20523,13 @@ mod tests {
         app.frame(answer(json!({"model": "zhipu-plan/glm-5.4", "contextWindow": 200000,
                                "effort": "high", "efforts": ["low", "high", "max"]})), &mut serve);
         assert_eq!(app.effort, "high");
-        assert!(info(&app).ends_with("glm-5.4 zhipu-plan · effort high"), "{}", info(&app));
+        assert!(info(&app).ends_with("glm-5.4 zhipu-plan · high"), "{}", info(&app));
+        assert!(app.mode_model_spans(80).1.iter().any(|&(t, _)| t == 2), "the level is its own footer segment");
         // kept for this model: the level is still there after an /effort round trip through serve
         app.run_slash("/effort max", &mut serve);
         let set: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         app.frame(json!({"type": "result", "id": set["id"], "ok": true, "data": {"effort": "max", "efforts": ["low", "high", "max"]}}), &mut serve);
-        assert!(info(&app).ends_with(" · effort max"), "{}", info(&app));
+        assert!(info(&app).ends_with(" · max"), "{}", info(&app));
         // …and gone once it is off
         app.run_slash("/effort off", &mut serve);
         let off: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();

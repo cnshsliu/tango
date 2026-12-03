@@ -900,12 +900,13 @@ shade in the light theme) with a left bar colored by risk — plan orange, auto 
 ask blue (plan wins) — and the draft. The draft starts right under the rule, with no blank padding
 rows around it and no info row: the mode and model live on the footer instead.
 Under the block, on terminals of 24+ rows, a footer shows `~/dir:branch` on the left (refreshed by
-`/cd`) and the current **mode and model as two clickable buttons** on the right (e.g.
-`auto · claude-opus-5-5 apikeyfan`; with a level set `auto · glm-5.4 zhipu-plan · effort max`). The
-buttons keep priority: on a narrow screen the place clips first, then the level/provider drop and
-the model clips. Clicking the model button opens the model picker (same as `/model`) with the
-current model selected; clicking the mode button opens the mode picker (same as `/mode`) on the
-current mode; clicking the same button again closes its picker and clicking the other swaps to it.
+`/cd`) and the current **mode, model and reasoning level as three clickable buttons** on the right
+(e.g. `auto · claude-opus-5-5 apikeyfan · max` — the level shows alone, without the word `effort`,
+and only when one is set). The buttons keep priority: on a narrow screen the place clips first,
+then the level/provider drop and the model clips. Clicking the model button opens the model picker
+(same as `/model`) with the current model selected; clicking the mode button opens the mode picker
+(same as `/mode`) on the current mode; clicking the level button opens the effort picker (same as
+`/effort`); clicking the same button again closes its picker and clicking another swaps to it.
 (The old `shift+tab mode` / `ctrl+p commands` footer hints are gone; the keys themselves still work.)
 The bottom status bar (cost ·
 session · ctx, fitted to the terminal width — on a narrow screen ctx and sess go first, then the
