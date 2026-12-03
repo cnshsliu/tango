@@ -629,7 +629,8 @@ encodings; or change session files that already exist.
   suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
   **goes and does it** (the note's text is sent as the next prompt; the note stays on the list,
   marked ⚙, until the model's reply carries `?done` — completion is judged by the actual work, not
-  by the Enter that sent it. A `?todos` block from the model (one item per line) is rendered as a
+  by the Enter that sent it. A completed note (by `?done` or by `x`/[完成]) leaves the list and the
+  saved file entirely; finished items are not archived struck-through. A `?todos` block from the model (one item per line) is rendered as a
   numbered list and auto-added to `/todo` without per-item confirmation, so detected problems are
   never lost while you work through them; `?choice` still decides only the immediate next step.
   The chat previews the first five items and folds the rest into a `… N more in /todo` line, so a

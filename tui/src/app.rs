@@ -1881,7 +1881,7 @@ enum TodoAction {
     Run(usize),    // act on a suggestion: send "执行这条建议" as the next prompt
     Reply(usize),  // preload a heuristic question into the input box for answering
     Drop(usize),   // dismiss without acting
-    Done(usize),   // a note: tick / untick
+    Done(usize),   // a note: mark done — it leaves the list
     Work(usize),   // a note: send its text as the next prompt — go do it
 }
 
@@ -3976,14 +3976,23 @@ impl App {
             .unwrap_or_default();
         let Some(list) = all.get(&self.notes_key()).and_then(|v| v.as_array()) else { return };
         let mut at = note_slot(&self.todos);
+        let mut purged = false;
         for n in list {
             if let (Some(text), Some(done)) = (n["text"].as_str(), n["done"].as_bool()) {
+                // finished notes are gone for good: skip old done entries and clean the file
+                if done {
+                    purged = true;
+                    continue;
+                }
                 self.todos.insert(
                     at,
                     TodoItem { kind: TodoKind::Note { text: text.to_string(), done } },
                 );
                 at += 1;
             }
+        }
+        if purged {
+            self.save_notes();
         }
     }
 
@@ -3994,9 +4003,15 @@ impl App {
             TodoAction::Run(i) => self.run_suggestion(serve, i),
             TodoAction::Reply(i) => self.reply_question(i),
             TodoAction::Done(i) => {
-                if let Some(TodoKind::Note { done, .. }) = self.todos.get_mut(i).map(|t| &mut t.kind) {
-                    *done = !*done;
+                // a finished note leaves the list entirely — no struck-through archive
+                if matches!(self.todos.get(i).map(|t| &t.kind), Some(TodoKind::Note { .. })) {
+                    let head: String = match &self.todos[i].kind {
+                        TodoKind::Note { text, .. } => text.chars().take(40).collect(),
+                        _ => String::new(),
+                    };
+                    self.todos.remove(i);
                     self.save_notes();
+                    self.push(tr!("✓ 待办完成，已移出列表：{head}" | "✓ To-do done, removed from the list: {head}"), Tone::Success);
                 }
             }
             TodoAction::Work(i) => {
@@ -4053,7 +4068,7 @@ impl App {
                 };
                 self.todo_action(serve, act);
             }
-            // x ticks a note done / undone (the [完成] button); enter works on it instead
+            // x completes a note (the [完成] button) and removes it; enter works on it instead
             KeyCode::Char('x') if n > 0 => {
                 self.todo_action(serve, TodoAction::Done(sel))
             }
@@ -24031,11 +24046,11 @@ mod tests {
         assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
         assert_eq!(note(&app, 1), ("回复邮件".into(), false));
         app.key(KeyCode::Char('x').into(), &mut serve);
-        assert_eq!(note(&app, 1), ("回复邮件".into(), true));
-        assert!(serve.sent.is_empty(), "ticking is local");
-        app.key(KeyCode::Char('x').into(), &mut serve);
-        assert_eq!(note(&app, 1), ("回复邮件".into(), false), "x unticks too");
+        assert!(serve.sent.is_empty(), "completing is local");
+        assert_eq!(app.todos.len(), 2, "a finished note leaves the list (the choice stays)");
+        assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
         // d deletes the selected note and leaves the rest
+        app.run_slash("/todo 回复邮件", &mut serve);
         app.key(KeyCode::Char('d').into(), &mut serve);
         assert_eq!(app.todos.len(), 2);
         assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
@@ -24078,11 +24093,11 @@ mod tests {
         app.commit_stream();
         assert_eq!(app.todos.len(), 1, "no ?done → still on the list");
         assert_eq!(app.working_todo.as_deref(), Some("写回归测试"));
-        // x still ticks a note done manually (a fallback, local, sends nothing)
+        // x completes a note manually (a fallback, local, sends nothing) and removes it
         let before = serve.sent.len();
         app.key(KeyCode::Char('x').into(), &mut serve);
         assert_eq!(serve.sent.len(), before, "x is local");
-        assert!(matches!(&app.todos[0].kind, TodoKind::Note { done: true, .. }));
+        assert!(app.todos.is_empty(), "a completed note does not linger");
     }
 
     #[test]
@@ -24107,7 +24122,7 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/todo 甲一", &mut serve);
         app.run_slash("/todo 甲二", &mut serve);
-        app.key(KeyCode::Char('x').into(), &mut serve); // 甲二 done
+        app.key(KeyCode::Char('x').into(), &mut serve); // 甲二 done → gone
         app.serve_cwd = Some(dir.join("b"));
         app.run_slash("/todo 乙一", &mut serve);
         // a fresh app in a sees a's notes as they were left (open first, done after)
@@ -24115,14 +24130,36 @@ mod tests {
         again.notes_home = Some(dir.clone());
         again.serve_cwd = Some(dir.join("a"));
         again.load_notes();
-        assert_eq!(note_texts(&again), vec![("甲一".to_string(), false), ("甲二".to_string(), true)]);
+        assert_eq!(note_texts(&again), vec![("甲一".to_string(), false)], "done notes never come back");
         // deleting the last note removes the directory's entry instead of leaving []
         again.run_slash("/todo", &mut Serve::mock()); // open the list
-        again.key(KeyCode::Char('d').into(), &mut Serve::mock());
         again.key(KeyCode::Char('d').into(), &mut Serve::mock());
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("todos.json")).unwrap()).unwrap();
         assert!(saved.get(dir.join("a").to_str().unwrap()).is_none());
         assert!(saved.get(dir.join("b").to_str().unwrap()).is_some(), "b's notes untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_completed_note_leaves_the_list_and_the_file() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let dir = std::env::temp_dir().join("tango-todo-done-gone");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 买牛奶", &mut serve);
+        assert_eq!(app.todos.len(), 1);
+        app.key(KeyCode::Char('x').into(), &mut serve);
+        assert!(app.todos.is_empty(), "done notes do not linger struck through");
+        let saved = std::fs::read_to_string(dir.join("todos.json")).unwrap_or_default();
+        assert!(!saved.contains("买牛奶"), "the file forgets it too: {saved}");
+        // a fresh app in the same directory does not revive it
+        let mut again = App::new();
+        again.notes_home = Some(dir.clone());
+        again.serve_cwd = app.serve_cwd.clone();
+        again.load_notes();
+        assert!(again.todos.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
