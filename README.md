@@ -1347,6 +1347,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | key | what it does | set by |
 | --- | --- | --- |
 | `model` | default model id | `/model <id>` |
+| `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |
 | `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |
 | `theme` | `dark`, `light` or `auto` (terminal background via OSC 11, then `COLORFGBG`) | `/theme` |
 | `language` | the TUI's own text: `zh`, `en`, or `auto` (`LC_ALL`, `LC_MESSAGES`, `LANG`; else English). Missing means `auto`; `tango --language` covers one run without writing it | `/language [zh\|en\|auto]` |

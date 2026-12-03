@@ -2968,6 +2968,46 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
   }
 });
 
+test('effort survives a restart: hello reports it and the level stays in force', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000, efforts: ['low', 'medium', 'high'] }
+  ]));
+  const say = (text: string) => () =>
+    SSE({ choices: [{ delta: { content: text } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  mock.setScript(say('ok'));
+  const result = (s: any, id: number, what: string) => s.until((f: any) => f.type === 'result' && f.id === id, what);
+  const a = await startServe(home, work, port);
+  let b: Awaited<ReturnType<typeof startServe>> | undefined;
+  try {
+    const aId = (await a.until((f: any) => f.type === 'hello', 'hello a')).sessionId as string;
+    a.send({ id: 0, cmd: 'prompt', text: 'warm the session' });
+    await result(a, 0, 'first turn');
+    a.send({ id: 1, cmd: 'set_effort', level: 'high' });
+    assert.equal((await result(a, 1, 'set effort')).data.effort, 'high');
+    const cfg = JSON.parse(await readFile(join(home, 'config.json'), 'utf8'));
+    assert.equal(cfg.efforts?.['mock/mock'], 'high', 'the level is remembered per model');
+    const aExited = new Promise((r) => a.child.once('exit', r));
+    a.child.kill();
+    await aExited;
+    b = await startServe(home, work, port, { TANGO_RESUME: aId });
+    const hello = await b.until((f: any) => f.type === 'hello', 'hello b');
+    assert.equal(hello.effort, 'high', 'restart reports the remembered level');
+    b.send({ id: 2, cmd: 'prompt', text: 'still thinking hard' });
+    await result(b, 2, 'prompt after restart');
+    assert.ok(JSON.stringify(mock.requests.at(-1)).includes('high'), 'the level is still sent');
+  } finally {
+    a.child.kill();
+    b?.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('autorun: --run auto-starts and auto-feedbacks, bounded by depth; off and the depth cap stop it', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

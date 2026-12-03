@@ -13,6 +13,7 @@ import { keyProblem, loadModels, pickModel, sessionsDir, tangoDir } from './core
 import { installDiagnostics } from './core/diagnostics.js';
 import { installLspDiagnostics } from './core/lsp-diagnostics.js';
 import { EventBus } from './core/events.js';
+import { effortsFor } from './core/models/reasoning.js';
 import { mergeHookConfigs, runHooks, type HookConfig, type HookOutcome } from './core/hooks.js';
 import { resolveConfig, type Resolved } from './core/project-config.js';
 import { hookStdin, shellInvocation } from './core/shell.js';
@@ -532,5 +533,8 @@ export async function openAgent(args: HostArgs, perm: PermState): Promise<Opened
   const effective = stored ? models.find((m) => m.id === stored) ?? model : model;
   const maxTurns = args.maxToolRounds ?? cfg.maxTurns;
   const agent = makeAgent(effective, store, cwd, perm, { ...cfg, maxTurns, projectDir: resolved.project?.root });
+  // a level set earlier survives restarts: restore it if this model still takes it
+  const remembered = cfg.efforts?.[effective.id];
+  if (remembered && remembered !== 'off' && effortsFor(effective).includes(remembered)) agent.effort = remembered;
   return { agent, store, cwd, movedFrom, warning: keyProblem(effective), resolved };
 }

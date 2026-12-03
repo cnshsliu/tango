@@ -18,6 +18,8 @@ export const snapshotsDir = () => join(tangoDir(), 'snapshots');
 export interface Config {
   /** default model id, e.g. "deepseek/deepseek-flash" */
   model?: string;
+  /** reasoning level remembered per model id, so a restart keeps the level in force */
+  efforts?: Record<string, string>;
   /** Feishu/Lark custom-bot webhook; used by the notify tool and scheduled tasks */
   feishuWebhook?: string;
   /** false turns off secret redaction in tool output (default on); see redact.ts */

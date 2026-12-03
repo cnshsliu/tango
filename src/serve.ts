@@ -1458,6 +1458,12 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           );
         }
         agent.effort = raw === 'off' ? undefined : raw;
+        // remember per model so /restart (and new sessions) keep the level in force
+        const cfgE = await loadConfig();
+        const mapE = { ...cfgE.efforts };
+        if (raw === 'off') delete mapE[agent.model.id];
+        else mapE[agent.model.id] = raw;
+        await saveConfig({ ...cfgE, efforts: mapE });
         reply(cmd, true, { effort: agent.effort ?? 'off', efforts });
         return;
       }
@@ -1982,13 +1988,27 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
             return reply(cmd, false, undefined, `effort "${wanted}": ${model.id} takes ${efforts.join(' | ') || 'none'} | off`);
           // no effort given → the model's default (off); a level chosen for the previous model
           // that this one does not take is reported as dropped
+          const cfgM = await loadConfig();
+          const remembered = cfgM.efforts?.[model.id];
+          const useEffort =
+            wanted !== undefined
+              ? wanted !== 'off' ? wanted : undefined
+              : remembered && efforts.includes(remembered) ? remembered : undefined;
           const prevEffort = agent.effort;
-          const effortDropped = wanted === undefined && prevEffort && !efforts.includes(prevEffort) ? prevEffort : undefined;
-          agent.effort = wanted && wanted !== 'off' ? wanted : undefined;
+          const effortDropped =
+            wanted === undefined && prevEffort && !efforts.includes(prevEffort) && !useEffort ? prevEffort : undefined;
+          agent.effort = useEffort;
           agent.setModel(model);
           // an explicit switch becomes the default for new sessions — unless it is session-only
           const save = cmd.save !== false;
-          if (save) await saveConfig({ ...(await loadConfig()), model: model.id });
+          if (save) {
+            const mapM = { ...cfgM.efforts };
+            if (wanted !== undefined) {
+              if (wanted === 'off') delete mapM[model.id];
+              else mapM[model.id] = wanted;
+            }
+            await saveConfig({ ...cfgM, model: model.id, efforts: mapM });
+          }
           reply(cmd, true, {
             model: model.id,
             warning: keyProblem(model),
