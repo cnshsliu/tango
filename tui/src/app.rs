@@ -257,6 +257,27 @@ fn asciify(s: &str) -> String {
         .collect()
 }
 
+/// Where a protocol marker is a *directive* rather than prose mentioning it.
+/// Two rules kill the mis-parsed fragments: a marker inside inline backticks is code, not a
+/// directive; and the block markers (?choice / ?todos / ?done) stand alone on their line —
+/// anything after them on the same line means the model was talking *about* the marker.
+/// ?suggest keeps its inline form (the suggestion text follows it on the same line).
+fn directive_pos(line: &str, marker: &str, block: bool) -> Option<usize> {
+    let mut in_code = false;
+    let mut pos = 0usize;
+    while let Some(at) = line[pos..].find(marker) {
+        let at = pos + at;
+        // backtick span state up to this occurrence
+        in_code = line[..at].chars().filter(|&c| c == '`').count() % 2 == 1;
+        let rest = line[at + marker.len()..].trim();
+        if !in_code && (!block || rest.is_empty()) {
+            return Some(at);
+        }
+        pos = at + marker.len();
+    }
+    None
+}
+
 /// What a thinking line shows: short blocks in full; long ones as a preview with the
 /// hint glued after its …, or in full plus a collapse hint when expanded. `teach`: the
 /// first collapsed block of the run names the gesture; later ones only say how much
@@ -4949,7 +4970,7 @@ impl App {
                 continue;
             }
             // the ?choice marker opens the block wherever it sits in the line
-            if !in_choice && let Some(pos) = line.find("?choice") {
+            if !in_choice && let Some(pos) = directive_pos(line, "?choice", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     last_text = before.chars().take(60).collect();
@@ -4992,7 +5013,7 @@ impl App {
             // side suggestion: strip the marker (wherever it sits in the line), keep the
             // text in context, park it in todo
             // ?done: the model judged the worked to-do actually finished — remove it now
-            if let Some(pos) = line.find("?done") {
+            if let Some(pos) = directive_pos(line, "?done", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     self.push(before.to_string(), Tone::Text);
@@ -5001,7 +5022,7 @@ impl App {
                 i += 1;
                 continue;
             }
-            if let Some(pos) = line.find("?todos") {
+            if let Some(pos) = directive_pos(line, "?todos", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     self.push(before.to_string(), Tone::Text);
@@ -5017,10 +5038,10 @@ impl App {
                 while j < lines.len() {
                     let l = lines[j].trim();
                     if l.is_empty()
-                        || l.contains("?choice")
-                        || l.contains("?suggest")
-                        || l.contains("?todos")
-                        || l.contains("?done")
+                        || directive_pos(l, "?choice", true).is_some()
+                        || directive_pos(l, "?suggest", false).is_some()
+                        || directive_pos(l, "?todos", true).is_some()
+                        || directive_pos(l, "?done", true).is_some()
                     {
                         break;
                     }
@@ -5070,7 +5091,7 @@ impl App {
                 i = j;
                 continue;
             }
-            if let Some(pos) = line.find("?suggest") {
+            if let Some(pos) = directive_pos(line, "?suggest", false) {
                 let before = line[..pos].trim_end();
                 let rest = line[pos + "?suggest".len()..].trim();
                 if !before.is_empty() {
@@ -19672,6 +19693,21 @@ mod tests {
             1
         );
         assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
+    }
+
+    #[test]
+    fn prose_mentioning_a_marker_is_not_a_directive() {
+        let mut app = App::new();
+        // backticked mentions, quoted mentions and mid-line talk *about* the markers
+        app.stream = "核对：`?todos` 只是标记名\n「?todos fold line is clickable」是描述\n?choice 的选项会进待办\n完成。?done 判定由模型给出\n`?suggest` 也收在列表里".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty(), "no bogus todos: {:?}", app.todos.iter().map(|t| format!("{:?}", t.kind)).collect::<Vec<_>>());
+        assert!(app.choices.is_none(), "no bogus choice panel");
+        assert!(app.lines.iter().any(|l| l.text.contains("?todos 只是标记名")), "prose stays prose");
+        // a real block still parses
+        app.stream = "?todos\n- 真待办".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
     }
 
     #[test]

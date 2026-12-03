@@ -880,7 +880,10 @@ change: `idle` at the input box (including a collapsed `?choice` panel), `workin
 runs, `blocked:kind=permission` while the y/n/a dialog is open, `blocked:kind=question` while a
 `?choice` panel is open, and `clear` while Neovim owns the terminal and on exit. Orca uses this to
 recognize a tango pane and to type `orca orchestration check` mail notes only when tango is at its
-prompt; terminals that don't know the sequence ignore it. A `?choice` block from the model opens a
+prompt; terminals that don't know the sequence ignore it. Markers are directives only in their
+ directive form: `?choice` / `?todos` / `?done` stand alone on their line, `?suggest` may sit inline;
+ backticked or mid-sentence mentions of a marker are prose and never create to-dos or choices.
+ A `?choice` block from the model opens a
 pick panel (↑↓/click, Enter, or an option number + Enter). Long questions and option labels wrap inside the
 panel — it grows to 100 columns on a wide terminal, and on a narrow one its key hint wraps too, so nothing is
 cut off. Its last line takes your own answer: type it

@@ -152,6 +152,11 @@ item; the marker and any raw structure never reach the screen as prose. Use ?cho
 single immediate decision (which to fix first); the ?todos block keeps the rest on the list so
 nothing is forgotten while the user works through them one by one.
 
+Marker hygiene: ?choice, ?todos and ?done are directives only when they stand alone on their line
+(nothing after them); ?suggest may sit inline with its text after it. When you merely *talk about*
+a marker in prose, wrap it in backticks (\`?todos\`) — backticked or mid-sentence mentions are never
+parsed as directives, so explaining the protocol cannot accidentally create to-dos or choices.
+
 When the user sends a to-do task (a prompt marked as a to-do), it stays on their list while you
 work on it. Judge completion by the actual work, not by being asked: only when the task is really
 finished, end your reply with a line
