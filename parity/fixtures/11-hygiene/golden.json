@@ -4,7 +4,7 @@
    "type": "hello",
    "protocol": 1,
    "version": "0.2.0",
-   "sessionId": "fe670783-2ee1-4779-ab9d-27041c626545",
+   "sessionId": "a358b255-01b0-4d73-a6f5-7c7ebf234778",
    "holdsContent": false,
    "staleSnapshots": {
     "sessions": 0,
@@ -13,7 +13,7 @@
    },
    "snapshotAsk": true,
    "model": "mock/mock",
-   "cwd": "/private/var/folders/5d/16t63b7s1z7bvp1_v78nrttm0000gn/T/tango-parity-work-2yPjZX",
+   "cwd": "/private/var/folders/5d/16t63b7s1z7bvp1_v78nrttm0000gn/T/tango-parity-work-XBl5n8",
    "branch": "",
    "sessionName": "",
    "mode": "ask",
@@ -127,7 +127,7 @@
   },
   {
    "type": "notice",
-   "text": "🧹 1 项技能/MCP 已 ≥14 天未使用，约 32 token 随每次请求携带 · /hygiene 查看或一键关闭"
+   "text": "🧹 1 项技能/MCP 已 ≥14 天未使用，约 6 token 随每次请求携带 · /hygiene 查看或一键关闭"
   },
   {
    "type": "result",
@@ -140,7 +140,7 @@
       "name": "oldskill",
       "enabled": true,
       "days": 20,
-      "tokens": 32,
+      "tokens": 6,
       "stale": true
      }
     ],
