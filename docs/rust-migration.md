@@ -1,0 +1,141 @@
+# Tango 全量 Rust 重写 · 迁移计划与 Parity 方案（v1, 2026-12-04）
+
+状态：**计划稿，未动代码**。决策：全量 Rust 重写非 Rust 部分（用户 2026-12-04 拍板）。
+参照：`xai-org/grok-build`（Rust CLI/TUI + agent runtime）、`openai/codex`、`block/goose`。
+
+## 0. 目标与非目标
+
+**目标**
+- 单一原生二进制（serve + CLI），无 Node 依赖；Rust TUI 保持现状并最终与 core 同仓库同发布。
+- 行为、协议、磁盘格式**完全兼容**：现有会话、配置、hooks、presets、模型 id 全部继续可用。
+- 迁移期间功能不长期停摆：绞杀者（strangler）逐模块切流，TS 参照实现保留到切流完成。
+
+**非目标**
+- 不改 TUI 交互/视觉（30k 行 Rust 不动，除 serve 启动方式）。
+- 不借机重设计协议/会话格式（兼容优先； redesign 另立项）。
+- 不追求性能指标最大化（先 parity，后优化）。
+
+## 1. 兼容不变量（parity 的验收对象）
+
+1. **serve JSONL 协议**：命令集、帧集、字段名/语义、排队/中断/权限时序（README「Serve protocol」）。
+2. **会话 JSONL**：entry kind/字段/顺序；compaction、rewind、handoff/mail/todo 语义；跨实现互读互写。
+3. **磁盘布局**：`~/.tango/`（sessions/locks/messages/handoffs/todos.json/usage.json/gateway-catalog.json/
+   presets.cache.json/env/models.json/config.json/snapshots/worktrees）；git checkpoints refs 命名。
+4. **hooks 语义**：事件集、matcher、exit 2 阻断、stdout JSON additionalContext、超时杀进程、env 注入
+   （含 `TANGO_ENV_FROM_FILE`）、Windows pwsh/5.1 兼容。
+5. **vendor 适配**：openai-completions/responses、anthropic、gemini 的流式 deltas、tool-call 拼装、
+   reasoning/thought signature 回传、重试/降级/错误文案。
+6. **权限规则**：suggestRules/parseRule/「a」记忆、full-access 确认、plan/ask/auto/readonly 语义。
+7. **presets/网关**：内置表、远程 presets 签名（ed25519）、三源动态目录与缓存、旧 id 别名。
+8. **i18n 文案**：zh/en 字符串逐字一致（含 notice/错误/提示），由共享字符串表保证（见 §5.4）。
+9. **CLI/launch**：参数、`--resume/--continue/--sessions/--models`、launch 救援目录、task daemon/launchd。
+
+## 2. 现状清点与端口顺序（TS 16,013 行 / 70 文件；测试 13,122 行 / 431 用例）
+
+| 层 | 模块（LOC） | Rust 归属 crate | 端口顺序 |
+|---|---|---|---|
+| 叶子/纯函数 | types(268) paths fs-retry env-file(≈120) liveness shell-brief bash-brief | `tango-core` | M1 |
+| 配置/存储 | config(269) project-config(254) session(449) cwds launch-dir git-snapshot(384) checkpoint | `tango-core` | M2 |
+| 协作/队列 | handoff(214) mail hygiene gateways bgtask(211) events | `tango-core` | M2 |
+| 权限/hooks | permissions(704) hooks | `tango-core` | M2 |
+| 模型/适配 | models/registry(1192) util(372) reasoning openai anthropic remote-presets(354) | `tango-providers` | M3 |
+| agent 循环 | agent(625) context images | `tango-core` | M3 |
+| 工具 | tools/*（bash/edit/read/grep/glob/task/office(507)/lsp(247)…） | `tango-tools` | M4 |
+| 外部协议 | mcp(283) mcp-remote mcp-catalog lsp(385) lsp-diagnostics diagnostics | `tango-mcp`/`tango-tools` | M4 |
+| 入口 | serve(2805) host(540) cli(713) npm-bin env-proxy doctor | `tango-serve`/`tango-cli` | M5 |
+
+Rust 侧已有：`tui/`（29,915 行）保持；新增 workspace crates 见 §3。
+
+## 3. 目标仓库布局（cargo workspace，参照 grok-build）
+
+```
+Cargo.toml            # workspace
+crates/
+  tango-core/         # 会话/配置/权限/hooks/协作/agent 循环/事件
+  tango-providers/    # vendor 适配 + presets/签名 + 网关目录
+  tango-tools/        # 内置工具 + office + 诊断
+  tango-mcp/          # MCP stdio/remote + LSP 客户端
+  tango-serve/        # JSONL serve（bin: tango-serve）
+  tango-cli/          # REPL/一次性/launch（bin: tango）
+tui/                  # 现有 ratatui 客户端（不动）
+parity/               # 录制器、归一化 diff、fixtures（§5）
+strings/zh.json en.json  # 共享文案表（TS 与 Rust 同读，§5.4）
+```
+
+发布：`tango` 单二进制内嵌 serve（同进程线程/子命令），TUI 仍独立二进制或同包；install.sh 去 Node 检查。
+
+## 4. 绞杀迁移策略
+
+- **双实现并存**：TS serve 保留为参照；Rust serve 独立 bin。launcher 按 `TANGO_CORE=rust|ts`
+  （默认 ts 直到 M5 退出）选择 spawn 谁；协议相同故 TUI 无感。
+- **按命令切流**：M5 内逐命令把默认路由切到 Rust（先只读：status/models/sessions/history/…，
+  再写：prompt/工具循环/权限），每切一批跑全量 parity + 真实会话冒烟。
+- **回滚**：任一命令 parity 失败 → 该命令路由回 TS，不阻塞其它命令。
+- **功能政策**：迁移期新功能**只落 TS**，随切流批次移植；避免双写漂移。M6 后 TS 冻结为一个 release 的fallback，随后删除。
+
+## 5. Parity 方案（验收核心）
+
+### 5.1 录制 fixtures（TS 为金标准）
+- `parity/record.mjs`：以脚本化 stdin 驱动 TS serve，录 `{stdin.jsonl, stdout.jsonl, env, home-snapshot}`。
+- 场景集（≥60）：prompt+工具循环、权限 ask/allow/deny/「a」、queue/steer/interrupt、compact/rewind/redo/
+  fork/branch、handoff/takeover/mail/todo/?todos、hygiene、gateways 动态目录（mock server）、hooks 全事件
+  （含 exit 2/超时/stdout JSON）、MCP mock、LSP mock、checkpoints/snapshot、resume/continue、错误路径
+  （缺 key/401/500/超时/坏 JSON/缺 cwd）、Windows 子集另录。
+- vendor 流式 fixtures：录真实/mock SSE body（四家），单元级对比解析出的 events/Message/tool-call/signature。
+
+### 5.2 帧级 diff（归一化后逐帧比）
+- 归一化剔除易变字段：`ts/queuedAt/fetchedAt/ago/ms/pid/sessionId/queueId/cost 计时/elapsed`；
+  id 类替换为序号映射；notice 文案**不**归一化（必须逐字一致）。
+- 比较：帧序列顺序 + 类型 + 归一化 payload 深比；允许集合内无序的仅 `tools` 列表等显式白名单。
+- 工具：`parity/diff.mjs`（TS/Rust 输出皆可读），CI job `parity` 每 PR 跑全量 fixtures。
+
+### 5.3 跨实现互操作
+- 会话互写：TS 建会话→Rust resume 追加→TS resume 读回，entry schema 与顺序一致；反向亦然。
+- 配置/env/presets 缓存/锁文件互读；locks 的 pid 判活语义一致（含 recycled pid）。
+- checkpoints：Rust 写的 refs 能被 TS rewind 读，反之亦然。
+
+### 5.4 文案与规则共享
+- `strings/{zh,en}.json` 由 TS 现状抽取生成；Rust 编译期 include；docs-guard 增检「两侧字符串表一致」。
+- 权限规则表、reasoning efforts 表、内置 presets 表抽为共享 JSON（单一事实源），两侧同读，杜绝漂移。
+
+### 5.5 属性/单元测试移植
+- 431 用例按模块移植为 Rust tests（优先纯函数：fuzzy match、parseRule、SSE 拼装、frontmatter、
+  token 估算、签名验证、rename 重试语义）；目标：移植率 100% 或显式豁免清单（评审签认）。
+
+### 5.6 平台与性能
+- CI 矩阵：macOS arm64/x64、linux x64/arm64、windows x64/arm64（hooks pwsh/5.1、EPERM rename、路径分隔）。
+- 性能预算（parity 后再优化）：冷启动 ≤ TS 的 50%；空闲 RSS ≤ 80MB；prompt 首帧延迟不劣于 TS +10%。
+
+### 5.7 退出门槛（每里程碑）
+- 该层 fixtures 全绿 + 移植测试全绿 + 互操作绿 + 文案表一致 + 无未签认豁免 → 才允许切流/进入下一层。
+
+## 6. 里程碑与估时（单人全职假设；含回归加固）
+
+| # | 内容 | 估时 | 退出条件 |
+|---|---|---|---|
+| M0 | parity  harness：录制器/diff/ fixtures 首批 20 + CI job；共享字符串/规则表抽取 | 1 周 | harness 能判 TS vs TS 全绿 |
+| M1 | 叶子模块 Rust 化 + 单测移植 | 1 周 | 叶子 fixtures/属性绿 |
+| M2 | 配置/会话/权限/hooks/协作/队列 | 1.5 周 | 互操作绿、hooks 全事件绿 |
+| M3 | providers + agent 循环（四家流式） | 2 周 | vendor fixtures 绿、错误文案逐字绿 |
+| M4 | tools + MCP + LSP + office | 2 周 | 工具循环 fixtures 绿 |
+| M5 | serve/cli 全命令切流（默认 rust）、launcher/install 去 Node | 1.5 周 | 全量 parity 绿 + 真实会话冒烟 |
+| M6 | Windows 硬化、性能、TS fallback 一个 release 后删除 | 1.5 周 | 矩阵绿、预算达标 |
+
+合计 ≈ **10.5 周（~2.5 个月）**；双人可压缩到 ~6–7 周（M3/M4 并行）。
+
+## 7. 风险与缓解
+
+- **vendor 流式边缘语义**（signature、tool deltas 分片、重试）：fixtures 录真实流量 + 影子双跑对比；M3 不切流直到全绿。
+- **Windows 语义重踩**：M0 就录 Windows fixtures；pwsh/5.1、EPERM、长路径早测。
+- **文案/规则漂移**：共享表 + docs-guard 强制（§5.4）。
+- **迁移期功能速度**：新功能只落 TS、批次移植（§4）；每周 parity 报告可见进度。
+- **SEA/签名不再需要**：原生后 macOS 签名/公证对象变为 Rust 二进制（一次配置）。
+- **估时偏差**：M0 结束用实际速度重估 M3/M4；偏差 >30% 时重新决策（可退守 SEA）。
+
+## 8. 开放问题（需拍板）
+
+1. 单二进制内嵌 serve 的形态：同进程子命令（推荐）vs 双二进制同包。
+2. MCP 客户端：自研 JSON-RPC（可控）vs `rmcp` crate（省事但语义需对齐）。
+3. office 工具（ooxml 295 行 + zip）：Rust `zip`+`quick-xml` 重写 vs 保留为可选外部 helper。
+4. TS fallback 保留几个 release（建议 1）。
+5. 迁移期是否冻结大功能（建议：冻结协议面变更，其它照常落 TS）。

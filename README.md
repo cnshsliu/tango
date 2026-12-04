@@ -5,7 +5,7 @@
 A light agent harness for work and code. China-first: DeepSeek / Kimi / Qwen / GLM work
 out of the box with a single API key, no proxy.
 
-How to use it day to day: [docs/handbook.md](docs/handbook.md).
+How to use it day to day: [docs/handbook.md](docs/handbook.md). The full-Rust rewrite plan and parity scheme live in [docs/rust-migration.md](docs/rust-migration.md).
 
 ## Status
 
