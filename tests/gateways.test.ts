@@ -56,3 +56,24 @@ test('gateways: live catalog per source, cache-first, a failure keeps the last g
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('renamed source ids: old cache keys and old model ids still resolve', async () => {
+  const home = await mkdtemp(join(tmpdir(), 'tango-gw-ren-'));
+  const prev = process.env.TANGO_HOME;
+  process.env.TANGO_HOME = home;
+  try {
+    const { writeFileSync, mkdirSync } = await import('node:fs');
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, 'gateway-catalog.json'), JSON.stringify({ 'hub-tknet': { fetchedAt: new Date().toISOString(), ids: ['m-one'] } }));
+    const { catalogSpecs, readCatalogCache } = await import('../src/core/gateways.js');
+    assert.ok(readCatalogCache()['tkhub'], 'the cached catalog moves to the new id');
+    const specs = catalogSpecs();
+    assert.ok(specs.some((m) => m.id === 'tkhub/m-one'));
+    const { pickModel } = await import('../src/core/config.js');
+    assert.equal(pickModel(specs, {}, 'hub-tknet/m-one').id, 'tkhub/m-one', 'old ids resolve');
+  } finally {
+    if (prev === undefined) delete process.env.TANGO_HOME;
+    else process.env.TANGO_HOME = prev;
+    await rm(home, { recursive: true, force: true });
+  }
+});

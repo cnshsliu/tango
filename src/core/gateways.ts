@@ -19,9 +19,9 @@ export interface Gateway {
 }
 
 export const GATEWAYS: Gateway[] = [
-  { id: 'tknet', label: 'TkNet P2P', baseUrl: 'https://tknet.ai/api/v1', keyEnv: 'TKNET_API_KEY' },
-  { id: 'hub-tknet', label: 'TkNet Hub', baseUrl: 'https://hub.tknet.ai/v1', keyEnv: 'HUB_TKNET_API_KEY' },
-  { id: 'hub-ruaara', label: 'Ruaara', baseUrl: 'https://hub.ruaara.com/v1', keyEnv: 'HUB_RUAARA_API_KEY' }
+  { id: 'tknet', label: 'Tknet', baseUrl: 'https://tknet.ai/api/v1', keyEnv: 'TKNET_API_KEY' },
+  { id: 'tkhub', label: 'TokenHub', baseUrl: 'https://hub.tknet.ai/v1', keyEnv: 'HUB_TKNET_API_KEY' },
+  { id: 'ruaara', label: 'Ruaara', baseUrl: 'https://hub.ruaara.com/v1', keyEnv: 'HUB_RUAARA_API_KEY' }
 ];
 
 /** Test/advanced override: a JSON array of Gateway objects replaces the built-in three. */
@@ -48,7 +48,15 @@ const FETCH_MS = 3000;
 
 export function readCatalogCache(): Record<string, GatewayCache> {
   try {
-    return JSON.parse(readFileSync(cacheFile(), 'utf8'));
+    const raw = JSON.parse(readFileSync(cacheFile(), 'utf8')) as Record<string, GatewayCache>;
+    // source ids were renamed once; carry the cached catalogs over instead of refetching
+    for (const [old, now] of [['hub-tknet', 'tkhub'], ['hub-ruaara', 'ruaara']] as const) {
+      if (raw[old] && !raw[now]) {
+        raw[now] = raw[old];
+        delete raw[old];
+      }
+    }
+    return raw;
   } catch {
     return {};
   }

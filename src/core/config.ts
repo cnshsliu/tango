@@ -237,7 +237,8 @@ export function fuzzyMatch(haystack: string, needle: string): boolean {
  * else first model whose API key exists.
  */
 export function pickModel(models: ModelSpec[], cfg: Config, wanted?: string): ModelSpec {
-  const q = wanted ?? cfg.model;
+  // source ids were renamed once (hub-tknet -> tkhub, hub-ruaara -> ruaara); old configs still work
+  const q = (wanted ?? cfg.model)?.replace(/^hub-tknet\//, 'tkhub/').replace(/^hub-ruaara\//, 'ruaara/');
   if (q) {
     const exact = models.find((m) => m.id === q);
     if (exact) return exact;
