@@ -136,7 +136,7 @@ export function normalize(frames) {
     if (typeof v === 'string')
       return mapId(v)
         .replace(AGO, '<ago>')
-        .replace(/tango-parity-(work-)?[A-Za-z0-9]+/g, '<tmp>');
+        .replace(/[^"\s]*tango-parity-(work-)?[A-Za-z0-9]+/g, '<tmp>');
     return v;
   };
   return frames.map(walk);
