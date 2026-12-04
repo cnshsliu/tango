@@ -8327,6 +8327,9 @@ impl App {
         if let Some((kind, item)) = picked {
             match kind {
                 PickerKind::Model => {
+                    if item.id.is_empty() {
+                        return; // a "set the key" hint row, not a model
+                    }
                     if item.warn {
                         self.push(
                             tr!("! {} 没有配置 api key" | "! {} has no api key configured", item.id),
@@ -10588,7 +10591,7 @@ impl App {
                         }
                         (Pending::Models, true) => {
                             let cur = d["current"].as_str().unwrap_or("").to_string();
-                            let items: Vec<PickItem> = d["models"]
+                            let mut items: Vec<PickItem> = d["models"]
                                 .as_array()
                                 .map(|a| {
                                     a.iter()
@@ -10614,6 +10617,24 @@ impl App {
                                         .collect()
                                 })
                                 .unwrap_or_default();
+                            // a source without a key says so instead of showing an empty group
+                            if let Some(gs) = d["gateways"].as_array() {
+                                for g in gs {
+                                    if g["hasKey"].as_bool().unwrap_or(false) {
+                                        continue;
+                                    }
+                                    let env = g["keyEnv"].as_str().unwrap_or("?");
+                                    let label = g["label"].as_str().unwrap_or("?");
+                                    items.push(PickItem {
+                                        group: label.to_string(),
+                                        id: String::new(),
+                                        label: tr!("需设置 {env}" | "set {env} to list this source"),
+                                        note: tr!("{label} · 设置后重开 /model 动态列出" | "{label} · reopen /model once set"),
+                                        warn: true,
+                                        current: false,
+                                    });
+                                }
+                            }
                             // grok's model picker: each model shows its reasoning level, ←→ changes
                             // it for the highlighted row, Enter switches to both
                             let mut picker = Picker::new(PickerKind::Model, items);
@@ -17511,6 +17532,30 @@ mod tests {
             "two-line layout: title and meta on separate rows"
         );
         assert!(meta_y > topic_y, "meta below the title");
+    }
+
+    #[test]
+    fn model_picker_shows_a_set_the_key_row_for_keyless_sources() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/model", &mut serve);
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"current": "mock/mock", "models": [
+                {"id": "mock/mock", "keyed": true, "contextWindow": 200000, "platform": "mock", "region": null, "efforts": []}
+            ], "gateways": [
+                {"id": "hub-tknet", "label": "hub-tknet", "keyEnv": "HUB_TKNET_API_KEY", "hasKey": false, "count": 0}
+            ]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().expect("picker");
+        let hint = p.items.iter().find(|i| i.id.is_empty()).expect("hint row");
+        assert!(hint.label.contains("HUB_TKNET_API_KEY"));
+        assert_eq!(hint.group, "hub-tknet");
+        let before = serve.sent.len();
+        app.picker.as_mut().unwrap().sel = p.items.iter().position(|i| i.id.is_empty()).unwrap();
+        app.accept_picker(&mut serve);
+        assert_eq!(serve.sent.len(), before, "a hint row is not a model");
     }
 
     #[test]

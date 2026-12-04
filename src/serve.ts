@@ -36,6 +36,7 @@ import { SessionStore, relativeTime, shortId } from './core/session.js';
 import { allSubAgents } from './core/tools/task.js';
 import { cancelHandoff, drainHandoffs, fullTranscript, listHandoffs, purgeExpiredHandoffs, queueHandoff } from './core/handoff.js';
 import { estTokens, itemAgeDays, loadUsage, markSeen, markUsed, type HygieneItem } from './core/hygiene.js';
+import { refreshCatalogs } from './core/gateways.js';
 import { drainMail, sendMail } from './core/mail.js';
 import { cleanStaleLocks, holdSessionLock, liveSessionLocks, sessionHolder } from './core/session-lock.js';
 import { stillHolds } from './core/liveness.js';
@@ -2022,10 +2023,14 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         return;
       }
       case 'models': {
+        // the three gateway sources answer /models with the user's key (cache-first); the
+        // picker merges those live catalogs with the built-in/user presets
+        const gateways = await refreshCatalogs();
         // a tknet preset the gateway no longer lists is not offered (explicit ids still work)
         const models = groupModels((await loadModels()).filter((m) => !isGatewayAbsent(m))).flatMap(([, list]) => list);
         reply(cmd, true, {
           current: agent.model.id,
+          gateways,
           models: models.map((m) => ({
             id: m.id,
             keyed: hasKey(m),

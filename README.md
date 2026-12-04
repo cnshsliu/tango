@@ -65,6 +65,18 @@ China and international accounts of the same vendor use different keys. `kimi/ki
 `kimi-intl/kimi-k3.1-pro` both read `KIMI_API_KEY`, so only the one matching your account works;
 point the other at a different variable in `models.json` if you have both. The default model is the first preset with a key set, which is `tknet/claude-sonnet-5-5`.
 
+### Gateway sources: three, catalogs live
+
+Tango knows three gateway sources out of the box — separate services, separate keys:
+`tknet.ai/api/v1` (`TKNET_API_KEY`), `hub.tknet.ai/v1` (`HUB_TKNET_API_KEY`) and
+`hub.ruaara.com/v1` (`HUB_RUAARA_API_KEY`). Their model catalogs are **not** baked in: `/models`
+on each keyed source is asked when the model picker opens (cache-first, 10 min), and the answers
+merge into `/model` grouped by source, beside the built-in and `models.json` presets. A source
+without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
+good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
+0) and a 128k context default; described presets keep their checked prices. The built-in tknet
+presets above remain the offline, price-checked recommendation and the default.
+
 ### Remote presets: the living list
 
 The built-in presets are a snapshot that works offline. On top of them tango reads a file
@@ -105,7 +117,7 @@ opens, and the next start takes the file's default.
 - `remove` and `presets` are applied before `~/.tango/models.json`, which still wins.
 - `schema` larger than this tango reads: the whole file is ignored, the previous copy stays.
 
-When `TKNET_API_KEY` is set, a start also asks the gateway's own `/models` once: a tknet preset
+When a gateway key is set, the picker also asks that source's own `/models` (cache-first): a tknet preset
 the gateway no longer lists is not offered in the picker (it is not deleted — the listing may
 fail, and then nothing is hidden); `tango --models` marks it `网关上已没有`.
 
@@ -119,6 +131,7 @@ verifying signature is treated as never fetched.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `remotePresets: false`    | in `config.json`: neither fetch nor apply the file — built-ins and `models.json` only                                      |
 | `TANGO_PRESETS=off`       | the same, for one run                                                                                                      |
+`TANGO_GATEWAYS_JSON` replaces the three built-in gateway sources with a JSON array of `{id,label,baseUrl,keyEnv}` (tests and private gateways).
 | `TANGO_PRESETS_URL`       | another file (a test, a self-hosted one); it is not redirected from and must be signed like the default                    |
 | `TANGO_PRESETS_PUBKEY`    | the verifying key as SPKI PEM: a rotation, or a test's own pair                                                           |
 

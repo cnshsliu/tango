@@ -2968,6 +2968,40 @@ test('handoff --full: the transcript is copied with no model call; the sender ke
   }
 });
 
+test('models: the gateway sources\' live catalogs merge into the picker list', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  const port = (mock.server.address() as AddressInfo).port;
+  const cat = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ data: [{ id: 'live-one' }] }));
+  });
+  await new Promise<void>((r) => cat.listen(0, '127.0.0.1', r));
+  const catPort = (cat.address() as AddressInfo).port;
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'mock-model', api: 'openai-completions', baseUrl: `http://127.0.0.1:${port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 200_000 }
+  ]));
+  const a = await startServe(home, work, port, {
+    TANGO_GATEWAYS_JSON: JSON.stringify([{ id: 'gw', label: 'gw', baseUrl: `http://127.0.0.1:${catPort}/v1`, keyEnv: 'MOCK_SERVE_KEY' }])
+  });
+  try {
+    await a.until((f: any) => f.type === 'hello', 'hello');
+    a.send({ id: 1, cmd: 'models' });
+    const d = (await a.until((f: any) => f.type === 'result' && f.id === 1, 'models')).data;
+    assert.equal(d.gateways.length, 1);
+    assert.equal(d.gateways[0].hasKey, true);
+    assert.ok(d.models.some((m: any) => m.id === 'gw/live-one'), 'the live catalog is in the list');
+    assert.ok(d.models.some((m: any) => m.id === 'mock/mock'), 'presets stay');
+  } finally {
+    a.child.kill();
+    mock.server.close();
+    cat.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
 test('sessions live:true lists only open windows, so /share targets a running tango', async () => {
   const mock = await startMock();
   const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));

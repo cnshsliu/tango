@@ -6,6 +6,7 @@ import type { ModelSpec } from './types.js';
 import { tangoDir } from './paths.js';
 import { presets } from './models/registry.js';
 import { mergePresets, noteRemoteApplied, readPresetsCacheSync, remoteDefault, remotePresetsEnabled } from './remote-presets.js';
+import { catalogSpecs } from './gateways.js';
 import { resolveApiKey } from './models/util.js';
 
 export { tangoDir };
@@ -188,7 +189,10 @@ export async function loadModels(): Promise<ModelSpec[]> {
   const user = await readJson<ModelSpec[]>(join(tangoDir(), 'models.json'));
   const remote = remotePresetsEnabled(await loadConfig()) ? readPresetsCacheSync()?.data : undefined;
   noteRemoteApplied(remote?.default);
-  return mergePresets(presets, remote, user ?? []);
+  const base = mergePresets(presets, remote, user ?? []);
+  // the gateways' live catalogs add models nobody described yet; described ones keep their prices
+  const known = new Set(base.map((m) => m.id));
+  return [...base, ...catalogSpecs().filter((m) => !known.has(m.id))];
 }
 
 export function hasKey(spec: ModelSpec): boolean {
