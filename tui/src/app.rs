@@ -8607,19 +8607,8 @@ impl App {
 
     /// A prompt joins the local queue: sent in order when the running turn finishes
     fn enqueue_prompt(&mut self, text: String, images: Vec<String>, label: Option<String>) {
-        let head: String = label
-            .clone()
-            .or_else(|| text.lines().next().map(|l| l.chars().take(40).collect()))
-            .unwrap_or_default();
         self.local_queue.push(QueuedPrompt { text, images, label });
-        self.push(
-            tr!(
-                "≡ 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "≡ Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
-                self.local_queue.len(),
-                head = head
-            ),
-            Tone::Muted,
-        );
+        // no chat line: the Queued panel above the input already lists it (count + Steer)
     }
 
     /// Slash commands kept while a turn ran (WAITS_FOR_TURN) go out now, in the order typed;
@@ -9163,14 +9152,7 @@ impl App {
                     label: None,
                 });
                 self.restore_draft(draft);
-                let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
-                self.push(
-                    tr!(
-                        "≡ 已排队 {}（依次自动发送 · /queue 管理 · ctrl+c 只打断当前）：{head}" | "≡ Queued {} (sent in order · /queue manages them · ctrl+c interrupts only the current turn): {head}",
-                        self.local_queue.len()
-                    ),
-                    Tone::Muted,
-                );
+                // the Queued panel is the only queue surface; no redundant chat line
             } else if self.busy {
                 self.push(t("输入为空 — 没有可排队的内容", "The input is empty — nothing to queue"), Tone::Muted);
             } else {
@@ -24977,7 +24959,7 @@ mod tests {
         app.run_slash("/commit-push", &mut serve);
         assert!(serve.sent.is_empty(), "no second prompt over the running one");
         assert_eq!(app.local_queue.len(), 1);
-        assert!(app.lines.iter().any(|l| l.text.contains("已排队 1")));
+        assert!(!app.lines.iter().any(|l| l.text.contains("已排队")), "the panel is the queue surface, no chat line");
         app.frame(
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,
