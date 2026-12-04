@@ -791,9 +791,13 @@ without leaving the chat:
 ## Skills
 
 Global skills live in `~/.tango/skills/<name>/SKILL.md` (project: `.tango/skills/`, or the shared
-`.agents/skills/` other agent CLIs use; `.tango` wins on a name clash). Only name + description
-enter the system prompt, so `~/.agents/skills` is not read: installers fill it with dozens of
-skills that would ride along in every request. Link the ones you want into `~/.tango/skills`.
+`.agents/skills/` other agent CLIs use, per project and in the home directory
+(`~/.agents/skills`, where global installers such as `npx -g` skill packages put theirs). On a name
+clash the first root wins: `~/.tango/skills`, then the project's `.tango/skills` and
+`.agents/skills`, then `~/.agents/skills`. Only name + description enter the system prompt, but a
+home full of installed skills still costs context on every request — `/hygiene` lists the idle
+ones and can close them reversibly (`disabledSkills`), or link just the ones you want into
+`~/.tango/skills`.
 Frontmatter values may be quoted. `/save-as-skill 名称` distils the current session (user turns
 
 - tool calls) into a draft under `~/.tango/skill-drafts/`. Edit the draft — above all write a real

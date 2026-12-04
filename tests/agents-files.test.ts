@@ -30,6 +30,29 @@ test('AGENTS.override.md replaces AGENTS.md in its own directory only', async ()
   }
 });
 
+test('skills installed into ~/.agents/skills are read too (global installers)', async () => {
+  const { discoverSkills } = await import('../src/core/context.js');
+  const root = await mkdtemp(join(tmpdir(), 'tango-home-skills-'));
+  const prevHome = process.env.HOME;
+  const prevTango = process.env.TANGO_HOME;
+  process.env.HOME = root;
+  process.env.TANGO_HOME = join(root, '.tango');
+  try {
+    await mkdir(join(root, '.agents', 'skills', 'glob-installed'), { recursive: true });
+    await writeFile(join(root, '.agents', 'skills', 'glob-installed', 'SKILL.md'), '---\nname: glob-installed\ndescription: from a global installer\n---\n');
+    const work = join(root, 'work');
+    await mkdir(work, { recursive: true });
+    const found = await discoverSkills(work);
+    assert.ok(found.some((s) => s.name === 'glob-installed'), 'home .agents/skills is read');
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevTango === undefined) delete process.env.TANGO_HOME;
+    else process.env.TANGO_HOME = prevTango;
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test('skills are also found in .agents/skills, with quoted frontmatter values', async () => {
   const { discoverSkills } = await import('../src/core/context.js');
   const root = await mkdtemp(join(tmpdir(), 'tango-skills-'));

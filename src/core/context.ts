@@ -39,16 +39,24 @@ function frontmatter(src: string): Record<string, string> {
 
 /**
  * Skills live in <root>/<name>/SKILL.md, global (~/.tango/skills) and project (.tango/skills).
- * Projects may also use the shared location .agents/skills.
+ * Projects may also use the shared location .agents/skills, and so may the home directory
+ * (~/.agents/skills, where global skill installers put theirs).
  * Only name + description go into the system prompt; the model reads the file when it matches.
  */
 export async function discoverSkills(cwd: string, includeDisabled = false): Promise<SkillInfo[]> {
   // /hygiene can keep a skill out of the prompt without deleting it (reversible)
   const disabled = new Set((await loadConfig()).disabledSkills ?? []);
-  // .agents/skills is the project location several agent CLIs share; the first skill of a name
-  // wins. ~/.agents/skills is not read: skill installers fill it with dozens of entries, and every
-  // one would ride along in each request's system prompt.
-  const roots = [skillsDir(), join(cwd, '.tango', 'skills'), join(cwd, '.agents', 'skills')];
+  // .agents/skills is the location several agent CLIs share, per project and in the home
+  // directory (global installers). The first skill of a name wins: tango, then project, then
+  // home. A home full of installed skills rides along in the prompt; /hygiene and
+  // disabledSkills are the reversible way to prune the idle ones.
+  const roots = [
+    skillsDir(),
+    join(cwd, '.tango', 'skills'),
+    join(cwd, '.agents', 'skills'),
+    // the home directory = the parent of the tango home (so TANGO_HOME isolates it in tests)
+    join(dirname(tangoDir()), '.agents', 'skills')
+  ];
   const skills: SkillInfo[] = [];
   const seen = new Set<string>();
   for (const root of roots) {

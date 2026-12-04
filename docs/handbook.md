@@ -656,7 +656,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/remember <text>` | Add a line to the global memory `~/.tango/AGENTS.md`, used by every session |
 | `/memory` | View the global memory. Ctrl+E edits it |
 | `/init [--force]` | Create a project `AGENTS.md` scaffold (`--force` appends to an existing one) |
-| `/skills` | List global and project skills (`~/.tango/skills`, `.tango/skills`, `.agents/skills`) |
+| `/skills` | List global and project skills (`~/.tango/skills`, `.tango/skills`, `.agents/skills`, and `~/.agents/skills` where global installers put theirs; first root wins a name clash). Idle ones can be closed reversibly via `/hygiene` |
 | `/skill [title]` (`/save-as-skill`) | Turn this session into a skill draft in `~/.tango/skill-drafts/`. *Waits for the turn* (`/skill finish` too) |
 | `/skill finish <file>` | Install an edited draft as a project skill |
 | `/preset save <name>` | Save the current input as a reusable prompt template |
