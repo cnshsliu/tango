@@ -4,7 +4,7 @@
    "type": "hello",
    "protocol": 1,
    "version": "0.2.0",
-   "sessionId": "76b34617-6a8e-4c67-b347-815d62e69893",
+   "sessionId": "fe670783-2ee1-4779-ab9d-27041c626545",
    "holdsContent": false,
    "staleSnapshots": {
     "sessions": 0,
@@ -13,7 +13,7 @@
    },
    "snapshotAsk": true,
    "model": "mock/mock",
-   "cwd": "/private/var/folders/5d/16t63b7s1z7bvp1_v78nrttm0000gn/T/tango-parity-work-TdmyHx",
+   "cwd": "/private/var/folders/5d/16t63b7s1z7bvp1_v78nrttm0000gn/T/tango-parity-work-2yPjZX",
    "branch": "",
    "sessionName": "",
    "mode": "ask",

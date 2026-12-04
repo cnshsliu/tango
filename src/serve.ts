@@ -246,7 +246,8 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       name: k.name,
       enabled: !hygieneDisabled.has(k.name),
       days: itemAgeDays(u, 'skills', k.name),
-      tokens: estTokens(k.name.length + k.description.length + k.path.length + 8),
+      // path length is platform/tmp-dir dependent; the estimate counts name + description only
+      tokens: estTokens(k.name.length + k.description.length + 8),
       stale: false
     }));
     const mcps: HygieneItem[] = Object.entries(cfgH.mcpServers ?? {}).map(([name, spec]) => ({
