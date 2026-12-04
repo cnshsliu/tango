@@ -1,0 +1,17 @@
+{
+ "notes": {
+  "none": "不思考",
+  "minimal": "几乎不思考",
+  "low": "轻度推理",
+  "medium": "中等推理",
+  "high": "增强推理",
+  "xhigh": "更强推理",
+  "max": "最深推理",
+  "ultra": "极致推理"
+ },
+ "default": [
+  "low",
+  "medium",
+  "high"
+ ]
+}

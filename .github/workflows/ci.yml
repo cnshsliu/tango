@@ -77,6 +77,19 @@ jobs:
       - run: cargo test --release --locked
         working-directory: tui
 
+  parity:
+    name: parity fixtures (TS reference)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: node parity/replay.mjs
+
   build:
     name: package ${{ matrix.platform }}
     needs: [check, check-windows]

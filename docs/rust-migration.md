@@ -1,6 +1,6 @@
 # Tango 全量 Rust 重写 · 迁移计划与 Parity 方案（v1, 2026-12-04）
 
-状态：**计划稿，未动代码**。决策：全量 Rust 重写非 Rust 部分（用户 2026-12-04 拍板）。
+状态：**M0 已落地**（parity harness + 20 fixtures + CI job `parity` + shared/ 表抽取）；M1 起未动代码。决策：全量 Rust 重写非 Rust 部分（用户 2026-12-04 拍板）。
 参照：`xai-org/grok-build`（Rust CLI/TUI + agent runtime）、`openai/codex`、`block/goose`。
 
 ## 0. 目标与非目标

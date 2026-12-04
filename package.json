@@ -15,7 +15,10 @@
     "test": "npm run test:ts && npm run test:tui",
     "test:ts": "node --import ./tests/setup.mjs --import tsx --test tests/**/*.test.ts",
     "test:tui": "cd tui && cargo test -q",
-    "test:hooks": "node scripts/hooks/hook-guard.mjs --check"
+    "test:hooks": "node scripts/hooks/hook-guard.mjs --check",
+    "parity": "node parity/replay.mjs",
+    "parity:record": "node parity/record.mjs",
+    "tables:extract": "node --import tsx parity/extract-tables.mjs"
   },
   "engines": {
     "node": ">=20"
