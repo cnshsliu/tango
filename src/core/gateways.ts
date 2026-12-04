@@ -19,9 +19,9 @@ export interface Gateway {
 }
 
 export const GATEWAYS: Gateway[] = [
-  { id: 'tknet', label: 'tknet gateway', baseUrl: 'https://tknet.ai/api/v1', keyEnv: 'TKNET_API_KEY' },
-  { id: 'hub-tknet', label: 'hub-tknet', baseUrl: 'https://hub.tknet.ai/v1', keyEnv: 'HUB_TKNET_API_KEY' },
-  { id: 'hub-ruaara', label: 'hub-ruaara', baseUrl: 'https://hub.ruaara.com/v1', keyEnv: 'HUB_RUAARA_API_KEY' }
+  { id: 'tknet', label: 'TkNet P2P', baseUrl: 'https://tknet.ai/api/v1', keyEnv: 'TKNET_API_KEY' },
+  { id: 'hub-tknet', label: 'TkNet Hub', baseUrl: 'https://hub.tknet.ai/v1', keyEnv: 'HUB_TKNET_API_KEY' },
+  { id: 'hub-ruaara', label: 'Ruaara', baseUrl: 'https://hub.ruaara.com/v1', keyEnv: 'HUB_RUAARA_API_KEY' }
 ];
 
 /** Test/advanced override: a JSON array of Gateway objects replaces the built-in three. */

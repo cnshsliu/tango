@@ -35,11 +35,11 @@ stderr. `no_proxy` is honoured (a local model goes direct); `all_proxy` is not r
 
 ## Model presets
 
-`tango --models` lists presets in three groups: the tknet gateway, then by where the endpoint is served:
+`tango --models` lists presets in three groups: TkNet P2P, then by where the endpoint is served:
 
 | Group                                | Presets                                                                                                                   | Key variable                |
 | ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| tknet (own gateway)                  | `tknet/claude-sonnet-5-5`, `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` (tknet.ai, Tencent Cloud Silicon Valley)     | `TKNET_API_KEY`             |
+| TkNet P2P (own gateway)              | `tknet/claude-sonnet-5-5`, `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` (tknet.ai, Tencent Cloud Silicon Valley)     | `TKNET_API_KEY`             |
 | China (mainland endpoints, no proxy) | `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`                                                                     | `DEEPSEEK_API_KEY`          |
 |                                      | `kimi/kimi-k3.1-pro`, `kimi/kimi-k3.1-pro-highspeed` (moonshot.cn)                                                        | `KIMI_API_KEY`              |
 |                                      | `kimi-code/kimi-for-coding` (api.kimi.com/coding, Kimi Code plan)                                                         | `KIMI_CODE_API_KEY`         |
@@ -68,8 +68,8 @@ point the other at a different variable in `models.json` if you have both. The d
 ### Gateway sources: three, catalogs live
 
 Tango knows three gateway sources out of the box — separate services, separate keys:
-`tknet.ai/api/v1` (`TKNET_API_KEY`), `hub.tknet.ai/v1` (`HUB_TKNET_API_KEY`) and
-`hub.ruaara.com/v1` (`HUB_RUAARA_API_KEY`). Their model catalogs are **not** baked in: `/models`
+**TkNet P2P** `tknet.ai/api/v1` (`TKNET_API_KEY`), **TkNet Hub** `hub.tknet.ai/v1`
+(`HUB_TKNET_API_KEY`) and **Ruaara** `hub.ruaara.com/v1` (`HUB_RUAARA_API_KEY`). Their model catalogs are **not** baked in: `/models`
 on each keyed source is asked when the model picker opens (cache-first, 10 min), and the answers
 merge into `/model` grouped by source, beside the built-in and `models.json` presets. A source
 without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
