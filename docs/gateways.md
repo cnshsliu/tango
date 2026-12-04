@@ -1,0 +1,75 @@
+# Tango 网关源使用说明（Tknet / TokenHub / Ruaara）
+
+Tango 内置三个网关源。它们是**三个独立服务、三套独立密钥**；模型清单不写死在 Tango 里，
+而是用你的密钥向各源的 `/models` 现拉（动态目录），再与内置推荐 presets 合并供你选择。
+
+| 显示名 | 源 id | endpoint | key 环境变量 | 模型 id 前缀 |
+| --- | --- | --- | --- | --- |
+| Tknet | `tknet` | `https://tknet.ai/api/v1` | `TKNET_API_KEY` | `tknet/…` |
+| TokenHub | `tkhub` | `https://hub.tknet.ai/v1` | `HUB_TKNET_API_KEY` | `tkhub/…` |
+| Ruaara | `ruaara` | `https://hub.ruaara.com/v1` | `HUB_RUAARA_API_KEY` | `ruaara/…` |
+
+> 源 id 曾叫 `hub-tknet` / `hub-ruaara`；旧 id 与旧配置仍可用（自动别名到 `tkhub` / `ruaara`）。
+
+## 1. 配置密钥
+
+把密钥写进 `~/.tango/env`（每行 `KEY=VALUE`，文件权限 600），或自行 export：
+
+```
+TKNET_API_KEY=…
+HUB_TKNET_API_KEY=sk-tg-…
+HUB_RUAARA_API_KEY=sk-tg-…
+```
+
+- env 文件在每次解析密钥时重读，改完不必重启；但动态目录有 10 分钟缓存，想立刻看到新源可重开
+  `/model`（缓存过期后）或 `/restart`。
+- 两个 hub 的密钥格式为 `sk-tg-` 前缀；Tknet 的密钥格式以其网关为准，**三者不通用**。
+- 没配密钥的源不会报错：`/model` 里该分组显示一行「需设置 <变量名>」提示。
+
+## 2. 查看与选择模型
+
+-  shell：`tango --models` 按源分组列出（Tknet / TokenHub / Ruaara / 其余平台）。
+-  TUI：`/model` 或点击输入框下方 footer 的模型按钮，打开选择框：
+   -  **分组标题 = 显示名**（Tknet / TokenHub / Ruaara）；
+   -  每行 = 模型 id（如 `tkhub/grok-imagine-image`），右侧为上下文窗口；
+   -  打字模糊过滤、↑↓/滚轮/数字选择、回车切换；`←`/`→` 调推理力度并随回车一起生效。
+- 直接切换：`/model <id>`（如 `/model tkhub/claude-opus-5-5`），支持模糊匹配与旧 id 别名；
+  加 `--session`/`-s` 只改本会话、不写全局默认。
+- 默认模型：config 的 `model`，否则第一个有密钥的内置 preset（`tknet/claude-sonnet-5-5`）。
+
+## 3. 动态目录与内置 presets 的分工
+
+- 打开 `/model` 时，对每个**有密钥**的源请求 `/models`，结果缓存 10 分钟（cache-first）。
+  拉取失败保留上一次好的清单；断网时仍可用缓存与内置表。
+- 内置 presets（Tknet 的三条 Claude 线等）是**离线、核对过价格**的推荐层，也是默认模型来源。
+- 动态条目没有列表价：成本显示 0；上下文默认 128k（接口给了就用接口的）。
+  已被内置或 `models.json` 描述过的模型保留其核对过的价格与上下文。
+- 实际账单以各网关为准；Tknet 按列表价计费（定价组折扣 Tango 看不到）。
+
+## 4. 覆盖与新增（models.json）
+
+`~/.tango/models.json` 与内置同 id 的条目会覆盖价格/上下文等字段；新 id 则新增：
+
+```json
+[
+  {
+    "id": "tkhub/claude-opus-5-5",
+    "provider": "tkhub",
+    "model": "claude-opus-5-5",
+    "api": "openai-completions",
+    "baseUrl": "https://hub.tknet.ai/v1",
+    "apiKey": "HUB_TKNET_API_KEY",
+    "contextWindow": 200000,
+    "cost": { "input": 3, "output": 15 }
+  }
+]
+```
+
+## 5. 常见问题
+
+- **分组里看不到某个源**：先确认密钥已设；再确认 TUI 客户端是新镜像——旧客户端的 `/restart`
+  只重拉 serve，不换 TUI 自身；**退出 TUI 重开**才会加载新界面（分组标题、缺 key 提示行）。
+- **401 / invalid API key**：密钥与源不匹配（三者独立），或前缀不对（hub 为 `sk-tg-`）。
+- **模型列表过期**：动态目录缓存 10 分钟；`/restart` 或等缓存过期即刷新。
+- **高级/测试**：`TANGO_GATEWAYS_JSON` 可用一个 `[{id,label,baseUrl,keyEnv}]` 数组替换内置三源
+  （私有网关或测试用）；`TANGO_PRESETS=off` 只关闭远程 presets，不影响网关动态目录。

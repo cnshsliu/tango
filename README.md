@@ -76,6 +76,7 @@ without a key shows a "set <VAR>" row instead of an empty group; a failed fetch 
 good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
 0) and a 128k context default; described presets keep their checked prices. The built-in tknet
 presets above remain the offline, price-checked recommendation and the default.
+Usage walkthrough (keys, picking, caching, overrides, FAQ): [docs/gateways.md](docs/gateways.md).
 
 ### Remote presets: the living list
 
