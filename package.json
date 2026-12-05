@@ -30,7 +30,9 @@
     "parity:sched": "node --import tsx parity/leaf-sched.mjs",
     "parity:office": "node --import tsx parity/parity-office.mjs",
     "parity:web": "node --import tsx parity/leaf-web.mjs",
-    "parity:lsp": "node --import tsx parity/leaf-lsp.mjs"
+    "parity:lsp": "node --import tsx parity/leaf-lsp.mjs",
+    "parity:webfetch": "node --import tsx parity/leaf-webfetch.mjs",
+    "parity:lspclient": "node --import tsx parity/leaf-lspclient.mjs"
   },
   "engines": {
     "node": ">=20"
