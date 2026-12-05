@@ -108,106 +108,152 @@ pub fn sse_data(body: &str) -> Vec<String> {
     out
 }
 
-/// Fold an SSE body into stream events + the final assistant message (streamOnce's loop).
-pub fn stream_events(spec: &Value, body: &str) -> Result<(Vec<Value>, Value), String> {
-    let mut text = String::new();
-    let mut thinking = String::new();
-    let mut calls: Vec<(i64, String, String, String, Option<Value>)> = Vec::new();
-    let mut usage = json!({"input":0,"output":0});
-    let mut finish: Option<String> = None;
-    let mut events: Vec<Value> = Vec::new();
-    let rfield = spec["reasoningField"].as_str().unwrap_or("reasoning_content");
-    for data in sse_data(body) {
-        if data == "[DONE]" {
-            break;
+/// Incremental chat-completions SSE fold: feed each `data:` payload, then finish().
+pub struct Folder {
+    spec_id: String,
+    model_id: Value,
+    rfield: String,
+    text: String,
+    thinking: String,
+    calls: Vec<(i64, String, String, String, Option<Value>)>,
+    usage: Value,
+    finish: Option<String>,
+    pub ended: bool,
+    /// set when feed() failed on an `error` event: (retry class, reason, blocked detail)
+    pub api_error: Option<(&'static str, String, Option<String>)>,
+}
+
+impl Folder {
+    pub fn new(spec: &Value) -> Self {
+        Folder {
+            spec_id: spec["id"].as_str().unwrap_or("?").to_string(),
+            model_id: spec["id"].clone(),
+            rfield: spec["reasoningField"].as_str().unwrap_or("reasoning_content").to_string(),
+            text: String::new(),
+            thinking: String::new(),
+            calls: Vec::new(),
+            usage: json!({"input":0,"output":0}),
+            finish: None,
+            ended: false,
+            api_error: None,
         }
-        let ev: Value = serde_json::from_str(&data).map_err(|_| format!("{}: malformed stream event: {}", spec["id"].as_str().unwrap_or("?"), &data.chars().take(200).collect::<String>()))?;
+    }
+
+    /// One SSE payload → the stream events it yields. `[DONE]` sets `ended`.
+    pub fn feed(&mut self, data: &str) -> Result<Vec<Value>, String> {
+        let mut events = Vec::new();
+        if self.ended {
+            return Ok(events);
+        }
+        if data == "[DONE]" {
+            self.ended = true;
+            return Ok(events);
+        }
+        let ev: Value = serde_json::from_str(data).map_err(|_| format!("{}: malformed stream event: {}", self.spec_id, &data.chars().take(200).collect::<String>()))?;
         if !ev["error"].is_null() {
-            let (msg, _, _, _) = crate::modelutil::stream_api_error(spec["id"].as_str().unwrap_or("?"), &ev["error"]);
+            let (msg, retry, reason, blocked) = crate::modelutil::stream_api_error(&self.spec_id, &ev["error"]);
+            self.api_error = Some((retry, reason, blocked));
             return Err(msg);
         }
         if !ev["usage"].is_null() {
             let u = parse_usage(&ev["usage"]);
             for (k, v) in u.as_object().unwrap() {
-                usage[k] = v.clone();
+                self.usage[k] = v.clone();
             }
         }
-        let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) else { continue };
+        let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) else { return Ok(events) };
         let d = &choice["delta"];
-        if let Some(rd) = d[rfield].as_str() {
+        if let Some(rd) = d[self.rfield.as_str()].as_str() {
             if !rd.is_empty() {
-                thinking += rd;
+                self.thinking += rd;
                 events.push(json!({"type":"thinking","delta":rd}));
             }
         }
         if let Some(c) = d["content"].as_str() {
             if !c.is_empty() {
-                text += c;
+                self.text += c;
                 events.push(json!({"type":"text","delta":c}));
             }
         }
         if let Some(tcs) = d["tool_calls"].as_array() {
             for tc in tcs {
                 let idx = tc["index"].as_i64().unwrap_or(0);
-                let pos = calls.iter().position(|c| c.0 == idx);
-                let pos = match pos {
+                let pos = match self.calls.iter().position(|c| c.0 == idx) {
                     Some(p) => p,
                     None => {
                         let id = tc["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{idx}"));
                         let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                         events.push(json!({"type":"tool_call_start","id":id,"name":name}));
-                        calls.push((idx, id, name, String::new(), None));
-                        calls.len() - 1
+                        self.calls.push((idx, id, name, String::new(), None));
+                        self.calls.len() - 1
                     }
                 };
                 if let Some(id) = tc["id"].as_str() {
-                    calls[pos].1 = id.to_string();
+                    self.calls[pos].1 = id.to_string();
                 }
                 if let Some(n) = tc["function"]["name"].as_str() {
                     if !n.is_empty() {
-                        calls[pos].2 = n.to_string();
+                        self.calls[pos].2 = n.to_string();
                     }
                 }
                 if !tc["extra_content"].is_null() {
-                    calls[pos].4 = Some(tc["extra_content"].clone());
+                    self.calls[pos].4 = Some(tc["extra_content"].clone());
                 }
                 if let Some(a) = tc["function"]["arguments"].as_str() {
                     if !a.is_empty() {
-                        calls[pos].3 += a;
-                        events.push(json!({"type":"tool_call_delta","id":calls[pos].1,"delta":a}));
+                        self.calls[pos].3 += a;
+                        events.push(json!({"type":"tool_call_delta","id":self.calls[pos].1,"delta":a}));
                     }
                 }
             }
         }
         if let Some(f) = choice["finish_reason"].as_str() {
-            finish = Some(f.to_string());
+            self.finish = Some(f.to_string());
+        }
+        Ok(events)
+    }
+
+    /// The final assistant message.
+    pub fn finish(&self) -> Value {
+        let mut content: Vec<Value> = Vec::new();
+        if !self.thinking.is_empty() {
+            content.push(json!({"type":"thinking","text":self.thinking}));
+        }
+        if !self.text.is_empty() {
+            content.push(json!({"type":"text","text":self.text}));
+        }
+        for (_, id, name, args, extra) in &self.calls {
+            let mut c = json!({"type":"tool_call","id":id,"name":name,"input":parse_args(args)});
+            if let Some(e) = extra {
+                c["extra"] = e.clone();
+            }
+            content.push(c);
+        }
+        let blocked = matches!(self.finish.as_deref(), Some("sensitive") | Some("content_filter") | Some("data_inspection_failed"));
+        let stop = if !self.calls.is_empty() {
+            "tool_use"
+        } else if self.finish.as_deref() == Some("length") {
+            "length"
+        } else if blocked {
+            "content_filter"
+        } else {
+            "stop"
+        };
+        json!({"role":"assistant","content":content,"usage":self.usage,"model":self.model_id,"stopReason":stop})
+    }
+}
+
+/// Fold an SSE body into stream events + the final assistant message (streamOnce's loop).
+pub fn stream_events(spec: &Value, body: &str) -> Result<(Vec<Value>, Value), String> {
+    let mut f = Folder::new(spec);
+    let mut events = Vec::new();
+    for data in sse_data(body) {
+        events.extend(f.feed(&data)?);
+        if f.ended {
+            break;
         }
     }
-    let mut content: Vec<Value> = Vec::new();
-    if !thinking.is_empty() {
-        content.push(json!({"type":"thinking","text":thinking}));
-    }
-    if !text.is_empty() {
-        content.push(json!({"type":"text","text":text}));
-    }
-    for (_, id, name, args, extra) in &calls {
-        let mut c = json!({"type":"tool_call","id":id,"name":name,"input":parse_args(args)});
-        if let Some(e) = extra {
-            c["extra"] = e.clone();
-        }
-        content.push(c);
-    }
-    let blocked = matches!(finish.as_deref(), Some("sensitive") | Some("content_filter") | Some("data_inspection_failed"));
-    let stop = if !calls.is_empty() {
-        "tool_use"
-    } else if finish.as_deref() == Some("length") {
-        "length"
-    } else if blocked {
-        "content_filter"
-    } else {
-        "stop"
-    };
-    let message = json!({"role":"assistant","content":content,"usage":usage,"model":spec["id"],"stopReason":stop});
+    let message = f.finish();
     events.push(json!({"type":"done","message":message.clone()}));
     Ok((events, message))
 }

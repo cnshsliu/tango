@@ -104,20 +104,35 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
     body
 }
 
-/// Fold an Anthropic SSE body into tango stream events (including the final `done`).
-pub fn stream_events(spec_id: &str, body: &str) -> Result<Vec<Value>, String> {
-    let mut events: Vec<Value> = Vec::new();
-    let mut blocks: BTreeMap<u64, Value> = BTreeMap::new();
-    let mut partial: BTreeMap<u64, String> = BTreeMap::new();
-    let mut usage = json!({"input": 0, "output": 0});
-    let mut stop_reason = "stop";
-    let mut saw_event = false;
-    for data in crate::openai::sse_data(body) {
-        saw_event = true;
-        let ev = parse_event(spec_id, &data)?;
+/// Incremental Anthropic SSE fold: feed each `data:` payload, then finish().
+pub struct Folder {
+    spec_id: String,
+    blocks: BTreeMap<u64, Value>,
+    partial: BTreeMap<u64, String>,
+    usage: Value,
+    stop_reason: &'static str,
+    saw_event: bool,
+    /// set when feed() failed on an `error` event: (retry class, reason, blocked detail)
+    pub api_error: Option<(&'static str, String, Option<String>)>,
+}
+
+impl Folder {
+    pub fn new(spec_id: &str) -> Self {
+        Folder { spec_id: spec_id.to_string(), blocks: BTreeMap::new(), partial: BTreeMap::new(), usage: json!({"input": 0, "output": 0}), stop_reason: "stop", saw_event: false, api_error: None }
+    }
+
+    pub fn feed(&mut self, data: &str) -> Result<Vec<Value>, String> {
+        let mut events: Vec<Value> = Vec::new();
+        let spec_id = self.spec_id.as_str();
+        let blocks = &mut self.blocks;
+        let partial = &mut self.partial;
+        let usage = &mut self.usage;
+        self.saw_event = true;
+        let ev = parse_event(spec_id, data)?;
+        {
         let idx = ev["index"].as_u64().unwrap_or(0);
         match ev["type"].as_str().unwrap_or("") {
-            "message_start" => read_input_usage(&mut usage, &ev["message"]["usage"]),
+            "message_start" => read_input_usage(usage, &ev["message"]["usage"]),
             "content_block_start" => {
                 let cb = &ev["content_block"];
                 match cb["type"].as_str().unwrap_or("") {
@@ -182,25 +197,41 @@ pub fn stream_events(spec_id: &str, body: &str) -> Result<Vec<Value>, String> {
                 if let Some(o) = ev["usage"]["output_tokens"].as_u64() {
                     usage["output"] = json!(o);
                 }
-                read_input_usage(&mut usage, &ev["usage"]);
-                stop_reason = match ev["delta"]["stop_reason"].as_str() {
+                read_input_usage(usage, &ev["usage"]);
+                self.stop_reason = match ev["delta"]["stop_reason"].as_str() {
                     Some("tool_use") => "tool_use",
                     Some("max_tokens") => "length",
                     _ => "stop",
                 };
             }
             "error" => {
-                let (msg, _, _, _) = stream_api_error(spec_id, &ev["error"]);
+                let (msg, retry, reason, blocked) = stream_api_error(spec_id, &ev["error"]);
+                self.api_error = Some((retry, reason, blocked));
                 return Err(msg);
             }
             _ => {}
         }
     }
-    if !saw_event {
-        return Err(format!("{spec_id}: endpoint returned no SSE events (HTTP 200) — likely a wrong baseUrl or model name for this gateway"));
+        Ok(events)
     }
-    let content: Vec<Value> = blocks.values().cloned().collect();
-    events.push(json!({"type": "done", "message": {"role": "assistant", "content": content, "usage": usage, "model": spec_id, "stopReason": stop_reason}}));
+
+    pub fn finish(&self) -> Result<Value, String> {
+        if !self.saw_event {
+            return Err(format!("{}: endpoint returned no SSE events (HTTP 200) — likely a wrong baseUrl or model name for this gateway", self.spec_id));
+        }
+        let content: Vec<Value> = self.blocks.values().cloned().collect();
+        Ok(json!({"role": "assistant", "content": content, "usage": self.usage, "model": self.spec_id, "stopReason": self.stop_reason}))
+    }
+}
+
+/// Fold an Anthropic SSE body into tango stream events (including the final `done`).
+pub fn stream_events(spec_id: &str, body: &str) -> Result<Vec<Value>, String> {
+    let mut f = Folder::new(spec_id);
+    let mut events = Vec::new();
+    for data in crate::openai::sse_data(body) {
+        events.extend(f.feed(&data)?);
+    }
+    events.push(json!({"type": "done", "message": f.finish()?}));
     Ok(events)
 }
 

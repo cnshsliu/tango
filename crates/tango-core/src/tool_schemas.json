@@ -1,0 +1,481 @@
+[
+  {
+    "name": "read",
+    "description": "Read a file. Text files return numbered lines (use offset/limit for large files). Images are returned as images.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File path, absolute or relative to cwd"
+        },
+        "offset": {
+          "type": "number",
+          "description": "1-based line to start from"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Max lines to return (default 2000)"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "write",
+    "description": "Create or overwrite a file with the given content. Creates parent directories.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "content": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "edit",
+    "description": "Replace exactly one occurrence of `old` with `new` in a file. `old` must match exactly once; include enough context to be unique.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "old": {
+          "type": "string",
+          "description": "Exact text to find (must be unique in file)"
+        },
+        "new": {
+          "type": "string",
+          "description": "Replacement text"
+        }
+      },
+      "required": [
+        "path",
+        "old",
+        "new"
+      ]
+    }
+  },
+  {
+    "name": "bash",
+    "description": "Run a shell command in cwd and return stdout+stderr (bash, a login shell); write the command for that shell. Use for ls, grep, find, git, tests, etc. Long output is truncated. Set background: true for dev servers, watchers and other long-running commands: it returns a process id at once (read output with process_logs, end it with process_stop, see all with process_list; at most 8 run at a time).",
+    "input": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "type": "string"
+        },
+        "timeout": {
+          "type": "number",
+          "description": "Seconds (default 120; ignored when background)"
+        },
+        "background": {
+          "type": "boolean",
+          "description": "Run detached and return a process id immediately"
+        }
+      },
+      "required": [
+        "command"
+      ]
+    }
+  },
+  {
+    "name": "grep",
+    "description": "Search file contents with a regular expression. Returns path:line:text matches. Respects .gitignore. Prefer this over bash grep.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Regular expression"
+        },
+        "path": {
+          "type": "string",
+          "description": "File or directory to search (default cwd)"
+        },
+        "glob": {
+          "type": "string",
+          "description": "Only search files matching this glob, e.g. \"*.ts\""
+        },
+        "ignoreCase": {
+          "type": "boolean"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Max matching lines (default 200)"
+        }
+      },
+      "required": [
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "find",
+    "description": "Find files by glob pattern, e.g. \"**/*.ts\" or \"src/**/test*\". Respects .gitignore. Returns paths relative to the search root.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "pattern": {
+          "type": "string",
+          "description": "Glob pattern"
+        },
+        "path": {
+          "type": "string",
+          "description": "Directory to search (default cwd)"
+        },
+        "limit": {
+          "type": "number",
+          "description": "Max results (default 500)"
+        }
+      },
+      "required": [
+        "pattern"
+      ]
+    }
+  },
+  {
+    "name": "ls",
+    "description": "List a directory: one entry per line, directories end with \"/\", files show their size.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Directory (default cwd)"
+        }
+      }
+    }
+  },
+  {
+    "name": "web_search",
+    "description": "Search the web. Returns numbered results with title, URL and snippet. Use web_fetch to read a result. Cite the URLs you rely on in your answer.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "count": {
+          "type": "number",
+          "description": "Results to return (default 8, max 20)"
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "web_fetch",
+    "description": "Fetch a web page or file over http(s) and return it as readable text (HTML is converted to markdown-like text). Set raw=true to get the unconverted body.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "description": "http:// or https:// URL"
+        },
+        "raw": {
+          "type": "boolean",
+          "description": "Return the body unconverted (default false)"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    }
+  },
+  {
+    "name": "office_read",
+    "description": "Extract text from PDF, Word (.docx/.doc/.rtf), Excel (.xlsx) and PowerPoint (.pptx) files. Word headings become #, tables become markdown. Excel returns tab-separated rows prefixed with the row number. PowerPoint returns each slide with its speaker notes. Use the read tool for plain text files.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "File path, absolute or relative to cwd"
+        },
+        "pages": {
+          "type": "string",
+          "description": "PDF pages or pptx slides, e.g. \"3\", \"2-5\", \"10-\""
+        },
+        "sheet": {
+          "type": "string",
+          "description": "xlsx: sheet name or 1-based index (default: all sheets)"
+        },
+        "rows": {
+          "type": "string",
+          "description": "xlsx: row range, e.g. \"1-100\" (default: first 500)"
+        }
+      },
+      "required": [
+        "path"
+      ]
+    }
+  },
+  {
+    "name": "office_write",
+    "description": "Create a Word .docx or Excel .xlsx file. For .docx, content is markdown-ish text (# headings, - lists, | tables |, **bold**). For .xlsx, content is tab-separated rows (one sheet), or an array of {name, rows} objects for several sheets. Overwrites the file. Use the write tool for plain text.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "description": "Output path (.docx or .xlsx), absolute or relative to cwd"
+        },
+        "content": {
+          "description": ".docx: markdown-ish text. .xlsx: tab-separated rows, or [{name, rows: tab-separated text}] per sheet.",
+          "oneOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "rows": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "rows"
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "required": [
+        "path",
+        "content"
+      ]
+    }
+  },
+  {
+    "name": "notify",
+    "description": "Send a message to the user's Feishu/Lark bot webhook (config feishuWebhook). Use for results the user asked to be pushed to chat: finished scheduled work, findings, reminders. Not for files — say the path instead.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "description": "One-line card title"
+        },
+        "text": {
+          "type": "string",
+          "description": "Markdown message body"
+        }
+      },
+      "required": [
+        "text"
+      ]
+    }
+  },
+  {
+    "name": "diff",
+    "description": "Show what changed in the git repository: modified/untracked files with insert/delete counts. With paths, shows the full diff of those files. Read-only; use bash for add/commit.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Files or directories to diff (default: summary of everything)"
+        },
+        "staged": {
+          "type": "boolean",
+          "description": "Show staged (--cached) changes instead of the working tree"
+        }
+      }
+    }
+  },
+  {
+    "name": "session_search",
+    "description": "Search the user's past tango conversations (~/.tango/sessions) for a regex or keywords (case-insensitive; use a|b for alternatives, include both Chinese and English terms). Use whenever the user refers to earlier conversations (\"did we talk about\", \"last time\", \"之前/上次/我们聊过\"). Returns matching sessions newest first with id, date, topic and snippets; read ~/.tango/sessions/<id>.jsonl for full detail. The current session is excluded.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string",
+          "description": "Regex or keywords, e.g. \"智谱|zhipu|coding plan\""
+        },
+        "limit": {
+          "type": "number",
+          "description": "Max sessions to return (default 10)"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "Only sessions started in this directory"
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "process_logs",
+    "description": "Show the last N lines of output (stdout+stderr) of a background process started by bash with background: true.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Process id, e.g. p1"
+        },
+        "lines": {
+          "type": "number",
+          "description": "Lines from the end (default 50)"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "process_stop",
+    "description": "Stop a background process: SIGTERM to its process group, SIGKILL after 3 seconds.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Process id, e.g. p1"
+        }
+      },
+      "required": [
+        "id"
+      ]
+    }
+  },
+  {
+    "name": "process_list",
+    "description": "List background processes started in this session, running and finished.",
+    "input": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "schedule_list",
+    "description": "List scheduled tasks (tango task): name, interval, mode, last run, prompt.",
+    "input": {
+      "type": "object",
+      "properties": {}
+    }
+  },
+  {
+    "name": "schedule_create",
+    "description": "Schedule a recurring headless prompt (tango task add). It runs in the current directory every `every` (e.g. 30m, 2h, 1d) and posts the result to Feishu when feishuWebhook is set — a run whose final text is exactly `…` posts nothing and leaves no session, so a polling task's prompt makes an idle run end with `…`. mode readonly (default) or auto (may edit and run commands unattended: only when the user asked for it).",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Short unique name"
+        },
+        "every": {
+          "type": "string",
+          "description": "Interval: 30m, 2h, 1d or minutes"
+        },
+        "prompt": {
+          "type": "string",
+          "description": "What to do on each run; self-contained, it has no chat history"
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "readonly",
+            "auto"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "every",
+        "prompt"
+      ]
+    }
+  },
+  {
+    "name": "schedule_remove",
+    "description": "Remove a scheduled task by name (tango task rm).",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ]
+    }
+  },
+  {
+    "name": "lsp",
+    "description": "Ask a language server about code: definition, references, hover (type and docs), symbols (outline of a file), workspace_symbols (find a symbol by name across the project), implementation, incoming_calls / outgoing_calls. Give path and line (1-based) plus the symbol name on that line (or column). More precise than grep for \"where is X defined / who calls X\". TypeScript/JavaScript, Python, Rust, Go, C/C++ when their server is installed; the first call per project starts the server and can take a few seconds. When the server is missing, the error names an install command: op \"install\" with the same path runs it after the user approves.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "install",
+            "definition",
+            "references",
+            "hover",
+            "symbols",
+            "workspace_symbols",
+            "implementation",
+            "incoming_calls",
+            "outgoing_calls"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "description": "File (for workspace_symbols: any file of the project)"
+        },
+        "line": {
+          "type": "number",
+          "description": "1-based line (not needed for symbols / workspace_symbols)"
+        },
+        "symbol": {
+          "type": "string",
+          "description": "The identifier on that line to ask about"
+        },
+        "column": {
+          "type": "number",
+          "description": "1-based column, instead of symbol"
+        },
+        "query": {
+          "type": "string",
+          "description": "workspace_symbols: name to search"
+        }
+      },
+      "required": [
+        "op",
+        "path"
+      ]
+    }
+  }
+]
