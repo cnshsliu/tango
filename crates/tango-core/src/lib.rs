@@ -17,6 +17,7 @@ pub mod project_config;
 pub mod reasoning;
 pub mod redact;
 pub mod registry;
+pub mod remote_presets;
 pub mod gateways;
 pub mod git_snapshot;
 pub mod hooks;

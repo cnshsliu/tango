@@ -40,7 +40,8 @@
     "parity:openai-adapter": "node --import tsx parity/leaf-openai-adapter.mjs",
     "parity:registry": "node --import tsx parity/leaf-registry.mjs",
     "parity:project": "node --import tsx parity/leaf-project.mjs",
-    "parity:snapshot": "node --import tsx parity/leaf-snapshot.mjs"
+    "parity:snapshot": "node --import tsx parity/leaf-snapshot.mjs",
+    "parity:presets": "node --import tsx parity/leaf-presets.mjs"
   },
   "engines": {
     "node": ">=20"
