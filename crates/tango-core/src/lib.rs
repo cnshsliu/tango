@@ -18,6 +18,7 @@ pub mod reasoning;
 pub mod redact;
 pub mod registry;
 pub mod gateways;
+pub mod git_snapshot;
 pub mod hooks;
 pub mod hygiene;
 pub mod shell;
