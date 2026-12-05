@@ -59,6 +59,10 @@ jobs:
       # the runner's git turns LF into CRLF on checkout; tango's files and tests are LF
       - run: git config --global core.autocrlf false
       - run: choco install ripgrep --yes --no-progress
+      - name: put chocolatey bin on PATH for later steps
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin"
+      - run: rg --version
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
