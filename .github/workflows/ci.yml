@@ -119,6 +119,7 @@ jobs:
       - run: npm run parity:project
       - run: npm run parity:snapshot
       - run: npm run parity:presets
+      - run: npm run parity:mcp
 
   parity:
     name: parity fixtures (TS reference)

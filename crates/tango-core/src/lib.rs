@@ -29,6 +29,7 @@ pub mod webfetch;
 pub mod websearch;
 pub mod lsp;
 pub mod lspfmt;
+pub mod mcp;
 pub mod modelutil;
 pub mod office;
 pub mod scheduler;

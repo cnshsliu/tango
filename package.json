@@ -41,7 +41,8 @@
     "parity:registry": "node --import tsx parity/leaf-registry.mjs",
     "parity:project": "node --import tsx parity/leaf-project.mjs",
     "parity:snapshot": "node --import tsx parity/leaf-snapshot.mjs",
-    "parity:presets": "node --import tsx parity/leaf-presets.mjs"
+    "parity:presets": "node --import tsx parity/leaf-presets.mjs",
+    "parity:mcp": "node --import tsx parity/leaf-mcp.mjs"
   },
   "engines": {
     "node": ">=20"
