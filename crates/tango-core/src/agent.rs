@@ -418,7 +418,8 @@ mod tests {
         }
     }
     fn store() -> SessionStore {
-        let dir = std::env::temp_dir().join(format!("tango-agent-rs-{}-{:p}", std::process::id(), &()));
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!("tango-agent-rs-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         SessionStore::create(&dir, ".", None, None, None, None).unwrap()

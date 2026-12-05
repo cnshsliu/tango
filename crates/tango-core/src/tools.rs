@@ -1,0 +1,401 @@
+//! Built-in file/search/shell tools. Mirrors src/core/tools/{fs,search,bash}.ts (foreground bash;
+//! background process management lands with M4b). Outputs are byte-identical to the TS tools.
+use crate::env_file::child_env;
+use crate::shell::{kill_process_tree, shell_invocation, DETACHED};
+use serde_json::{json, Value};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub const MAX_OUTPUT: usize = 50_000;
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let head: String = s.chars().take(max).collect();
+    format!("{head}\n…[truncated {} chars]", s.chars().count() - max)
+}
+
+fn text(s: String) -> Value {
+    json!({"content":[{"type":"text","text":s}]})
+}
+fn error(s: String) -> Value {
+    json!({"content":[{"type":"text","text":s}],"isError":true})
+}
+
+/// Node-style io error text so tool output is byte-identical to the TS tools.
+fn node_err(e: &std::io::Error, op: &str, path: &str) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => format!("ENOENT: no such file or directory, {op} '{path}'"),
+        std::io::ErrorKind::PermissionDenied => format!("EACCES: permission denied, {op} '{path}'"),
+        _ => e.to_string(),
+    }
+}
+
+fn resolve(cwd: &str, p: &str) -> PathBuf {
+    let path = Path::new(p);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(cwd).join(path)
+    }
+}
+
+const IMAGE_MIME: &[(&str, &str)] = &[(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp")];
+
+pub fn read_tool(cwd: &str, path: &str, offset: usize, limit: usize) -> Value {
+    let p = resolve(cwd, path);
+    let ext = p.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+    if let Some((_, mime)) = IMAGE_MIME.iter().find(|(e, _)| *e == ext) {
+        return match std::fs::read(&p) {
+            Ok(bytes) => {
+                use base64_encode::Encode;
+                json!({"content":[{"type":"image","mimeType":mime,"data":bytes.encode_base64(),"path":p.to_string_lossy()}]})
+            }
+            Err(e) => error(format!("read failed: {}", node_err(&e, "open", &p.to_string_lossy()))),
+        };
+    }
+    match std::fs::read_to_string(&p) {
+        Ok(src) => {
+            let lines: Vec<&str> = src.split('\n').collect();
+            let start = offset.saturating_sub(1);
+            let slice: Vec<&str> = lines.iter().skip(start).take(limit).copied().collect();
+            let body: Vec<String> = slice.iter().enumerate().map(|(i, l)| format!("{:>5}  {l}", offset + i)).collect();
+            let more = if lines.len() > start + limit { format!("\n…[{} more lines]", lines.len() - (start + limit)) } else { String::new() };
+            text(truncate(&(body.join("\n") + &more), MAX_OUTPUT))
+        }
+        Err(e) => error(format!("read failed: {}", node_err(&e, "open", &p.to_string_lossy()))),
+    }
+}
+
+mod base64_encode {
+    pub trait Encode {
+        fn encode_base64(&self) -> String;
+    }
+    impl Encode for Vec<u8> {
+        fn encode_base64(&self) -> String {
+            const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for c in self.chunks(3) {
+                let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+                let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+                out.push(T[(n >> 18 & 63) as usize] as char);
+                out.push(T[(n >> 12 & 63) as usize] as char);
+                out.push(if c.len() > 1 { T[(n >> 6 & 63) as usize] as char } else { '=' });
+                out.push(if c.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        }
+    }
+}
+
+pub fn write_tool(cwd: &str, path: &str, content: &str) -> Value {
+    let p = resolve(cwd, path);
+    if let Some(parent) = p.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            return error(format!("write failed: {}", node_err(&e, "mkdir", &parent.to_string_lossy())));
+        }
+    }
+    match std::fs::write(&p, content) {
+        Ok(()) => text(format!("wrote {} chars to {}", content.chars().count(), p.display())),
+        Err(e) => error(format!("write failed: {}", node_err(&e, "open", &p.to_string_lossy()))),
+    }
+}
+
+pub fn edit_tool(cwd: &str, path: &str, old: &str, new: &str) -> Value {
+    let p = resolve(cwd, path);
+    let src = match std::fs::read_to_string(&p) {
+        Ok(s) => s,
+        Err(e) => return error(format!("edit failed: {}", node_err(&e, "open", &p.to_string_lossy()))),
+    };
+    let Some(first) = src.find(old) else { return error("edit failed: `old` text not found".into()) };
+    if src[first + old.len()..].contains(old) {
+        return error("edit failed: `old` text matches more than once".into());
+    }
+    let out = format!("{}{new}{}", &src[..first], &src[first + old.len()..]);
+    match std::fs::write(&p, out) {
+        Ok(()) => text(format!("edited {}", p.display())),
+        Err(e) => error(format!("edit failed: {}", node_err(&e, "open", &p.to_string_lossy()))),
+    }
+}
+
+struct RunOut {
+    out: String,
+    err: String,
+    code: Option<i32>,
+}
+
+fn run(cmd: &str, args: &[String], cwd: &str) -> RunOut {
+    match std::process::Command::new(cmd).args(args).current_dir(cwd).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).output() {
+        Ok(o) => RunOut { out: String::from_utf8_lossy(&o.stdout).to_string(), err: String::from_utf8_lossy(&o.stderr).to_string(), code: o.status.code() },
+        Err(e) => RunOut { out: String::new(), err: e.to_string(), code: Some(-1) },
+    }
+}
+
+fn has_rg() -> bool {
+    std::process::Command::new("rg").arg("--version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+pub fn search_outcome(tool: &str, r: &RunOut, empty: &str, body: impl Fn(&str) -> String) -> Value {
+    let denied: Vec<&str> = r.err.split('\n').filter(|l| l.contains("Operation not permitted") || l.contains("Permission denied")).collect();
+    let other: Vec<&str> = r.err.split('\n').filter(|l| !l.trim().is_empty() && !denied.contains(l)).collect();
+    let note = if denied.is_empty() { String::new() } else { format!("\n[skipped {} unreadable path{} (no permission)]", denied.len(), if denied.len() > 1 { "s" } else { "" }) };
+    if !r.out.trim().is_empty() {
+        return text(body(&r.out) + &note);
+    }
+    if r.code == Some(0) || r.code == Some(1) || (r.code == Some(2) && other.is_empty()) {
+        return text(empty.to_string() + &note);
+    }
+    let why = if other.is_empty() { r.err.clone() } else { other.join("\n") };
+    error(format!("{tool} failed: {}", why.trim().chars().take(2000).collect::<String>()))
+}
+
+fn limit_lines(s: &str, n: usize) -> String {
+    let lines: Vec<&str> = s.trim_end().split('\n').collect();
+    if lines.len() > n {
+        format!("{}\n…[{} more lines]", lines[..n].join("\n"), lines.len() - n)
+    } else {
+        lines.join("\n")
+    }
+}
+
+pub fn grep_tool(cwd: &str, pattern: &str, path: &str, glob: Option<&str>, ignore_case: bool, limit: usize) -> Value {
+    let rg = has_rg();
+    let mut args: Vec<String> = if rg {
+        vec!["-n".into(), "--no-heading".into(), "--color".into(), "never".into(), "-M".into(), "300".into()]
+    } else {
+        vec!["-rnE".into(), "--exclude-dir=node_modules".into(), "--exclude-dir=.git".into()]
+    };
+    if ignore_case {
+        args.push("-i".into());
+    }
+    if let Some(g) = glob {
+        args.push(if rg { "-g".into() } else { "--include".into() });
+        args.push(g.into());
+    }
+    args.push("-e".into());
+    args.push(pattern.into());
+    args.push(path.into());
+    let r = run(if rg { "rg" } else { "grep" }, &args, cwd);
+    search_outcome("grep", &r, "no matches", |out| truncate(&limit_lines(out, limit), MAX_OUTPUT))
+}
+
+pub fn find_tool(cwd: &str, pattern: &str, path: &str, limit: usize) -> Value {
+    let rg = has_rg();
+    let r = if rg {
+        run("rg", &["--files".into(), "--color".into(), "never".into(), "-g".into(), pattern.into()], &resolve(cwd, path).to_string_lossy())
+    } else {
+        let name = pattern.rsplit('/').next().unwrap_or(pattern);
+        run("find", &[path.into(), "-path".into(), "*/node_modules".into(), "-prune".into(), "-o".into(), "-path".into(), "*/.git".into(), "-prune".into(), "-o".into(), "-type".into(), "f".into(), "-name".into(), name.into(), "-print".into()], cwd)
+    };
+    search_outcome("find", &r, "no files found", |out| {
+        let mut lines: Vec<&str> = out.trim_end().split('\n').collect();
+        lines.sort();
+        truncate(&limit_lines(&lines.join("\n"), limit), MAX_OUTPUT)
+    })
+}
+
+pub fn ls_tool(cwd: &str, path: &str) -> Value {
+    let dir = resolve(cwd, path);
+    let rd = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) => return error(format!("ls failed: {}", node_err(&e, "scandir", &dir.to_string_lossy()))),
+    };
+    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    let mut lines: Vec<String> = Vec::new();
+    for n in names.iter().take(1000) {
+        match std::fs::metadata(dir.join(n)) {
+            Ok(m) => lines.push(if m.is_dir() { format!("{n}/") } else { format!("{n}  {}B", m.len()) }),
+            Err(_) => lines.push(format!("{n}  (unreadable)")),
+        }
+    }
+    if names.len() > 1000 {
+        lines.push(format!("…[{} more entries]", names.len() - 1000));
+    }
+    text(if lines.is_empty() { "(empty directory)".into() } else { lines.join("\n") })
+}
+
+pub fn bash_tool(cwd: &str, command: &str, timeout_secs: f64) -> Value {
+    let inv = shell_invocation(command, false, false);
+    let mut cmd = std::process::Command::new(&inv.file);
+    cmd.args(&inv.args).current_dir(cwd).envs(child_env(&Default::default())).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if DETACHED {
+            cmd.process_group(0);
+        }
+    }
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            let why = if Path::new(cwd).exists() { format!("cannot run command: {e}") } else { format!("cannot run command: cwd does not exist: {cwd}") };
+            return error(why);
+        }
+    };
+    let out = Arc::new(Mutex::new(String::new()));
+    let mut readers = Vec::new();
+    #[cfg(unix)]
+    {
+        // one poll loop over both pipes keeps arrival order (two reader threads race)
+        use std::os::unix::io::AsRawFd;
+        let so = child.stdout.take();
+        let se = child.stderr.take();
+        let o = out.clone();
+        readers.push(std::thread::spawn(move || {
+            let mut fds: Vec<(i32, bool)> = Vec::new();
+            if let Some(f) = &so {
+                fds.push((f.as_raw_fd(), false));
+            }
+            if let Some(f) = &se {
+                fds.push((f.as_raw_fd(), false));
+            }
+            for (fd, _) in &fds {
+                unsafe {
+                    let fl = libc::fcntl(*fd, libc::F_GETFL);
+                    libc::fcntl(*fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
+                }
+            }
+            let mut buf = [0u8; 8192];
+            loop {
+                let mut pf: Vec<libc::pollfd> = fds.iter().filter(|(_, done)| !done).map(|(fd, _)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
+                if pf.is_empty() {
+                    break;
+                }
+                let r = unsafe { libc::poll(pf.as_mut_ptr(), pf.len() as libc::nfds_t, 50) };
+                if r < 0 {
+                    break;
+                }
+                let mut any = false;
+                for p in pf.iter() {
+                    if p.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
+                        continue;
+                    }
+                    let n = unsafe { libc::read(p.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    if n > 0 {
+                        any = true;
+                        o.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n as usize]));
+                    } else if n == 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)) {
+                        if let Some(entry) = fds.iter_mut().find(|(fd, _)| *fd == p.fd) {
+                            entry.1 = true;
+                        }
+                    }
+                }
+                if !any && r == 0 {
+                    continue;
+                }
+            }
+            drop(so);
+            drop(se);
+        }));
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(mut so) = child.stdout.take() {
+            let o = out.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match so.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => o.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+            }));
+        }
+        if let Some(mut se) = child.stderr.take() {
+            let o = out.clone();
+            readers.push(std::thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match se.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => o.lock().unwrap().push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+            }));
+        }
+    }
+    let start = std::time::Instant::now();
+    let mut killed = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs_f64(timeout_secs) {
+                    kill_process_tree(child.id());
+                    killed = true;
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break None,
+        }
+    };
+    for r in readers {
+        let _ = r.join();
+    }
+    let mut body = out.lock().unwrap().clone();
+    if killed {
+        body += &format!("\n[killed after {timeout_secs}s]");
+    }
+    let body = truncate(body.trim_end(), MAX_OUTPUT);
+    let code = status.and_then(|s| s.code());
+    let tail_note = if code == Some(0) { String::new() } else { format!("\n[exit {}]", code.map(|c| c.to_string()).unwrap_or_else(|| "null".into())) };
+    let is_error = code != Some(0);
+    json!({"content":[{"type":"text","text":format!("{body}{tail_note}")}],"isError":is_error})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tango-tools-rs-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn read_numbered_and_edit_unique() {
+        let d = tmp("read");
+        std::fs::write(d.join("a.txt"), "l1\nl2\nl3\n").unwrap();
+        let r = read_tool(&d.to_string_lossy(), "a.txt", 1, 2);
+        assert_eq!(r["content"][0]["text"], "    1  l1\n    2  l2\n…[2 more lines]");
+        assert!(edit_tool(&d.to_string_lossy(), "a.txt", "l2", "L2").get("isError").is_none());
+        assert_eq!(std::fs::read_to_string(d.join("a.txt")).unwrap(), "l1\nL2\nl3\n");
+        assert!(edit_tool(&d.to_string_lossy(), "a.txt", "l1", "x").get("isError").is_none());
+        std::fs::write(d.join("b.txt"), "dup\ndup\n").unwrap();
+        assert_eq!(edit_tool(&d.to_string_lossy(), "b.txt", "dup", "x")["content"][0]["text"], "edit failed: `old` text matches more than once");
+        assert_eq!(edit_tool(&d.to_string_lossy(), "b.txt", "nope", "x")["content"][0]["text"], "edit failed: `old` text not found");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn write_creates_dirs_and_ls_sizes() {
+        let d = tmp("write");
+        write_tool(&d.to_string_lossy(), "sub/deep/f.txt", "hello");
+        assert_eq!(std::fs::read_to_string(d.join("sub/deep/f.txt")).unwrap(), "hello");
+        let l = ls_tool(&d.to_string_lossy(), ".");
+        assert!(l["content"][0]["text"].as_str().unwrap().contains("sub/"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn bash_exit_and_output() {
+        let d = tmp("bash");
+        let r = bash_tool(&d.to_string_lossy(), "echo hi", 10.0);
+        assert_eq!(r["content"][0]["text"], "hi");
+        assert_eq!(r["isError"], false);
+        let r2 = bash_tool(&d.to_string_lossy(), "exit 3", 10.0);
+        assert_eq!(r2["isError"], true);
+        assert!(r2["content"][0]["text"].as_str().unwrap().ends_with("[exit 3]"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn truncate_and_limit_lines() {
+        assert_eq!(truncate("abc", 2), "ab\n…[truncated 1 chars]");
+        assert_eq!(limit_lines("a\nb\nc", 2), "a\nb\n…[1 more lines]");
+    }
+}

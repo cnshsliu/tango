@@ -16,6 +16,7 @@ pub mod gateways;
 pub mod hooks;
 pub mod hygiene;
 pub mod shell;
+pub mod tools;
 pub mod permissions;
 pub mod session;
 pub mod types;
