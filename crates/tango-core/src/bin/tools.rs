@@ -99,6 +99,11 @@ fn main() {
             "bg_update" => match tango_core::bgtask::update_task(&s("id"), &i["patch"]) { Ok(()) => json!({"ok": true}), Err(e) => json!({"error": e}) },
             "bg_stop" => match tango_core::bgtask::stop_task(&s("id")) { Ok(v) => v, Err(e) => json!({"error": e}) },
             "bg_start" => { let l = tango_core::bgtask::ServeLauncher { program: s("program"), prefix: i["prefix"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>()).unwrap_or_default() }; let a = tango_core::bgtask::StartArgs { prompt: &s("prompt"), name: &s("name"), role_model: i["roleModel"].as_str(), main_cwd: cwd, current_model: &s("currentModel"), parent: i["parent"].as_str() }; match tango_core::bgtask::start_bg_task(&a, &l) { Ok(v) => v, Err(e) => json!({"error": e}) } }
+            "doctor" => { let c = tango_core::doctor::run_doctor(cwd, &i["model"], &i["config"]); json!({"checks": c.iter().map(|x| x.to_json()).collect::<Vec<_>>(), "text": tango_core::doctor::format_doctor(&c)}) }
+            "presets_status" => tango_core::remote_presets::presets_status(i["now"].as_f64().unwrap_or(0.0), &i["config"]),
+            "load_models" => match tango_core::config::try_load_models() { Ok(v) => json!(v), Err(e) => json!({"error": e}) },
+            "known_secrets" => json!(tango_core::redact::known_secrets().iter().map(|s| json!({"name": s.name, "value": s.value})).collect::<Vec<_>>()),
+            "proxy_for_url" => json!(tango_core::net::proxy_for_url(&s("url"))),
             "fmt_bytes" => json!(tango_core::git_snapshot::fmt_bytes(i["n"].as_u64().unwrap_or(0))),
             "take_snapshot" => json!(tango_core::git_snapshot::take_snapshot(cwd, &s("sessionId"), i["files"].as_u64().unwrap_or(20000), i["bytes"].as_u64().unwrap_or(536870912))),
             "snap_files" => json!(tango_core::git_snapshot::snapshot_file_list(cwd, &s("snap"))),

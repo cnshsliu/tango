@@ -359,12 +359,8 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
     if u.scheme() != "http" && u.scheme() != "https" {
         return crate::tools::error("only http and https URLs are supported".into());
     }
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(30))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .timeout_write(std::time::Duration::from_secs(30))
-        .redirects(5)
-        .build();
+    let t = std::time::Duration::from_secs(30);
+    let agent = crate::net::agent_for(u.as_str(), t, t).timeout_write(t).build();
     let resp = match agent
         .get(u.as_str())
         .set("user-agent", UA)

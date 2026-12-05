@@ -119,3 +119,14 @@ mod tests {
         assert!(out.contains("[REDACTED K]"));
     }
 }
+
+/// knownSecrets without the cache: what tool output is scrubbed of right now.
+pub fn known_secrets() -> Vec<Secret> {
+    let cfg = crate::config::load_config();
+    if cfg["redactSecrets"] == Value::Bool(false) {
+        return vec![];
+    }
+    let env_file = std::fs::read_to_string(crate::paths::tango_dir().join("env")).unwrap_or_default();
+    let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
+    collect_secrets(&serde_json::json!({ "envFile": env_file, "config": cfg, "models": crate::config::load_models(), "env": env }))
+}

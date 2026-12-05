@@ -95,22 +95,29 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
 }
 
 /// Built-ins (shared/presets.json) then ~/.tango/models.json; later layer wins on id.
+/// loadModels, lenient: an unreadable models.json yields an empty list (TS callers' `.catch(() => [])`).
 pub fn load_models() -> Vec<Value> {
-    let mut out: Vec<Value> = Vec::new();
+    try_load_models().unwrap_or_default()
+}
+
+/// loadModels: a models.json that is not valid JSON is an error naming the file.
+pub fn try_load_models() -> Result<Vec<Value>, String> {
     let builtin: Vec<Value> = serde_json::from_str(include_str!("../../../shared/presets.json")).unwrap_or_default();
-    out.extend(builtin);
-    if let Ok(user) = std::fs::read_to_string(tango_dir().join("models.json")) {
-        if let Ok(list) = serde_json::from_str::<Vec<Value>>(&user) {
-            for u in list {
-                if let Some(i) = out.iter().position(|m| m["id"] == u["id"]) {
-                    out[i] = u;
-                } else {
-                    out.push(u);
-                }
-            }
-        }
-    }
-    out
+    // like readJson: a missing or unparsable models.json counts as none
+    let path = tango_dir().join("models.json");
+    let user: Vec<Value> = match std::fs::read_to_string(&path) {
+        Err(_) => vec![],
+        Ok(t) => match serde_json::from_str::<Value>(&t) {
+            Ok(Value::Array(a)) => a,
+            Ok(_) => vec![],
+            Err(e) => return Err(format!("{}: invalid JSON — {e}", path.to_string_lossy())),
+        },
+    };
+    let remote = if crate::remote_presets::remote_presets_enabled(&load_config()) { crate::remote_presets::read_presets_cache_sync().map(|c| c["data"].clone()) } else { None };
+    let base = crate::remote_presets::merge_presets(&builtin, remote.as_ref(), &user);
+    let known: std::collections::HashSet<String> = base.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    let extra: Vec<Value> = crate::gateways::catalog_specs().into_iter().filter(|m| !known.contains(m["id"].as_str().unwrap_or(""))).collect();
+    Ok(base.into_iter().chain(extra).collect())
 }
 
 /// Exact id, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.

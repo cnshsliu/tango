@@ -190,12 +190,9 @@ mod tests {
 
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(30))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .redirects(5)
-        .build()
+fn agent_for(url: &str) -> ureq::Agent {
+    let t = std::time::Duration::from_secs(30);
+    crate::net::agent_for(url, t, t).build()
 }
 
 fn send_json(req: ureq::Request, body: Value) -> Result<ureq::Response, String> {
@@ -245,22 +242,22 @@ pub fn search_backend(name: &str, query: &str, count: u64) -> Result<Vec<SearchR
     let key = |k: &str| crate::env_file::env_value(k).unwrap_or_default();
     match name {
         "tavily" => {
-            let r = send_json(agent().post("https://api.tavily.com/search").set("authorization", &format!("Bearer {}", key("TAVILY_API_KEY"))), serde_json::json!({"query": query, "max_results": count}))?;
+            let r = send_json(agent_for("https://api.tavily.com/search").post("https://api.tavily.com/search").set("authorization", &format!("Bearer {}", key("TAVILY_API_KEY"))), serde_json::json!({"query": query, "max_results": count}))?;
             let j: Value = r.into_json().map_err(|e| e.to_string())?;
             Ok(map_results(&j, &["results"], "title", "url", &["content"], false))
         }
         "bocha" => {
-            let r = send_json(agent().post("https://api.bochaai.com/v1/web-search").set("authorization", &format!("Bearer {}", key("BOCHA_API_KEY"))), serde_json::json!({"query": query, "count": count, "summary": true}))?;
+            let r = send_json(agent_for("https://api.bochaai.com/v1/web-search").post("https://api.bochaai.com/v1/web-search").set("authorization", &format!("Bearer {}", key("BOCHA_API_KEY"))), serde_json::json!({"query": query, "count": count, "summary": true}))?;
             let j: Value = r.into_json().map_err(|e| e.to_string())?;
             Ok(map_results(&j, &["data", "webPages", "value"], "name", "url", &["summary", "snippet"], false))
         }
         "brave" => {
-            let r = call_status_only(agent().get(&format!("https://api.search.brave.com/res/v1/web/search?q={}&count={count}", urlencode(query))).set("accept", "application/json").set("x-subscription-token", &key("BRAVE_API_KEY")))?;
+            let r = call_status_only(agent_for("https://api.search.brave.com/").get(&format!("https://api.search.brave.com/res/v1/web/search?q={}&count={count}", urlencode(query))).set("accept", "application/json").set("x-subscription-token", &key("BRAVE_API_KEY")))?;
             let j: Value = r.into_json().map_err(|e| e.to_string())?;
             Ok(map_results(&j, &["web", "results"], "title", "url", &["description"], true))
         }
         _ => {
-            let r = call_status_only(agent().get(&format!("https://www.bing.com/search?q={}&count={count}", urlencode(query))).set("user-agent", UA).set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8"))?;
+            let r = call_status_only(agent_for("https://www.bing.com/").get(&format!("https://www.bing.com/search?q={}&count={count}", urlencode(query))).set("user-agent", UA).set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8"))?;
             let html = r.into_string().map_err(|e| e.to_string())?;
             Ok(parse_bing(&html))
         }

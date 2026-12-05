@@ -232,3 +232,42 @@ pub fn read_presets_cache_sync() -> Option<Value> {
         None
     }
 }
+
+pub fn presets_url() -> String {
+    crate::env_file::env_value("TANGO_PRESETS_URL").filter(|v| !v.is_empty()).unwrap_or_else(|| REMOTE_PRESETS_URL.to_string()).trim().to_string()
+}
+
+/// Off by config (`remotePresets: false`) or env (`TANGO_PRESETS=off`).
+pub fn remote_presets_enabled(cfg: &Value) -> bool {
+    if crate::env_file::env_value("TANGO_PRESETS").as_deref() == Some("off") {
+        return false;
+    }
+    cfg["remotePresets"] != Value::Bool(false)
+}
+
+/// presetsStatus: where the presets in use come from and how old the last fetch is.
+pub fn presets_status(now_ms: f64, cfg: &Value) -> Value {
+    let url = presets_url();
+    let enabled = remote_presets_enabled(cfg);
+    let cache = read_presets_cache_sync();
+    let err = cache.as_ref().and_then(|c| c.get("lastError")).filter(|e| !e.is_null()).cloned();
+    let fetched = cache.as_ref().and_then(|c| c["fetchedAt"].as_str()).filter(|s| !s.is_empty()).map(String::from);
+    let mut o = serde_json::Map::new();
+    o.insert("enabled".into(), Value::Bool(enabled));
+    o.insert("url".into(), Value::String(url));
+    match fetched {
+        None => {
+            o.insert("source".into(), "builtin".into());
+        }
+        Some(f) => {
+            o.insert("source".into(), "remote".into());
+            o.insert("fetchedAt".into(), Value::String(f.clone()));
+            let age = crate::liveness::parse_iso_ms(&f).map(|t| ((now_ms - t) / 3_600_000.0 * 10.0 + 0.5).floor() / 10.0);
+            o.insert("ageHours".into(), age.map(|a| serde_json::json!(a)).unwrap_or(Value::Null));
+        }
+    }
+    if let Some(e) = err {
+        o.insert("error".into(), e);
+    }
+    Value::Object(o)
+}

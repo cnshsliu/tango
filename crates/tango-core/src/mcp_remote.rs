@@ -72,12 +72,8 @@ pub struct RemoteTransport {
     agent: ureq::Agent,
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(15))
-        .timeout_read(std::time::Duration::from_secs(30))
-        .redirects(5)
-        .build()
+fn agent(url: &str) -> ureq::Agent {
+    crate::net::agent_for(url, std::time::Duration::from_secs(15), std::time::Duration::from_secs(30)).build()
 }
 
 impl RemoteTransport {
@@ -90,7 +86,7 @@ impl RemoteTransport {
             post_url: Mutex::new(None),
             closed: AtomicBool::new(false),
             inbox: Mutex::new(Vec::new()),
-            agent: agent(),
+            agent: agent(url),
         })
     }
 
