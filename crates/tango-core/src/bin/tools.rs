@@ -58,6 +58,8 @@ fn main() {
             "all_sub_agents" => json!(tango_core::task::all_sub_agents(&i["custom"].as_array().cloned().unwrap_or_default()).iter().map(|d| serde_json::json!({"name":d.name,"description":d.description,"instruction":d.instruction,"model":d.model,"readonly":d.readonly})).collect::<Vec<_>>()),
             "task_description" => json!(tango_core::task::description(&tango_core::task::all_sub_agents(&i["custom"].as_array().cloned().unwrap_or_default()))),
             "task_write_effect" => json!(tango_core::task::write_effect(&tango_core::task::MockDeps{custom:i["custom"].as_array().cloned().unwrap_or_default()}, i)),
+            "openai_body" => tango_core::openai::request_body(&i["spec"], &i["req"]),
+            "openai_stream" => match tango_core::openai::stream_events(&i["spec"], &s("body")) { Ok((ev, _)) => json!({"events": ev}), Err(e) => json!({"error": e}) },
             "anthropic_messages" => json!(tango_core::anthropic::to_anthropic_messages(i["messages"].as_array().unwrap_or(&vec![]))),
             "anthropic_usage" => { let mut u = i["usage"].clone(); tango_core::anthropic::read_input_usage(&mut u, &i["u"]); u },
             "anthropic_body" => tango_core::anthropic::request_body(&i["spec"], &i["req"]),

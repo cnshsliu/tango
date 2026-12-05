@@ -123,7 +123,8 @@ pub fn stream_events(spec: &Value, body: &str) -> Result<(Vec<Value>, Value), St
         }
         let ev: Value = serde_json::from_str(&data).map_err(|_| format!("{}: malformed stream event: {}", spec["id"].as_str().unwrap_or("?"), &data.chars().take(200).collect::<String>()))?;
         if !ev["error"].is_null() {
-            return Err(format!("stream error: {}", ev["error"]));
+            let (msg, _, _, _) = crate::modelutil::stream_api_error(spec["id"].as_str().unwrap_or("?"), &ev["error"]);
+            return Err(msg);
         }
         if !ev["usage"].is_null() {
             let u = parse_usage(&ev["usage"]);
@@ -211,9 +212,56 @@ pub fn stream_events(spec: &Value, body: &str) -> Result<(Vec<Value>, Value), St
     Ok((events, message))
 }
 
+/// The chat-completions request body streamOnce posts (openai.ts).
+pub fn request_body(spec: &Value, req: &Value) -> Value {
+    let base = spec["baseUrl"].as_str().unwrap_or("");
+    let native = regex::Regex::new(r"api\.openai\.com").unwrap().is_match(base);
+    let system_role = if native { "developer" } else { "system" };
+    let max_key = if native { "max_completion_tokens" } else { "max_tokens" };
+    let max_tokens = req.get("maxTokens").and_then(Value::as_u64).or_else(|| spec.get("maxTokens").and_then(Value::as_u64)).unwrap_or(8192);
+    let mut body = json!({
+        "model": spec["model"],
+        "messages": to_openai_messages(req["system"].as_str().unwrap_or(""), req["messages"].as_array().unwrap_or(&vec![]), system_role),
+        "stream": true,
+        "stream_options": {"include_usage": true}
+    });
+    body[max_key] = json!(max_tokens);
+    if let Some(effort) = req.get("effort").and_then(Value::as_str) {
+        if !effort.is_empty() && spec["reasoning"].as_bool() != Some(false) {
+            let extra = crate::reasoning::openai_effort(spec["model"].as_str().unwrap_or(""), base, effort);
+            if let (Some(a), Some(b)) = (body.as_object_mut(), extra.as_object()) {
+                for (k, v) in b {
+                    a.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    if let Some(tb) = spec.get("thinkingBudget").and_then(Value::as_u64) {
+        body["thinking_budget"] = json!(tb);
+    }
+    let tools = req["tools"].as_array().cloned().unwrap_or_default();
+    if !tools.is_empty() {
+        body["tools"] = Value::Array(tools.iter().map(|t| json!({"type":"function","function":{"name":t["name"],"description":t["description"],"parameters":t["input"]}})).collect());
+    }
+    body
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_openai_rules() {
+        let spec = json!({"id":"m","model":"gpt-5","baseUrl":"https://api.openai.com/v1"});
+        let req = json!({"system":"s","messages":[],"tools":[]});
+        let b = request_body(&spec, &req);
+        assert_eq!(b["messages"][0]["role"], json!("developer"));
+        assert!(b.get("max_completion_tokens").is_some());
+        assert!(b.get("max_tokens").is_none());
+        let spec2 = json!({"id":"m","model":"gpt-x","baseUrl":"https://gw.example/v1"});
+        let b2 = request_body(&spec2, &req);
+        assert_eq!(b2["messages"][0]["role"], json!("system"));
+        assert!(b2.get("max_tokens").is_some());
+    }
     #[test]
     fn usage_and_args() {
         assert_eq!(parse_usage(&json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12})), json!({"input":10,"output":2}));
