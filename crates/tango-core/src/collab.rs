@@ -261,3 +261,90 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// /handoff --full budget in tokens.
+pub const FULL_COPY_TOKENS: usize = 40_000;
+
+fn call_line(name: &str, input: &serde_json::Value) -> String {
+    use crate::jsstr::*;
+    let key = ["command", "path", "file_path", "pattern", "url", "query", "description", "name", "prompt"]
+        .iter()
+        .filter_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .find(|v| !trim(v).is_empty());
+    let raw = match key {
+        Some(k) => k.to_string(),
+        None => if input.is_null() { "{}".into() } else { serde_json::to_string(input).unwrap_or_default() },
+    };
+    let arg = trim(&collapse_ws(&raw)).to_string();
+    let arg = if len16(&arg) > 160 { take16(&arg, 159) + "…" } else { arg };
+    format!("  → {name}: {arg}")
+}
+
+/// Port of fullTranscript (handoff.ts): the conversation as plain text, oldest turns dropped past budget.
+pub fn full_transcript(messages: &[crate::types::Message], max_tokens: usize) -> String {
+    use crate::jsstr::*;
+    use crate::types::{ContentBlock as B, Role};
+    let role = |r: Role| if r == Role::User { "user" } else { "assistant" };
+    let render = |m: &crate::types::Message| -> Vec<String> {
+        let mut out = Vec::new();
+        for b in &m.content {
+            match b {
+                B::Text { text } if !trim(text).is_empty() => out.push(format!("{}: {}", role(m.role), trim(text))),
+                B::Image { .. } => out.push(format!("{}: [image]", role(m.role))),
+                B::ToolCall { name, input, .. } => out.push(call_line(name, input)),
+                _ => {}
+            }
+        }
+        out
+    };
+    let starts_turn = |m: &crate::types::Message| m.role == Role::User && m.content.iter().any(|b| matches!(b, B::Text { .. }));
+    let mut head: Vec<String> = Vec::new();
+    let mut rest = messages;
+    if let Some(first) = messages.first() {
+        if first.content.iter().any(|b| matches!(b, B::Text { text } if text.starts_with("<summary of earlier conversation>"))) {
+            let joined: String = first.content.iter().map(|b| if let B::Text { text } = b { text.as_str() } else { "" }).collect();
+            head = vec![trim(&joined).to_string()];
+            rest = &messages[1..];
+        }
+    }
+    let mut turns: Vec<String> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for m in rest {
+        if starts_turn(m) && !cur.is_empty() {
+            turns.push(cur.join("\n"));
+            cur.clear();
+        }
+        cur.extend(render(m));
+    }
+    if !cur.is_empty() {
+        turns.push(cur.join("\n"));
+    }
+    let mut kept: Vec<String> = turns.into_iter().filter(|t| !trim(t).is_empty()).collect();
+    if kept.is_empty() && head.is_empty() {
+        return String::new();
+    }
+    let budget = max_tokens as f64 * 3.5;
+    let size = |xs: &[String]| xs.iter().map(|x| len16(x) + 2).sum::<usize>() as f64;
+    let mut dropped = 0;
+    while kept.len() > 1 && size(&head) + size(&kept) > budget {
+        kept.remove(0);
+        dropped += 1;
+    }
+    if kept.len() == 1 && size(&head) + size(&kept) > budget {
+        let room = (budget - size(&head)).max(0.0);
+        let l = len16(&kept[0]) as f64;
+        // JS slice(l - room) with a fractional start truncates toward zero
+        let start = (l - room).max(0.0).trunc() as usize;
+        kept[0] = format!("…{}", slice16(&kept[0], start, usize::MAX));
+    }
+    let mut out = head;
+    if dropped > 0 {
+        out.push(format!("[… {dropped} earlier turn{} omitted to stay under ~{}k tokens]", if dropped == 1 { "" } else { "s" }, js_round(max_tokens as f64 / 1000.0)));
+    }
+    out.extend(kept);
+    out.join("\n\n")
+}
+
+fn js_round(x: f64) -> i64 {
+    (x + 0.5).floor() as i64
+}

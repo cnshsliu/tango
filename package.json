@@ -41,6 +41,7 @@
     "parity:registry": "node --import tsx parity/leaf-registry.mjs",
     "parity:project": "node --import tsx parity/leaf-project.mjs",
     "parity:snapshot": "node --import tsx parity/leaf-snapshot.mjs",
+    "parity:context": "node --import tsx parity/leaf-context.mjs",
     "parity:presets": "node --import tsx parity/leaf-presets.mjs",
     "parity:mcp": "node --import tsx parity/leaf-mcp.mjs",
     "parity:mcp-remote": "node --import tsx parity/leaf-mcp-remote.mjs"
