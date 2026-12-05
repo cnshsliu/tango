@@ -103,6 +103,7 @@ jobs:
       - run: npm run parity:collab
       - run: npm run parity:providers
       - run: npm run parity:tools
+      - run: npm run parity:more
 
   parity:
     name: parity fixtures (TS reference)

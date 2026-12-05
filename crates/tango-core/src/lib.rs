@@ -11,6 +11,7 @@ pub mod fs_retry;
 pub mod liveness;
 pub mod openai;
 pub mod paths;
+pub mod processes;
 pub mod reasoning;
 pub mod gateways;
 pub mod hooks;

@@ -21,6 +21,15 @@ fn main() {
             "find" => tools::find_tool(cwd, &s("pattern"), i["path"].as_str().unwrap_or("."), i["limit"].as_u64().unwrap_or(500) as usize),
             "ls" => tools::ls_tool(cwd, i["path"].as_str().unwrap_or(".")),
             "bash" => tools::bash_tool(cwd, &s("command"), i["timeout"].as_f64().unwrap_or(120.0)),
+            "diff" => tools::diff_tool(cwd, &i["paths"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>()).unwrap_or_default(), i["staged"].as_bool().unwrap_or(false)),
+            "process_start" => match tango_core::processes::start_process(&s("command"), cwd) {
+                Ok(id) => json!({"id":id}),
+                Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
+            },
+            "process_logs" => tools::process_logs_tool(&s("id"), i["lines"].as_u64().unwrap_or(50) as usize),
+            "process_stop" => tools::process_stop_tool(&s("id")),
+            "process_list" => tools::process_list_tool(),
+            "sleep" => { std::thread::sleep(std::time::Duration::from_millis(req["ms"].as_u64().unwrap_or(0))); json!({"ok":true}) },
             other => json!({"error": format!("bad tool {other}")}),
         };
         let _ = writeln!(out, "{}", serde_json::to_string(&v).unwrap());

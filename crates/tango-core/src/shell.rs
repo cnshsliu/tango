@@ -55,6 +55,19 @@ pub fn hook_stdin(payload: &str) -> HookStdin {
     HookStdin { env: vec![("TANGO_HOOK_STDIN".into(), file.to_string_lossy().to_string())], payload: None, file: Some(file) }
 }
 
+pub fn kill_process_tree_sig(pid: u32, sig: i32) {
+    if pid <= 1 {
+        return;
+    }
+    if IS_WINDOWS {
+        let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
+        return;
+    }
+    unsafe {
+        libc::kill(-(pid as i32), sig);
+    }
+}
+
 pub fn kill_process_tree(pid: u32) {
     if pid <= 1 {
         return;

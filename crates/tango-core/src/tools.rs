@@ -399,3 +399,126 @@ mod tests {
         assert_eq!(limit_lines("a\nb\nc", 2), "a\nb\n…[1 more lines]");
     }
 }
+
+// ---------- background process tools + diff (M4b) ----------
+use crate::processes as procs;
+
+pub fn process_logs_tool(id: &str, lines: usize) -> Value {
+    match procs::get_process(id) {
+        None => error(format!("no background process \"{id}\"; process_list shows the ids")),
+        Some(p) => {
+            let body = procs::tail(&p, lines);
+            text(truncate(&format!("{}\n{}", procs::describe(&p), if body.is_empty() { "(no output yet)".to_string() } else { body }), MAX_OUTPUT))
+        }
+    }
+}
+
+pub fn process_stop_tool(id: &str) -> Value {
+    match procs::get_process(id) {
+        None => error(format!("no background process \"{id}\"; process_list shows the ids")),
+        Some(p) => {
+            if p.done {
+                return text(format!("already finished: {}", procs::describe(&p)));
+            }
+            procs::stop_process(id, 3000);
+            let p2 = procs::get_process(id).unwrap_or(p);
+            text(format!("stopped: {}\n{}", procs::describe(&p2), procs::tail(&p2, 10)).trim_end().to_string())
+        }
+    }
+}
+
+pub fn process_list_tool() -> Value {
+    let all = procs::list_processes();
+    text(if all.is_empty() { "no background processes".into() } else { all.iter().map(procs::describe).collect::<Vec<_>>().join("\n") })
+}
+
+fn git(args: &[&str], cwd: &str) -> (String, String, Option<i32>) {
+    match std::process::Command::new("git").args(args).current_dir(cwd).stdin(std::process::Stdio::null()).output() {
+        Ok(o) => (String::from_utf8_lossy(&o.stdout).to_string(), String::from_utf8_lossy(&o.stderr).to_string(), o.status.code()),
+        Err(e) => (String::new(), e.to_string(), Some(-1)),
+    }
+}
+
+pub fn diff_tool(cwd: &str, paths: &[String], staged: bool) -> Value {
+    let (root, _, code) = git(&["rev-parse", "--show-toplevel"], cwd);
+    if code != Some(0) {
+        return error("not a git repository".into());
+    }
+    let repo = root.trim();
+    if !paths.is_empty() {
+        let mut args: Vec<&str> = vec!["diff"];
+        if staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        let owned: Vec<String> = paths.to_vec();
+        for p in &owned {
+            args.push(p);
+        }
+        let (out, err, code) = git(&args, repo);
+        if code != Some(0) {
+            return error(truncate(&if !err.is_empty() { err } else if !out.is_empty() { out } else { "git diff failed".into() }, MAX_OUTPUT));
+        }
+        return text(truncate(&if out.is_empty() { "(no diff for those paths)".into() } else { out }, MAX_OUTPUT));
+    }
+    let (st, st_err, st_code) = git(&["status", "--porcelain"], repo);
+    let mut dargs: Vec<&str> = vec!["diff"];
+    if staged {
+        dargs.push("--cached");
+    }
+    dargs.push("--stat");
+    let (un, un_err, un_code) = git(&dargs, repo);
+    if st_code != Some(0) || un_code != Some(0) {
+        return error(truncate(&if !st_err.is_empty() { st_err } else if !un_err.is_empty() { un_err } else { "git diff failed".into() }, MAX_OUTPUT));
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !un.trim().is_empty() {
+        parts.push(un.trim().to_string());
+    }
+    if !st.trim().is_empty() {
+        parts.push(format!("status:\n{}", st.trim()));
+    }
+    let body = parts.join("\n\n");
+    text(truncate(&if body.is_empty() { "clean — nothing changed".into() } else { body }, MAX_OUTPUT))
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+    #[test]
+    fn background_start_logs_stop_list() {
+        crate::processes::reset();
+        let id = crate::processes::start_process("echo bg-hi", ".").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let logs = process_logs_tool(&id, 50);
+        assert!(logs["content"][0]["text"].as_str().unwrap().contains("bg-hi"));
+        let list = process_list_tool();
+        assert!(list["content"][0]["text"].as_str().unwrap().contains(&id));
+        let id2 = crate::processes::start_process("sleep 30", ".").unwrap();
+        let stopped = process_stop_tool(&id2);
+        assert!(stopped["content"][0]["text"].as_str().unwrap().starts_with("stopped:"));
+        assert!(process_logs_tool("p999", 5)["isError"] == true);
+        crate::processes::reset();
+    }
+    #[test]
+    fn diff_summary_and_paths() {
+        let d = std::env::temp_dir().join(format!("tango-diff-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let g = |args: &[&str]| std::process::Command::new("git").args(args).current_dir(&d).output().unwrap();
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@t"]);
+        g(&["config", "user.name", "t"]);
+        std::fs::write(d.join("a.txt"), "one\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-qm", "init"]);
+        assert_eq!(diff_tool(&d.to_string_lossy(), &[], false)["content"][0]["text"], "clean — nothing changed");
+        std::fs::write(d.join("a.txt"), "two\n").unwrap();
+        let sum = diff_tool(&d.to_string_lossy(), &[], false);
+        assert!(sum["content"][0]["text"].as_str().unwrap().contains("a.txt"));
+        let full = diff_tool(&d.to_string_lossy(), &["a.txt".into()], false);
+        assert!(full["content"][0]["text"].as_str().unwrap().contains("-one"));
+        assert!(full["content"][0]["text"].as_str().unwrap().contains("+two"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
