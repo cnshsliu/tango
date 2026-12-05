@@ -1,0 +1,587 @@
+//! serve.ts settings, config, trust and permission commands (the immediate lane).
+use super::*;
+
+/// `${cmd.k}` in a JS template literal: undefined when absent, null when null.
+pub fn js_field(cmd: &Value, k: &str) -> String {
+    cmd.get(k).map(js_str).unwrap_or_else(|| "undefined".into())
+}
+
+/// `${x}` for a JSON value.
+pub fn js_str(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(_) => js_num_str(v),
+        Value::Array(a) => a.iter().map(|x| if x.is_null() { String::new() } else { js_str(x) }).collect::<Vec<_>>().join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+/// String(cmd.x ?? '').
+pub fn arg(cmd: &Value, k: &str) -> String {
+    if cmd[k].is_null() { String::new() } else { js_str(&cmd[k]) }
+}
+
+impl Serve {
+    fn save_key(&self, k: &str, v: Option<Value>) {
+        let _ = crate::config::update_config(|m| match v {
+            Some(v) => {
+                m.insert(k.to_string(), v);
+            }
+            None => {
+                m.shift_remove(k);
+            }
+        });
+    }
+
+    /// The enum and boolean setters: (cmd, config key, reply key, allowed or None for bool, label).
+    pub(super) fn setting(&self, cmd: &Value, name: &str) -> bool {
+        let choice: Option<(&str, &str, &[&str], &str)> = match name {
+            "set_theme" => Some(("theme", "theme", &["dark", "light", "auto"], "theme")),
+            "set_clipboard" => Some(("clipboard", "clipboard", &["auto", "osc52", "native"], "clipboard")),
+            "set_nvim_viewer" => Some(("mode", "nvimViewer", &["ask", "readonly", "internal"], "nvim viewer mode")),
+            _ => None,
+        };
+        if let Some((field, key, allowed, label)) = choice {
+            let v = arg(cmd, field);
+            if !allowed.contains(&v.as_str()) {
+                self.fail(cmd, format!("bad {label} \"{}\" ({})", js_field(cmd, field), allowed.join("|")));
+                return true;
+            }
+            self.save_key(key, Some(json!(v)));
+            self.ok(cmd, json!({ key: v }));
+            return true;
+        }
+        let boolean: Option<(&str, &str, &str, &str)> = match name {
+            "set_bubble_fill" => Some(("fill", "bubbleFill", "fill", "bubbleFill")),
+            "set_bubble" => Some(("bubble", "bubble", "bubble", "bubble")),
+            "set_animations" => Some(("animations", "animations", "animations", "animations")),
+            "set_ascii" => Some(("ascii", "ascii", "ascii", "ascii")),
+            "set_mouse" => Some(("mouse", "mouse", "mouse", "mouse")),
+            "set_snapshot_ask" => Some(("snapshotAsk", "snapshotAsk", "snapshotAsk", "snapshotAsk")),
+            _ => None,
+        };
+        let Some((field, key, reply_key, label)) = boolean else { return false };
+        let Some(b) = cmd[field].as_bool() else {
+            self.fail(cmd, format!("bad {label} value \"{}\" (true|false)", js_field(cmd, field)));
+            return true;
+        };
+        self.save_key(key, Some(json!(b)));
+        self.ok(cmd, json!({ reply_key: b }));
+        true
+    }
+}
+
+fn goal_file(id: &str) -> std::path::PathBuf {
+    crate::paths::tango_dir().join("goal").join(format!("{id}.json"))
+}
+
+impl Serve {
+    /// Emit on the agent bus off the main thread: a running turn may hold it (a permission wait).
+    pub(super) fn emit_detached(&self, name: &str, payload: Value) {
+        if let Some(bus) = self.bus.lock().unwrap().clone() {
+            let name = name.to_string();
+            std::thread::spawn(move || {
+                let mut p = payload;
+                let mut b = bus;
+                crate::agent::EventSink::emit(&mut b, &name, &mut p);
+            });
+        }
+    }
+
+    pub(super) fn persist_goal(&self) {
+        let g = self.goal.lock().unwrap();
+        let f = goal_file(&self.st().id);
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, json!({"text": g.text, "maxRounds": g.max_rounds, "paused": g.paused}).to_string() + "\n");
+    }
+
+    /// An external writer may set the goal file while we idle: adopt it (announce on the poll).
+    pub(super) fn adopt_goal_file(&self, announce: bool) {
+        let Some(raw) = std::fs::read_to_string(goal_file(&self.st().id)).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { return };
+        if !raw.is_object() {
+            return;
+        }
+        let text = raw["text"].as_str().map(crate::jsstr::trim).filter(|t| !t.is_empty()).map(String::from);
+        let mut g = self.goal.lock().unwrap();
+        let max = raw["maxRounds"].as_f64().filter(|n| (0.0..=50.0).contains(n)).map(|n| n.floor() as u32).unwrap_or(g.max_rounds);
+        let paused = raw["paused"] == json!(true);
+        if text == g.text && max == g.max_rounds && paused == g.paused {
+            return;
+        }
+        g.text = text.clone();
+        g.max_rounds = max;
+        g.paused = paused;
+        g.rounds = 0;
+        drop(g);
+        if announce {
+            let t = match &text {
+                Some(t) => {
+                    let (zc, ec) = if max == 0 { ("不限".to_string(), "unlimited".to_string()) } else { (format!("{max} 轮"), format!("{max} rounds")) };
+                    self.ui(&format!("● goal（外部设置）：{t} · 上限 {zc}"), &format!("● goal (set externally): {t} · cap {ec}"))
+                }
+                None => self.ui("goal 已清除（外部）", "goal cleared (externally)"),
+            };
+            self.notice(t);
+        }
+    }
+
+    pub(super) fn goal_cmd(&self, cmd: &Value) {
+        let sub = if !cmd["text"].is_null() { js_field(cmd, "text") } else { arg(cmd, "op") };
+        if ["off", "pause", "resume"].contains(&sub.as_str()) {
+            {
+                let mut g = self.goal.lock().unwrap();
+                if sub == "off" {
+                    g.text = None;
+                }
+            }
+            self.persist_goal();
+            let mut g = self.goal.lock().unwrap();
+            if sub == "resume" {
+                g.paused = false;
+                g.rounds = 0;
+            }
+            if sub == "pause" {
+                g.paused = true;
+            }
+            return self.ok(cmd, json!({"goal": g.text, "paused": g.paused, "maxRounds": g.max_rounds}));
+        }
+        if let Some(n) = sub.strip_prefix("max ").filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit())) {
+            let n: f64 = n.parse().unwrap_or(f64::INFINITY);
+            if n > 50.0 {
+                return self.fail(cmd, "goal max: 0-50 (0 = unlimited)");
+            }
+            {
+                let mut g = self.goal.lock().unwrap();
+                g.max_rounds = n as u32;
+                g.rounds = 0;
+                g.paused = false;
+            }
+            self.persist_goal();
+            return self.ok(cmd, json!({"goal": self.goal.lock().unwrap().text, "maxRounds": n as u32}));
+        }
+        if crate::jsstr::trim(&sub).is_empty() {
+            let g = self.goal.lock().unwrap();
+            return self.ok(cmd, json!({"goal": g.text, "paused": g.paused, "rounds": g.rounds, "maxRounds": g.max_rounds}));
+        }
+        {
+            let mut g = self.goal.lock().unwrap();
+            g.text = Some(crate::jsstr::trim(&sub).to_string());
+            g.rounds = 0;
+            g.paused = false;
+        }
+        self.persist_goal();
+        let g = self.goal.lock().unwrap();
+        self.ok(cmd, json!({"goal": g.text, "maxRounds": g.max_rounds}));
+    }
+}
+
+fn rule_note(rule: &str) -> &'static str {
+    if rule.starts_with("tool:") {
+        "always allow this tool"
+    } else if rule.starts_with("path:") {
+        "allow writes under this path"
+    } else {
+        "allow bash commands with this prefix"
+    }
+}
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array().map(|a| a.iter().map(js_str).collect()).unwrap_or_default()
+}
+
+fn add_unique(list: &Value, more: &[String]) -> Vec<String> {
+    let mut out = str_list(list);
+    for m in more {
+        if !out.contains(m) {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
+impl Serve {
+    fn effective(&self) -> (Value, Vec<Value>, Option<Value>) {
+        crate::project_config::resolve_config(&self.cwd())
+    }
+
+    /// Live rules/extra roots follow the merged config of the directory the session is in.
+    pub(super) fn refresh_live_rules(&self) {
+        let (c, _, _) = self.effective();
+        let mut p = self.perm.lock().unwrap();
+        p.rules = str_list(&c["permissions"]["allow"]);
+        p.extra_dirs = str_list(&c["extraDirs"]);
+    }
+
+    /// Edit the project's personal file when there is a project, else the global config.
+    fn edit_nearest(&self, f: impl FnOnce(Value) -> Value) -> Result<(String, Value), String> {
+        let (_, _, project) = self.effective();
+        let path = match project.as_ref().and_then(|p| p["localRoot"].as_str()) {
+            Some(lr) => crate::project_config::update_local_config(lr, f)?,
+            None => {
+                let next = f(crate::config::load_config());
+                crate::config::update_config(|m| {
+                    if let Value::Object(n) = next {
+                        *m = n;
+                    }
+                })
+                .map_err(|e| e.to_string())?;
+                crate::paths::tango_dir().join("config.json").to_string_lossy().into_owned()
+            }
+        };
+        self.refresh_live_rules();
+        Ok((path, self.effective().0))
+    }
+
+    fn add_rules(&self, rules: &[String]) -> Result<(String, Value), String> {
+        let rules = rules.to_vec();
+        self.edit_nearest(move |mut c| {
+            let allow = add_unique(&c["permissions"]["allow"], &rules);
+            c["permissions"] = json!({"allow": allow});
+            c
+        })
+    }
+
+    pub(super) fn ask_trust(&self) {
+        let (_, sources, project) = self.effective();
+        let Some(p) = project.filter(|p| p["needsTrust"] == json!(true)) else { return };
+        let files: Vec<Value> = sources.iter().filter(|x| x["scope"] != "global" && x["ignored"].as_array().map(|a| a.iter().any(|i| i["why"] == "untrusted")).unwrap_or(false)).map(|x| x["path"].clone()).collect();
+        self.out.send(json!({"type": "trust_request", "root": p["localRoot"], "keys": p["gated"], "files": files}));
+    }
+}
+
+impl Serve {
+    pub(super) fn config_cmds(&self, cmd: &Value, name: &str) -> bool {
+        match name {
+            "config_show" => {
+                let (c, sources, project) = self.effective();
+                let srcs: Vec<Value> = sources.iter().map(|x| {
+                    let mut o = json!({"scope": x["scope"], "path": x["path"], "exists": x["exists"], "ignored": x["ignored"]});
+                    if let Some(e) = x.get("error") { o["error"] = e.clone(); }
+                    o
+                }).collect();
+                let path = crate::paths::tango_dir().join("config.json").to_string_lossy().into_owned();
+                self.ok(cmd, json!({"config": c, "path": path, "sources": srcs, "line": crate::project_config::describe_sources(&sources, project.as_ref())}));
+            }
+            "trust_status" => {
+                let (_, sources, project) = self.effective();
+                let line = crate::project_config::describe_sources(&sources, project.as_ref());
+                match project {
+                    None => self.ok(cmd, json!({"root": null, "line": line})),
+                    Some(p) => self.ok(cmd, json!({"root": p["localRoot"], "trusted": p.get("trusted").cloned().unwrap_or(Value::Null), "gated": p["gated"], "line": line})),
+                }
+            }
+            "set_trust" => {
+                let Some(t) = cmd["trusted"].as_bool() else {
+                    self.fail(cmd, format!("bad trusted value \"{}\" (true|false)", js_field(cmd, "trusted")));
+                    return true;
+                };
+                let Some(p) = self.effective().2 else {
+                    self.fail(cmd, "trust: 当前目录没有项目配置层（在主目录下运行？）");
+                    return true;
+                };
+                let prev = p["trusted"] == json!(true);
+                let lr = p["localRoot"].as_str().unwrap_or("");
+                crate::project_config::set_trust(lr, t);
+                let reload = prev != t && p["gated"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                self.ok(cmd, json!({"trusted": t, "root": lr, "gated": p["gated"], "reload": reload}));
+            }
+            "permissions_list" => self.permissions_list(cmd),
+            "permissions_add" => {
+                let raw = crate::jsstr::trim(&arg(cmd, "rule")).to_string();
+                match crate::permissions::parse_rule(&raw).and_then(|_| self.add_rules(&[raw.clone()])) {
+                    Ok((path, c)) => self.ok(cmd, json!({"allow": str_list(&c["permissions"]["allow"]), "path": path})),
+                    Err(e) => self.fail(cmd, e),
+                }
+            }
+            "permissions_remove" => match self.permissions_remove(&crate::jsstr::trim(&arg(cmd, "rule")).to_string()) {
+                Ok(path) => {
+                    self.refresh_live_rules();
+                    self.ok(cmd, json!({"allow": str_list(&self.effective().0["permissions"]["allow"]), "path": path}))
+                }
+                Err(e) => self.fail(cmd, e),
+            },
+            _ => return false,
+        }
+        true
+    }
+
+    fn permissions_list(&self, cmd: &Value) {
+        let label = |s: &str| match s { "global" => "全局", "project" => "项目共享", _ => "个人" };
+        let (_, sources, _) = self.effective();
+        let mut scopes: Vec<(String, String)> = Vec::new();
+        for src in &sources {
+            let l = crate::project_config::read_layer(src["path"].as_str().unwrap_or(""));
+            let untrusted = src["ignored"].as_array().map(|a| a.iter().any(|i| i["key"] == "permissions" && i["why"] == "untrusted")).unwrap_or(false);
+            let sc = src["scope"].as_str().unwrap_or("");
+            for rule in str_list(&l["cfg"]["permissions"]["allow"]) {
+                if !scopes.iter().any(|(r, _)| *r == rule) {
+                    scopes.push((rule, if untrusted { format!("{} · 未信任，未生效", label(sc)) } else { label(sc).to_string() }));
+                }
+            }
+        }
+        let allow: Vec<Value> = scopes.into_iter().map(|(rule, scope)| json!({"rule": rule, "note": format!("[{scope}] {}", rule_note(&rule)), "scope": scope})).collect();
+        self.ok(cmd, json!({"allow": allow}));
+    }
+
+    fn permissions_remove(&self, raw: &str) -> Result<String, String> {
+        let drop = |mut c: Value| {
+            let keep: Vec<String> = str_list(&c["permissions"]["allow"]).into_iter().filter(|x| x != raw).collect();
+            c["permissions"] = json!({"allow": keep});
+            c
+        };
+        let has = |v: &Value| str_list(&v["permissions"]["allow"]).iter().any(|x| x == raw);
+        let project = self.effective().2;
+        if let Some(p) = &project {
+            let lr = p["localRoot"].as_str().unwrap_or("");
+            if has(&crate::project_config::read_layer(&crate::project_config::local_file(lr))["cfg"]) {
+                return crate::project_config::update_local_config(lr, drop);
+            }
+        }
+        let g = crate::config::load_config();
+        if has(&g) {
+            let next = drop(g);
+            crate::config::update_config(|m| if let Value::Object(n) = next { *m = n }).map_err(|e| e.to_string())?;
+            return Ok(crate::paths::tango_dir().join("config.json").to_string_lossy().into_owned());
+        }
+        if let Some(p) = &project {
+            let pf = crate::project_config::project_file(p["root"].as_str().unwrap_or(""));
+            if has(&crate::project_config::read_layer(&pf)["cfg"]) {
+                return Err(format!("该规则来自项目共享配置 {pf}，请直接编辑该文件（它随仓库提交）"));
+            }
+        }
+        Err(format!("rule not found: {raw}"))
+    }
+}
+
+fn expand_home(dir: &str) -> String {
+    let h = crate::paths::home_dir();
+    if dir == "~" {
+        return h.to_string_lossy().into_owned();
+    }
+    match dir.strip_prefix("~/") {
+        Some(r) => h.join(r).to_string_lossy().into_owned(),
+        None => dir.to_string(),
+    }
+}
+
+fn git_branch(cwd: &str) -> String {
+    std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(cwd).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+impl Serve {
+    pub(super) fn dir_cmds(&self, cmd: &Value, name: &str) -> bool {
+        match name {
+            "pwd" => self.ok(cmd, json!({"cwd": self.cwd()})),
+            "cwds" => self.ok(cmd, json!({"dirs": super::cwd_choices()})),
+            "cd" => {
+                let dir = expand_home(crate::jsstr::trim(&arg(cmd, "dir")));
+                let target = crate::jsstr::js_resolve(&self.cwd(), &dir).to_string_lossy().into_owned();
+                if !std::path::Path::new(&target).is_dir() {
+                    self.fail(cmd, format!("cd: not a directory: {target}"));
+                    return true;
+                }
+                crate::misc::remember_cwd(&target);
+                let old = std::mem::replace(&mut self.live.lock().unwrap().cwd, target.clone());
+                if old != target {
+                    self.emit_detached("cwd_changed", json!({"oldCwd": old, "newCwd": target}));
+                }
+                self.refresh_live_rules();
+                self.ask_trust();
+                {
+                    let mut st = self.st();
+                    let meta = st.meta().unwrap_or(json!({}));
+                    let mut e = json!({"kind": "meta", "id": st.id, "createdAt": meta["createdAt"], "cwd": target});
+                    if let Some(n) = meta.get("name").filter(|v| !v.is_null()) {
+                        e["name"] = n.clone();
+                    }
+                    let _ = st.append(e);
+                }
+                self.ok(cmd, json!({"cwd": target, "branch": git_branch(&target)}));
+            }
+            "add_dir" => {
+                let dir = crate::jsstr::trim(&arg(cmd, "dir")).to_string();
+                let target = crate::jsstr::js_resolve(&self.cwd(), &dir).to_string_lossy().into_owned();
+                if !std::path::Path::new(&target).is_dir() {
+                    self.fail(cmd, format!("add_dir: not a directory: {target}"));
+                    return true;
+                }
+                let t = target.clone();
+                match self.edit_nearest(move |mut c| {
+                    c["extraDirs"] = json!(add_unique(&c["extraDirs"], &[t]));
+                    c
+                }) {
+                    Ok((path, c)) => self.ok(cmd, json!({"extraDirs": str_list(&c["extraDirs"]), "path": path})),
+                    Err(e) => self.fail(cmd, e),
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+impl Serve {
+    pub(super) fn misc_settings(&self, cmd: &Value, name: &str) -> bool {
+        match name {
+            "set_language" => {
+                let Some(l) = parse_language(&arg(cmd, "language")) else {
+                    self.fail(cmd, format!("bad language \"{}\" (zh|en|auto)", js_field(cmd, "language")));
+                    return true;
+                };
+                self.save_key("language", Some(json!(l)));
+                *self.lang_setting.lock().unwrap() = l.to_string();
+                self.ok(cmd, json!({"language": l}));
+            }
+            "set_statusline" => {
+                let t = if cmd.get("template") == Some(&Value::Null) { None } else { Some(arg(cmd, "template")) };
+                if let Some(t) = &t {
+                    if !t.contains('{') {
+                        self.fail(cmd, "statusline: template has no {placeholder}");
+                        return true;
+                    }
+                }
+                self.save_key("statusline", t.clone().map(Value::String));
+                self.ok(cmd, json!({"template": t}));
+            }
+            "set_autocompact" => {
+                let raw = &cmd["value"];
+                let bad = "autocompact: use a fraction (0.5), percent (50 / 50%) or \"off\"";
+                let v = match raw {
+                    Value::String(s) if s == "off" => Some(0.0),
+                    Value::Number(n) => {
+                        let n = n.as_f64().unwrap_or(f64::NAN);
+                        if n == 0.0 { Some(0.0) } else if n > 0.0 && n < 1.0 { Some(n) } else if n.fract() == 0.0 && (1.0..=100.0).contains(&n) { Some(n / 100.0) } else { None }
+                    }
+                    Value::String(s) if is_pct(s) => {
+                        let n: f64 = s.trim_end_matches('%').parse().unwrap_or(0.0);
+                        Some(if s.ends_with('%') || n >= 1.0 { n / 100.0 } else { n })
+                    }
+                    _ => None,
+                };
+                let Some(v) = v else {
+                    self.fail(cmd, bad);
+                    return true;
+                };
+                self.live.lock().unwrap().compact_at = v;
+                self.save_key("autocompact", Some(if v == 0.0 { json!("off") } else { jsnum(v) }));
+                self.ok(cmd, json!({"autocompact": jsnum(v)}));
+            }
+            "queue" => {
+                let f = self.flow.lock().unwrap();
+                let now = now_ms();
+                self.ok(cmd, json!({"running": f.running_text, "queued": f.queued.iter().map(|(t, at)| json!({"text": t, "waitedMs": now.saturating_sub(*at)})).collect::<Vec<_>>()}));
+            }
+            "goal" => self.goal_cmd(cmd),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// /^\d+(\.\d+)?%?$/
+fn is_pct(s: &str) -> bool {
+    let body = s.strip_suffix('%').unwrap_or(s);
+    let (a, b) = match body.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (body, None),
+    };
+    !a.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.map(|b| !b.is_empty() && b.bytes().all(|c| c.is_ascii_digit())).unwrap_or(true)
+}
+
+impl Serve {
+    /// The agent's model switch from the immediate lane: live state + the session's model entry.
+    fn switch_model(&self, m: &Value) {
+        self.live.lock().unwrap().model = m.clone();
+        let _ = self.st().set_model(m["id"].as_str().unwrap_or(""));
+    }
+
+    pub(super) fn model_cmds(&self, cmd: &Value, name: &str) -> bool {
+        match name {
+            "set_plan" => {
+                let was = self.perm.lock().unwrap().plan;
+                let on = cmd["on"] == json!(true);
+                self.perm.lock().unwrap().plan = on;
+                let mut note: Option<String> = None;
+                let cur = self.model()["id"].as_str().unwrap_or("").to_string();
+                if on && !was {
+                    if let Some(pid) = self.effective().0["roles"]["plan"].as_str().filter(|p| !p.is_empty() && *p != cur) {
+                        match crate::config::load_models().into_iter().find(|m| m["id"] == pid) {
+                            Some(f) => {
+                                *self.model_before_plan.lock().unwrap() = Some((cur.clone(), pid.to_string()));
+                                self.switch_model(&f);
+                            }
+                            None => note = Some(format!("roles.plan: unknown model \"{pid}\", staying on {cur}")),
+                        }
+                    }
+                } else if !on && was {
+                    if let Some((prev, plan)) = self.model_before_plan.lock().unwrap().take() {
+                        if cur == plan {
+                            if let Some(f) = crate::config::load_models().into_iter().find(|m| m["id"] == prev.as_str()) {
+                                self.switch_model(&f);
+                            }
+                        }
+                    }
+                }
+                let mut d = json!({"plan": on, "model": self.model()["id"], "contextWindow": self.window()});
+                if let Some(n) = note {
+                    d["warning"] = json!(n);
+                }
+                self.ok(cmd, d);
+            }
+            "set_model" => self.set_model(cmd),
+            _ => return false,
+        }
+        true
+    }
+
+    fn set_model(&self, cmd: &Value) {
+        let model = match crate::config::pick_model(&crate::config::load_models(), &json!({}), Some(&arg(cmd, "modelId"))) {
+            Ok(m) => m,
+            Err(e) => return self.fail(cmd, e),
+        };
+        let id = model["id"].as_str().unwrap_or("").to_string();
+        let efforts = crate::reasoning::efforts_for(&model);
+        let wanted = if cmd.get("effort").is_none() { None } else { Some(crate::jsstr::trim(&js_field(cmd, "effort")).to_lowercase()) };
+        if let Some(w) = &wanted {
+            if w != "off" && !efforts.contains(w) {
+                let takes = if efforts.is_empty() { "none".to_string() } else { efforts.join(" | ") };
+                return self.fail(cmd, format!("effort \"{w}\": {id} takes {takes} | off"));
+            }
+        }
+        let cfg = crate::config::load_config();
+        let remembered = cfg["efforts"][&id].as_str().map(String::from);
+        let use_effort = match &wanted {
+            Some(w) => (w != "off").then(|| w.clone()),
+            None => remembered.filter(|r| efforts.contains(r)),
+        };
+        let prev = self.live.lock().unwrap().effort.clone();
+        let dropped = if wanted.is_none() && use_effort.is_none() { prev.filter(|p| !efforts.contains(p)) } else { None };
+        self.live.lock().unwrap().effort = use_effort.clone();
+        self.switch_model(&model);
+        let save = cmd["save"] != json!(false);
+        if save {
+            let mut map = cfg["efforts"].as_object().cloned().unwrap_or_default();
+            if let Some(w) = &wanted {
+                if w == "off" { map.shift_remove(&id); } else { map.insert(id.clone(), json!(w)); }
+            }
+            let _ = crate::config::update_config(|m| {
+                m.insert("model".into(), json!(id));
+                m.insert("efforts".into(), Value::Object(map));
+            });
+        }
+        let mut d = json!({"model": id});
+        if let Some(w) = crate::config::key_problem(&model) {
+            d["warning"] = json!(w);
+        }
+        d["contextWindow"] = model.get("contextWindow").filter(|v| !v.is_null()).cloned().unwrap_or(json!(128000));
+        d["effort"] = json!(use_effort.unwrap_or_else(|| "off".into()));
+        d["efforts"] = json!(efforts);
+        d["saved"] = json!(save);
+        if let Some(x) = dropped {
+            d["effortDropped"] = json!(x);
+        }
+        self.ok(cmd, d);
+    }
+}

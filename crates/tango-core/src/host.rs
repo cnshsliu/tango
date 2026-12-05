@@ -874,3 +874,12 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
         json!({"text": text, "ok": ok, "sessionId": sid})
     })
 }
+
+/// A bus both lanes can reach: the agent emits through it; the immediate lane (e.g. /cd) too.
+#[derive(Clone)]
+pub struct SharedBus(pub Arc<std::sync::Mutex<HostBus>>);
+impl EventSink for SharedBus {
+    fn emit(&mut self, name: &str, payload: &mut Value) -> Option<Value> {
+        self.0.lock().unwrap().emit(name, payload)
+    }
+}

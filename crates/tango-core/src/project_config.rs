@@ -312,3 +312,44 @@ pub fn resolve_config(cwd: &str) -> (Value, Vec<Value>, Option<Value>) {
     project["needsTrust"] = json!(trusted.is_none() && !gated.is_empty());
     (config, sources, Some(project))
 }
+
+pub fn project_file(root: &str) -> String {
+    Path::new(root).join(".tango").join("config.json").to_string_lossy().into_owned()
+}
+pub fn local_file(local_root: &str) -> String {
+    Path::new(local_root).join(".tango").join("config.local.json").to_string_lossy().into_owned()
+}
+
+/// Keep the personal file out of commits: append it to the repo's .git/info/exclude once.
+fn exclude_local_file(local_root: &str) {
+    let common = git(local_root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    if common.is_empty() {
+        return;
+    }
+    let ignored = std::process::Command::new("git").args(["check-ignore", "-q", ".tango/config.local.json"]).current_dir(local_root).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    if ignored {
+        return;
+    }
+    let exclude = Path::new(&common).join("info").join("exclude");
+    let _ = std::fs::create_dir_all(exclude.parent().unwrap());
+    let prev = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let sep = if !prev.is_empty() && !prev.ends_with('\n') { "\n" } else { "" };
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&exclude) {
+        let _ = write!(f, "{sep}# tango personal project config\n/.tango/config.local.json\n");
+    }
+}
+
+/// Read-modify-write the project's personal file; returns its path.
+pub fn update_local_config(local_root: &str, f: impl FnOnce(Value) -> Value) -> Result<String, String> {
+    let path = local_file(local_root);
+    let l = read_layer(&path);
+    if let Some(e) = l["error"].as_str() {
+        return Err(format!("{path}: {e}"));
+    }
+    let cur = if l["cfg"].is_object() { l["cfg"].clone() } else { json!({}) };
+    let _ = std::fs::create_dir_all(Path::new(&path).parent().unwrap());
+    std::fs::write(&path, serde_json::to_string_pretty(&f(cur)).unwrap() + "\n").map_err(|e| e.to_string())?;
+    exclude_local_file(local_root);
+    Ok(path)
+}

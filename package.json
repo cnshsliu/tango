@@ -49,6 +49,7 @@
     "parity:presets": "node --import tsx parity/leaf-presets.mjs",
     "parity:mcp": "node --import tsx parity/leaf-mcp.mjs",
     "parity:mcp-remote": "node --import tsx parity/leaf-mcp-remote.mjs",
+    "parity:serve-cmds": "node parity/serve-cmds.mjs",
     "parity:serve-rust": "TANGO_PARITY_SERVE=\"$PWD/target/debug/tango-serve\" node parity/replay.mjs"
   },
   "engines": {

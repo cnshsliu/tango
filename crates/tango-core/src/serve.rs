@@ -13,7 +13,7 @@ use std::sync::{mpsc, Arc, Mutex};
 pub const PROTOCOL: u64 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-type A = Agent<HttpModel, Toolset, HostBus, LiveContext>;
+type A = Agent<HttpModel, Toolset, crate::host::SharedBus, LiveContext>;
 
 /// A number the way JSON.stringify writes it (integral floats without ".0").
 pub fn jsnum(x: f64) -> Value {
@@ -82,6 +82,8 @@ pub struct Serve {
     mcp_chars: HashMap<String, usize>,
     goal: Shared<Goal>,
     priced: Vec<Value>,
+    bus: Shared<Option<crate::host::SharedBus>>,
+    model_before_plan: Shared<Option<(String, String)>>,
 }
 
 pub fn parse_language(value: &str) -> Option<&'static str> {
@@ -668,7 +670,7 @@ impl Serve {
         let mut cfg = crate::config::load_config();
         let mut map = cfg["efforts"].as_object().cloned().unwrap_or_default();
         if raw == "off" {
-            map.remove(&id);
+            map.shift_remove(&id);
         } else {
             map.insert(id, json!(raw));
         }
@@ -881,7 +883,7 @@ pub fn run(mut args: Args) -> i32 {
         flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
         req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
         sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
-        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced,
+        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(),
     });
     run_serve(sv, args, config, mcp, moved_from, lock_file)
 }
@@ -1163,13 +1165,16 @@ impl Serve {
             "set_mode" => {
                 let m = cmd["mode"].as_str().unwrap_or("");
                 if !["confirm", "ask", "auto", "readonly"].contains(&m) {
-                    return self.fail(cmd, format!("bad mode \"{}\" (confirm|ask|auto|readonly)", js_num_str(&cmd["mode"]).replace("NaN", "undefined")));
+                    return self.fail(cmd, format!("bad mode \"{}\" (confirm|ask|auto|readonly)", cmds::js_field(cmd, "mode")));
                 }
                 self.perm.lock().unwrap().mode = m.to_string();
                 self.ok(cmd, json!({"mode": m}));
             }
-            "pwd" => self.ok(cmd, json!({"cwd": self.cwd()})),
-            other => self.fail(cmd, format!("unknown command \"{other}\"")),
+            other => {
+                if !(self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
+                    self.fail(cmd, format!("unknown command \"{other}\""))
+                }
+            }
         }
     }
 }
@@ -1217,6 +1222,8 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
     }
     let model = sv.model();
     let cwd = sv.cwd();
+    let bus = crate::host::SharedBus(Arc::new(Mutex::new(bus)));
+    *sv.bus.lock().unwrap() = Some(bus.clone());
     let mut agent: A = Agent::new(sv.store.clone(), HttpModel, tools, bus, LiveContext, model, &cwd);
     agent.live = sv.live.clone();
     agent.inbox = sv.inbox.clone();
@@ -1275,6 +1282,7 @@ impl Serve {
     fn startup(&self, schemas: &[Value], cfg: &Value, moved_from: Option<String>) {
         self.merge_inbox();
         self.receive_mail();
+        self.adopt_goal_file(false);
         self.hello(schemas, cfg);
         let idle: Vec<Value> = self.hygiene_items().into_iter().filter(|i| i["stale"] == json!(true)).collect();
         if !idle.is_empty() && cfg["hygieneSnooze"] != json!(true) {
@@ -1339,6 +1347,7 @@ impl Serve {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_millis(2000));
             if !self.flow.lock().unwrap().in_flight {
+                self.adopt_goal_file(true);
                 self.receive_mail();
                 self.merge_inbox();
             }
@@ -1459,3 +1468,6 @@ impl Serve {
         }
     }
 }
+
+#[path = "serve_cmds.rs"]
+mod cmds;

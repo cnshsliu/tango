@@ -204,3 +204,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Read-modify-write config.json: `f` edits the on-disk object (removing a key deletes it, the
+/// way TS `{...disk, key: undefined}` drops it).
+pub fn update_config(f: impl FnOnce(&mut Map<String, Value>)) -> std::io::Result<Value> {
+    let dir = tango_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = config_path();
+    let mut m = match load_config() {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    f(&mut m);
+    let v = Value::Object(m);
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap() + "\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    rename_retry(&tmp, &path)?;
+    Ok(v)
+}
