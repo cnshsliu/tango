@@ -11,6 +11,7 @@ serde_json = { version = "1", features = ["preserve_order"] }
 flate2 = "1"
 url = "2"
 encoding_rs = "0.8"
+ureq = { version = "2", default-features = false, features = ["tls", "gzip"] }
 regex = "1"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

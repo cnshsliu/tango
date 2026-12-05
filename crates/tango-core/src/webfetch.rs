@@ -2,6 +2,7 @@
 //! charset-aware decoding. The TS uses regex backreferences/lookahead the regex crate lacks,
 //! so the paired-tag and list rules are hand-scanned with identical semantics.
 use crate::websearch::decode_entities;
+use serde_json::Value;
 
 fn ci_find(hay: &str, needle: &str, from: usize) -> Option<usize> {
     let h = hay.to_lowercase();
@@ -343,4 +344,70 @@ pub fn decode(bytes: &[u8], content_type: &str) -> String {
         Some(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
         None => encoding_rs::UTF_8.decode_without_bom_handling(bytes).0.into_owned(),
     }
+}
+
+// ---------- web_fetch execute (src/core/tools/web-fetch.ts) ----------
+
+const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+const MAX_BYTES: usize = 5_000_000;
+
+pub fn fetch_tool(url: &str, raw: bool) -> Value {
+    let u = match url::Url::parse(url) {
+        Ok(u) => u,
+        Err(_) => return crate::tools::error(format!("invalid URL: {url}")),
+    };
+    if u.scheme() != "http" && u.scheme() != "https" {
+        return crate::tools::error("only http and https URLs are supported".into());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(30))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .timeout_write(std::time::Duration::from_secs(30))
+        .redirects(5)
+        .build();
+    let resp = match agent
+        .get(u.as_str())
+        .set("user-agent", UA)
+        .set("accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => {
+            let msg = if e.kind() == ureq::ErrorKind::Io && e.to_string().contains("timed out") {
+                "timed out after 30s".to_string()
+            } else {
+                e.to_string()
+            };
+            return crate::tools::error(format!("web_fetch failed: {msg}"));
+        }
+    };
+    let type_ = resp.header("content-type").unwrap_or("").to_string();
+    let final_url = resp.get_url().to_string();
+    let status = resp.status();
+    let head = format!("{status} {final_url}{}", if type_.is_empty() { String::new() } else { format!(" ({})", type_.split(';').next().unwrap_or("")) });
+    if regex::Regex::new(r"^(image|audio|video)/|application/(pdf|zip|octet-stream)").unwrap().is_match(&type_) {
+        return crate::tools::error(format!("{head}\nbinary content; web_fetch only returns text"));
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut reader = resp.into_reader();
+    let mut chunk = [0u8; 65536];
+    loop {
+        if bytes.len() >= MAX_BYTES {
+            break;
+        }
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let body = decode(&bytes, &type_);
+    if !(200..300).contains(&status) {
+        return crate::tools::error(format!("{head}\n{}", crate::tools::truncate(&body, 2000)));
+    }
+    if raw || !regex::Regex::new("html|xml").unwrap().is_match(&type_) {
+        return crate::tools::text(crate::tools::truncate(&format!("{head}\n\n{body}"), crate::tools::MAX_OUTPUT));
+    }
+    let (title, text) = html_to_text(&body, Some(&final_url));
+    crate::tools::text(crate::tools::truncate(&format!("{head}\n{}\n{text}", if title.is_empty() { String::new() } else { format!("# {title}\n") }), crate::tools::MAX_OUTPUT))
 }

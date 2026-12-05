@@ -32,7 +32,9 @@
     "parity:web": "node --import tsx parity/leaf-web.mjs",
     "parity:lsp": "node --import tsx parity/leaf-lsp.mjs",
     "parity:webfetch": "node --import tsx parity/leaf-webfetch.mjs",
-    "parity:lspclient": "node --import tsx parity/leaf-lspclient.mjs"
+    "parity:lspclient": "node --import tsx parity/leaf-lspclient.mjs",
+    "parity:task": "node --import tsx parity/leaf-task.mjs",
+    "parity:webfetch-tool": "node --import tsx parity/leaf-webfetch-tool.mjs"
   },
   "engines": {
     "node": ">=20"

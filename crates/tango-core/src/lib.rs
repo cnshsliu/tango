@@ -25,6 +25,7 @@ pub mod lsp;
 pub mod lspfmt;
 pub mod office;
 pub mod scheduler;
+pub mod task;
 pub mod session;
 pub mod session_search;
 pub mod types;
