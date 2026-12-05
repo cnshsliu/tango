@@ -271,3 +271,161 @@ pub fn presets_status(now_ms: f64, cfg: &Value) -> Value {
     }
     Value::Object(o)
 }
+
+// ---------- refresh (refreshRemotePresets) and gateway liveness (checkGatewayModels) ----------
+const FETCH_TIMEOUT_MS: u64 = 4000;
+const GATEWAY_TIMEOUT_MS: u64 = 3000;
+const RETRY_AFTER_FAILURE_MS: f64 = 3_600_000.0;
+const DEFAULT_EXPIRES_HOURS: f64 = 12.0;
+
+fn builtin() -> Vec<Value> {
+    serde_json::from_str(include_str!("../../../shared/presets.json")).unwrap_or_default()
+}
+
+pub fn presets_public_key() -> String {
+    crate::env_file::env_value("TANGO_PRESETS_PUBKEY").filter(|v| !v.is_empty()).unwrap_or_else(|| REMOTE_PRESETS_PUBKEY.to_string()).trim().to_string() + "\n"
+}
+
+fn write_cache(cache: &Value) -> std::io::Result<()> {
+    std::fs::create_dir_all(crate::paths::tango_dir())?;
+    std::fs::write(crate::paths::tango_dir().join("presets.cache.json"), crate::worktrees::pretty(cache) + "\n")
+}
+
+fn iso(ms: f64) -> String {
+    crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms as u64))
+}
+
+/// GET without redirects: (status, body, content-type).
+fn get(url: &str, ms: u64) -> Result<(u16, Vec<u8>, Option<String>), String> {
+    let agent = crate::net::agent_for(url, std::time::Duration::from_millis(ms), std::time::Duration::from_millis(ms)).redirects(0).timeout(std::time::Duration::from_millis(ms)).build();
+    let res = match agent.get(url).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(t)) => {
+            let s = t.to_string();
+            return Err(if s.contains("timed out") || s.contains("Timeout") { format!("timeout after {}s", FETCH_TIMEOUT_MS / 1000) } else { s });
+        }
+    };
+    let status = res.status();
+    let ct = res.header("content-type").map(String::from);
+    let mut body = Vec::new();
+    use std::io::Read;
+    res.into_reader().take(8 << 20).read_to_end(&mut body).map_err(|e| e.to_string())?;
+    Ok((status, body, ct))
+}
+
+/// refreshRemotePresets: never fails; the outcome says what happened.
+pub fn refresh_remote_presets(force: bool, now_ms: f64, cfg: &Value) -> Value {
+    if !remote_presets_enabled(cfg) {
+        return serde_json::json!({"outcome": "disabled"});
+    }
+    let url = presets_url();
+    let cache = read_presets_cache_sync();
+    if !force {
+        if let Some(c) = &cache {
+            let last = c["lastAttemptAt"].as_str().and_then(crate::liveness::parse_iso_ms);
+            if let (Some(l), Some(err)) = (last, c["lastError"].as_str()) {
+                if now_ms - l < RETRY_AFTER_FAILURE_MS {
+                    return serde_json::json!({"outcome": "failed", "reason": format!("last attempt {} min ago: {err}", ((now_ms - l) / 60_000.0).round())});
+                }
+            }
+            let fresh = crate::liveness::parse_iso_ms(c["fetchedAt"].as_str().unwrap_or("")).map(|f| now_ms - f < c["data"]["expiresHours"].as_f64().unwrap_or(DEFAULT_EXPIRES_HOURS) * 3_600_000.0).unwrap_or(false);
+            if c["url"] == url.as_str() && fresh {
+                return serde_json::json!({"outcome": "fresh"});
+            }
+        }
+    }
+    let record = |patch: Value| {
+        let mut c = cache.clone().unwrap_or_else(|| serde_json::json!({"url": url, "fetchedAt": "", "data": {"schema": 1}, "sha256": ""}));
+        c["url"] = url.clone().into();
+        c["lastAttemptAt"] = iso(now_ms).into();
+        for (k, v) in patch.as_object().unwrap() {
+            if v.is_null() {
+                c.as_object_mut().unwrap().remove(k);
+            } else {
+                c[k] = v.clone();
+            }
+        }
+        let _ = write_cache(&c);
+    };
+    let attempt = || -> Result<Value, String> {
+        let (status, body, ct) = get(&url, FETCH_TIMEOUT_MS)?;
+        let unpublished = |why: String| {
+            if cache.is_some() {
+                record(serde_json::json!({"lastError": null}));
+            }
+            serde_json::json!({"outcome": "absent", "reason": format!("{url}: {why}")})
+        };
+        if status == 404 || status == 410 {
+            return Ok(unpublished(status.to_string()));
+        }
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status} from {url}"));
+        }
+        let text = String::from_utf8_lossy(&body).into_owned();
+        if !crate::jsstr::trim(&text).starts_with('{') {
+            return Ok(unpublished(format!("not a JSON document ({})", ct.unwrap_or_else(|| "no content-type".into()))));
+        }
+        let (sst, sig, _) = get(&format!("{url}.sig"), FETCH_TIMEOUT_MS)?;
+        if !(200..300).contains(&sst) {
+            return Err(format!("no signature (HTTP {sst} for {url}.sig)"));
+        }
+        if !verify_presets_signature(&body, &String::from_utf8_lossy(&sig), &presets_public_key()) {
+            return Err("bad signature".into());
+        }
+        let data = parse_remote_presets(&text)?;
+        let b = builtin();
+        let before = merge_presets(&b, cache.as_ref().map(|c| &c["data"]), &[]);
+        let after = merge_presets(&b, Some(&data), &[]);
+        for m in &after {
+            if m["model"].as_str().unwrap_or("").is_empty() || m["api"].as_str().unwrap_or("").is_empty() || m["baseUrl"].as_str().unwrap_or("").is_empty() {
+                return Err(format!("presets: {} is incomplete (needs model, api and baseUrl, its own or a built-in's)", m["id"].as_str().unwrap_or("")));
+            }
+        }
+        use sha2::Digest;
+        let sha: String = sha2::Sha256::digest(&body).iter().map(|b| format!("{b:02x}")).collect();
+        write_cache(&serde_json::json!({"url": url, "fetchedAt": iso(now_ms), "data": data, "sha256": sha})).map_err(|e| e.to_string())?;
+        Ok(if cache.as_ref().map(|c| c["sha256"] == sha.as_str()).unwrap_or(false) { serde_json::json!({"outcome": "unchanged"}) } else { serde_json::json!({"outcome": "updated", "diff": diff_presets(&before, &after)}) })
+    };
+    match attempt() {
+        Ok(v) => v,
+        Err(reason) => {
+            record(serde_json::json!({"lastError": reason}));
+            serde_json::json!({"outcome": "failed", "reason": reason})
+        }
+    }
+}
+
+static GATEWAY: std::sync::Mutex<Option<(String, std::collections::HashSet<String>, f64)>> = std::sync::Mutex::new(None);
+
+pub fn is_gateway_absent(spec: &Value) -> bool {
+    let g = GATEWAY.lock().unwrap();
+    match g.as_ref() {
+        Some((base, listed, _)) => spec["provider"] == "tknet" && spec["baseUrl"] == base.as_str() && !listed.contains(spec["model"].as_str().unwrap_or("")),
+        None => false,
+    }
+}
+
+/// One `/models` call per distinct baseUrl among the keyed tknet presets.
+pub fn check_gateway_models(models: &[Value], now_ms: f64) {
+    let mut targets: Vec<(String, Value)> = Vec::new();
+    for m in models {
+        if m["provider"] != "tknet" || crate::config::resolve_api_key(m).is_err() {
+            continue;
+        }
+        let b = m["baseUrl"].as_str().unwrap_or("").to_string();
+        if !targets.iter().any(|(x, _)| *x == b) {
+            targets.push((b, m.clone()));
+        }
+    }
+    for (base, spec) in targets {
+        let url = format!("{}/models", base.trim_end_matches('/'));
+        let Ok(key) = crate::config::resolve_api_key(&spec) else { continue };
+        let t = std::time::Duration::from_millis(GATEWAY_TIMEOUT_MS);
+        let agent = crate::net::agent_for(&url, t, t).timeout(t).build();
+        let Ok(res) = agent.get(&url).set("Authorization", &format!("Bearer {key}")).call() else { continue };
+        let Ok(body) = res.into_json::<Value>() else { continue };
+        let listed = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
+        *GATEWAY.lock().unwrap() = Some((base, listed, now_ms));
+    }
+}

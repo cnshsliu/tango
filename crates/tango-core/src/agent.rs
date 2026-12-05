@@ -164,20 +164,26 @@ pub struct Inbox {
 
 pub type Shared<T> = Arc<Mutex<T>>;
 
+pub struct Live {
+    pub model: Value,
+    pub cwd: String,
+    pub effort: Option<String>,
+    pub system_suffix: Option<String>,
+    pub compact_at: f64,
+    /// USD accumulated by prompt() calls in this process
+    pub total_cost_usd: f64,
+}
+
 pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     pub store: Shared<SessionStore>,
     pub model_stream: M,
     pub tools: T,
     pub events: E,
     pub ctx: C,
-    pub model: Value,
-    pub cwd: String,
-    pub effort: Option<String>,
-    pub system_suffix: Option<String>,
+    /// settings other threads change mid-session (/model, /cd, /effort, plan mode, /autocompact)
+    pub live: Shared<Live>,
     pub max_turns: u32,
     pub retries: Option<f64>,
-    pub compact_at: f64,
-    pub total_cost_usd: f64,
     pub inbox: Shared<Inbox>,
     pub abort: Arc<AtomicBool>,
     instructions_key: Option<String>,
@@ -188,11 +194,27 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
     pub fn new(store: Shared<SessionStore>, model_stream: M, tools: T, events: E, ctx: C, model: Value, cwd: &str) -> Self {
         Agent {
-            store, model_stream, tools, events, ctx, model, cwd: cwd.to_string(),
-            effort: None, system_suffix: None, max_turns: 64, retries: None, compact_at: 0.75,
-            total_cost_usd: 0.0, inbox: Arc::new(Mutex::new(Inbox::default())), abort: Arc::new(AtomicBool::new(false)),
+            store, model_stream, tools, events, ctx,
+            live: Arc::new(Mutex::new(Live { model, cwd: cwd.to_string(), effort: None, system_suffix: None, compact_at: 0.75, total_cost_usd: 0.0 })),
+            max_turns: 64, retries: None, inbox: Arc::new(Mutex::new(Inbox::default())), abort: Arc::new(AtomicBool::new(false)),
             instructions_key: None, prompted: false, ended: false,
         }
+    }
+
+    fn lv(&self) -> std::sync::MutexGuard<'_, Live> {
+        self.live.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    pub fn model(&self) -> Value {
+        self.lv().model.clone()
+    }
+    pub fn cwd(&self) -> String {
+        self.lv().cwd.clone()
+    }
+    pub fn total_cost_usd(&self) -> f64 {
+        self.lv().total_cost_usd
+    }
+    fn add_cost(&self, c: f64) {
+        self.lv().total_cost_usd += c;
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, SessionStore> {
@@ -264,12 +286,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 
     pub fn set_model(&mut self, model: Value) {
         let id = model["id"].as_str().unwrap_or("").to_string();
-        self.model = model;
+        self.lv().model = model;
         let _ = self.st().set_model(&id);
     }
 
     pub fn set_cwd(&mut self, dir: &str) {
-        let old = std::mem::replace(&mut self.cwd, dir.to_string());
+        let old = std::mem::replace(&mut self.lv().cwd, dir.to_string());
         if old != dir {
             self.emit("cwd_changed", json!({"oldCwd": old, "newCwd": dir}));
         }
@@ -318,13 +340,13 @@ fn text_blocks(m: &Value) -> String {
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
     fn stream_model(&mut self, req: &Value, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
-        let retries = self.model.get("retries").and_then(Value::as_f64).or(self.retries);
+        let retries = self.model().get("retries").and_then(Value::as_f64).or(self.retries);
         let mut req = req.clone();
         if let Some(r) = retries {
             req["retries"] = json!(r);
         }
         let abort = self.abort.clone();
-        let model = self.model.clone();
+        let model = self.model();
         let mut retry_events: Vec<Value> = Vec::new();
         let r = {
             let events = &mut self.events;
@@ -339,7 +361,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn announce_instructions(&mut self) {
-        let files = self.ctx.agents_files(&self.cwd);
+        let files = self.ctx.agents_files(&self.cwd());
         let key = files.join("\n");
         if self.instructions_key.as_deref() == Some(key.as_str()) {
             return;
@@ -349,16 +371,20 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn request(&self) -> Value {
-        let system = self.ctx.system_prompt(&self.cwd) + self.system_suffix.as_deref().unwrap_or("");
+        let (cwd, suffix, effort, model) = {
+            let l = self.lv();
+            (l.cwd.clone(), l.system_suffix.clone(), l.effort.clone(), l.model.clone())
+        };
+        let system = self.ctx.system_prompt(&cwd) + suffix.as_deref().unwrap_or("");
         let mut req = json!({
             "system": system,
             "messages": self.st().messages(),
             "tools": self.tools.schemas(),
         });
-        if let Some(mt) = self.model.get("maxTokens").filter(|v| !v.is_null()) {
+        if let Some(mt) = model.get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
-        if let Some(e) = &self.effort {
+        if let Some(e) = &effort {
             req["effort"] = json!(e);
         }
         req
@@ -378,7 +404,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     fn content_filtered(&mut self, prompt_at: usize, message: &Value, on_event: &mut dyn FnMut(&Value)) -> Value {
         let text = format!(
             "⚠️ {} 的内容审查拦截了这条提问，没有作答。原文已移出后续上下文（会话文件仍保留，/find 可找回）；改写后重发，或 /model 换一个模型。",
-            self.model["id"].as_str().unwrap_or("")
+            self.model()["id"].as_str().unwrap_or("")
         );
         let mut note = json!({"role":"assistant"});
         if !message["model"].is_null() {
@@ -418,7 +444,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let t0 = std::time::Instant::now();
         let sid = self.st().id.clone();
         let abort = self.abort.clone();
-        let mut result = match self.tools.execute(&name, &call["input"], &self.cwd, &sid, &abort) {
+        let mut result = match self.tools.execute(&name, &call["input"], &self.cwd(), &sid, &abort) {
             Ok(r) => r,
             Err(e) => {
                 if self.aborted() {
@@ -443,8 +469,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
     /// Append a user message and loop (model → tools → model) until the model stops.
     pub fn prompt(&mut self, text: &str, images: Vec<Value>, display: Option<&str>, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
-        if !std::path::Path::new(&self.cwd).exists() {
-            return Err(ModelError::Other(cwd_missing_message(&self.cwd)));
+        let cwd = self.cwd();
+        if !std::path::Path::new(&cwd).exists() {
+            return Err(ModelError::Other(cwd_missing_message(&cwd)));
         }
         self.prompted = true;
         let (veto, _) = self.emit("before_prompt", json!({"text": text}));
@@ -498,14 +525,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 return Ok(self.hook_stopped(&reason));
             }
             let req = self.request();
-            self.emit("before_request", json!({"req": req, "model": self.model}));
+            let model = self.model();
+            self.emit("before_request", json!({"req": req, "model": model}));
             let message = self.stream_model(&req, on_event)?;
             self.st().append_message(message.clone(), None).map_err(|e| ModelError::Other(e.to_string()))?;
             let message = if message["stopReason"] == "content_filter" { self.content_filtered(prompt_at, &message, on_event) } else { message };
             self.emit("message", json!({"message": message.clone()}));
             let usage = if message["usage"].is_object() { message["usage"].clone() } else { json!({"input":0,"output":0}) };
-            let cost = cost_usd(&self.model, &usage);
-            self.total_cost_usd += cost;
+            let cost = cost_usd(&self.model(), &usage);
+            self.add_cost(cost);
             self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
             let calls: Vec<Value> = message["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "tool_call").cloned().collect()).unwrap_or_default();
             if calls.is_empty() {
@@ -539,15 +567,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.abort.store(false, Ordering::Relaxed);
         let mut messages = self.st().messages();
         messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
-        let mut req = json!({"system": self.ctx.system_prompt(&self.cwd), "messages": messages, "tools": []});
-        if let Some(mt) = self.model.get("maxTokens").filter(|v| !v.is_null()) {
+        let mut req = json!({"system": self.ctx.system_prompt(&self.cwd()), "messages": messages, "tools": []});
+        if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
         match self.stream_model(&req, on_event) {
             Ok(message) => {
                 let usage = if message["usage"].is_object() { message["usage"].clone() } else { json!({"input":0,"output":0}) };
-                let cost = cost_usd(&self.model, &usage);
-                self.total_cost_usd += cost;
+                let cost = cost_usd(&self.model(), &usage);
+                self.add_cost(cost);
                 self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
                 Ok(message)
             }
@@ -582,7 +610,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 }
             }
         }
-        let cap = (self.model["contextWindow"].as_f64().unwrap_or(128_000.0) * 0.6 * 3.5).round() as usize;
+        let cap = (self.model()["contextWindow"].as_f64().unwrap_or(128_000.0) * 0.6 * 3.5).round() as usize;
         let all = lines.join("\n");
         let n = crate::jsstr::len16(&all);
         let keep = cap.max(60_000);
@@ -607,7 +635,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
         let has_prev = messages[0]["role"] == "user" && text_of(&messages[0]).starts_with(SUMMARY_OPEN);
         let body: Vec<Value> = if has_prev { messages[1..].to_vec() } else { messages.clone() };
-        let window = self.model["contextWindow"].as_f64().unwrap_or(128_000.0);
+        let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
         let budget = COMPACT_KEEP_TOKENS.min((window * 0.25).round() as u64);
         let mut keep = kept_tail(&body, budget);
         let mut older: Vec<Value> = body[..body.len() - keep].to_vec();
@@ -645,11 +673,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn compact_if_needed(&mut self) {
-        if self.compact_at <= 0.0 {
+        let compact_at = self.lv().compact_at;
+        if compact_at <= 0.0 {
             return;
         }
-        let window = self.model["contextWindow"].as_f64().unwrap_or(128_000.0);
-        if self.context_token_estimate() as f64 >= window * self.compact_at {
+        let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
+        if self.context_token_estimate() as f64 >= window * compact_at {
             let _ = self.compact("auto");
         }
     }
@@ -739,7 +768,7 @@ mod tests {
         let m = a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(m["content"][0]["text"], "all done");
         assert!(a.store.lock().unwrap().messages().iter().any(|m| m["content"].as_array().map(|c| c.iter().any(|b| b["type"] == "tool_result")).unwrap_or(false)));
-        assert!(a.total_cost_usd > 0.0);
+        assert!(a.total_cost_usd() > 0.0);
     }
     #[test]
     fn max_turns_fuse() {

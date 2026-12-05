@@ -267,3 +267,48 @@ mod tests {
         assert!(kept2["hooks"].get("beforeTool").is_none());
     }
 }
+
+/// resolveConfig: the effective config for `cwd` plus its sources and project info.
+/// Returns (config, sources [{scope,path,exists,ignored:[{key,why}],error?}], project?).
+pub fn resolve_config(cwd: &str) -> (Value, Vec<Value>, Option<Value>) {
+    let global = crate::config::load_config();
+    let gpath = tango_dir().join("config.json");
+    let mut sources = vec![json!({"scope": "global", "path": gpath.to_string_lossy(), "exists": gpath.exists(), "ignored": []})];
+    let Some((root, local_root)) = project_roots(cwd) else { return (global, sources, None) };
+    let trusted = trust_of(&local_root);
+    let tracked = std::process::Command::new("git").args(["ls-files", "--error-unmatch", ".tango/config.local.json"]).current_dir(&local_root).output().map(|o| o.status.success()).unwrap_or(false);
+    let mut config = global;
+    let mut gated: Vec<String> = Vec::new();
+    let layers = [
+        ("project", Path::new(&root).join(".tango").join("config.json"), root.clone(), true),
+        ("local", Path::new(&local_root).join(".tango").join("config.local.json"), local_root.clone(), tracked),
+    ];
+    for (scope, path, layer_root, needs_trust) in layers {
+        let p = path.to_string_lossy().into_owned();
+        let mut src = json!({"scope": scope, "path": p, "exists": path.exists(), "ignored": []});
+        let layer = read_layer(&p);
+        if let Some(e) = layer.get("error") {
+            src["error"] = e.clone();
+        }
+        if let Some(cfg) = layer.get("cfg") {
+            let (kept, g, ignored) = strip(cfg, !needs_trust || trusted == Some(true));
+            src["ignored"] = Value::Array(ignored.into_iter().map(|(k, why)| json!({"key": k, "why": why})).collect());
+            if needs_trust {
+                for k in g {
+                    if !gated.contains(&k) {
+                        gated.push(k);
+                    }
+                }
+            }
+            config = merge_layer(&config, &kept, Some(&layer_root));
+        }
+        sources.push(src);
+    }
+    let mut project = json!({"root": root, "localRoot": local_root});
+    if let Some(t) = trusted {
+        project["trusted"] = json!(t);
+    }
+    project["gated"] = json!(gated);
+    project["needsTrust"] = json!(trusted.is_none() && !gated.is_empty());
+    (config, sources, Some(project))
+}
