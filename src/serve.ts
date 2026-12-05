@@ -13,7 +13,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { shellInvocation } from './core/shell.js';
 import { goalAchieved, goalPrompt } from './core/goal.js';
 import { childEnv } from './core/env-file.js';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire as nodeCreateRequire } from 'node:module';
 import { createInterface } from 'node:readline';
 import { createHash, randomUUID } from 'node:crypto';
@@ -369,6 +369,37 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   });
   // /goal state: auto-continue until the model confirms the goal is done (cap: maxRounds)
   const goal = { text: null as string | null, paused: false, rounds: 0, maxRounds: 20 };
+  // The standing goal also lives on disk (TANGO_HOME/goal/<session>.json): it survives a restart,
+  // and — like /send mail — an external writer (another session, a script, the agent itself) can
+  // set it while this serve idles; the idle poll adopts the file within ~2s.
+  const goalFile = join(tangoDir(), 'goal', `${store.id}.json`);
+  const persistGoal = () => {
+    try {
+      mkdirSync(join(tangoDir(), 'goal'), { recursive: true });
+      writeFileSync(goalFile, JSON.stringify({ text: goal.text, maxRounds: goal.maxRounds, paused: goal.paused }) + '\n', 'utf8');
+    } catch {}
+  };
+  const adoptGoalFile = (announce: boolean) => {
+    let raw: { text?: string | null; maxRounds?: number; paused?: boolean };
+    try {
+      raw = JSON.parse(readFileSync(goalFile, 'utf8'));
+    } catch {
+      return; // missing or torn: keep the in-memory goal
+    }
+    if (!raw || typeof raw !== 'object') return;
+    const text = typeof raw.text === 'string' && raw.text.trim() ? raw.text.trim() : null;
+    const maxRounds = typeof raw.maxRounds === 'number' && Number.isFinite(raw.maxRounds) && raw.maxRounds >= 0 && raw.maxRounds <= 50 ? Math.floor(raw.maxRounds) : goal.maxRounds;
+    const paused = raw.paused === true;
+    if (text === goal.text && maxRounds === goal.maxRounds && paused === goal.paused) return;
+    goal.text = text;
+    goal.maxRounds = maxRounds;
+    goal.paused = paused;
+    goal.rounds = 0;
+    if (announce) {
+      out({ type: 'notice', text: text ? uiText(`● goal（外部设置）：${text} · 上限 ${maxRounds === 0 ? '不限' : maxRounds + ' 轮'}`, `● goal (set externally): ${text} · cap ${maxRounds === 0 ? 'unlimited' : maxRounds + ' rounds'}`) : uiText('goal 已清除（外部）', 'goal cleared (externally)') });
+    }
+  };
+  adoptGoalFile(false);
 
   // /subagent write-backs: the registry remembers the parent session (survives /restart and
   // /resume); checked on commands, at turn end and on the 2s idle poll, never mid-turn (RF#4)
@@ -633,6 +664,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     if (goal.maxRounds > 0 && goal.rounds >= goal.maxRounds) {
       // pause, don't erase: the standing goal survives so /goal resume (or a bigger max) carries on
       goal.paused = true;
+      persistGoal();
       out({ type: 'notice', text: uiText(`目标连续 ${goal.maxRounds} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）`, `Goal not met after ${goal.maxRounds} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)`) });
       return;
     }
@@ -645,6 +677,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
         out({ type: 'notice', text: uiText(`✓ 目标完成：${goal.text}`, `✓ Goal done: ${goal.text}`) });
         goal.text = null;
         goal.rounds = 0;
+        persistGoal();
         return;
       }
     } catch {
@@ -736,6 +769,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   // idle poll for /send mail (declared here: the callback reads promptInFlight)
   const mailTimer = setInterval(() => {
     if (!promptInFlight) {
+      adoptGoalFile(true);
       void receiveMail();
       // a live idle session picks up queued handoff briefs on its own, within ~2s — no need
       // to wait for the user to send a message there (same idle lane as /send mail)
@@ -1412,6 +1446,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         const sub = String(cmd.text ?? cmd.op ?? '');
         if (sub === 'off' || sub === 'pause' || sub === 'resume') {
           if (sub === 'off') goal.text = null;
+          persistGoal();
           if (sub === 'resume') {
             goal.paused = false;
             goal.rounds = 0;
@@ -1426,6 +1461,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           goal.maxRounds = n;
           goal.rounds = 0;
           goal.paused = false;
+          persistGoal();
           reply(cmd, true, { goal: goal.text, maxRounds: n });
           return;
         }
@@ -1436,6 +1472,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         goal.text = sub.trim();
         goal.rounds = 0;
         goal.paused = false;
+        persistGoal();
         reply(cmd, true, { goal: goal.text, maxRounds: goal.maxRounds });
         return;
       }
@@ -2730,6 +2767,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       queuedTexts.length = 0;
       interruptGen++;
       goal.text = null; // interrupt stops /goal auto-continuation too
+      persistGoal();
       stopLoop(); // and /loop timers
       agent.abort();
       return;

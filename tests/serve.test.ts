@@ -3992,3 +3992,59 @@ test('goal: negated verdicts continue; cap pauses (goal kept); resume and max 0 
     await rm(work, { recursive: true, force: true });
   }
 });
+
+test('goal: external control file is adopted while idle, persists across a resume restart', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 8000 }
+  ]));
+  let prompts = 0;
+  mock.setScript(() => {
+    const last = mock.requests.at(-1);
+    const isAsk = last && Array.isArray(last.messages) && JSON.stringify(last.messages).includes('目标是否已达成');
+    const ans = isAsk ? 'NO' : `work ${++prompts}`;
+    return SSE({ choices: [{ delta: { content: ans } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  });
+  const s = await startServe(home, work, 0);
+  let sid = '';
+  try {
+    const hello = await s.next();
+    sid = hello.sessionId;
+    assert.ok(sid, 'hello carries the session id');
+    // an external writer (the agent itself, a script) sets the standing goal while serve idles
+    await mkdir(join(home, 'goal'), { recursive: true });
+    await writeFile(join(home, 'goal', `${sid}.json`), JSON.stringify({ text: '外部设置的目标', maxRounds: 0, paused: false }));
+    await s.until((f: any) => f.type === 'notice' && JSON.stringify(f).includes('外部设置'), 'external goal notice');
+    s.send({ id: 300, cmd: 'status' });
+    const st = await s.until((f: any) => f.type === 'result' && f.id === 300, 'status');
+    assert.equal(st.data.goal, '外部设置的目标');
+    assert.equal(st.data.goalMax, 0);
+    // a turn ends → the adopted goal auto-continues (unlimited cap)
+    s.send({ id: 100, cmd: 'prompt', text: '开始' });
+    await s.until((f: any) => f.type === 'result' && f.id === 100, 'turn');
+    await s.until((f: any) => f.type === 'notice' && JSON.stringify(f).includes('自动继续'), 'auto-continue from adopted goal');
+    // /goal off writes the file back; a resume restart restores the standing goal
+    s.send({ id: 301, cmd: 'goal', text: '重启后仍在' });
+    await s.until((f: any) => f.type === 'result' && f.id === 301 && f.ok, 'goal set');
+    const onDisk = JSON.parse(await readFile(join(home, 'goal', `${sid}.json`), 'utf8'));
+    assert.equal(onDisk.text, '重启后仍在');
+    s.send({ id: 302, cmd: 'shutdown' });
+    await s.until((f: any) => f.type === 'result' && f.id === 302, 'shutdown');
+  } finally {
+    s.child.kill();
+  }
+  const s2 = await startServe(home, work, 0, { TANGO_RESUME: sid });
+  try {
+    await s2.next();
+    s2.send({ id: 303, cmd: 'status' });
+    const st2 = await s2.until((f: any) => f.type === 'result' && f.id === 303, 'resumed status');
+    assert.equal(st2.data.goal, '重启后仍在', 'goal survives a resume restart');
+  } finally {
+    s2.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});
