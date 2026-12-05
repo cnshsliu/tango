@@ -18,7 +18,8 @@
     "test:hooks": "node scripts/hooks/hook-guard.mjs --check",
     "parity": "node parity/replay.mjs",
     "parity:record": "node parity/record.mjs",
-    "tables:extract": "node --import tsx parity/extract-tables.mjs"
+    "tables:extract": "node --import tsx parity/extract-tables.mjs",
+    "parity:leaf": "node --import tsx parity/leaf-brief.mjs"
   },
   "engines": {
     "node": ">=20"

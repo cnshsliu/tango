@@ -1,0 +1,5 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# tui/ stays an independent crate (its target/ layout and the install symlink depend on it)
+exclude = ["tui"]
