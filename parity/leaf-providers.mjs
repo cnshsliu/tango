@@ -47,7 +47,7 @@ for (const b of bodies) {
     for await (const data of U.sseLines(stream)) {
       if (data === '[DONE]') break;
       const ev = U.parseEvent(spec, data);
-      if (ev.error) throw new Error('stream error: ' + JSON.stringify(ev.error));
+      if (ev.error) throw U.streamApiError(spec, ev.error);
       if (ev.usage) Object.assign(usage, O.parseUsage(ev.usage));
       const choice = ev.choices?.[0];
       if (!choice) continue;

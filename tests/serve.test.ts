@@ -3970,10 +3970,10 @@ test('goal: negated verdicts continue; cap pauses (goal kept); resume and max 0 
     const p0 = prompts;
     await sleep(600);
     assert.equal(prompts, p0, 'paused goal does not auto-continue');
-    s.send({ id: 203, cmd: 'status' });
-    const st = await s.until((f: any) => f.type === 'result' && f.id === 203, 'status');
+    s.send({ id: 203, cmd: 'goal' });
+    const st = await s.until((f: any) => f.type === 'result' && f.id === 203, 'goal status');
     assert.equal(st.data.goal, '长目标', 'cap pause keeps the goal text');
-    assert.equal(st.data.goalPaused, true);
+    assert.equal(st.data.paused, true);
     // resume resets the budget and carries on; max 0 is accepted as unlimited
     s.send({ id: 204, cmd: 'goal', text: 'resume' });
     await s.until((f: any) => f.type === 'result' && f.id === 204 && f.ok, 'resume');
@@ -4017,10 +4017,10 @@ test('goal: external control file is adopted while idle, persists across a resum
     await mkdir(join(home, 'goal'), { recursive: true });
     await writeFile(join(home, 'goal', `${sid}.json`), JSON.stringify({ text: '外部设置的目标', maxRounds: 0, paused: false }));
     await s.until((f: any) => f.type === 'notice' && JSON.stringify(f).includes('外部设置'), 'external goal notice');
-    s.send({ id: 300, cmd: 'status' });
-    const st = await s.until((f: any) => f.type === 'result' && f.id === 300, 'status');
+    s.send({ id: 300, cmd: 'goal' });
+    const st = await s.until((f: any) => f.type === 'result' && f.id === 300, 'goal status');
     assert.equal(st.data.goal, '外部设置的目标');
-    assert.equal(st.data.goalMax, 0);
+    assert.equal(st.data.maxRounds, 0);
     // a turn ends → the adopted goal auto-continues (unlimited cap)
     s.send({ id: 100, cmd: 'prompt', text: '开始' });
     await s.until((f: any) => f.type === 'result' && f.id === 100, 'turn');
@@ -4038,8 +4038,8 @@ test('goal: external control file is adopted while idle, persists across a resum
   const s2 = await startServe(home, work, 0, { TANGO_RESUME: sid });
   try {
     await s2.next();
-    s2.send({ id: 303, cmd: 'status' });
-    const st2 = await s2.until((f: any) => f.type === 'result' && f.id === 303, 'resumed status');
+    s2.send({ id: 303, cmd: 'goal' });
+    const st2 = await s2.until((f: any) => f.type === 'result' && f.id === 303, 'resumed goal');
     assert.equal(st2.data.goal, '重启后仍在', 'goal survives a resume restart');
   } finally {
     s2.child.kill();

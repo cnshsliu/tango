@@ -2638,9 +2638,6 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           efforts: effortsFor(agent.model),
           sessionTokens,
           goal: goal.text,
-          goalPaused: goal.paused,
-          goalRounds: goal.rounds,
-          goalMax: goal.maxRounds,
           loop: loop.prompt || null,
           plan: perm.plan?.on === true,
           // what this process actually loaded (a trust change applies after restart)
