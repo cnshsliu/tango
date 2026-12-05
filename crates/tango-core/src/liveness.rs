@@ -236,3 +236,8 @@ mod tests {
         (if m <= 2 { y + 1 } else { y }, m, d)
     }
 }
+
+/// Public wrapper for HTTP-date parsing (modelutil).
+pub fn days_from_civil_pub(y: i64, m: i64, d: i64) -> i64 {
+    days_from_civil(y, m, d)
+}

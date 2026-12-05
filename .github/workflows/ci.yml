@@ -112,6 +112,8 @@ jobs:
       - run: npm run parity:lspclient
       - run: npm run parity:task
       - run: npm run parity:webfetch-tool
+      - run: npm run parity:modelutil
+      - run: npm run parity:anthropic
 
   parity:
     name: parity fixtures (TS reference)

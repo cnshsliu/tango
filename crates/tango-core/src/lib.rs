@@ -2,6 +2,7 @@
 //! helpers with no dependency on the agent loop. Semantics mirror `src/core/*.ts` 1:1;
 //! the parity harness (parity/) guards the serve-visible behaviour once later milestones land.
 pub mod agent;
+pub mod anthropic;
 pub mod bash_brief;
 pub mod collab;
 pub mod config;
@@ -23,6 +24,7 @@ pub mod webfetch;
 pub mod websearch;
 pub mod lsp;
 pub mod lspfmt;
+pub mod modelutil;
 pub mod office;
 pub mod scheduler;
 pub mod task;
