@@ -207,7 +207,8 @@ impl RemoteTransport {
             .agent
             .post(&target)
             .set("content-type", "application/json")
-            .set("accept", "application/json, text/event-stream");
+            .set("accept", "application/json, text/event-stream")
+            .set("connection", "close");
         for (k, v) in &self.headers {
             req = req.set(k, v);
         }
@@ -229,6 +230,8 @@ impl RemoteTransport {
         let status = resp.status();
         let type_ = resp.header("content-type").unwrap_or("").to_string();
         if kind == "sse" || status == 202 {
+            let mut sink = Vec::new();
+            let _ = resp.into_reader().read_to_end(&mut sink);
             return Ok(());
         }
         let body = resp.into_string().map_err(|e| e.to_string())?;

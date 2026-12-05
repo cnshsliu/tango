@@ -369,6 +369,8 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
         .get(u.as_str())
         .set("user-agent", UA)
         .set("accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+        // never pool: an early return (binary content) must not leave a dirty socket for the next call
+        .set("connection", "close")
         .call()
     {
         Ok(r) => r,
@@ -387,6 +389,8 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
     let status = resp.status();
     let head = format!("{status} {final_url}{}", if type_.is_empty() { String::new() } else { format!(" ({})", type_.split(';').next().unwrap_or("")) });
     if regex::Regex::new(r"^(image|audio|video)/|application/(pdf|zip|octet-stream)").unwrap().is_match(&type_) {
+        let mut sink = Vec::new();
+        let _ = resp.into_reader().read_to_end(&mut sink);
         return crate::tools::error(format!("{head}\nbinary content; web_fetch only returns text"));
     }
     let mut bytes: Vec<u8> = Vec::new();
