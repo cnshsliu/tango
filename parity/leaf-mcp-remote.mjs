@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { ROOT } from './lib.mjs';
+import { ROOT, spawnAsync } from './lib.mjs';
 const MR = await import('../src/core/mcp-remote.ts');
 const server = createServer((req, res) => {
   const u = req.url;
@@ -99,7 +99,7 @@ if (process.env.PARITY_SPLIT) {
   while (!existsSync(join(dir, 'rust.jsonl')) && Date.now() - t0 < 120000) await sleep(200);
   rustOut = readFileSync(join(dir, 'rust.jsonl'), 'utf8');
 } else {
-  const r = spawnSync(join(ROOT, 'target/debug/tools'), [], { input: reqs.join('\n'), encoding: 'utf8', env: process.env, maxBuffer: 1 << 26, timeout: 120000 });
+  const r = await spawnAsync(join(ROOT, 'target/debug/tools'), [], { input: reqs.join('\n'), env: process.env, timeout: 120000 });
   if (r.status !== 0) { console.error(r.stderr); process.exit(1); }
   rustOut = r.stdout;
 }

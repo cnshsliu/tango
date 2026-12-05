@@ -156,3 +156,20 @@ export function diffFrames(a, b) {
 }
 
 export const cleanup = (home, work) => Promise.all([rm(home, { recursive: true, force: true }), rm(work, { recursive: true, force: true })]);
+
+/**
+ * spawnSync for drivers that call back into an HTTP server in this same process: spawnSync would
+ * block the event loop, so the server could never answer. Resolves { status, stdout, stderr }.
+ */
+export async function spawnAsync(cmd, args, { input = '', env = process.env, timeout = 120000 } = {}) {
+  const { spawn } = await import('node:child_process');
+  return new Promise((resolve) => {
+    const p = spawn(cmd, args, { env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '';
+    p.stdout.setEncoding('utf8').on('data', (d) => (stdout += d));
+    p.stderr.setEncoding('utf8').on('data', (d) => (stderr += d));
+    const t = setTimeout(() => p.kill('SIGKILL'), timeout);
+    p.on('close', (status) => { clearTimeout(t); resolve({ status, stdout, stderr }); });
+    p.stdin.end(input);
+  });
+}

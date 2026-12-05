@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
-import { ROOT } from './lib.mjs';
+import { ROOT, spawnAsync } from './lib.mjs';
 const WF = await import('../src/core/tools/web-fetch.ts');
 const gbk = Buffer.concat([Buffer.from('<html><head><title>'), Buffer.from([0xc4, 0xe3, 0xba, 0xc3]), Buffer.from('</title></head><body><p>'), Buffer.from([0xc4, 0xe3, 0xba, 0xc3]), Buffer.from('</p></body></html>')]);
 const server = createServer((req, res) => {
@@ -48,7 +48,7 @@ if (process.env.PARITY_SPLIT) {
   while (!existsSync(join(dir, 'rust.jsonl')) && Date.now() - t0 < 120000) await new Promise((ok) => setTimeout(ok, 200));
   rustOut = readFileSync(join(dir, 'rust.jsonl'), 'utf8');
 } else {
-  const rust = spawnSync(join(ROOT, 'target/debug/tools'), [], { input: reqs, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, timeout: 120000 });
+  const rust = await spawnAsync(join(ROOT, 'target/debug/tools'), [], { input: reqs, timeout: 120000 });
   if (rust.status !== 0) { console.error(rust.stderr); process.exit(1); }
   rustOut = rust.stdout;
 }
