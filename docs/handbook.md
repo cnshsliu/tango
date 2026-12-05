@@ -610,8 +610,8 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/auto` | Short for `/mode auto` (完全放行): opens the same risk acknowledgement. Its checkbox row and `启用` button are clickable |
 | `/plan` | Toggle plan mode: writes refused, the model produces a plan |
 | `/effort [档位\|off]` | Show or set how hard the model thinks. The level is remembered per model (config `efforts`) and restored on start, so `/restart` keeps it showing in the footer and in force. The levels are the model's own: `low high max` on GLM-5.4, `low medium high xhigh max` on Claude Opus 5.5, `none low medium high xhigh max` on GPT-6.1 Terra, none on a switch-only model. Tab lists what the current one takes; bare: the level in use and the choices. `off` sends nothing |
-| `/goal <text>` | Keep working toward a goal. After each turn tango checks whether it's done and continues if not |
-| `/goal off\|pause\|resume` · `/goal max N` | Clear, pause or resume the goal · set the round cap (1–50, default 5). Bare `/goal` shows status |
+| `/goal <text>` | Keep working toward a goal (autopilot). After each turn tango asks tool-free whether it's done; only an explicit non-negated YES clears it, anything else auto-continues with a "don't stop to ask" directive |
+| `/goal off\|pause\|resume` · `/goal max N` | Clear, pause or resume the goal · set the round cap (0–50, default 20, **0 = unlimited**). Hitting the cap **pauses** (the goal is kept); `resume` or a new `max` carries on with a fresh budget. Bare `/goal` shows status |
 | `/loop <interval> <prompt>` | Repeat a prompt on an interval, e.g. `/loop 10m check the build` (minimum 10s) |
 | `/loop off` | Stop the loop (Ctrl+C also stops it) |
 

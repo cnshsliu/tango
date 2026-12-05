@@ -1277,9 +1277,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Continue another session's work here (its brief joins the context) · bare /takeover picks the session",
     ),
     (
-        "/goal <text>|off|max N",
-        "持续目标：每轮自动判断达成与否并续跑（上限轮数可调）",
-        "A standing goal: after each turn it checks whether it is met and carries on (the cap can be set)",
+        "/goal <text>|off|pause|max N",
+        "持续目标：每轮自动判断达成与否并续跑（max 0 不限；到上限暂停保留，可恢复续跑）",
+        "A standing goal: after each turn it checks whether it is met and carries on (max 0 = unlimited; the cap pauses and keeps the goal)",
     ),
     (
         "/rewind",
@@ -11853,11 +11853,18 @@ impl App {
                         (Pending::Goal, true) => match d["goal"].as_str() {
                             Some(g) if !g.is_empty() => {
                                 self.goal_text = Some(g.to_string());
-                                let max = d["maxRounds"].as_u64().unwrap_or(5);
-                                self.push(
-                                    tr!("● goal：{g} · 自动继续上限 {max} 轮 · /goal off 停止" | "● goal: {g} · up to {max} automatic continuations · /goal off stops it"),
-                                    Tone::Success,
-                                );
+                                let max = d["maxRounds"].as_u64().unwrap_or(20);
+                                if max == 0 {
+                                    self.push(
+                                        tr!("● goal：{g} · 自动继续不限轮数 · /goal off 停止" | "● goal: {g} · unlimited auto-continuations · /goal off stops it"),
+                                        Tone::Success,
+                                    );
+                                } else {
+                                    self.push(
+                                        tr!("● goal：{g} · 自动继续上限 {max} 轮 · /goal off 停止" | "● goal: {g} · up to {max} automatic continuations · /goal off stops it"),
+                                        Tone::Success,
+                                    );
+                                }
                             }
                             _ => {
                                 self.goal_text = None;

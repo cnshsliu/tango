@@ -353,9 +353,12 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
-- `/goal <text>` — keep working toward a goal: after each turn tango asks (tool-free) whether
-  the goal is done; NO → one auto-continuation, YES → cleared with a notice. Hard cap
-  (`/goal max N`, default 5), interrupt stops it, ●goal badge while active.
+- `/goal <text>` — keep working toward a goal (autopilot): after each turn tango asks (tool-free)
+  whether the goal is done; only an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
+  like "NO，尚未完成" continues), anything else enqueues an auto-continuation that carries a
+  "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
+  the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on), interrupt stops it,
+  ●goal badge while active.
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
   are the API's own and differ per model, so tango offers what the current one takes — `low | high |

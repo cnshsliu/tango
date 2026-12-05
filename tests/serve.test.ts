@@ -3925,3 +3925,70 @@ test('serve: a live idle session auto-merges a queued handoff within ~2s (no pro
     await rm(work, { recursive: true, force: true });
   }
 });
+
+test('goal: negated verdicts continue; cap pauses (goal kept); resume and max 0 carry on', async () => {
+  const mock = await startMock();
+  const home = await mkdtemp(join(tmpdir(), 'tango-serve-home-'));
+  const work = await mkdtemp(join(tmpdir(), 'tango-serve-work-'));
+  await writeFile(join(home, 'models.json'), JSON.stringify([
+    { id: 'mock/mock', provider: 'mock', model: 'm', api: 'openai-completions', baseUrl: `http://127.0.0.1:${(mock.server.address() as AddressInfo).port}/v1`, apiKey: 'MOCK_SERVE_KEY', contextWindow: 8000 }
+  ]));
+  let asks = 0;
+  let prompts = 0;
+  const answers = ['NO，尚未完成', '否，未完成', 'YES'];
+  mock.setScript(() => {
+    const last = mock.requests.at(-1);
+    const isAsk = last && Array.isArray(last.messages) && JSON.stringify(last.messages).includes('目标是否已达成');
+    if (isAsk) {
+      const ans = answers[Math.min(asks, answers.length - 1)];
+      asks++;
+      return SSE({ choices: [{ delta: { content: ans } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+    }
+    prompts++;
+    return SSE({ choices: [{ delta: { content: `work ${prompts}` } }] }) + SSE({ choices: [{ delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 5, completion_tokens: 2 } }) + 'data: [DONE]\n\n';
+  });
+  const s = await startServe(home, work, 0);
+  try {
+    await s.next();
+    s.send({ id: 200, cmd: 'goal', text: '把迁移做完' });
+    await s.until((f: any) => f.type === 'result' && f.id === 200 && f.ok, 'goal set');
+    s.send({ id: 100, cmd: 'prompt', text: '开始' });
+    await s.until((f: any) => f.type === 'result' && f.id === 100, 'turn1');
+    // two negated verdicts must NOT clear the goal: two auto-continuations, then YES clears
+    await s.until((f: any) => (f.type === 'notice' || f.type === 'message') && JSON.stringify(f).includes('目标完成'), 'goal done notice');
+    assert.equal(prompts, 3, 'negated answers kept the goal alive: ' + prompts);
+    assert.equal(asks, 3);
+    // cap: max 1 → one continuation then PAUSE with the goal preserved
+    asks = 0; prompts = 0; answers.length = 0; answers.push('NO');
+    s.send({ id: 201, cmd: 'goal', text: '长目标' });
+    await s.until((f: any) => f.type === 'result' && f.id === 201 && f.ok, 'goal2 set');
+    s.send({ id: 202, cmd: 'goal', text: 'max 1' });
+    await s.until((f: any) => f.type === 'result' && f.id === 202 && f.ok, 'max 1');
+    s.send({ id: 101, cmd: 'prompt', text: 'go' });
+    await s.until((f: any) => f.type === 'result' && f.id === 101, 'turn2');
+    await s.until((f: any) => f.type === 'notice' && JSON.stringify(f).includes('暂停'), 'cap pause notice');
+    const p0 = prompts;
+    await sleep(600);
+    assert.equal(prompts, p0, 'paused goal does not auto-continue');
+    s.send({ id: 203, cmd: 'status' });
+    const st = await s.until((f: any) => f.type === 'result' && f.id === 203, 'status');
+    assert.equal(st.data.goal, '长目标', 'cap pause keeps the goal text');
+    assert.equal(st.data.goalPaused, true);
+    // resume resets the budget and carries on; max 0 is accepted as unlimited
+    s.send({ id: 204, cmd: 'goal', text: 'resume' });
+    await s.until((f: any) => f.type === 'result' && f.id === 204 && f.ok, 'resume');
+    s.send({ id: 205, cmd: 'goal', text: 'max 0' });
+    const mx = await s.until((f: any) => f.type === 'result' && f.id === 205, 'max 0');
+    assert.equal(mx.ok, true, 'max 0 accepted');
+    assert.equal(mx.data.maxRounds, 0);
+    s.send({ id: 102, cmd: 'prompt', text: 'go again' });
+    await s.until((f: any) => f.type === 'result' && f.id === 102, 'turn3');
+    await s.until((f: any) => f.type === 'notice' && JSON.stringify(f).includes('自动继续'), 'continuation after resume');
+    assert.ok(prompts > p0, 'resume carried on');
+  } finally {
+    s.child.kill();
+    mock.server.close();
+    await rm(home, { recursive: true, force: true });
+    await rm(work, { recursive: true, force: true });
+  }
+});

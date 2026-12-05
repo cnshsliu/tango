@@ -11,6 +11,7 @@
  */
 import { spawn, spawnSync } from 'node:child_process';
 import { shellInvocation } from './core/shell.js';
+import { goalAchieved, goalPrompt } from './core/goal.js';
 import { childEnv } from './core/env-file.js';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { createRequire as nodeCreateRequire } from 'node:module';
@@ -367,7 +368,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     out({ type: 'message', message });
   });
   // /goal state: auto-continue until the model confirms the goal is done (cap: maxRounds)
-  const goal = { text: null as string | null, paused: false, rounds: 0, maxRounds: 5 };
+  const goal = { text: null as string | null, paused: false, rounds: 0, maxRounds: 20 };
 
   // /subagent write-backs: the registry remembers the parent session (survives /restart and
   // /resume); checked on commands, at turn end and on the 2s idle poll, never mid-turn (RF#4)
@@ -629,10 +630,10 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
   /** /goal auto-continuation: ask (no tools) whether the goal is done; continue or clear. */
   async function maybeContinueGoal(): Promise<void> {
     if (!goal.text || goal.paused) return;
-    if (goal.rounds >= goal.maxRounds) {
-      out({ type: 'notice', text: uiText(`目标未在 ${goal.maxRounds} 轮内完成，已停止自动继续（/goal max N 调整）`, `Goal not finished within ${goal.maxRounds} rounds; auto-continue stopped (adjust with /goal max N)`) });
-      goal.text = null;
-      goal.rounds = 0;
+    if (goal.maxRounds > 0 && goal.rounds >= goal.maxRounds) {
+      // pause, don't erase: the standing goal survives so /goal resume (or a bigger max) carries on
+      goal.paused = true;
+      out({ type: 'notice', text: uiText(`目标连续 ${goal.maxRounds} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）`, `Goal not met after ${goal.maxRounds} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)`) });
       return;
     }
     try {
@@ -640,7 +641,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
       const ans = check.content.filter((b: any) => b.type === 'text').map((b: any) => b.text).join('');
       // the ask may have been aborted or the goal cleared/paused while it was in flight — re-check
       if (!goal.text || goal.paused || check.stopReason === 'aborted' || !ans.trim()) return;
-      if (/\bYES\b|是|完成|达成|DONE/.test(ans.toUpperCase())) {
+      if (goalAchieved(ans)) {
         out({ type: 'notice', text: uiText(`✓ 目标完成：${goal.text}`, `✓ Goal done: ${goal.text}`) });
         goal.text = null;
         goal.rounds = 0;
@@ -651,7 +652,7 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     }
     goal.rounds++;
     out({ type: 'notice', text: uiText(`● goal 自动继续（第 ${goal.rounds}/${goal.maxRounds} 轮）：${goal.text}`, `● goal auto-continue (round ${goal.rounds}/${goal.maxRounds}): ${goal.text}`) });
-    enqueue({ id: undefined, cmd: 'prompt', text: `继续推进目标：${goal.text}。完成后明确说明。` });
+    enqueue({ id: undefined, cmd: 'prompt', text: goalPrompt(goal.text) });
   }
 
   /** serialize read-modify-write cycles on config.json (fast-lane commands run concurrently) */
@@ -1411,15 +1412,20 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
         const sub = String(cmd.text ?? cmd.op ?? '');
         if (sub === 'off' || sub === 'pause' || sub === 'resume') {
           if (sub === 'off') goal.text = null;
-          if (sub === 'resume') goal.paused = false;
+          if (sub === 'resume') {
+            goal.paused = false;
+            goal.rounds = 0;
+          }
           if (sub === 'pause') goal.paused = true;
           reply(cmd, true, { goal: goal.text, paused: goal.paused, maxRounds: goal.maxRounds });
           return;
         }
         if (/^max \d+$/.test(sub)) {
           const n = parseInt(sub.slice(4), 10);
-          if (!Number.isFinite(n) || n < 1 || n > 50) return reply(cmd, false, undefined, 'goal max: 1-50');
+          if (!Number.isFinite(n) || n < 0 || n > 50) return reply(cmd, false, undefined, 'goal max: 0-50 (0 = unlimited)');
           goal.maxRounds = n;
+          goal.rounds = 0;
+          goal.paused = false;
           reply(cmd, true, { goal: goal.text, maxRounds: n });
           return;
         }
@@ -2595,6 +2601,9 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
           efforts: effortsFor(agent.model),
           sessionTokens,
           goal: goal.text,
+          goalPaused: goal.paused,
+          goalRounds: goal.rounds,
+          goalMax: goal.maxRounds,
           loop: loop.prompt || null,
           plan: perm.plan?.on === true,
           // what this process actually loaded (a trust change applies after restart)
