@@ -14,6 +14,7 @@ pub mod openai;
 pub mod paths;
 pub mod processes;
 pub mod reasoning;
+pub mod registry;
 pub mod gateways;
 pub mod hooks;
 pub mod hygiene;

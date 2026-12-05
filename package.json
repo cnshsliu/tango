@@ -37,7 +37,8 @@
     "parity:webfetch-tool": "node --import tsx parity/leaf-webfetch-tool.mjs",
     "parity:modelutil": "node --import tsx parity/leaf-modelutil.mjs",
     "parity:anthropic": "node --import tsx parity/leaf-anthropic.mjs",
-    "parity:openai-adapter": "node --import tsx parity/leaf-openai-adapter.mjs"
+    "parity:openai-adapter": "node --import tsx parity/leaf-openai-adapter.mjs",
+    "parity:registry": "node --import tsx parity/leaf-registry.mjs"
   },
   "engines": {
     "node": ">=20"

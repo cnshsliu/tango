@@ -115,6 +115,7 @@ jobs:
       - run: npm run parity:modelutil
       - run: npm run parity:anthropic
       - run: npm run parity:openai-adapter
+      - run: npm run parity:registry
 
   parity:
     name: parity fixtures (TS reference)
