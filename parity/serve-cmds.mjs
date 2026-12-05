@@ -40,9 +40,14 @@ async function runOnce(c, rust) {
   // case.ignore: data keys that differ by design (e.g. version's `node` runtime line)
   const drop = (f) => {
     if (c.ignore && f?.data && typeof f.data === 'object') for (const k of c.ignore) delete f.data[k];
+    // c.ignoreChecks: /doctor rows that depend on the runtime (proxy, node vs native)
+    if (c.ignoreChecks && Array.isArray(f?.data?.checks)) f.data.checks = f.data.checks.filter((x) => !c.ignoreChecks.includes(x.name));
     return f;
   };
-  return normalize([...s.frames, { config: cfg }, { extra }]).map(drop).map((f) => JSON.stringify(f).replaceAll(home, '<home>').replaceAll(work, '<work>'));
+  const frames = c.keepTypes ? s.frames.filter((f) => c.keepTypes.includes(f.type)) : s.frames;
+  const norm = normalize([...frames, { config: cfg }, { extra }]).map(drop).map((f) => JSON.stringify(f).replaceAll(home, '<home>').replaceAll(work, '<work>'));
+  // bg task ids embed a timestamp (bg-<base36 ms><3 chars>); the child serve's launch line is the runtime's
+  return norm.map((l) => l.replace(/bg-m[0-9a-z]{6,}/g, '<task>').replace(/"id":"m[0-9a-z]{6,}"/g, '"id":"<task>"').replace(/"command":"[^"]*"/g, '"command":"<launch>"').replace(/\\"command\\":\\"[^\\]*\\"/g, '\\"command\\":\\"<launch>\\"'));
 }
 
 let bad = 0;

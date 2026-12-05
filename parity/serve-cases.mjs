@@ -192,5 +192,125 @@ export const CASES = [
     timeout: 20000,
     settle: (frames) => frames.some((f) => f.type === 'notice' && /目标完成/.test(f.text))
   }
+  ,{
+    name: 'tools-git-shell',
+    env: { TANGO_TEST_LOOP_FLOOR: '1', GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' },
+    // the loop's first tick races the immediate status reply: keep only results
+    keepTypes: ['result'],
+    setup: async ({ work }) => {
+      const { execFileSync } = await import('node:child_process');
+      const env = { ...process.env, GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z', GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z' };
+      const g = (...a) => execFileSync('git', ['-C', work, ...a], { stdio: 'ignore', env });
+      g('init', '-q', '-b', 'main');
+      g('config', 'user.email', 't@t');
+      g('config', 'user.name', 't');
+      await writeFile(join(work, 'a.txt'), 'one\n');
+      g('add', '-A');
+      g('commit', '-q', '-m', 'init');
+      await writeFile(join(work, 'a.txt'), 'two\n');
+    },
+    cmds: [
+      { cmd: 'diff' },
+      { cmd: 'diff', staged: true },
+      { cmd: 'git_state' },
+      { cmd: 'git_commit', message: '' },
+      { cmd: 'git_commit', message: 'second' },
+      { cmd: 'git_state' },
+      { cmd: 'diff', paths: ['a.txt'] },
+      { cmd: 'shell', command: 'echo hi; exit 3' },
+      { cmd: 'shell', command: 'echo err 1>&2' },
+      { cmd: 'shell', command: 'nonexistent-cmd-xyz' },
+      { cmd: 'shell', command: '  ' },
+      { cmd: 'context' },
+      { cmd: 'snapshot' },
+      { cmd: 'snapshot', action: 'prune' },
+      { cmd: 'snapshot', action: 'prune', arg: '3d' },
+      { cmd: 'snapshot', action: 'prune', arg: 'all' },
+      { cmd: 'snapshot', action: 'prune', arg: 'zz' },
+      { cmd: 'snapshot', action: 'nuke' },
+      { cmd: 'loop', prompt: '', everySec: 30 },
+      { cmd: 'loop', prompt: 'tick', everySec: 0.5 },
+      { cmd: 'loop', prompt: 'tick', everySec: 'x' },
+      { cmd: 'loop', prompt: 'tick', everySec: 60 },
+      { cmd: 'loop', off: true },
+      { cmd: 'queue' }
+    ]
+  }
+  ,{
+    name: 'import-doctor-skill',
+    ignoreChecks: ['proxy', 'node', 'runtime'],
+    scripts: [() => say('side answer'), () => say('the recap'), () => say('review findings')],
+    setup: async ({ work, home }) => {
+      await mkdir(join(work, '.claude'), { recursive: true });
+      await writeFile(join(work, '.claude', 'settings.json'), JSON.stringify({ permissions: { allow: ['Bash(npm run:*)', 'Bash(git:*)', 'Write(/tmp/**)', 'Edit(src/**)', 'Read', 'Bogus', 'WebFetch(domain:example.com)', 'Bash()', 'Write(*)'] } }));
+      await mkdir(join(home, '.grok'), { recursive: true });
+      await writeFile(join(home, '.grok', 'settings.json'), JSON.stringify({ permissions: { allow: ['Grep', 'Bash(ls:*)'] } }));
+      await mkdir(join(home, '.codex'), { recursive: true });
+      await writeFile(join(home, '.codex', 'config.toml'), '[mcp_servers.x]\ncommand = "npx y"\n\n[projects."/a"]\ntrust_level = "trusted"\n\n[shell_environment_policy]\ncommand = "zsh"\n');
+      await mkdir(join(work, 'src'), { recursive: true });
+      await writeFile(join(work, 'src', 'b.ts'), '');
+    },
+    cmds: [
+      { cmd: 'import', source: 'nope' },
+      { cmd: 'import', source: 'claude-code' },
+      { cmd: 'import', source: 'grok' },
+      { cmd: 'import', source: 'codex' },
+      { cmd: 'permissions_list' },
+      { cmd: 'doctor' },
+      { cmd: 'prompt', text: 'do the thing with files' },
+      { cmd: 'btw', text: 'side question' },
+      { cmd: 'btw', text: ' ' },
+      { cmd: 'recap' },
+      { cmd: 'save_skill' },
+      { cmd: 'save_skill', arg: 'my flow' },
+      { cmd: 'save_skill', arg: 'finish' },
+      { cmd: 'save_skill', arg: 'finish my-flow.draft.md' },
+      { cmd: 'review', paths: ['src'] },
+      { cmd: 'security_review', paths: ['src'] }
+    ],
+    timeout: 30000
+  }
+  ,{
+    name: 'bg-worktrees',
+    scripts: [() => say('parent answer'), () => say('child done: all set')],
+    setup: async ({ work }) => {
+      const { execFileSync } = await import('node:child_process');
+      const g = (...a) => execFileSync('git', ['-C', work, ...a], { stdio: 'ignore' });
+      g('init', '-q', '-b', 'main');
+      g('config', 'user.email', 't@t');
+      g('config', 'user.name', 't');
+      await writeFile(join(work, 'a.txt'), 'one\n');
+      g('add', '-A');
+      g('commit', '-q', '-m', 'init');
+    },
+    cmds: [
+      { cmd: 'worktree_create', name: 'wt-a' },
+      { cmd: 'worktree_create', name: 'wt-a' },
+      { cmd: 'worktree_list' },
+      { cmd: 'worktree_remove', name: 'wt-a' },
+      { cmd: 'worktree_remove', name: 'nope' },
+      { cmd: 'worktree_merge', name: 'nope' },
+      { cmd: 'bg', prompt: ' ' },
+      { cmd: 'bg', prompt: 'run in the background', name: 'my bg' },
+      { cmd: 'tasks' },
+      { cmd: 'stop_task', task: 'no-such' }
+    ],
+    // wait for the child's write-back (SubagentStop) / TaskCompleted check, bounded
+    settle: (frames) => frames.some((f) => f.type === 'notice' && /subagent|bg|⇢|✓/.test(f.text ?? '')),
+    timeout: 60000
+  }
+  ,{
+    // session warming: one real turn, then a keep-alive inside the window; the mock's usage
+    // (no cacheRead) trips the cache-miss guard, so warming halts after the first one
+    name: 'warming',
+    scripts: [() => say('real answer'), () => say('OK')],
+    setup: async ({ home }) => {
+      await writeFile(join(home, 'config.json'), JSON.stringify({ model: 'mock/mock', warming: { interval: 1, duration: 4 } }) + '\n');
+    },
+    cmds: [{ cmd: 'prompt', text: 'hello' }],
+    keepTypes: ['turn_end', 'result'],
+    settle: (frames) => frames.filter((f) => f.type === 'turn_end').length >= 2,
+    timeout: 12000
+  }
 ];
 export { say };

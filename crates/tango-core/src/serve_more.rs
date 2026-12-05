@@ -184,9 +184,10 @@ impl Serve {
     /// A synthetic prompt through the serial queue (goal, loop, autorun): handled like a queued
     /// command, never interrupted-dropped.
     pub(super) fn enqueue_prompt(&self, cmd: Value) {
-        if let Some(tx) = self.jobs.lock().unwrap().as_ref() {
-            let gen = self.flow.lock().unwrap().gen;
-            let _ = tx.send(Job::Cmd(cmd, gen, false));
+        let tx = self.jobs.lock().unwrap().clone();
+        let me = self.me.lock().unwrap().upgrade();
+        if let (Some(tx), Some(me)) = (tx, me) {
+            me.dispatch(cmd, &tx);
         }
     }
 

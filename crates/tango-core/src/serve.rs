@@ -89,6 +89,14 @@ pub struct Serve {
     autorun: Shared<more::AutoRun>,
     /// the serial queue's sender: synthetic prompts (goal, loop, autorun) go through it
     jobs: Shared<Option<mpsc::Sender<Job>>>,
+    looper: Shared<tools2::Looper>,
+    /// a weak self-reference: lanes without an Arc (goal/autorun) dispatch through it
+    me: Mutex<std::sync::Weak<Serve>>,
+    bg_watch: Shared<Vec<(String, String)>>,
+    subagent_prompts: Shared<HashMap<String, String>>,
+    seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
+    checking_subtasks: AtomicBool,
+    warming: Shared<tools2::Warming>,
 }
 
 pub fn parse_language(value: &str) -> Option<&'static str> {
@@ -574,7 +582,7 @@ impl Serve {
             "efforts": crate::reasoning::efforts_for(&model),
             "sessionTokens": tokens,
             "goal": goal,
-            "loop": null,
+            "loop": self.looper.lock().unwrap().prompt.clone().filter(|p| !p.is_empty()),
             "plan": plan,
             "configSources": crate::project_config::describe_sources(&self.sources, self.project.as_ref()),
         }));
@@ -825,6 +833,10 @@ enum Job {
     Cmd(Value, u64, bool),
     /// close: SessionEnd hooks, then (for `shutdown`) answer and exit
     End(String, Option<Value>),
+    /// signalled when the queue reaches it (the /loop timer re-arms after its tick ran)
+    Notify(mpsc::Sender<()>),
+    /// a keep-alive ask on the worker (session warming)
+    Warm,
 }
 
 pub fn run(mut args: Args) -> i32 {
@@ -894,7 +906,7 @@ pub fn run(mut args: Args) -> i32 {
         flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
         req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
         sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
-        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(),
+        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(), looper: Default::default(), me: Default::default(), bg_watch: Default::default(), subagent_prompts: Default::default(), seen_subtasks: Default::default(), checking_subtasks: AtomicBool::new(false), warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
     });
     run_serve(sv, args, config, mcp, moved_from, lock_file)
 }
@@ -960,6 +972,13 @@ impl Serve {
             }
             "turn_end" => {
                 let input = p["usage"]["input"].as_u64().unwrap_or(0);
+                {
+                    // real activity restarts the warming window; warming itself never extends it
+                    let mut w = sv.warming.lock().unwrap();
+                    if !w.in_flight {
+                        w.last_real_at = now_ms() as f64;
+                    }
+                }
                 let total = {
                     let mut s = sv.stats.lock().unwrap();
                     s.cost += p["costUsd"].as_f64().unwrap_or(0.0);
@@ -1015,7 +1034,14 @@ impl Serve {
             sv.pending.lock().unwrap().insert(request, tx);
             let brief = call["input"]["command"].as_str().map(crate::bash_brief::brief_command).unwrap_or_default();
             sv.out.send(json!({"type": "permission_request", "request": request, "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "reason": reason, "brief": brief, "rules": crate::permissions::suggest_rules(call)}));
-            rx.recv().unwrap_or(false)
+            // an aborted turn (interrupt, SIGTERM) must not stay parked on an unanswered gate
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(v) => break v,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !sv.abort.load(Ordering::SeqCst) => {}
+                    Err(_) => break false,
+                }
+            }
         })
     }
 
@@ -1053,7 +1079,9 @@ impl Serve {
             }
             !f.in_flight
         };
-        let _ = idle;
+        if idle {
+            self.check_subtasks_later();
+        }
         if self.goal.lock().unwrap().text.is_some() {
             self.maybe_continue_goal(agent);
         }
@@ -1184,8 +1212,19 @@ impl Serve {
             "prompt" => self.prompt(agent, cmd),
             "compact" => self.compact(agent, cmd),
             "handoff" | "share" | "takeover" => self.handoff(agent, cmd),
-            other => self.handle_immediate(cmd, other),
+            n if self.ask_cmds(agent, cmd, n) => {}
+            other => {
+                // non-prompt queued commands are a safe write-back moment too (never mid-turn)
+                self.check_subtasks_later();
+                self.handle_immediate(cmd, other)
+            }
         }
+    }
+
+    /// checkSubtasks() fire-and-forget: hooks and registry reads stay off the calling lane.
+    fn check_subtasks_later(self: &Arc<Self>) {
+        let sv = self.clone();
+        std::thread::spawn(move || sv.check_subtasks());
     }
 
     /// The immediate lane: state reads and writes that never touch the running context.
@@ -1213,7 +1252,7 @@ impl Serve {
                 self.ok(cmd, json!({"mode": m}));
             }
             other => {
-                if !(self.more_cmds(cmd, other) || self.session_cmds(cmd, other) || self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
+                if !(self.misc_queued(cmd, other) || self.task_cmds(cmd, other) || self.tool_cmds(cmd, other) || self.more_cmds(cmd, other) || self.session_cmds(cmd, other) || self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
                     self.fail(cmd, format!("unknown command \"{other}\""))
                 }
             }
@@ -1283,6 +1322,24 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
     sv.clone().idle_poll();
     let (tx, rx) = mpsc::channel::<Job>();
     *sv.jobs.lock().unwrap() = Some(tx.clone());
+    *sv.me.lock().unwrap() = Arc::downgrade(&sv);
+    // a polite kill (not the UI's SIGKILL fallback) still lets SessionEnd hooks run
+    #[cfg(unix)]
+    {
+        let (sv2, tx2) = (sv.clone(), tx.clone());
+        signal::sigterm(move || {
+            // unwind a running turn and drop what is queued; the goal file stays as it is
+            sv2.abort.store(true, Ordering::SeqCst);
+            sv2.deny_pending();
+            {
+                let mut f = sv2.flow.lock().unwrap();
+                f.queued.clear();
+                f.gen += 1;
+            }
+            sv2.stop_loop();
+            let _ = tx2.send(Job::End("sigterm".into(), None));
+        });
+    }
     let svw = sv.clone();
     let svc = sv.clone();
     let cleanup = move || {
@@ -1304,6 +1361,10 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
                     }
                     svw.handle_queued(&mut agent, &cmd);
                 }
+                Job::Notify(tx) => {
+                    let _ = tx.send(());
+                }
+                Job::Warm => svw.warm(&mut agent),
                 Job::End(reason, id) => {
                     agent.end(&reason);
                     cleanup();
@@ -1315,7 +1376,10 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
             }
         }
     });
+    sv.warming_thread();
     sv.read_loop(&tx);
+    sv.warming.lock().unwrap().closing = true;
+    sv.stop_loop();
     let _ = tx.send(Job::End("eof".into(), None));
     let _ = worker.join();
     0
@@ -1394,6 +1458,7 @@ impl Serve {
                 self.receive_mail();
                 self.merge_inbox();
             }
+            self.check_subtasks();
         });
     }
 
@@ -1453,10 +1518,11 @@ impl Serve {
             f.gen += 1;
         }
         self.goal.lock().unwrap().text = None;
+        self.stop_loop();
         self.abort.store(true, Ordering::SeqCst);
     }
 
-    fn dispatch(self: &Arc<Self>, cmd: Value, tx: &mpsc::Sender<Job>) {
+    pub(super) fn dispatch(self: &Arc<Self>, cmd: Value, tx: &mpsc::Sender<Job>) {
         let name = cmd["cmd"].as_str().unwrap_or("").to_string();
         match name.as_str() {
             "supplement" => {
@@ -1480,7 +1546,10 @@ impl Serve {
                 let id = cmd.get("id").filter(|v| !v.is_null()).cloned();
                 let _ = tx.send(Job::End(reason, id));
             }
-            "interrupt" => self.interrupt(),
+            "interrupt" => {
+                self.interrupt();
+                self.persist_goal();
+            }
             "permission" => {
                 let req = cmd["request"].as_f64().map(|n| n as u64).or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
                 if let Some(tx) = req.and_then(|r| self.pending.lock().unwrap().remove(&r)) {
@@ -1488,7 +1557,11 @@ impl Serve {
                     let _ = tx.send(allow);
                 }
             }
-            n if IMMEDIATE.contains(&n) || ["rewind", "undo", "redo", "fork", "branch", "tree", "find", "export", "transcript", "rename"].contains(&n) => {
+            n if IMMEDIATE.contains(&n) => {
+                self.handle_immediate(&cmd, n);
+                self.check_subtasks_later();
+            }
+            n if ["rewind", "undo", "redo", "fork", "branch", "tree", "find", "export", "transcript", "rename"].contains(&n) => {
                 self.handle_immediate(&cmd, n);
             }
             _ => {
@@ -1518,3 +1591,40 @@ mod cmds;
 mod sessions_cmds;
 #[path = "serve_more.rs"]
 mod more;
+#[path = "serve_tools.rs"]
+mod tools2;
+#[path = "serve_tasks.rs"]
+mod tasks;
+#[path = "serve_ask.rs"]
+mod ask;
+
+/// SIGTERM → a worker job (handlers may only write to a pipe).
+#[cfg(unix)]
+mod signal {
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+    extern "C" fn on_term(_: libc::c_int) {
+        let fd = WRITE_FD.load(Ordering::SeqCst);
+        if fd >= 0 {
+            unsafe {
+                libc::write(fd, b"x".as_ptr() as *const libc::c_void, 1);
+            }
+        }
+    }
+    pub(super) fn sigterm(mut then: impl FnMut() + Send + 'static) {
+        let mut fds = [0i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return;
+        }
+        WRITE_FD.store(fds[1], Ordering::SeqCst);
+        unsafe {
+            libc::signal(libc::SIGTERM, on_term as libc::sighandler_t);
+        }
+        std::thread::spawn(move || {
+            let mut b = [0u8; 1];
+            if unsafe { libc::read(fds[0], b.as_mut_ptr() as *mut libc::c_void, 1) } > 0 {
+                then();
+            }
+        });
+    }
+}

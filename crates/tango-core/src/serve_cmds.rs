@@ -243,6 +243,10 @@ impl Serve {
         })
     }
 
+    pub(super) fn add_rules_pub(&self, rules: &[String]) -> Result<String, String> {
+        self.add_rules(rules).map(|(p, _)| p)
+    }
+
     pub(super) fn ask_trust(&self) {
         let (_, sources, project) = self.effective();
         let Some(p) = project.filter(|p| p["needsTrust"] == json!(true)) else { return };
