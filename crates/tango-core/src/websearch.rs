@@ -185,3 +185,130 @@ mod tests {
         assert_eq!(pick_backend(&env).unwrap(), "bing");
     }
 }
+
+// ---------- web_search execute (src/core/tools/web-search.ts) ----------
+
+const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
+
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(30))
+        .timeout_read(std::time::Duration::from_secs(30))
+        .redirects(5)
+        .build()
+}
+
+fn send_json(req: ureq::Request, body: Value) -> Result<ureq::Response, String> {
+    match req.send_json(body) {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(code, r)) => {
+            let body = r.into_string().unwrap_or_default();
+            Err(format!("HTTP {code} {}", body.chars().take(300).collect::<String>()))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn call_status_only(req: ureq::Request) -> Result<ureq::Response, String> {
+    match req.call() {
+        Ok(r) => Ok(r),
+        Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {code}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+fn map_results(v: &Value, path: &[&str], title: &str, url: &str, snippet: &[&str], strip: bool) -> Vec<SearchResult> {
+    let mut cur = v;
+    for k in path {
+        cur = match cur.get(k) {
+            Some(x) => x,
+            None => return vec![],
+        };
+    }
+    cur.as_array()
+        .map(|a| {
+            a.iter()
+                .map(|r| {
+                    let sn = snippet.iter().find_map(|k| r.get(k).and_then(Value::as_str)).unwrap_or("");
+                    SearchResult {
+                        title: r.get(title).and_then(Value::as_str).unwrap_or("").to_string(),
+                        url: r.get(url).and_then(Value::as_str).unwrap_or("").to_string(),
+                        snippet: if strip { strip_tags(sn) } else { sn.to_string() },
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn search_backend(name: &str, query: &str, count: u64) -> Result<Vec<SearchResult>, String> {
+    let key = |k: &str| crate::env_file::env_value(k).unwrap_or_default();
+    match name {
+        "tavily" => {
+            let r = send_json(agent().post("https://api.tavily.com/search").set("authorization", &format!("Bearer {}", key("TAVILY_API_KEY"))), serde_json::json!({"query": query, "max_results": count}))?;
+            let j: Value = r.into_json().map_err(|e| e.to_string())?;
+            Ok(map_results(&j, &["results"], "title", "url", &["content"], false))
+        }
+        "bocha" => {
+            let r = send_json(agent().post("https://api.bochaai.com/v1/web-search").set("authorization", &format!("Bearer {}", key("BOCHA_API_KEY"))), serde_json::json!({"query": query, "count": count, "summary": true}))?;
+            let j: Value = r.into_json().map_err(|e| e.to_string())?;
+            Ok(map_results(&j, &["data", "webPages", "value"], "name", "url", &["summary", "snippet"], false))
+        }
+        "brave" => {
+            let r = call_status_only(agent().get(&format!("https://api.search.brave.com/res/v1/web/search?q={}&count={count}", urlencode(query))).set("accept", "application/json").set("x-subscription-token", &key("BRAVE_API_KEY")))?;
+            let j: Value = r.into_json().map_err(|e| e.to_string())?;
+            Ok(map_results(&j, &["web", "results"], "title", "url", &["description"], true))
+        }
+        _ => {
+            let r = call_status_only(agent().get(&format!("https://www.bing.com/search?q={}&count={count}", urlencode(query))).set("user-agent", UA).set("accept-language", "zh-CN,zh;q=0.9,en;q=0.8"))?;
+            let html = r.into_string().map_err(|e| e.to_string())?;
+            Ok(parse_bing(&html))
+        }
+    }
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+pub fn search_tool(query: &str, count: Option<u64>) -> Value {
+    let count = count.unwrap_or(8);
+    let backend = match pick_backend(&|k| crate::env_file::env_value(k)) {
+        Ok(b) => b,
+        Err(e) => return crate::tools::error(e),
+    };
+    let clamped = count.clamp(1, 20);
+    match search_backend(&backend, query, clamped) {
+        Err(e) => crate::tools::error(format!("web_search failed ({backend}): {e}")),
+        Ok(rs) => {
+            let rs: Vec<SearchResult> = rs.into_iter().take(count as usize).collect();
+            if rs.is_empty() {
+                return crate::tools::text(format!("no results ({backend})"));
+            }
+            crate::tools::text(crate::tools::truncate(&format!("{}\n\n(via {backend})", format_results(&rs)), crate::tools::MAX_OUTPUT))
+        }
+    }
+}
+
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    #[test]
+    fn maps() {
+        let j = serde_json::json!({"results":[{"title":"t","url":"u","content":"c"}]});
+        let rs = map_results(&j, &["results"], "title", "url", &["content"], false);
+        assert_eq!(rs.len(), 1);
+        assert_eq!(rs[0].snippet, "c");
+        let j = serde_json::json!({"web":{"results":[{"title":"t","url":"u","description":"<b>x</b>  y"}]}});
+        assert_eq!(map_results(&j, &["web","results"], "title", "url", &["description"], true)[0].snippet, "x y");
+        assert!(map_results(&serde_json::json!({}), &["results"], "title", "url", &["content"], false).is_empty());
+    }
+    #[test]
+    fn unknown_backend_error() {
+        std::env::set_var("TANGO_SEARCH", "nope");
+        let v = search_tool("q", None);
+        assert_eq!(v["isError"], serde_json::json!(true));
+        assert!(v["content"][0]["text"].as_str().unwrap().starts_with("TANGO_SEARCH=nope: unknown backend"));
+        std::env::remove_var("TANGO_SEARCH");
+    }
+}

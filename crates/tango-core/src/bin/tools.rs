@@ -58,6 +58,7 @@ fn main() {
             "all_sub_agents" => json!(tango_core::task::all_sub_agents(&i["custom"].as_array().cloned().unwrap_or_default()).iter().map(|d| serde_json::json!({"name":d.name,"description":d.description,"instruction":d.instruction,"model":d.model,"readonly":d.readonly})).collect::<Vec<_>>()),
             "task_description" => json!(tango_core::task::description(&tango_core::task::all_sub_agents(&i["custom"].as_array().cloned().unwrap_or_default()))),
             "task_write_effect" => json!(tango_core::task::write_effect(&tango_core::task::MockDeps{custom:i["custom"].as_array().cloned().unwrap_or_default()}, i)),
+            "web_search" => tango_core::websearch::search_tool(&s("query"), i["count"].as_u64()),
             "web_fetch" => tango_core::webfetch::fetch_tool(&s("url"), i["raw"].as_bool().unwrap_or(false)),
             "task_tool" => tango_core::task::execute(&tango_core::task::MockDeps{custom:i["custom"].as_array().cloned().unwrap_or_default()}, i),
             "decode_bytes" => json!(tango_core::webfetch::decode(&i["bytes"].as_array().map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect::<Vec<u8>>()).unwrap_or_default(), &s("contentType"))),

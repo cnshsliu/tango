@@ -21,6 +21,14 @@ cases.forEach((c, i) => {
   if (a !== b) { bad++; console.log(`MISMATCH ${c.tool} ${JSON.stringify(c.input).slice(0, 80)}\n TS: ${a.slice(0, 200)}\n RS: ${b.slice(0, 200)}`); }
 });
 let pickN = 0;
+{
+  process.env.TANGO_SEARCH = 'nope';
+  const ts = await WS.webSearchTool.execute({ query: 'q' }, { cwd: ROOT, sessionId: 's', callId: 'c', signal: new AbortController().signal });
+  const r = spawnSync(join(ROOT, 'target/debug/tools'), [], { input: JSON.stringify({ tool: 'web_search', input: { query: 'q' }, cwd: ROOT }), encoding: 'utf8', env: process.env });
+  const g = JSON.parse(r.stdout.trim());
+  pickN++;
+  if (JSON.stringify({ content: ts.content, isError: !!ts.isError }) !== JSON.stringify({ content: g.content, isError: !!g.isError })) { bad++; console.log('MISMATCH web_search unknown backend'); }
+}
 for (const v of ['brave', 'bing', 'nope']) {
   process.env.TANGO_SEARCH = v;
   let ts;
