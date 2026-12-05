@@ -4,3 +4,6 @@ dist
 *.log
 tui/target/
 .DS_Store
+
+# cargo workspace artifacts (the Rust port)
+/target/
