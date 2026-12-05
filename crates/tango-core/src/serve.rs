@@ -1,0 +1,1461 @@
+//! `tango serve` in Rust (src/serve.ts): JSON lines on stdin → frames on stdout. The main thread
+//! reads commands and runs the immediate lane; one worker thread owns the agent and runs the
+//! serial queue (prompts, compact, handoff). Shared state lives behind Arc<Mutex>.
+use crate::agent::{Agent, Inbox, Live, LiveContext, Shared};
+use crate::host::{HostBus, HttpModel, PermState, Toolset};
+use crate::session::{short_id, SessionStore};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufRead, Write};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+
+pub const PROTOCOL: u64 = 1;
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+type A = Agent<HttpModel, Toolset, HostBus, LiveContext>;
+
+/// A number the way JSON.stringify writes it (integral floats without ".0").
+pub fn jsnum(x: f64) -> Value {
+    if x.is_finite() && x.fract() == 0.0 && x.abs() < 9.007_199_254_740_992e15 {
+        json!(x as i64)
+    } else {
+        json!(x)
+    }
+}
+
+#[derive(Clone)]
+pub struct Out(Arc<Mutex<()>>);
+impl Out {
+    pub fn send(&self, frame: Value) {
+        let _g = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut o = std::io::stdout().lock();
+        let _ = writeln!(o, "{frame}");
+        let _ = o.flush();
+    }
+}
+
+/// The prompt queue's bookkeeping (dispatch time), shared by both lanes.
+#[derive(Default)]
+struct Flow {
+    in_flight: bool,
+    running_text: Option<String>,
+    queued: Vec<(String, u64)>,
+    gen: u64,
+}
+
+#[derive(Default)]
+struct Stats {
+    cost: f64,
+    input: u64,
+    output: u64,
+    cache_read: u64,
+}
+
+#[derive(Default)]
+struct Goal {
+    text: Option<String>,
+    paused: bool,
+    rounds: u32,
+    max_rounds: u32,
+}
+
+/// Everything both lanes read or change.
+pub struct Serve {
+    out: Out,
+    store: Shared<SessionStore>,
+    live: Shared<Live>,
+    perm: Shared<PermState>,
+    inbox: Shared<Inbox>,
+    abort: Arc<AtomicBool>,
+    flow: Shared<Flow>,
+    stats: Shared<Stats>,
+    pending: Shared<HashMap<u64, mpsc::Sender<bool>>>,
+    req_seq: AtomicU64,
+    config: Shared<Value>,
+    lang_setting: Shared<String>,
+    sources: Vec<Value>,
+    project: Option<Value>,
+    hygiene_skills: Vec<crate::context::SkillInfo>,
+    hygiene_disabled: Shared<Vec<String>>,
+    hygiene_days: f64,
+    mcp_chars: HashMap<String, usize>,
+    goal: Shared<Goal>,
+    priced: Vec<Value>,
+}
+
+pub fn parse_language(value: &str) -> Option<&'static str> {
+    let v = crate::jsstr::trim(value).to_lowercase();
+    if v == "auto" {
+        return Some("auto");
+    }
+    let base = v.split(['.', '@']).next().unwrap_or("").replace('_', "-");
+    if base == "zh" || base.starts_with("zh-") {
+        Some("zh")
+    } else if base == "en" || base.starts_with("en-") {
+        Some("en")
+    } else {
+        None
+    }
+}
+
+pub fn interface_language(setting: &str) -> &'static str {
+    if setting == "zh" || setting == "en" {
+        return if setting == "zh" { "zh" } else { "en" };
+    }
+    for name in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        let v = std::env::var(name).unwrap_or_default();
+        let v = crate::jsstr::trim(&v);
+        if v.is_empty() || v.eq_ignore_ascii_case("C") || v.eq_ignore_ascii_case("POSIX") {
+            continue;
+        }
+        let base = v.split('.').next().unwrap_or("").split('@').next().unwrap_or("").trim().to_lowercase().replace('_', "-");
+        return if base == "zh" || base.starts_with("zh-") { "zh" } else { "en" };
+    }
+    "en"
+}
+
+pub fn sessions_dir() -> std::path::PathBuf {
+    crate::paths::tango_dir().join("sessions")
+}
+
+/// An id prefix, or the id's last '-' part; empty sessions count (a /send target just opened).
+pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
+    let all = SessionStore::list(&sessions_dir(), true);
+    let hits: Vec<String> = all
+        .iter()
+        .filter_map(|s| s["id"].as_str())
+        .filter(|id| id.starts_with(prefix) || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}"))))
+        .map(String::from)
+        .collect();
+    match hits.len() {
+        1 => Ok(hits[0].clone()),
+        0 => Err(format!("no session matches \"{prefix}\" (tango --sessions)")),
+        _ => Err(format!("ambiguous \"{prefix}\": {}", hits.iter().map(|h| short_id(h)).collect::<Vec<_>>().join(", "))),
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn result_text(content: &Value) -> String {
+    content.as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("").to_string() } else { format!("[image {}]", c["mimeType"].as_str().unwrap_or("")) }).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+}
+
+/// SHA-1 hex (the cwd lock key TS derives with node:crypto).
+pub fn sha1_hex(data: &[u8]) -> String {
+    let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
+    let mut msg = data.to_vec();
+    let bits = (data.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bits.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A827999),
+                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
+                _ => (b ^ c ^ d, 0xCA62C1D6),
+            };
+            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = t;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+    }
+    h.iter().map(|x| format!("{x:08x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sha1_known() {
+        assert_eq!(super::sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(super::sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+    }
+}
+
+pub struct Args {
+    pub model: Option<String>,
+    pub cwd: Option<String>,
+    pub resume: Option<String>,
+    pub cont: bool,
+    pub readonly: bool,
+    pub max_tool_rounds: Option<u32>,
+}
+
+struct Opened {
+    store: SessionStore,
+    cwd: String,
+    moved_from: Option<String>,
+    config: Value,
+    sources: Vec<Value>,
+    project: Option<Value>,
+    model: Value,
+    effort: Option<String>,
+}
+
+fn open_session(args: &Args) -> Result<Opened, String> {
+    let dir = sessions_dir();
+    let start_cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let store = if let Some(r) = &args.resume {
+        SessionStore::open(&dir, &resolve_session_id(r)?).map_err(|e| e.to_string())?
+    } else if args.cont {
+        let latest = SessionStore::list(&dir, false).into_iter().find(|s| s["parent"].is_null()).ok_or("no sessions to continue yet")?;
+        SessionStore::open(&dir, latest["id"].as_str().unwrap_or("")).map_err(|e| e.to_string())?
+    } else {
+        let at = args.cwd.clone().unwrap_or_else(|| start_cwd.clone());
+        let branch = std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(&at).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        SessionStore::create(&dir, &at, None, None, (!branch.is_empty()).then_some(branch.as_str()), None).map_err(|e| e.to_string())?
+    };
+    SessionStore::sweep_empty(&dir, Some(&store.id), 10 * 60_000);
+    let mut moved_from = None;
+    let mut cwd = args.cwd.clone().or_else(|| store.meta().and_then(|m| m["cwd"].as_str().map(String::from))).unwrap_or_else(|| start_cwd.clone());
+    if args.cwd.is_none() && !std::path::Path::new(&cwd).exists() {
+        moved_from = Some(cwd.clone());
+        cwd = if std::path::Path::new(&start_cwd).exists() { start_cwd.clone() } else { crate::paths::home_dir().to_string_lossy().into_owned() };
+    }
+    let (config, sources, project) = crate::project_config::resolve_config(&cwd);
+    let models = crate::config::try_load_models()?;
+    let picked = crate::config::pick_model(&models, &config, args.model.as_deref())?;
+    let stored = if args.model.is_none() && config["model"].is_null() { store.last_model() } else { None };
+    let model = stored.and_then(|id| models.iter().find(|m| m["id"].as_str() == Some(&id)).cloned()).unwrap_or(picked);
+    let id = model["id"].as_str().unwrap_or("").to_string();
+    let effort = config["efforts"][&id].as_str().filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e)).map(String::from);
+    Ok(Opened { store, cwd, moved_from, config, sources, project, model, effort })
+}
+
+struct Turn {
+    entry_index: usize,
+    end: usize,
+    hash: Option<String>,
+}
+
+impl Serve {
+    fn ui(&self, zh: &str, en: &str) -> String {
+        let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default());
+        let setting = match over {
+            Some(o) if o != "auto" => o.to_string(),
+            _ => self.lang_setting.lock().unwrap().clone(),
+        };
+        if interface_language(&setting) == "zh" { zh.to_string() } else { en.to_string() }
+    }
+    fn notice(&self, text: String) {
+        self.out.send(json!({"type": "notice", "text": text}));
+    }
+    fn reply(&self, cmd: &Value, ok: bool, data: Option<Value>, error: Option<String>) {
+        let Some(id) = cmd.get("id").filter(|v| !v.is_null()) else { return };
+        let mut f = json!({"type": "result", "id": id, "ok": ok});
+        if ok {
+            if let Some(d) = data {
+                f["data"] = d;
+            }
+        } else {
+            f["error"] = json!(error.unwrap_or_default());
+            if let Some(d) = data {
+                f["data"] = d;
+            }
+        }
+        self.out.send(f);
+    }
+    fn ok(&self, cmd: &Value, data: Value) {
+        self.reply(cmd, true, Some(data), None);
+    }
+    fn fail(&self, cmd: &Value, error: impl Into<String>) {
+        self.reply(cmd, false, None, Some(error.into()));
+    }
+    fn st(&self) -> std::sync::MutexGuard<'_, SessionStore> {
+        self.store.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    fn model(&self) -> Value {
+        self.live.lock().unwrap().model.clone()
+    }
+    fn cwd(&self) -> String {
+        self.live.lock().unwrap().cwd.clone()
+    }
+    fn window(&self) -> Value {
+        self.model().get("contextWindow").filter(|v| !v.is_null()).cloned().unwrap_or(json!(128000))
+    }
+    fn token_estimate(&self) -> u64 {
+        self.st().messages().iter().map(crate::agent::message_tokens).sum()
+    }
+}
+
+impl Serve {
+    fn merge_inbox(&self) {
+        let got = {
+            let mut st = self.st();
+            crate::collab::drain_handoffs(&mut st, now_ms())
+        };
+        for h in &got.merged {
+            let from = short_id(h["from"].as_str().unwrap_or(""));
+            self.notice(if h["via"] == "copy" {
+                self.ui(&format!("⇠ 收到来自会话 {from} 的完整对话记录，已并入上下文"), &format!("⇠ Full transcript from session {from} received and merged into the context"))
+            } else {
+                self.ui(&format!("⇠ 收到来自会话 {from} 的进展摘要，已并入上下文"), &format!("⇠ Brief from session {from} received and merged into the context"))
+            });
+        }
+        for h in &got.expired {
+            let from = short_id(h["from"].as_str().unwrap_or(""));
+            let q: String = h["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
+            self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期摘要（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired brief from session {from} (queued {q}, over 7 days)")));
+        }
+    }
+
+    fn receive_mail(&self) {
+        let got = {
+            let mut st = self.st();
+            crate::collab::drain_mail(&mut st, now_ms())
+        };
+        for m in &got.merged {
+            let text = m["text"].as_str().unwrap_or("");
+            let first = text.split('\n').next().unwrap_or("");
+            let head = crate::jsstr::take16(first, 160);
+            let more = if crate::jsstr::len16(text) > crate::jsstr::len16(&head) { "…" } else { "" };
+            let from = short_id(m["from"].as_str().unwrap_or(""));
+            self.notice(self.ui(
+                &format!("✉ 来自会话 {from} 的消息：{head}{more}（下次提问时并入上下文 · /send {from} 可回复）"),
+                &format!("✉ Message from session {from}: {head}{more} (merged into the context with your next prompt · reply with /send {from})"),
+            ));
+        }
+        for m in &got.expired {
+            let full = m["from"].as_str().unwrap_or("");
+            let from = short_id(full);
+            let q: String = m["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
+            self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期消息（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired message from session {full} (queued {q}, over 7 days)")));
+        }
+    }
+
+    fn hygiene_items(&self) -> Vec<Value> {
+        let u = crate::hygiene::load_usage();
+        let now = now_ms();
+        let disabled = self.hygiene_disabled.lock().unwrap().clone();
+        let cfg = self.config.lock().unwrap().clone();
+        let mut items: Vec<Value> = Vec::new();
+        for k in &self.hygiene_skills {
+            items.push(json!({"kind": "skill", "name": k.name, "enabled": !disabled.contains(&k.name), "days": crate::hygiene::item_age_days(&u, "skills", &k.name, now), "tokens": crate::hygiene::est_tokens(crate::jsstr::len16(&k.name) + crate::jsstr::len16(&k.description) + 8), "stale": false}));
+        }
+        if let Some(m) = cfg["mcpServers"].as_object() {
+            for (name, spec) in m {
+                items.push(json!({"kind": "mcp", "name": name, "enabled": spec["enabled"] != json!(false), "days": crate::hygiene::item_age_days(&u, "mcp", name, now), "tokens": crate::hygiene::est_tokens(*self.mcp_chars.get(name).unwrap_or(&0)), "stale": false}));
+            }
+        }
+        for it in items.iter_mut() {
+            let stale = it["enabled"] == json!(true) && it["days"].as_f64().unwrap_or(0.0) >= self.hygiene_days;
+            it["stale"] = json!(stale);
+        }
+        items
+    }
+}
+
+impl Serve {
+    /// Prompt turns: each user text message, its last entry, and the pre-turn checkpoint.
+    fn turns(&self) -> Vec<Turn> {
+        let st = self.st();
+        let entries = st.entries();
+        let mut list: Vec<Turn> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            if e["kind"] != "message" || e["message"]["role"] != "user" {
+                continue;
+            }
+            if e["message"]["content"][0]["type"] != "text" {
+                continue;
+            }
+            list.push(Turn { entry_index: i, end: i, hash: None });
+        }
+        for (i, e) in entries.iter().enumerate() {
+            if e["kind"] != "checkpoint" {
+                continue;
+            }
+            if let Some(t) = list.iter_mut().rev().find(|t| t.entry_index < i) {
+                if t.hash.is_none() {
+                    t.hash = e["hash"].as_str().map(String::from);
+                }
+            }
+        }
+        let n = list.len();
+        for k in 0..n {
+            list[k].end = (if k + 1 < n { list[k + 1].entry_index } else { entries.len() }) - 1;
+        }
+        list
+    }
+
+    fn visible_fn(&self) -> impl Fn(usize) -> bool {
+        let st = self.st();
+        let (mut r, mut to) = (-1i64, -1i64);
+        for (i, e) in st.entries().iter().enumerate() {
+            if e["kind"] == "rewind" {
+                r = i as i64;
+                to = e["to"].as_i64().unwrap_or(0);
+            }
+        }
+        move |i: usize| r < 0 || (i as i64) <= to || (i as i64) > r
+    }
+
+    fn last_visible_turn(&self, list: &[Turn]) -> i64 {
+        let vis = self.visible_fn();
+        let mut last = -1i64;
+        for (k, t) in list.iter().enumerate() {
+            if vis(t.entry_index) {
+                last = k as i64;
+            }
+        }
+        last
+    }
+
+    fn last_visible_entry(&self) -> usize {
+        let st = self.st();
+        let entries = st.entries();
+        for e in entries.iter().rev() {
+            if e["kind"] == "rewind" {
+                return (e["to"].as_u64().unwrap_or(0) as usize).max(entries.len() - 1);
+            }
+        }
+        entries.len().saturating_sub(1)
+    }
+}
+
+impl Serve {
+    /// Drop turns[k..]: restore code to the boundary before turns[k], then truncate the projection.
+    fn rewind_to_turn(&self, k: usize) -> Result<Value, String> {
+        let list = self.turns();
+        if k > list.len() || list.is_empty() {
+            return Err("nothing to rewind/redo".into());
+        }
+        let drop_all = k == list.len();
+        let target = &list[if drop_all { list.len() - 1 } else { k }];
+        let cut = if drop_all { target.end } else { target.entry_index - 1 };
+        let cps: Vec<(String, Option<String>, usize)> = self.st().entries().iter().enumerate().filter(|(_, e)| e["kind"] == "checkpoint").map(|(i, e)| (e["hash"].as_str().unwrap_or("").to_string(), e["note"].as_str().map(String::from), i)).collect();
+        let mut boundary: i64 = cps.iter().position(|c| c.2 > target.entry_index).map(|i| i as i64).unwrap_or(-1);
+        if !drop_all && boundary < 0 {
+            for (i, c) in cps.iter().enumerate() {
+                if c.2 < target.entry_index {
+                    boundary = i as i64;
+                }
+            }
+        }
+        if drop_all {
+            boundary = cps.len() as i64 - 1;
+        }
+        let cwd = self.cwd();
+        let mut data = json!({"codeRestored": boundary >= 0, "turnDropped": k});
+        if boundary >= 0 {
+            let chain = &cps[boundary as usize..];
+            let later: Vec<String> = chain[1..].iter().map(|c| c.0.clone()).collect();
+            let mut protect: Vec<String> = Vec::new();
+            for i in 1..chain.len() {
+                let (prev, cur) = (&chain[i - 1], &chain[i]);
+                if prev.1.as_deref() != Some("post") || cur.1.as_deref() == Some("post") {
+                    continue;
+                }
+                let prev_files = crate::git_snapshot::snapshot_file_list(&cwd, &prev.0);
+                for f in crate::git_snapshot::snapshot_file_list(&cwd, &cur.0) {
+                    if !prev_files.contains(&f) && !protect.contains(&f) {
+                        protect.push(f);
+                    }
+                }
+            }
+            let code = crate::git_snapshot::restore_snapshot(&cwd, &chain[0].0, &later, &protect)?;
+            if let (Some(d), Some(c)) = (data.as_object_mut(), code.as_object()) {
+                for (key, v) in c {
+                    d.insert(key.clone(), v.clone());
+                }
+            }
+        }
+        self.st().rewind_to(cut).map_err(|e| e.to_string())?;
+        Ok(data)
+    }
+
+    fn time_travel(&self, cmd: &Value) {
+        if self.flow.lock().unwrap().in_flight {
+            return self.fail(cmd, "a turn is running — interrupt it first");
+        }
+        let list = self.turns();
+        let c = cmd["cmd"].as_str().unwrap_or("");
+        if c == "timeline" {
+            let vis = self.visible_fn();
+            let st = self.st();
+            let nodes: Vec<Value> = list.iter().map(|t| {
+                let e = &st.entries()[t.entry_index];
+                let first: String = e["message"]["content"][0]["text"].as_str().unwrap_or("").split('\n').next().unwrap_or("").to_string();
+                json!({"entryIndex": t.entry_index, "ts": e["ts"], "firstLine": crate::jsstr::take16(&first, 80), "hasSnapshot": t.hash.is_some(), "orphaned": !vis(t.entry_index)})
+            }).collect();
+            drop(st);
+            return self.ok(cmd, json!({"nodes": nodes}));
+        }
+        let last = self.last_visible_turn(&list);
+        let finish = |r: Result<Value, String>| match r {
+            Ok(d) => self.ok(cmd, d),
+            Err(e) => self.fail(cmd, e),
+        };
+        match c {
+            "rewind" => {
+                let at = cmd["entryIndex"].as_f64().unwrap_or(f64::NAN);
+                let Some(k) = list.iter().position(|t| t.entry_index as f64 == at) else {
+                    return self.fail(cmd, format!("rewind: no turn at entry {}", crate::serve::js_num_str(&cmd["entryIndex"])));
+                };
+                finish(self.rewind_to_turn(if cmd["include"] == json!(true) { k + 1 } else { k }))
+            }
+            "undo" if last < 0 => self.fail(cmd, "nothing to undo"),
+            "undo" => finish(self.rewind_to_turn(last as usize)),
+            "redo" if last + 2 > list.len() as i64 => self.fail(cmd, "nothing to redo"),
+            "redo" => finish(self.rewind_to_turn((last + 2) as usize)),
+            _ => {}
+        }
+    }
+}
+
+/// String(x) for a JSON value the way JS prints it.
+pub fn js_num_str(v: &Value) -> String {
+    match v {
+        Value::Null => "NaN".into(),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.as_f64().map(|f| jsnum(f).to_string()).unwrap_or_else(|| n.to_string()),
+        other => other.to_string(),
+    }
+}
+
+impl Serve {
+    fn status(&self, cmd: &Value) {
+        let (mode, plan) = {
+            let p = self.perm.lock().unwrap();
+            (p.mode.clone(), p.plan)
+        };
+        let (model, effort, compact_at, cwd) = {
+            let l = self.live.lock().unwrap();
+            (l.model.clone(), l.effort.clone(), l.compact_at, l.cwd.clone())
+        };
+        let s = self.stats.lock().unwrap();
+        let tokens = json!({"input": s.input, "output": s.output, "cacheRead": s.cache_read});
+        let cost = s.cost;
+        drop(s);
+        let goal = self.goal.lock().unwrap().text.clone();
+        self.ok(cmd, json!({
+            "sessionId": self.st().id,
+            "model": model["id"],
+            "mode": mode,
+            "cwd": cwd,
+            "contextMessages": self.st().message_count(),
+            "totalCostUsd": jsnum(cost),
+            "contextTokens": self.token_estimate(),
+            "contextWindow": self.window(),
+            "autocompact": jsnum(compact_at),
+            "effort": effort.unwrap_or_else(|| "off".into()),
+            "efforts": crate::reasoning::efforts_for(&model),
+            "sessionTokens": tokens,
+            "goal": goal,
+            "loop": null,
+            "plan": plan,
+            "configSources": crate::project_config::describe_sources(&self.sources, self.project.as_ref()),
+        }));
+    }
+
+    fn models(&self, cmd: &Value) {
+        let gateways = crate::gateways::refresh_catalogs(now_ms());
+        let all: Vec<Value> = crate::config::load_models().into_iter().filter(|m| !crate::remote_presets::is_gateway_absent(m)).collect();
+        let models: Vec<Value> = crate::registry::group_models(&all).into_iter().flat_map(|(_, l)| l).map(|m| {
+            let mut o = json!({"id": m["id"], "keyed": crate::config::has_key(&m), "contextWindow": m.get("contextWindow").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0))});
+            if let Some(p) = crate::registry::display_platform(&m) {
+                o["platform"] = json!(p);
+            }
+            o["region"] = m.get("region").cloned().unwrap_or(Value::Null);
+            o["efforts"] = json!(crate::reasoning::efforts_for(&m));
+            o
+        }).collect();
+        self.ok(cmd, json!({"current": self.model()["id"], "gateways": gateways, "models": models}));
+    }
+
+    fn sessions(&self, cmd: &Value) {
+        let mut list: Vec<Value> = SessionStore::list(&sessions_dir(), false).into_iter().filter(|s| s["parent"].is_null()).collect();
+        if cmd["live"] == json!(true) {
+            let live: Vec<String> = crate::session_lock::live_session_locks().into_iter().map(|(id, _)| id).collect();
+            list.retain(|s| live.iter().any(|l| Some(l.as_str()) == s["id"].as_str()));
+        }
+        let me = self.st().id.clone();
+        let now = now_ms() as f64;
+        let rows: Vec<Value> = list.iter().take(40).map(|s| {
+            let created = s["createdAt"].as_str().unwrap_or("");
+            json!({
+                "id": s["id"], "createdAt": crate::jsstr::take16(created, 16), "ago": crate::session::relative_time(created, now),
+                "branch": s["branch"].as_str().unwrap_or(""), "messages": s["messages"], "cwd": s["cwd"],
+                "name": s["name"].as_str().unwrap_or(""), "topic": s["topic"].as_str().unwrap_or(""), "current": s["id"].as_str() == Some(me.as_str()),
+            })
+        }).collect();
+        self.ok(cmd, json!({"sessions": rows}));
+    }
+}
+
+impl Serve {
+    fn history(&self, cmd: &Value) {
+        if !self.flow.lock().unwrap().in_flight {
+            self.merge_inbox();
+        }
+        let st = self.st();
+        let mut results: HashMap<String, (bool, String)> = HashMap::new();
+        for m in st.all_visible_messages() {
+            for b in m["content"].as_array().unwrap_or(&vec![]) {
+                if b["type"] == "tool_result" {
+                    results.insert(b["toolCallId"].as_str().unwrap_or("").to_string(), (b["isError"] == json!(true), crate::jsstr::take16(&result_text(&b["content"]), 4000)));
+                }
+            }
+        }
+        let mut items: Vec<Value> = Vec::new();
+        for e in st.visible_entries() {
+            match e["kind"].as_str().unwrap_or("") {
+                "handoff" => items.push(json!({"kind": "handoff", "from": e["from"], "via": e["via"], "text": e["summary"]})),
+                "mail" => items.push(json!({"kind": "mail", "from": e["from"], "text": e["text"]})),
+                "message" => {
+                    let m = &e["message"];
+                    let role = m["role"].clone();
+                    for b in m["content"].as_array().unwrap_or(&vec![]) {
+                        match b["type"].as_str().unwrap_or("") {
+                            "text" if !crate::jsstr::trim(b["text"].as_str().unwrap_or("")).is_empty() => {
+                                let mut it = json!({"kind": role, "text": b["text"]});
+                                if role == "user" {
+                                    if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
+                                        it["display"] = json!(d);
+                                    }
+                                }
+                                items.push(it);
+                            }
+                            "image" => items.push(json!({"kind": role, "text": match b["path"].as_str() { Some(p) if !p.is_empty() => format!("[图片 {p}]"), _ => format!("[图片 {}]", b["mimeType"].as_str().unwrap_or("")) }})),
+                            "tool_call" => {
+                                let (is_err, output) = results.get(b["id"].as_str().unwrap_or("")).cloned().unwrap_or((false, String::new()));
+                                items.push(json!({"kind": "tool", "name": b["name"], "input": b["input"], "isError": is_err, "output": output}));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        drop(st);
+        let limit = cmd["limit"].as_f64().filter(|n| *n > 0.0).map(|n| n as usize).unwrap_or(300).max(1);
+        let total = items.len();
+        let tail: Vec<Value> = items.into_iter().skip(total.saturating_sub(limit)).collect();
+        self.ok(cmd, json!({"items": tail, "total": total}));
+    }
+
+    fn set_effort(&self, cmd: &Value) {
+        let raw = cmd["level"].as_str().map(|s| crate::jsstr::trim(s).to_lowercase()).unwrap_or_else(|| if cmd["level"].is_null() { "off".into() } else { js_num_str(&cmd["level"]).to_lowercase() });
+        let model = self.model();
+        let id = model["id"].as_str().unwrap_or("").to_string();
+        let efforts = crate::reasoning::efforts_for(&model);
+        if raw != "off" && !efforts.contains(&raw) {
+            return self.fail(cmd, if efforts.is_empty() { format!("effort \"{raw}\": {id} has no effort levels (only off)") } else { format!("effort \"{raw}\": {id} takes {} | off", efforts.join(" | ")) });
+        }
+        self.live.lock().unwrap().effort = (raw != "off").then(|| raw.clone());
+        let mut cfg = crate::config::load_config();
+        let mut map = cfg["efforts"].as_object().cloned().unwrap_or_default();
+        if raw == "off" {
+            map.remove(&id);
+        } else {
+            map.insert(id, json!(raw));
+        }
+        cfg["efforts"] = Value::Object(map);
+        let _ = crate::config::save_config(&cfg);
+        self.ok(cmd, json!({"effort": raw, "efforts": efforts}));
+    }
+}
+
+fn holder_pid(id: &str) -> Value {
+    crate::session_lock::session_holder(id).map(|h| json!({"pid": h["pid"]})).unwrap_or(Value::Null)
+}
+
+impl Serve {
+    fn fork(&self, cmd: &Value) {
+        if self.flow.lock().unwrap().in_flight {
+            return self.fail(cmd, "a turn is running — interrupt it first");
+        }
+        let list = self.turns();
+        let entry = if cmd["entryIndex"].is_null() { self.last_visible_entry() as i64 } else { cmd["entryIndex"].as_f64().unwrap_or(0.0) as i64 };
+        let n = self.st().entries().len() as i64;
+        let to = list.iter().find(|t| t.entry_index as i64 == entry).map(|t| t.end).unwrap_or_else(|| entry.min(n - 1).max(0) as usize);
+        let id = crate::session::uuid_v4();
+        let name = cmd["name"].as_str().filter(|s| !s.is_empty()).map(String::from);
+        match self.st().fork_to(&sessions_dir(), &id, to, name.as_deref()) {
+            Ok(_) => self.ok(cmd, json!({"sessionId": id, "name": cmd.get("name").cloned().unwrap_or(Value::Null)})),
+            Err(e) => self.fail(cmd, e.to_string()),
+        }
+    }
+
+    fn send(&self, cmd: &Value) {
+        let r = cmd["session"].as_str().map(crate::jsstr::trim).unwrap_or("").to_string();
+        let text = crate::jsstr::take16(crate::jsstr::trim(cmd["text"].as_str().unwrap_or("")), 4000);
+        if r.is_empty() || text.is_empty() {
+            return self.fail(cmd, "send: which session, and what? (/send <session> <message>)");
+        }
+        let me = self.st().id.clone();
+        match resolve_session_id(&r) {
+            Err(e) => self.fail(cmd, e),
+            Ok(other) if other == me => self.fail(cmd, "send: that is the current session"),
+            Ok(other) => match crate::collab::send_mail(&other, &me, &text, Some(cmd["run"] == json!(true)), Some(0)) {
+                Ok(()) => self.ok(cmd, json!({"to": other, "targetLive": holder_pid(&other)})),
+                Err(e) => self.fail(cmd, e.to_string()),
+            },
+        }
+    }
+
+    fn branch(&self, cmd: &Value) {
+        if self.flow.lock().unwrap().in_flight {
+            return self.fail(cmd, "a turn is running — interrupt it first");
+        }
+        let list = self.turns();
+        let k = if cmd["entryIndex"].is_null() { self.last_visible_turn(&list) } else { list.iter().position(|t| Some(t.entry_index as f64) == cmd["entryIndex"].as_f64()).map(|k| k as i64).unwrap_or(-1) };
+        if k < 0 || k as usize >= list.len() {
+            return self.fail(cmd, "branch: no such turn");
+        }
+        match self.rewind_to_turn(k as usize + 1) {
+            Err(e) => self.fail(cmd, e),
+            Ok(d) => {
+                let mut data = json!({"branch": true, "branchedAt": list[k as usize].entry_index});
+                for (key, v) in d.as_object().unwrap() {
+                    data[key] = v.clone();
+                }
+                self.ok(cmd, data)
+            }
+        }
+    }
+
+    fn hygiene(&self, cmd: &Value) {
+        let snoozed = self.config.lock().unwrap()["hygieneSnooze"] == json!(true);
+        self.ok(cmd, json!({"items": self.hygiene_items(), "days": jsnum(self.hygiene_days), "snoozed": snoozed}));
+    }
+
+    fn hygiene_snooze(&self, cmd: &Value) {
+        let mut cfg = crate::config::load_config();
+        cfg["hygieneSnooze"] = json!(true);
+        let _ = crate::config::save_config(&cfg);
+        self.config.lock().unwrap()["hygieneSnooze"] = json!(true);
+        self.ok(cmd, json!({"snoozed": true}));
+    }
+}
+
+fn cwd_choices() -> Vec<String> {
+    let cwds: Vec<String> = SessionStore::list(&sessions_dir(), false).iter().filter_map(|s| s["cwd"].as_str().map(String::from)).collect();
+    crate::misc::list_cwds(&cwds)
+}
+
+/// The same-directory guard: warn when another live serve holds this cwd.
+fn cwd_lock(out: &Out, sv_ui: &dyn Fn(&str, &str) -> String, cwd: &str, sid: &str) -> std::path::PathBuf {
+    let key = &sha1_hex(cwd.as_bytes())[..16];
+    let dir = crate::paths::tango_dir().join("locks");
+    let file = dir.join(format!("{key}.json"));
+    if let Some(prev) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+        let pid = prev["pid"].as_f64().unwrap_or(0.0);
+        if pid > 1.0 && pid as u32 != std::process::id() && crate::liveness::still_holds(pid as u32, prev["at"].as_str()) {
+            let sess = prev["sessionId"].as_str().filter(|s| !s.is_empty()).map(|s| format!(", session {}", short_id(s))).unwrap_or_default();
+            let p = pid as u64;
+            out.send(json!({"type": "notice", "text": sv_ui(
+                &format!("⚠ 另一个 tango 会话正在此目录运行（pid {p}{sess}）— 主工作区是单写者约定，回滚/快照可能互相冲突；建议在不同 worktree 里并行（/worktree、/bg）"),
+                &format!("⚠ Another tango session is running in this directory (pid {p}{sess}) — the main workspace is single-writer by convention; rewinds/snapshots could conflict. Run in separate worktrees (/worktree, /bg) instead."),
+            )}));
+        }
+    }
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&file, json!({"pid": std::process::id(), "sessionId": sid, "cwd": cwd, "at": crate::session::iso_of(std::time::SystemTime::now())}).to_string());
+    file
+}
+
+fn release_cwd_lock(file: &std::path::Path) {
+    let mine = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| v["pid"].as_u64() == Some(std::process::id() as u64)).unwrap_or(false);
+    if mine {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+/// MCP servers from config, bridged as tools: (tools, chars per server for hygiene).
+fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize>) {
+    let mut tools = Vec::new();
+    let mut chars: HashMap<String, usize> = HashMap::new();
+    let mut taken: Vec<String> = Vec::new();
+    for s in crate::mcp::connect_servers(&cfg["mcpServers"]) {
+        if s["connected"] != json!(true) {
+            continue;
+        }
+        let name = s["name"].as_str().unwrap_or("").to_string();
+        let server = crate::mcp::server(&name, cfg["mcpServers"][&name].clone());
+        for t in server.list_tools().unwrap_or_default() {
+            let desc = t["description"].as_str().unwrap_or("").to_string();
+            let schema = if t["inputSchema"].is_null() { json!({}) } else { t["inputSchema"].clone() };
+            *chars.entry(name.clone()).or_default() += crate::jsstr::len16(&desc) + crate::jsstr::len16(&schema.to_string());
+            let remote = t["name"].as_str().unwrap_or("").to_string();
+            let bridged = crate::mcp::bridge_name(&name, &remote, &mut taken);
+            tools.push(crate::host::McpTool { schema: json!({"name": bridged, "description": desc, "input": t["inputSchema"]}), server: server.clone(), remote_name: remote });
+        }
+    }
+    (tools, chars)
+}
+
+/// Jobs for the worker thread (the serial queue).
+enum Job {
+    Cmd(Value, u64, bool),
+    /// close: SessionEnd hooks, then (for `shutdown`) answer and exit
+    End(String, Option<Value>),
+}
+
+pub fn run(mut args: Args) -> i32 {
+    let out = Out(Arc::new(Mutex::new(())));
+    if args.resume.is_none() {
+        args.resume = std::env::var("TANGO_RESUME").ok().filter(|s| !s.is_empty());
+    }
+    if args.model.is_none() {
+        args.model = std::env::var("TANGO_MODEL").ok().filter(|s| !s.is_empty());
+    }
+    let mut mode = if args.readonly { "readonly".to_string() } else { "ask".to_string() };
+    if let Ok(m) = std::env::var("TANGO_MODE") {
+        if !args.readonly && ["confirm", "ask", "auto", "readonly"].contains(&m.as_str()) {
+            mode = m;
+        }
+    }
+    let opened = match open_session(&args) {
+        Ok(o) => o,
+        Err(e) => {
+            out.send(json!({"type": "error", "fatal": true, "message": e}));
+            return 1;
+        }
+    };
+    let Opened { store, cwd, moved_from, config, sources, project, model, effort } = opened;
+    let sid = store.id.clone();
+    let resumed_at_open = store.message_count() > 0;
+    let _ = resumed_at_open;
+    let store = Arc::new(Mutex::new(store));
+    let mut perm = PermState::new(&mode);
+    perm.rules = config["permissions"]["allow"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    perm.extra_dirs = config["extraDirs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let perm = Arc::new(Mutex::new(perm));
+    let compact_at = match &config["autocompact"] {
+        Value::String(s) if s == "off" => 0.0,
+        Value::Number(n) => n.as_f64().unwrap_or(0.75),
+        _ => 0.75,
+    };
+    let live = Arc::new(Mutex::new(Live { model: model.clone(), cwd: cwd.clone(), effort, system_suffix: None, compact_at, total_cost_usd: 0.0 }));
+    let inbox: Shared<Inbox> = Default::default();
+    let abort = Arc::new(AtomicBool::new(false));
+    let lang = config["language"].as_str().unwrap_or("auto").to_string();
+    let ui0 = {
+        let l = lang.clone();
+        move |zh: &str, en: &str| -> String {
+            let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default());
+            let s = match over { Some(o) if o != "auto" => o.to_string(), _ => l.clone() };
+            if interface_language(&s) == "zh" { zh.to_string() } else { en.to_string() }
+        }
+    };
+    let lock_file = cwd_lock(&out, &ui0, &cwd, &sid);
+    let _ = crate::session_lock::hold_session_lock(&sid, &cwd);
+    std::thread::spawn(crate::session_lock::clean_stale_locks);
+    let (mcp_tools, mcp_chars) = connect_mcp(&config);
+    let mcp = Arc::new(Mutex::new(mcp_tools));
+    let hygiene_skills = crate::context::discover_skills(&cwd, true);
+    let hygiene_disabled: Vec<String> = config["disabledSkills"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let hygiene_days = config["hygieneDays"].as_f64().unwrap_or(14.0);
+    let _ = crate::hygiene::mark_seen("skills", &hygiene_skills.iter().map(|k| k.name.clone()).collect::<Vec<_>>());
+    let _ = crate::hygiene::mark_seen("mcp", &config["mcpServers"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default());
+    let priced = crate::config::load_models();
+    let cost0: f64 = store.lock().unwrap().all_messages().iter().filter(|m| m["role"] == "assistant" && m["usage"].is_object()).map(|m| {
+        let spec = priced.iter().find(|p| p["id"] == m["model"]).cloned().unwrap_or_else(|| model.clone());
+        crate::cost::cost_usd(&spec, &m["usage"])
+    }).sum();
+    let sv = Arc::new(Serve {
+        out: out.clone(), store: store.clone(), live: live.clone(), perm: perm.clone(), inbox: inbox.clone(), abort: abort.clone(),
+        flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
+        req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
+        sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
+        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced,
+    });
+    run_serve(sv, args, config, mcp, moved_from, lock_file)
+}
+
+impl Serve {
+    fn hello(&self, tools: &[Value], cfg: &Value) {
+        let base = crate::paths::tango_dir().join("snapshots");
+        let me = self.st().id.clone();
+        let now = now_ms() as f64;
+        let stale: Vec<_> = crate::git_snapshot::snapshot_inventory(&base).into_iter().filter(|s| s.id != me && now - s.mtime_ms as f64 >= crate::git_snapshot::STALE_SESSION_MS as f64).collect();
+        let bytes: u64 = stale.iter().map(|s| s.bytes).sum();
+        let (model, effort, compact_at, cwd) = {
+            let l = self.live.lock().unwrap();
+            (l.model.clone(), l.effort.clone(), l.compact_at, l.cwd.clone())
+        };
+        let st = self.st();
+        let meta = st.meta().unwrap_or(json!({}));
+        let last_in = st.all_messages().iter().filter(|m| m["role"] == "assistant").last().and_then(|m| m["usage"]["input"].as_u64()).unwrap_or(0);
+        let holds = st.holds_content();
+        drop(st);
+        let ctx_tokens = if last_in > 0 { last_in } else { self.token_estimate() };
+        let mode = self.perm.lock().unwrap().mode.clone();
+        let mut f = json!({
+            "type": "hello", "protocol": PROTOCOL, "version": VERSION, "sessionId": me, "holdsContent": holds,
+            "staleSnapshots": {"sessions": stale.len(), "bytes": bytes, "days": crate::git_snapshot::STALE_SESSION_MS / 86_400_000},
+            "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "cwd": cwd,
+            "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
+            "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
+            "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
+        });
+        let o = f.as_object_mut().unwrap();
+        let opt = |k: &str| cfg.get(k).filter(|v| !v.is_null()).cloned();
+        if let Some(v) = opt("theme") { o.insert("theme".into(), v); }
+        o.insert("language".into(), opt("language").unwrap_or(json!("auto")));
+        o.insert("mouse".into(), opt("mouse").unwrap_or(json!(true)));
+        o.insert("bubble".into(), opt("bubble").unwrap_or(json!(true)));
+        o.insert("bubbleFill".into(), opt("bubbleFill").unwrap_or(json!(false)));
+        o.insert("animations".into(), opt("animations").unwrap_or(json!(true)));
+        o.insert("ascii".into(), opt("ascii").unwrap_or(json!(false)));
+        o.insert("clipboard".into(), opt("clipboard").unwrap_or(json!("auto")));
+        for k in ["editor", "keys", "nvimViewer"] {
+            if let Some(v) = opt(k) { o.insert(k.into(), v); }
+        }
+        o.insert("autocompact".into(), jsnum(compact_at));
+        if let Some(v) = opt("statusline") { o.insert("statusline".into(), v); }
+        o.insert("tools".into(), Value::Array(tools.iter().map(|t| json!({"name": t["name"], "description": t["description"]})).collect()));
+        self.out.send(f);
+    }
+}
+
+impl Serve {
+    /// The serve's own listeners on the agent bus: frames, stats, hygiene marks.
+    fn frames_listener(self: &Arc<Self>) -> crate::host::Listener {
+        let sv = self.clone();
+        Box::new(move |name: &str, p: &mut Value| match name {
+            "message" => sv.out.send(json!({"type": "message", "message": p["message"]})),
+            "turn_end" => {
+                let input = p["usage"]["input"].as_u64().unwrap_or(0);
+                let total = {
+                    let mut s = sv.stats.lock().unwrap();
+                    s.cost += p["costUsd"].as_f64().unwrap_or(0.0);
+                    s.input += input;
+                    s.output += p["usage"]["output"].as_u64().unwrap_or(0);
+                    s.cache_read += p["usage"]["cacheRead"].as_u64().unwrap_or(0);
+                    s.cost
+                };
+                let mut f = json!({"type": "turn_end"});
+                for (k, v) in p.as_object().unwrap() {
+                    f[k] = if k == "costUsd" { jsnum(v.as_f64().unwrap_or(0.0)) } else { v.clone() };
+                }
+                f["totalCostUsd"] = jsnum(total);
+                f["contextTokens"] = json!(if input > 0 { input } else { sv.token_estimate() });
+                f["contextWindow"] = sv.window();
+                sv.out.send(f);
+            }
+            "after_tool" => {
+                let call = &p["call"];
+                let name = call["name"].as_str().unwrap_or("");
+                if let Some(rest) = name.strip_prefix("mcp_") {
+                    if let Some(server) = rest.split('_').next().filter(|s| !s.is_empty()) {
+                        let _ = crate::hygiene::mark_used("mcp", server);
+                    }
+                } else {
+                    let path = call["input"]["path"].as_str().or(call["input"]["file_path"].as_str()).unwrap_or("");
+                    if let Some(k) = sv.hygiene_skills.iter().find(|k| !path.is_empty() && path.starts_with(&k.path[..k.path.rfind('/').unwrap_or(0)])) {
+                        let _ = crate::hygiene::mark_used("skills", &k.name);
+                    }
+                }
+                sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
+            }
+            "error" => sv.out.send(json!({"type": "error", "message": p["error"]})),
+            "retry" => {
+                let text = crate::modelutil::retry_text(p["attempt"].as_u64().unwrap_or(0), p["max"].as_u64().unwrap_or(0), p["reason"].as_str().unwrap_or(""), p["delayMs"].as_f64().unwrap_or(0.0));
+                let mut f = json!({"type": "retry"});
+                for (k, v) in p.as_object().unwrap() {
+                    f[k] = v.clone();
+                }
+                f["text"] = json!(text);
+                sv.out.send(f);
+            }
+            _ => {}
+        })
+    }
+
+    /// The gate's ask: a permission_request frame, answered by a `permission` command.
+    fn ask_fn(self: &Arc<Self>) -> crate::host::AskFn {
+        let sv = self.clone();
+        Arc::new(move |call: &Value, reason: &str| {
+            let request = sv.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let (tx, rx) = mpsc::channel();
+            sv.pending.lock().unwrap().insert(request, tx);
+            let brief = call["input"]["command"].as_str().map(crate::bash_brief::brief_command).unwrap_or_default();
+            sv.out.send(json!({"type": "permission_request", "request": request, "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "reason": reason, "brief": brief, "rules": crate::permissions::suggest_rules(call)}));
+            rx.recv().unwrap_or(false)
+        })
+    }
+
+    fn deny_pending(&self) {
+        for (_, tx) in self.pending.lock().unwrap().drain() {
+            let _ = tx.send(false);
+        }
+    }
+}
+
+impl Serve {
+    fn prompt(&self, agent: &mut A, cmd: &Value) {
+        let text = cmd["text"].as_str().unwrap_or("").to_string();
+        let paths: Vec<String> = cmd["images"].as_array().map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default();
+        if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
+            return self.fail(cmd, "prompt: empty text");
+        }
+        self.merge_inbox();
+        self.receive_mail();
+        self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
+        let cwd = self.cwd();
+        let auto = cmd["auto"] == json!(true);
+        if !std::path::Path::new(&cwd).exists() {
+            self.out.send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
+            return self.fail(cmd, crate::agent::cwd_missing_message(&cwd));
+        }
+        let images = if paths.is_empty() {
+            vec![]
+        } else {
+            match crate::misc::load_images(&paths, &cwd) {
+                Ok(i) => i,
+                Err(e) => return self.fail(cmd, e),
+            }
+        };
+        if !images.is_empty() && self.model()["vision"] != json!(true) {
+            let id = self.model()["id"].as_str().unwrap_or("").to_string();
+            self.notice(self.ui(&format!("▣ 当前模型 {id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型"), &format!("▣ The current model {id} is not marked vision-capable; images are still sent with the message. If the API errors, switch to a vision model with /model.")));
+        }
+        let display = cmd["display"].as_str().map(crate::jsstr::trim).filter(|d| !d.is_empty()).map(String::from);
+        let out = self.out.clone();
+        let r = agent.prompt(&text, images, display.as_deref(), &mut |ev: &Value| {
+            if ev["type"] != "done" {
+                out.send(json!({"type": "stream", "event": ev}));
+            }
+        });
+        if !auto {
+            match r {
+                Ok(msg) => {
+                    let stop = msg["stopReason"].as_str().unwrap_or("stop").to_string();
+                    let mut d = json!({"stopReason": stop});
+                    if stop == "content_filter" {
+                        d["blocked"] = json!(true);
+                        d["text"] = json!(text);
+                    }
+                    self.ok(cmd, d);
+                }
+                Err(crate::agent::ModelError::Blocked { spec_id, detail }) => self.reply(cmd, false, Some(json!({"blocked": true, "text": text})), Some(format!("{spec_id} 的内容审查拒绝了这条提问（{detail}）。\n原文已移出后续上下文（会话文件仍保留，/find 可找回）；原句已放回输入框，改写后重发，或 /model 换一个模型。"))),
+                Err(e) => self.fail(cmd, e.message()),
+            }
+        }
+        let mut f = self.flow.lock().unwrap();
+        if f.queued.is_empty() {
+            f.running_text = None;
+            f.in_flight = false;
+        } else {
+            let (t, _) = f.queued.remove(0);
+            f.running_text = Some(t);
+        }
+    }
+
+    fn compact(&self, agent: &mut A, cmd: &Value) {
+        match agent.compact("manual") {
+            Ok(c) => self.ok(cmd, json!({"compacted": c, "contextMessages": self.st().message_count(), "contextTokens": self.token_estimate(), "contextWindow": self.window()})),
+            Err(e) => self.fail(cmd, e.message()),
+        }
+    }
+}
+
+impl Serve {
+    fn handoff(&self, agent: &mut A, cmd: &Value) {
+        let what = if cmd["cmd"] == "takeover" { "takeover" } else { "handoff" };
+        let full = what == "handoff" && cmd["full"] == json!(true);
+        if self.flow.lock().unwrap().in_flight && !full {
+            return self.fail(cmd, "a turn is running — interrupt it first");
+        }
+        let r = cmd["session"].as_str().map(crate::jsstr::trim).unwrap_or("").to_string();
+        if r.is_empty() {
+            return self.fail(cmd, format!("{what}: which session? (id or prefix)"));
+        }
+        if !full {
+            self.flow.lock().unwrap().running_text = Some(format!("/{what}"));
+        }
+        let res = self.handoff_inner(agent, cmd, what, full, &r);
+        if !full {
+            self.flow.lock().unwrap().running_text = None;
+        }
+        match res {
+            Ok(d) => self.ok(cmd, d),
+            Err(e) => self.fail(cmd, e),
+        }
+    }
+
+    fn handoff_inner(&self, agent: &mut A, cmd: &Value, what: &str, full: bool, r: &str) -> Result<Value, String> {
+        let other = resolve_session_id(r)?;
+        let me = self.st().id.clone();
+        if other == me {
+            return Err(format!("{what}: that is the current session"));
+        }
+        let note = cmd["note"].as_str().filter(|n| !n.is_empty()).map(String::from);
+        let wake = Some(cmd["run"] == json!(true));
+        if full {
+            let msgs: Vec<crate::types::Message> = self.st().messages().into_iter().filter_map(|m| serde_json::from_value(m).ok()).collect();
+            let body = crate::collab::full_transcript(&msgs, crate::collab::FULL_COPY_TOKENS);
+            if body.is_empty() {
+                return Err("handoff: nothing to copy yet".into());
+            }
+            let t = match &note { Some(n) => format!("Note from the sender: {n}\n\n{body}"), None => body };
+            let q = crate::collab::queue_handoff(&other, &me, &t, Some("copy"), wake, Some(0)).map_err(|e| e.to_string())?;
+            return Ok(json!({"target": other, "full": true, "chars": crate::jsstr::len16(&t), "queueId": q, "targetLive": holder_pid(&other)}));
+        }
+        if what == "handoff" {
+            let msgs = self.st().messages();
+            let brief = agent.handoff_brief(&msgs, note.as_deref()).map_err(|e| e.message())?;
+            if brief.is_empty() {
+                return Err("handoff: nothing to hand over yet".into());
+            }
+            let q = crate::collab::queue_handoff(&other, &me, &brief, None, wake, Some(0)).map_err(|e| e.to_string())?;
+            return Ok(json!({"target": other, "brief": brief, "queueId": q, "targetLive": holder_pid(&other)}));
+        }
+        let source = SessionStore::open(&sessions_dir(), &other).map_err(|e| e.to_string())?;
+        let brief = agent.handoff_brief(&source.messages(), note.as_deref()).map_err(|e| e.message())?;
+        if brief.is_empty() {
+            return Err("takeover: that session has nothing to take over".into());
+        }
+        let _ = self.st().add_handoff(&other, &brief, "takeover", None, None);
+        Ok(json!({"from": other, "brief": brief, "sourceLive": holder_pid(&other)}))
+    }
+}
+
+impl Serve {
+    /// The serial lane: prompts and what asks the model about the context.
+    fn handle_queued(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
+        match cmd["cmd"].as_str().unwrap_or("") {
+            "prompt" => self.prompt(agent, cmd),
+            "compact" => self.compact(agent, cmd),
+            "handoff" | "share" | "takeover" => self.handoff(agent, cmd),
+            other => self.handle_immediate(cmd, other),
+        }
+    }
+
+    /// The immediate lane: state reads and writes that never touch the running context.
+    fn handle_immediate(self: &Arc<Self>, cmd: &Value, name: &str) {
+        match name {
+            "status" => self.status(cmd),
+            "models" => self.models(cmd),
+            "sessions" => self.sessions(cmd),
+            "history" => self.history(cmd),
+            "set_effort" => self.set_effort(cmd),
+            "send" => self.send(cmd),
+            "fork" => self.fork(cmd),
+            "branch" => self.branch(cmd),
+            "hygiene" => self.hygiene(cmd),
+            "hygiene_snooze" => self.hygiene_snooze(cmd),
+            "rewind" | "undo" | "redo" | "timeline" => self.time_travel(cmd),
+            "set_mode" => {
+                let m = cmd["mode"].as_str().unwrap_or("");
+                if !["confirm", "ask", "auto", "readonly"].contains(&m) {
+                    return self.fail(cmd, format!("bad mode \"{}\" (confirm|ask|auto|readonly)", js_num_str(&cmd["mode"]).replace("NaN", "undefined")));
+                }
+                self.perm.lock().unwrap().mode = m.to_string();
+                self.ok(cmd, json!({"mode": m}));
+            }
+            "pwd" => self.ok(cmd, json!({"cwd": self.cwd()})),
+            other => self.fail(cmd, format!("unknown command \"{other}\"")),
+        }
+    }
+}
+
+const IMMEDIATE: &[&str] = &[
+    "set_mode", "set_plan", "set_effort", "status", "timeline", "context", "queue", "goal", "loop",
+    "models", "set_model", "agents_show", "agents_set",
+    "set_language", "set_theme", "set_mouse", "set_bubble", "set_animations", "set_ascii", "set_clipboard",
+    "set_statusline", "set_autocompact", "set_nvim_viewer", "set_snapshot_ask", "autorun", "set_bubble_fill",
+    "hygiene", "hygiene_set", "hygiene_close_all", "hygiene_snooze",
+    "config_show", "trust_status", "set_trust", "permissions_list", "permissions_add", "permissions_remove", "import",
+    "cd", "pwd", "cwds", "add_dir",
+    "bg", "subtask", "tasks", "stop_task",
+    "worktree_create", "worktree_list", "worktree_merge", "worktree_remove",
+    "sessions", "session_preview", "session_resolve", "session_rename", "find", "transcript", "export", "rename",
+    "handoff_list", "handoff_cancel", "send", "diff", "snapshot", "history", "version",
+    "usage", "stats", "insights", "doctor", "debug_zip", "init", "memory", "remember", "skills",
+    "preset_save", "preset_list", "preset_get", "mcp_list", "mcp_add", "plugins_list",
+    "git_state", "git_commit", "git_push", "shell",
+];
+
+fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::host::McpTool>>, moved_from: Option<String>, lock_file: std::path::PathBuf) -> i32 {
+    let project_dir = sv.project.as_ref().and_then(|p| p["root"].as_str().map(String::from));
+    sv.perm.lock().unwrap().ask = Some(sv.ask_fn());
+    let sub = {
+        let svc = sv.clone();
+        Arc::new(crate::host::SubCtx {
+            cfg: config.clone(), perm: sv.perm.clone(), live: sv.live.clone(), store: sv.store.clone(), inbox: sv.inbox.clone(), mcp: mcp.clone(),
+            project_dir: project_dir.clone(), seq: Default::default(), running: Default::default(),
+            emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
+        })
+    };
+    let tools = crate::host::Toolset { mcp: mcp.clone(), sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(), task: Some(crate::host::task_runner(sub)), readonly: false };
+    let mut bus = HostBus::new(&config, sv.perm.clone(), sv.live.clone(), sv.inbox.clone(), sv.store.clone(), project_dir, None);
+    bus.listeners.push(sv.frames_listener());
+    {
+        let svd = sv.clone();
+        bus.on_diagnostics = Some(Arc::new(move |d: Value| {
+            let mut f = json!({"type": "diagnostics"});
+            for (k, v) in d.as_object().unwrap() {
+                f[k] = v.clone();
+            }
+            svd.out.send(f);
+        }));
+    }
+    let model = sv.model();
+    let cwd = sv.cwd();
+    let mut agent: A = Agent::new(sv.store.clone(), HttpModel, tools, bus, LiveContext, model, &cwd);
+    agent.live = sv.live.clone();
+    agent.inbox = sv.inbox.clone();
+    agent.abort = sv.abort.clone();
+    let max_turns = args.max_tool_rounds.map(|n| n as f64).or(config["maxTurns"].as_f64());
+    if let Some(n) = max_turns.filter(|n| *n >= 1.0 && *n <= 500.0) {
+        agent.max_turns = n.floor() as u32;
+    }
+    if let Some(r) = config["retries"].as_f64() {
+        agent.retries = Some(r.floor().clamp(0.0, 10.0));
+    }
+    let schemas = crate::agent::ToolExec::schemas(&agent.tools);
+    sv.startup(&schemas, &config, moved_from);
+    sv.clone().background_refresh();
+    sv.clone().idle_poll();
+    let (tx, rx) = mpsc::channel::<Job>();
+    let svw = sv.clone();
+    let svc = sv.clone();
+    let cleanup = move || {
+        crate::session_lock::release_session_lock(&svc.st().id);
+        release_cwd_lock(&lock_file);
+        for t in mcp.lock().unwrap().iter() {
+            t.server.stop();
+        }
+    };
+    let worker = std::thread::spawn(move || {
+        for job in rx {
+            match job {
+                Job::Cmd(cmd, gen, was_queued) => {
+                    if was_queued && gen != svw.flow.lock().unwrap().gen {
+                        if !cmd["id"].is_null() {
+                            svw.out.send(json!({"type": "result", "id": cmd["id"], "ok": false, "error": "interrupted (dropped from queue)"}));
+                        }
+                        continue;
+                    }
+                    svw.handle_queued(&mut agent, &cmd);
+                }
+                Job::End(reason, id) => {
+                    agent.end(&reason);
+                    cleanup();
+                    if let Some(id) = id {
+                        svw.out.send(json!({"type": "result", "id": id, "ok": true, "data": {}}));
+                    }
+                    std::process::exit(0);
+                }
+            }
+        }
+    });
+    sv.read_loop(&tx);
+    let _ = tx.send(Job::End("eof".into(), None));
+    let _ = worker.join();
+    0
+}
+
+impl Serve {
+    fn startup(&self, schemas: &[Value], cfg: &Value, moved_from: Option<String>) {
+        self.merge_inbox();
+        self.receive_mail();
+        self.hello(schemas, cfg);
+        let idle: Vec<Value> = self.hygiene_items().into_iter().filter(|i| i["stale"] == json!(true)).collect();
+        if !idle.is_empty() && cfg["hygieneSnooze"] != json!(true) {
+            let tok: u64 = idle.iter().map(|i| i["tokens"].as_u64().unwrap_or(0)).sum();
+            let (n, d) = (idle.len(), jsnum(self.hygiene_days));
+            self.notice(self.ui(&format!("🧹 {n} 项技能/MCP 已 ≥{d} 天未使用，约 {tok} token 随每次请求携带 · /hygiene 查看或一键关闭"), &format!("🧹 {n} skill(s)/MCP unused for ≥{d} days, ~{tok} tokens riding every request · /hygiene to review or close them")));
+        }
+        let rescued = std::env::var("TANGO_LAUNCH_NOTICE").ok().filter(|s| !s.is_empty());
+        std::env::remove_var("TANGO_LAUNCH_NOTICE");
+        let cwd = self.cwd();
+        if rescued.is_some() || moved_from.is_some() {
+            let mut what: Vec<String> = Vec::new();
+            what.extend(rescued.clone());
+            if let Some(m) = &moved_from {
+                what.push(self.ui(&format!("会话目录 {m} 已不存在"), &format!("the session directory {m} no longer exists")));
+            }
+            let what = what.join(&self.ui("；", "; "));
+            let here = std::fs::canonicalize(&cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let pcwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            let tail = if moved_from.is_some() || here == pcwd { self.ui(&format!("— 本次改用 {cwd}；/cd <目录> 可切换"), &format!("— using {cwd} this run; switch with /cd <dir>")) } else { self.ui(&format!("— 会话仍在 {cwd} 里运行，不受影响"), &format!("— the session still runs in {cwd}, unaffected")) };
+            self.notice(format!("⚠ {} {tail}", what.strip_prefix("⚠ ").unwrap_or(&what)));
+        }
+        if std::path::Path::new(&cwd).exists() {
+            crate::misc::remember_cwd(&cwd);
+        } else {
+            self.out.send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
+        }
+        for s in &self.sources {
+            if let Some(e) = s["error"].as_str() {
+                let p = s["path"].as_str().unwrap_or("");
+                self.notice(self.ui(&format!("⚠ 配置文件已跳过：{p}（{e}）"), &format!("⚠ Config file skipped: {p} ({e})")));
+            }
+        }
+        if let Some(p) = &self.project {
+            if p["needsTrust"] == json!(true) {
+                let files: Vec<Value> = self.sources.iter().filter(|x| x["scope"] != "global" && x["ignored"].as_array().map(|a| a.iter().any(|i| i["why"] == "untrusted")).unwrap_or(false)).map(|x| x["path"].clone()).collect();
+                self.out.send(json!({"type": "trust_request", "root": p["localRoot"], "keys": p["gated"], "files": files}));
+            }
+        }
+    }
+}
+
+impl Serve {
+    fn background_refresh(self: Arc<Self>) {
+        std::thread::spawn(move || {
+            let r = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &crate::config::load_config());
+            crate::remote_presets::check_gateway_models(&crate::config::load_models(), now_ms() as f64);
+            let d = &r["diff"];
+            let list = |k: &str| d[k].as_array().cloned().unwrap_or_default();
+            if r["outcome"] == "updated" && (!list("added").is_empty() || !list("changed").is_empty() || !list("removed").is_empty()) {
+                let mut names: Vec<String> = list("added").iter().chain(list("changed").iter()).map(|v| v.as_str().unwrap_or("").to_string()).collect();
+                names.extend(list("removed").iter().map(|v| format!("−{}", v.as_str().unwrap_or(""))));
+                let names = names.into_iter().take(8).collect::<Vec<_>>().join(" · ");
+                let sum = d["summary"].as_str().unwrap_or("");
+                self.notice(self.ui(&format!("⇣ 预设已更新 {sum}：{names}"), &format!("⇣ Presets updated {sum}: {names}")));
+            }
+        });
+    }
+
+    /// The 2s idle poll: /send mail and queued briefs land while no turn runs.
+    fn idle_poll(self: Arc<Self>) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            if !self.flow.lock().unwrap().in_flight {
+                self.receive_mail();
+                self.merge_inbox();
+            }
+        });
+    }
+
+    fn on_task_event(&self, name: &str, p: Value) {
+        match name {
+            "task_progress" => {
+                let mut f = json!({"type": "task_progress"});
+                for (k, v) in p.as_object().unwrap() {
+                    f[k] = v.clone();
+                }
+                self.out.send(f);
+            }
+            "task_done" => {
+                self.stats.lock().unwrap().cost += p["costUsd"].as_f64().unwrap_or(0.0);
+                if p["background"] != json!(true) {
+                    return;
+                }
+                let busy = self.inbox.lock().unwrap().is_busy();
+                let tail = if busy { self.ui("报告已交给模型", "report handed to the model") } else { self.ui("报告已写入会话，下一条消息时模型会读到", "report written to the session; the model reads it with the next message") };
+                let (a, id, desc, ok, sid) = (p["agent"].as_str().unwrap_or(""), p["id"].as_str().unwrap_or(""), p["description"].as_str().unwrap_or(""), p["ok"] == json!(true), short_id(p["sessionId"].as_str().unwrap_or("")));
+                self.notice(self.ui(
+                    &format!("⑂ 后台 {a} {id}「{desc}」{} · {tail} · /resume {sid} 看全程", if ok { "完成" } else { "失败" }),
+                    &format!("⑂ background {a} {id} \"{desc}\" {} · {tail} · /resume {sid} for the full run", if ok { "done" } else { "failed" }),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Serve {
+    /// stdin → the two lanes, until EOF.
+    fn read_loop(self: &Arc<Self>, tx: &mpsc::Sender<Job>) {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            let Ok(line) = line else { break };
+            let line = crate::jsstr::trim(&line).to_string();
+            if line.is_empty() {
+                continue;
+            }
+            let cmd: Value = match serde_json::from_str::<Value>(&line) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    self.out.send(json!({"type": "error", "message": format!("not JSON: {}", crate::jsstr::take16(&line, 120))}));
+                    continue;
+                }
+            };
+            self.dispatch(cmd, tx);
+        }
+    }
+
+    fn interrupt(&self) {
+        self.deny_pending();
+        {
+            let mut f = self.flow.lock().unwrap();
+            f.queued.clear();
+            f.gen += 1;
+        }
+        self.goal.lock().unwrap().text = None;
+        self.abort.store(true, Ordering::SeqCst);
+    }
+
+    fn dispatch(self: &Arc<Self>, cmd: Value, tx: &mpsc::Sender<Job>) {
+        let name = cmd["cmd"].as_str().unwrap_or("").to_string();
+        match name.as_str() {
+            "supplement" => {
+                let text = cmd["text"].as_str().unwrap_or("").to_string();
+                let paths: Vec<String> = cmd["images"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+                if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
+                    return self.out.send(json!({"type": "error", "message": "supplement: empty text"}));
+                }
+                if !self.flow.lock().unwrap().in_flight {
+                    return self.out.send(json!({"type": "error", "message": "当前没有进行中的回合 — 直接发新提问即可"}));
+                }
+                let images = if paths.is_empty() { Ok(vec![]) } else { crate::misc::load_images(&paths, &self.cwd()) };
+                match images {
+                    Ok(i) => crate::agent::supplement(&self.inbox, &text, i),
+                    Err(e) => self.out.send(json!({"type": "error", "message": e})),
+                }
+            }
+            "shutdown" => {
+                self.interrupt();
+                let reason = cmd["reason"].as_str().unwrap_or("exit").to_string();
+                let id = cmd.get("id").filter(|v| !v.is_null()).cloned();
+                let _ = tx.send(Job::End(reason, id));
+            }
+            "interrupt" => self.interrupt(),
+            "permission" => {
+                let req = cmd["request"].as_f64().map(|n| n as u64).or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
+                if let Some(tx) = req.and_then(|r| self.pending.lock().unwrap().remove(&r)) {
+                    let allow = match &cmd["allow"] { Value::Bool(b) => *b, Value::Null => false, Value::Number(n) => n.as_f64() != Some(0.0), Value::String(s) => !s.is_empty(), _ => true };
+                    let _ = tx.send(allow);
+                }
+            }
+            n if IMMEDIATE.contains(&n) || ["rewind", "undo", "redo", "fork", "branch", "tree", "find", "export", "transcript", "rename"].contains(&n) => {
+                self.handle_immediate(&cmd, n);
+            }
+            _ => {
+                let mut was_queued = false;
+                if name == "prompt" {
+                    let text = cmd["text"].as_str().unwrap_or("").to_string();
+                    let has = !crate::jsstr::trim(&text).is_empty() || cmd["images"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                    let mut f = self.flow.lock().unwrap();
+                    if f.in_flight && has {
+                        f.queued.push((text, now_ms()));
+                        was_queued = true;
+                    } else if has {
+                        f.in_flight = true;
+                        f.running_text = Some(text);
+                    }
+                }
+                let gen = self.flow.lock().unwrap().gen;
+                let _ = tx.send(Job::Cmd(cmd, gen, was_queued));
+            }
+        }
+    }
+}

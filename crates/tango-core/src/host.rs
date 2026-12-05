@@ -697,3 +697,180 @@ impl HostBus {
         }
     }
 }
+
+// ---------- sub-agents ----------
+
+fn call_gist(input: &Value) -> String {
+    let v = ["command", "path", "pattern", "query", "url"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+    crate::jsstr::take16(&crate::jsstr::collapse_ws(v), 120)
+}
+
+/// What an interrupted sub-agent had already: last words + newest tool results, capped.
+pub fn partial_report(messages: &[Value], cap: usize) -> String {
+    let (mut texts, mut results): (Vec<String>, Vec<String>) = (vec![], vec![]);
+    let mut names: BTreeMap<String, String> = BTreeMap::new();
+    for m in messages {
+        for b in m["content"].as_array().unwrap_or(&vec![]) {
+            match b["type"].as_str().unwrap_or("") {
+                "tool_call" => {
+                    names.insert(b["id"].as_str().unwrap_or("").into(), crate::jsstr::trim(&format!("{} {}", b["name"].as_str().unwrap_or(""), call_gist(&b["input"]))).to_string());
+                }
+                "text" if m["role"] == "assistant" => {
+                    let t = crate::jsstr::trim(b["text"].as_str().unwrap_or(""));
+                    if !t.is_empty() {
+                        texts.push(t.to_string());
+                    }
+                }
+                "tool_result" => {
+                    let body: Vec<&str> = b["content"].as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("") } else { "" }).collect()).unwrap_or_default();
+                    let body = crate::jsstr::trim(&body.join("\n")).to_string();
+                    if !body.is_empty() && body != "aborted" {
+                        let n = names.get(b["toolCallId"].as_str().unwrap_or("")).cloned().unwrap_or_else(|| "tool".into());
+                        results.push(format!("[{n}]\n{body}"));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = texts.last() {
+        parts.push(format!("last note: {t}"));
+    }
+    let mut room = cap as i64 - crate::jsstr::len16(&parts.join("\n\n")) as i64;
+    for r in results.iter().rev() {
+        if room <= 200 {
+            break;
+        }
+        let n = crate::jsstr::len16(r) as i64;
+        let piece = if n > room { format!("{}\n…(truncated)", crate::jsstr::take16(r, (room - 20) as usize)) } else { r.clone() };
+        room -= crate::jsstr::len16(&piece) as i64 + 2;
+        parts.push(piece);
+    }
+    parts.join("\n\n")
+}
+
+pub fn sub_agent_prompt(def: &crate::task::SubAgentDef) -> String {
+    let mut s = format!("\n\n# Sub-agent\nYou are the `{}` sub-agent. Another agent delegated ONE task to you; you do not see its conversation, only the task below. You cannot delegate further (there is no task tool). Work on your own: never ask the user anything (no ?choice, no ?suggest). End with a self-contained report for that agent: what you found or did, exact paths and line numbers, commands and their results, and anything you could not verify. ", def.name);
+    if def.readonly {
+        s.push_str("You are read-only: you can read, search and browse, but not edit files or run commands (no bash). If the task asks for a command, do the closest thing with your tools and say so in the report. ");
+    }
+    if let Some(i) = &def.instruction {
+        s.push_str(&format!("\n\n{i}"));
+    }
+    s
+}
+
+/// What a sub-agent shares with its parent: permission state, cwd/model, tools, the frame sink.
+pub struct SubCtx {
+    pub cfg: Value,
+    pub perm: Shared<PermState>,
+    pub live: Shared<crate::agent::Live>,
+    pub store: Shared<SessionStore>,
+    pub inbox: Shared<Inbox>,
+    pub mcp: Shared<Vec<McpTool>>,
+    pub project_dir: Option<String>,
+    /// task_progress / task_done payloads (the serve turns them into frames)
+    pub emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
+    pub seq: std::sync::atomic::AtomicU64,
+    pub running: std::sync::atomic::AtomicUsize,
+}
+
+pub const MAX_BG_TASKS: usize = 4;
+
+fn run_sub(ctx: &Arc<SubCtx>, def: &crate::task::SubAgentDef, input: &Value, abort: Arc<AtomicBool>, id: &str, background: bool) -> (String, bool, String, Value) {
+    let (pcwd, pmodel, psuffix) = {
+        let l = ctx.live.lock().unwrap();
+        (l.cwd.clone(), l.model.clone(), l.system_suffix.clone())
+    };
+    let models = crate::config::load_models();
+    let roles = crate::project_config::resolve_config(&pcwd).0["roles"].clone();
+    let wanted = def.model.clone().or_else(|| roles["subagent"].as_str().map(String::from));
+    let model = wanted.and_then(|w| models.iter().find(|m| m["id"].as_str() == Some(&w)).cloned()).unwrap_or(pmodel);
+    let desc = input["description"].as_str().unwrap_or("").to_string();
+    let label = crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80);
+    let (pid, branch) = {
+        let st = ctx.store.lock().unwrap();
+        (st.id.clone(), st.meta().and_then(|m| m["branch"].as_str().map(String::from)))
+    };
+    let sub_store = match SessionStore::create(&crate::paths::tango_dir().join("sessions"), &pcwd, Some(&label), None, branch.as_deref(), Some(&pid)) {
+        Ok(s) => Arc::new(std::sync::Mutex::new(s)),
+        Err(e) => return (format!("sub-agent failed: {e}"), false, String::new(), Value::Null),
+    };
+    let sid = sub_store.lock().unwrap().id.clone();
+    let tools = Toolset { mcp: if def.readonly { Arc::new(std::sync::Mutex::new(vec![])) } else { ctx.mcp.clone() }, sub_agents: vec![], task: None, readonly: def.readonly };
+    let inbox: Shared<Inbox> = Default::default();
+    let live = Arc::new(std::sync::Mutex::new(crate::agent::Live { model: model.clone(), cwd: pcwd.clone(), effort: None, system_suffix: Some(sub_agent_prompt(def) + psuffix.as_deref().unwrap_or("")), compact_at: 0.75, total_cost_usd: 0.0 }));
+    let mut bus = HostBus::new(&ctx.cfg, ctx.perm.clone(), live.clone(), inbox.clone(), sub_store.clone(), ctx.project_dir.clone(), Some(def.readonly));
+    if !background {
+        let (emit, name) = (ctx.emit.clone(), def.name.clone());
+        let mut step = 0u64;
+        bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| {
+            if ev == "before_tool" {
+                step += 1;
+                emit("task_progress", json!({"agent": name, "step": step, "tool": p["call"]["name"], "detail": call_gist(&p["call"]["input"])}));
+            }
+        }));
+    }
+    let mut agent = Agent::new(sub_store.clone(), HttpModel, tools, bus, crate::agent::LiveContext, model, &pcwd);
+    agent.live = live;
+    agent.inbox = inbox;
+    agent.abort = abort;
+    let r = agent.prompt(input["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {});
+    let (text, ok) = match r {
+        Ok(msg) => {
+            let text = crate::jsstr::trim(&msg["content"].as_array().map(|a| a.iter().map(|b| if b["type"] == "text" { b["text"].as_str().unwrap_or("") } else { "" }).collect::<String>()).unwrap_or_default()).to_string();
+            let ok = msg["stopReason"] != "aborted" && msg["stopReason"] != "error";
+            if !ok && text.is_empty() {
+                let partial = partial_report(&sub_store.lock().unwrap().all_messages(), 8000);
+                (if partial.is_empty() { "aborted".to_string() } else { format!("interrupted before its report; work so far:\n\n{partial}") }, ok)
+            } else {
+                (text, ok)
+            }
+        }
+        Err(e) => (format!("sub-agent failed: {}", e.message()), false),
+    };
+    let cost = agent.total_cost_usd();
+    ctx.live.lock().unwrap().total_cost_usd += cost;
+    let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "background": background});
+    (text, ok, sid, done)
+}
+
+/// The parent's `task` runner: foreground runs inline; `__background` starts a thread whose report
+/// is delivered to the parent's inbox.
+pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
+    Arc::new(move |def: &crate::task::SubAgentDef, input: &Value, _call: &str, abort: &Arc<AtomicBool>| {
+        use std::sync::atomic::Ordering::SeqCst;
+        if input["__background"] == json!(true) {
+            if ctx.running.load(SeqCst) >= MAX_BG_TASKS {
+                return json!({"error": format!("{MAX_BG_TASKS} background tasks already running; wait for one to report")});
+            }
+            let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
+            ctx.running.fetch_add(1, SeqCst);
+            let (c, d, i, tid) = (ctx.clone(), def.clone(), input.clone(), id.clone());
+            std::thread::spawn(move || {
+                let (text, ok, sid, done) = run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true);
+                let note = format!("（后台任务 {tid} · {}：{} {} · session {}）\n{text}", d.name, i["description"].as_str().unwrap_or(""), if ok { "完成" } else { "失败" }, crate::session::short_id(&sid));
+                let busy = {
+                    let mut ib = c.inbox.lock().unwrap();
+                    if ib.is_busy() {
+                        ib.push_raw(&note);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !busy {
+                    let _ = c.store.lock().unwrap().append_message(json!({"role":"user","content":[{"type":"text","text":note}]}), None);
+                }
+                (c.emit)("task_done", done);
+                c.running.fetch_sub(1, SeqCst);
+            });
+            return json!({"id": id});
+        }
+        let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
+        let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false);
+        (ctx.emit)("task_done", done);
+        json!({"text": text, "ok": ok, "sessionId": sid})
+    })
+}

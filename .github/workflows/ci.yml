@@ -139,6 +139,11 @@ jobs:
       - run: npm ci
       - run: npm run build
       - run: node parity/replay.mjs
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - run: cargo build -p tango-core --bin tango-serve
+      - run: npm run parity:serve-rust
 
   build:
     name: package ${{ matrix.platform }}

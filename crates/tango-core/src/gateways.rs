@@ -1,5 +1,4 @@
 //! The three gateway sources and their live catalogs (cache-first). Mirrors src/core/gateways.ts.
-//! HTTP via curl(1) so the crate stays dependency-light; outcomes match the TS fetch semantics.
 use crate::hygiene::est_tokens;
 use crate::paths::tango_dir;
 use serde_json::{json, Value};
@@ -83,61 +82,70 @@ pub fn catalog_specs() -> Vec<Value> {
 
 const TTL_MS: u64 = 10 * 60_000;
 
+/// GET {base}/models with the key: the ids, or the fetch error text the TS side would show.
+fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let t = std::time::Duration::from_millis(FETCH_MS);
+    let agent = crate::net::agent_for(&url, t, t).timeout(t).build();
+    let res = match agent.get(&url).set("Authorization", &format!("Bearer {key}")).call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code}")),
+        Err(e) => return Err(if e.to_string().contains("timed out") { "The operation was aborted due to timeout".into() } else { "fetch failed".into() }),
+    };
+    let body: Value = res.into_json().map_err(|e| e.to_string())?;
+    Ok(body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().filter(|s| !s.is_empty()).map(String::from)).collect()).unwrap_or_default())
+}
+
+const FETCH_MS: u64 = 3000;
+
+/// Ask each keyed source for /models (cache-first); a failure keeps the last good catalog.
 pub fn refresh_catalogs(now: u64) -> Vec<Value> {
-    let mut cache = read_catalog_cache();
-    let mut statuses = Vec::new();
-    for g in gateways() {
-        let key = crate::env_file::env_value(g.key_env);
-        let has_key = key.is_some();
-        let c = cache.get(g.id).cloned();
-        let fresh = c.as_ref().and_then(|c| crate::liveness::parse_iso_ms(c["fetchedAt"].as_str().unwrap_or(""))).map(|t| (now as f64 - t) < TTL_MS as f64).unwrap_or(false);
-        let mut error = c.as_ref().and_then(|c| c["error"].as_str()).map(String::from);
-        if let Some(key) = key {
-            if !fresh {
-                let url = format!("{}/models", g.base_url.trim_end_matches('/'));
-                let out = std::process::Command::new("curl")
-                    .args(["-s", "-m", "3", "-H", &format!("Authorization: Bearer {key}"), &url])
-                    .output();
-                match out {
-                    Ok(o) if o.status.success() => {
-                        match serde_json::from_slice::<Value>(&o.stdout) {
-                            Ok(body) => {
-                                let ids: Vec<String> = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect()).unwrap_or_default();
-                                cache[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids });
-                                error = None;
-                            }
-                            Err(e) => {
-                                error = Some(e.to_string());
-                                let mut entry = c.clone().unwrap_or_else(|| json!({"fetchedAt":"1970-01-01T00:00:00.000Z","ids":[]}));
-                                entry["error"] = json!(error);
-                                cache[g.id] = entry;
-                            }
+    let cache = std::sync::Arc::new(std::sync::Mutex::new(read_catalog_cache()));
+    let handles: Vec<_> = gateways()
+        .into_iter()
+        .map(|g| {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let spec = json!({"id": g.id, "apiKey": g.key_env});
+                let key = crate::config::resolve_api_key(&spec).ok();
+                let c = cache.lock().unwrap().get(g.id).cloned();
+                let fresh = c.as_ref().and_then(|c| crate::liveness::parse_iso_ms(c["fetchedAt"].as_str().unwrap_or(""))).map(|t| (now as f64 - t) < TTL_MS as f64).unwrap_or(false);
+                let mut error = c.as_ref().and_then(|c| c["error"].as_str()).map(String::from);
+                if let (Some(key), false) = (&key, fresh) {
+                    match fetch_ids(g.base_url, key) {
+                        Ok(ids) => {
+                            cache.lock().unwrap()[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids });
+                            error = None;
+                        }
+                        Err(e) => {
+                            let mut entry = c.clone().unwrap_or_else(|| json!({"fetchedAt":"1970-01-01T00:00:00.000Z","ids":[]}));
+                            entry["error"] = json!(e);
+                            cache.lock().unwrap()[g.id] = entry;
+                            error = Some(e);
                         }
                     }
-                    Ok(o) => {
-                        error = Some(format!("curl exit {:?}", o.status.code()));
-                        let mut entry = c.clone().unwrap_or_else(|| json!({"fetchedAt":"1970-01-01T00:00:00.000Z","ids":[]}));
-                        entry["error"] = json!(error);
-                        cache[g.id] = entry;
-                    }
-                    Err(e) => {
-                        error = Some(e.to_string());
-                        let mut entry = c.clone().unwrap_or_else(|| json!({"fetchedAt":"1970-01-01T00:00:00.000Z","ids":[]}));
-                        entry["error"] = json!(error);
-                        cache[g.id] = entry;
-                    }
                 }
-            }
-        }
-        let entry = cache.get(g.id).cloned().unwrap_or_else(|| json!({}));
-        statuses.push(json!({
-            "id": g.id, "label": g.label, "keyEnv": g.key_env, "hasKey": has_key,
-            "count": entry["ids"].as_array().map(|a| a.len()).unwrap_or(0),
-            "fetchedAt": entry["fetchedAt"], "error": error,
-        }));
-    }
+                let entry = cache.lock().unwrap().get(g.id).cloned().unwrap_or(Value::Null);
+                let mut st = json!({"id": g.id, "label": g.label, "keyEnv": g.key_env, "hasKey": key.is_some(), "count": entry["ids"].as_array().map(|a| a.len()).unwrap_or(0)});
+                if let Some(f) = entry.get("fetchedAt").filter(|v| !v.is_null()) {
+                    st["fetchedAt"] = f.clone();
+                }
+                if let Some(e) = error {
+                    st["error"] = json!(e);
+                }
+                st
+            })
+        })
+        .collect();
+    let statuses: Vec<Value> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    let cache = cache.lock().unwrap().clone();
     let _ = std::fs::create_dir_all(tango_dir());
-    let _ = std::fs::write(cache_file(), serde_json::to_string_pretty(&cache).unwrap() + "\n");
+    let mut buf = Vec::new();
+    let mut ser = serde_json::Serializer::with_formatter(&mut buf, serde_json::ser::PrettyFormatter::with_indent(b" "));
+    if serde::Serialize::serialize(&cache, &mut ser).is_ok() {
+        buf.push(b'\n');
+        let _ = std::fs::write(cache_file(), buf);
+    }
     statuses
 }
 

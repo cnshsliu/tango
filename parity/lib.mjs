@@ -71,7 +71,9 @@ export function serve(home, work, env = {}) {
   const base = { ...process.env };
   for (const k of Object.keys(base))
     if (/^TANGO_(RESUME|CONTINUE|HOME|MODE|PRESETS|GATEWAYS_JSON)$/.test(k) || /_API_KEY$/.test(k)) delete base[k];
-  const child = spawn(process.execPath, [join(ROOT, 'bin/tango.js'), 'serve'], {
+  // TANGO_PARITY_SERVE: replay against another serve binary (the Rust port)
+  const alt = process.env.TANGO_PARITY_SERVE;
+  const child = spawn(alt || process.execPath, alt ? ['serve'] : [join(ROOT, 'bin/tango.js'), 'serve'], {
     cwd: work,
     env: { ...base, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh', ...env },
     stdio: ['pipe', 'pipe', 'pipe']

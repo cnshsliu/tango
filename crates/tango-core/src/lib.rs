@@ -47,6 +47,7 @@ pub mod modelutil;
 pub mod office;
 pub mod scheduler;
 pub mod task;
+pub mod serve;
 pub mod session;
 pub mod session_lock;
 pub mod session_search;

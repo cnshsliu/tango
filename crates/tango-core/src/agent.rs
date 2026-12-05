@@ -162,6 +162,16 @@ pub struct Inbox {
     busy: bool,
 }
 
+impl Inbox {
+    pub fn is_busy(&self) -> bool {
+        self.busy
+    }
+    /// A note delivered verbatim (no "（补充）" prefix) at the next request boundary.
+    pub fn push_raw(&mut self, text: &str) {
+        self.supplements.push((text.to_string(), vec![], true));
+    }
+}
+
 pub type Shared<T> = Arc<Mutex<T>>;
 
 pub struct Live {

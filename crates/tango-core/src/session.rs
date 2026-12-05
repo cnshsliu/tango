@@ -465,7 +465,7 @@ fn file_holds_content(file: &Path) -> bool {
     false
 }
 
-fn uuid_v4() -> String {
+pub fn uuid_v4() -> String {
     let mut b = [0u8; 16];
     getrandom(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
