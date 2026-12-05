@@ -30,6 +30,7 @@ pub mod websearch;
 pub mod lsp;
 pub mod lspfmt;
 pub mod mcp;
+pub mod mcp_remote;
 pub mod modelutil;
 pub mod office;
 pub mod scheduler;
