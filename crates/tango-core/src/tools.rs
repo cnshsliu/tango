@@ -35,12 +35,7 @@ pub(crate) fn node_err(e: &std::io::Error, op: &str, path: &str) -> String {
 }
 
 fn resolve(cwd: &str, p: &str) -> PathBuf {
-    let path = Path::new(p);
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        Path::new(cwd).join(path)
-    }
+    crate::jsstr::js_resolve(cwd, p)
 }
 
 const IMAGE_MIME: &[(&str, &str)] = &[(".png", "image/png"), (".jpg", "image/jpeg"), (".jpeg", "image/jpeg"), (".gif", "image/gif"), (".webp", "image/webp")];
@@ -70,7 +65,7 @@ pub fn read_tool(cwd: &str, path: &str, offset: usize, limit: usize) -> Value {
     }
 }
 
-mod base64_encode {
+pub(crate) mod base64_encode {
     pub trait Encode {
         fn encode_base64(&self) -> String;
     }

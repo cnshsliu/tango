@@ -62,3 +62,40 @@ pub fn node_platform() -> &'static str {
         o => o,
     }
 }
+
+/// Node's path.resolve(cwd, p) on POSIX: absolute, `.`/`..` folded, no trailing slash.
+/// (Windows paths keep std semantics: join, then fold the components the same way.)
+pub fn js_resolve(cwd: &str, p: &str) -> std::path::PathBuf {
+    use std::path::{Component, Path, PathBuf};
+    let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(cwd).join(p) };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::ParentDir => {
+                if out.parent().is_some() {
+                    out.pop();
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        out.push("/");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resolve_like_node() {
+        assert_eq!(js_resolve("/a/b", "../c/./d/").to_string_lossy(), "/a/c/d");
+        assert_eq!(js_resolve("/a", "/x/../../y").to_string_lossy(), "/y");
+        assert_eq!(js_resolve("/a/b", "").to_string_lossy(), "/a/b");
+        assert_eq!(js_resolve("/a/b", ".").to_string_lossy(), "/a/b");
+        assert_eq!(len16("😀a"), 3);
+        assert_eq!(slice16("a😀b", 1, 3), "😀");
+    }
+}

@@ -155,7 +155,8 @@ pub fn npm_bin_command(root: &str, name: &str, extra: &[&str]) -> Option<(String
     }
     let entry = bin_entry(&std::path::Path::new(root).join("node_modules").to_string_lossy(), name)
         .or_else(|| std::env::var("APPDATA").ok().and_then(|a| bin_entry(&format!("{a}/npm/node_modules"), name)));
-    entry.map(|e| (std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "node".into()), std::iter::once(e).chain(extra.iter().map(|s| s.to_string())).collect()))
+    // the native binary is not node: the entry script runs under the node on PATH
+    entry.map(|e| ("node".to_string(), std::iter::once(e).chain(extra.iter().map(|s| s.to_string())).collect()))
 }
 
 fn bin_entry(mods: &str, name: &str) -> Option<String> {

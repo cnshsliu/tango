@@ -44,6 +44,7 @@
     "parity:context": "node --import tsx parity/leaf-context.mjs",
     "parity:worktrees": "node --import tsx parity/leaf-worktrees.mjs",
     "parity:doctor": "node --import tsx parity/leaf-doctor.mjs",
+    "parity:misc": "node --import tsx parity/leaf-misc.mjs",
     "parity:presets": "node --import tsx parity/leaf-presets.mjs",
     "parity:mcp": "node --import tsx parity/leaf-mcp.mjs",
     "parity:mcp-remote": "node --import tsx parity/leaf-mcp-remote.mjs"

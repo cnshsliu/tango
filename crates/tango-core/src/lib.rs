@@ -38,6 +38,7 @@ pub mod lspfmt;
 pub mod net;
 pub mod mcp;
 pub mod mcp_remote;
+pub mod misc;
 pub mod modelutil;
 pub mod office;
 pub mod scheduler;
