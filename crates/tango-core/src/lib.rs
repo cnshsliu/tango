@@ -2,12 +2,15 @@
 //! helpers with no dependency on the agent loop. Semantics mirror `src/core/*.ts` 1:1;
 //! the parity harness (parity/) guards the serve-visible behaviour once later milestones land.
 pub mod bash_brief;
+pub mod collab;
 pub mod config;
 pub mod env_file;
 pub mod fs_retry;
 pub mod liveness;
 pub mod paths;
+pub mod gateways;
 pub mod hooks;
+pub mod hygiene;
 pub mod shell;
 pub mod permissions;
 pub mod session;

@@ -1,6 +1,6 @@
 # Tango 全量 Rust 重写 · 迁移计划与 Parity 方案（v1, 2026-12-04）
 
-状态：**M0+M1+M2a 已落地**（parity harness + 20 fixtures + CI `parity`；tango-core 叶子 + session + config，16 单测、235 leaf brief parity、session/config 双向互操作 parity，CI `leaf-rust`）。M2b 已落地（permissions + hooks + shell，26 单测、1131 权限用例与 12 hooks 用例 parity）；M2c（协作/队列）未动。决策：全量 Rust 重写非 Rust 部分（用户 2026-12-04 拍板）。
+状态：**M0+M1+M2a 已落地**（parity harness + 20 fixtures + CI `parity`；tango-core 叶子 + session + config，16 单测、235 leaf brief parity、session/config 双向互操作 parity，CI `leaf-rust`）。M2b 已落地（permissions + hooks + shell，26 单测、1131 权限用例与 12 hooks 用例 parity）；M2c 已落地（collab/hygiene/gateways，29 单测 + 互操作 parity）。M3（providers/agent）起未动。决策：全量 Rust 重写非 Rust 部分（用户 2026-12-04 拍板）。
 参照：`xai-org/grok-build`（Rust CLI/TUI + agent runtime）、`openai/codex`、`block/goose`。
 
 ## 0. 目标与非目标

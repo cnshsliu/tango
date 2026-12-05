@@ -22,7 +22,8 @@
     "parity:leaf": "node --import tsx parity/leaf-brief.mjs",
     "parity:interop": "node --import tsx parity/interop-session.mjs && node --import tsx parity/interop-config.mjs",
     "parity:rules": "node --import tsx parity/leaf-rules.mjs",
-    "parity:hooks": "node --import tsx parity/leaf-hooks.mjs"
+    "parity:hooks": "node --import tsx parity/leaf-hooks.mjs",
+    "parity:collab": "node --import tsx parity/interop-collab.mjs"
   },
   "engines": {
     "node": ">=20"
