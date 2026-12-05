@@ -227,6 +227,17 @@ impl SessionStore {
     }
 
     /// Watermark projection: the last rewind (at R, target T) abandons (T, R]; later appends visible.
+    /// Indices of the visible entries (the same cut as visible_entries).
+    pub fn visible_indices(&self) -> Vec<usize> {
+        for i in (0..self.entries.len()).rev() {
+            if self.entries[i]["kind"] == "rewind" {
+                let to = (self.entries[i]["to"].as_u64().unwrap_or(0) as usize).min(self.entries.len() - 1);
+                return (0..=to).chain(i + 1..self.entries.len()).collect();
+            }
+        }
+        (0..self.entries.len()).collect()
+    }
+
     pub fn visible_entries(&self) -> Vec<Value> {
         for i in (0..self.entries.len()).rev() {
             if self.entries[i]["kind"] == "rewind" {

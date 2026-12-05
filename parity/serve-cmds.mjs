@@ -31,12 +31,18 @@ async function runOnce(c, rust) {
     s.send(withId);
     await s.wait((f) => f.type === 'result' && f.id === withId.id, c.timeout ?? 15000).catch(() => {});
   }
+  if (c.settle) await s.wait(() => c.settle(s.frames), c.timeout ?? 15000).catch(() => {});
   await s.close();
   m.server.close();
   const cfg = existsSync(join(home, 'config.json')) ? JSON.parse(await readFile(join(home, 'config.json'), 'utf8')) : null;
   const extra = c.inspect ? await c.inspect({ home, work }) : null;
   await cleanup(home, work);
-  return normalize([...s.frames, { config: cfg }, { extra }]).map((f) => JSON.stringify(f).replaceAll(home, '<home>').replaceAll(work, '<work>'));
+  // case.ignore: data keys that differ by design (e.g. version's `node` runtime line)
+  const drop = (f) => {
+    if (c.ignore && f?.data && typeof f.data === 'object') for (const k of c.ignore) delete f.data[k];
+    return f;
+  };
+  return normalize([...s.frames, { config: cfg }, { extra }]).map(drop).map((f) => JSON.stringify(f).replaceAll(home, '<home>').replaceAll(work, '<work>'));
 }
 
 let bad = 0;

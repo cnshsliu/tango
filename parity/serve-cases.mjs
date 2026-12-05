@@ -80,6 +80,117 @@ export const CASES = [
     name: 'set-model',
     model: { efforts: ['low', 'high'] },
     cmds: [{ cmd: 'set_model', modelId: 'mock/mock' }, { cmd: 'set_model', modelId: 'mock/mock', effort: 'high' }, { cmd: 'set_model', modelId: 'mock/mock', effort: 'ultra' }, { cmd: 'set_model', modelId: 'zzz-none' }, { cmd: 'status' }]
+  },
+  {
+    name: 'session-reads',
+    scripts: [() => say('first answer'), () => say('second answer')],
+    cmds: [
+      { cmd: 'prompt', text: 'hello world\nsecond line' },
+      { cmd: 'prompt', text: 'needle here' },
+      { cmd: 'undo' },
+      { cmd: 'find', text: 'NEEDLE' },
+      { cmd: 'find', text: '' },
+      { cmd: 'transcript' },
+      { cmd: 'export' },
+      { cmd: 'export', format: 'html' },
+      { cmd: 'rename', name: '  my name ' },
+      { cmd: 'rename', name: ' ' },
+      { cmd: 'tree' },
+      ({ frames }) => ({ cmd: 'session_preview', session: frames.find((f) => f.type === 'hello').sessionId.slice(0, 8) }),
+      { cmd: 'session_preview', session: 'ffffffff' },
+      ({ frames }) => ({ cmd: 'session_resolve', session: ' ' + frames.find((f) => f.type === 'hello').sessionId.slice(-12) }),
+      { cmd: 'session_resolve', session: 'nope' },
+      ({ frames }) => ({ cmd: 'session_rename', session: frames.find((f) => f.type === 'hello').sessionId, name: 'renamed' }),
+      { cmd: 'sessions' },
+      { cmd: 'usage' },
+      { cmd: 'stats' },
+      { cmd: 'handoff_list' },
+      { cmd: 'handoff_cancel', queueId: '' },
+      { cmd: 'handoff_cancel', queueId: 'zz' }
+    ],
+    inspect: async ({ home }) => {
+      const { readdir, readFile } = await import('node:fs/promises');
+      const dir = join(home, 'exports');
+      const out = {};
+      for (const f of (await readdir(dir).catch(() => [])).sort()) out[f.replace(/-[0-9a-f]{8}\./, '-<id>.')] = await readFile(join(dir, f), 'utf8');
+      return out;
+    }
+  }
+  ,{
+    name: 'agents-mcp-plugins',
+    cmds: [
+      { cmd: 'agents_show' },
+      { cmd: 'agents_set', role: 'boss', model: 'mock/mock' },
+      { cmd: 'agents_set', role: 'plan', model: 'nope' },
+      { cmd: 'agents_set', role: 'subagent', model: 'mock/mock' },
+      { cmd: 'agents_show' },
+      { cmd: 'mcp_list' },
+      { cmd: 'mcp_add', name: 'zzz' },
+      { cmd: 'mcp_add', name: 'DeepWiki' },
+      { cmd: 'mcp_add', name: 'deepwiki' },
+      { cmd: 'plugins_list' },
+      { cmd: 'autorun' },
+      { cmd: 'autorun', policy: 'off' },
+      { cmd: 'autorun', policy: 'bogus' }
+    ]
+  },
+  {
+    name: 'memory-init-presets',
+    ignore: ['node'],
+    setup: async ({ work, home }) => {
+      await writeFile(join(work, 'package.json'), JSON.stringify({ name: 'demo' }));
+      await writeFile(join(work, 'Cargo.toml'), '');
+      await mkdir(join(work, 'src', 'deep', 'deeper'), { recursive: true });
+      await writeFile(join(work, 'src', 'b.ts'), '');
+      await writeFile(join(work, 'src', 'A.ts'), '');
+      await mkdir(join(home, 'skills', 'alpha'), { recursive: true });
+      await writeFile(join(home, 'skills', 'alpha', 'SKILL.md'), '---\nname: alpha\ndescription: the alpha skill\n---\nbody');
+    },
+    cmds: [
+      { cmd: 'memory' },
+      { cmd: 'remember', text: '  use pnpm ' },
+      { cmd: 'remember', text: 'second' },
+      { cmd: 'remember', text: '' },
+      { cmd: 'memory' },
+      { cmd: 'init' },
+      { cmd: 'init' },
+      { cmd: 'init', force: true },
+      { cmd: 'skills' },
+      { cmd: 'preset_list' },
+      { cmd: 'preset_save', name: 'b', text: 'second\nline' },
+      { cmd: 'preset_save', name: 'A', text: 'first' },
+      { cmd: 'preset_save', name: 'a', text: 'lower' },
+      { cmd: 'preset_save', name: 'b', text: 'again' },
+      { cmd: 'preset_save', name: '', text: 'x' },
+      { cmd: 'preset_list' },
+      { cmd: 'preset_get', name: 'b' },
+      { cmd: 'preset_get', name: 'zz' },
+      { cmd: 'preset_get' },
+      { cmd: 'hygiene' },
+      { cmd: 'hygiene_set', kind: 'skill', name: 'alpha', enabled: false },
+      { cmd: 'hygiene_set', kind: 'mcp', name: 'none', enabled: false },
+      { cmd: 'hygiene_set', kind: 'x' },
+      { cmd: 'hygiene' },
+      { cmd: 'hygiene_set', kind: 'skill', name: 'alpha', enabled: true },
+      { cmd: 'hygiene_close_all' },
+      { cmd: 'version' }
+    ],
+    inspect: async ({ home, work }) => {
+      const { readFile } = await import('node:fs/promises');
+      const r = (p) => readFile(p, 'utf8').catch(() => null);
+      return { agents: await r(join(work, 'AGENTS.md')), memory: await r(join(home, 'AGENTS.md')), presets: await r(join(home, 'presets.json')) };
+    }
+  }
+  ,{
+    name: 'goal-continue',
+    scripts: [() => say('worked on it'), () => say('NO'), () => say('more work'), () => say('YES')],
+    cmds: [
+      { cmd: 'goal', text: 'finish the thing' },
+      { cmd: 'prompt', text: 'start' },
+      { cmd: 'queue' }
+    ],
+    timeout: 20000,
+    settle: (frames) => frames.some((f) => f.type === 'notice' && /目标完成/.test(f.text))
   }
 ];
 export { say };

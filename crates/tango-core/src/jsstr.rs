@@ -99,3 +99,17 @@ mod tests {
         assert_eq!(slice16("a😀b", 1, 3), "😀");
     }
 }
+
+/// An approximation of `a.localeCompare(b)` (ICU root collation) for names: letters compare
+/// case-insensitively first, digits before letters, lowercase before uppercase on a tie.
+pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
+    let key = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<String>();
+    key(a).cmp(&key(b)).then_with(|| {
+        for (x, y) in a.chars().zip(b.chars()) {
+            if x != y {
+                return if x.is_lowercase() && y.is_uppercase() { std::cmp::Ordering::Less } else if x.is_uppercase() && y.is_lowercase() { std::cmp::Ordering::Greater } else { x.cmp(&y) };
+            }
+        }
+        a.len().cmp(&b.len())
+    })
+}

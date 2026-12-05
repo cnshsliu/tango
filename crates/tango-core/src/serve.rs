@@ -84,6 +84,11 @@ pub struct Serve {
     priced: Vec<Value>,
     bus: Shared<Option<crate::host::SharedBus>>,
     model_before_plan: Shared<Option<(String, String)>>,
+    /// the configured (enabled) MCP servers, in config order: /mcp reads their live state
+    mcp_names: Vec<String>,
+    autorun: Shared<more::AutoRun>,
+    /// the serial queue's sender: synthetic prompts (goal, loop, autorun) go through it
+    jobs: Shared<Option<mpsc::Sender<Job>>>,
 }
 
 pub fn parse_language(value: &str) -> Option<&'static str> {
@@ -272,7 +277,9 @@ impl Serve {
                 f["data"] = d;
             }
         } else {
-            f["error"] = json!(error.unwrap_or_default());
+            if let Some(e) = error {
+                f["error"] = json!(e);
+            }
             if let Some(d) = data {
                 f["data"] = d;
             }
@@ -321,6 +328,7 @@ impl Serve {
             let q: String = h["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
             self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期摘要（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired brief from session {from} (queued {q}, over 7 days)")));
         }
+        self.maybe_auto_run(got.merged.iter().map(|h| (h["from"].as_str().unwrap_or("").to_string(), h["summary"].as_str().unwrap_or("").to_string(), h["wake"] == json!(true), h["depth"].as_u64().unwrap_or(0))).collect());
     }
 
     fn receive_mail(&self) {
@@ -345,6 +353,7 @@ impl Serve {
             let q: String = m["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
             self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期消息（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired message from session {full} (queued {q}, over 7 days)")));
         }
+        self.maybe_auto_run(got.merged.iter().map(|m| (m["from"].as_str().unwrap_or("").to_string(), m["text"].as_str().unwrap_or("").to_string(), m["wake"] == json!(true), m["depth"].as_u64().unwrap_or(0))).collect());
     }
 
     fn hygiene_items(&self) -> Vec<Value> {
@@ -787,11 +796,13 @@ fn release_cwd_lock(file: &std::path::Path) {
 }
 
 /// MCP servers from config, bridged as tools: (tools, chars per server for hygiene).
-fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize>) {
+fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize>, Vec<String>) {
     let mut tools = Vec::new();
     let mut chars: HashMap<String, usize> = HashMap::new();
     let mut taken: Vec<String> = Vec::new();
-    for s in crate::mcp::connect_servers(&cfg["mcpServers"]) {
+    let statuses = crate::mcp::connect_servers(&cfg["mcpServers"]);
+    let names: Vec<String> = statuses.iter().filter_map(|s| s["name"].as_str().map(String::from)).collect();
+    for s in statuses {
         if s["connected"] != json!(true) {
             continue;
         }
@@ -806,7 +817,7 @@ fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize
             tools.push(crate::host::McpTool { schema: json!({"name": bridged, "description": desc, "input": t["inputSchema"]}), server: server.clone(), remote_name: remote });
         }
     }
-    (tools, chars)
+    (tools, chars, names)
 }
 
 /// Jobs for the worker thread (the serial queue).
@@ -866,7 +877,7 @@ pub fn run(mut args: Args) -> i32 {
     let lock_file = cwd_lock(&out, &ui0, &cwd, &sid);
     let _ = crate::session_lock::hold_session_lock(&sid, &cwd);
     std::thread::spawn(crate::session_lock::clean_stale_locks);
-    let (mcp_tools, mcp_chars) = connect_mcp(&config);
+    let (mcp_tools, mcp_chars, mcp_names) = connect_mcp(&config);
     let mcp = Arc::new(Mutex::new(mcp_tools));
     let hygiene_skills = crate::context::discover_skills(&cwd, true);
     let hygiene_disabled: Vec<String> = config["disabledSkills"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
@@ -883,7 +894,7 @@ pub fn run(mut args: Args) -> i32 {
         flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
         req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
         sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
-        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(),
+        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(),
     });
     run_serve(sv, args, config, mcp, moved_from, lock_file)
 }
@@ -939,7 +950,14 @@ impl Serve {
     fn frames_listener(self: &Arc<Self>) -> crate::host::Listener {
         let sv = self.clone();
         Box::new(move |name: &str, p: &mut Value| match name {
-            "message" => sv.out.send(json!({"type": "message", "message": p["message"]})),
+            "message" => {
+                if p["message"]["role"] == "assistant" {
+                    if let Some(t) = sv.autorun.lock().unwrap().turn.as_mut() {
+                        t.2 = p["message"]["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect()).unwrap_or_default();
+                    }
+                }
+                sv.out.send(json!({"type": "message", "message": p["message"]}))
+            }
             "turn_end" => {
                 let input = p["usage"]["input"].as_u64().unwrap_or(0);
                 let total = {
@@ -1009,7 +1027,7 @@ impl Serve {
 }
 
 impl Serve {
-    fn prompt(&self, agent: &mut A, cmd: &Value) {
+    fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
         let text = cmd["text"].as_str().unwrap_or("").to_string();
         let paths: Vec<String> = cmd["images"].as_array().map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default();
         if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
@@ -1018,6 +1036,31 @@ impl Serve {
         self.merge_inbox();
         self.receive_mail();
         self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
+        self.prompt_body(agent, cmd, text, paths);
+        // finally: an auto-started turn reports back; the next queued prompt is promoted
+        let auto_turn = self.autorun.lock().unwrap().turn.take();
+        if let Some(a) = auto_turn {
+            self.auto_feedback(&a);
+        }
+        let idle = {
+            let mut f = self.flow.lock().unwrap();
+            if f.queued.is_empty() {
+                f.running_text = None;
+                f.in_flight = false;
+            } else {
+                let (t, _) = f.queued.remove(0);
+                f.running_text = Some(t);
+            }
+            !f.in_flight
+        };
+        let _ = idle;
+        if self.goal.lock().unwrap().text.is_some() {
+            self.maybe_continue_goal(agent);
+        }
+        self.pump_auto();
+    }
+
+    fn prompt_body(&self, agent: &mut A, cmd: &Value, text: String, paths: Vec<String>) {
         let cwd = self.cwd();
         let auto = cmd["auto"] == json!(true);
         if !std::path::Path::new(&cwd).exists() {
@@ -1029,7 +1072,12 @@ impl Serve {
         } else {
             match crate::misc::load_images(&paths, &cwd) {
                 Ok(i) => i,
-                Err(e) => return self.fail(cmd, e),
+                Err(e) => {
+                    if !auto {
+                        self.fail(cmd, e);
+                    }
+                    return;
+                }
             }
         };
         if !images.is_empty() && self.model()["vision"] != json!(true) {
@@ -1057,14 +1105,6 @@ impl Serve {
                 Err(crate::agent::ModelError::Blocked { spec_id, detail }) => self.reply(cmd, false, Some(json!({"blocked": true, "text": text})), Some(format!("{spec_id} 的内容审查拒绝了这条提问（{detail}）。\n原文已移出后续上下文（会话文件仍保留，/find 可找回）；原句已放回输入框，改写后重发，或 /model 换一个模型。"))),
                 Err(e) => self.fail(cmd, e.message()),
             }
-        }
-        let mut f = self.flow.lock().unwrap();
-        if f.queued.is_empty() {
-            f.running_text = None;
-            f.in_flight = false;
-        } else {
-            let (t, _) = f.queued.remove(0);
-            f.running_text = Some(t);
         }
     }
 
@@ -1162,6 +1202,8 @@ impl Serve {
             "hygiene" => self.hygiene(cmd),
             "hygiene_snooze" => self.hygiene_snooze(cmd),
             "rewind" | "undo" | "redo" | "timeline" => self.time_travel(cmd),
+            "version" => self.version(cmd),
+            "usage" | "stats" | "insights" => self.usage(cmd),
             "set_mode" => {
                 let m = cmd["mode"].as_str().unwrap_or("");
                 if !["confirm", "ask", "auto", "readonly"].contains(&m) {
@@ -1171,7 +1213,7 @@ impl Serve {
                 self.ok(cmd, json!({"mode": m}));
             }
             other => {
-                if !(self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
+                if !(self.more_cmds(cmd, other) || self.session_cmds(cmd, other) || self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
                     self.fail(cmd, format!("unknown command \"{other}\""))
                 }
             }
@@ -1240,6 +1282,7 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
     sv.clone().background_refresh();
     sv.clone().idle_poll();
     let (tx, rx) = mpsc::channel::<Job>();
+    *sv.jobs.lock().unwrap() = Some(tx.clone());
     let svw = sv.clone();
     let svc = sv.clone();
     let cleanup = move || {
@@ -1471,3 +1514,7 @@ impl Serve {
 
 #[path = "serve_cmds.rs"]
 mod cmds;
+#[path = "serve_sessions.rs"]
+mod sessions_cmds;
+#[path = "serve_more.rs"]
+mod more;
