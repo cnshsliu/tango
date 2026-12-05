@@ -26,7 +26,8 @@
     "parity:collab": "node --import tsx parity/interop-collab.mjs",
     "parity:providers": "node --import tsx parity/leaf-providers.mjs",
     "parity:tools": "node --import tsx parity/leaf-tools.mjs",
-    "parity:more": "node --import tsx parity/leaf-more.mjs"
+    "parity:more": "node --import tsx parity/leaf-more.mjs",
+    "parity:sched": "node --import tsx parity/leaf-sched.mjs"
   },
   "engines": {
     "node": ">=20"

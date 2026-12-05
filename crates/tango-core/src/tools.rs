@@ -18,10 +18,10 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{head}\n…[truncated {} chars]", s.chars().count() - max)
 }
 
-fn text(s: String) -> Value {
+pub fn text(s: String) -> Value {
     json!({"content":[{"type":"text","text":s}]})
 }
-fn error(s: String) -> Value {
+pub fn error(s: String) -> Value {
     json!({"content":[{"type":"text","text":s}],"isError":true})
 }
 
@@ -520,5 +520,67 @@ mod more_tests {
         assert!(full["content"][0]["text"].as_str().unwrap().contains("-one"));
         assert!(full["content"][0]["text"].as_str().unwrap().contains("+two"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+// ---------- schedule + notify (M4c) ----------
+use crate::scheduler;
+
+pub fn schedule_list_tool() -> Value {
+    match scheduler::load_tasks() {
+        Err(e) => error(e),
+        Ok(tasks) => {
+            if tasks.is_empty() {
+                return text("no scheduled tasks".into());
+            }
+            let rows: Vec<String> = tasks
+                .iter()
+                .map(|t| {
+                    let name = t["name"].as_str().unwrap_or("");
+                    let last = scheduler::last_run_at(name);
+                    let when = match last {
+                        Some(l) => format!("{} {}", &l["ts"].as_str().unwrap_or("")[..16.min(l["ts"].as_str().unwrap_or("").len())], if l["ok"] == json!(true) { "ok" } else { "FAILED" }),
+                        None => "never".into(),
+                    };
+                    format!("{} · every {}m · {} · last: {when} · cwd {}\n  {}", name, t["everyMinutes"], t["mode"].as_str().unwrap_or("readonly"), t["cwd"].as_str().unwrap_or("?"), t["prompt"].as_str().unwrap_or(""))
+                })
+                .collect();
+            text(rows.join("\n") + "\n\nThey run while `tango task run --loop` is running (or the launchd agent).")
+        }
+    }
+}
+
+pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, cwd: &str) -> Value {
+    if name.trim().is_empty() || prompt.trim().is_empty() {
+        return error("name and prompt must not be empty".into());
+    }
+    if mode != "readonly" && mode != "auto" {
+        return error("mode must be readonly or auto (headless tasks never ask)".into());
+    }
+    let minutes = match scheduler::parse_interval(every) {
+        Ok(m) => m,
+        Err(e) => return error(e),
+    };
+    let t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
+    match scheduler::add_task(t) {
+        Err(e) => error(e),
+        Ok(()) => text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}. It runs while `tango task run --loop` is running.", name.trim())),
+    }
+}
+
+pub fn schedule_remove_tool(name: &str) -> Value {
+    match scheduler::remove_task(name) {
+        Ok(g) => text(format!("removed \"{}\"", g["name"].as_str().unwrap_or(""))),
+        Err(e) => error(e),
+    }
+}
+
+pub fn notify_tool(title: Option<&str>, body: &str) -> Value {
+    match scheduler::feishu_webhook() {
+        None => error("no feishuWebhook in ~/.tango/config.json — set it or ask the user where to send".into()),
+        Some(hook) => match scheduler::send_feishu(&hook, title.unwrap_or("tango"), body) {
+            Ok(()) => text("sent".into()),
+            Err(e) => error(format!("notify failed: {e}")),
+        },
     }
 }

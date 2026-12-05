@@ -29,6 +29,11 @@ fn main() {
             "process_logs" => tools::process_logs_tool(&s("id"), i["lines"].as_u64().unwrap_or(50) as usize),
             "process_stop" => tools::process_stop_tool(&s("id")),
             "process_list" => tools::process_list_tool(),
+            "session_search" => tango_core::session_search::session_search(&s("query"), i["limit"].as_u64().unwrap_or(10) as usize, i["cwd"].as_str(), req["current"].as_str().unwrap_or("")),
+            "schedule_list" => tools::schedule_list_tool(),
+            "schedule_create" => tools::schedule_create_tool(&s("name"), &s("every"), &s("prompt"), i["mode"].as_str().unwrap_or("readonly"), cwd),
+            "schedule_remove" => tools::schedule_remove_tool(&s("name")),
+            "notify" => tools::notify_tool(i["title"].as_str(), &s("text")),
             "sleep" => { std::thread::sleep(std::time::Duration::from_millis(req["ms"].as_u64().unwrap_or(0))); json!({"ok":true}) },
             other => json!({"error": format!("bad tool {other}")}),
         };

@@ -19,7 +19,9 @@ pub mod hygiene;
 pub mod shell;
 pub mod tools;
 pub mod permissions;
+pub mod scheduler;
 pub mod session;
+pub mod session_search;
 pub mod types;
 
 /// Tests that mutate process env (TANGO_HOME etc.) must not run concurrently.
