@@ -20,7 +20,9 @@
     "parity:record": "node parity/record.mjs",
     "tables:extract": "node --import tsx parity/extract-tables.mjs",
     "parity:leaf": "node --import tsx parity/leaf-brief.mjs",
-    "parity:interop": "node --import tsx parity/interop-session.mjs && node --import tsx parity/interop-config.mjs"
+    "parity:interop": "node --import tsx parity/interop-session.mjs && node --import tsx parity/interop-config.mjs",
+    "parity:rules": "node --import tsx parity/leaf-rules.mjs",
+    "parity:hooks": "node --import tsx parity/leaf-hooks.mjs"
   },
   "engines": {
     "node": ">=20"

@@ -7,6 +7,9 @@ pub mod env_file;
 pub mod fs_retry;
 pub mod liveness;
 pub mod paths;
+pub mod hooks;
+pub mod shell;
+pub mod permissions;
 pub mod session;
 pub mod types;
 

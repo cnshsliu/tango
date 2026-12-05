@@ -98,6 +98,8 @@ jobs:
       - run: cargo build -p tango-core
       - run: npm run parity:leaf
       - run: npm run parity:interop
+      - run: npm run parity:rules
+      - run: npm run parity:hooks
 
   parity:
     name: parity fixtures (TS reference)
