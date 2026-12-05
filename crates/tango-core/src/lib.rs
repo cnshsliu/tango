@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod anthropic;
 pub mod bash_brief;
+pub mod bgtask;
 pub mod collab;
 pub mod context;
 pub mod config;
@@ -30,6 +31,7 @@ pub mod tools;
 pub mod permissions;
 pub mod webfetch;
 pub mod websearch;
+pub mod worktrees;
 pub mod lsp;
 pub mod lspfmt;
 pub mod mcp;
@@ -39,6 +41,7 @@ pub mod office;
 pub mod scheduler;
 pub mod task;
 pub mod session;
+pub mod session_lock;
 pub mod session_search;
 pub mod types;
 

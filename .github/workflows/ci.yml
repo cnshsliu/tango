@@ -119,6 +119,7 @@ jobs:
       - run: npm run parity:project
       - run: npm run parity:snapshot
       - run: npm run parity:context
+      - run: npm run parity:worktrees
       - run: npm run parity:presets
       - run: npm run parity:mcp
       - run: npm run parity:mcp-remote
