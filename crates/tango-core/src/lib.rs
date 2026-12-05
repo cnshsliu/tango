@@ -19,6 +19,7 @@ pub mod hygiene;
 pub mod shell;
 pub mod tools;
 pub mod permissions;
+pub mod office;
 pub mod scheduler;
 pub mod session;
 pub mod session_search;

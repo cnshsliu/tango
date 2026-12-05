@@ -105,6 +105,7 @@ jobs:
       - run: npm run parity:tools
       - run: npm run parity:more
       - run: npm run parity:sched
+      - run: npm run parity:office
 
   parity:
     name: parity fixtures (TS reference)

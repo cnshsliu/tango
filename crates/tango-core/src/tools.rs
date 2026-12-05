@@ -26,7 +26,7 @@ pub fn error(s: String) -> Value {
 }
 
 /// Node-style io error text so tool output is byte-identical to the TS tools.
-fn node_err(e: &std::io::Error, op: &str, path: &str) -> String {
+pub(crate) fn node_err(e: &std::io::Error, op: &str, path: &str) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => format!("ENOENT: no such file or directory, {op} '{path}'"),
         std::io::ErrorKind::PermissionDenied => format!("EACCES: permission denied, {op} '{path}'"),

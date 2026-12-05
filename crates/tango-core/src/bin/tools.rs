@@ -34,6 +34,8 @@ fn main() {
             "schedule_create" => tools::schedule_create_tool(&s("name"), &s("every"), &s("prompt"), i["mode"].as_str().unwrap_or("readonly"), cwd),
             "schedule_remove" => tools::schedule_remove_tool(&s("name")),
             "notify" => tools::notify_tool(i["title"].as_str(), &s("text")),
+            "office_read" => tango_core::office::office_read_tool(cwd, &s("path"), i["pages"].as_str(), i["sheet"].as_str(), i["rows"].as_str()),
+            "office_write" => tango_core::office::office_write_tool(cwd, &s("path"), &i["content"]),
             "sleep" => { std::thread::sleep(std::time::Duration::from_millis(req["ms"].as_u64().unwrap_or(0))); json!({"ok":true}) },
             other => json!({"error": format!("bad tool {other}")}),
         };
