@@ -4,10 +4,13 @@
 pub mod bash_brief;
 pub mod collab;
 pub mod config;
+pub mod cost;
 pub mod env_file;
 pub mod fs_retry;
 pub mod liveness;
+pub mod openai;
 pub mod paths;
+pub mod reasoning;
 pub mod gateways;
 pub mod hooks;
 pub mod hygiene;
