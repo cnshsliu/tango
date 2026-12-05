@@ -28,7 +28,9 @@
     "parity:tools": "node --import tsx parity/leaf-tools.mjs",
     "parity:more": "node --import tsx parity/leaf-more.mjs",
     "parity:sched": "node --import tsx parity/leaf-sched.mjs",
-    "parity:office": "node --import tsx parity/parity-office.mjs"
+    "parity:office": "node --import tsx parity/parity-office.mjs",
+    "parity:web": "node --import tsx parity/leaf-web.mjs",
+    "parity:lsp": "node --import tsx parity/leaf-lsp.mjs"
   },
   "engines": {
     "node": ">=20"

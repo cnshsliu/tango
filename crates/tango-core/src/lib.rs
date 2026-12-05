@@ -19,6 +19,8 @@ pub mod hygiene;
 pub mod shell;
 pub mod tools;
 pub mod permissions;
+pub mod websearch;
+pub mod lspfmt;
 pub mod office;
 pub mod scheduler;
 pub mod session;

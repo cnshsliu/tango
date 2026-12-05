@@ -1,0 +1,187 @@
+//! Web-search pure parts ported from src/core/tools/web-search.ts: entity decoding, Bing
+//! markup parsing / ck/a unwrap, backend pick and result formatting. Network backends land
+//! with the M5 HTTP client; these are the byte-exact pieces parity can pin today.
+use serde_json::Value;
+
+fn named(n: &str) -> Option<&'static str> {
+    Some(match n {
+        "nbsp" | "ensp" | "emsp" | "thinsp" => " ",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "mdash" => "—",
+        "ndash" => "–",
+        "hellip" => "…",
+        "middot" => "·",
+        "bull" => "•",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "laquo" => "«",
+        "raquo" => "»",
+        "ldquo" => "“",
+        "rdquo" => "”",
+        "lsquo" => "‘",
+        "rsquo" => "’",
+        "times" => "×",
+        "yen" => "¥",
+        _ => return None,
+    })
+}
+
+pub fn decode_entities(s: &str) -> String {
+    let re = regex::Regex::new(r"(?i)&([a-z]+);").unwrap();
+    let s = re.replace_all(s, |c: &regex::Captures| named(&c[1].to_lowercase()).map(|x| x.to_string()).unwrap_or_else(|| c[0].to_string()));
+    let re = regex::Regex::new(r"(?i)&#x([0-9a-f]+);").unwrap();
+    let s = re.replace_all(&s, |c: &regex::Captures| {
+        u32::from_str_radix(&c[1], 16).ok().and_then(char::from_u32).map(|ch| ch.to_string()).unwrap_or_else(|| c[0].to_string())
+    });
+    let re = regex::Regex::new(r"&#(\d+);").unwrap();
+    let s = re.replace_all(&s, |c: &regex::Captures| {
+        c[1].parse::<u32>().ok().and_then(char::from_u32).map(|ch| ch.to_string()).unwrap_or_else(|| c[0].to_string())
+    });
+    s.replace("&amp;", "&")
+}
+
+pub fn strip_tags(s: &str) -> String {
+    let re = regex::Regex::new(r"<[^>]+>").unwrap();
+    let t = re.replace_all(s, "");
+    let ws = regex::Regex::new(r"\s+").unwrap();
+    ws.replace_all(&decode_entities(&t), " ").trim().to_string()
+}
+
+/// Bing wraps results in /ck/a?...&u=a1<base64url(target)>; unwrap to the real URL.
+pub fn unwrap_bing(href: &str) -> String {
+    let raw = decode_entities(href);
+    if let Ok(u) = url::Url::parse(&raw) {
+        if u.host_str().map(|h| h.ends_with("bing.com")).unwrap_or(false) {
+            if let Some(enc) = u.query_pairs().find(|(k, _)| k == "u").map(|(_, v)| v.into_owned()) {
+                if let Some(b64) = enc.strip_prefix("a1") {
+                    if let Ok(bytes) = base64_url_decode(b64) {
+                        if let Ok(s) = String::from_utf8(bytes) {
+                            return s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    raw
+}
+
+fn base64_url_decode(s: &str) -> Result<Vec<u8>, ()> {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits = 0u32;
+    for ch in s.bytes() {
+        if ch == b'=' {
+            continue;
+        }
+        let v = match T.iter().position(|&t| t == ch) { Some(p) => p as u32, None => continue };
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchResult {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+pub fn parse_bing(html: &str) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let a_re = regex::Regex::new(r#"<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>"#).unwrap();
+    let p_re = regex::Regex::new(r"<p[^>]*>([\s\S]*?)</p>").unwrap();
+    for item in html.split("<li class=\"b_algo\"").skip(1) {
+        let a = match a_re.captures(item) {
+            Some(c) => c,
+            None => continue,
+        };
+        let p = p_re.captures(item).map(|c| c[1].to_string()).unwrap_or_default();
+        out.push(SearchResult { url: unwrap_bing(&a[1]), title: strip_tags(&a[2]), snippet: strip_tags(&p) });
+    }
+    out
+}
+
+pub const BACKENDS: &[(&str, Option<&str>)] = &[
+    ("tavily", Some("TAVILY_API_KEY")),
+    ("bocha", Some("BOCHA_API_KEY")),
+    ("brave", Some("BRAVE_API_KEY")),
+    ("bing", None),
+];
+
+/// TANGO_SEARCH picks a backend by name; otherwise the first whose key is set, else bing.
+pub fn pick_backend(env: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
+    if let Some(wanted) = env("TANGO_SEARCH") {
+        if !wanted.is_empty() {
+            return BACKENDS
+                .iter()
+                .find(|(n, _)| *n == wanted)
+                .map(|(n, _)| n.to_string())
+                .ok_or_else(|| format!("TANGO_SEARCH={wanted}: unknown backend ({})", BACKENDS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
+        }
+    }
+    Ok(BACKENDS
+        .iter()
+        .find(|(_, e)| e.map(|k| env(k).map(|v| !v.is_empty()).unwrap_or(false)).unwrap_or(true))
+        .map(|(n, _)| n.to_string())
+        .unwrap_or_else(|| "bing".to_string()))
+}
+
+pub fn format_results(results: &[SearchResult]) -> String {
+    results
+        .iter()
+        .enumerate()
+        .map(|(i, r)| format!("[{}] {}\n{}\n{}", i + 1, r.title, r.url, r.snippet))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub fn results_to_json(rs: &[SearchResult]) -> Value {
+    Value::Array(rs.iter().map(|r| serde_json::json!({"url": r.url, "title": r.title, "snippet": r.snippet})).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn entities() {
+        assert_eq!(decode_entities("&lt;&amp;&#x4F60;&#22909;&nope;"), "<&你好&nope;");
+    }
+    #[test]
+    fn bing_unwrap() {
+        let href = format!("https://www.bing.com/ck/a?u=a1{}", base64_url_encode(b"https://example.com/"));
+        assert_eq!(unwrap_bing(&href), "https://example.com/");
+        assert_eq!(unwrap_bing("https://x.y/"), "https://x.y/");
+    }
+    fn base64_url_encode(b: &[u8]) -> String {
+        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::new();
+        for chunk in b.chunks(3) {
+            let n = ((chunk[0] as u32) << 16) | ((*chunk.get(1).unwrap_or(&0) as u32) << 8) | *chunk.get(2).unwrap_or(&0) as u32;
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            if chunk.len() > 1 { out.push(T[(n >> 6) as usize & 63] as char); }
+            if chunk.len() > 2 { out.push(T[n as usize & 63] as char); }
+        }
+        out
+    }
+    #[test]
+    fn pick() {
+        let env = |k: &str| if k == "TANGO_SEARCH" { Some("brave".to_string()) } else { None };
+        assert_eq!(pick_backend(&env).unwrap(), "brave");
+        let env = |k: &str| if k == "TANGO_SEARCH" { Some("nope".to_string()) } else { None };
+        assert!(pick_backend(&env).is_err());
+        let env = |_: &str| None;
+        assert_eq!(pick_backend(&env).unwrap(), "bing");
+    }
+}
