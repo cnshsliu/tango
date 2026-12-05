@@ -1464,7 +1464,7 @@ npm test            # test:ts (node) + test:tui (cargo test in tui/)
 
 `npm test` needs a Rust toolchain because `test:tui` runs `cargo test` in `tui/`. Among those
 tests is the slash-command sync check: TUI handlers, `/help`, `docs/handbook.md` and the command
-list above must agree. Use `npm run test:ts` for the TypeScript tests alone. `npm run parity` replays the recorded serve fixtures (parity harness for the Rust rewrite; `npm run parity:record` re-records, `npm run tables:extract` refreshes `shared/`). The Rust port lives in `crates/tango-core` (M1 leaf modules); `cargo test -p tango-core` and `npm run parity:leaf` (235 TS-vs-Rust command briefs) guard it.
+list above must agree. Use `npm run test:ts` for the TypeScript tests alone. `npm run parity` replays the recorded serve fixtures (parity harness for the Rust rewrite; `npm run parity:record` re-records, `npm run tables:extract` refreshes `shared/`). The Rust port lives in `crates/tango-core` (M1 leaf modules); `cargo test -p tango-core`, `npm run parity:leaf` (235 TS-vs-Rust command briefs) and `npm run parity:interop` (session/config written by one implementation, read by the other) guard it.
 
 ### Docs coverage
 

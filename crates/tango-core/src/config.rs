@@ -1,0 +1,199 @@
+//! Global config (~/.tango/config.json), key resolution and model picking.
+//! Mirrors src/core/config.ts + models/util.ts (M2a: global layer; project layers and the
+//! remote/catalog layers land with their milestones). Built-ins come from shared/presets.json
+//! so TS and Rust read one table.
+use crate::env_file::env_value;
+use crate::fs_retry::rename_retry;
+use crate::paths::tango_dir;
+use serde_json::{Map, Value};
+use std::path::PathBuf;
+
+pub fn config_path() -> PathBuf {
+    tango_dir().join("config.json")
+}
+
+pub fn load_config() -> Value {
+    std::fs::read_to_string(config_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| Value::Object(Map::new()))
+}
+
+/// Merge over what is on disk, owner-only mode, tmp+rename so a reader never sees half a file.
+pub fn save_config(cfg: &Value) -> std::io::Result<()> {
+    let dir = tango_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = config_path();
+    let disk = load_config();
+    let mut merged = match disk {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    if let Value::Object(add) = cfg {
+        for (k, v) in add {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(merged)).unwrap() + "\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    rename_retry(&tmp, &path)
+}
+
+const ENV_NAME: &str = r"^[A-Z_][A-Z0-9_]*$";
+
+pub fn key_env_name(spec: &Value) -> Option<String> {
+    let k = spec["apiKey"].as_str()?;
+    regex::Regex::new(ENV_NAME).unwrap().is_match(k).then(|| k.to_string())
+}
+
+/// The spec's key: the named variable (user env first, then ~/.tango/env) or the literal apiKey.
+pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
+    let id = spec["id"].as_str().unwrap_or("?");
+    if let Some(k) = spec["apiKey"].as_str() {
+        if k.starts_with('$') {
+            return Err(format!("{id}: apiKey \"{k}\": write the variable name without \"$\" ({})", &k[1..]));
+        }
+        if let Some(env) = key_env_name(spec) {
+            return env_value(&env).ok_or_else(|| format!("{id}: environment variable {env} is not set (export it, or add a {env}=… line to {})", crate::paths::env_file_path().display()));
+        }
+        if !k.is_empty() {
+            return Ok(k.to_string());
+        }
+    }
+    Err(format!("{id}: no apiKey configured"))
+}
+
+pub fn has_key(spec: &Value) -> bool {
+    resolve_api_key(spec).is_ok()
+}
+
+pub fn key_problem(spec: &Value) -> Option<String> {
+    resolve_api_key(spec).err()
+}
+
+/// Plain subsequence, case-insensitive: "glm54" matches "zhipu-plan/glm-5.4".
+pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle: Vec<char> = needle.chars().collect();
+    let mut i = 0;
+    for c in haystack.to_lowercase().chars() {
+        if c == needle[i] {
+            i += 1;
+            if i == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Built-ins (shared/presets.json) then ~/.tango/models.json; later layer wins on id.
+pub fn load_models() -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let builtin: Vec<Value> = serde_json::from_str(include_str!("../../../shared/presets.json")).unwrap_or_default();
+    out.extend(builtin);
+    if let Ok(user) = std::fs::read_to_string(tango_dir().join("models.json")) {
+        if let Ok(list) = serde_json::from_str::<Vec<Value>>(&user) {
+            for u in list {
+                if let Some(i) = out.iter().position(|m| m["id"] == u["id"]) {
+                    out[i] = u;
+                } else {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Exact id, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.
+pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result<Value, String> {
+    let q = wanted
+        .map(String::from)
+        .or_else(|| cfg["model"].as_str().map(String::from))
+        .map(|q| q.replace("hub-tknet/", "tkhub/").replace("hub-ruaara/", "ruaara/"));
+    if let Some(q) = q {
+        if let Some(m) = models.iter().find(|m| m["id"].as_str() == Some(q.as_str())) {
+            return Ok(m.clone());
+        }
+        let words: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
+        let hit = |id: &str| words.iter().all(|w| fuzzy_match(id, w));
+        let hits: Vec<&Value> = models.iter().filter(|m| hit(m["id"].as_str().unwrap_or(""))).collect();
+        if hits.len() == 1 {
+            return Ok(hits[0].clone());
+        }
+        let ql = q.to_lowercase();
+        let mut ranked = hits.clone();
+        ranked.sort_by_key(|m| !m["id"].as_str().unwrap_or("").to_lowercase().contains(&ql));
+        if ranked.len() > 1 {
+            let names: Vec<String> = ranked.iter().take(6).map(|m| m["id"].as_str().unwrap_or("").to_string()).collect();
+            return Err(format!("ambiguous model \"{q}\": {}{}", names.join(", "), if ranked.len() > 6 { " …" } else { "" }));
+        }
+        let near: Vec<String> = models
+            .iter()
+            .filter(|m| hit(m["id"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("")))
+            .take(6)
+            .map(|m| m["id"].as_str().unwrap_or("").to_string())
+            .collect();
+        return Err(format!(
+            "unknown model \"{q}\"{}. Run `tango --models` to list what is available.",
+            if near.is_empty() { String::new() } else { format!(". Did you mean: {}?", near.join(", ")) }
+        ));
+    }
+    if let Some(m) = models.iter().find(|m| has_key(m)) {
+        return Ok(m.clone());
+    }
+    Err("no model configured and no API key found in the environment.\nSet one (e.g. export DEEPSEEK_API_KEY=sk-...) or create ~/.tango/models.json.\nRun `tango --models` to see all options.".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn fuzzy_subsequence() {
+        assert!(fuzzy_match("zhipu-plan/glm-5.4", "glm54"));
+        assert!(fuzzy_match("apikeyfan/claude-opus-5-5", "claudeopus"));
+        assert!(!fuzzy_match("zhipu-plan/glm-5.4", "glm55"));
+        assert!(fuzzy_match("anything", ""));
+    }
+    #[test]
+    fn pick_exact_fuzzy_ambiguous_unknown() {
+        let models = vec![
+            json!({"id":"zhipu-plan/glm-5.4","apiKey":"NOPE_A"}),
+            json!({"id":"zhipu-plan/glm-5.4-air","apiKey":"NOPE_B"}),
+            json!({"id":"mock/mock","apiKey":"NOPE_C"}),
+        ];
+        assert_eq!(pick_model(&models, &json!({}), Some("mock/mock")).unwrap()["id"], "mock/mock");
+        assert_eq!(pick_model(&models, &json!({}), Some("mock")).unwrap()["id"], "mock/mock");
+        assert!(pick_model(&models, &json!({}), Some("glm54")).unwrap_err().starts_with("ambiguous"));
+        assert!(pick_model(&models, &json!({}), Some("zzz")).unwrap_err().starts_with("unknown model"));
+        assert!(pick_model(&models, &json!({}), None).unwrap_err().contains("no model configured"));
+    }
+    #[test]
+    fn save_load_merge_round_trip() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-config-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        save_config(&json!({"model":"a/b","theme":"dark"})).unwrap();
+        save_config(&json!({"theme":"light"})).unwrap();
+        let cfg = load_config();
+        assert_eq!(cfg["model"], "a/b");
+        assert_eq!(cfg["theme"], "light");
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

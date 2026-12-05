@@ -19,7 +19,8 @@
     "parity": "node parity/replay.mjs",
     "parity:record": "node parity/record.mjs",
     "tables:extract": "node --import tsx parity/extract-tables.mjs",
-    "parity:leaf": "node --import tsx parity/leaf-brief.mjs"
+    "parity:leaf": "node --import tsx parity/leaf-brief.mjs",
+    "parity:interop": "node --import tsx parity/interop-session.mjs && node --import tsx parity/interop-config.mjs"
   },
   "engines": {
     "node": ">=20"

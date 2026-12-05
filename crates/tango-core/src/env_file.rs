@@ -147,6 +147,7 @@ mod tests {
     }
     #[test]
     fn file_then_export_wins_then_edit_seen() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
         let dir = std::env::temp_dir().join("tango-env-file-rs");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
