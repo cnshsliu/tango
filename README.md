@@ -856,13 +856,13 @@ window/tokens + running cost) → `result` (per command). Side questions use req
 work too. After a finished prompt turn (never after an auto-started one, and only when it
 ended with `stopReason: stop`) the serve sends one more frame: `predict` with `options` — the
 model's guess at what the user types next, 1 to 4 short lines, from a quiet request with no tools
-that is written nowhere. One option is ghost text behind the cursor in the TUI's input (Tab takes
-it; typing anything else drops it); several go
-into the same inline panel a `?choice` block opens (its own layout row above the input: the chat
-scrolls up, nothing is covered or dimmed), titled as likely next replies, without the explain row.
-When a `?choice` panel is already open the guesses join it as extra numbered rows — a guess that
-repeats an option is dropped — so there is never a second panel; picking any row sends its text.
-Ghost text and the panel never show together, and nothing shows while a picker or dialog is open.
+that is written nowhere. The TUI shows them in the choices panel — the same panel a `?choice`
+block opens: a fixed-width column at the left edge (never centered), text left-aligned, every
+row wrapped rather than cut. With no ask open the panel is the guesses (titled as likely next
+replies, no explain row), one guess included; with a `?choice` panel open the guesses join it as
+extra numbered rows and a guess that repeats an option is dropped — so there is only ever one
+panel, in one place, in one look. Picking any row sends its text; nothing shows while a picker
+or dialog is open.
 `predictNext: false` in config turns it off. This is the seam the TUI —
 and later web/IDE shells — plug into; the core never knows which face is attached.
 
@@ -1056,8 +1056,8 @@ writes the commit message itself, the input box's draft is untouched). When a `/
 with the working tree unchanged, the model found nothing of this work to commit (the dirt left
 over is other sessions' WIP): the actions button then hides until the tree changes again or there
 is something to push, so it never advertises a commit that would only answer "nothing to commit".
-Clicking `下一步` opens the quick-reply picker — glued above the input rule,
-where the completions sit: the short answers that end most turns, picking one sends it as its own
+Clicking `下一步` opens the quick-reply picker — a panel of its own layout row just above
+the input (the chat scrolls up, nothing is covered): the short answers that end most turns, picking one sends it as its own
 turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
 `/todo` and go do it — its text becomes the prompt and it stays on the list until the model
 answers `?done`; the row previews the task),
