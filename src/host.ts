@@ -3,7 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 /**
- * Shared host wiring: every frontend (terminal REPL, serve protocol, task daemon)
+ * Shared host wiring: every frontend (serve protocol, one-shot, task daemon)
  * assembles its agent here so tools, permissions and diagnostics stay identical.
  * Nothing in this file prints to stdout except where a caller passes a printer.
  */
@@ -46,7 +46,7 @@ export function buildTools(): ToolRegistry {
   return tools;
 }
 
-/** Live permission state a host mutates (REPL /mode, serve set_mode, /permissions). */
+/** Live permission state a host mutates (serve set_mode, /permissions). */
 export interface PermState {
   mode: PermissionMode;
   ask?: AskFn;

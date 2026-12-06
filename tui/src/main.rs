@@ -159,7 +159,7 @@ fn entry() {
             }
         }
         None => match utf8.filter(|_| launch::core_is_rust()) {
-            // the native core: the CLI (one-shot, task, doctor, serve, repl) runs in here
+            // the native core: the CLI (one-shot, task, doctor, serve) runs in here
             Some(args) => {
                 static TUI: AtomicBool = AtomicBool::new(false);
                 let code = tango_core::cli::run(args, Some(&|a: &tango_core::cli::Args| {

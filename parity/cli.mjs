@@ -106,6 +106,7 @@ const CASES = [
     setup: async ({ work }) => { await writeFile(join(work, 'a.txt'), 'content here\n'); },
     steps: [
       { args: ['first prompt'] },
+      { args: ['repl'] }, // gone: an ordinary one-shot prompt now
       { args: ['--format', 'json', 'read the file'] },
       { args: ['--readonly', 'try something'] },
       { args: ['task', 'list'] },

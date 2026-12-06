@@ -1,6 +1,6 @@
 //! `tango` entry point: the TUI binary is what `tango` on PATH runs. Interactive
 //! launches open the TUI right here; every other use (one-shot prompts, task,
-//! serve, repl, --help, pipes) is handed to the Node CLI by exec, so no idle
+//! serve, --help, pipes) is handed to the Node CLI by exec, so no idle
 //! launcher process stays behind in either case.
 
 use std::ffi::OsString;
@@ -287,7 +287,7 @@ mod tests {
     fn everything_else_goes_to_the_node_cli() {
         assert_eq!(p(&[], false), None, "pipes / launchd");
         assert_eq!(p(&["list", "files"], true), None, "one-shot prompt");
-        for sub in ["task", "serve", "repl", "doctor"] {
+        for sub in ["task", "serve", "doctor"] {
             assert_eq!(p(&[sub], true), None, "{sub}");
         }
         for flag in ["-h", "--help", "-V", "--version", "--models", "--sessions"] {

@@ -1,12 +1,11 @@
 //! src/cli.ts: `tango` outside the TUI — one-shot prompts (text or --format json), --models,
-//! --sessions, `task`, `doctor`, `repl`, `serve`, `tui`. `run` is the whole command line.
+//! --sessions, `task`, `doctor`, `serve`, `tui`. `run` is the whole command line.
 use crate::agent::{Agent, Inbox, Live, LiveContext, Shared};
 use crate::host::{HostBus, HttpModel, Listener, PermState, SharedBus, Toolset};
-use crate::serve::{interface_language, parse_language, resolve_session_id, sessions_dir, VERSION, Opened};
+use crate::serve::{interface_language, parse_language, sessions_dir, VERSION, Opened};
 use serde_json::{json, Value};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 
 pub const HELP: &str = r#"tango __V__ — a light agent harness
@@ -25,7 +24,6 @@ usage:
   tango task rm <name>   remove a task
   tango task run [--loop]  run due tasks once, or keep running as a daemon
   tango serve            JSONL protocol on stdin/stdout for external UIs (TUI, web)
-  tango repl             line-mode REPL (dev fallback when the TUI isn't built)
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
 options:
   --cwd <dir>            work in <dir> (default: current directory)
@@ -76,7 +74,6 @@ pub struct Args {
     pub task: Option<Vec<String>>,
     pub serve: bool,
     pub tui: bool,
-    pub repl: bool,
     pub doctor: bool,
 }
 
@@ -157,7 +154,6 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         Some(&"task") => a.task = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"serve") => a.serve = true,
         Some(&"tui") => a.tui = true,
-        Some(&"repl") => a.repl = true,
         Some(&"doctor") => a.doctor = true,
         Some(_) => a.input = Some(rest.join(" ")),
         None => {}
@@ -180,7 +176,7 @@ fn text_of_joined(m: &Value) -> String {
     m["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect::<String>()).unwrap_or_default()
 }
 
-/// One line for a tool call in the REPL / permission prompt.
+/// One line for a tool call in the one-shot tool printer.
 fn tool_summary(call: &Value) -> String {
     let i = &call["input"];
     let key = ["command", "path", "url", "query", "pattern"].into_iter().find(|k| i[*k].is_string());
@@ -215,7 +211,7 @@ pub fn open_agent(args: &Args, perm: Shared<PermState>, abort: Arc<AtomicBool>, 
     Ok(Open { agent, store, cwd, moved_from, warning, sources, project, config })
 }
 
-/// makeAgent: one agent on an open session (the REPL's /new builds its next one here).
+/// makeAgent: one agent on an open session.
 #[allow(clippy::too_many_arguments)]
 fn make_agent(store: &Shared<crate::session::SessionStore>, cwd: &str, config: &Value, project: Option<&Value>, model: &Value, effort: Option<String>, max_tool_rounds: Option<u32>, perm: &Shared<PermState>, abort: &Arc<AtomicBool>, listeners: Vec<Listener>) -> A {
     let config = config.clone();
@@ -453,135 +449,28 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
     code
 }
 
-/// The REPL's ctrl-C (TS: readline's SIGINT event): answer "n" to a pending ask, interrupt a
-/// running turn, else quit. No SA_RESTART, so the blocked input read returns EINTR.
-#[cfg(unix)]
-mod sig {
-    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-    use std::sync::Arc;
-    pub static ABORT: AtomicPtr<AtomicBool> = AtomicPtr::new(std::ptr::null_mut());
-    pub static RUNNING: AtomicBool = AtomicBool::new(false);
-    pub static ANSWERING: AtomicBool = AtomicBool::new(false);
-    pub static ANSWER_NO: AtomicBool = AtomicBool::new(false);
-    pub static QUIT: AtomicBool = AtomicBool::new(false);
-
-    extern "C" fn on_int(_: libc::c_int) {
-        if ANSWERING.load(Ordering::SeqCst) {
-            ANSWER_NO.store(true, Ordering::SeqCst);
-            return;
-        }
-        if RUNNING.load(Ordering::SeqCst) {
-            let p = ABORT.load(Ordering::SeqCst);
-            if !p.is_null() {
-                unsafe {
-                    (*p).store(true, Ordering::SeqCst);
-                }
-            }
-            const MSG: &[u8] = b"\n\x1b[2m^C \xe2\x80\x94 interrupting\xe2\x80\xa6\x1b[0m\n";
-            unsafe {
-                libc::write(1, MSG.as_ptr() as *const libc::c_void, MSG.len());
-            }
-            return;
-        }
-        QUIT.store(true, Ordering::SeqCst);
-    }
-
-    pub fn install(abort: &Arc<AtomicBool>) {
-        ABORT.store(Arc::as_ptr(abort) as *mut AtomicBool, Ordering::SeqCst);
-        unsafe {
-            let mut sa: libc::sigaction = std::mem::zeroed();
-            sa.sa_sigaction = on_int as usize;
-            sa.sa_flags = 0;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        }
-    }
-}
-
-type Lines = Arc<Mutex<mpsc::Receiver<String>>>;
-
-/// The next input line: None at EOF; `flag` ends the wait when ctrl-C set it (it is cleared).
-fn next_line(rx: &Lines, flag: Option<&AtomicBool>) -> Option<String> {
-    loop {
-        if let Some(f) = flag.filter(|f| f.swap(false, Ordering::SeqCst)) {
-            return None;
-        }
-        match rx.lock().unwrap().recv_timeout(std::time::Duration::from_millis(50)) {
-            Ok(l) => return Some(l),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
-        }
-    }
+fn print(s: &str) {
+    out_write(&format!("{s}\n"));
 }
 
 fn tty_out() -> bool {
     std::io::stdout().is_terminal()
 }
 
-fn print(s: &str) {
-    out_write(&format!("{s}\n"));
-}
-
-/// The REPL's y/n gate: the next input line answers it.
-fn repl_ask(perm: &Shared<PermState>, rx: &Lines, project: &Option<Value>) -> crate::host::AskFn {
-    let (perm, rx) = (perm.clone(), rx.clone());
-    let project = project.clone();
-    Arc::new(move |call: &Value, reason: &str| {
-        out_write(&format!("\n{} {}: {}\n  {} — allow? [y/N/a=always] ", red("?"), call["name"].as_str().unwrap_or(""), tool_summary(call), dim(reason)));
-        #[cfg(unix)]
-        sig::ANSWERING.store(true, Ordering::SeqCst);
-        #[cfg(unix)]
-        let line = next_line(&rx, Some(&sig::ANSWER_NO));
-        #[cfg(not(unix))]
-        let line = next_line(&rx, None);
-        #[cfg(unix)]
-        sig::ANSWERING.store(false, Ordering::SeqCst);
-        let a = crate::jsstr::trim(&line.unwrap_or_default()).to_lowercase();
-        if a == "a" || a == "always" {
-            let rules = crate::permissions::suggest_rules(call);
-            if !rules.is_empty() {
-                let add = |mut c: Value, rules: &[String]| {
-                    let mut allow: Vec<String> = c["permissions"]["allow"].as_array().map(|x| x.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-                    for r in rules {
-                        if !allow.contains(r) {
-                            allow.push(r.clone());
-                        }
-                    }
-                    c["permissions"] = json!({"allow": allow});
-                    c
-                };
-                let where_ = match project.as_ref().and_then(|p| p["localRoot"].as_str()) {
-                    Some(lr) => crate::project_config::update_local_config(lr, |c| add(c, &rules)).unwrap_or_default(),
-                    None => {
-                        let next = add(crate::config::load_config(), &rules);
-                        let _ = crate::config::update_config(|m| {
-                            if let Value::Object(n) = next {
-                                *m = n;
-                            }
-                        });
-                        "config.json".to_string()
-                    }
-                };
-                let mut p = perm.lock().unwrap();
-                for r in &rules {
-                    if !p.rules.contains(r) {
-                        p.rules.push(r.clone());
-                    }
-                }
-                drop(p);
-                let s = if rules.len() > 1 { "s" } else { "" };
-                print(&dim(&format!("allow rule{s} saved ({where_}): {} · /permissions rm <rule> undoes it", rules.join(" · "))));
-            } else {
-                perm.lock().unwrap().mode = "auto".to_string();
-                print(&dim("nothing to remember for this call — permission mode → auto for this session"));
-            }
+fn stderr_lines(o: &Open, red_style: bool) {
+    let paint = |s: &str| if red_style { red(s) } else { s.to_string() };
+    if let Some(w) = &o.warning {
+        eprintln!("{}", paint(&format!("⚠ {w}")));
+    }
+    for src in &o.sources {
+        if let Some(e) = src["error"].as_str() {
+            eprintln!("{}", paint(&format!("⚠ 配置文件已跳过：{}（{e}）", src["path"].as_str().unwrap_or(""))));
         }
-        a == "y" || a == "yes" || a == "a" || a == "always"
-    })
+    }
 }
 
-/// The REPL's one-line tool printer (TTY only) and retry notes on stderr, after the gate.
-fn repl_listeners() -> Vec<Listener> {
+/// The one-shot's one-line tool printer (TTY only) and retry notes on stderr, after the gate.
+fn cli_listeners() -> Vec<Listener> {
     let before: Listener = Box::new(|name: &str, p: &mut Value| {
         if name == "before_tool" && tty_out() {
             let call = &p["call"];
@@ -596,233 +485,15 @@ fn repl_listeners() -> Vec<Listener> {
     vec![before, retry]
 }
 
-struct Repl {
-    agent: A,
-    store: Shared<crate::session::SessionStore>,
-    project: Option<Value>,
-    perm: Shared<PermState>,
-    models: Vec<Value>,
-    cfg0: Value,
-    cwd: String,
-    abort: Arc<AtomicBool>,
-}
-
-/// Line-mode REPL (the dev fallback). Returns false to close.
-fn handle_command(r: &mut Repl, line: &str) -> Result<bool, String> {
-    let body = &line[1..];
-    let mut parts = body.split_whitespace();
-    let cmd = parts.next().unwrap_or("");
-    let arg = parts.collect::<Vec<_>>().join(" ");
-    match cmd {
-        "" => Ok(true),
-        "help" => {
-            print(CMD_HELP);
-            Ok(true)
-        }
-        "exit" | "quit" | "q" => Ok(false),
-        "models" => {
-            print_models(&r.models, r.agent.model()["id"].as_str());
-            Ok(true)
-        }
-        "model" => {
-            if arg.is_empty() {
-                print(&format!("current model: {}", r.agent.model()["id"].as_str().unwrap_or("")));
-                return Ok(true);
-            }
-            match crate::config::pick_model(&r.models, &json!({}), Some(&arg)) {
-                Ok(next) => {
-                    let nid = next["id"].as_str().unwrap_or("").to_string();
-                    r.agent.set_model(next.clone());
-                    let mut cfg = r.cfg0.clone();
-                    cfg["model"] = json!(nid);
-                    let _ = crate::config::update_config(|m| {
-                        if let Value::Object(n) = cfg {
-                            *m = n;
-                        }
-                    });
-                    let problem = if crate::config::has_key(&next) { String::new() } else { format!(" ({})", crate::config::key_problem(&next).unwrap_or_default()) };
-                    print(&dim(&format!("model → {nid}{problem}")));
-                }
-                Err(e) => eprintln!("{}", red(&e)),
-            }
-            Ok(true)
-        }
-        "mode" => {
-            if ["confirm", "ask", "auto", "readonly"].contains(&arg.as_str()) {
-                r.perm.lock().unwrap().mode = arg.clone();
-            } else if !arg.is_empty() {
-                eprintln!("{}", red("mode must be ask, auto or readonly"));
-            }
-            print(&dim(&format!("permission mode: {}", r.perm.lock().unwrap().mode)));
-            Ok(true)
-        }
-        "sessions" => {
-            let list: Vec<Value> = crate::session::SessionStore::list(&sessions_dir(), false).into_iter().filter(|x| x["parent"].is_null()).collect();
-            print_sessions(&list);
-            Ok(true)
-        }
-        "compact" => {
-            let ok = r.agent.compact("manual").unwrap_or(false);
-            let n = r.store.lock().unwrap().message_count();
-            print(&dim(&if ok { format!("compacted → {n} messages in context") } else { "nothing worth compacting".to_string() }));
-            Ok(true)
-        }
-        "save-as-skill" | "skill" => {
-            if arg == "finish" || arg == "定稿" {
-                eprintln!("{}", red("usage: /save-as-skill finish <draft file>"));
-                for d in crate::skills::list_drafts() {
-                    print(&dim(&format!("  {d}")));
-                }
-                return Ok(true);
-            }
-            let fin = ["finish ", "定稿 "].iter().find_map(|k| arg.strip_prefix(k));
-            if let Some(file) = fin {
-                let root = if r.cwd.contains(".tango") { std::path::PathBuf::from(&r.cwd) } else { std::path::Path::new(&r.cwd).join(".tango").join("skills") };
-                match crate::skills::promote_draft(file, &root.to_string_lossy()) {
-                    Ok((_, f)) => {
-                        print(&dim(&format!("skill → {f}")));
-                        let g = crate::paths::tango_dir().join("skills");
-                        print(&dim(&format!("(project skill: {} · global: move it to {})", root.display(), g.display())));
-                    }
-                    Err(e) => eprintln!("{}", red(&e)),
-                }
-                return Ok(true);
-            }
-            let msgs = r.store.lock().unwrap().all_messages();
-            let first = msgs.iter().find(|m| m["role"] == "user").map(text_of).unwrap_or_default();
-            let title = if arg.is_empty() { if first.is_empty() { "workflow".to_string() } else { first } } else { arg.clone() };
-            let typed: Vec<crate::types::Message> = msgs.iter().filter_map(|m| serde_json::from_value(m.clone()).ok()).collect();
-            match crate::skills::save_draft(&title, (!arg.is_empty()).then_some(arg.as_str()), &typed, &r.cwd) {
-                Ok((f, _)) => {
-                    print(&dim(&format!("draft → {f}")));
-                    print(&dim("open it, write a real description + steps, then: /save-as-skill finish <file>"));
-                }
-                Err(e) => eprintln!("{}", red(&e)),
-            }
-            Ok(true)
-        }
-        "cost" => {
-            print(&dim(&format!("${:.4} this process · {} messages in context", r.agent.total_cost_usd(), r.store.lock().unwrap().message_count())));
-            Ok(true)
-        }
-        "new" => {
-            let store = crate::session::SessionStore::create(&sessions_dir(), &r.cwd, None, None, None, None).map_err(|e| e.to_string())?;
-            let store: Shared<crate::session::SessionStore> = Arc::new(Mutex::new(store));
-            let (config, _, project) = crate::project_config::resolve_config(&r.cwd);
-            let model = r.agent.model();
-            r.agent = make_agent(&store, &r.cwd, &config, project.as_ref(), &model, None, None, &r.perm, &r.abort, repl_listeners());
-            r.project = project;
-            let sid = store.lock().unwrap().id.clone();
-            r.store = store;
-            print(&dim(&format!("new session {}", crate::session::short_id(&sid))));
-            Ok(true)
-        }
-        _ => {
-            print(&format!("{}{}", red(&format!("unknown command /{cmd} — ")), dim("/help")));
-            Ok(true)
-        }
-    }
-}
-
-/// The line-mode REPL: stdin lines on a thread (lines typed during a turn queue up like TS).
-pub fn interactive(mut r: Repl) -> Result<(), String> {
-    let meta_cwd = r.store.lock().unwrap().meta().and_then(|m| m["cwd"].as_str().map(String::from)).unwrap_or_default();
-    let mode = r.perm.lock().unwrap().mode.clone();
-    let mid = r.agent.model()["id"].as_str().unwrap_or("").to_string();
-    let sid = crate::session::short_id(&r.store.lock().unwrap().id);
-    print(&dim(&format!("tango {VERSION} · {mid} · {mode} · session {sid} · {meta_cwd}")));
-    print(&dim("/help for commands\n"));
-    r.cfg0 = crate::config::load_config();
-    r.models = crate::config::load_models();
-    let (tx, rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(l) => {
-                    if tx.send(l).is_err() {
-                        return;
-                    }
-                }
-                Err(_) => return,
-            }
-        }
-    });
-    let rx: Lines = Arc::new(Mutex::new(rx));
-    r.perm.lock().unwrap().ask = Some(repl_ask(&r.perm, &rx, &r.project));
-    #[cfg(unix)]
-    sig::install(&r.abort);
-    #[cfg(unix)]
-    let quit: Option<&AtomicBool> = Some(&sig::QUIT);
-    #[cfg(not(unix))]
-    let quit: Option<&AtomicBool> = None;
-    loop {
-        out_write(&cyan("› "));
-        let Some(line) = next_line(&rx, quit) else { break };
-        if crate::jsstr::trim(&line).is_empty() {
-            continue;
-        }
-        if line.starts_with('/') {
-            if !handle_command(&mut r, &line)? {
-                break;
-            }
-            continue;
-        }
-        #[cfg(unix)]
-        sig::RUNNING.store(true, Ordering::SeqCst);
-        let mut streamed = false;
-        let res = r.agent.prompt(&line, vec![], None, &mut |ev: &Value| {
-            if ev["type"] == "text" {
-                streamed = true;
-                out_write(ev["delta"].as_str().unwrap_or(""));
-            }
-        });
-        #[cfg(unix)]
-        sig::RUNNING.store(false, Ordering::SeqCst);
-        match res {
-            Ok(msg) => {
-                let stop = msg["stopReason"].as_str().unwrap_or("stop").to_string();
-                if streamed {
-                    out_write("\n");
-                } else {
-                    print(&text_of(&msg));
-                }
-                if stop == "aborted" {
-                    print(&dim("[interrupted]"));
-                }
-                if tty_out() {
-                    print(&dim(&format!("${:.4} · {}", r.agent.total_cost_usd(), r.agent.model()["id"].as_str().unwrap_or(""))));
-                }
-            }
-            Err(e) => eprintln!("{}", red(&format!("error: {}", e.message()))),
-        }
-    }
-    r.agent.end("exit");
-    print(&dim(&format!("bye (${:.4} this session)", r.agent.total_cost_usd())));
-    Ok(())
-}
-
-fn stderr_lines(o: &Open, red_style: bool) {
-    let paint = |s: &str| if red_style { red(s) } else { s.to_string() };
-    if let Some(w) = &o.warning {
-        eprintln!("{}", paint(&format!("⚠ {w}")));
-    }
-    for src in &o.sources {
-        if let Some(e) = src["error"].as_str() {
-            eprintln!("{}", paint(&format!("⚠ 配置文件已跳过：{}（{e}）", src["path"].as_str().unwrap_or(""))) );
-        }
-    }
-}
-
-/// host.openAgent + the REPL's warnings (stderr) and tool printer.
-fn open_repl_agent(args: &Args, perm: &Shared<PermState>, abort: &Arc<AtomicBool>) -> Result<Open, String> {
+/// host.openAgent + the one-shot's warnings (stderr) and tool printer.
+fn open_cli_agent(args: &Args, perm: &Shared<PermState>, abort: &Arc<AtomicBool>) -> Result<Open, String> {
     // tknet's presets file: a stale copy is refreshed before the model is chosen (throttled;
     // a failure never holds up the start)
     let cfg = crate::config::load_config();
     let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &cfg);
-    let o = open_agent(args, perm.clone(), abort.clone(), repl_listeners())?;
+    let o = open_agent(args, perm.clone(), abort.clone(), cli_listeners())?;
     stderr_lines(&o, true);
-    // the REPL has no trust prompt: gated project keys stay off until trusted in the TUI
+    // a one-shot has no trust prompt: gated project keys stay off until trusted in the TUI
     if let Some(p) = o.project.as_ref().filter(|p| p["trusted"] != json!(true)) {
         let gated: Vec<&str> = p["gated"].as_array().map(|a| a.iter().filter_map(|g| g.as_str()).collect()).unwrap_or_default();
         if !gated.is_empty() {
@@ -851,7 +522,7 @@ fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>, abort: &Arc<Atomic
     a.cont = false;
     a.cwd = t["cwd"].as_str().filter(|c| !c.is_empty()).map(String::from).or_else(|| args.cwd.clone());
     a.yes = t["mode"] == "auto";
-    let o = open_repl_agent(&a, perm, abort)?;
+    let o = open_cli_agent(&a, perm, abort)?;
     let mut agent = o.agent;
     let msg = agent.prompt(t["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {}).map_err(|e| e.message())?;
     agent.end("exit");
@@ -1144,13 +815,13 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         return Ok(launch_tui(&args, tui));
     }
     // the TUI is the product: an interactive terminal with no prompt opens it
-    if !args.repl && args.input.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    if args.input.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         return Ok(launch_tui(&args, tui));
     }
     perm.lock().unwrap().mode = if args.yes { "auto" } else if args.readonly { "readonly" } else { "ask" }.to_string();
     if args.format.as_deref() == Some("json") {
         let input = args.input.clone().ok_or("--format json needs a prompt (tango --format json \"<prompt>\")")?;
-        // nothing but JSON lines on stdout: open the agent without the REPL's tool printer
+        // nothing but JSON lines on stdout: open the agent without the tool printer
         let run = Arc::new(Mutex::new(JsonRun { step: 0, tools: 0, total: [0; 4], cost: 0.0 }));
         let r2 = run.clone();
         let l: Listener = Box::new(move |name: &str, p: &mut Value| r2.lock().unwrap().on(name, p));
@@ -1169,12 +840,9 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         agent.end("exit");
         return Ok(code);
     }
-    let o = open_repl_agent(&args, &perm, &abort)?;
+    let o = open_cli_agent(&args, &perm, &abort)?;
     let mut agent = o.agent;
-    if let Some(input) = args.input.clone() {
-        return run_once(&mut agent, &input);
-    }
-    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-    interactive(Repl { agent, store: o.store, project: o.project, perm, models: vec![], cfg0: Value::Null, cwd, abort })?;
+    let input = args.input.unwrap_or_default();
+    return run_once(&mut agent, &input);
     Ok(0)
 }

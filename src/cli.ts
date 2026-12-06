@@ -1,4 +1,3 @@
-import { createInterface } from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -56,7 +55,6 @@ usage:
   tango task rm <name>   remove a task
   tango task run [--loop]  run due tasks once, or keep running as a daemon
   tango serve            JSONL protocol on stdin/stdout for external UIs (TUI, web)
-  tango repl             line-mode REPL (dev fallback when the TUI isn't built)
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
 options:
   --cwd <dir>            work in <dir> (default: current directory)
@@ -72,18 +70,6 @@ options:
 permissions (default "ask"): reads and edits inside the working directory run freely;
 deletes, git push/reset, sudo, writes outside cwd and similar ask first. One-shot runs
 cannot ask, so those calls are refused unless --yes is given.`;
-
-const CMD_HELP = `commands:
-  /model <id>  switch model (saved as default)
-  /models      list models
-  /mode [confirm|ask|auto|readonly]  show or change permission mode
-  /sessions    list sessions, newest first
-  /compact     summarize and drop older context
-  /save-as-skill [描述]  save this session's flow as a skill draft (then /save-as-skill finish <file>)
-  /cost        session cost
-  /new         start a fresh session
-  /help        this
-  /exit        quit (ctrl+d also works, ctrl+c interrupts a running turn)`;
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const red = (s: string) => `\x1b[31m${s}\x1b[0m`;
@@ -113,7 +99,6 @@ interface Args {
   task?: string[];
   serve?: boolean;
   tui?: boolean;
-  repl?: boolean;
   /** `tango doctor`: the /doctor checks in the shell, no session opened */
   doctor?: boolean;
 }
@@ -212,10 +197,6 @@ function parseArgs(argv: string[]): Args {
     a.tui = true;
     return a;
   }
-  if (rest[0] === 'repl') {
-    a.repl = true;
-    return a;
-  }
   if (rest[0] === 'doctor') {
     a.doctor = true;
     return a;
@@ -224,7 +205,7 @@ function parseArgs(argv: string[]): Args {
   return a;
 }
 
-/** Process-wide permission state; the REPL installs `ask`, one-shot runs leave it unset. */
+/** Process-wide permission state; one-shot runs leave `ask` unset (nothing can answer). */
 const perm: PermState = { mode: 'ask' };
 
 function toolSummary(call: ToolCallBlock): string {
@@ -239,18 +220,6 @@ function textOf(m: Message): string {
     .filter((b) => b.type === 'text')
     .map((b) => (b as { text: string }).text)
     .join('\n');
-}
-
-/** host.makeAgent + the REPL's one-line tool printer (stdout here is human output, not a protocol). */
-function replAgent(model: ModelSpec, store: SessionStore, cwd: string, cfg: Parameters<typeof makeAgent>[4] = {}): Agent {
-  const agent = makeAgent(model, store, cwd, perm, cfg);
-  // registered after the gate: a vetoed call is never announced as running
-  agent.events.on('before_tool', ({ call }) => {
-    if (process.stdout.isTTY) process.stdout.write(dim(`⚙ ${call.name} ${toolSummary(call)}\n`));
-  });
-  // stderr: a piped stdout stays the model's answer only
-  agent.events.on('retry', (info) => void process.stderr.write(dim(retryText(info) + '\n')));
-  return agent;
 }
 
 function printModels(models: ModelSpec[], current?: string): void {
@@ -287,15 +256,15 @@ function printSessions(sessions: SessionSummary[]): void {
   }
 }
 
-/** host.openAgent + the REPL's warnings and tool printer (stdout here is human output, not a protocol). */
-async function openReplAgent(args: Args): Promise<{ agent: Agent; store: SessionStore; resolved: Resolved }> {
+/** host.openAgent + the one-shot's warnings and tool printer (stdout here is human output, not a protocol). */
+async function openCliAgent(args: Args): Promise<{ agent: Agent; store: SessionStore; resolved: Resolved }> {
   // tknet's presets file: a stale copy is refreshed before the model is chosen (throttled; a
-  // failure never holds up the start) — this is the one-shot, the REPL and every scheduled task
+  // failure never holds up the start) — this is the one-shot and every scheduled task
   await refreshRemotePresets({ cfg: await loadConfig() }).catch(() => {});
   const { agent, store, warning, resolved } = await openAgent(args, perm);
   if (warning) console.error(red(`⚠ ${warning}`));
   for (const src of resolved.sources) if (src.error) console.error(red(`⚠ 配置文件已跳过：${src.path}（${src.error}）`));
-  // the REPL has no trust prompt: gated project keys stay off until trusted in the TUI
+  // a one-shot has no trust prompt: gated project keys stay off until trusted in the TUI
   if (resolved.project && resolved.project.trusted !== true && resolved.project.gated.length) {
     console.error(dim(`项目配置中的 ${resolved.project.gated.join(', ')} 未生效（项目未信任，可在 tango TUI 中确认）`));
   }
@@ -323,215 +292,6 @@ async function runOnce(agent: Agent, input: string): Promise<void> {
     console.error(dim('[interrupted]'));
     process.exitCode = 130;
   }
-}
-
-async function interactive(agent: Agent, store: SessionStore, resolved: Resolved): Promise<void> {
-  console.log(dim(`tango ${VERSION} · ${agent.model.id} · ${perm.mode} · session ${shortId(store.id)} · ${store.meta()?.cwd ?? ''}`));
-  console.log(dim('/help for commands\n'));
-
-  const cfg = await loadConfig();
-  const models = await loadModels();
-  const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: cyan('› ') });
-
-  let running = false;
-  let pumping = false;
-  let closed = false;
-  const queue: string[] = [];
-  // a pending y/n answer takes the next input line instead of the prompt queue
-  let answer: ((line: string) => void) | undefined;
-
-  perm.ask = (call, reason) =>
-    new Promise((resolveAsk) => {
-      process.stdout.write(`\n${red('?')} ${call.name}: ${toolSummary(call)}\n  ${dim(reason)} — allow? [y/N/a=always] `);
-      answer = async (line: string) => {
-        answer = undefined;
-        const a = line.trim().toLowerCase();
-        if (a === 'a' || a === 'always') {
-          // every `; && || |` segment gets its rule: the first alone would leave a risky
-          // tail uncovered, and the same command would ask again next time
-          const rules = suggestRules(call);
-          if (rules.length) {
-            // nearest scope, same as the serve /permissions add: the project's
-            // personal file inside a project, the global config outside
-            const add = (c: Config): Config => ({ ...c, permissions: { allow: [...new Set([...(c.permissions?.allow ?? []), ...rules])] } });
-            let where: string;
-            if (resolved?.project) where = updateLocalConfig(resolved.project.localRoot, add);
-            else {
-              const cfg = await loadConfig();
-              await saveConfig(add(cfg));
-              where = 'config.json';
-            }
-            perm.rules!.allow = [...new Set([...(perm.rules?.allow ?? []), ...rules])];
-            console.log(dim(`allow rule${rules.length > 1 ? 's' : ''} saved (${where}): ${rules.join(' · ')} · /permissions rm <rule> undoes it`));
-          } else {
-            perm.mode = 'auto';
-            console.log(dim('nothing to remember for this call — permission mode → auto for this session'));
-          }
-        }
-        resolveAsk(a === 'y' || a === 'yes' || a === 'a' || a === 'always');
-      };
-    });
-
-  rl.on('close', () => {
-    closed = true;
-  });
-
-  rl.on('SIGINT', () => {
-    if (answer) {
-      answer('n');
-      return;
-    }
-    if (running) {
-      agent.abort();
-      console.log(dim('\n^C — interrupting…'));
-    } else {
-      rl.close();
-    }
-  });
-
-  /** returns false when the REPL should close */
-  async function handleCommand(line: string): Promise<boolean> {
-    const [cmd, ...restArgs] = line.slice(1).split(/\s+/);
-    const arg = restArgs.join(' ').trim();
-    switch (cmd) {
-      case '':
-        return true;
-      case 'help':
-        console.log(CMD_HELP);
-        return true;
-      case 'exit':
-      case 'quit':
-      case 'q':
-        return false;
-      case 'models':
-        printModels(models, agent.model.id);
-        return true;
-      case 'model': {
-        if (!arg) return console.log(`current model: ${agent.model.id}`), true;
-        try {
-          const next = pickModel(models, {}, arg);
-          agent.setModel(next);
-          await saveConfig({ ...cfg, model: next.id });
-          console.log(dim(`model → ${next.id}${hasKey(next) ? '' : ` (${keyProblem(next)})`}`));
-        } catch (e: any) {
-          console.error(red(e.message));
-        }
-        return true;
-      }
-      case 'mode': {
-        if (arg === 'confirm' || arg === 'ask' || arg === 'auto' || arg === 'readonly') perm.mode = arg;
-        else if (arg) console.log(red('mode must be ask, auto or readonly'));
-        console.log(dim(`permission mode: ${perm.mode}`));
-        return true;
-      }
-      case 'sessions':
-        printSessions((await SessionStore.list(sessionsDir())).filter((x) => !x.parent));
-        return true;
-      case 'compact': {
-        const ok = await agent.compact();
-        console.log(dim(ok ? `compacted → ${store.messageCount()} messages in context` : 'nothing worth compacting'));
-        return true;
-      }
-      case 'save-as-skill':
-      case 'skill': {
-        try {
-          if (arg === 'finish' || arg === '定稿') {
-            console.error(red('usage: /save-as-skill finish <draft file>'));
-            for (const d of await listDrafts()) console.log(dim('  ' + d));
-            return true;
-          }
-          if (arg.startsWith('finish ') || arg.startsWith('定稿 ')) {
-            const file = arg.replace(/^(finish|定稿)\s+/, '');
-            const root = process.cwd().includes('.tango') ? process.cwd() : join(process.cwd(), '.tango', 'skills');
-            const s = await promoteDraft(file, root);
-            console.log(dim(`skill → ${s.file}`));
-            console.log(dim(`(project skill: ${root} · global: move it to ${join(tangoDir(), 'skills')})`));
-            return true;
-          }
-          const d = await saveDraft({
-            title: arg || textOf(store.allMessages().find((m) => m.role === 'user') ?? { role: 'user', content: [] }) || 'workflow',
-            description: arg || undefined,
-            messages: store.allMessages(),
-            cwd: process.cwd()
-          });
-          console.log(dim(`draft → ${d.file}`));
-          console.log(dim('open it, write a real description + steps, then: /save-as-skill finish <file>'));
-        } catch (e: any) {
-          console.error(red(e.message));
-        }
-        return true;
-      }
-      case 'cost':
-        console.log(dim(`$${agent.totalCostUsd.toFixed(4)} this process · ${store.messageCount()} messages in context`));
-        return true;
-      case 'new': {
-        store = await SessionStore.create(sessionsDir(), process.cwd());
-        const r = await resolveConfig(process.cwd());
-        agent = replAgent(agent.model, store, process.cwd(), { ...r.config, projectDir: r.project?.root });
-        console.log(dim(`new session ${shortId(store.id)}`));
-        return true;
-      }
-      default:
-        console.log(red(`unknown command /${cmd} — ${dim('/help')}`));
-        return true;
-    }
-  }
-
-  async function handle(line: string): Promise<void> {
-    if (!line.trim()) return;
-    if (line.startsWith('/')) {
-      if (!(await handleCommand(line))) {
-        queue.length = 0;
-        rl.close();
-      }
-      return;
-    }
-    running = true;
-    let streamed = false;
-    try {
-      const msg = await agent.prompt(line, (ev) => {
-        if (ev.type === 'text') {
-          streamed = true;
-          process.stdout.write(ev.delta);
-        }
-      });
-      if (!streamed) console.log(textOf(msg));
-      else process.stdout.write('\n');
-      if (msg.stopReason === 'aborted') console.log(dim('[interrupted]'));
-      if (process.stdout.isTTY) console.log(dim(`$${agent.totalCostUsd.toFixed(4)} · ${agent.model.id}`));
-    } catch (e: any) {
-      console.error(red(`error: ${e?.message ?? e}`));
-    }
-    running = false;
-  }
-
-  async function pump(): Promise<void> {
-    if (pumping) return;
-    pumping = true;
-    while (queue.length) {
-      const line = queue.shift();
-      if (line !== undefined) await handle(line);
-      if (!closed) rl.prompt();
-    }
-    pumping = false;
-  }
-
-  rl.on('line', (raw) => {
-    if (answer) return answer(raw);
-    queue.push(raw);
-    void pump();
-  });
-
-  rl.prompt();
-  await new Promise<void>((resolve) => rl.once('close', resolve));
-  // piped input: readline closes at EOF while queued lines may still be pending
-  while (pumping || queue.length) {
-    if (!pumping) await pump();
-    else await new Promise((r) => setImmediate(r));
-  }
-  if (running) agent.abort();
-  await agent.end('exit');
-  console.log(dim(`bye ($${agent.totalCostUsd.toFixed(4)} this session)`));
 }
 
 async function taskMain(args: Args, rest: string[]): Promise<void> {
@@ -580,7 +340,7 @@ async function taskMain(args: Args, rest: string[]): Promise<void> {
 
 async function runTask(t: Task, args: Args): Promise<RunResult> {
   perm.mode = t.mode === 'auto' ? 'auto' : 'readonly'; // headless: nothing can answer "ask"
-  const { agent, store } = await openReplAgent({ ...args, input: undefined, resume: undefined, continue: false, cwd: t.cwd ?? args.cwd, yes: t.mode === 'auto' });
+  const { agent, store } = await openCliAgent({ ...args, input: undefined, resume: undefined, continue: false, cwd: t.cwd ?? args.cwd, yes: t.mode === 'auto' });
   const msg = await agent.prompt(t.prompt, () => {});
   await agent.end('exit');
   const text = (textOf(msg) ?? '').trim();
@@ -665,7 +425,7 @@ async function main(): Promise<void> {
   const rescued = rescueLaunchDir(launchLang);
   if (rescued) {
     // serve (and so the TUI) shows it as a chat line: serve.ts reads the variable; a
-    // one-shot or REPL run prints it here
+    // a one-shot run prints it here
     process.env.TANGO_LAUNCH_NOTICE = rescued;
     if (!args.serve && !args.tui) {
       const tail = launchLang === 'zh' ? `本次改用 ${homedir()}` : `using ${homedir()} this run`;
@@ -690,11 +450,11 @@ async function main(): Promise<void> {
   if (args.serve) return serveStdio(args);
   if (args.tui) return launchTui(args);
   // the TUI is the product: an interactive terminal with no prompt opens it
-  if (!args.repl && !args.input && process.stdin.isTTY && process.stdout.isTTY) return launchTui(args);
+  if (!args.input && process.stdin.isTTY && process.stdout.isTTY) return launchTui(args);
   perm.mode = args.yes ? 'auto' : args.readonly ? 'readonly' : 'ask';
   if (args.format === 'json') {
     if (!args.input) throw new Error('--format json needs a prompt (tango --format json "<prompt>")');
-    // nothing but JSON lines on stdout: open the agent without the REPL's tool printer
+    // nothing but JSON lines on stdout: open the agent without the tool printer
     const { agent, store, warning, resolved } = await openAgent(args, perm);
     if (warning) console.error(`⚠ ${warning}`);
     for (const src of resolved.sources) if (src.error) console.error(`⚠ 配置文件已跳过：${src.path}（${src.error}）`);
@@ -702,9 +462,8 @@ async function main(): Promise<void> {
     await agent.end('exit');
     return;
   }
-  const { agent, store, resolved } = await openReplAgent(args);
+  const { agent, store, resolved } = await openCliAgent(args);
   if (args.input) return runOnce(agent, args.input);
-  await interactive(agent, store, resolved);
 }
 
 main().catch((e) => {

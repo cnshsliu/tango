@@ -1,7 +1,7 @@
 /**
  * Per-turn workspace checkpoints (design spec §3.1): one git snapshot before a
  * prompt's FIRST write-effect tool call. Installed on the shared event bus, so
- * REPL, serve and the task daemon all checkpoint identically.
+ * Serve, one-shot runs and the task daemon all checkpoint identically.
  */
 import { takeSnapshot } from './git-snapshot.js';
 import type { EventBus } from './events.js';

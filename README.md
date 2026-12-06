@@ -181,7 +181,7 @@ npm run build && (cd tui && cargo build --release) && tango          # TUI
 Install globally (`npm link`) after `npm run build` and `cargo build --release` in `tui/`;
 `tango` / `tang` are the bin names. Both point at the Rust binary `tui/target/release/tango-tui`:
 an interactive launch (`tango`, `-c`, `-r`, `-m`, `-y`, `--readonly`, `--cwd`, `tango tui`)
-opens the TUI in that process. Everything else (prompts, `task`, `serve`, `repl`, `--help`,
+opens the TUI in that process. Everything else (prompts, `task`, `serve`, `--help`,
 pipes) runs in the same process too: the binary embeds the native core (`crates/tango-core`,
 a Rust rewrite of `src/`), and the session's `serve` child is this binary with `serve`, so
 neither Node nor a launcher process is involved. `TANGO_CORE=ts` selects the Node CLI
@@ -214,7 +214,6 @@ tango -m <model> -y    TUI options: model, auto mode (or --readonly)
 tango [prompt...]      run one prompt and exit (also when stdin is a pipe)
 tango --format json [prompt...]   same, but JSON lines on stdout for scripts and CI
 tango --models         list models   tango --sessions   list sessions   --cwd <dir>
-tango repl             line-mode REPL — dev fallback, not the product
 tango doctor           the /doctor checks in the shell (git, home, key, proxy, servers); no session
 tango tui              start the Rust TUI from node (dev; TANGO_TUI=<path> picks the binary)
 tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
@@ -1452,14 +1451,14 @@ src/core/
                 + process_logs/process_stop/process_list (state in core/processes.ts)
                 + task (sub-agent delegation; host.ts runs the sub-agents)
                 office/ = office_read (zip + xml readers) + office_write (zip writer, docx/xlsx)
-src/host.ts     shared agent assembly for every host (REPL, serve, tasks)
+src/host.ts     shared agent assembly for every host (serve, one-shot, tasks)
 src/serve.ts    tango serve: JSONL protocol for external UIs (the TUI seam)
-src/cli.ts      REPL / one-shot entry
+src/cli.ts      one-shot / task / serve entry
 ```
 
 Design rules (keep them):
 
-1. `core` stays UI-free; shells (REPL, TUI, message bots) sit on top of `Agent`.
+1. `core` stays UI-free; shells (TUI, serve, message bots) sit on top of `Agent`.
 2. New capability = a tool or an event handler, not a change to the loop.
 3. `types.ts` imports nothing; adapters translate, core never speaks vendor formats.
 
