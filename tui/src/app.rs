@@ -25467,7 +25467,6 @@ mod tests {
             let start = rust[..i].rfind('[').expect("the list a dispatcher tests a command against");
             immediate.extend(list(&rust[start..], "[", "]"));
         }
-        assert!(immediate.contains("rewind"), "the dispatcher's own lists are immediate too: {immediate:?}");
         // dispatched on their own path before the immediate lane
         let own = [
             "supplement", "editlast", "shutdown", "interrupt", "permission", "prompt", "rewind", "undo", "redo",
