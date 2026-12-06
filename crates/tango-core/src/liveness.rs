@@ -135,7 +135,6 @@ fn chrono_like_parse(s: &str) -> Result<f64, ()> {
     Ok(((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64) as f64) * 1000.0)
 }
 
-#[cfg(unix)]
 #[cfg(not(unix))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
