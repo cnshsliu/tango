@@ -97,6 +97,8 @@ pub struct Serve {
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
     checking_subtasks: AtomicBool,
     warming: Shared<tools2::Warming>,
+    /// how the last finished turn stopped (a prediction follows only a clean one)
+    last_stop: Mutex<String>,
 }
 
 pub fn parse_language(value: &str) -> Option<&'static str> {
@@ -859,6 +861,8 @@ enum Job {
     Notify(mpsc::Sender<()>),
     /// a keep-alive ask on the worker (session warming)
     Warm,
+    /// predict the user's next message (after a finished turn)
+    Predict,
 }
 
 pub fn run(mut args: Args) -> i32 {
@@ -928,7 +932,7 @@ pub fn run(mut args: Args) -> i32 {
         flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
         req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
         sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
-        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(), looper: Default::default(), me: Default::default(), bg_watch: Default::default(), subagent_prompts: Default::default(), seen_subtasks: Default::default(), checking_subtasks: AtomicBool::new(false), warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
+        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(), looper: Default::default(), me: Default::default(), bg_watch: Default::default(), subagent_prompts: Default::default(), seen_subtasks: Default::default(), checking_subtasks: AtomicBool::new(false), warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))), last_stop: Mutex::new(String::new()),
     });
     run_serve(sv, args, config, mcp, moved_from, lock_file)
 }
@@ -1108,6 +1112,12 @@ impl Serve {
         if idle {
             self.check_subtasks_later();
         }
+        // the prediction rides on the worker like any turn: never concurrent with one
+        if idle && self.last_stop.lock().unwrap().as_str() == "stop" {
+            if let Some(tx) = self.jobs.lock().unwrap().as_ref() {
+                let _ = tx.send(Job::Predict);
+            }
+        }
         if self.goal.lock().unwrap().text.is_some() {
             self.maybe_continue_goal(agent);
         }
@@ -1145,6 +1155,11 @@ impl Serve {
                 out.send(json!({"type": "stream", "event": ev}));
             }
         });
+        match &r {
+            // auto-started turns (goal, loop, autorun) are not answered by the user: no prediction
+            Ok(m) => *self.last_stop.lock().unwrap() = if auto { String::new() } else { m["stopReason"].as_str().unwrap_or("stop").to_string() },
+            Err(_) => *self.last_stop.lock().unwrap() = String::new(),
+        }
         if !auto {
             match r {
                 Ok(msg) => {
@@ -1391,6 +1406,7 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
                     let _ = tx.send(());
                 }
                 Job::Warm => svw.warm(&mut agent),
+                Job::Predict => svw.predict(&mut agent),
                 Job::End(reason, id) => {
                     agent.end(&reason);
                     cleanup();
@@ -1654,3 +1670,5 @@ mod signal {
         });
     }
 }
+#[path = "serve_predict.rs"]
+mod predict;

@@ -349,7 +349,7 @@ fn text_blocks(m: &Value) -> String {
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
-    fn stream_model(&mut self, req: &Value, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
+    pub(crate) fn stream_model(&mut self, req: &Value, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
         let retries = self.model().get("retries").and_then(Value::as_f64).or(self.retries);
         let mut req = req.clone();
         if let Some(r) = retries {

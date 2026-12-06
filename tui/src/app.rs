@@ -2671,6 +2671,11 @@ pub struct App {
     serve_branch: String,
     /// the current session's display name (/name) — status bar shows it over the id
     session_name: String,
+    /// the predicted next reply as ghost text: (the input when it was predicted, the text);
+    /// shown and Tab-accepted only while the input is still exactly that
+    ghost: Option<(Vec<char>, String)>,
+    /// /predict options shown in the quick-reply picker (ids p0, p1 …)
+    predict_options: Vec<String>,
     /// /alias: a short name every session-id argument accepts (status bar shows it)
     session_alias: String,
     /// browser-style session history: ids left by a switch (/back pops) and ids /back left
@@ -2791,6 +2796,8 @@ impl App {
             stream: String::new(),
             thinking: String::new(),
             input: Vec::new(),
+            ghost: None,
+            predict_options: Vec::new(),
             cursor: 0,
             pastes: Vec::new(),
             next_paste: 1,
@@ -8556,6 +8563,14 @@ impl App {
                     }
                 }
                 PickerKind::QuickReply => {
+                    if let Some(n) = item.id.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).filter(|n| *n < self.predict_options.len()) {
+                        // a predicted reply from the quick picker: sent as typed
+                        let text = self.predict_options[n].clone();
+                        self.predict_options.clear();
+                        self.commit_prompt(serve, &text, Some(item.label.clone()));
+                        return;
+                    }
+                    self.predict_options.clear();
                     if item.id == "todo" {
                         // take the first open note and go do it — the same as Enter on it in
                         // /todo: its text becomes the next prompt and it leaves the list
@@ -8646,6 +8661,7 @@ impl App {
     /// /commit-push and /commit-pr go out as a prompt: during a turn they queue the way Enter
     /// does, instead of a second prompt overwriting the running one's id
     fn commit_prompt(&mut self, serve: &mut Serve, prompt: &str, label: Option<String>) {
+        self.ghost = None;
         if self.busy {
             self.enqueue_prompt(prompt.to_string(), vec![], label);
         } else {
@@ -9693,6 +9709,12 @@ impl App {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
             // the argument menu of the command being typed, when it is not open
+            // Tab takes the ghost text when the input is still what it was predicted for
+            KeyCode::Tab if self.picker.is_none() && self.viewer.is_none() && self.ghost.as_ref().is_some_and(|(at, _)| *at == self.input && self.cursor == self.input.len()) => {
+                let text = self.ghost.take().map(|(_, t)| t).unwrap_or_default();
+                self.input.extend(text.chars());
+                self.cursor = self.input.len();
+            }
             KeyCode::Tab if self.picker.is_none() && self.viewer.is_none() => {
                 let t = self.input.iter().collect::<String>();
                 let tt = t.trim();
@@ -10396,6 +10418,26 @@ impl App {
                         tr!("项目 {root} 的配置待信任 · /trust 处理" | "The config of {root} is waiting to be trusted · /trust"),
                         Tone::Muted,
                     );
+                }
+            }
+            "predict" => {
+                // one option: ghost text behind the cursor (Tab takes it); several: the picker
+                if self.permission.is_some() || self.picker.is_some() || self.viewer.is_some() {
+                    return;
+                }
+                let options: Vec<String> = v["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(|o| o.replace('\n', " ").to_string())).filter(|o| !o.is_empty()).collect()).unwrap_or_default();
+                match options.len() {
+                    1 => {
+                        if self.input.is_empty() {
+                            self.ghost = Some((Vec::new(), options[0].clone()));
+                        }
+                    }
+                    2.. => {
+                        self.predict_options = options.clone();
+                        let items: Vec<PickItem> = options.iter().enumerate().map(|(i, o)| PickItem { group: String::new(), id: format!("p{i}"), label: o.chars().take(48).collect(), note: t("模型预测的下一句", "predicted next reply").to_string(), warn: false, current: i == 0 }).collect();
+                        self.picker = Some(Picker::new(PickerKind::QuickReply, items));
+                    }
+                    _ => {}
                 }
             }
             "notice" => {
@@ -14225,7 +14267,18 @@ impl App {
                     })
                     .collect()
             }
-            _ => layout.lines.into_iter().map(Line::from).collect(),
+            _ => {
+                // the prediction trails the typed text in grey: one row, cursor at the end
+                let ghost: Option<String> = match &self.ghost {
+                    Some((at, text)) if layout.lines.len() == 1 && self.cursor == self.input.len() && self.cursor == at.len() && at[..] == *self.input => Some(text.clone()),
+                    _ => None,
+                };
+                let muted = self.theme.style(Tone::Muted);
+                layout.lines.into_iter().enumerate().map(move |(i, line)| match (&ghost, i) {
+                    (Some(text), 0) => Line::from(vec![Span::from(line), Span::styled(text.clone(), muted)]),
+                    _ => Line::from(line),
+                }).collect()
+            },
         };
         let text_top = self.input_text_top();
         // the choices panel carries the typing on its own-answer line: no draft here then
@@ -23869,6 +23922,44 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_single_prediction_is_ghost_text_that_tab_accepts() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(json!({"type": "predict", "options": ["looks good, continue"]}), &mut serve);
+        assert_eq!(app.ghost.as_ref().map(|g| g.1.as_str()), Some("looks good, continue"));
+        assert!(app.input.is_empty(), "a prediction types nothing by itself");
+        // typing anything else drops it; Tab then does what Tab does
+        app.input = vec!['n', 'o'];
+        app.cursor = 2;
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "no");
+        // predicted with the input as it is: Tab takes the whole text
+        app.input.clear();
+        app.cursor = 0;
+        app.frame(json!({"type": "predict", "options": ["looks good, continue"]}), &mut serve);
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "looks good, continue");
+        assert!(app.ghost.is_none());
+        assert!(serve.sent.is_empty(), "Tab only fills the input; sending is still Enter");
+    }
+
+    #[test]
+    fn several_predictions_open_the_quick_picker() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(json!({"type": "predict", "options": ["go on", "wait, why?"]}), &mut serve);
+        assert!(app.ghost.is_none());
+        assert!(app.picker.is_some());
+        if let Some(p) = app.picker.as_mut() {
+            p.sel = 1;
+        }
+        app.accept_picker(&mut serve);
+        let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
+        assert_eq!(sent[0]["text"], "wait, why?");
+        assert!(app.predict_options.is_empty(), "retired with the picker");
+    }
+
     fn accept_on_suggest_panel_sends_and_retires() {
         let mut app = App::new();
         let mut serve = Serve::mock();

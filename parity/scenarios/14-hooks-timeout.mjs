@@ -5,7 +5,7 @@ export default async () => {
   const m = await mockModel([() => say('ok')]);
   const { home, work } = await tmpHome();
   await writeModels(home, m.port);
-  await writeFile(join(home, 'config.json'), JSON.stringify({
+  await writeFile(join(home, 'config.json'), JSON.stringify({ predictNext: false,
     model: 'mock/mock',
     hooks: { Stop: [{ command: 'node -e "setTimeout(() => {}, 5000)"', timeout: 0.5 }] }
   }));

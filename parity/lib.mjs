@@ -51,8 +51,9 @@ export async function tmpHome() {
 }
 
 export async function writeModels(home, port, extra = {}) {
-  // pin the default to the mock: no real endpoint may be touched by a fixture
-  await writeFile(join(home, 'config.json'), JSON.stringify({ model: 'mock/mock' }) + '\n');
+  // pin the default to the mock: no real endpoint may be touched by a fixture.
+  // predictNext off: the Rust-only prediction would add a frame the TS reference never sends
+  await writeFile(join(home, 'config.json'), JSON.stringify({ model: 'mock/mock', predictNext: false }) + '\n');
   await writeFile(
     join(home, 'models.json'),
     JSON.stringify([

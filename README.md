@@ -850,7 +850,12 @@ sets) is read by the TUI alone: this run's interface language, over the setting.
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
 `btw_stream` frames and never enter session history. stdin EOF lets queued work finish, so pipes
-work too. This is the seam the TUI —
+work too. After a finished prompt turn (never after an auto-started one, and only when it
+ended with `stopReason: stop`) the serve sends one more frame: `predict` with `options` — the
+model's guess at what the user types next, 1 to 4 short lines, from a quiet request with no tools
+that is written nowhere. One option is ghost text behind the cursor in the TUI's input (Tab takes
+it; typing anything else drops it); several open the quick-reply picker with them as rows.
+`predictNext: false` in config turns it off. This is the seam the TUI —
 and later web/IDE shells — plug into; the core never knows which face is attached.
 
 A content-policy refusal (zhipu `1301`, qwen `data_inspection_failed`, deepseek "Content Exists Risk",
@@ -1400,6 +1405,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
 | `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
+| `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |
 | `permissions` | `{ "allow": [rules] }` (see "Permissions rules"; trust-gated in project files) | `/permissions add` |
