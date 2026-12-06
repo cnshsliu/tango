@@ -2559,6 +2559,9 @@ pub struct App {
     /// ids of tool calls that started but have not produced a result yet —
     /// their ⚙ lines keep the gear color cycling
     running_tools: std::collections::HashSet<String>,
+    /// the arguments a running call has streamed so far, by call id — what its ⚙ line shows
+    /// (as a brief) and what double-click opens (whole), while the tool is still running
+    tool_args: std::collections::HashMap<String, String>,
     /// thinking-bar animation frame (~120ms steps); only advances while busy
     think_frame: u128,
     prompt_id: u64,
@@ -2850,6 +2853,7 @@ impl App {
             focus: false,
             busy: false,
             running_tools: std::collections::HashSet::new(),
+            tool_args: std::collections::HashMap::new(),
             think_frame: 0,
             chat_roomy: false,
             full_access: None,
@@ -10431,8 +10435,36 @@ impl App {
                         }
                         self.output_arrived("tool_call");
                     }
-                    // the arguments of a call the model is still writing are the model's output
-                    Some("tool_call_delta") => self.output_arrived("tool_call"),
+                    // the arguments of a call the model is still writing are the model's output —
+                    // and they are what the running line shows, so a long-running command can
+                    // be read (and double-clicked open) before it finishes
+                    Some("tool_call_delta") => {
+                        let id = ev["id"].as_str().unwrap_or_default().to_string();
+                        let piece = ev["delta"].as_str().unwrap_or_default();
+                        if !id.is_empty() && !piece.is_empty() {
+                            let args = self.tool_args.entry(id.clone()).or_default();
+                            args.push_str(piece);
+                            let args = args.clone();
+                            let name = self
+                                .lines
+                                .iter()
+                                .rposition(|l| l.tool_id.as_deref() == Some(id.as_str()))
+                                .and_then(|i| self.lines[i].text.split(' ').nth(1).map(String::from))
+                                .unwrap_or_default();
+                            if let Some(line) = self.lines.iter_mut().rfind(|l| l.tool_id.as_deref() == Some(id.as_str())) {
+                                line.call = Some(args.clone());
+                                if let Ok(input) = serde_json::from_str::<Value>(&args) {
+                                    if input.is_object() {
+                                        // whole once parseable: the viewer shows the command, not JSON
+                                        let full = Self::call_summary(&input);
+                                        line.call = Some(full.clone());
+                                        line.text = format!("⚙ {name} {}", fit_call(&full, BRIEF_CHARS));
+                                    }
+                                }
+                            }
+                        }
+                        self.output_arrived("tool_call");
+                    }
                     _ => {}
                 }
             }
@@ -10508,6 +10540,7 @@ impl App {
                 self.last_output = Some(std::time::Instant::now());
                 let id = v["call"]["id"].as_str().unwrap_or_default().to_string();
                 if !id.is_empty() {
+                    self.tool_args.remove(&id);
                     self.running_tools.remove(&id);
                 }
                 let name = v["call"]["name"].as_str().unwrap_or("?");
@@ -10577,6 +10610,7 @@ impl App {
             }
             "turn_end" => {
                 self.running_tools.clear();
+                self.tool_args.clear();
                 self.turn_finished();
                 if let Some(c) = v["totalCostUsd"].as_f64() {
                     self.cost = c;
@@ -13274,6 +13308,7 @@ impl App {
         if !self.busy {
             // an interrupted/abandoned turn must not leave a gear spinning forever
             self.running_tools.clear();
+            self.tool_args.clear();
         }
         self.think_frame = if cfg!(test) {
             0 // deterministic colors; the wave math is unit-tested separately
@@ -18523,6 +18558,37 @@ mod tests {
         app.open_transcript();
         let t = &app.viewer.as_ref().unwrap().text;
         assert!(t.contains("  $   curl xxx"), "{t}");
+    }
+
+    #[test]
+    fn a_running_call_shows_its_command_as_the_arguments_arrive() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        let ev = |v: Value| Event::Server(0, v);
+        app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}})), &mut serve);
+        assert_eq!(app.lines.last().unwrap().text, "⚙ bash …", "nothing to show yet");
+        // the arguments stream in pieces: a partial JSON is kept whole for the viewer only
+        app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_delta","id":"t1","delta":"{\"command\": \"npm test && sleep"}})), &mut serve);
+        assert_eq!(app.lines.last().unwrap().text, "⚙ bash …", "not parseable yet: the brief waits");
+        assert_eq!(App::line_viewer_text(app.lines.last().unwrap()).as_deref(), Some("$ {\"command\": \"npm test && sleep"));
+        // complete: the row reads as the command, long before any result exists
+        app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_delta","id":"t1","delta":" 900\", \"timeout\": 1200}"}})), &mut serve);
+        assert_eq!(app.lines.last().unwrap().text, "⚙ bash npm test && sleep 900");
+        assert!(app.running_tools.contains("t1"), "still running");
+        assert_eq!(App::line_viewer_text(app.lines.last().unwrap()).as_deref(), Some("$ npm test && sleep 900"));
+        // drawn on a narrow terminal the brief is fitted, one row
+        let mut t = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let shown = app.chat_lines().last().unwrap().text.clone();
+        assert!(display_width(&shown) <= 30, "{shown}");
+        // the result freezes the same line, with the whole command kept
+        app.handle(ev(json!({"type":"tool_result","call":{"id":"t1","name":"bash","input":{"command":"npm test && sleep 900","timeout":1200}},"ms":9,"output":"ok"})), &mut serve);
+        let line = app.lines.last().unwrap();
+        assert_eq!(line.text, "⚙ bash npm test && sleep 900 · 9ms");
+        assert_eq!(line.call.as_deref(), Some("npm test && sleep 900"));
+        assert!(app.tool_args.is_empty(), "retired with the call");
     }
 
     #[test]

@@ -69,6 +69,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Park a half-written draft | Alt+S (press again to restore) |
 | Edit a draft in Neovim | Ctrl+E, or `/nvim` |
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
+| See what a still-running tool is doing | Its `⚙` line shows the command as soon as the model has finished writing it (a long `bash` no longer reads as `bash …` for minutes); double-click the line to open the whole command while it runs. The elapsed time is on the idle rule |
 | See what a turn produced at a glance | Each finished turn ends with a muted `✓ 本轮：…` line: the answer's whole first line, wrapped when long, never cut. `/recap` instead summarizes the whole conversation |
 | Fold a whole turn to one line, or open it | Alt+F, or double-click its `Worked for 35s ⌄` line: folded, only `Worked for 35s ›` stays under your prompt |
 | Open or fold a run of tool calls | Alt+G (the newest run), or double-click its `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` line |
