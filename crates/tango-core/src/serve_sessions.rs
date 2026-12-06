@@ -68,18 +68,39 @@ impl Serve {
                     Err(e) => self.reply(cmd, false, Some(json!({"error": e})), None),
                 }
             }
+            "session_alias" => {
+                let alias = crate::jsstr::trim(&arg(cmd, "alias")).to_string();
+                let target = if cmd["session"].is_null() { Ok(self.st().id.clone()) } else { resolve_session_id(&arg(cmd, "session")) };
+                let r = target.and_then(|id| {
+                    if alias.chars().count() > 32 || alias.chars().any(|c| c.is_whitespace()) {
+                        return Err(format!("alias: at most 32 characters, no whitespace (got \"{alias}\")"));
+                    }
+                    // one alias names one session: a taken alias is refused, whoever holds it
+                    if !alias.is_empty() {
+                        let taken: Vec<String> = SessionStore::list(&sessions_dir(), true).iter().filter(|s| s["id"].as_str() != Some(id.as_str()) && s["alias"].as_str().map(|a| a.eq_ignore_ascii_case(&alias)).unwrap_or(false)).filter_map(|s| s["id"].as_str().map(crate::session::short_id)).collect();
+                        if let Some(t) = taken.first() {
+                            return Err(format!("alias \"{alias}\" already names session {t}"));
+                        }
+                    }
+                    let write = |st: &mut SessionStore| st.set_alias((!alias.is_empty()).then_some(alias.as_str()));
+                    if id == self.st().id { write(&mut self.st()) } else { write(&mut SessionStore::open(&sessions_dir(), &id).map_err(|e| e.to_string())?) }.map_err(|e| e.to_string())?;
+                    Ok(id)
+                });
+                match r {
+                    Ok(id) => {
+                        let set = !alias.is_empty();
+                        self.ok(cmd, json!({"session": id, "alias": if set { json!(alias) } else { Value::Null }, "cleared": !set}))
+                    }
+                    Err(e) => self.fail(cmd, e),
+                }
+            }
             "rename" => {
                 let name = crate::jsstr::trim(&arg(cmd, "name")).to_string();
                 if name.is_empty() {
                     self.fail(cmd, "rename: empty name");
                     return true;
                 }
-                let cwd = self.cwd();
-                let mut st = self.st();
-                let created = st.meta().and_then(|m| m["createdAt"].as_str().map(String::from)).unwrap_or_else(|| crate::session::iso_of(std::time::SystemTime::now()));
-                let e = json!({"kind": "meta", "id": st.id, "createdAt": created, "cwd": cwd, "name": name});
-                let _ = st.append(e);
-                drop(st);
+                let _ = self.st().write_meta(json!({"name": name}));
                 self.ok(cmd, json!({"name": name}));
             }
             "find" => self.find(cmd),

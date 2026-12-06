@@ -207,27 +207,42 @@ impl SessionStore {
         self.append(e)
     }
 
-    pub fn rename(&mut self, name: &str) -> std::io::Result<()> {
-        let meta = self.meta();
-        let mut e = json!({
-            "kind": "meta", "id": self.id,
-            "createdAt": meta.as_ref().and_then(|m| m["createdAt"].as_str()).unwrap_or(&self.now()).to_string(),
-            "cwd": meta.as_ref().and_then(|m| m["cwd"].as_str()).unwrap_or(""),
-            "name": name,
-        });
-        if let Some(m) = &meta {
-            if let Some(b) = m.get("branch") {
-                e["branch"] = b.clone();
-            }
-            if let Some(p) = m.get("parent") {
-                e["parent"] = p.clone();
+    /// A new meta entry: the previous one's fields, with `patch` over them (and a null value
+    /// removing its key). The reader takes the last meta entry, so nothing may be dropped here.
+    pub fn write_meta(&mut self, patch: Value) -> std::io::Result<()> {
+        let meta = self.meta().unwrap_or_else(|| json!({}));
+        let mut e = meta.as_object().cloned().unwrap_or_default();
+        for (k, v) in patch.as_object().unwrap() {
+            if v.is_null() {
+                e.shift_remove(k);
+            } else {
+                e.insert(k.clone(), v.clone());
             }
         }
-        self.append(e)
+        e.insert("kind".into(), json!("meta"));
+        e.insert("id".into(), json!(self.id));
+        e.entry("createdAt".to_string()).or_insert_with(|| json!(self.now()));
+        self.append(Value::Object(e))
     }
 
-    /// Watermark projection: the last rewind (at R, target T) abandons (T, R]; later appends visible.
-    /// Indices of the visible entries (the same cut as visible_entries).
+    pub fn rename(&mut self, name: &str) -> std::io::Result<()> {
+        let cwd = self.meta().and_then(|m| m["cwd"].as_str().map(String::from)).unwrap_or_default();
+        self.write_meta(json!({"cwd": cwd, "name": name}))
+    }
+
+    /// `alias`: a short name other commands take anywhere a session id goes; None clears it.
+    pub fn set_alias(&mut self, alias: Option<&str>) -> std::io::Result<()> {
+        match alias {
+            Some(a) => self.write_meta(json!({ "alias": a })),
+            None => self.write_meta(json!({ "alias": null })),
+        }
+    }
+
+    /// An id prefix, the id's last part, or an alias (case-insensitive, whole or prefix).
+    pub fn alias(&self) -> Option<String> {
+        self.meta().and_then(|m| m["alias"].as_str().filter(|a| !a.is_empty()).map(String::from))
+    }
+
     pub fn visible_indices(&self) -> Vec<usize> {
         for i in (0..self.entries.len()).rev() {
             if self.entries[i]["kind"] == "rewind" {
@@ -515,6 +530,25 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         d
     }
+    #[test]
+    fn an_alias_survives_renames_and_meta_rewrites() {
+        let d = tmp("alias");
+        let mut st = SessionStore::create(&d, "/w", Some("n1"), None, Some("main"), None).unwrap();
+        st.set_alias(Some("bugfix")).unwrap();
+        st.rename("n2").unwrap();
+        st.write_meta(json!({"cwd": "/elsewhere", "branch": null})).unwrap();
+        assert_eq!(st.alias().as_deref(), Some("bugfix"));
+        let back = SessionStore::open(&d, &st.id).unwrap();
+        assert_eq!(back.alias().as_deref(), Some("bugfix"));
+        assert_eq!(back.meta().unwrap()["name"], "n2");
+        assert!(back.meta().unwrap().get("branch").is_none());
+        assert_eq!(SessionStore::list(&d, true)[0]["alias"], "bugfix");
+        st.set_alias(None).unwrap();
+        assert!(st.alias().is_none());
+        assert!(SessionStore::list(&d, true)[0].get("alias").is_none());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
     #[test]
     fn short_id_and_relative_time() {
         assert_eq!(short_id("427f7386-2f24-4923-93f7-0ad2040a8182"), "0ad2040a8182");

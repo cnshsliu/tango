@@ -393,15 +393,7 @@ impl Serve {
                 }
                 self.refresh_live_rules();
                 self.ask_trust();
-                {
-                    let mut st = self.st();
-                    let meta = st.meta().unwrap_or(json!({}));
-                    let mut e = json!({"kind": "meta", "id": st.id, "createdAt": meta["createdAt"], "cwd": target});
-                    if let Some(n) = meta.get("name").filter(|v| !v.is_null()) {
-                        e["name"] = n.clone();
-                    }
-                    let _ = st.append(e);
-                }
+                let _ = self.st().write_meta(json!({"cwd": target}));
                 self.ok(cmd, json!({"cwd": target, "branch": git_branch(&target)}));
             }
             "add_dir" => {

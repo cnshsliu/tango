@@ -134,15 +134,31 @@ pub fn sessions_dir() -> std::path::PathBuf {
     crate::paths::tango_dir().join("sessions")
 }
 
-/// An id prefix, or the id's last '-' part; empty sessions count (a /send target just opened).
+/// An id prefix, the id's last '-' part, or an alias (case-insensitive, whole or prefix);
+/// empty sessions count (a /send target just opened).
 pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let all = SessionStore::list(&sessions_dir(), true);
-    let hits: Vec<String> = all
-        .iter()
-        .filter_map(|s| s["id"].as_str())
-        .filter(|id| id.starts_with(prefix) || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}"))))
-        .map(String::from)
-        .collect();
+    let p = prefix.to_lowercase();
+    let mut hits: Vec<String> = Vec::new();
+    let mut by_alias: Vec<String> = Vec::new();
+    for s in &all {
+        let Some(id) = s["id"].as_str() else { continue };
+        if id.starts_with(prefix) || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}"))) {
+            hits.push(id.to_string());
+        } else if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
+            let a = a.to_lowercase();
+            if a == p {
+                by_alias.push(id.to_string());
+            } else if !p.is_empty() && a.starts_with(&p) {
+                by_alias.push(id.to_string());
+            }
+        }
+    }
+    // an exact alias wins over everything; otherwise alias hits are candidates too
+    let exact: Vec<String> = all.iter().filter(|s| s["alias"].as_str().map(|a| a.eq_ignore_ascii_case(prefix)).unwrap_or(false)).filter_map(|s| s["id"].as_str().map(String::from)).collect();
+    let mut hits = if exact.len() == 1 { exact } else { hits.into_iter().chain(by_alias).collect() };
+    hits.sort();
+    hits.dedup();
     match hits.len() {
         1 => Ok(hits[0].clone()),
         0 => Err(format!("no session matches \"{prefix}\" (tango --sessions)")),
@@ -611,7 +627,7 @@ impl Serve {
         }
         let me = self.st().id.clone();
         let now = now_ms() as f64;
-        let rows: Vec<Value> = list.iter().take(40).map(|s| {
+        let mut rows: Vec<Value> = list.iter().take(40).map(|s| {
             let created = s["createdAt"].as_str().unwrap_or("");
             json!({
                 "id": s["id"], "createdAt": crate::jsstr::take16(created, 16), "ago": crate::session::relative_time(created, now),
@@ -619,6 +635,12 @@ impl Serve {
                 "name": s["name"].as_str().unwrap_or(""), "topic": s["topic"].as_str().unwrap_or(""), "current": s["id"].as_str() == Some(me.as_str()),
             })
         }).collect();
+        // Rust-only field: present just for a session that has one
+        for (r, s) in rows.iter_mut().zip(list.iter()) {
+            if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
+                r["alias"] = json!(a);
+            }
+        }
         self.ok(cmd, json!({"sessions": rows}));
     }
 }
@@ -952,6 +974,10 @@ impl Serve {
         }
         o.insert("autocompact".into(), jsnum(compact_at));
         if let Some(v) = opt("statusline") { o.insert("statusline".into(), v); }
+        // only when set: the frame stays byte-identical for sessions without one
+        if let Some(a) = meta["alias"].as_str().filter(|a| !a.is_empty()) {
+            o.insert("sessionAlias".into(), json!(a));
+        }
         o.insert("tools".into(), Value::Array(tools.iter().map(|t| json!({"name": t["name"], "description": t["description"]})).collect()));
         self.out.send(f);
     }
@@ -1270,7 +1296,7 @@ const IMMEDIATE: &[&str] = &[
     "cd", "pwd", "cwds", "add_dir",
     "bg", "subtask", "tasks", "stop_task",
     "worktree_create", "worktree_list", "worktree_merge", "worktree_remove",
-    "sessions", "session_preview", "session_resolve", "session_rename", "find", "transcript", "export", "rename",
+    "sessions", "session_preview", "session_resolve", "session_rename", "session_alias", "find", "transcript", "export", "rename",
     "handoff_list", "handoff_cancel", "send", "diff", "snapshot", "history", "version",
     "usage", "stats", "insights", "doctor", "debug_zip", "init", "memory", "remember", "skills",
     "preset_save", "preset_list", "preset_get", "mcp_list", "mcp_add", "plugins_list",

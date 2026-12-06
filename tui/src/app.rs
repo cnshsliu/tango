@@ -518,6 +518,8 @@ struct Permission {
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
     SessionPreview,
+    /// /alias: the reply carries the alias that is now in force (null = cleared)
+    Alias,
     EditLast,
     TimelineMenu,
     Model,
@@ -1424,6 +1426,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "A one-line summary of the conversation so far (not written to the session)",
     ),
     ("/rename <name>", "重命名当前会话", "Rename the current session"),
+    (
+        "/alias <alias> [session]",
+        "给会话起别名：状态栏显示，/share 等接受会话 id 的命令可直接用；/alias - 清除",
+        "Alias a session: the status bar shows it and every command taking a session id accepts it; /alias - clears",
+    ),
     (
         "/review [paths]",
         "对工作区 diff 做代码评审 · /security-review 安全评审",
@@ -2657,6 +2664,8 @@ pub struct App {
     serve_branch: String,
     /// the current session's display name (/name) — status bar shows it over the id
     session_name: String,
+    /// /alias: a short name every session-id argument accepts (status bar shows it)
+    session_alias: String,
     /// browser-style session history: ids left by a switch (/back pops) and ids /back left
     /// (/forward pops); a fresh switch clears the forward list. Lives for the TUI process
     nav_back: Vec<String>,
@@ -2871,6 +2880,7 @@ impl App {
             session_full: String::new(),
             serve_branch: String::new(),
             session_name: String::new(),
+            session_alias: String::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             session_id_area: Rect::default(),
@@ -6778,6 +6788,32 @@ impl App {
                     );
                 }
             }
+            "/alias" => {
+                // /alias <alias> [session] sets it, /alias - [session] clears it, /alias shows it
+                let mut parts = rest.split_whitespace();
+                let first = parts.next().unwrap_or("").to_string();
+                let target = parts.next().map(String::from);
+                let shown = if self.session_alias.is_empty() {
+                    if self.session_name.is_empty() { self.session.clone() } else { self.session_name.clone() }
+                } else {
+                    self.session_alias.clone()
+                };
+                if first.is_empty() {
+                    let cur = if self.session_alias.is_empty() { tr!("无" | "none") } else { self.session_alias.clone() };
+                    self.push(
+                        tr!("当前会话：{shown} · 别名：{cur} · /alias <别名> [<会话 id>] 设置 · /alias - [<会话 id>] 清除" | "Current session: {shown} · alias: {cur} · /alias <alias> [<session id>] sets it · /alias - [<session id>] clears it"),
+                        Tone::Muted,
+                    );
+                } else {
+                    let (alias, target) = if first == "-" { (String::new(), target) } else { (first, target) };
+                    let mut kv = vec![("alias", Value::String(alias))];
+                    if let Some(t) = target {
+                        kv.push(("session", Value::String(t)));
+                    }
+                    let id = serve.command("session_alias", kv);
+                    self.pending.push((id, Pending::Alias));
+                }
+            }
             "/rename" | "/name" => {
                 if rest.is_empty() {
                     let shown = if self.session_name.is_empty() {
@@ -10218,6 +10254,7 @@ impl App {
                 self.session_full = v["sessionId"].as_str().unwrap_or("").to_string();
                 self.serve_branch = v["branch"].as_str().unwrap_or("").to_string();
                 self.session_name = v["sessionName"].as_str().unwrap_or("").to_string();
+                self.session_alias = v["sessionAlias"].as_str().unwrap_or("").to_string();
                 self.user_bubble = v["bubble"].as_bool().unwrap_or(true);
                 self.bubble_fill = v["bubbleFill"].as_bool().unwrap_or(false);
                 self.animations = v["animations"].as_bool().unwrap_or(true);
@@ -10556,7 +10593,18 @@ impl App {
                                                 let id = s["id"].as_str()?.to_string();
                                                 let name = s["name"].as_str().unwrap_or("");
                                                 let topic = s["topic"].as_str().unwrap_or("");
-                                                let what = if name.is_empty() { topic } else { name };
+                                                let what = if name.is_empty() { topic.to_string() } else { name.to_string() };
+                                                let what = match s["alias"].as_str().filter(|a| !a.is_empty()) {
+                                                    Some(a) if what.is_empty() => a.to_string(),
+                                                    Some(a) => format!("{a} · {what}"),
+                                                    None => what,
+                                                };
+                                                let what = match s["alias"].as_str().filter(|a| !a.is_empty()) {
+                                                    // an alias leads: it is what the user typed to get here
+                                                    Some(a) if what.is_empty() => a.to_string(),
+                                                    Some(a) => format!("{a} · {what}"),
+                                                    None => what.to_string(),
+                                                };
                                                 let label = format!(
                                                     "{} · {}",
                                                     s["ago"].as_str().unwrap_or(""),
@@ -11292,6 +11340,15 @@ impl App {
                             let text = d["text"].as_str().unwrap_or("").to_string();
                             self.viewer =
                                 Some(Viewer::read_only(t("完整 transcript · ⟲=被放弃的未来", "Full transcript · ⟲ = an abandoned future"), text));
+                        }
+                        (Pending::Alias, true) => {
+                            let a = d["alias"].as_str().unwrap_or("").to_string();
+                            self.session_alias = a.clone();
+                            if d["cleared"] == Value::Bool(true) {
+                                self.push(t("会话别名已清除", "Session alias cleared"), Tone::Success);
+                            } else {
+                                self.push(tr!("✓ 会话别名：{a}（/share 等命令里可直接用它）" | "✓ Session alias: {a} (every command taking a session id accepts it)"), Tone::Success);
+                            }
                         }
                         (Pending::Rename, true) => {
                             let name = d["name"].as_str().unwrap_or("").to_string();
@@ -14689,7 +14746,9 @@ impl App {
                 Span::styled(
                     format!(
                         " sess {} ",
-                        if self.session_name.is_empty() {
+                        if !self.session_alias.is_empty() {
+                            self.session_alias.chars().take(16).collect::<String>()
+                        } else if self.session_name.is_empty() {
                             self.session.clone()
                         } else {
                             self.session_name.chars().take(16).collect::<String>()
@@ -25048,6 +25107,18 @@ mod tests {
             .map(|s| s.trim_matches('\''))
             .collect();
         assert!(immediate.contains("set_model"), "parsed serve's immediate lane: {immediate:?}");
+        // the Rust serve (the default core) names its immediate lane in serve.rs; a command
+        // that exists there only is immediate too
+        let rust = include_str!("../../crates/tango-core/src/serve.rs");
+        let rset = rust
+            .split("const IMMEDIATE: &[&str] = &[")
+            .nth(1)
+            .and_then(|s| s.split("];").next())
+            .expect("serve.rs: the IMMEDIATE set");
+        let immediate: BTreeSet<&str> = immediate
+            .into_iter()
+            .chain(rset.split(|c| c == ',' || c == '\n').map(str::trim).filter(|s| s.starts_with('"')).map(|s| s.trim_matches('"')))
+            .collect();
         // dispatched on their own path before the immediate lane
         let own = [
             "supplement", "editlast", "shutdown", "interrupt", "permission", "prompt", "rewind", "undo", "redo",

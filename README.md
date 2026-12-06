@@ -270,7 +270,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 one-shot runs permission asks are refused, as in text mode, unless `--yes` is given. Example:
 `tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'`.
 
-TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
+TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
@@ -892,7 +892,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
 | during a turn | `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
-| sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_resolve` (`session` id, prefix or last `-` part → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
+| sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
 | memory and skills | `memory` (→ `text`, `path`), `remember` (`text`), `skills` (→ `skills`), `preset_save` / `preset_get` (`name`, `text`), `preset_list` (→ `presets`), `init` (`force`; writes AGENTS.md) |
 | models and agents | `agents_show` (→ `roles`, `driver`, `subAgents`: name, readonly, model, description), `agents_set` (`role`, `model`) |
 | usage and diagnostics | `usage` / `stats` (requests and cost by model and session), `insights` (→ `path` of an HTML report), `doctor` (→ `checks`), `snapshot` (`action` `size` | `prune`, `arg` for prune: `7d` / `<N>d` / `all` / a session id; size → `sessions` with `bytes` / `files` / `idleMs` / `cwd` / `topic`, prune → `removed`, `kept`, `freedBytes`; the live session is kept unless named), `debug_zip` (→ `path`), `mcp_list` (→ `servers` with `target` / `error`, `catalog`), `mcp_add` (`name`; → `added`, `auth`), `plugins_list` (→ `plugins`) |
