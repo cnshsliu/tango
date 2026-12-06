@@ -61,6 +61,14 @@ without a key shows a "set <VAR>" row instead of an empty group; a failed fetch 
 good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
 0) and a 128k context default; described presets keep their checked prices. The built-in tknet
 presets above remain the offline, price-checked recommendation and the default.
+A source's `/models` carries no type field, so a model that is not a chat model is recognised by
+its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `dalle`, `flux`, `sdxl`,
+`stable-diffusion`, `sora`, `veo`, `kling`, `tts`, `whisper`, `speech`, `audio`, `embed`, `rerank`,
+`moderation`, `transcribe`, `video` (case-insensitive) is left out of `/model` and `tango --models`
+— e.g. TokenHub's `seedream-5-5`, `grok-imagine-image`, `gpt-image-2.6-*`. A source that lists the
+same id more than once (tknet: once per channel) gets one row per id. Entries in `models.json` are
+never filtered. `gatewayHidden` and `gatewayShown` in `config.json` override this (see the
+"`config.json` keys" table).
 Usage walkthrough (keys, picking, caching, overrides, FAQ): [docs/gateways.md](docs/gateways.md).
 
 If a required key is missing, model selection and `tango doctor` name the provider's site, the exact
@@ -1414,6 +1422,8 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `snapshotAsk` | `false` turns off the launch question about other sessions' tar snapshots idle for 7+ days (default on; `/snapshot prune` and the automatic 7-day pruning keep working; see "/snapshot") | edit, or the question's 不再询问 row |
 | `autocompact` | compact when context passes this share of the window (default `0.75`); `off` disables | `/autocompact` |
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
+| `gatewayHidden` | extra gateway models kept out of `/model` and `tango --models`: a list of case-insensitive substrings or bare model names, added to the built-in image/speech/embedding/video patterns (see "Gateway sources") | edit |
+| `gatewayShown` | gateway models the built-in patterns hide that you want listed after all: a list of case-insensitive substrings or bare model names; it wins over `gatewayHidden` and the built-in patterns | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
 | `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |

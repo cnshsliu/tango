@@ -34,7 +34,22 @@ HUB_RUAARA_API_KEY=sk-tg-…
 -  shell：`tango --models` 按源分组列出（Tknet / TokenHub / Ruaara / 其余平台）。
 -  TUI：`/model` 或点击输入框下方 footer 的模型按钮，打开选择框：
    -  **分组标题 = 显示名**（Tknet / TokenHub / Ruaara）；
-   -  每行 = 模型 id（如 `tkhub/grok-imagine-image`），右侧为上下文窗口；
+   -  每行 = 模型 id（如 `tkhub/claude-opus-5-5`），右侧为上下文窗口；
+   -  **非对话模型不列出**：`/models` 不带类型字段，只能按名字判断——id 里含
+      `image`、`imagine`、`seedream`、`dall-e`、`flux`、`sdxl`、`stable-diffusion`、`sora`、`veo`、
+      `kling`、`tts`、`whisper`、`speech`、`audio`、`embed`、`rerank`、`moderation`、`transcribe`、`video`
+      （不分大小写）的视为图片 / 语音 / 向量 / 视频模型，不进 `/model` 和 `tango --models`
+      （如 TokenHub 的 `seedream-5-5`、`grok-imagine-image`、`gpt-image-2.6-*`）。
+      `models.json` 里自己写的条目不受影响。
+   -  **同名模型只显示一行**：Tknet 的 `/models` 同一个 id 会按渠道出现多次（50 条、16 个 id），
+      `/model` 和 `tango --models` 里每个 id 只列一行。
+   -  **可以覆盖**（`~/.tango/config.json`）：
+      ```json
+      { "gatewayShown": ["gpt-image-2.6-flare"], "gatewayHidden": ["claude-haiku"] }
+      ```
+      两项都是「不分大小写的子串或完整模型名」（不带 `tkhub/` 前缀）。`gatewayShown` 把被内置规则
+      藏掉的模型放回来，优先级最高；`gatewayHidden` 在内置规则之外再藏一批。被藏掉的模型不能靠
+      `/model <完整 id>` 选中（选择器里没有它）；要日常使用，就加进 `gatewayShown`，或在 `models.json` 里写一条。
    -  打字模糊过滤、↑↓/滚轮/数字选择、回车切换；`←`/`→` 调推理力度并随回车一起生效。
 - 直接切换：`/model <id>`（如 `/model tkhub/claude-opus-5-5`），支持模糊匹配与旧 id 别名；
   加 `--session`/`-s` 只改本会话、不写全局默认。

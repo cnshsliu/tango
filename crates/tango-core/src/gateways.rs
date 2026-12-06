@@ -18,9 +18,27 @@ pub struct Gateway {
 pub const GATEWAY_CONTEXT_WINDOW: u64 = 128_000;
 
 pub const GATEWAYS: &[Gateway] = &[
-    Gateway { id: "tknet", label: "Tknet", base_url: "https://tknet.ai/api/v1", key_env: "TKNET_API_KEY", site: "https://tknet.ai" },
-    Gateway { id: "tkhub", label: "TokenHub", base_url: "https://hub.tknet.ai/v1", key_env: "HUB_TKNET_API_KEY", site: "https://hub.tknet.ai" },
-    Gateway { id: "ruaara", label: "Ruaara", base_url: "https://hub.ruaara.com/v1", key_env: "HUB_RUAARA_API_KEY", site: "https://hub.ruaara.com" },
+    Gateway {
+        id: "tknet",
+        label: "Tknet",
+        base_url: "https://tknet.ai/api/v1",
+        key_env: "TKNET_API_KEY",
+        site: "https://tknet.ai",
+    },
+    Gateway {
+        id: "tkhub",
+        label: "TokenHub",
+        base_url: "https://hub.tknet.ai/v1",
+        key_env: "HUB_TKNET_API_KEY",
+        site: "https://hub.tknet.ai",
+    },
+    Gateway {
+        id: "ruaara",
+        label: "Ruaara",
+        base_url: "https://hub.ruaara.com/v1",
+        key_env: "HUB_RUAARA_API_KEY",
+        site: "https://hub.ruaara.com",
+    },
 ];
 
 pub fn gateways() -> Vec<Gateway> {
@@ -32,10 +50,24 @@ pub fn gateways() -> Vec<Gateway> {
                     .filter_map(|g| {
                         Some(Gateway {
                             id: Box::leak(g["id"].as_str()?.to_string().into_boxed_str()),
-                            label: Box::leak(g["label"].as_str().unwrap_or("").to_string().into_boxed_str()),
-                            base_url: Box::leak(g["baseUrl"].as_str()?.to_string().into_boxed_str()),
+                            label: Box::leak(
+                                g["label"]
+                                    .as_str()
+                                    .unwrap_or("")
+                                    .to_string()
+                                    .into_boxed_str(),
+                            ),
+                            base_url: Box::leak(
+                                g["baseUrl"].as_str()?.to_string().into_boxed_str(),
+                            ),
                             key_env: Box::leak(g["keyEnv"].as_str()?.to_string().into_boxed_str()),
-                            site: Box::leak(g["site"].as_str().unwrap_or_default().to_string().into_boxed_str()),
+                            site: Box::leak(
+                                g["site"]
+                                    .as_str()
+                                    .unwrap_or_default()
+                                    .to_string()
+                                    .into_boxed_str(),
+                            ),
                         })
                     })
                     .collect();
@@ -55,7 +87,10 @@ pub fn key_help(env: &str) -> Option<String> {
     let g = by_key_env(env)?;
     let env_file = crate::paths::env_file_path();
     Some(if g.site.is_empty() {
-        format!("set it as an environment variable (export {env}=...) or add a line {env}=... to {}", env_file.display())
+        format!(
+            "set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            env_file.display()
+        )
     } else {
         format!(
             "create a key at {} and set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
@@ -86,7 +121,10 @@ pub fn cache_file() -> PathBuf {
 }
 
 pub fn read_catalog_cache() -> Value {
-    let mut v: Value = std::fs::read_to_string(cache_file()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}));
+    let mut v: Value = std::fs::read_to_string(cache_file())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}));
     if let Some(m) = v.as_object_mut() {
         for (old, now) in [("hub-tknet", "tkhub"), ("hub-ruaara", "ruaara")] {
             if m.contains_key(old) && !m.contains_key(now) {
@@ -98,14 +136,75 @@ pub fn read_catalog_cache() -> Value {
     v
 }
 
+/// Model names a gateway lists that are not chat models a coding turn can use: image, speech,
+/// embedding and video generators. `/models` carries no type field (only id/created/owned_by), so
+/// the name is the only signal.
+pub const GATEWAY_HIDDEN_PATTERNS: &[&str] = &[
+    "image",
+    "imagine",
+    "seedream",
+    "dall-e",
+    "dalle",
+    "flux",
+    "sdxl",
+    "stable-diffusion",
+    "sora",
+    "veo",
+    "kling",
+    "tts",
+    "whisper",
+    "speech",
+    "audio",
+    "embed",
+    "rerank",
+    "moderation",
+    "transcribe",
+    "video",
+];
+
+fn config_list(cfg: &Value, key: &str) -> Vec<String> {
+    cfg[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a live-catalog model is left out of the pickers. `cfg` is ~/.tango/config.json:
+/// `gatewayShown` (ids or substrings, case-insensitive) wins over the built-in patterns and
+/// `gatewayHidden` (extra substrings).
+pub fn gateway_model_hidden(model: &str, cfg: &Value) -> bool {
+    let id = model.to_lowercase();
+    let hits = |p: &String| id.contains(&p.to_lowercase());
+    if config_list(cfg, "gatewayShown").iter().any(hits) {
+        return false;
+    }
+    GATEWAY_HIDDEN_PATTERNS.iter().any(|p| id.contains(p))
+        || config_list(cfg, "gatewayHidden").iter().any(hits)
+}
+
 pub fn catalog_specs() -> Vec<Value> {
     let cache = read_catalog_cache();
+    let cfg = crate::config::load_config();
     let mut out = Vec::new();
     for g in gateways() {
         let Some(c) = cache.get(g.id) else { continue };
-        let Some(ids) = c["ids"].as_array() else { continue };
+        let Some(ids) = c["ids"].as_array() else {
+            continue;
+        };
+        // a source lists the same id once per channel (tknet: 50 entries, 16 ids): one row per id
+        let mut seen = std::collections::HashSet::new();
         for id in ids {
             let Some(id) = id.as_str() else { continue };
+            if !seen.insert(id.to_string()) {
+                continue;
+            }
+            if gateway_model_hidden(id, &cfg) {
+                continue;
+            }
             out.push(json!({
                 "id": format!("{}/{id}", g.id),
                 "provider": g.id,
@@ -129,13 +228,30 @@ fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
     let url = format!("{}/models", base_url.trim_end_matches('/'));
     let t = std::time::Duration::from_millis(FETCH_MS);
     let agent = crate::net::agent_for(&url, t, t).timeout(t).build();
-    let res = match agent.get(&url).set("Authorization", &format!("Bearer {key}")).call() {
+    let res = match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .call()
+    {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code}")),
-        Err(e) => return Err(if e.to_string().contains("timed out") { "The operation was aborted due to timeout".into() } else { "fetch failed".into() }),
+        Err(e) => {
+            return Err(if e.to_string().contains("timed out") {
+                "The operation was aborted due to timeout".into()
+            } else {
+                "fetch failed".into()
+            })
+        }
     };
     let body: Value = res.into_json().map_err(|e| e.to_string())?;
-    Ok(body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str().filter(|s| !s.is_empty()).map(String::from)).collect()).unwrap_or_default())
+    Ok(body["data"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["id"].as_str().filter(|s| !s.is_empty()).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 const FETCH_MS: u64 = 3000;
@@ -183,7 +299,10 @@ pub fn refresh_catalogs(now: u64) -> Vec<Value> {
     let cache = cache.lock().unwrap().clone();
     let _ = std::fs::create_dir_all(tango_dir());
     let mut buf = Vec::new();
-    let mut ser = serde_json::Serializer::with_formatter(&mut buf, serde_json::ser::PrettyFormatter::with_indent(b" "));
+    let mut ser = serde_json::Serializer::with_formatter(
+        &mut buf,
+        serde_json::ser::PrettyFormatter::with_indent(b" "),
+    );
     if serde::Serialize::serialize(&cache, &mut ser).is_ok() {
         buf.push(b'\n');
         let _ = std::fs::write(cache_file(), buf);
@@ -207,11 +326,141 @@ mod tests {
         let _g = crate::ENV_MUTEX.lock().unwrap();
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", &dir);
-        std::fs::write(cache_file(), r#"{"hub-tknet":{"fetchedAt":"2026-12-04T00:00:00.000Z","ids":["m1"]}}"#).unwrap();
+        std::fs::write(
+            cache_file(),
+            r#"{"hub-tknet":{"fetchedAt":"2026-12-04T00:00:00.000Z","ids":["m1"]}}"#,
+        )
+        .unwrap();
         let c = read_catalog_cache();
         assert!(c.get("tkhub").is_some());
         assert!(c.get("hub-tknet").is_none());
         assert_eq!(catalog_specs()[0]["id"], "tkhub/m1");
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_chat_gateway_models_stay_out_of_the_catalog_unless_config_shows_them() {
+        let none = json!({});
+        for m in [
+            "seedream-5-5",
+            "grok-imagine-image-2.0",
+            "gpt-image-2.6-Flare",
+            "text-embedding-3-large",
+            "whisper-1",
+            "sora-2",
+        ] {
+            assert!(
+                gateway_model_hidden(m, &none),
+                "{m} is hidden by the built-in patterns"
+            );
+        }
+        for m in [
+            "claude-opus-5-5",
+            "gpt-6.2-sol",
+            "gemini-4-neon",
+            "glm-5.4",
+            "deepseek-chat",
+        ] {
+            assert!(!gateway_model_hidden(m, &none), "{m} is a chat model");
+        }
+        let cfg =
+            json!({"gatewayShown": ["gpt-image-2.6-flare"], "gatewayHidden": ["claude-haiku"]});
+        assert!(
+            !gateway_model_hidden("gpt-image-2.6-flare", &cfg),
+            "gatewayShown wins over the patterns"
+        );
+        assert!(
+            gateway_model_hidden("seedream-5-5", &cfg),
+            "other hidden models stay hidden"
+        );
+        assert!(
+            gateway_model_hidden(
+                "tkhub/claude-haiku-5-5"
+                    .split('/')
+                    .next_back()
+                    .unwrap_or(""),
+                &cfg
+            ),
+            "gatewayHidden adds a pattern"
+        );
+        assert!(!gateway_model_hidden("claude-opus-5-5", &cfg));
+        assert!(
+            !gateway_model_hidden(
+                "m1",
+                &json!({"gatewayShown": "oops", "gatewayHidden": [1, ""]})
+            ),
+            "a malformed config hides nothing extra"
+        );
+    }
+
+    #[test]
+    fn a_model_listed_once_per_channel_is_one_row() {
+        let dir = std::env::temp_dir().join(format!("tango-gw-rs-dup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        let ids = json!([
+            "claude-opus-5",
+            "claude-opus-5",
+            "gpt-6.2-sol",
+            "claude-opus-5",
+            "gpt-6.2-sol",
+            "gpt-6.2-sol",
+            "claude-opus-5"
+        ]);
+        std::fs::write(
+            cache_file(),
+            format!(r#"{{"tknet":{{"fetchedAt":"2026-12-06T00:00:00.000Z","ids":{ids}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_specs()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["tknet/claude-opus-5", "tknet/gpt-6.2-sol"],
+            "first-seen order, one row per id"
+        );
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn catalog_specs_skip_hidden_models() {
+        let dir = std::env::temp_dir().join(format!("tango-gw-rs-filter-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        let ids = json!(["seedream-5-5", "gpt-image-2.6-sunburst", "claude-opus-5-5"]);
+        std::fs::write(
+            cache_file(),
+            format!(r#"{{"tkhub":{{"fetchedAt":"2026-12-06T00:00:00.000Z","ids":{ids}}}}}"#),
+        )
+        .unwrap();
+        assert_eq!(
+            catalog_specs()
+                .iter()
+                .map(|m| m["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>(),
+            ["tkhub/claude-opus-5-5"]
+        );
+        std::fs::write(dir.join("config.json"), r#"{"gatewayShown":["gpt-image"]}"#).unwrap();
+        assert_eq!(
+            catalog_specs().len(),
+            2,
+            "gatewayShown lists the gpt-image model again; seedream stays hidden"
+        );
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),
