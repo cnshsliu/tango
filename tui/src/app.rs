@@ -335,11 +335,6 @@ fn short_session(id: &str) -> &str {
 }
 
 /// Cut `s` to at most `width` columns, ending in … when anything was dropped.
-/// Title of the Quick replies panel; the keys ride in it (the panel has no hint row).
-fn qr_title() -> &'static str {
-    t("高频回复 · ↑↓/数字 选 · enter 发送 · esc 关闭", "Quick replies · ↑↓/number to pick · enter sends · esc closes")
-}
-
 fn clip_to_width(s: &str, width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     if display_width(s) <= width {
@@ -657,7 +652,6 @@ enum PickerKind {
     /// bare /cd, or the session cwd is gone: pick a directory used before, or type one
     Cwd,
     /// the idle rule's 下一步 label: the high-frequency replies, picking one sends it
-    QuickReply,
     /// /orch bare or /orch + Tab: the collaboration family; picking one prefills its command
     Orch,
     /// the idle rule's actions button: commit/push/acceptance/… ; picking one runs it
@@ -1898,6 +1892,19 @@ const TODOS_RENDER_CAP: usize = 5;
 struct ChoiceOption {
     label: String,
     note: Option<String>,
+    /// a built-in reply of the 下一步 panel: runs its preset instead of sending the label
+    act: Option<QuickAct>,
+}
+
+/// The preset replies of the 下一步 panel (what should happen next, go ahead, …).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum QuickAct {
+    Next,
+    Todo,
+    Go,
+    Finish,
+    Retry,
+    Plan,
 }
 
 #[derive(Clone, Debug)]
@@ -2014,6 +2021,8 @@ struct Choices {
     /// the panel is the model's predicted next replies, not a `?choice`: no explain row,
     /// the user's own answer goes out without the quote lead-in
     predicted: bool,
+    /// the panel is the 下一步 panel: built-in replies (`act` rows), no explain row
+    quick: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2691,8 +2700,6 @@ pub struct App {
     serve_branch: String,
     /// the current session's display name (/name) — status bar shows it over the id
     session_name: String,
-    /// /predict options shown in the quick-reply picker (ids p0, p1 …)
-    predict_options: Vec<String>,
     /// /alias: a short name every session-id argument accepts (status bar shows it)
     session_alias: String,
     /// browser-style session history: ids left by a switch (/back pops) and ids /back left
@@ -2813,7 +2820,6 @@ impl App {
             stream: String::new(),
             thinking: String::new(),
             input: Vec::new(),
-            predict_options: Vec::new(),
             cursor: 0,
             pastes: Vec::new(),
             next_paste: 1,
@@ -3662,7 +3668,7 @@ impl App {
                     break;
                 }
                 if !c.options.iter().any(|opt| norm(&opt.label) == norm(&o)) {
-                    c.options.push(ChoiceOption { label: o, note: None });
+                    c.options.push(ChoiceOption { label: o, note: None, act: None });
                 }
             }
             return;
@@ -3670,10 +3676,11 @@ impl App {
         self.choices = Some(Choices {
             question: t("可能的下一句 · 选一条即发送", "Likely next replies · picking one sends it").to_string(),
             preview: Vec::new(),
-            options: options.into_iter().map(|label| ChoiceOption { label, note: None }).collect(),
+            options: options.into_iter().map(|label| ChoiceOption { label, note: None, act: None }).collect(),
             sel: 0,
             suggest: None,
             predicted: true,
+        quick: false,
         });
         self.choices_collapsed = false;
     }
@@ -3683,7 +3690,7 @@ impl App {
         // the built-in explain row (one past the model's options): ask for a
         // detailed walkthrough of every option ending in the same ?choice
         // block again — the ask itself is not answered
-        if idx == c.options.len() && c.suggest.is_none() && !c.predicted {
+        if idx == c.options.len() && c.suggest.is_none() && !c.predicted && !c.quick {
             let numbered: Vec<String> = c
                 .options
                 .iter()
@@ -3701,6 +3708,10 @@ impl App {
             self.choices = Some(c);
             return;
         };
+        if let Some(act) = pick.act {
+            self.run_quick_act(serve, act, &pick.label);
+            return;
+        }
         // a suggest panel's options are fixed: 接受 executes, 忽略 just retires it
         if let Some(text) = &c.suggest {
             self.retire_panel_item(&c);
@@ -3718,6 +3729,9 @@ impl App {
     /// The ask behind a panel leaves the todo list: answered — by picking an option, or in
     /// the user's own words (see `retire_answered_ask`).
     fn retire_panel_item(&mut self, c: &Choices) {
+        if c.quick {
+            return; // built-in replies: nothing is parked for them
+        }
         if let Some(text) = &c.suggest {
             self.todos
                 .retain(|t| !matches!(&t.kind, TodoKind::Suggest { text: s } if s == text));
@@ -3758,7 +3772,7 @@ impl App {
     /// 接受/忽略 pair — suggestions get the same immediate affordance as choices.
     fn arm_pending_panel(&mut self) {
         // a predictions panel steps aside for a suggestion: it is a guess, not an ask
-        if self.busy || self.choices.as_ref().is_some_and(|c| !c.predicted) {
+        if self.busy || self.choices.as_ref().is_some_and(|c| !c.predicted && !c.quick) {
             return;
         }
         if let Some(text) = self.todos.iter().find_map(|t| match &t.kind {
@@ -3771,16 +3785,15 @@ impl App {
                 options: vec![
                     ChoiceOption {
                         label: t("接受", "Accept").into(),
-                        note: None,
-                    },
+                        note: None, act: None },
                     ChoiceOption {
                         label: t("忽略", "Dismiss").into(),
-                        note: None,
-                    },
+                        note: None, act: None },
                 ],
                 sel: 0,
                 suggest: Some(text),
                 predicted: false,
+                quick: false,
             });
             self.choices_collapsed = false;
         }
@@ -3801,6 +3814,7 @@ impl App {
                 sel: 0,
                 suggest: None,
                 predicted: false,
+                quick: false,
             });
             self.choices_collapsed = false;
             self.todo_dialog = false;
@@ -4341,15 +4355,6 @@ impl App {
     fn refresh_git_state(&mut self, serve: &mut Serve) {
         let id = serve.command("git_state", vec![]);
         self.pending.push((id, Pending::GitState));
-    }
-
-    /// The Quick replies picker is a layout row of its own, like the Queued panel: the
-    /// chat gives up the rows instead of being covered (six rows show, the rest scroll).
-    fn quick_reply_panel_height(&self, term_h: u16) -> u16 {
-        if !self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::QuickReply) {
-            return 0;
-        }
-        (self.picker.as_ref().map(|p| p.items.len()).unwrap_or(0).min(6) as u16 + 2).min(term_h.saturating_sub(6)).max(3)
     }
 
     fn queue_panel_height(&self, term_h: u16) -> u16 {
@@ -4914,9 +4919,9 @@ impl App {
 
     /// The choice panel's title, in the conversation's language.
     fn choice_title(&self) -> String {
-        if self.choices.as_ref().is_some_and(|c| c.predicted) {
-            let label = t("可能的下一句", "Likely next replies");
-            return if self.ascii { format!("⚡ {label}") } else { format!("⚡ {label}") };
+        if let Some(c) = self.choices.as_ref().filter(|c| c.predicted || c.quick) {
+            let label = if c.quick { t("下一步 · 选中即发送", "Next step · picking one sends it") } else { t("可能的下一句", "Likely next replies") };
+            return format!("⚡ {label}");
         }
         let label = Self::waiting_label(self.chat_language());
         if self.ascii {
@@ -5040,7 +5045,7 @@ impl App {
     /// The quote lead-in for the user's own answer: none for a predictions panel
     /// (there is no ask to quote), the ask's wording for a `?choice`.
     fn panel_lead(c: &Choices, lang: ChatLang) -> String {
-        if c.predicted {
+        if c.predicted || c.quick {
             String::new()
         } else {
             Self::amend_lead(&c.question, lang)
@@ -5137,8 +5142,7 @@ impl App {
                 if let Some(rest) = Self::option_label(line) {
                     choice_options.push(ChoiceOption {
                         label: rest.to_string(),
-                        note: None,
-                    });
+                        note: None, act: None });
                     i += 1;
                     continue;
                 }
@@ -5297,6 +5301,7 @@ impl App {
                 sel: 0,
                 suggest: None,
                 predicted: false,
+                quick: false,
             });
             self.choices_collapsed = false;
             // unanswered choices are findable forever: park one per ask in todo
@@ -8121,10 +8126,6 @@ impl App {
                     {
                         // the quick replies are a dropdown: a click anywhere outside closes
                         // it and does nothing else
-                        if kind == PickerKind::QuickReply {
-                            self.picker = None;
-                            return false;
-                        }
                         let on_label = self.mode_area.width > 0 && self.mode_area.contains(pos);
                         if on_label {
                             self.picker = None;
@@ -8673,43 +8674,7 @@ impl App {
                         self.cd_to(&item.id, serve);
                     }
                 }
-                PickerKind::QuickReply => {
-                    if let Some(n) = item.id.strip_prefix('p').and_then(|n| n.parse::<usize>().ok()).filter(|n| *n < self.predict_options.len()) {
-                        // a predicted reply from the quick picker: sent as typed
-                        let text = self.predict_options[n].clone();
-                        self.predict_options.clear();
-                        self.commit_prompt(serve, &text, Some(item.label.clone()));
-                        return;
-                    }
-                    self.predict_options.clear();
-                    if item.id == "todo" {
-                        // take the first open note and go do it — the same as Enter on it in
-                        // /todo: its text becomes the next prompt and it leaves the list
-                        if let Some(i) = self
-                            .todos
-                            .iter()
-                            .position(|t| matches!(t.kind, TodoKind::Note { done: false, .. }))
-                        {
-                            self.todo_action(serve, TodoAction::Work(i));
-                        } else {
-                            self.push(
-                                t("没有未完成的待办 · /todo <内容> 记一条", "No open todo · /todo <text> adds one"),
-                                Tone::Muted,
-                            );
-                        }
-                    } else {
-                        let prompt = match item.id.as_str() {
-                            "next" => NEXT_PROMPT,
-                            "go" => GO_AHEAD_PROMPT,
-                            "finish" => KEEP_GOING_PROMPT,
-                            "retry" => RETRY_PROMPT,
-                            "plan" => PLAN_FIRST_PROMPT,
-                            _ => NEXT_PROMPT,
-                        };
-                        self.commit_prompt(serve, prompt, Some(item.label.clone()));
-                    }
-                }
-                PickerKind::Command => self.run_slash(&item.id, serve),
+                PickerKind::Command => self.run_slash(&item.id, serve),                PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
                 PickerKind::Language => self.run_slash(&format!("/language {}", item.id), serve),
                 PickerKind::Trust => self.run_slash(&format!("/trust {}", item.id), serve),
@@ -9226,6 +9191,21 @@ impl App {
                 _ => {}
             }
         }
+        // on the 下一步 panel a digit picks its row at once, busy or not (the reply
+        // queues like any prompt); other panels take a number + Enter
+        if let Some(d) = k.code.as_char()
+            && k.modifiers.is_empty()
+            && !self.choices_collapsed
+            && self.input.is_empty()
+            && let Some(c) = &self.choices
+            && c.quick
+            && d.is_ascii_digit()
+            && let Some(n) = d.to_digit(10).map(|x| x as usize)
+            && (1..=c.options.len()).contains(&n)
+        {
+            self.pick_choice(serve, n - 1);
+            return;
+        }
         // a lone option number + Enter picks it ("3" would otherwise go out as a prompt)
         if k.code == KeyCode::Enter
             && k.modifiers.is_empty()
@@ -9242,7 +9222,7 @@ impl App {
                 .parse::<usize>()
         {
             // the built-in explain row is one past the model's options (not on suggest panels)
-            let rows = c.options.len() + usize::from(c.suggest.is_none() && !c.predicted);
+            let rows = c.options.len() + usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
             if (1..=rows).contains(&n) {
                 self.clear_input();
                 self.pick_choice(serve, n - 1);
@@ -10044,72 +10024,69 @@ impl App {
     /// one line each, the current one marked.
     /// The idle rule's 下一步 label: the replies that end most turns — what's next, the
     /// approval, the run-to-the-end, the retry, the plan-first. Picking one sends it.
+    /// The 下一步 panel: the replies that end most turns, in the choices panel (the one
+    /// place for every such list). Picking one sends its preset, or takes the next todo.
     fn open_quick_picker(&mut self) {
-        let rows: [(&str, &str, &str, &str); 5] = [
-            (
-                "next",
-                t("下一步", "next"),
-                t("下一步做什么？给一个具体建议", "What should happen next? One concrete suggestion"),
-                NEXT_PROMPT,
-            ),
-            (
-                "go",
-                t("去做", "go ahead"),
-                t("同意上一条提议，现在就做", "Approve the last proposal, do it now"),
-                GO_AHEAD_PROMPT,
-            ),
-            (
-                "finish",
-                t("做完为止", "all the way"),
-                t("不用中途确认，做完再汇报", "No checkpoint questions; report when it is done"),
-                KEEP_GOING_PROMPT,
-            ),
-            (
-                "retry",
-                t("重试", "retry"),
-                t("再试一次；再失败就换办法", "Try again; a different way if it fails again"),
-                RETRY_PROMPT,
-            ),
-            (
-                "plan",
-                t("先讲计划", "plan first"),
-                t("先给计划，批准后再动手", "The plan first; act after I approve it"),
-                PLAN_FIRST_PROMPT,
-            ),
+        let rows: [(QuickAct, &str, &str, &str); 5] = [
+            (QuickAct::Next, t("下一步", "next"), t("下一步做什么？给一个具体建议", "What should happen next? One concrete suggestion"), NEXT_PROMPT),
+            (QuickAct::Go, t("去做", "go ahead"), t("同意上一条提议，现在就做", "Approve the last proposal, do it now"), GO_AHEAD_PROMPT),
+            (QuickAct::Finish, t("做完为止", "all the way"), t("不用中途确认，做完再汇报", "No checkpoint questions; report when it is done"), KEEP_GOING_PROMPT),
+            (QuickAct::Retry, t("重试", "retry"), t("再试一次；再失败就换办法", "Try again; a different way if it fails again"), RETRY_PROMPT),
+            (QuickAct::Plan, t("先讲计划", "plan first"), t("先给计划，批准后再动手", "The plan first; act after I approve it"), PLAN_FIRST_PROMPT),
         ];
-        let mut items: Vec<PickItem> = rows
-            .into_iter()
-            .map(|(id, label, note, _)| PickItem {
-                group: String::new(),
-                id: id.into(),
-                label: label.into(),
-                note: note.into(),
-                warn: false,
-                current: id == "next",
-            })
+        let mut options: Vec<ChoiceOption> = rows
+            .iter()
+            .map(|(act, label, note, _)| ChoiceOption { label: label.to_string(), note: Some(note.to_string()), act: Some(*act) })
             .collect();
         // take the next task from the todo list and go do it: the note previews the first
         // open note, so the row says what will be worked before it is picked
-        let next_todo = self.todos.iter().find_map(|t| match &t.kind {
+        let todo_note = match self.todos.iter().find_map(|t| match &t.kind {
             TodoKind::Note { text, done: false } => Some(text.clone()),
             _ => None,
-        });
-        let todo_note = match &next_todo {
+        }) {
             Some(text) => text.chars().take(22).collect::<String>(),
             None => t("没有未完成的待办", "No open todo").to_string(),
         };
-        items.insert(
+        options.insert(
             1,
-            PickItem {
-                group: String::new(),
-                id: "todo".into(),
-                label: t("下个待办", "next todo").into(),
-                note: todo_note,
-                warn: false,
-                current: false,
-            },
+            ChoiceOption { label: t("下个待办", "next todo").to_string(), note: Some(todo_note), act: Some(QuickAct::Todo) },
         );
-        self.picker = Some(Picker::new(PickerKind::QuickReply, items));
+        self.choices = Some(Choices {
+            question: t("下一步做什么？", "What next?").to_string(),
+            preview: Vec::new(),
+            options,
+            sel: 0,
+            suggest: None,
+            predicted: false,
+            quick: true,
+        });
+        self.choices_collapsed = false;
+    }
+
+    /// Run a built-in reply of the 下一步 panel.
+    fn run_quick_act(&mut self, serve: &mut Serve, act: QuickAct, label: &str) {
+        if act == QuickAct::Todo {
+            // take the first open note and go do it — the same as Enter on it in
+            // /todo: its text becomes the next prompt and it leaves the list
+            if let Some(i) = self.todos.iter().position(|t| matches!(t.kind, TodoKind::Note { done: false, .. })) {
+                self.todo_action(serve, TodoAction::Work(i));
+            } else {
+                self.push(
+                    t("没有未完成的待办 · /todo <内容> 记一条", "No open todo · /todo <text> adds one"),
+                    Tone::Muted,
+                );
+            }
+            return;
+        }
+        let prompt = match act {
+            QuickAct::Next => NEXT_PROMPT,
+            QuickAct::Go => GO_AHEAD_PROMPT,
+            QuickAct::Finish => KEEP_GOING_PROMPT,
+            QuickAct::Retry => RETRY_PROMPT,
+            QuickAct::Plan => PLAN_FIRST_PROMPT,
+            QuickAct::Todo => NEXT_PROMPT,
+        };
+        self.commit_prompt(serve, prompt, Some(label.to_string()));
     }
 
     /// /orch: the collaboration family as a picker; picking one prefills its standalone
@@ -12591,7 +12568,9 @@ impl App {
 
     /// Height of the choices panel as a layout row: 0 when hidden. The question
     /// wraps at the dialog's inner width, so long asks stay fully readable.
-    fn choices_panel_height(&self, width: u16, term_h: u16) -> u16 {
+    /// `max_h` is what the screen can spare (everything else keeps its rows); a panel
+    /// taller than that is clipped in `draw`, never drawn over the input or status bar.
+    fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16) -> u16 {
         let Some(c) = &self.choices else { return 0 };
         if self.choices_collapsed {
             return 0;
@@ -12624,17 +12603,20 @@ impl App {
             .sum();
         // + the explain row and the own-answer line under it: the input box's draft hides
         // while the panel is open, so the panel is where the typing shows
-        let explain = usize::from(c.suggest.is_none() && !c.predicted);
+        let explain = usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
         let content = q_rows + preview + label_rows + notes + explain as u16 + 1;
         // borders + the hint's rows (it wraps on a narrow dialog); capped so the chat keeps
         // at least half the screen
-        (content + 2 + crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16)).min(term_h / 2).max(3)
+        (content + 2 + crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16)).min(term_h / 2).min(max_h).max(3)
     }
 
     /// The choices panel's key hint (its rows are counted by `choices_panel_height`).
     fn choice_hint(&self) -> String {
+        if self.choices.as_ref().is_some_and(|c| c.quick) {
+            return t("↑↓/点击/数字 选择 · enter 发送 · 末行可自己写 · esc 收起", "↑↓/click/number/enter select · a digit or Enter sends · last line: your own · esc hide").to_string();
+        }
         if self.choices.as_ref().is_some_and(|c| c.predicted) {
-            return t("↑↓/点击 选择 · enter 发送（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter sends (or number + enter) · last line: your own · esc hide").to_string();
+            return t("↑↓/点击 选择 · enter 发送（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · Enter sends (or number + Enter) · last line: your own · esc hide").to_string();
         }
         t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide").to_string()
     }
@@ -13166,26 +13148,29 @@ impl App {
         let input_h = self.input_height(area.width);
         // the choices panel takes a real layout row — the chat scrolls up to make
         // room instead of being covered (the text under it stays reachable)
-        let panel_h = self.choices_panel_height(area.width, area.height);
         // jump-to-bottom pill: its own row above the input, never over the chat or the
         // status bar; the chat shrinks by one so nothing gets covered
         let jump_h = u16::from(self.scroll_back > 0);
         // the Queued panel sits right above the input, under the choices panel; the chat
         // gives up the rows (grok's queue)
         let queue_h = self.queue_panel_height(area.height);
-        // Quick replies take a row too, between the Queued panel and the input
-        let qr_h = self.quick_reply_panel_height(area.height);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
         let footer_h = u16::from(area.height >= 24);
+        // the choices panel: as tall as its rows, within what the screen can spare (the
+        // chat keeps 3 rows; input, footer, status and the other panels keep theirs)
+        let panel_h = self.choices_panel_height(
+            area.width,
+            area.height,
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + 3 + 1),
+        );
         let chat_h = self
             .chat_height(area, input_h)
-            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + qr_h as usize + footer_h as usize);
-        let [chat_a, jump_a, panel_a, queue_a, qr_a, input_a, footer_a, status_a] = Layout::vertical([
+            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + footer_h as usize);
+        let [chat_a, jump_a, panel_a, queue_a, input_a, footer_a, status_a] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(jump_h),
             Constraint::Length(panel_h),
             Constraint::Length(queue_h),
-            Constraint::Length(qr_h),
             Constraint::Length(input_h),
             Constraint::Length(footer_h),
             Constraint::Length(1),
@@ -14026,7 +14011,7 @@ impl App {
             let mut y = inner.y;
             if !Self::is_stand_in_ask(&c.question, self.chat_language()) {
                 let q_rows = wrap_chat_rows(&[c.question.clone()], inner.width.max(1) as usize);
-                for (qi, qr) in q_rows.iter().enumerate() {
+                for (qi, qr) in q_rows.iter().enumerate().take(inner.height as usize) {
                     f.render_widget(
                         Paragraph::new(qr.text.clone()).style(q_style),
                         Rect {
@@ -14045,6 +14030,9 @@ impl App {
             let text_w = inner.width.saturating_sub(4).max(1) as usize;
             for line in &c.preview {
                 for lr in wrap_chat_rows(&[line.clone()], text_w) {
+                    if y >= inner.bottom() {
+                        break; // clipped on a short terminal: never past the frame
+                    }
                     f.render_widget(
                         Paragraph::new(format!("│ {}", lr.text)).style(bar),
                         Rect {
@@ -14070,6 +14058,9 @@ impl App {
                 let label_rows =
                     wrap_chat_rows(&[opt.label.clone()], inner.width.saturating_sub(head_w).max(1) as usize);
                 for (li, lr) in label_rows.iter().enumerate() {
+                    if y >= inner.bottom() {
+                        break; // clipped on a short terminal: never past the frame
+                    }
                     let row = Rect {
                         x: inner.x,
                         y,
@@ -14089,6 +14080,9 @@ impl App {
                 // wrapped at the dialog width, nothing cut
                 if let Some(note) = &opt.note {
                     for nr in wrap_chat_rows(&[note.clone()], inner.width.saturating_sub(6).max(1) as usize) {
+                        if y >= inner.bottom() {
+                            break;
+                        }
                         let note_row = Rect {
                             x: inner.x + 4,
                             y,
@@ -14106,7 +14100,7 @@ impl App {
             }
             // the built-in explain row: ask the model to walk through every
             // option, then re-present the block (a predictions panel has none)
-            if !c.predicted {
+            if !c.predicted && !c.quick && y < inner.bottom() {
                 let erow = Rect {
                     x: inner.x,
                     y,
@@ -14132,14 +14126,20 @@ impl App {
                 self.choice_rows.push((erow, n));
             }
             // the own-answer line, last inside the frame: where the typing goes while the
-            // panel is open (the input box below shows no draft then) — Enter sends it
-            let arow = Rect {
-                x: inner.x,
-                y: y + 1,
-                width: inner.width,
-                height: 1,
-            };
-            self.draw_own_answer(f, arow);
+            // panel is open (the input box below shows no draft then) — Enter sends it.
+            // On a terminal too short for the whole panel the last rows are left out
+            // (Esc hides it; the list is still in /todo): never drawn past the frame.
+            // (under an explain row the answer sits one row lower, as it always did)
+            let ay = y + u16::from(c.suggest.is_none() && !c.predicted && !c.quick);
+            if ay < inner.bottom() {
+                let arow = Rect {
+                    x: inner.x,
+                    y: ay,
+                    width: inner.width,
+                    height: 1,
+                };
+                self.draw_own_answer(f, arow);
+            }
         }
 
         // the Queued panel: a fixed row right above the input, one line per queued prompt
@@ -14204,9 +14204,7 @@ impl App {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
                 x: 0,
-                y: if qr_h > 0 {
-                    qr_a.y
-                } else if queue_h > 0 {
+                y: if queue_h > 0 {
                     queue_a.y
                 } else {
                     input_a.y
@@ -14437,26 +14435,7 @@ impl App {
             let mut shown = if two_line { 14 / per } else { 14 };
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = (area.width.min(72)).max(44).min(area.width);
-            let inline_qr = p.kind == PickerKind::QuickReply;
-            let h = if inline_qr { qr_h } else { h };
-            let pop = if inline_qr {
-                // its own layout row just above the input (under the Queued panel): the chat
-                // scrolled up to make room, nothing is covered and nothing is dimmed.
-                // Content-width and right-aligned inside the row: it opened from the line's
-                // right end, so the replies hang from there — wide enough for every label
-                // and note to show whole
-                let max_label = p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0);
-                let max_note = p.items.iter().map(|i| display_width(&i.note)).max().unwrap_or(0);
-                // number, marks, gaps, frame — and never narrower than the title
-                let need = (7 + max_label + 1 + max_note + 2).max(display_width(qr_title()) + 4) as u16;
-                let w = need.max(36).min(area.width);
-                Rect {
-                    x: area.width.saturating_sub(w),
-                    y: qr_a.y,
-                    width: w,
-                    height: h,
-                }
-            } else if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
+            let pop = if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
                 // a dropdown anchored to the label that opens it (the input info row),
                 // growing upward: left edge at the label, bottom edge just above it,
                 // clamped so it never runs off the right edge or the top
@@ -14502,7 +14481,6 @@ impl App {
                 PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
                 PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
                 PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
-                PickerKind::QuickReply => qr_title(),
                 PickerKind::Command => t("命令面板", "Command palette"),
                 PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
                 PickerKind::Theme => t("选择主题", "Pick a theme"),
@@ -14526,22 +14504,9 @@ impl App {
                     _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
                 }
             };
-            // a panel, not a modal: no scrim, no hint row (the keys are on the rows)
-            self.modal_rect = if inline_qr { None } else { Some(pop) };
-            let inner = if inline_qr {
-                crate::dialog::render_dialog_plain(f, pop, title, self.theme)
-            } else {
-                dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme)
-            };
-            let label_w = if inline_qr {
-                // sized to the labels above, so notes start right after the longest one
-                p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0)
-            } else {
-                (inner.width as usize).saturating_sub(28)
-            };
-            if inline_qr {
-                shown = inner.height.max(1) as usize;
-            }
+            self.modal_rect = Some(pop);
+            let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
+            let label_w = (inner.width as usize).saturating_sub(28);
             let sel_row = display
                 .iter()
                 .position(|r| matches!(r, PickRow::Item(i) if *i == p.sel))
@@ -22296,13 +22261,14 @@ mod tests {
     }
 
     #[test]
-    fn quick_reply_picker_takes_number_hotkeys() {
+    fn quick_reply_panel_takes_number_hotkeys() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.open_quick_picker();
+        assert!(app.picker.is_none(), "no picker: the choices panel shows it");
         // 4 = 做完为止 (keep going); 2 is now 下个待办
         app.key(KeyCode::Char('4').into(), &mut serve);
-        assert!(app.picker.is_none(), "the number picked and closed");
+        assert!(app.choices.is_none(), "the number picked and closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], KEEP_GOING_PROMPT);
@@ -22312,43 +22278,47 @@ mod tests {
         app.key(KeyCode::Char('1').into(), &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], NEXT_PROMPT);
+        // Enter on the lit first row does the same
+        app.busy = false;
+        app.open_quick_picker();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.choices.is_none());
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], NEXT_PROMPT);
+        // while a turn runs a pick queues instead of interrupting
+        app.busy = true;
+        app.open_quick_picker();
+        app.key(KeyCode::Char('5').into(), &mut serve);
+        assert_eq!(app.local_queue.last().unwrap().text, RETRY_PROMPT);
     }
-
     #[test]
-    fn quick_reply_rows_show_the_number_that_picks_them() {
-        use ratatui::{backend::TestBackend, Terminal};
+    fn quick_reply_rows_show_their_number_and_the_whole_note() {
+        use ratatui::{Terminal, backend::TestBackend};
         with_lang(crate::lang::Lang::En, || {
             let mut app = App::new();
             let mut serve = Serve::mock();
-            let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
             app.open_quick_picker();
-            let labels: Vec<String> = app.picker.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect();
+            let mut t = Terminal::new(TestBackend::new(100, 34)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
-            let pop = app.picker_area;
-            let rows: Vec<String> = (pop.y..pop.y + pop.height)
-                .map(|y| (pop.x..pop.x + pop.width).map(|x| t.backend().buffer()[(x, y)].symbol()).collect())
-                .collect();
+            let screen: String = (0..34)
+                .map(|y| (0..100).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
             // every row carries the digit that picks it (1-based), before its label
-            for (n, label) in labels.iter().enumerate() {
-                let row = rows.iter().find(|r| r.contains(label.as_str())).unwrap_or_else(|| panic!("no row for {label}: {rows:?}"));
-                let num = format!("{}", n + 1);
-                assert!(row.contains(&num), "row {} shows its number {num}: {row}", n + 1);
-                assert!(row.find(&num).unwrap() < row.find(label.as_str()).unwrap(), "the number leads the label: {row}");
+            for (n, label) in ["next", "next todo", "go ahead", "all the way", "retry", "plan first"].iter().enumerate() {
+                let num = format!("{}. ", n + 1);
+                let row = screen.lines().find(|r| r.trim_start().trim_start_matches('│').starts_with(&num) && r.contains(label)).unwrap_or_else(|| panic!("no numbered row for {label}: {screen}"));
             }
-            // a filterable picker (mode) keeps digits for typing: no number column
-            app.picker = None;
-            app.open_mode_picker();
-            t.draw(|f| app.draw(f)).unwrap();
-            let pop = app.picker_area;
-            let rows: Vec<String> = (pop.y..pop.y + pop.height)
-                .map(|y| (pop.x..pop.x + pop.width).map(|x| t.backend().buffer()[(x, y)].symbol()).collect())
-                .collect();
-            let row = rows.iter().find(|r| r.contains("Plan only")).expect("mode row");
-            assert!(!row.trim_start_matches('│').trim_start().starts_with('1'), "filterable rows show no number: {row}");
+            // the longest note is fully present (it used to be cut short)
+            assert!(screen.contains("No checkpoint questions; report when it is done"), "full note shown: {screen}");
+            assert!(screen.contains("One concrete suggestion"), "next note shown: {screen}");
+            // one place, one look: at the left edge, the chat above it, nothing centered
+            let pop = app.choice_rows[0].0;
+            assert_eq!(pop.x, 1, "left edge");
+            assert!(app.modal_rect.is_none(), "a panel, not a modal");
             let _ = serve;
         });
     }
-
     #[test]
     fn quick_reply_next_todo_works_on_the_first_open_note() {
         let mut app = App::new();
@@ -22357,11 +22327,11 @@ mod tests {
         app.todo_dialog = false; // the picker is opened from the idle rule, not the dialog
         app.open_quick_picker();
         // the todo row previews the first open note
-        let todo = app.picker.as_ref().unwrap().items.iter().find(|i| i.id == "todo").unwrap();
-        assert!(todo.note.contains("修复登录 bug"), "note previews the task: {}", todo.note);
+        let todo = app.choices.as_ref().unwrap().options.iter().find(|o| o.act == Some(QuickAct::Todo)).unwrap();
+        assert!(todo.note.as_deref().unwrap().contains("修复登录 bug"), "note previews the task: {:?}", todo.note);
         // 2 = 下个待办: it sends the note as a prompt; the note stays while it is worked
         app.key(KeyCode::Char('2').into(), &mut serve);
-        assert!(app.picker.is_none());
+        assert!(app.choices.is_none());
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert!(sent["text"].as_str().unwrap().starts_with("修复登录 bug"));
@@ -22378,29 +22348,6 @@ mod tests {
         app.key(KeyCode::Char('2').into(), &mut serve);
         assert_eq!(serve.sent.len(), n, "nothing to work on");
         assert!(app.lines.iter().any(|l| l.text.contains("没有未完成的待办")));
-    }
-
-    #[test]
-    fn quick_reply_notes_show_full_text_not_truncated() {
-        use ratatui::{Terminal, backend::TestBackend};
-        with_lang(crate::lang::Lang::En, || {
-            let mut app = App::new();
-            let mut serve = Serve::mock();
-            app.open_quick_picker();
-            let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
-            t.draw(|f| app.draw(f)).unwrap();
-            let screen: String = (0..24)
-                .map(|y| (0..100).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            // the longest option's description must be fully present (it used to be cut short)
-            assert!(
-                screen.contains("No checkpoint questions; report when it is done"),
-                "full note shown: {screen}"
-            );
-            assert!(screen.contains("One concrete suggestion"), "next note shown: {screen}");
-            let _ = serve;
-        });
     }
 
     #[test]
@@ -23789,51 +23736,30 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], COMMIT_PUSH_TEST_PROMPT);
         app.busy = false;
-        // click 下一步: the quick-reply picker opens, no command goes out
+        // click 下一步: the panel opens in the choices panel, no command goes out
         let sent_before = serve.sent.len();
         down(&mut app, &mut serve, next_r);
-        assert_eq!(serve.sent.len(), sent_before, "the picker only opens");
-        let p = app.picker.as_ref().expect("the picker opened");
-        assert_eq!(p.kind, PickerKind::QuickReply);
-        let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["next", "todo", "go", "finish", "retry", "plan"]);
-        assert_eq!(p.sel, 0, "what's next preselected");
-        // glued above the input rule like the completions, not centered over the chat
+        assert_eq!(serve.sent.len(), sent_before, "the panel only opens");
+        let c = app.choices.as_ref().expect("the panel opened");
+        assert!(c.quick, "it is the 下一步 panel");
+        let labels: Vec<&str> = c.options.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, ["下一步", "下个待办", "去做", "做完为止", "重试", "先讲计划"]);
+        assert_eq!(c.sel, 0, "what's next preselected");
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(
-            app.picker_area.y + app.picker_area.height,
-            app.input_area.y,
-            "sits right on the input rule: {:?} vs input {:?}",
-            app.picker_area,
-            app.input_area
-        );
-        // content-width and right-aligned: hugging the terminal's right edge, above the rule
-        assert!(
-            app.picker_area.x + app.picker_area.width == 80,
-            "right edge: {:?}",
-            app.picker_area
-        );
-        assert!(app.picker_area.width < 80, "no wider than the text needs: {:?}", app.picker_area);
-        // every note column starts after the longest label, nothing clipped
-        let inner_w = app.picker_area.width.saturating_sub(2) as usize;
-        let label_w = app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.label)).max().unwrap();
-        assert!(inner_w >= 6 + label_w + 1 + app.picker.as_ref().unwrap().items.iter().map(|i| display_width(&i.note)).max().unwrap(), "the widest row fits: inner {inner_w}");
-        // a click outside closes it and does nothing else (dropdown behavior)
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 2, 2);
-        assert!(app.picker.is_none(), "click outside closes");
-        let sent_after_close = serve.sent.len();
-        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 2, 2);
-        assert_eq!(serve.sent.len(), sent_after_close, "nothing went out");
-        // open again from the label
+        // one place for every such panel: at the left edge, on its layout row under the chat
+        assert_eq!(app.choice_rows[0].0.x, 1, "{:?}", app.choice_rows[0].0);
+        assert!(app.modal_rect.is_none(), "not a modal");
+        // an open ?choice / predictions panel is replaced — never two panels
+        app.frame(json!({"type": "predict", "options": ["looks good"]}), &mut serve);
+        assert!(app.choices.as_ref().unwrap().quick, "a guess does not replace what the user opened");
+        assert_eq!(app.choices.as_ref().unwrap().options.len(), 7, "it joins as a row instead");
+        t.draw(|f| app.draw(f)).unwrap();
+        let (_, next_r) = app.rule_label_areas[1];
         down(&mut app, &mut serve, next_r);
-        assert!(app.picker.is_some(), "the label opens it again");
-        // picking go-ahead sends that preset prompt as its own turn
-        {
-            let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == "go").unwrap();
-            app.picker.as_mut().unwrap().sel = i;
-            app.accept_picker(&mut serve);
-        }
-        assert!(app.picker.is_none(), "picker closed");
+        // picking 去做 (index 2) sends that preset prompt as its own turn
+        app.choices.as_mut().unwrap().sel = 2;
+        app.pick_choice(&mut serve, 2);
+        assert!(app.choices.is_none(), "panel closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], GO_AHEAD_PROMPT, "the model gets the full preset");
@@ -23847,26 +23773,24 @@ mod tests {
             !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language the user writes in")),
             "not the whole preset"
         );
-        // hover moves the pointer and highlight to the row under the mouse
-        down(&mut app, &mut serve, next_r); // reopen after the pick
-        app.busy = false; // idle again, so the hover-click submits instead of queueing
-        t.draw(|f| app.draw(f)).unwrap();
-        let pop = app.picker_area;
-        assert_eq!(app.picker.as_ref().unwrap().sel, 0);
-        // the finish item's row: frame row 1 + index 3 (no headers, not filterable)
-        let hover_y = pop.y + 1 + 3;
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, pop.x + 3, hover_y);
-        assert_eq!(app.picker.as_ref().unwrap().sel, 3, "hover selects the row under the mouse");
-        // a click on that row picks exactly the hovered item
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), pop.x + 3, hover_y);
-        assert!(app.picker.is_none(), "the click picked");
-        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["text"], KEEP_GOING_PROMPT, "the hovered row (做完为止) went out");
-        // hover outside the box changes nothing
+        // hover moves the pointer and highlight to the row under the mouse; a click picks it
+        app.busy = false; // idle again, so the click submits instead of queueing
         down(&mut app, &mut serve, next_r);
         t.draw(|f| app.draw(f)).unwrap();
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, 2, 2);
-        assert_eq!(app.picker.as_ref().unwrap().sel, 0, "outside: selection stays");
+        let (_, next_r) = app.rule_label_areas[1];
+        assert_eq!(app.choices.as_ref().unwrap().sel, 0);
+        let (row, idx) = app.choice_rows.iter().find(|(_, i)| *i == 3).copied().expect("the finish row");
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, row.x + 2, row.y);
+        assert_eq!(app.choices.as_ref().unwrap().sel, 3, "hover selects the row under the mouse");
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        assert!(app.choices.is_none(), "the click picked");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], KEEP_GOING_PROMPT, "the hovered row (做完为止) went out");
+        // esc hides the panel; the 下一步 label brings it back
+        app.busy = false;
+        down(&mut app, &mut serve, next_r);
+        app.key(KeyCode::Esc.into(), &mut serve);
+        assert!(app.choices_collapsed, "esc hides it");
         // /next stays the direct keyboard path to what's next (idle: it goes out at once)
         app.busy = false;
         app.run_slash("/next", &mut serve);
@@ -24082,6 +24006,53 @@ mod tests {
         assert!(app.choices.is_none(), "picked");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], "go on");
+    }
+
+    #[test]
+    fn a_choices_panel_taller_than_the_screen_is_clipped_not_drawn_over_the_input() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.prompt_id = 7;
+        let opts: Vec<String> = (1..=12).map(|i| format!("选项 {i}，带一段足够长的说明文字让它占满一行")).collect();
+        app.stream = format!("选哪个？?choice\n{}", opts.iter().map(|o| format!("1. {o}")).collect::<Vec<_>>().join("\n"));
+        app.commit_stream();
+        app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        assert!(!app.choice_rows.is_empty());
+        let bottom = app.choice_rows.iter().map(|(r, _)| r.y + r.height).max().unwrap();
+        assert!(bottom <= app.input_area.y, "rows end at {bottom}, the input rule is {:?}: nothing drawn over it", app.input_area.y);
+        let last = app.choice_rows.last().unwrap().0;
+        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + app.choices_panel_height(80, 14, 8) , "inside the panel row");
+        // a number + Enter still picks a row that did not fit
+        app.busy = false;
+        app.key(KeyCode::Char('9').into(), &mut serve);
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
+        assert_eq!(sent[0]["text"], opts[8], "the ninth option went out although its row was clipped");
+    }
+
+    #[test]
+    fn the_next_panel_steps_aside_for_an_ask_but_keeps_its_ground_before_a_guess() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.open_quick_picker();
+        app.busy = true;
+        app.prompt_id = 7;
+        app.stream = "继续吗？?choice\n1. 好\n2. 不了".into();
+        app.commit_stream();
+        app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
+        let c = app.choices.as_ref().expect("one panel");
+        assert!(!c.quick && c.options.len() == 2, "the ask takes the panel over");
+        assert_eq!(app.choice_title(), "❓ Tango 在等你选择");
+        // Esc hides it; the 下一步 label brings the built-in replies back
+        app.key(KeyCode::Esc.into(), &mut serve);
+        assert!(app.choices_collapsed);
+        app.open_quick_picker();
+        assert_eq!(app.choice_title(), "⚡ 下一步 · 选中即发送");
+        assert!(app.choice_hint().contains("数字"), "{}", app.choice_hint());
+        assert!(!app.choice_hint().contains("编号"), "{}", app.choice_hint());
     }
 
     #[test]
@@ -24477,12 +24448,13 @@ mod tests {
             question: "下一步做什么？".into(),
             preview: vec![],
             options: vec![
-                ChoiceOption { label: "继续".into(), note: None },
-                ChoiceOption { label: "停下".into(), note: None },
+                ChoiceOption { label: "继续".into(), note: None, act: None },
+                ChoiceOption { label: "停下".into(), note: None, act: None },
             ],
             sel: 0,
             suggest: None,
             predicted: false,
+                quick: false,
         });
         let mut t = Terminal::new(TestBackend::new(80, 40)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
@@ -24512,16 +24484,15 @@ mod tests {
             options: vec![
                 ChoiceOption {
                     label: "是".into(),
-                    note: None,
-                },
+                    note: None, act: None },
                 ChoiceOption {
                     label: "否".into(),
-                    note: None,
-                },
+                    note: None, act: None },
             ],
             sel: 0,
             suggest: None,
             predicted: false,
+                quick: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -24584,7 +24555,7 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], label, "a click on the wrapped tail picks the whole option");
         // the height was right: the panel's bottom row is its border, nothing spilled
-        let _ = app.choices_panel_height(120, 30);
+        let _ = app.choices_panel_height(120, 30, 15);
     }
 
     #[test]
@@ -24624,15 +24595,15 @@ mod tests {
         app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
         // wide terminal: the dialog grows to 100 columns, not 72
-        let h_wide = app.choices_panel_height(160, 40);
+        let h_wide = app.choices_panel_height(160, 40, 20);
         use ratatui::{Terminal, backend::TestBackend};
         let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let (x, right) = (app.choice_rows[0].0.x - 1, app.choice_rows[0].0.x - 1 + 100);
         assert_eq!((x, right), (0, 100), "at the left edge, 100 wide");
         // narrow: the hint wraps to a second row and the panel is a row taller for it
-        let h_narrow_one_row = app.choices_panel_height(60, 40);
-        let h_narrow_wrapped = app.choices_panel_height(40, 40);
+        let h_narrow_one_row = app.choices_panel_height(60, 40, 20);
+        let h_narrow_wrapped = app.choices_panel_height(40, 40, 20);
         assert!(h_narrow_wrapped > h_narrow_one_row, "{h_narrow_wrapped} vs {h_narrow_one_row}");
         let mut terminal = Terminal::new(TestBackend::new(40, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();

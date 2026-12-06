@@ -617,7 +617,7 @@ encodings; or change session files that already exist.
   tool/thinking/prompt lines it opens the viewer, toggles the block or pops the
   prompt menu (mis-clicks stay harmless). The pop-up lists share one interaction: hover or ↑↓
   lights a row and moves the ▸/❯ pointer, Enter or a click runs it, and a click outside or Esc
-  closes it — the prompt menu, the quick-reply picker, every `/…` picker (model, mode, theme,
+  closes it — the prompt menu, every `/…` picker (model, mode, theme,
   language, session, trust, …) and the `/problems` list. Number keys pick at once **only when the
   list has no text-input line**; a list with one (the `?choice` panel's own-answer line, a
   filterable picker's query) takes a number **plus Enter**, so a bare digit can be the start of
@@ -1056,16 +1056,19 @@ writes the commit message itself, the input box's draft is untouched). When a `/
 with the working tree unchanged, the model found nothing of this work to commit (the dirt left
 over is other sessions' WIP): the actions button then hides until the tree changes again or there
 is something to push, so it never advertises a commit that would only answer "nothing to commit".
-Clicking `下一步` opens the quick-reply picker — a panel of its own layout row just above
-the input (the chat scrolls up, nothing is covered): the short answers that end most turns, picking one sends it as its own
-turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
+Clicking `下一步` opens the quick replies in the choices panel — the same panel a `?choice`
+or a predicted reply uses: a left-aligned column taking a layout row of its own just above the
+input (the chat scrolls up, nothing is covered), and only ever one such panel at a time (an
+open `?choice` or predictions panel is replaced; a prediction that arrives later joins as a
+row). The short answers that end most turns, picking one sends it as its own turn — `下一步` (`/next`, what should happen next?), `下个待办` (take the first open note from
 `/todo` and go do it — its text becomes the prompt and it stays on the list until the model
 answers `?done`; the row previews the task),
 `去做` (go ahead — do what you just proposed), `做完为止` (keep going to the end without
 checkpoint questions), `重试` (retry, a different way if it fails again) and `先讲计划` (the plan
-first, act after approval). Hovering a row lights it and moves the ▸ pointer there, so a
+first, act after approval). Hovering a row lights it and moves the ❯ pointer there, so a
 click lands on exactly the lit row; each row shows the number that picks it — press 1-9 (no
-Enter) to pick at once, and the same numbers show on the other plain lists (theme, language, …). A preset prompt is sent in full but shown as its short
+Enter) to pick at once, busy or not (the reply queues); the same numbers show on the other
+plain lists (theme, language, …). A preset prompt is sent in full but shown as its short
 label (`❯ 去做`, `❯ /commit-push`) — the model reads the instructions, the chat reads the intent;
 Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
 for dev builds; the value is a program and its arguments, and a part with a space in its path may be
