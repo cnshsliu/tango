@@ -857,10 +857,12 @@ work too. After a finished prompt turn (never after an auto-started one, and onl
 ended with `stopReason: stop`) the serve sends one more frame: `predict` with `options` — the
 model's guess at what the user types next, 1 to 4 short lines, from a quiet request with no tools
 that is written nowhere. One option is ghost text behind the cursor in the TUI's input (Tab takes
-it; typing anything else drops it); several open the quick-reply picker with them as rows. The
-picker is an inline panel: it takes a layout row of its own just above the input (under the Queued
-panel), so the chat scrolls up rather than being covered, and nothing is dimmed. Ghost text and
-the panel never show together — opening the panel drops a ghost that was showing.
+it; typing anything else drops it); several go
+into the same inline panel a `?choice` block opens (its own layout row above the input: the chat
+scrolls up, nothing is covered or dimmed), titled as likely next replies, without the explain row.
+When a `?choice` panel is already open the guesses join it as extra numbered rows — a guess that
+repeats an option is dropped — so there is never a second panel; picking any row sends its text.
+Ghost text and the panel never show together, and nothing shows while a picker or dialog is open.
 `predictNext: false` in config turns it off. This is the seam the TUI —
 and later web/IDE shells — plug into; the core never knows which face is attached.
 

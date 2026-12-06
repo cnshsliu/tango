@@ -2011,6 +2011,9 @@ struct Choices {
     sel: usize, // highlighted row (↑↓ + enter, or click)
     /// set when this panel offers 接受/忽略 for a ?suggest (its text), not a real ?choice
     suggest: Option<String>,
+    /// the panel is the model's predicted next replies, not a `?choice`: no explain row,
+    /// the user's own answer goes out without the quote lead-in
+    predicted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -3649,12 +3652,53 @@ impl App {
 
     /// Clickable file paths: show the file's content in the shared read-only viewer.
     /// The picked option goes out as the next prompt; the matching todo entry retires.
+    /// The model's guess at the next reply joins the choices panel — one panel for both:
+    /// an open ask gets the guesses as extra rows (a guess that repeats an option is
+    /// dropped), otherwise the panel is the guesses.
+    fn show_predictions(&mut self, options: Vec<String>) {
+        if let Some(c) = self.choices.as_mut() {
+            let same = |a: &str, b: &str| {
+                let norm = |x: &str| x.trim().trim_end_matches(['?', '？', '.', '。', '!', '！']).trim().to_lowercase();
+                norm(a) == norm(b)
+            };
+            for o in options {
+                if c.options.len() >= 9 {
+                    break;
+                }
+                if !c.options.iter().any(|opt| same(&opt.label, &o)) {
+                    c.options.push(ChoiceOption { label: o, note: None });
+                }
+            }
+            return;
+        }
+        match options.len() {
+            1 => {
+                if self.input.is_empty() {
+                    self.ghost = Some((Vec::new(), options[0].clone()));
+                }
+            }
+            2.. => {
+                self.ghost = None; // the panel and the ghost suggestion never show together
+                self.choices = Some(Choices {
+                    question: t("可能的下一句 · 选一条即发送", "Likely next replies · picking one sends it").to_string(),
+                    preview: Vec::new(),
+                    options: options.into_iter().map(|label| ChoiceOption { label, note: None }).collect(),
+                    sel: 0,
+                    suggest: None,
+                    predicted: true,
+                });
+                self.choices_collapsed = false;
+            }
+            _ => {}
+        }
+    }
+
     fn pick_choice(&mut self, serve: &mut Serve, idx: usize) {
         let Some(c) = self.choices.take() else { return };
         // the built-in explain row (one past the model's options): ask for a
         // detailed walkthrough of every option ending in the same ?choice
         // block again — the ask itself is not answered
-        if idx == c.options.len() && c.suggest.is_none() {
+        if idx == c.options.len() && c.suggest.is_none() && !c.predicted {
             let numbered: Vec<String> = c
                 .options
                 .iter()
@@ -3694,8 +3738,10 @@ impl App {
                 .retain(|t| !matches!(&t.kind, TodoKind::Suggest { text: s } if s == text));
             return;
         }
+        // (appended predictions may have added rows: the parked ask's options are a prefix)
         self.todos.retain(|t| !matches!(&t.kind,
-            TodoKind::Choice { question, options, .. } if *question == c.question && *options == c.options));
+            TodoKind::Choice { question, options, .. }
+                if *question == c.question && c.options.len() >= options.len() && c.options[..options.len()] == **options));
     }
 
     /// A sent message that carries Tab's lead-in answers the panel it quotes in the user's
@@ -3726,7 +3772,8 @@ impl App {
     /// At turn end, the first un-handled suggestion takes the panel with a
     /// 接受/忽略 pair — suggestions get the same immediate affordance as choices.
     fn arm_pending_panel(&mut self) {
-        if self.busy || self.choices.is_some() {
+        // a predictions panel steps aside for a suggestion: it is a guess, not an ask
+        if self.busy || self.choices.as_ref().is_some_and(|c| !c.predicted) {
             return;
         }
         if let Some(text) = self.todos.iter().find_map(|t| match &t.kind {
@@ -3748,6 +3795,7 @@ impl App {
                 ],
                 sel: 0,
                 suggest: Some(text),
+                predicted: false,
             });
             self.choices_collapsed = false;
         }
@@ -3767,6 +3815,7 @@ impl App {
                 options,
                 sel: 0,
                 suggest: None,
+                predicted: false,
             });
             self.choices_collapsed = false;
             self.todo_dialog = false;
@@ -4880,6 +4929,10 @@ impl App {
 
     /// The choice panel's title, in the conversation's language.
     fn choice_title(&self) -> String {
+        if self.choices.as_ref().is_some_and(|c| c.predicted) {
+            let label = t("可能的下一句", "Likely next replies");
+            return if self.ascii { format!("⚡ {label}") } else { format!("⚡ {label}") };
+        }
         let label = Self::waiting_label(self.chat_language());
         if self.ascii {
             format!("? {label}")
@@ -4997,6 +5050,16 @@ impl App {
     fn is_stand_in_ask(question: &str, lang: ChatLang) -> bool {
         let q = question.trim();
         q == lang.waiting() || q.is_empty()
+    }
+
+    /// The quote lead-in for the user's own answer: none for a predictions panel
+    /// (there is no ask to quote), the ask's wording for a `?choice`.
+    fn panel_lead(c: &Choices, lang: ChatLang) -> String {
+        if c.predicted {
+            String::new()
+        } else {
+            Self::amend_lead(&c.question, lang)
+        }
     }
 
     fn amend_lead(question: &str, lang: ChatLang) -> String {
@@ -5248,6 +5311,7 @@ impl App {
                 options: choice_options.clone(),
                 sel: 0,
                 suggest: None,
+                predicted: false,
             });
             self.choices_collapsed = false;
             // unanswered choices are findable forever: park one per ask in todo
@@ -9168,7 +9232,7 @@ impl App {
                     let lead = self
                         .choices
                         .as_ref()
-                        .map(|c| Self::amend_lead(&c.question, self.chat_language()))
+                        .map(|c| Self::panel_lead(c, self.chat_language()))
                         .unwrap_or_default();
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
@@ -9194,7 +9258,7 @@ impl App {
                 .parse::<usize>()
         {
             // the built-in explain row is one past the model's options (not on suggest panels)
-            let rows = c.options.len() + usize::from(c.suggest.is_none());
+            let rows = c.options.len() + usize::from(c.suggest.is_none() && !c.predicted);
             if (1..=rows).contains(&n) {
                 self.clear_input();
                 self.pick_choice(serve, n - 1);
@@ -9216,7 +9280,7 @@ impl App {
             && self.viewer.is_none()
             && let Some(c) = &self.choices
         {
-            let lead = Self::amend_lead(&c.question, self.chat_language());
+            let lead = Self::panel_lead(c, self.chat_language());
             let mut text: Vec<char> = lead.chars().collect();
             let cursor = text.len() + self.cursor.min(self.input.len());
             text.extend(self.input.iter().copied());
@@ -10468,26 +10532,13 @@ impl App {
                 }
             }
             "predict" => {
-                // one option: ghost text behind the cursor (Tab takes it); several: the picker
+                // one option: ghost text behind the cursor (Tab takes it); several or an open
+                // choices panel: the choices panel carries them (see `show_predictions`)
                 if self.permission.is_some() || self.picker.is_some() || self.viewer.is_some() {
                     return;
                 }
                 let options: Vec<String> = v["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(|o| o.replace('\n', " ").to_string())).filter(|o| !o.is_empty()).collect()).unwrap_or_default();
-                match options.len() {
-                    1 => {
-                        if self.input.is_empty() {
-                            self.ghost = Some((Vec::new(), options[0].clone()));
-                        }
-                    }
-                    2.. => {
-                        // one or the other: an open Quick replies panel replaces the ghost text
-                        self.ghost = None;
-                        self.predict_options = options.clone();
-                        let items: Vec<PickItem> = options.iter().enumerate().map(|(i, o)| PickItem { group: String::new(), id: format!("p{i}"), label: o.chars().take(48).collect(), note: t("模型预测的下一句", "predicted next reply").to_string(), warn: false, current: i == 0 }).collect();
-                        self.picker = Some(Picker::new(PickerKind::QuickReply, items));
-                    }
-                    _ => {}
-                }
+                self.show_predictions(options);
             }
             "notice" => {
                 if let Some(text) = v["text"].as_str() {
@@ -12581,7 +12632,8 @@ impl App {
         let notes = c.options.iter().filter(|o| o.note.is_some()).count() as u16;
         // + the explain row and the own-answer line under it: the input box's draft hides
         // while the panel is open, so the panel is where the typing shows
-        let content = q_rows + c.preview.len() as u16 + label_rows + notes + 2;
+        let explain = usize::from(c.suggest.is_none() && !c.predicted);
+        let content = q_rows + c.preview.len() as u16 + label_rows + notes + explain as u16 + 1;
         // borders + the hint's rows (it wraps on a narrow dialog); capped so the chat keeps
         // at least half the screen
         (content + 2 + crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16)).min(term_h / 2).max(3)
@@ -12589,6 +12641,9 @@ impl App {
 
     /// The choices panel's key hint (its rows are counted by `choices_panel_height`).
     fn choice_hint(&self) -> String {
+        if self.choices.as_ref().is_some_and(|c| c.predicted) {
+            return t("↑↓/点击 选择 · enter 发送（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter sends (or number + enter) · last line: your own · esc hide").to_string();
+        }
         t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide").to_string()
     }
 
@@ -14059,30 +14114,32 @@ impl App {
                 }
             }
             // the built-in explain row: ask the model to walk through every
-            // option, then re-present the block
-            let erow = Rect {
-                x: inner.x,
-                y,
-                width: inner.width,
-                height: 1,
-            };
-            let n = c.options.len();
-            let emarker = if c.sel == n { "❯" } else { " " };
-            let estyle = if c.sel == n {
-                self.theme.style(Tone::Badge)
-            } else {
-                self.theme.style(Tone::Muted)
-            };
-            f.render_widget(
-                Paragraph::new(tr!(
-                    "{}. {emarker} {} 详细解释各选项" | "{}. {emarker} {} Explain these options",
-                    n + 1,
-                    if self.ascii { "?" } else { "❓" }
-                ))
-                .style(estyle),
-                erow,
-            );
-            self.choice_rows.push((erow, n));
+            // option, then re-present the block (a predictions panel has none)
+            if !c.predicted {
+                let erow = Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width,
+                    height: 1,
+                };
+                let n = c.options.len();
+                let emarker = if c.sel == n { "❯" } else { " " };
+                let estyle = if c.sel == n {
+                    self.theme.style(Tone::Badge)
+                } else {
+                    self.theme.style(Tone::Muted)
+                };
+                f.render_widget(
+                    Paragraph::new(tr!(
+                        "{}. {emarker} {} 详细解释各选项" | "{}. {emarker} {} Explain these options",
+                        n + 1,
+                        if self.ascii { "?" } else { "❓" }
+                    ))
+                    .style(estyle),
+                    erow,
+                );
+                self.choice_rows.push((erow, n));
+            }
             // the own-answer line, last inside the frame: where the typing goes while the
             // panel is open (the input box below shows no draft then) — Enter sends it
             let arow = Rect {
@@ -24000,36 +24057,6 @@ mod tests {
     }
 
     #[test]
-    fn quick_replies_are_a_layout_row_not_an_overlay() {
-        // with a queued prompt: the panel sits under the Queued panel, on the input rule;
-        // the chat gave up exactly the panel's rows, and nothing is dimmed (no modal)
-        let mut app = App::new();
-        let mut serve = Serve::mock();
-        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
-        t.draw(|f| app.draw(f)).unwrap();
-        let chat_full = app.chat_area.height;
-        app.local_queue.push(QueuedPrompt::text_only("下一问"));
-        t.draw(|f| app.draw(f)).unwrap();
-        let chat_with_queue = app.chat_area.height;
-        app.ghost = Some((Vec::new(), "stale suggestion".into()));
-        app.frame(json!({"type": "predict", "options": ["looks good", "go on", "stop here"]}), &mut serve);
-        assert!(app.ghost.is_none(), "several predictions replace the ghost text");
-        let p = app.picker_area;
-        t.draw(|f| app.draw(f)).unwrap();
-        let p = app.picker_area;
-        assert_eq!(p.height, 5, "3 replies + the frame");
-        assert_eq!(p.y + p.height, app.input_area.y, "sits on the input rule");
-        assert!(p.y >= app.queue_area.y + app.queue_area.height - 1, "under the Queued panel");
-        assert_eq!(chat_with_queue - app.chat_area.height, 5, "the chat gives up the panel's rows: {chat_with_queue} -> {}", app.chat_area.height);
-        assert!(app.modal_rect.is_none(), "a panel, not a modal: no scrim");
-        assert_eq!(chat_full - app.chat_area.height, 5 + (chat_full - chat_with_queue));
-        // closing gives the rows back
-        app.picker = None;
-        t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.chat_area.height, chat_with_queue);
-    }
-
-    #[test]
     fn quick_replies_and_the_ghost_suggestion_never_show_together() {
         // a ghost that was already showing is dropped when the panel opens
         let mut app = App::new();
@@ -24041,6 +24068,55 @@ mod tests {
         // and a prediction that arrives while the panel is open changes nothing
         app.frame(json!({"type": "predict", "options": ["only one"]}), &mut serve);
         assert!(app.ghost.is_none(), "the panel is open: no ghost behind it");
+    }
+
+    #[test]
+    fn predictions_and_choices_share_one_panel() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.prompt_id = 7;
+        app.stream = "继续吗？?choice\n1. 提交\n2. 再看看".into();
+        app.commit_stream();
+        app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
+        assert!(app.choices.is_some(), "choices armed");
+        // the guess echoes the options: nothing is added, no second panel
+        app.frame(json!({"type": "predict", "options": ["提交", "再看看", "先跑测试"]}), &mut serve);
+        let c = app.choices.as_ref().unwrap();
+        assert!(app.picker.is_none(), "no quick-reply picker beside the choices panel");
+        let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, ["提交", "再看看", "先跑测试"], "duplicates dropped, a new guess appended");
+        assert!(!c.predicted);
+        app.frame(json!({"type": "predict", "options": ["提交"]}), &mut serve);
+        assert!(app.ghost.is_none(), "no ghost beside the choices panel");
+        // answering the ask retires its parked todo although rows were appended
+        let n = app.choices.as_ref().unwrap().options.len();
+        assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Choice { .. })));
+        app.pick_choice(&mut serve, n - 1);
+        assert!(!app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Choice { .. })), "parked ask retired");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "先跑测试", "a predicted row sends as typed");
+        // no ask: the guesses are the panel, with no explain row and a plain lead-in
+        app.busy = false;
+        app.ghost = Some((Vec::new(), "old".into()));
+        app.frame(json!({"type": "predict", "options": ["looks good", "go on"]}), &mut serve);
+        assert!(app.ghost.is_none());
+        let c = app.choices.as_ref().unwrap();
+        assert!(c.predicted && c.options.len() == 2);
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf: String = (0..t.backend().buffer().area.height)
+            .map(|y| (0..t.backend().buffer().area.width).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>())
+            .collect();
+        assert!(buf.contains("looks good") && buf.contains("go on"), "{buf}");
+        assert!(!buf.contains("Explain these options") && !buf.contains("详细解释"), "no explain row on predictions: {buf}");
+        assert!(app.choice_title().contains("可能的下一句") || app.choice_title().contains("Likely next replies"), "{}", app.choice_title());
+        // number + enter: 2 picks "go on" (no explain row to count)
+        app.key(KeyCode::Char('2').into(), &mut serve);
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.choices.is_none(), "picked");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "go on");
     }
 
     #[test]
@@ -24090,19 +24166,18 @@ mod tests {
     }
 
     #[test]
-    fn several_predictions_open_the_quick_picker() {
+    fn several_predictions_open_the_choices_panel() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.frame(json!({"type": "predict", "options": ["go on", "wait, why?"]}), &mut serve);
         assert!(app.ghost.is_none());
-        assert!(app.picker.is_some());
-        if let Some(p) = app.picker.as_mut() {
-            p.sel = 1;
-        }
-        app.accept_picker(&mut serve);
+        assert!(app.picker.is_none(), "predictions are no picker any more: one panel with choices");
+        let c = app.choices.as_mut().expect("the panel shows the guesses");
+        assert!(c.predicted);
+        c.sel = 1;
+        app.pick_choice(&mut serve, 1);
         let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
         assert_eq!(sent[0]["text"], "wait, why?");
-        assert!(app.predict_options.is_empty(), "retired with the picker");
     }
 
     fn accept_on_suggest_panel_sends_and_retires() {
@@ -24438,6 +24513,7 @@ mod tests {
             ],
             sel: 0,
             suggest: None,
+            predicted: false,
         });
         let mut t = Terminal::new(TestBackend::new(80, 40)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
@@ -24476,6 +24552,7 @@ mod tests {
             ],
             sel: 0,
             suggest: None,
+            predicted: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
