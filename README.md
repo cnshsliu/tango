@@ -1509,9 +1509,7 @@ tests is the slash-command sync check: TUI handlers, `/help`, `docs/handbook.md`
 list above must agree.
 
 What the TS test suite (65 files, 429 tests) and the parity harness covered is gone with it; the
-Rust tests are what CI runs now. Known to be missing on the Rust side at the deletion: the
-`editlast` serve command (`/editlast`, edit and resend the last prompt), and per-event hook
-tests (15 of 17 events).
+Rust tests are what CI runs now.
 
 ### Docs coverage
 
@@ -1533,9 +1531,12 @@ After that one reminder the model may finish, for example by saying nothing user
 ### Adding a hook event
 
 Add it to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs`, document it under "Hooks", and add a
-`#[test]` in `crates/tango-core/src` that names the event (a blocking case with exit 2 and a
-payload case is what the TS suite had per event). `npm run test:hooks` runs the hook unit tests
-(`cargo test -p tango-core hooks`) and reports which events no test names.
+`#[test]` in `crates/tango-core/src` that names the event. The per-event tests live in
+`crates/tango-core/src/host_hook_tests.rs`: each builds the real event bus with a hook command
+that really runs (plain `sh`, it records the JSON it was given), fires the event, and checks the
+payload the hook received and what the bus did with its answer (a veto, `additionalContext`, a
+`continue: false`). `npm run test:hooks` requires every event to be named by a test and runs the
+hook unit tests (`cargo test -p tango-core hooks`).
 
 The repo enforces the test part on itself: `.tango/config.json` runs
 `scripts/hooks/hook-guard.mjs` as project hooks. They apply once you trust the tango checkout
@@ -1548,9 +1549,9 @@ The repo enforces the test part on itself: `.tango/config.json` runs
 } }
 ```
 
-After an edit to hook code, `PostToolUse` prints which events still lack a test (a warning, not a
-blocker: most Rust-side events have none yet). At the end of a turn with unpushed hook changes,
-`Stop` runs the hook unit tests and sends the model back while they fail. A passing run is cached
+After an edit to hook code, `PostToolUse` sends the model back while an event has no test. At
+the end of a turn with unpushed hook changes, `Stop` runs the coverage check and the hook tests
+and sends the model back while either fails. A passing run is cached
 by content hash in a `hook-guard-ok` file inside the checkout's git directory
 (`git rev-parse --git-dir`: `.git/`, or `.git/worktrees/<name>/` in a worktree, whose `.git` is a
 file), so unchanged code is not retested.

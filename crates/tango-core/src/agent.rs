@@ -166,6 +166,11 @@ impl Inbox {
     pub fn is_busy(&self) -> bool {
         self.busy
     }
+    /// What the hooks added with `additionalContext` and the agent has not taken yet (the bus tests read it).
+    #[cfg(test)]
+    pub fn hook_context_snapshot(&self) -> Vec<String> {
+        self.hook_context.clone()
+    }
     /// A note delivered verbatim (no "（补充）" prefix) at the next request boundary.
     pub fn push_raw(&mut self, text: &str) {
         self.supplements.push((text.to_string(), vec![], true));

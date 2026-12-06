@@ -5,8 +5,9 @@
   in `tui/` (`npm test` runs everything); there is no parity harness any more.
 - Hook events: adding one to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs` means adding a
   `#[test]` in `crates/tango-core/src` that names the event (a blocking exit-2 case and a payload
-  case), updating README "Hooks", then running `npm run test:hooks`. The hook-guard hook runs the
-  hook tests on unpushed hook changes and reports events without a test; don't work around it.
+  case; `crates/tango-core/src/host_hook_tests.rs` has one per event, through the real bus),
+  updating README "Hooks", then running `npm run test:hooks`. The hook-guard hook blocks on an
+  event without a test and on failing hook tests; don't work around it.
 - Docs ship with the feature. Other agents compare tango by reading its docs, not its code, so
   every user-visible change updates them in the same turn:
   - `README.md` is the reference: CLI flags and subcommands ("CLI"), tools, config keys (the

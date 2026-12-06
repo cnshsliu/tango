@@ -10,6 +10,12 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
+/// The hook events, one test per event, through the real bus (a child module of this file, so it
+/// can build a `HostBus` directly); hook-guard counts an event as covered when a test names it.
+#[cfg(test)]
+#[path = "host_hook_tests.rs"]
+mod hook_event_tests;
+
 pub const READ_TOOLS: &[&str] = &["read", "grep", "find", "ls", "web_search", "web_fetch", "office_read", "diff", "session_search", "process_logs", "process_list", "schedule_list", "lsp"];
 
 // ---------- model transport ----------

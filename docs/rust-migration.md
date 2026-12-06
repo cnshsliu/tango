@@ -12,7 +12,9 @@
 >
 > - `editlast` serve 命令（`/editlast`，编辑并重发上一条提问）在 Rust 的 serve 里没有实现，
 >   TUI 发出后会得到 `unknown command "editlast"`。
-> - 钩子事件逐个的端到端测试：TS 有 49 个，Rust 侧 17 个事件里 15 个没有测试提到。
+> - 钩子事件逐个的端到端测试：删除时 Rust 侧 17 个事件里 15 个没有测试提到；当天已补齐
+>   （`crates/tango-core/src/host_hook_tests.rs`，每个事件一个，走真实的事件总线），hook-guard
+>   恢复为没测试就拦截。
 > - TS 的 65 个测试文件（429 个用例）和 20 个 serve 回放 fixture 没有逐项搬到 Rust；
 >   Rust 测试是 93 个核心单测加 TUI 的 390 个。
 > - CI 在删除前就是红的（`df0ca75` 起）：Windows 上 `tango-core` 编译失败；parity 与 leaf-rust

@@ -3,16 +3,16 @@
  * Repo-local guard for tango's own hook code (Rust: crates/tango-core/src/hooks.rs and the
  * host bus that fires events), itself run as a tango hook.
  *
- *   PostToolUse (edit|write) on hook code: print which hook events no Rust test names
- *     (a warning — see "Coverage" below).
- *   Stop: hook code changed (uncommitted, or committed but not pushed) → the hook unit tests
- *     (`cargo test -p tango-core hooks`) must pass; a failure → exit 2 so the model goes back
- *     and fixes it. Verified once per content of the hook files (a stamp under .git).
+ *   PostToolUse (edit|write) on hook code: every HOOK_EVENTS entry must be named by a
+ *     `#[test]` in crates/tango-core/src; one without → exit 2.
+ *   Stop: hook code changed (uncommitted, or committed but not pushed) → the coverage check
+ *     plus the hook tests must pass; any failure → exit 2 so the model goes back and fixes it.
+ *     Verified once per content of the hook files (a stamp under .git).
  *
- * Coverage: the TS implementation had an end-to-end test per hook event
- * (tests/hooks-e2e.test.ts, deleted with the TS on 2026-12-06 — tag `ts-final`). The Rust side
- * has few of those, so "every event has a test" is reported, not enforced. A `#[test]` in
- * crates/tango-core/src that names the event counts as covering it.
+ * Coverage: a `#[test]` in crates/tango-core/src whose body names the event covers it. The
+ * per-event tests live in crates/tango-core/src/host_hook_tests.rs (one per event, through the
+ * real bus with a hook that really runs); the TS suite had the same rule
+ * (tests/hooks-e2e.test.ts, deleted with the TS on 2026-12-06 — tag `ts-final`).
  *
  * Outside the tango repo (no crates/tango-core/src/hooks.rs in the cwd) it does nothing.
  * Usage: node scripts/hooks/hook-guard.mjs [--check]   (--check: run everything, no stdin)
@@ -56,7 +56,7 @@ export function hookEvents(hooksSrc) {
 /** `[name, body]` of every `#[test] fn` in a Rust file (brace matched). */
 export function testBodies(src) {
   const out = [];
-  const re = /#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn ([a-z0-9_]+)\s*\(/g;
+  const re = /#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn ([A-Za-z0-9_]+)\s*\(/g;
   let m;
   while ((m = re.exec(src))) {
     const i = src.indexOf('{', m.index + m[0].length - 1);
@@ -85,11 +85,17 @@ export function uncoveredEvents(hooksSrc, coreDir) {
   return hookEvents(hooksSrc).filter((ev) => !tests.some(([, body]) => names(ev)(body)));
 }
 
-/** The note about events without a test (a warning, never a blocker; see "Coverage"). */
-export function coverageNote(missing) {
-  if (!missing.length) return 'hook events: each one is named in a Rust test';
-  return `hook events no Rust test mentions (${missing.length}; a warning, not a blocker — a #[test] in crates/tango-core/src that names the event covers it):\n  ${missing.join(', ')}`;
+/** The message for events without a test: null when every event is covered. */
+export function coverageProblem(missing) {
+  if (!missing.length) return null;
+  return (
+    `hook events without a Rust test (${missing.length}): ${missing.join(', ')}.\n` +
+    `Add a #[test] in crates/tango-core/src that names the event (crates/tango-core/src/host_hook_tests.rs has one per event: ` +
+    `the hook is fired through the bus and its payload and verdict are checked), update README "Hooks", then run: npm run test:hooks`
+  );
 }
+
+const coverage = () => coverageProblem(uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), CORE));
 
 function runHookTests() {
   const r = spawnSync('cargo', ['test', '-q', '-p', 'tango-core', 'hooks'], { cwd: ROOT, encoding: 'utf8', timeout: 110_000 });
@@ -147,10 +153,10 @@ function block(reason) {
 function main() {
   if (!existsSync(HOOKS_SRC)) return; // not the tango repo
   if (process.argv.includes('--check')) {
-    const problem = runHookTests();
+    const problem = coverage() ?? runHookTests();
     if (problem) block(problem);
     markVerified();
-    process.stdout.write(coverageNote(uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), CORE)) + '\nhook tests pass\n');
+    process.stdout.write('hook coverage ok, hook tests pass\n');
     return;
   }
   let ev = {};
@@ -164,12 +170,13 @@ function main() {
     if (typeof p !== 'string') return;
     const rel = relative(ROOT, real(resolve(ev.cwd ?? ROOT, p)));
     if (!isHookPath(rel)) return;
-    process.stderr.write(coverageNote(uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), CORE)) + '\n');
+    const problem = coverage();
+    if (problem) block(problem);
     return;
   }
   if (ev.hook_event_name === 'Stop') {
     if (!changedHookFiles().length || verified()) return;
-    const problem = runHookTests();
+    const problem = coverage() ?? runHookTests();
     if (!problem) return markVerified();
     // keeps blocking while it fails; tango stops honoring a Stop hook after 3 sends
     block(problem);
