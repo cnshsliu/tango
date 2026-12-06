@@ -4442,6 +4442,31 @@ impl App {
         format!("[{:02}:{:02}]", local / 3600, (local / 60) % 60)
     }
 
+    /// One "[interrupt requested]" line while the interrupt is pending: holding Ctrl+C or
+    /// hammering Esc resends the command each press, and the first line already says it.
+    /// The "N prompts stay queued" notice before "[interrupt requested]"; repeating an
+    /// interrupt does not repeat the notice when the queue has not changed.
+    fn note_queue_kept(&mut self) {
+        if self.local_queue.is_empty() {
+            return;
+        }
+        let line = tr!(
+            "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
+            self.local_queue.len()
+        );
+        let said = self.lines.last().is_some_and(|l| l.text == line);
+        if !said {
+            self.push(line, Tone::Muted);
+        }
+    }
+    fn note_interrupt_requested(&mut self) {
+        let line = t("[已请求中断]", "[interrupt requested]");
+        // with a queued prompt the "N prompts stay queued" notice sits just above it
+        let said = self.lines.iter().rev().take(2).any(|l| l.text == line);
+        if !said {
+            self.push(line, Tone::Warning);
+        }
+    }
     fn push(&mut self, text: impl Into<String>, tone: Tone) {
         let ts = self.hhmm();
         for line in text.into().split('\n') {
@@ -8931,16 +8956,8 @@ impl App {
             if self.busy && self.keys.matches(Action::Interrupt, k) {
                 serve.notify(json!({ "cmd": "interrupt" }));
                 self.goal_text = None; // serve clears the goal; mirror it immediately
-                if !self.local_queue.is_empty() {
-                    self.push(
-                        tr!(
-                            "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
-                            self.local_queue.len()
-                        ),
-                        Tone::Muted,
-                    );
-                }
-                self.push(t("[已请求中断]", "[interrupt requested]"), Tone::Warning);
+                self.note_queue_kept();
+                self.note_interrupt_requested();
                 return;
             }
             if ctrl && k.code == KeyCode::Char('e') {
@@ -9347,16 +9364,8 @@ impl App {
         if self.busy && interrupt_key {
             serve.notify(json!({ "cmd": "interrupt" }));
             self.goal_text = None;
-            if !self.local_queue.is_empty() {
-                self.push(
-                    tr!(
-                        "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
-                        self.local_queue.len()
-                    ),
-                    Tone::Muted,
-                );
-            }
-            self.push(t("[已请求中断]", "[interrupt requested]"), Tone::Warning);
+            self.note_queue_kept();
+            self.note_interrupt_requested();
             return;
         }
         // the picker grabs navigation keys while it is open
@@ -17029,6 +17038,27 @@ mod tests {
         assert!(!app.quit);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "interrupt");
+    }
+
+    #[test]
+    fn interrupt_hammering_says_it_once() {
+        // with and without a queued prompt, every press resends the command but the
+        // transcript keeps one "[interrupt requested]" line
+        let ctrl_c = crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        for queued in [false, true] {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            app.busy = true;
+            if queued {
+                app.local_queue.push(QueuedPrompt::text_only("下一问"));
+            }
+            for _ in 0..8 {
+                app.key(ctrl_c, &mut serve);
+            }
+            assert_eq!(serve.sent.len(), 8);
+            let said = app.lines.iter().filter(|l| l.text == t("[已请求中断]", "[interrupt requested]")).count();
+            assert_eq!(said, 1, "queued={queued}");
+        }
     }
 
     #[test]

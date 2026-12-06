@@ -180,7 +180,7 @@ impl ToolExec for Toolset {
                 return Ok(run_task(run, &self.sub_agents, input, abort));
             }
         }
-        if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id) {
+        if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort)) {
             return Ok(r);
         }
         let hit = self.mcp.lock().unwrap().iter().find(|t| t.schema["name"] == name).map(|t| (t.server.clone(), t.remote_name.clone()));

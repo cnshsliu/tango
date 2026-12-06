@@ -5,6 +5,7 @@ use crate::shell::{kill_process_tree, shell_invocation, DETACHED};
 use serde_json::{json, Value};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -213,7 +214,13 @@ pub fn ls_tool(cwd: &str, path: &str) -> Value {
     text(if lines.is_empty() { "(empty directory)".into() } else { lines.join("\n") })
 }
 
+/// Foreground bash. `abort` (an interrupt) kills the process group at once and the output ends
+/// with `[interrupted]` instead of a meaningless `[exit null]` — mirrors src/core/tools/bash.ts.
 pub fn bash_tool(cwd: &str, command: &str, timeout_secs: f64) -> Value {
+    bash_tool_abortable(cwd, command, timeout_secs, None)
+}
+
+pub fn bash_tool_abortable(cwd: &str, command: &str, timeout_secs: f64, abort: Option<&Arc<AtomicBool>>) -> Value {
     let inv = shell_invocation(command, false, false);
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args).current_dir(cwd).envs(child_env(&Default::default())).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
@@ -316,10 +323,18 @@ pub fn bash_tool(cwd: &str, command: &str, timeout_secs: f64) -> Value {
     }
     let start = std::time::Instant::now();
     let mut killed = false;
+    let mut interrupted = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) => {
+                // an interrupt (Ctrl+C) reaches a running command: kill the group at once
+                if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
+                    interrupted = true;
+                    kill_process_tree(child.id());
+                    let _ = child.wait();
+                    break None;
+                }
                 if start.elapsed() >= Duration::from_secs_f64(timeout_secs) {
                     kill_process_tree(child.id());
                     killed = true;
@@ -338,9 +353,17 @@ pub fn bash_tool(cwd: &str, command: &str, timeout_secs: f64) -> Value {
     if killed {
         body += &format!("\n[killed after {timeout_secs}s]");
     }
+    if interrupted {
+    }
     let body = truncate(body.trim_end(), MAX_OUTPUT);
     let code = status.and_then(|s| s.code());
-    let tail_note = if code == Some(0) { String::new() } else { format!("\n[exit {}]", code.map(|c| c.to_string()).unwrap_or_else(|| "null".into())) };
+    let tail_note = if interrupted {
+        "\n[interrupted]".to_string()
+    } else if code == Some(0) {
+        String::new()
+    } else {
+        format!("\n[exit {}]", code.map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
+    };
     let is_error = code != Some(0);
     json!({"content":[{"type":"text","text":format!("{body}{tail_note}")}],"isError":is_error})
 }
@@ -386,6 +409,19 @@ mod tests {
         let r2 = bash_tool(&d.to_string_lossy(), "exit 3", 10.0);
         assert_eq!(r2["isError"], true);
         assert!(r2["content"][0]["text"].as_str().unwrap().ends_with("[exit 3]"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn bash_interrupted() {
+        let d = tmp("bash-int");
+        let abort = Arc::new(AtomicBool::new(true));
+        let t0 = std::time::Instant::now();
+        let r = bash_tool_abortable(&d.to_string_lossy(), "sleep 30", 60.0, Some(&abort));
+        assert!(t0.elapsed() < Duration::from_secs(5), "an abort must not wait for the command");
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.ends_with("[interrupted]"), "{text}");
+        assert!(!text.contains("exit"), "{text}");
+        assert_eq!(r["isError"], true);
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]

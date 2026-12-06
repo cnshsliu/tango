@@ -2,6 +2,7 @@
 //! the TS registry by scripts/gen-tool-schemas.mjs), dispatch by name, and writeEffect.
 use crate::tools;
 use serde_json::{json, Value};
+use std::sync::{atomic::AtomicBool, Arc};
 
 pub fn builtin_schemas() -> Vec<Value> {
     static S: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
@@ -37,8 +38,9 @@ fn bash_background(cwd: &str, command: &str) -> Value {
     json!({"content":[{"type":"text","text":format!("started {}{head}", crate::processes::describe(&p))}],"isError": p.done && p.exit_code != Some(0)})
 }
 
-/// Run built-in tool `name`. None: not a built-in.
-pub fn execute(name: &str, i: &Value, cwd: &str, session_id: &str) -> Option<Value> {
+/// Run built-in tool `name`. None: not a built-in. `abort` lets an interrupt kill a running
+/// foreground bash (the flag the agent's `execute` receives).
+pub fn execute(name: &str, i: &Value, cwd: &str, session_id: &str, abort: Option<&Arc<AtomicBool>>) -> Option<Value> {
     let s = |k: &str| i[k].as_str().unwrap_or("").to_string();
     let n = |k: &str, d: u64| i[k].as_u64().or_else(|| i[k].as_f64().map(|f| f as u64)).unwrap_or(d) as usize;
     Some(match name {
@@ -46,7 +48,7 @@ pub fn execute(name: &str, i: &Value, cwd: &str, session_id: &str) -> Option<Val
         "write" => tools::write_tool(cwd, &s("path"), &s("content")),
         "edit" => tools::edit_tool(cwd, &s("path"), &s("old"), &s("new")),
         "bash" if i["background"] == json!(true) => bash_background(cwd, &s("command")),
-        "bash" => tools::bash_tool(cwd, &s("command"), i["timeout"].as_f64().unwrap_or(120.0)),
+        "bash" => tools::bash_tool_abortable(cwd, &s("command"), i["timeout"].as_f64().unwrap_or(120.0), abort),
         "grep" => tools::grep_tool(cwd, &s("pattern"), i["path"].as_str().unwrap_or("."), i["glob"].as_str(), i["ignoreCase"].as_bool().unwrap_or(false), n("limit", 200)),
         "find" => tools::find_tool(cwd, &s("pattern"), i["path"].as_str().unwrap_or("."), n("limit", 500)),
         "ls" => tools::ls_tool(cwd, i["path"].as_str().unwrap_or(".")),
