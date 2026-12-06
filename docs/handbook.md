@@ -16,7 +16,7 @@ the [README](../README.md).
 ## Get started
 
 0. Install: `curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh`
-   (macOS or Linux, Node 20 or newer; it links `tango` into `~/.local/bin`), or on Windows in
+   (macOS or Linux, no Node needed; it links `tango` into `~/.local/bin`), or on Windows in
    PowerShell `irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex` (it puts
    `tango` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
    options are in the README's Quick start.

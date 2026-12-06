@@ -193,7 +193,7 @@ pub fn stop_process(id: &str, grace_ms: u64) -> bool {
     if p.done {
         return true;
     }
-    crate::shell::kill_process_tree_sig(p.pid, libc::SIGTERM);
+    crate::shell::kill_process_tree_sig(p.pid, crate::shell::SIGTERM);
     let start = Instant::now();
     loop {
         if get_process(id).map(|p| p.done).unwrap_or(true) {

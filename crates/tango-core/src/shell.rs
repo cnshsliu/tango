@@ -4,6 +4,9 @@ use std::path::PathBuf;
 pub const IS_WINDOWS: bool = cfg!(windows);
 pub const DETACHED: bool = !IS_WINDOWS;
 
+/// POSIX signal numbers (libc is a unix-only dependency; Windows uses taskkill).
+pub const SIGTERM: i32 = 15;
+
 pub struct ShellInvocation {
     pub file: String,
     pub args: Vec<String>,
@@ -63,9 +66,12 @@ pub fn kill_process_tree_sig(pid: u32, sig: i32) {
         let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
         return;
     }
+    #[cfg(unix)]
     unsafe {
         libc::kill(-(pid as i32), sig);
     }
+    #[cfg(not(unix))]
+    let _ = (pid, sig);
 }
 
 pub fn kill_process_tree(pid: u32) {
@@ -76,6 +82,7 @@ pub fn kill_process_tree(pid: u32) {
         let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
         return;
     }
+    #[cfg(unix)]
     unsafe {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }

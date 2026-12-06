@@ -1,8 +1,8 @@
 # Install tango from a GitHub release on Windows: pick the package for this CPU, check its
 # SHA-256 against the release's SHA256SUMS, unpack it under the tango home, and put `tango`
 # (and `tang`) commands into %LOCALAPPDATA%\tango\bin, adding that directory to the user PATH
-# once. Node 20 or newer must be on the PATH: the serve is Node, and the launcher runs it from
-# there.
+# once. The binary embeds the native core: no Node is needed (only the `TANGO_CORE=ts`
+# fallback runs the bundled Node CLI).
 #
 #   irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex
 #   $env:TANGO_VERSION = '0.2.0'   before the line above: a given release (default: the latest)
@@ -25,12 +25,6 @@ switch -Regex ($arch) {
 }
 $platform = "windows-$arch"
 
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Write-Error 'tango: node 20 or newer is needed — https://nodejs.org'
-  exit 1
-}
-$nodeMajor = [int](node -p 'process.versions.node.split(".")[0]')
-if ($nodeMajor -lt 20) { Write-Error "tango: node 20 or newer is needed, found $(node --version)"; exit 1 }
 
 $base = if ($env:TANGO_RELEASES_URL) { $env:TANGO_RELEASES_URL } else { "https://github.com/$repo/releases/download" }
 $version = $env:TANGO_VERSION

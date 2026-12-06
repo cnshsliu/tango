@@ -144,14 +144,14 @@ higher tier. Claude Haiku 5.5 steps up above 100K tokens, GPT-6 Astra and GPT-6.
 
 ## Quick start
 
-From a release (macOS on Apple silicon or Intel, Linux on x64 or arm64; Node 20 or newer on the
-PATH):
+From a release (macOS on Apple silicon or Intel, Linux on x64 or arm64; no Node needed —
+only the `TANGO_CORE=ts` fallback uses it):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh
 ```
 
-Windows (PowerShell; Node 20 or newer on the PATH):
+Windows (PowerShell):
 
 ```powershell
 irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex
