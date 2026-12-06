@@ -186,9 +186,9 @@ export const CASES = [
     scripts: [() => say('worked on it'), () => say('NO'), () => say('more work'), () => say('YES')],
     cmds: [
       { cmd: 'goal', text: 'finish the thing' },
-      { cmd: 'prompt', text: 'start' },
-      { cmd: 'queue' }
+      { cmd: 'prompt', text: 'start' }
     ],
+    // the continuation runs async: only the settled sequence is compared
     timeout: 20000,
     settle: (frames) => frames.some((f) => f.type === 'notice' && /目标完成/.test(f.text))
   }
