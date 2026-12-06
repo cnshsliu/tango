@@ -54,6 +54,11 @@ pub fn key_env_name(spec: &Value) -> Option<String> {
 /// The spec's key: the named variable (user env first, then ~/.tango/env) or the literal apiKey.
 pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
     let id = spec["id"].as_str().unwrap_or("?");
+    // a login session owns its provider: while logged in, that is the only credential its
+    // models use (their own apiKey and env included); presets apply again after logout
+    if grok_session_applies(spec) && crate::grok_auth::read_entry().is_some() {
+        return crate::grok_auth::access_token().map_err(|e| format!("{id}: {e}"));
+    }
     if let Some(k) = spec["apiKey"].as_str() {
         if k.starts_with('$') {
             return Err(format!("{id}: apiKey \"{k}\": write the variable name without \"$\" ({})", &k[1..]));
@@ -82,19 +87,32 @@ pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
 
 /// The Grok login session stands in for a key on xAI's own models only.
 fn grok_session(spec: &Value) -> Result<String, String> {
-    if spec["provider"] != "xai" || std::env::var_os("TANGO_NO_GROK_SESSION").is_some() {
-        // the switch keeps parity runs independent of the machine's own login
+    if !grok_session_applies(spec) {
         return Err("not an xai model".into());
     }
     crate::grok_auth::access_token()
 }
 
 pub fn has_key(spec: &Value) -> bool {
-    resolve_api_key(spec).is_ok()
+    key_problem(spec).is_none()
 }
 
+/// Why a model cannot run: no credential, or a login session that does not offer this model.
 pub fn key_problem(spec: &Value) -> Option<String> {
-    resolve_api_key(spec).err()
+    resolve_api_key(spec).err().or_else(|| {
+        if !grok_session_applies(spec) || crate::grok_auth::read_entry().is_none() {
+            return None;
+        }
+        let ids: Vec<String> = crate::grok_auth::session_models()?;
+        (!crate::grok_auth::session_offers(spec, &ids)).then(|| {
+            let model = spec["model"].as_str().filter(|m| !m.is_empty()).unwrap_or("this model");
+            format!("{}: your Grok login does not include {model} (tango logout grok uses XAI_API_KEY instead)", spec["id"].as_str().unwrap_or("?"))
+        })
+    })
+}
+
+fn grok_session_applies(spec: &Value) -> bool {
+    spec["provider"] == "xai" && std::env::var_os("TANGO_NO_GROK_SESSION").is_none()
 }
 
 /// Plain subsequence, case-insensitive: "glm54" matches "zhipu-plan/glm-5.4".

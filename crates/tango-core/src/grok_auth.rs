@@ -363,9 +363,66 @@ mod tests {
         assert!(s.ends_with('Z') && s.len() == 27, "{s}");
     }
     #[test]
+    fn the_session_list_matches_model_or_id_tail() {
+        let ids: Vec<String> = ["grok-4.7", "grok-4.20", "grok-code-fast"].iter().map(|s| s.to_string()).collect();
+        assert!(session_offers(&json!({"id": "xai/grok-4.7", "model": "grok-4.7"}), &ids));
+        assert!(session_offers(&json!({"id": "xai/grok-4.20", "model": "grok-4.20-0309"}), &ids), "the id's tail counts");
+        assert!(!session_offers(&json!({"id": "xai/grok-build-0.1", "model": "grok-build-0.1"}), &ids));
+    }
+    #[test]
     fn claims_and_form() {
         let p = jwt_payload("x.eyJzdWIiOiJ1MSIsImV4cCI6MTc2NDk2MDAwMH0.sig");
         assert_eq!(p["sub"], "u1");
         assert_eq!(form(&[("a", "b c&d")]), "a=b%20c%26d");
     }
+}
+
+/// The models a logged-in session may use (`GET api.x.ai/v1/models`, ids and aliases), cached
+/// on disk under the tango home for an hour; a failed fetch falls back to the stale copy.
+/// None: no session, or nothing known yet — callers then do not filter.
+pub fn session_models() -> Option<Vec<String>> {
+    session_models_at(now_ms())
+}
+
+fn models_cache() -> std::path::PathBuf {
+    crate::paths::tango_dir().join("cache").join("grok-models.json")
+}
+
+fn session_models_at(now: i64) -> Option<Vec<String>> {
+    read_entry()?;
+    let path = models_cache();
+    let cached: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
+    if let Some(c) = &cached {
+        if now - c["at"].as_i64().unwrap_or(0) < 3_600_000 {
+            return c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+        }
+    }
+    let fetched = access_token().ok().and_then(|key| {
+        let agent = crate::net::agent_for("https://api.x.ai/v1/models", T, T).build();
+        let res = agent.get("https://api.x.ai/v1/models").set("Authorization", &format!("Bearer {key}")).call().ok()?;
+        let v = res.into_json::<Value>().ok()?;
+        let mut ids: Vec<String> = Vec::new();
+        for m in v["data"].as_array()? {
+            ids.extend(m["id"].as_str().map(String::from));
+            if let Some(a) = m["aliases"].as_array() {
+                ids.extend(a.iter().filter_map(|x| x.as_str().map(String::from)));
+            }
+        }
+        Some(ids)
+    });
+    match fetched {
+        Some(ids) => {
+            let _ = std::fs::create_dir_all(path.parent().unwrap());
+            let _ = std::fs::write(&path, json!({"at": now, "ids": ids}).to_string());
+            Some(ids)
+        }
+        None => cached.and_then(|c| c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())),
+    }
+}
+
+/// Whether the session's model list (when known) offers this spec: `model` or the id's tail.
+pub fn session_offers(spec: &Value, ids: &[String]) -> bool {
+    let model = spec["model"].as_str().unwrap_or("");
+    let tail = spec["id"].as_str().and_then(|id| id.rsplit('/').next()).unwrap_or("");
+    ids.iter().any(|i| !i.is_empty() && (i == model || i == tail))
 }

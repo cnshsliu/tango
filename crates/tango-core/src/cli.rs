@@ -294,7 +294,10 @@ pub fn print_models(models: &[Value], current: Option<&str>) {
         for m in &list {
             let has = crate::config::has_key(m);
             let mark = if has { "✓" } else { "·" };
-            let source = crate::modelutil::key_env_name(m).or_else(|| m["apiKey"].as_str().filter(|k| !k.is_empty()).map(|_| "literal key".to_string())).unwrap_or_else(|| "no key".to_string());
+            let mut source = crate::modelutil::key_env_name(m).or_else(|| m["apiKey"].as_str().filter(|k| !k.is_empty()).map(|_| "literal key".to_string())).unwrap_or_else(|| "no key".to_string());
+            if m["provider"] == "xai" && std::env::var_os("TANGO_NO_GROK_SESSION").is_none() && crate::grok_auth::read_entry().is_some() {
+                source = "grok login".to_string();
+            }
             let tag = match m["region"].as_str().filter(|r| !r.is_empty()) { Some(r) => format!("{r} · "), None => String::new() };
             let note = if has { format!("  {tag}{source}") } else { format!("  {tag}({})", crate::config::key_problem(m).unwrap_or_default()) };
             let absent = if crate::remote_presets::is_gateway_absent(m) { "网关上已没有 · " } else { "" };
