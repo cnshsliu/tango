@@ -335,6 +335,11 @@ fn short_session(id: &str) -> &str {
 }
 
 /// Cut `s` to at most `width` columns, ending in … when anything was dropped.
+/// Title of the Quick replies panel; the keys ride in it (the panel has no hint row).
+fn qr_title() -> &'static str {
+    t("高频回复 · ↑↓/数字 选 · enter 发送 · esc 关闭", "Quick replies · ↑↓/number to pick · enter sends · esc closes")
+}
+
 fn clip_to_width(s: &str, width: usize) -> String {
     use unicode_width::UnicodeWidthChar;
     if display_width(s) <= width {
@@ -4302,6 +4307,15 @@ impl App {
     fn refresh_git_state(&mut self, serve: &mut Serve) {
         let id = serve.command("git_state", vec![]);
         self.pending.push((id, Pending::GitState));
+    }
+
+    /// The Quick replies picker is a layout row of its own, like the Queued panel: the
+    /// chat gives up the rows instead of being covered (six rows show, the rest scroll).
+    fn quick_reply_panel_height(&self, term_h: u16) -> u16 {
+        if !self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::QuickReply) {
+            return 0;
+        }
+        (self.picker.as_ref().map(|p| p.items.len()).unwrap_or(0).min(6) as u16 + 2).min(term_h.saturating_sub(6)).max(3)
     }
 
     fn queue_panel_height(&self, term_h: u16) -> u16 {
@@ -10053,6 +10067,7 @@ impl App {
                 current: false,
             },
         );
+        self.ghost = None; // the panel and the ghost suggestion never show together
         self.picker = Some(Picker::new(PickerKind::QuickReply, items));
     }
 
@@ -10465,6 +10480,8 @@ impl App {
                         }
                     }
                     2.. => {
+                        // one or the other: an open Quick replies panel replaces the ghost text
+                        self.ghost = None;
                         self.predict_options = options.clone();
                         let items: Vec<PickItem> = options.iter().enumerate().map(|(i, o)| PickItem { group: String::new(), id: format!("p{i}"), label: o.chars().take(48).collect(), note: t("模型预测的下一句", "predicted next reply").to_string(), warn: false, current: i == 0 }).collect();
                         self.picker = Some(Picker::new(PickerKind::QuickReply, items));
@@ -13109,16 +13126,19 @@ impl App {
         // the Queued panel sits right above the input, under the choices panel; the chat
         // gives up the rows (grok's queue)
         let queue_h = self.queue_panel_height(area.height);
+        // Quick replies take a row too, between the Queued panel and the input
+        let qr_h = self.quick_reply_panel_height(area.height);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
         let footer_h = u16::from(area.height >= 24);
         let chat_h = self
             .chat_height(area, input_h)
-            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + footer_h as usize);
-        let [chat_a, jump_a, panel_a, queue_a, input_a, footer_a, status_a] = Layout::vertical([
+            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + qr_h as usize + footer_h as usize);
+        let [chat_a, jump_a, panel_a, queue_a, qr_a, input_a, footer_a, status_a] = Layout::vertical([
             Constraint::Min(1),
             Constraint::Length(jump_h),
             Constraint::Length(panel_h),
             Constraint::Length(queue_h),
+            Constraint::Length(qr_h),
             Constraint::Length(input_h),
             Constraint::Length(footer_h),
             Constraint::Length(1),
@@ -14136,7 +14156,14 @@ impl App {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
                 x: 0,
-                y: if queue_h > 0 { queue_a.y } else { input_a.y }.saturating_sub(ph),
+                y: if qr_h > 0 {
+                    qr_a.y
+                } else if queue_h > 0 {
+                    queue_a.y
+                } else {
+                    input_a.y
+                }
+                .saturating_sub(ph),
                 width: area.width,
                 height: ph,
             };
@@ -14370,21 +14397,25 @@ impl App {
                 .sum::<usize>();
             let pagination = usize::from(line_count > 14);
             let query_rows = usize::from(p.filterable());
-            let shown = if two_line { 14 / per } else { 14 };
+            let mut shown = if two_line { 14 / per } else { 14 };
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = (area.width.min(72)).max(44).min(area.width);
-            let pop = if p.kind == PickerKind::QuickReply {
-                // content-width, right-aligned, glued above the input rule (above the Queued
-                // panel): it opened from the line's right end, so the replies hang from there
-                // — wide enough that every label and note shows whole
+            let inline_qr = p.kind == PickerKind::QuickReply;
+            let h = if inline_qr { qr_h } else { h };
+            let pop = if inline_qr {
+                // its own layout row just above the input (under the Queued panel): the chat
+                // scrolled up to make room, nothing is covered and nothing is dimmed.
+                // Content-width and right-aligned inside the row: it opened from the line's
+                // right end, so the replies hang from there — wide enough for every label
+                // and note to show whole
                 let max_label = p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0);
                 let max_note = p.items.iter().map(|i| display_width(&i.note)).max().unwrap_or(0);
-                let need = (7 + max_label + 1 + max_note + 2) as u16; // number, marks, gaps, frame
+                // number, marks, gaps, frame — and never narrower than the title
+                let need = (7 + max_label + 1 + max_note + 2).max(display_width(qr_title()) + 4) as u16;
                 let w = need.max(36).min(area.width);
-                let anchor = if queue_h > 0 { queue_a.y } else { input_a.y };
                 Rect {
                     x: area.width.saturating_sub(w),
-                    y: anchor.saturating_sub(h),
+                    y: qr_a.y,
                     width: w,
                     height: h,
                 }
@@ -14434,7 +14465,7 @@ impl App {
                 PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
                 PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
                 PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
-                PickerKind::QuickReply => t("高频回复 · 选中即发送", "Quick replies · picking one sends it"),
+                PickerKind::QuickReply => qr_title(),
                 PickerKind::Command => t("命令面板", "Command palette"),
                 PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
                 PickerKind::Theme => t("选择主题", "Pick a theme"),
@@ -14458,14 +14489,22 @@ impl App {
                     _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
                 }
             };
-            self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
-            let label_w = if p.kind == PickerKind::QuickReply {
+            // a panel, not a modal: no scrim, no hint row (the keys are on the rows)
+            self.modal_rect = if inline_qr { None } else { Some(pop) };
+            let inner = if inline_qr {
+                crate::dialog::render_dialog_plain(f, pop, title, self.theme)
+            } else {
+                dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme)
+            };
+            let label_w = if inline_qr {
                 // sized to the labels above, so notes start right after the longest one
                 p.items.iter().map(|i| display_width(&i.label)).max().unwrap_or(0)
             } else {
                 (inner.width as usize).saturating_sub(28)
             };
+            if inline_qr {
+                shown = inner.height.max(1) as usize;
+            }
             let sel_row = display
                 .iter()
                 .position(|r| matches!(r, PickRow::Item(i) if *i == p.sel))
@@ -23958,6 +23997,50 @@ mod tests {
         );
         let input3: String = app.input.iter().collect();
         assert_eq!(input3, "我正在写");
+    }
+
+    #[test]
+    fn quick_replies_are_a_layout_row_not_an_overlay() {
+        // with a queued prompt: the panel sits under the Queued panel, on the input rule;
+        // the chat gave up exactly the panel's rows, and nothing is dimmed (no modal)
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 30)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let chat_full = app.chat_area.height;
+        app.local_queue.push(QueuedPrompt::text_only("下一问"));
+        t.draw(|f| app.draw(f)).unwrap();
+        let chat_with_queue = app.chat_area.height;
+        app.ghost = Some((Vec::new(), "stale suggestion".into()));
+        app.frame(json!({"type": "predict", "options": ["looks good", "go on", "stop here"]}), &mut serve);
+        assert!(app.ghost.is_none(), "several predictions replace the ghost text");
+        let p = app.picker_area;
+        t.draw(|f| app.draw(f)).unwrap();
+        let p = app.picker_area;
+        assert_eq!(p.height, 5, "3 replies + the frame");
+        assert_eq!(p.y + p.height, app.input_area.y, "sits on the input rule");
+        assert!(p.y >= app.queue_area.y + app.queue_area.height - 1, "under the Queued panel");
+        assert_eq!(chat_with_queue - app.chat_area.height, 5, "the chat gives up the panel's rows: {chat_with_queue} -> {}", app.chat_area.height);
+        assert!(app.modal_rect.is_none(), "a panel, not a modal: no scrim");
+        assert_eq!(chat_full - app.chat_area.height, 5 + (chat_full - chat_with_queue));
+        // closing gives the rows back
+        app.picker = None;
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.chat_area.height, chat_with_queue);
+    }
+
+    #[test]
+    fn quick_replies_and_the_ghost_suggestion_never_show_together() {
+        // a ghost that was already showing is dropped when the panel opens
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.ghost = Some((Vec::new(), "looks good, continue".into()));
+        app.open_quick_picker();
+        assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::QuickReply));
+        assert!(app.ghost.is_none());
+        // and a prediction that arrives while the panel is open changes nothing
+        app.frame(json!({"type": "predict", "options": ["only one"]}), &mut serve);
+        assert!(app.ghost.is_none(), "the panel is open: no ghost behind it");
     }
 
     #[test]
