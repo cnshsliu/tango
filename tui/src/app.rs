@@ -518,6 +518,8 @@ struct Permission {
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
     SessionPreview,
+    /// /someday: the reply carries the kept list
+    Someday,
     /// /alias: the reply carries the alias that is now in force (null = cleared)
     Alias,
     EditLast,
@@ -1426,6 +1428,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "A one-line summary of the conversation so far (not written to the session)",
     ),
     ("/rename <name>", "重命名当前会话", "Rename the current session"),
+    (
+        "/someday [text | rm <n>]",
+        "记下备查的想法：永不进上下文、不被模型拾取；/someday 列出，/someday rm <序号> 删除",
+        "Keep an idea for reference: never in the context, never picked up by the model; /someday lists, /someday rm <n> removes",
+    ),
     (
         "/alias <alias> [session]",
         "给会话起别名：状态栏显示，/share 等接受会话 id 的命令可直接用；/alias - 清除",
@@ -6788,6 +6795,11 @@ impl App {
                     );
                 }
             }
+            "/someday" => {
+                // kept for reference only: never in the context, never picked up by the model
+                let id = serve.command("someday", vec![("text", Value::String(rest.trim().into()))]);
+                self.pending.push((id, Pending::Someday));
+            }
             "/alias" => {
                 // /alias <alias> [session] sets it, /alias - [session] clears it, /alias shows it
                 let mut parts = rest.split_whitespace();
@@ -11340,6 +11352,30 @@ impl App {
                             let text = d["text"].as_str().unwrap_or("").to_string();
                             self.viewer =
                                 Some(Viewer::read_only(t("完整 transcript · ⟲=被放弃的未来", "Full transcript · ⟲ = an abandoned future"), text));
+                        }
+                        (Pending::Someday, ok) => {
+                            if !ok {
+                                self.push(t("someday：读写失败", "someday: could not read the list"), Tone::Warning);
+                            } else if let Some(a) = d["added"].as_str() {
+                                self.push(tr!("✓ 已记下备查（不进上下文）：{a} · /someday 查看" | "✓ Kept for reference (never in the context): {a} · /someday lists them"), Tone::Success);
+                            } else if let Some(r) = d["removed"].as_str() {
+                                self.push(tr!("✓ 已移除：{r}" | "✓ Removed: {r}"), Tone::Success);
+                            }
+                            if ok && d["removed"].as_str().is_none() {
+                                let items: Vec<&Value> = d["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                                if items.is_empty() {
+                                    self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
+                                }
+                                for it in items.iter().rev().take(30) {
+                                    let when = it["createdAt"].as_str().unwrap_or("").chars().take(10).collect::<String>();
+                                    let cwd = it["cwd"].as_str().unwrap_or("");
+                                    let folder = cwd.rsplit('/').next().unwrap_or(cwd);
+                                    self.push(
+                                        tr!("{}. [{}] {}  · {}  · /someday rm {}" | "{}. [{}] {}  · {}  · /someday rm {}", it["n"].as_u64().unwrap_or(0), when, it["text"].as_str().unwrap_or(""), folder, it["n"].as_u64().unwrap_or(0)),
+                                        Tone::Muted,
+                                    );
+                                }
+                            }
                         }
                         (Pending::Alias, true) => {
                             let a = d["alias"].as_str().unwrap_or("").to_string();

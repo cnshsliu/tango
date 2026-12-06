@@ -150,6 +150,7 @@ are swept on the next start.
 | Go back to the previous session (e.g. from a subagent's session to its parent) | `/back`; `/forward` undoes it |
 | Name the session | `/rename <name>` |
 | Alias the session | `/alias <alias>` |
+| Keep an idea for later | `/someday <text>` |
 | Search all past conversations | `/find <text>` |
 | Ask the model about an earlier chat | Just ask ("what did we decide last time about X?"). It searches past sessions itself |
 | Export a transcript | `/export md` or `/export html` (written to `~/.tango/exports/`) |
@@ -572,6 +573,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/back` | Return to the session you were in before the last switch (`/resume`, a picker pick, `/new`, `/fork`, or a step of `/forward`), like a browser's back button. After `/resume`-ing into a subagent's session, `/back` takes you to the parent. The welcome line names the way back (`← /back 返回会话 …`) |
 | `/forward` | Undo a `/back`. A new switch clears the forward history, as in a browser. The history lasts until the TUI quits or `/restart`s |
 | `/rename [name]` (`/name`) | Show or set the session name. In the picker, Ctrl+R renames any session |
+| `/someday [text \| rm <n>]` | Keep an idea for reference in `~/.tango/someday.json`. It is never added to the context and the model is never shown it. A bare `/someday` lists the entries (newest first) with the folder they were noted in; `/someday rm <n>` removes one |
 | `/alias <alias> [session]` | Give a session a short alias: the status bar shows it instead of the id, and every command that takes a session id (`/send`, `/share`, `/resume`…) accepts it, whole or as a prefix, case-insensitively. `/alias - [session]` clears it; a bare `/alias` shows the current one. At most 32 characters, no whitespace, one alias per session |
 | `/editlast` (Alt+E) | Interrupt the running turn, roll the conversation **and code** back to before your last prompt, and load that prompt verbatim into the input box for editing. Two presses: the first arms (rollback touches code), the second executes; Esc cancels |
 | `/find [text]` | Search all sessions, including abandoned turns, and jump to a hit |

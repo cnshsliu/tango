@@ -270,6 +270,7 @@ impl Serve {
             }
             "init" => self.init(cmd),
             "preset_save" | "preset_list" | "preset_get" => self.presets(cmd, name),
+            "someday" => self.someday(cmd),
             _ => return false,
         }
         true
@@ -414,4 +415,49 @@ impl Serve {
         drop(c);
         self.ok(cmd, json!({"closed": idle.len(), "restart": touched}));
     }
+}
+
+/// ~/.tango/someday.json: [{id, createdAt, cwd, text}] — ideas kept for reference only.
+/// Nothing reads it into the context and no model is ever shown it.
+fn someday_file() -> std::path::PathBuf {
+    crate::paths::tango_dir().join("someday.json")
+}
+
+fn someday_load() -> Vec<Value> {
+    std::fs::read_to_string(someday_file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+}
+
+impl Serve {
+    fn someday(&self, cmd: &Value) {
+        let arg = crate::jsstr::trim(&arg(cmd, "text")).to_string();
+        let mut items = someday_load();
+        // rm <n>: the list's 1-based number (latest last)
+        if let Some(n) = arg.strip_prefix("rm ").map(crate::jsstr::trim) {
+            let Ok(n) = n.parse::<usize>() else {
+                return self.fail(cmd, format!("someday: rm needs a number from the list (got \"{n}\")"));
+            };
+            if n == 0 || n > items.len() {
+                return self.fail(cmd, format!("someday: no entry {n} (1-{})", items.len()));
+            }
+            let gone = items.remove(n - 1);
+            let _ = std::fs::create_dir_all(crate::paths::tango_dir());
+            if let Err(e) = std::fs::write(someday_file(), serde_json::to_string_pretty(&Value::Array(items.clone())).unwrap() + "\n") {
+                return self.fail(cmd, format!("someday: {e}"));
+            }
+            return self.ok(cmd, json!({ "removed": gone["text"], "items": someday_view(&items) }));
+        }
+        if !arg.is_empty() {
+            items.push(json!({ "id": crate::session::uuid_v4(), "createdAt": crate::session::iso_of(std::time::SystemTime::now()), "cwd": self.cwd(), "text": arg }));
+            let _ = std::fs::create_dir_all(crate::paths::tango_dir());
+            if let Err(e) = std::fs::write(someday_file(), serde_json::to_string_pretty(&Value::Array(items.clone())).unwrap() + "\n") {
+                return self.fail(cmd, format!("someday: {e}"));
+            }
+        }
+        self.ok(cmd, json!({ "items": someday_view(&items), "added": (!arg.is_empty()).then_some(arg) }));
+    }
+}
+
+/// What the list shows: number, when, where, the text.
+fn someday_view(items: &[Value]) -> Vec<Value> {
+    items.iter().enumerate().map(|(i, it)| json!({ "n": i + 1, "id": it["id"], "createdAt": it["createdAt"], "cwd": it["cwd"], "text": it["text"] })).collect()
 }
