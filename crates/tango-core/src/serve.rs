@@ -218,18 +218,18 @@ pub struct Args {
     pub max_tool_rounds: Option<u32>,
 }
 
-struct Opened {
-    store: SessionStore,
-    cwd: String,
-    moved_from: Option<String>,
-    config: Value,
-    sources: Vec<Value>,
-    project: Option<Value>,
-    model: Value,
-    effort: Option<String>,
+pub(crate) struct Opened {
+    pub(crate) store: SessionStore,
+    pub(crate) cwd: String,
+    pub(crate) moved_from: Option<String>,
+    pub(crate) config: Value,
+    pub(crate) sources: Vec<Value>,
+    pub(crate) project: Option<Value>,
+    pub(crate) model: Value,
+    pub(crate) effort: Option<String>,
 }
 
-fn open_session(args: &Args) -> Result<Opened, String> {
+pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     let dir = sessions_dir();
     let start_cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let store = if let Some(r) = &args.resume {

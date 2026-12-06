@@ -236,11 +236,13 @@ pub struct PermState {
     pub ask: Option<AskFn>,
     /// runs before each decision: rules follow config files and the current directory
     pub refresh: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// the CLI's one process-wide perm: the first agent assembled sets rules/extraDirs from its config
+    pub rules_set: bool,
 }
 
 impl PermState {
     pub fn new(mode: &str) -> Self {
-        PermState { mode: mode.into(), rules: vec![], extra_dirs: vec![], plan: false, ask: None, refresh: None }
+        PermState { mode: mode.into(), rules: vec![], extra_dirs: vec![], plan: false, ask: None, refresh: None, rules_set: false }
     }
     pub fn parsed_rules(&self) -> Vec<AllowRule> {
         self.rules.iter().filter_map(|r| parse_rule(r).ok()).collect()

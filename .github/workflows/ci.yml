@@ -145,6 +145,8 @@ jobs:
       - run: cargo build -p tango-core --bin tango-serve
       - run: npm run parity:serve-rust
       - run: npm run parity:serve-cmds
+      - run: cargo build -p tango-core --bin tango
+      - run: npm run parity:cli
 
   build:
     name: package ${{ matrix.platform }}
