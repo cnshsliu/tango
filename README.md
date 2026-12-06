@@ -215,6 +215,9 @@ tango [prompt...]      run one prompt and exit (also when stdin is a pipe)
 tango --format json [prompt...]   same, but JSON lines on stdout for scripts and CI
 tango --models         list models   tango --sessions   list sessions   --cwd <dir>
 tango doctor           the /doctor checks in the shell (git, home, key, proxy, servers); no session
+tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
+                        no argument shows who is logged in
+tango logout [grok]     forget that login
 tango tui              start the Rust TUI from node (dev; TANGO_TUI=<path> picks the binary)
 tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
 tango task list        scheduled tasks (also `tango task` alone)
@@ -270,7 +273,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 one-shot runs permission asks are refused, as in text mode, unless `--yes` is given. Example:
 `tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'`.
 
-TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
+TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
@@ -897,6 +900,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
 | during a turn | `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
+| login | `login` (`provider` `grok`; empty = status → `{provider,loggedIn,email,expired}` or an error when not logged in; with `grok` it runs the PKCE flow beside the queue, reports by `notice`, answers `{provider,loggedIn:true,email}`), `logout` (`provider`) — the session is `~/.grok/auth.json`, the one the Grok CLI reads; xAI model specs without their own key use it |
 | someday | `someday` (`text`: empty lists `{items:[{n,id,createdAt,cwd,text}]}`, other text appends to `~/.tango/someday.json` and answers `added` + `items`, `rm <n>` removes that line of the list) — kept for reference only: never in the context, never shown to the model |
 | sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
 | memory and skills | `memory` (→ `text`, `path`), `remember` (`text`), `skills` (→ `skills`), `preset_save` / `preset_get` (`name`, `text`), `preset_list` (→ `presets`), `init` (`force`; writes AGENTS.md) |
@@ -1405,6 +1409,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
 | `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
+Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. Models of provider `xai` use the session when their own key (`XAI_API_KEY`) is not set; the token refreshes when it is within five minutes of expiry. `TANGO_NO_GROK_SESSION=1` turns the session fallback off (the parity harness uses it, so a machine's own login cannot colour a comparison).
 | `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |

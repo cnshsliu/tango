@@ -25,6 +25,9 @@ usage:
   tango task run [--loop]  run due tasks once, or keep running as a daemon
   tango serve            JSONL protocol on stdin/stdout for external UIs (TUI, web)
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
+  tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
+                          no argument shows who is logged in
+  tango logout [grok]     forget that login
 options:
   --cwd <dir>            work in <dir> (default: current directory)
   --language <lang>      TUI text in zh or en, for this run; auto (default) reads LC_ALL,
@@ -75,6 +78,9 @@ pub struct Args {
     pub serve: bool,
     pub tui: bool,
     pub doctor: bool,
+    /// `tango login [provider]` / `tango logout [provider]` (provider: grok)
+    pub login: Option<Vec<String>>,
+    pub logout: Option<Vec<String>>,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -155,6 +161,8 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         Some(&"serve") => a.serve = true,
         Some(&"tui") => a.tui = true,
         Some(&"doctor") => a.doctor = true,
+        Some(&"login") => a.login = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
+        Some(&"logout") => a.logout = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(_) => a.input = Some(rest.join(" ")),
         None => {}
     }
@@ -805,6 +813,12 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     if args.doctor {
         return print_doctor(&args).map(|_| 0);
     }
+    if let Some(rest) = &args.login {
+        return login_cmd(rest);
+    }
+    if let Some(rest) = &args.logout {
+        return logout_cmd(rest);
+    }
     if args.yes && args.readonly {
         return Err("--yes and --readonly cannot be combined".into());
     }
@@ -844,5 +858,38 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     let mut agent = o.agent;
     let input = args.input.unwrap_or_default();
     return run_once(&mut agent, &input);
+    Ok(0)
+}
+
+/// `tango login [grok]`: no argument shows the status.
+pub fn login_cmd(rest: &[String]) -> Result<i32, String> {
+    let provider = rest.first().map(String::as_str).unwrap_or("");
+    if !provider.is_empty() && provider != "grok" {
+        return Err(format!("login: unknown provider \"{provider}\" (grok)"));
+    }
+    if provider.is_empty() {
+        let s = crate::grok_auth::status()?;
+        if s["loggedIn"] == true {
+            let email = s["email"].as_str().unwrap_or("");
+            print(&dim(&format!("grok: logged in as {email} (token expires {}){}", s["expiresAt"].as_str().unwrap_or(""), if s["expired"] == true { " — expired; refreshes on next use" } else { "" })));
+        } else {
+            print(&dim("grok: not logged in — tango login grok"));
+        }
+        return Ok(0);
+    }
+    let e = crate::grok_auth::login(&|line| eprintln!("{}", dim(&line)))?;
+    let email = e["email"].as_str().filter(|e| !e.is_empty()).unwrap_or("(no email returned)");
+    print(&format!("grok: logged in as {email} — session written to {} (the Grok CLI reads the same file)", crate::grok_auth::auth_file().display()));
+    Ok(0)
+}
+
+/// `tango logout [grok]`
+pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
+    let provider = rest.first().map(String::as_str).unwrap_or("grok");
+    if provider != "grok" {
+        return Err(format!("logout: unknown provider \"{provider}\" (grok)"));
+    }
+    crate::grok_auth::logout()?;
+    print(&dim("grok: logged out"));
     Ok(0)
 }

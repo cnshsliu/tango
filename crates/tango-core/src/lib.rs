@@ -48,6 +48,7 @@ pub mod office;
 pub mod scheduler;
 pub mod task;
 pub mod cli;
+pub mod grok_auth;
 pub mod serve;
 pub mod session;
 pub mod session_lock;

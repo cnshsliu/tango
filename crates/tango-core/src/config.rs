@@ -59,13 +59,34 @@ pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
             return Err(format!("{id}: apiKey \"{k}\": write the variable name without \"$\" ({})", &k[1..]));
         }
         if let Some(env) = key_env_name(spec) {
-            return env_value(&env).ok_or_else(|| format!("{id}: environment variable {env} is not set (export it, or add a {env}=… line to {})", crate::paths::env_file_path().display()));
+            // the model's own key first, then (on xAI's models) the Grok login session
+            if let Some(v) = env_value(&env).or_else(|| grok_session(spec).ok()) {
+                return Ok(v);
+            }
+            let mut msg = format!("{id}: environment variable {env} is not set (export it, or add a {env}=… line to {})", crate::paths::env_file_path().display());
+            if spec["provider"] == "xai" {
+                msg.push_str(" — or log in to Grok: tango login grok");
+            }
+            return Err(msg);
         }
         if !k.is_empty() {
             return Ok(k.to_string());
         }
     }
-    Err(format!("{id}: no apiKey configured"))
+    match grok_session(spec) {
+        Ok(k) => Ok(k),
+        Err(e) if spec["provider"] == "xai" => Err(format!("{id}: {e}")),
+        Err(_) => Err(format!("{id}: no apiKey configured")),
+    }
+}
+
+/// The Grok login session stands in for a key on xAI's own models only.
+fn grok_session(spec: &Value) -> Result<String, String> {
+    if spec["provider"] != "xai" || std::env::var_os("TANGO_NO_GROK_SESSION").is_some() {
+        // the switch keeps parity runs independent of the machine's own login
+        return Err("not an xai model".into());
+    }
+    crate::grok_auth::access_token()
 }
 
 pub fn has_key(spec: &Value) -> bool {

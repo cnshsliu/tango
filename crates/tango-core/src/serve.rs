@@ -1314,7 +1314,7 @@ const IMMEDIATE: &[&str] = &[
     "sessions", "session_preview", "session_resolve", "session_rename", "session_alias", "find", "transcript", "export", "rename",
     "handoff_list", "handoff_cancel", "send", "diff", "snapshot", "history", "version",
     "usage", "stats", "insights", "doctor", "debug_zip", "init", "memory", "remember", "skills",
-    "preset_save", "preset_list", "preset_get", "someday", "mcp_list", "mcp_add", "plugins_list",
+    "preset_save", "preset_list", "preset_get", "someday", "login", "logout", "mcp_list", "mcp_add", "plugins_list",
     "git_state", "git_commit", "git_push", "shell",
 ];
 

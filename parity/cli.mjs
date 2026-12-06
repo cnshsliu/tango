@@ -26,6 +26,9 @@ function normText(text, home, work, c) {
     return l;
   });
   let out = lines.join('\n');
+  out = out.replaceAll(' — or log in to Grok: tango login grok', ''); // Rust-only hint (Grok login)
+  // Rust-only commands (login/logout) are not in the TS reference's help
+  out = out.split('\n').filter((l) => !/^\s*tango (login|logout)|no argument shows who|forget that login/.test(l)).join('\n');
   if (c.dropLines) {
     const plain = (l) => l.replace(/\x1b\[[0-9;]*m/g, '');
     out = out.split('\n').filter((l) => !c.dropLines.some((re) => re.test(plain(l)))).join('\n');
@@ -44,7 +47,7 @@ function normText(text, home, work, c) {
 function baseEnv(home, work) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^TANGO_(RESUME|CONTINUE|HOME|MODE|PRESETS|GATEWAYS_JSON|LAUNCH_NOTICE)$/.test(k) || /_API_KEY$/.test(k)) delete env[k];
-  return { ...env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh', HOME: home };
+  return { ...env, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh', HOME: home, TANGO_NO_GROK_SESSION: '1' };
 }
 
 async function runSide(c, rust) {

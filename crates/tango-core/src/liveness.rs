@@ -135,8 +135,8 @@ fn chrono_like_parse(s: &str) -> Result<f64, ()> {
     Ok(((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64) as f64) * 1000.0)
 }
 
-#[cfg(not(unix))]
 #[cfg(unix)]
+#[cfg(not(unix))]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -176,6 +176,7 @@ pub fn parse_iso_ms(s: &str) -> Option<f64> {
     Some(((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64) as f64) * 1000.0 + frac)
 }
 
+#[cfg(unix)]
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;

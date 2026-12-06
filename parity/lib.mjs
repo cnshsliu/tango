@@ -76,7 +76,7 @@ export function serve(home, work, env = {}) {
   const alt = process.env.TANGO_PARITY_SERVE;
   const child = spawn(alt || process.execPath, alt ? ['serve'] : [join(ROOT, 'bin/tango.js'), 'serve'], {
     cwd: work,
-    env: { ...base, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh', ...env },
+    env: { ...base, TANGO_HOME: home, MOCK_SERVE_KEY: 'sk-test', TANGO_LANGUAGE: 'zh', TANGO_NO_GROK_SESSION: '1', ...env },
     stdio: ['pipe', 'pipe', 'pipe']
   });
   const frames = [];

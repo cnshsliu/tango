@@ -271,6 +271,14 @@ impl Serve {
             "init" => self.init(cmd),
             "preset_save" | "preset_list" | "preset_get" => self.presets(cmd, name),
             "someday" => self.someday(cmd),
+            "login" | "logout" => {
+                // the browser flow takes minutes: it runs beside the queue, reporting by notice
+                let me = self.me.lock().unwrap().upgrade();
+                if let Some(sv) = me {
+                    let (out, provider, c) = (name == "logout", arg(cmd, "provider").trim().to_string(), cmd.clone());
+                    std::thread::spawn(move || sv.login_flow(out, provider, c));
+                }
+            }
             _ => return false,
         }
         true
@@ -460,4 +468,46 @@ impl Serve {
 /// What the list shows: number, when, where, the text.
 fn someday_view(items: &[Value]) -> Vec<Value> {
     items.iter().enumerate().map(|(i, it)| json!({ "n": i + 1, "id": it["id"], "createdAt": it["createdAt"], "cwd": it["cwd"], "text": it["text"] })).collect()
+}
+
+impl Serve {
+    /// /login [grok], /logout [grok]: the Grok PKCE login beside the queue.
+    pub(super) fn login_flow(self: Arc<Self>, logout: bool, provider: String, cmd: Value) {
+        if !provider.is_empty() && provider != "grok" {
+            return self.fail(&cmd, format!("login: unknown provider \"{provider}\" (grok)"));
+        }
+        if logout {
+            return match crate::grok_auth::logout() {
+                Ok(()) => {
+                    self.notice(self.ui("已退出 Grok 登录（~/.grok/auth.json 里的会话已移除）", "Logged out of Grok (the session in ~/.grok/auth.json is removed)"));
+                    self.ok(&cmd, json!({"provider": "grok", "loggedIn": false}))
+                }
+                Err(e) => self.fail(&cmd, e),
+            };
+        }
+        if provider.is_empty() {
+            return match crate::grok_auth::status() {
+                Ok(s) if s["loggedIn"] == true => self.ok(&cmd, json!({"provider": "grok", "loggedIn": true, "email": s["email"], "expired": s["expired"]})),
+                Ok(_) => self.fail(&cmd, "not logged in to Grok (/login grok)"),
+                Err(e) => self.fail(&cmd, e),
+            };
+        }
+        let zh = self.ui("zh", "en") == "zh";
+        let r = crate::grok_auth::login(&|line: String| {
+            let text = if zh {
+                line.replace("grok login: opening the browser — if it does not open, visit", "grok login：正在打开浏览器；没打开就访问").replace("waiting for the login in the browser (5 min) …", "等待浏览器里完成登录（最多 5 分钟）…")
+            } else {
+                line
+            };
+            self.notice(text);
+        });
+        match r {
+            Ok(e) => {
+                let email = e["email"].as_str().unwrap_or("");
+                self.notice(self.ui(&format!("✓ 已登录 Grok：{email}（/model 选 xai/… 即可用）"), &format!("✓ Logged in to Grok: {email} (pick an xai/… model with /model)")));
+                self.ok(&cmd, json!({"provider": "grok", "loggedIn": true, "email": email}))
+            }
+            Err(e) => self.fail(&cmd, e),
+        }
+    }
 }

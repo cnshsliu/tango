@@ -518,6 +518,8 @@ struct Permission {
 #[derive(Clone, Copy, PartialEq)]
 enum Pending {
     SessionPreview,
+    /// /login, /logout: the reply carries the outcome
+    Login,
     /// /someday: the reply carries the kept list
     Someday,
     /// /alias: the reply carries the alias that is now in force (null = cleared)
@@ -1428,6 +1430,16 @@ const SLASH: &[(&str, &str, &str)] = &[
         "A one-line summary of the conversation so far (not written to the session)",
     ),
     ("/rename <name>", "重命名当前会话", "Rename the current session"),
+    (
+        "/login [grok]",
+        "在浏览器里登录 Grok：会话写入 ~/.grok/auth.json，与 Grok CLI 共用；/logout 退出",
+        "Log in to Grok in the browser: the session goes to ~/.grok/auth.json, shared with the Grok CLI; /logout leaves",
+    ),
+    (
+        "/logout [grok]",
+        "退出 Grok 登录：移除 ~/.grok/auth.json 里的会话",
+        "Log out of Grok: removes the session from ~/.grok/auth.json",
+    ),
     (
         "/someday [text | rm <n>]",
         "记下备查的想法：永不进上下文、不被模型拾取；/someday 列出，/someday rm <序号> 删除",
@@ -6802,6 +6814,17 @@ impl App {
                     );
                 }
             }
+            "/login" => {
+                let provider = rest.trim();
+                let who = if provider.is_empty() { "grok" } else { provider };
+                self.push(tr!("登录 {who}：浏览器里完成，这里会显示结果（/logout 退出）" | "Logging in to {who}: finish it in the browser; the result shows here (/logout leaves)"), Tone::Muted);
+                let id = serve.command("login", if provider.is_empty() { vec![] } else { vec![("provider", Value::String(provider.to_string()))] });
+                self.pending.push((id, Pending::Login));
+            }
+            "/logout" => {
+                let id = serve.command("logout", vec![("provider", Value::String(if rest.trim().is_empty() { "grok".into() } else { rest.trim().into() }))]);
+                self.pending.push((id, Pending::Login));
+            }
             "/someday" => {
                 // kept for reference only: never in the context, never picked up by the model
                 let id = serve.command("someday", vec![("text", Value::String(rest.trim().into()))]);
@@ -11394,6 +11417,15 @@ impl App {
                             let text = d["text"].as_str().unwrap_or("").to_string();
                             self.viewer =
                                 Some(Viewer::read_only(t("完整 transcript · ⟲=被放弃的未来", "Full transcript · ⟲ = an abandoned future"), text));
+                        }
+                        (Pending::Login, ok) => {
+                            if !ok {
+                                self.push(format!("登录：{}", v["error"].as_str().unwrap_or("failed")), Tone::Warning);
+                            } else if d["loggedIn"] == Value::Bool(false) {
+                                self.push(t("已退出登录", "Logged out"), Tone::Success);
+                            } else {
+                                self.push(tr!("✓ 已登录 {}：{}" | "✓ Logged in to {}: {}", d["provider"].as_str().unwrap_or(""), d["email"].as_str().unwrap_or("")), Tone::Success);
+                            }
                         }
                         (Pending::Someday, ok) => {
                             if !ok {
