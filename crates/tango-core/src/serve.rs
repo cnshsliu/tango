@@ -268,8 +268,7 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
         cwd = if std::path::Path::new(&start_cwd).exists() { start_cwd.clone() } else { crate::paths::home_dir().to_string_lossy().into_owned() };
     }
     let (config, sources, project) = crate::project_config::resolve_config(&cwd);
-    let models = crate::config::try_load_models()?;
-    let picked = crate::config::pick_model(&models, &config, args.model.as_deref())?;
+    let (models, picked) = crate::config::pick_model_with_catalogs(&config, args.model.as_deref())?;
     let stored = if args.model.is_none() && config["model"].is_null() { store.last_model() } else { None };
     let model = stored.and_then(|id| models.iter().find(|m| m["id"].as_str() == Some(&id)).cloned()).unwrap_or(picked);
     let id = model["id"].as_str().unwrap_or("").to_string();

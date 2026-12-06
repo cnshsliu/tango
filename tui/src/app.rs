@@ -11965,7 +11965,9 @@ impl App {
                                     let ok = c["ok"].as_bool().unwrap_or(false);
                                     let mark = if ok { "✓" } else { "✗" };
                                     let name = c["name"].as_str().unwrap_or("?");
-                                    let detail = c["detail"].as_str().unwrap_or("");
+                                    // a multi-line finding (the no-key how-to) keeps its lines, indented under the first
+                                    let width = name.chars().map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 }).sum::<usize>() + 6;
+                                    let detail = c["detail"].as_str().unwrap_or("").replace('\n', &format!("\n{}", " ".repeat(width)));
                                     text.push_str(&format!("  {mark} {name}  {detail}\n"));
                                 }
                             }

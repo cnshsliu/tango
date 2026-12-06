@@ -60,9 +60,14 @@ pub fn to_openai_messages(system: &str, messages: &[Value], system_role: &str) -
             let text: String = content.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect();
             let thinking: String = content.iter().filter(|b| b["type"] == "thinking").map(|b| b["text"].as_str().unwrap_or("")).collect();
             let calls: Vec<&Value> = content.iter().filter(|b| b["type"] == "tool_call").collect();
+            // nothing to say and nothing to call (an interrupted or refused turn): strict
+            // endpoints reject an empty assistant message, so it is not sent at all
+            if text.trim().is_empty() && calls.is_empty() {
+                continue;
+            }
             let mut msg = Map::new();
             msg.insert("role".into(), json!("assistant"));
-            if !text.is_empty() || calls.is_empty() {
+            if !text.trim().is_empty() || calls.is_empty() {
                 msg.insert("content".into(), json!(text));
             }
             if !thinking.is_empty() {
@@ -342,5 +347,20 @@ mod tests {
         assert_eq!(out[3]["reasoning_content"], "t");
         assert!(out[3].get("content").is_none(), "content omitted when only calls");
         assert_eq!(out[3]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"x\"}");
+    }
+    #[test]
+    fn empty_assistant_turns_are_not_sent() {
+        // an interrupted or refused turn leaves an assistant message with no text and no call;
+        // strict endpoints (Kimi) reject it: "message with role 'assistant' must not be empty"
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"a"}]}),
+            json!({"role":"assistant","content":[]}),
+            json!({"role":"assistant","content":[{"type":"thinking","text":"t"}]}),
+            json!({"role":"user","content":[{"type":"text","text":"b"}]}),
+            json!({"role":"assistant","content":[{"type":"text","text":"answer"}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap_or("")).collect();
+        assert_eq!(roles, vec!["system", "user", "user", "assistant"], "no empty assistant message");
     }
 }

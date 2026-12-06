@@ -68,7 +68,16 @@ pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
             if let Some(v) = env_value(&env).or_else(|| grok_session(spec).ok()) {
                 return Ok(v);
             }
-            let mut msg = format!("{id}: environment variable {env} is not set (export it, or add a {env}=… line to {})", crate::paths::env_file_path().display());
+            let mut msg = format!("{id}: environment variable {env} is not set");
+            // a source tango ships with says where its key comes from
+            if let Some(h) = crate::gateways::key_help(&env) {
+                msg.push_str(&format!(" — {h}"));
+            } else {
+                msg.push_str(&format!(
+                    " (export it, or add a {env}=… line to {})",
+                    crate::paths::env_file_path().display()
+                ));
+            }
             if spec["provider"] == "xai" {
                 msg.push_str(" — or log in to Grok: tango login grok");
             }
@@ -196,7 +205,29 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
     if let Some(m) = models.iter().find(|m| has_key(m)) {
         return Ok(m.clone());
     }
-    Err("no model configured and no API key found in the environment.\nSet one (e.g. export DEEPSEEK_API_KEY=sk-...) or create ~/.tango/models.json.\nRun `tango --models` to see all options.".into())
+    Err(crate::gateways::no_key_help())
+}
+
+/// Offline selection first; a keyed gateway with no usable cached model gets one live catalog
+/// fetch. This bootstraps fresh TokenHub/Ruaara-only installs without networking on normal starts.
+pub fn pick_model_with_catalogs(cfg: &Value, wanted: Option<&str>) -> Result<(Vec<Value>, Value), String> {
+    let mut models = try_load_models()?;
+    match pick_model(&models, cfg, wanted) {
+        Ok(model) => Ok((models, model)),
+        Err(first_error) => {
+            let keyed = crate::gateways::gateways().iter().any(|g| {
+                resolve_api_key(&serde_json::json!({"id": g.id, "apiKey": g.key_env})).is_ok()
+            });
+            if !keyed {
+                return Err(first_error);
+            }
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            crate::gateways::refresh_catalogs(now);
+            models = try_load_models()?;
+            let model = pick_model(&models, cfg, wanted)?;
+            Ok((models, model))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -223,6 +254,52 @@ mod tests {
         assert!(pick_model(&models, &json!({}), Some("zzz")).unwrap_err().starts_with("unknown model"));
         assert!(pick_model(&models, &json!({}), None).unwrap_err().contains("no model configured"));
     }
+    #[test]
+    fn hub_only_fresh_install_fetches_before_selection() {
+        use std::io::{Read, Write};
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let n = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..n]);
+            assert!(request.starts_with("GET /v1/models "), "{request}");
+            assert!(request.contains("authorization: Bearer hub-test-key") || request.contains("Authorization: Bearer hub-test-key"), "{request}");
+            let body = r#"{"data":[{"id":"hub-only-model"}]}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let dir = std::env::temp_dir().join(format!("tango-gateway-bootstrap-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["TANGO_HOME", "TANGO_PRESETS", "TANGO_ENV_FROM_FILE", "TANGO_GATEWAYS_JSON", "HUB_TKNET_API_KEY", "TKNET_API_KEY", "HUB_RUAARA_API_KEY", "NO_PROXY", "no_proxy"];
+        let saved: Vec<_> = names.iter().map(|n| ((*n).to_string(), std::env::var_os(n))).collect();
+        std::env::set_var("TANGO_HOME", &dir);
+        std::env::set_var("TANGO_PRESETS", "off");
+        std::env::remove_var("TANGO_ENV_FROM_FILE");
+        std::env::set_var("TANGO_GATEWAYS_JSON", serde_json::to_string(&json!([{"id":"tkhub","label":"TokenHub","baseUrl":format!("http://{addr}/v1"),"keyEnv":"HUB_TKNET_API_KEY","site":"https://hub.tknet.ai"}])).unwrap());
+        std::env::set_var("HUB_TKNET_API_KEY", "hub-test-key");
+        std::env::remove_var("TKNET_API_KEY");
+        std::env::remove_var("HUB_RUAARA_API_KEY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        std::env::set_var("no_proxy", "127.0.0.1,localhost");
+
+        let (_, explicit) = pick_model_with_catalogs(&json!({}), Some("tkhub/hub-only-model")).unwrap();
+        assert_eq!(explicit["id"], "tkhub/hub-only-model");
+        let (_, automatic) = pick_model_with_catalogs(&json!({}), None).unwrap();
+        assert_eq!(automatic["id"], "tkhub/hub-only-model");
+        server.join().unwrap();
+
+        for (name, value) in saved {
+            match value {
+                Some(v) => std::env::set_var(name, v),
+                None => std::env::remove_var(name),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_load_merge_round_trip() {
         let _guard = crate::ENV_MUTEX.lock().unwrap();

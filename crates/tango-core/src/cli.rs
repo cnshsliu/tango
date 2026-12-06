@@ -651,15 +651,21 @@ fn print_doctor(args: &Args) -> Result<(), String> {
     let cwd = args.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
     let (config, _, _) = crate::project_config::resolve_config(&cwd);
     let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &config);
-    let model = match crate::config::try_load_models().and_then(|m| crate::config::pick_model(&m, &config, args.model.as_deref())) {
-        Ok(m) => m,
-        Err(e) => json!({"id": args.model.clone().unwrap_or_else(|| "(default model)".into()), "problem": e.split('\n').next().unwrap_or("").to_string()}),
+    let model = match crate::config::pick_model_with_catalogs(&config, args.model.as_deref()) {
+        Ok((_, m)) => m,
+        Err(e) => json!({"id": args.model.clone().unwrap_or_else(|| "(default model)".into()), "problem": e}),
     };
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
     for c in crate::doctor::run_doctor(&cwd, &model, &config) {
         let mark = if c.ok { cyan("✓") } else { red("✗") };
-        let detail = if c.detail.is_empty() { String::new() } else { format!("  {}", dim(&c.detail)) };
+        // a multi-line finding (the no-key how-to) keeps its lines, indented under the first
+        let detail = if c.detail.is_empty() {
+            String::new()
+        } else {
+            let indent = " ".repeat(c.name.chars().map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 }).sum::<usize>() + 4);
+            format!("  {}", dim(&c.detail.replace('\n', &format!("\n{indent}"))))
+        };
         let _ = writeln!(o, "{mark} {}{detail}", c.name);
     }
     Ok(())
@@ -803,6 +809,7 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     if args.list_models {
         let cfg = crate::config::load_config();
         let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &cfg);
+        crate::gateways::refresh_catalogs(now_ms());
         let models = crate::config::try_load_models()?;
         crate::remote_presets::check_gateway_models(&models, now_ms() as f64);
         print_models(&models, cfg["model"].as_str());

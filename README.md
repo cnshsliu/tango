@@ -2,8 +2,8 @@
 
 > it takes two — you and the agent.
 
-A light agent harness for work and code. China-first: DeepSeek / Kimi / Qwen / GLM work
-out of the box with a single API key, no proxy.
+A light agent harness for work and code. It ships with a small set of Tknet model recommendations
+and the Tknet / TokenHub / Ruaara gateway sources; other providers are your own `models.json` entries.
 
 How to use it day to day: [docs/handbook.md](docs/handbook.md). The full-Rust rewrite plan and parity scheme live in [docs/rust-migration.md](docs/rust-migration.md).
 
@@ -35,35 +35,20 @@ stderr. `no_proxy` is honoured (a local model goes direct); `all_proxy` is not r
 
 ## Model presets
 
-`tango --models` lists presets in three groups: Tknet, then by where the endpoint is served:
+The static preset catalog shipped in the release is deliberately small: three price-checked Tknet
+recommendations. `tango --models` lists these together with gateway catalogs and your own entries.
 
-| Group                                | Presets                                                                                                                   | Key variable                |
-| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- | --------------------------- |
-| Tknet (own gateway)                  | `tknet/claude-sonnet-5-5`, `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` (tknet.ai, Tencent Cloud Silicon Valley)     | `TKNET_API_KEY`             |
-| China (mainland endpoints, no proxy) | `deepseek/deepseek-flash`, `deepseek/deepseek-v4-pro`                                                                     | `DEEPSEEK_API_KEY`          |
-|                                      | `kimi/kimi-k3.1-pro`, `kimi/kimi-k3.1-pro-highspeed` (moonshot.cn)                                                        | `KIMI_API_KEY`              |
-|                                      | `kimi-code/kimi-for-coding` (api.kimi.com/coding, Kimi Code plan)                                                         | `KIMI_CODE_API_KEY`         |
-|                                      | `baidu/ernie-5.5-flash-preview` (qianfan.baidubce.com, ERNIE 5.5 Flash Preview, 1M context)                              | `QIANFAN_API_KEY`           |
-|                                      | `qwen/qwen3.8-max`, `qwen/qwen3.8-flash` (dashscope.aliyuncs.com)                                                         | `DASHSCOPE_API_KEY`         |
-|                                      | `zhipu/glm-5.3`, `zhipu/glm-5.3-flash` (bigmodel.cn)                                                                      | `Z_API_KEY`                 |
-|                                      | `zhipu-plan/glm-5.4`, `glm-5.3`, `-flash` (GLM Coding Plan, Anthropic 协议)                                               | `ZHIPU_CODING_PLAN_API_KEY` |
-| International                        | `kimi-intl/kimi-k3.1-pro`, `kimi-intl/kimi-k3.1-pro-highspeed` (moonshot.ai)                                              | `KIMI_API_KEY`              |
-|                                      | `qwen-us/qwen3.8-max`, `qwen-us/qwen3.8-flash` (dashscope-us)                                                             | `DASHSCOPE_US_API_KEY`      |
-|                                      | `anthropic/claude-opus-5-5`, `anthropic/claude-haiku-5-5`                                                                 | `ANTHROPIC_API_KEY`         |
-|                                      | `openai/gpt-6-astra`, `openai/gpt-6.1-terra`                                                                              | `OPENAI_API_KEY`            |
-|                                      | `google/gemini-4-carbon`, `google/gemini-3.8-flash`                                                                       | `GEMINI_API_KEY`            |
-|                                      | `xai/grok-4.7`, `xai/grok-build-0.1`                                                                                      | `XAI_API_KEY`               |
-| Aggregator (one key, many vendors)   | `openrouter/…` — 10 free (`…:free`) + 18 paid flagships, e.g. `openrouter/baidu/ernie-5.5-flash-preview:free`             | `OPENROUTER_API_KEY`        |
-| Local                                | `local/phai-a1-35b`, `local/ling-3.2-air` (NovaMLX at 127.0.0.1:6590, text only, zero cost so they list under "free") | `NOVA_API_KEY`              |
+| Source | Built-in static presets | Key variable |
+| --- | --- | --- |
+| Tknet | `tknet/claude-sonnet-5-5` (the default), `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` | `TKNET_API_KEY` |
 
-A source with its own platform keeps every model it serves in one group: OpenRouter's `:free`
-variants sit next to its paid ones, so the suffix is what marks a free model (the model search
-matches it — `ernie free` finds the free ERNIE). A zero-cost model with no platform, such as
-`local/phai-a1-35b`, still collects into the virtual `free` group.
+**No other vendor ships as a static preset.** Add another OpenAI-compatible or Anthropic-compatible
+service yourself in `~/.tango/models.json`; tango does not scan environment-variable names to infer
+providers. TokenHub and Ruaara remain built-in **gateway sources**, not hardcoded model lists: once
+their keys are set, their live `/models` catalogs are merged into the picker as described below.
 
-China and international accounts of the same vendor use different keys. `kimi/kimi-k3.1-pro` and
-`kimi-intl/kimi-k3.1-pro` both read `KIMI_API_KEY`, so only the one matching your account works;
-point the other at a different variable in `models.json` if you have both. The default model is the first preset with a key set, which is `tknet/claude-sonnet-5-5`.
+The default model is the first available preset with a key, normally `tknet/claude-sonnet-5-5`.
+A user entry can override a built-in with the same id or add any new provider/model id.
 
 ### Gateway sources: three, catalogs live
 
@@ -77,6 +62,22 @@ good catalog, so the picker still works offline. Dynamic entries carry no list p
 0) and a 128k context default; described presets keep their checked prices. The built-in tknet
 presets above remain the offline, price-checked recommendation and the default.
 Usage walkthrough (keys, picking, caching, overrides, FAQ): [docs/gateways.md](docs/gateways.md).
+
+If a required key is missing, model selection and `tango doctor` name the provider's site, the exact
+variable, and both ways to set it. For example, for Tknet either export it in your shell (and persist
+it in `~/.zshrc` if desired), or put it in tango's own env file. `tango --models` always refreshes
+the catalogs of the keyed sources first, and a start whose offline list has no keyed model (a fresh
+install holding only a TokenHub or Ruaara key) fetches them once before it selects a model:
+
+```sh
+export TKNET_API_KEY=...
+# or one line in ~/.tango/env — no `export` needed:
+# TKNET_API_KEY=...
+```
+
+TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and Ruaara uses
+`HUB_RUAARA_API_KEY` from [hub.ruaara.com](https://hub.ruaara.com). Tknet keys are created at
+[tknet.ai](https://tknet.ai). The env file is reread when it changes; exported values win over it.
 
 ### Remote presets: the living list
 
@@ -97,7 +98,7 @@ opens, and the next start takes the file's default.
   "updatedAt": "2026-11-29T12:00:00+08:00",
   "expiresHours": 12,
   "default": "tknet/claude-sonnet-5-5",
-  "remove": ["tknet/qwen3.8-flash-next"],
+  "remove": ["tknet/claude-fable-5-1"],
   "presets": [
     { "id": "tknet/claude-haiku-5-5", "provider": "tknet", "model": "claude-haiku-5-5",
       "api": "openai-completions", "baseUrl": "https://tknet.ai/api/v1", "apiKey": "TKNET_API_KEY",
@@ -113,6 +114,9 @@ opens, and the next start takes the file's default.
   (context window, max tokens, reasoning, efforts) — the built-ins are the knowledge table; an
   entry that ends up without `model`, `api` and `baseUrl` is refused before it is cached.
 - `remove` drops built-in presets by id: the gateway retired them.
+- The file may only describe the three sources tango ships with (tknet, tkhub, ruaara). An entry
+  for any other provider — in an old cache or a newly published file — is ignored, so the file
+  cannot bring back vendors the release dropped. Your own `models.json` takes any provider.
 - `default` names the default model; it counts when that model is listed and its key is set,
   else the first preset with a key (as before).
 - `remove` and `presets` are applied before `~/.tango/models.json`, which still wins.
@@ -132,14 +136,14 @@ verifying signature is treated as never fetched.
 | ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
 | `remotePresets: false`    | in `config.json`: neither fetch nor apply the file — built-ins and `models.json` only                                      |
 | `TANGO_PRESETS=off`       | the same, for one run                                                                                                      |
-`TANGO_GATEWAYS_JSON` replaces the three built-in gateway sources with a JSON array of `{id,label,baseUrl,keyEnv}` (tests and private gateways).
+| `TANGO_GATEWAYS_JSON`   | replaces the three built-in gateway sources with a JSON array of `{id,label,baseUrl,keyEnv,site}` (tests and private gateways) |
 | `TANGO_PRESETS_URL`       | another file (a test, a self-hosted one); it is not redirected from and must be signed like the default                    |
 | `TANGO_PRESETS_PUBKEY`    | the verifying key as SPKI PEM: a rotation, or a test's own pair                                                           |
 
 Costs follow each vendor's pricing page, including long-prompt tiers: when a request's prompt
 (input plus cache reads and writes) passes the threshold, the whole request is billed at the
-higher tier. Claude Haiku 5.5 steps up above 100K tokens, GPT-6 Astra and GPT-6.1 Terra above
-272K, and both xAI models at 200K. In `models.json`, add tiers as
+higher tier. The built-in tknet presets have no tiers (tknet bills its list price). In
+`models.json`, add a vendor's tiers as
 `"cost": { "input": 1, "output": 2, "tiers": [{ "above": 200000, "input": 2, "output": 4 }] }`.
 
 ## Quick start
@@ -173,7 +177,7 @@ From source:
 ```sh
 npm install
 npm run dev -- --help
-export DEEPSEEK_API_KEY=sk-...
+export TKNET_API_KEY=sk-...
 npm run dev -- "list the files here and summarize the project"   # one-shot
 npm run build && (cd tui && cargo build --release) && tango          # TUI
 ```
@@ -243,7 +247,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 | --- | --- | --- |
 | `--continue` | `-c` | continue the most recent session (one nothing was said in does not count) |
 | `--resume [id]` | `-r` | continue a given session (id, id prefix, or the id's last `-` part, e.g. `0ad2040a8182`). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
-| `--model <id>` | `-m` | model for this run (fuzzy: `glm54` finds `zhipu-plan/glm-5.4`) |
+| `--model <id>` | `-m` | model for this run (fuzzy: `sonnet` finds `tknet/claude-sonnet-5-5`) |
 | `--language <lang>` | | the TUI's own text in `zh` or `en` for this run, or `auto` (the first of `LC_ALL`, `LC_MESSAGES`, `LANG` that names a locale: `zh*` is Chinese, anything else English). Not saved — `/language` saves — and nothing to a one-shot prompt |
 | `--yes` | `-y` | auto mode: tools run without asking |
 | `--readonly` | | no writes, no bash |
@@ -285,8 +289,8 @@ TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, 
 `high`, `max`, `off`, … — is applied with it; without one the model's default is used) and saves the
 choice as the default for new sessions; `--session` (or `-s`) switches this session only, leaving the
 saved default alone. Model ids
-match fuzzily everywhere (`-m` too): case-insensitive subsequence — `glm54` finds `zhipu-plan/glm-5.4`,
-`zp glm5.4` needs every word to match, several matches list the candidates — and the pickers' filters
+match fuzzily everywhere (`-m` too): case-insensitive subsequence — `sonnet` finds `tknet/claude-sonnet-5-5`,
+`tknet sonnet` needs every word to match, several matches list the candidates — and the pickers' filters
 (including the model picker's) match the same way.
 
 ## Worktrees, background, subagents, MCP, plugins
@@ -368,11 +372,9 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
-  are the API's own and differ per model, so tango offers what the current one takes — `low | high |
-  max` on `zhipu-plan/glm-5.4`, `low | medium | high | xhigh | max` on `anthropic/claude-opus-5-5`,
-  `none | low | medium | high | xhigh | max` on `openai/gpt-6.1-terra`, `medium | high | xhigh` on
-  `opencode/gpt-5.5-pro`, nothing on a switch-only model such as `openrouter/google/gemma-4-31b-it:free`
-  — and refuses the rest (`/effort medium` on GLM-5.4 answers with the list). Tab completes the
+  are the API's own and differ per model, so tango offers what the current one takes — `low | medium |
+  high | xhigh | max` on `tknet/claude-sonnet-5-5` (read from the model's name), nothing on a
+  switch-only model — and refuses the rest (`/effort xhigh` on a model without it answers with the list). Tab completes the
   levels: completing `/effort` itself with Tab leaves `/effort ` with the level menu open, and each
   further Tab is the next level (`low` → `high` → `max` → `off` → `low`), Shift+Tab the previous one;
   after Esc, Tab on the same input opens the menu again, with what is typed highlighted. Enter runs
@@ -492,8 +494,7 @@ keeps the per-request prompt assembly small — system prompt ≈ 240 tokens, to
 starts under 2k tokens before any conversation (audit with `/context`). Vendor specifics are
 first-class: per-model `reasoningField` (qwen/dashscope `reasoning_content` by default),
 `prompt_tokens_details.cached_tokens` cache accounting in `/status` (缓存命中 %) and
-`/usage` token totals, Anthropic system-prompt cache breakpoints. qwen4-tokenplan presets
-(qwen4-max 1M window, deepseek-v4-pro, glm-5.3, flash) work with just `QWEN4_API_KEY`.
+`/usage` token totals, Anthropic system-prompt cache breakpoints.
 
 ## Permissions rules
 
@@ -1035,8 +1036,8 @@ is **mouse-clickable** — double-clicking it, in the input box or in the chat t
 base64 upload (`images` field → `ImageBlock` → vendor `image_url`/`image` content), with the chip text
 `[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-supplemented
 prompts carry their images too. Resumed history replays images as double-clickable `[图片 <path>]` chips.
-Models flagged `vision: true` (Claude / Gemini / GPT consumer flagships / Grok-4.7 / qwen4-max presets, and the
-`zhipu-plan/glm-5.4` preset — the first GLM flagship with vision) accept
+Models flagged `vision: true` (the Claude presets, and any model whose name starts with `claude-`,
+`gemini-`, `grok-4.7`, `gpt-` or `qwen4-max`) accept
 images silently; an unflagged model still receives the image but prints a heads-up notice — override
 per-model with `"vision": true` in `~/.tango/models.json`. The `read` tool likewise returns image files
 as images. Limits: 10MB per file; external-editor (`/editor`) round-trips flatten chips back to path

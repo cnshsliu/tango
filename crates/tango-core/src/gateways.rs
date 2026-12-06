@@ -10,12 +10,17 @@ pub struct Gateway {
     pub label: &'static str,
     pub base_url: &'static str,
     pub key_env: &'static str,
+    /// where an account and its API key are created
+    pub site: &'static str,
 }
 
+/// The context window models of a gateway's live catalog are listed with.
+pub const GATEWAY_CONTEXT_WINDOW: u64 = 128_000;
+
 pub const GATEWAYS: &[Gateway] = &[
-    Gateway { id: "tknet", label: "Tknet", base_url: "https://tknet.ai/api/v1", key_env: "TKNET_API_KEY" },
-    Gateway { id: "tkhub", label: "TokenHub", base_url: "https://hub.tknet.ai/v1", key_env: "HUB_TKNET_API_KEY" },
-    Gateway { id: "ruaara", label: "Ruaara", base_url: "https://hub.ruaara.com/v1", key_env: "HUB_RUAARA_API_KEY" },
+    Gateway { id: "tknet", label: "Tknet", base_url: "https://tknet.ai/api/v1", key_env: "TKNET_API_KEY", site: "https://tknet.ai" },
+    Gateway { id: "tkhub", label: "TokenHub", base_url: "https://hub.tknet.ai/v1", key_env: "HUB_TKNET_API_KEY", site: "https://hub.tknet.ai" },
+    Gateway { id: "ruaara", label: "Ruaara", base_url: "https://hub.ruaara.com/v1", key_env: "HUB_RUAARA_API_KEY", site: "https://hub.ruaara.com" },
 ];
 
 pub fn gateways() -> Vec<Gateway> {
@@ -30,6 +35,7 @@ pub fn gateways() -> Vec<Gateway> {
                             label: Box::leak(g["label"].as_str().unwrap_or("").to_string().into_boxed_str()),
                             base_url: Box::leak(g["baseUrl"].as_str()?.to_string().into_boxed_str()),
                             key_env: Box::leak(g["keyEnv"].as_str()?.to_string().into_boxed_str()),
+                            site: Box::leak(g["site"].as_str().unwrap_or_default().to_string().into_boxed_str()),
                         })
                     })
                     .collect();
@@ -37,6 +43,42 @@ pub fn gateways() -> Vec<Gateway> {
         }
     }
     GATEWAYS.to_vec()
+}
+
+/// Which of the known sources a key variable belongs to.
+pub fn by_key_env(env: &str) -> Option<Gateway> {
+    gateways().into_iter().find(|g| g.key_env == env)
+}
+
+/// How to get a key for a known source and hand it to tango (both places it is read from).
+pub fn key_help(env: &str) -> Option<String> {
+    let g = by_key_env(env)?;
+    let env_file = crate::paths::env_file_path();
+    Some(if g.site.is_empty() {
+        format!("set it as an environment variable (export {env}=...) or add a line {env}=... to {}", env_file.display())
+    } else {
+        format!(
+            "create a key at {} and set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            g.site,
+            env_file.display()
+        )
+    })
+}
+
+/// The message for "no key anywhere": the sources tango ships with, and how to set a key.
+pub fn no_key_help() -> String {
+    let env_file = crate::paths::env_file_path();
+    let mut m = String::from("no model configured and no API key found in the environment.\ntango ships with these sources; create a key on its site and set the variable:\n");
+    for g in gateways() {
+        m.push_str(&format!("  {:<9} {:<24} {}\n", g.label, g.site, g.key_env));
+    }
+    m.push_str(&format!(
+        "Set the variable in your system environment (export {}=..., e.g. in ~/.zshrc)\nor in tango's own env file (a line {}=... in {}).\nAny other service: add it yourself in ~/.tango/models.json (README, \"Model presets\").\nRun `tango --models` to see what is available.",
+        gateways()[0].key_env,
+        gateways()[0].key_env,
+        env_file.display()
+    ));
+    m
 }
 
 pub fn cache_file() -> PathBuf {
@@ -72,7 +114,7 @@ pub fn catalog_specs() -> Vec<Value> {
                 "api": "openai-completions",
                 "baseUrl": g.base_url,
                 "apiKey": g.key_env,
-                "contextWindow": 128000,
+                "contextWindow": GATEWAY_CONTEXT_WINDOW,
                 "region": "gateway",
             }));
         }

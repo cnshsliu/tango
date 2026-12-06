@@ -163,6 +163,26 @@ fn spread(base: Option<&Value>, over: &Value) -> Value {
 }
 
 /// built-ins → remote (remove, then merge/add) → user. Order: built-ins first, new ids in file order.
+/// A spec of a gateway tango knows with no window of its own: the catalog window.
+pub fn with_gateway_defaults(spec: Value) -> Value {
+    let mut out = spec;
+    if out["contextWindow"].as_u64().unwrap_or(0) == 0
+        && crate::gateways::gateways().iter().any(|g| Some(g.id) == out["provider"].as_str())
+    {
+        out["contextWindow"] = Value::from(crate::gateways::GATEWAY_CONTEXT_WINDOW);
+    }
+    out
+}
+
+/// Remote presets are a shipped layer: only the three built-in sources may use it.
+fn remote_source_allowed(spec: &Value, builtin: &[Value]) -> bool {
+    let id = spec["id"].as_str().unwrap_or("");
+    let source = spec["provider"].as_str().map(String::from).or_else(|| id.split_once('/').map(|(p, _)| p.to_string()));
+    let Some(source) = source else { return true };
+    crate::gateways::gateways().iter().any(|g| g.id == source)
+        || builtin.iter().any(|p| p["id"] == spec["id"] && p["provider"] == source)
+}
+
 pub fn merge_presets(builtin: &[Value], remote: Option<&Value>, user: &[Value]) -> Vec<Value> {
     let mut order: Vec<String> = Vec::new();
     let mut by_id: Map<String, Value> = Map::new();
@@ -182,8 +202,14 @@ pub fn merge_presets(builtin: &[Value], remote: Option<&Value>, user: &[Value]) 
         }
         if let Some(ps) = r.get("presets").and_then(Value::as_array) {
             for m in ps {
+                // stale caches and newly signed files cannot resurrect removed vendors;
+                // arbitrary providers in the user's own models.json remain open below
+                if !remote_source_allowed(m, builtin) {
+                    continue;
+                }
                 let id = m["id"].as_str().unwrap_or("").to_string();
-                let base = by_id.get(&id).cloned().unwrap_or_else(|| enrich_from_known(m, builtin));
+                // what no built-in knows but a gateway serves gets that gateway's catalog window
+                let base = by_id.get(&id).cloned().unwrap_or_else(|| with_gateway_defaults(enrich_from_known(m, builtin)));
                 if !by_id.contains_key(&id) {
                     order.push(id.clone());
                 }
@@ -427,5 +453,25 @@ pub fn check_gateway_models(models: &[Value], now_ms: f64) {
         let Ok(body) = res.into_json::<Value>() else { continue };
         let listed = body["data"].as_array().map(|a| a.iter().filter_map(|m| m["id"].as_str()).filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
         *GATEWAY.lock().unwrap() = Some((base, listed, now_ms));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn remote_cache_cannot_resurrect_other_providers() {
+        let builtin = vec![json!({"id":"tknet/a","provider":"tknet","model":"a"})];
+        let remote = json!({"schema":1,"presets":[
+            {"id":"deepseek/flash","provider":"deepseek","model":"flash","api":"openai-completions","baseUrl":"https://api.deepseek.com/v1"},
+            {"id":"tkhub/hub-model","provider":"tkhub","model":"hub-model","api":"openai-completions","baseUrl":"https://hub.tknet.ai/v1"}
+        ]});
+        let user = vec![json!({"id":"deepseek/own","provider":"deepseek","model":"own"})];
+        let out = merge_presets(&builtin, Some(&remote), &user);
+        assert!(!out.iter().any(|m| m["id"] == "deepseek/flash"));
+        assert!(out.iter().any(|m| m["id"] == "tkhub/hub-model"));
+        assert!(out.iter().any(|m| m["id"] == "deepseek/own"));
     }
 }
