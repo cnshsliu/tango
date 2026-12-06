@@ -71,6 +71,8 @@ pub struct Serve {
     flow: Shared<Flow>,
     stats: Shared<Stats>,
     pending: Shared<HashMap<u64, mpsc::Sender<bool>>>,
+    /// one `editlast` at a time: two rewinds racing would each compute from a session the other rewrites
+    edit_last: Mutex<()>,
     req_seq: AtomicU64,
     config: Shared<Value>,
     lang_setting: Shared<String>,
@@ -221,6 +223,26 @@ pub fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn editlast_target_follows_entry_index_or_the_last_visible_turn() {
+        let list = [super::Turn { entry_index: 1, end: 2, hash: None }, super::Turn { entry_index: 5, end: 9, hash: None }];
+        let turn = |i: i64| serde_json::json!(i);
+        assert_eq!(super::editlast_target(&list, &serde_json::Value::Null, 1), 1, "no entryIndex: the last visible turn");
+        assert_eq!(super::editlast_target(&list, &serde_json::Value::Null, -1), -1, "nothing visible");
+        assert_eq!(super::editlast_target(&list, &turn(1), 1), 0, "entryIndex names the first turn");
+        assert_eq!(super::editlast_target(&list, &turn(5), -1), 1, "an older message when the last visible turn is gone");
+        assert_eq!(super::editlast_target(&list, &turn(3), 1), -1, "a timeline entry that is not a turn");
+        assert_eq!(super::editlast_target(&list, &serde_json::json!("5"), 1), -1, "entryIndex must be a number");
+    }
+
+    #[test]
+    fn editlast_prompt_is_the_turn_s_text_blocks_joined() {
+        let e = |blocks: serde_json::Value| serde_json::json!({"kind": "message", "message": {"role": "user", "content": blocks}});
+        assert_eq!(super::editlast_prompt(&e(serde_json::json!([{"type": "text", "text": "line one"}, {"type": "text", "text": "line two"}]))), "line one\nline two");
+        assert_eq!(super::editlast_prompt(&e(serde_json::json!([{"type": "text", "text": "look"}, {"type": "image", "mimeType": "image/png"}]))), "look", "only the text blocks");
+        assert_eq!(super::editlast_prompt(&serde_json::json!({"kind": "rewind", "to": 2})), "", "not a message");
+    }
+
+    #[test]
     fn sha1_known() {
         assert_eq!(super::sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
         assert_eq!(super::sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
@@ -274,6 +296,32 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     let id = model["id"].as_str().unwrap_or("").to_string();
     let effort = config["efforts"][&id].as_str().filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e)).map(String::from);
     Ok(Opened { store, cwd, moved_from, config, sources, project, model, effort })
+}
+
+/// `editlast`: the turn to edit — `entryIndex` names one by its timeline entry (the prompt menu's
+/// 编辑重发 for older messages), else the last visible turn; -1 when there is none.
+fn editlast_target(list: &[Turn], entry_index: &Value, last_visible: i64) -> i64 {
+    if entry_index.is_null() {
+        last_visible
+    } else {
+        list.iter().position(|t| Some(t.entry_index as f64) == entry_index.as_f64()).map(|k| k as i64).unwrap_or(-1)
+    }
+}
+
+/// `editlast`: the text a turn was started with — the text blocks of its user message, joined
+/// with newlines; an entry that is not a text message gives an empty string.
+fn editlast_prompt(entry: &Value) -> String {
+    entry["message"]["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 struct Turn {
@@ -929,6 +977,7 @@ pub fn run(mut args: Args) -> i32 {
     let sv = Arc::new(Serve {
         out: out.clone(), store: store.clone(), live: live.clone(), perm: perm.clone(), inbox: inbox.clone(), abort: abort.clone(),
         flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
+            edit_last: Mutex::new(()),
         req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
         sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
         goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(), looper: Default::default(), me: Default::default(), bg_watch: Default::default(), subagent_prompts: Default::default(), seen_subtasks: Default::default(), checking_subtasks: AtomicBool::new(false), warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))), last_stop: Mutex::new(String::new()),
@@ -1590,6 +1639,48 @@ impl Serve {
             "interrupt" => {
                 self.interrupt();
                 self.persist_goal();
+            }
+            "editlast" => {
+                // one-key "edit my last prompt": interrupt the running turn (wait for the abort to
+                // settle so the rewind lands clean), rewind to before the turn, and return its
+                // original text verbatim for the client to preload. Off the reader thread: the wait
+                // can take seconds, and other commands keep flowing meanwhile.
+                let sv = self.clone();
+                std::thread::spawn(move || {
+                    let _serial = sv.edit_last.lock().unwrap_or_else(|p| p.into_inner());
+                    if sv.flow.lock().unwrap().in_flight {
+                        sv.deny_pending();
+                        {
+                            let mut f = sv.flow.lock().unwrap();
+                            f.queued.clear();
+                            f.gen += 1;
+                        }
+                        sv.abort.store(true, Ordering::SeqCst);
+                        for _ in 0..100 {
+                            if !sv.flow.lock().unwrap().in_flight {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    }
+                    if sv.flow.lock().unwrap().in_flight {
+                        return sv.fail(&cmd, sv.ui("回合还在运行 — 先中断它", "a turn is still running — interrupt it first"));
+                    }
+                    let list = sv.turns();
+                    let last = editlast_target(&list, &cmd["entryIndex"], sv.last_visible_turn(&list));
+                    if last < 0 {
+                        return sv.fail(&cmd, "editlast: no turn to edit");
+                    }
+                    let prompt = editlast_prompt(&sv.st().entries()[list[last as usize].entry_index]);
+                    match sv.rewind_to_turn(last as usize) {
+                        Err(e) => sv.fail(&cmd, e),
+                        Ok(d) => {
+                            let mut d = d;
+                            d["prompt"] = json!(prompt);
+                            sv.ok(&cmd, d);
+                        }
+                    }
+                });
             }
             "permission" => {
                 let req = cmd["request"].as_f64().map(|n| n as u64).or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));

@@ -834,7 +834,10 @@ error),
 `set_model` (`modelId`, and optionally `effort`: one of the new model's levels or `off`, applied with the switch — one it does not take is an error and nothing changes; also saved as the default; → `model`, `warning`, `contextWindow`, `effort`, `efforts`, and `effortDropped` when the level in use is not one of the new model's, in which case it is off),
  `set_mode`, `set_nvim_viewer` (persist `ask`/`readonly`),
 `set_theme`, `set_mouse`, `set_snapshot_ask` (`snapshotAsk`; the launch question's 不再询问 row), `diff` (read-only working-tree/staged patch), `timeline` (turn list with
-snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `fork`/`branch`/
+snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs), `editlast` (`entryIndex?` →
+the rewind data plus `prompt`: interrupts a running turn, rewinds to before the turn — the
+last visible one, or the one `entryIndex` names — and returns its text for the client to preload;
+`/editlast`), `fork`/`branch`/
 `tree` (session forking and ancestry), `send` (`session`, `text`, `run?` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`; `run: true` on send/handoff marks a wake request), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `autorun` (`policy?`: auto/ask/off → `policy`, `maxDepth`, `perHour`, `runsLastHour`, `queued`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
