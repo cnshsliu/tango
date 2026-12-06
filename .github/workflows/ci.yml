@@ -145,7 +145,8 @@ jobs:
       - run: cargo build -p tango-core --bin tango-serve
       - run: npm run parity:serve-rust
       - run: npm run parity:serve-cmds
-      - run: cargo build -p tango-core --bin tango
+      - run: cargo build --release --locked
+        working-directory: tui
       - run: npm run parity:cli
 
   build:

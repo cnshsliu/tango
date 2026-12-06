@@ -1,5 +1,6 @@
 // CLI parity: each case runs the same command lines through `node bin/tango.js` and the Rust
-// `tango` (target/debug/tango) in fresh homes against the same mock model, and diffs exit code,
+// `tango-tui` (tui/target/release/tango-tui, which embeds the same cli::run) in fresh homes
+// against the same mock model, and diffs exit code,
 // stdout and stderr (normalized). TS is the reference, live.
 //   node parity/cli.mjs [case names]
 import { spawn } from 'node:child_process';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ROOT, mockModel, say, toolThen, tmpHome, writeModels, cleanup, normalize } from './lib.mjs';
 
-const RUST = join(ROOT, 'target/debug/tango');
+const RUST = join(ROOT, 'tui/target/release/tango-tui');
 const only = process.argv.slice(2);
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 const ISO = /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g;
