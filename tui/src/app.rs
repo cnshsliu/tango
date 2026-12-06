@@ -5466,14 +5466,15 @@ impl App {
                 return;
             }
         }
-        // @file palette: cursor sits inside an @token
+        // @file palette: cursor sits inside an @token. A bare `@` counts too: the list of the
+        // working directory is there at once, before any letter of a name is typed
         let (tok, _, _) = self.token_at_cursor();
-        if tok.starts_with('@') && tok.len() > 1 {
+        if tok.starts_with('@') {
             let mut items = Self::file_candidates(&tok, self.serve_cwd.as_deref());
             // a bare name (no '/') also matches anywhere in the repo, fuzzily, after the
             // directory's own prefix matches
             let body = &tok[1..];
-            if !body.contains('/') && !body.contains('#') && items.len() < 12 {
+            if !body.is_empty() && !body.contains('/') && !body.contains('#') && items.len() < 12 {
                 for hit in fuzzy_files(body, self.repo_files()) {
                     let hit = format!("@{hit}");
                     if !items.contains(&hit) {
@@ -20506,6 +20507,51 @@ mod tests {
         assert_eq!(fuzzy_files("coctx", &files), vec!["src/core/context.ts"], "subsequence across directories");
         assert!(fuzzy_files("zzz", &files).is_empty());
         assert!(fuzzy_files("", &files).is_empty());
+    }
+
+    fn at_dir() -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!("tango-at-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("docs")).unwrap();
+        std::fs::write(base.join("README.md"), "x").unwrap();
+        std::fs::write(base.join("notes.md"), "x").unwrap();
+        std::fs::write(base.join(".hidden"), "x").unwrap();
+        base
+    }
+
+    /// `@` on its own lists the working directory at once: no letter of a name needed first.
+    #[test]
+    fn at_alone_lists_the_working_directory_as_it_is_typed() {
+        let base = at_dir();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some(base.clone());
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE), &mut serve);
+        let items = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+        assert_eq!(items, vec!["@.hidden".to_string(), "@README.md".to_string(), "@docs/".to_string(), "@notes.md".to_string()], "the list is there the moment @ is typed");
+        // each letter narrows it; a path that ends with '/' lists that directory
+        for c in "do".chars() {
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut serve);
+        }
+        assert_eq!(app.popup.as_ref().map(|p| p.items.clone()), Some(vec!["@docs/".to_string()]));
+        // the same for a bare @ after other words, cursor at the end
+        app.input = "see @".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        assert_eq!(app.popup.as_ref().map(|p| p.items.len()), Some(4), "@ at the end of a sentence lists too");
+        // a space after it closes it: the cursor is no longer in the @token
+        app.input = "see @ ".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        assert!(app.popup.is_none(), "after a space the @token is over");
+        // and Enter on the bare-@ list picks a row, as for any other @token
+        app.input = "@".chars().collect();
+        app.cursor = 1;
+        app.refresh_popup();
+        app.popup.as_mut().unwrap().sel = 2;
+        app.accept_popup();
+        assert_eq!(app.input.iter().collect::<String>(), "@docs/");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
