@@ -151,20 +151,48 @@ fn entry() {
     let root = launch::repo_root();
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let utf8: Option<Vec<String>> = raw.iter().map(|a| a.to_str().map(String::from)).collect();
-    match utf8.and_then(|args| launch::parse(&args, tty)) {
+    match utf8.clone().and_then(|args| launch::parse(&args, tty)) {
         Some(opts) => {
             if let Err(e) = launch::apply(&opts, root.as_deref()) {
                 eprintln!("\x1b[31m{e}\x1b[0m");
                 std::process::exit(1);
             }
         }
-        None => match &root {
+        None => match utf8.filter(|_| launch::core_is_rust()) {
+            // the native core: the CLI (one-shot, task, doctor, serve, repl) runs in here
+            Some(args) => {
+                static TUI: AtomicBool = AtomicBool::new(false);
+                let code = tango_core::cli::run(args, Some(&|a: &tango_core::cli::Args| {
+                    let o = launch::Opts {
+                        yes: a.yes,
+                        readonly: a.readonly,
+                        cont: a.cont,
+                        resume: a.resume.clone(),
+                        pick: a.pick,
+                        model: a.model.clone(),
+                        cwd: a.cwd.clone(),
+                        language: a.language.clone(),
+                    };
+                    TUI.store(true, Ordering::SeqCst);
+                    if let Err(e) = launch::apply(&o, root.as_deref()) {
+                        TUI.store(false, Ordering::SeqCst);
+                        eprintln!("\x1b[31m{e}\x1b[0m");
+                        1
+                    } else {
+                        0
+                    }
+                }));
+                if !TUI.load(Ordering::SeqCst) {
+                    std::process::exit(code);
+                }
+            }
+            None => match &root {
             Some(root) => launch::exec_node(root, &raw),
             None => {
                 eprintln!("tango: bin/tango.js not found next to this binary (expected <repo>/tui/target/release/)");
                 std::process::exit(1);
             }
-        },
+        }},
     }
 }
 

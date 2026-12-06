@@ -181,9 +181,12 @@ npm run build && (cd tui && cargo build --release) && tango          # TUI
 Install globally (`npm link`) after `npm run build` and `cargo build --release` in `tui/`;
 `tango` / `tang` are the bin names. Both point at the Rust binary `tui/target/release/tango-tui`:
 an interactive launch (`tango`, `-c`, `-r`, `-m`, `-y`, `--readonly`, `--cwd`, `tango tui`)
-opens the TUI in that process, and everything else (prompts, `task`, `serve`, `repl`,
-`--help`, pipes) is exec'd into `node bin/tango.js` with the same arguments, so no idle
-launcher process stays around. A release package has the same shape: `bin/tango.js`, `dist/`,
+opens the TUI in that process. Everything else (prompts, `task`, `serve`, `repl`, `--help`,
+pipes) runs in the same process too: the binary embeds the native core (`crates/tango-core`,
+a Rust rewrite of `src/`), and the session's `serve` child is this binary with `serve`, so
+neither Node nor a launcher process is involved. `TANGO_CORE=ts` selects the Node CLI
+instead (`node bin/tango.js`, exec'd with the same arguments, `serve` through `TANGO_BIN`) —
+the fallback kept for one release after the rewrite. A release package has the same shape: `bin/tango.js`, `dist/`,
 `package.json`, `install.sh`, `VERSION` and `tui/target/release/tango-tui` under one root —
 the launcher finds `bin/tango.js` three levels up from itself.
 

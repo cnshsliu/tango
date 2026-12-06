@@ -154,11 +154,13 @@ pub fn apply(o: &Opts, root: Option<&Path>) -> Result<(), String> {
     if let Some(dir) = &o.cwd {
         std::env::set_current_dir(dir).map_err(|e| format!("--cwd {dir}: {e}"))?;
     }
-    if let Some(root) = root
-        && std::env::var_os("TANGO_BIN").is_none()
-    {
-        let (node, cli) = node_cli(root);
-        unsafe { std::env::set_var("TANGO_BIN", tango_bin_value(&node, &cli)) };
+    if std::env::var_os("TANGO_BIN").is_none() {
+        if core_is_rust() {
+            set_native_bin();
+        } else if let Some(root) = root {
+            let (node, cli) = node_cli(root);
+            unsafe { std::env::set_var("TANGO_BIN", tango_bin_value(&node, &cli)) };
+        }
     }
     let resume = match (&o.resume, o.cont) {
         (Some(id), _) => Some(id.clone()),
@@ -203,6 +205,24 @@ pub fn tango_bin_value(node: &str, cli: &Path) -> String {
         }
     };
     format!("{} {}", quote(node), quote(&cli.display().to_string()))
+}
+
+/// Which core runs: the native one (default) or, for `TANGO_CORE=ts`, the Node CLI — the
+/// fallback kept for one release after the rewrite (docs/rust-migration.md).
+pub fn core_is_rust() -> bool {
+    std::env::var("TANGO_CORE").map(|v| v != "ts").unwrap_or(true)
+}
+
+/// The native session child is this binary with `serve`: `TANGO_BIN` names it unless the
+/// launch environment already did (the quoted form is the one child.rs splits).
+pub fn set_native_bin() {
+    if std::env::var_os("TANGO_BIN").is_none()
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let s = exe.to_string_lossy().into_owned();
+        let value = if s.contains(' ') { format!("\"{s}\"") } else { s };
+        unsafe { std::env::set_var("TANGO_BIN", value) };
+    }
 }
 
 /// Replace this process with the Node CLI, passing the original args through.

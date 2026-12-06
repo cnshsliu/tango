@@ -8,6 +8,9 @@ ratatui = "0.30.2"
 crossterm = "0.29.0"
 serde_json = "1.0.154"
 unicode-width = "0.2.3"
+# the native core: the CLI (one-shot, task, doctor, serve) runs in this process, and the
+# session's serve child is this same binary with `serve` (TANGO_CORE=ts keeps the Node CLI)
+tango-core = { path = "../crates/tango-core" }
 
 # the terminal background probe reads the tty's fd directly: a POSIX thing
 [target.'cfg(unix)'.dependencies]
