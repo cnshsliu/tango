@@ -24,9 +24,18 @@ pub fn def_from_value(v: &Value) -> Option<SubAgentDef> {
     let name = v.get("name").and_then(Value::as_str)?;
     Some(SubAgentDef {
         name: name.to_string(),
-        description: v.get("description").and_then(Value::as_str).map(|s| s.to_string()),
-        instruction: v.get("instruction").and_then(Value::as_str).map(|s| s.to_string()),
-        model: v.get("model").and_then(Value::as_str).map(|s| s.to_string()),
+        description: v
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
+        instruction: v
+            .get("instruction")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
+        model: v
+            .get("model")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string()),
         readonly: v.get("readonly").and_then(Value::as_bool).unwrap_or(false),
     })
 }
@@ -56,8 +65,21 @@ pub fn description(list: &[SubAgentDef]) -> String {
     let lines: String = list
         .iter()
         .map(|d| {
-            let blurb = d.description.clone().or_else(|| d.instruction.as_ref().map(|s| s.chars().take(120).collect())).unwrap_or_default();
-            format!("- {}{}: {}", d.name, if d.readonly { " (read-only)" } else { "" }, blurb)
+            let blurb = d
+                .description
+                .clone()
+                .or_else(|| {
+                    d.instruction
+                        .as_ref()
+                        .map(|s| s.chars().take(120).collect())
+                })
+                .unwrap_or_default();
+            format!(
+                "- {}{}: {}",
+                d.name,
+                if d.readonly { " (read-only)" } else { "" },
+                blurb
+            )
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -81,23 +103,49 @@ pub trait TaskDeps {
 const MAX_RESULT: usize = 20_000;
 
 pub fn write_effect(deps: &dyn TaskDeps, input: &Value) -> bool {
-    let name = input.get("agent").and_then(Value::as_str).unwrap_or("explore");
-    !all_sub_agents(&deps.sub_agents()).iter().find(|d| d.name == name).map(|d| d.readonly).unwrap_or(false)
+    let name = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("explore");
+    !all_sub_agents(&deps.sub_agents())
+        .iter()
+        .find(|d| d.name == name)
+        .map(|d| d.readonly)
+        .unwrap_or(false)
 }
 
 pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
-    let name = input.get("agent").and_then(Value::as_str).unwrap_or("explore").to_string();
+    let name = input
+        .get("agent")
+        .and_then(Value::as_str)
+        .unwrap_or("explore")
+        .to_string();
     let list = all_sub_agents(&deps.sub_agents());
     let def = match list.iter().find(|d| d.name == name) {
         Some(d) => d.clone(),
-        None => return error(format!("unknown sub-agent \"{name}\"; available: {}", list.iter().map(|d| d.name.clone()).collect::<Vec<_>>().join(", "))),
+        None => {
+            return error(format!(
+                "unknown sub-agent \"{name}\"; available: {}",
+                list.iter()
+                    .map(|d| d.name.clone())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        }
     };
     let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");
     if prompt.trim().is_empty() {
         return error("task: empty prompt".into());
     }
-    let desc = input.get("description").and_then(Value::as_str).unwrap_or("");
-    if input.get("background").and_then(Value::as_bool).unwrap_or(false) {
+    let desc = input
+        .get("description")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if input
+        .get("background")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
         if !def.readonly {
             return error(format!("background tasks must be read-only; \"{name}\" can write. Run it in the foreground."));
         }
@@ -107,8 +155,16 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
         };
     }
     let r = deps.run(&def, input);
-    let body = if r.text.trim().is_empty() { "(the sub-agent ended without a report)".to_string() } else { r.text.trim().to_string() };
-    let out = format!("[{name} · session {}]\n{}", crate::session::short_id(&r.session_id), truncate(&body, MAX_RESULT));
+    let body = if r.text.trim().is_empty() {
+        "(the sub-agent ended without a report)".to_string()
+    } else {
+        r.text.trim().to_string()
+    };
+    let out = format!(
+        "[{name} · session {}]\n{}",
+        crate::session::short_id(&r.session_id),
+        truncate(&body, MAX_RESULT)
+    );
     if r.ok {
         text(out)
     } else {
@@ -127,7 +183,11 @@ impl TaskDeps for MockDeps {
     }
     fn run(&self, def: &SubAgentDef, input: &Value) -> TaskRunResult {
         let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");
-        TaskRunResult { text: format!("report:{}:{}", def.name, prompt), session_id: "sess-abcdef123456".into(), ok: !prompt.contains("failrun") }
+        TaskRunResult {
+            text: format!("report:{}:{}", def.name, prompt),
+            session_id: "sess-abcdef123456".into(),
+            ok: !prompt.contains("failrun"),
+        }
     }
     fn start(&self, def: &SubAgentDef, input: &Value) -> Result<String, String> {
         let prompt = input.get("prompt").and_then(Value::as_str).unwrap_or("");

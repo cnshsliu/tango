@@ -66,11 +66,6 @@ fn main() {
             "mcp_start" => { let sv = tango_core::mcp::server(&s("name"), i["spec"].clone()); match sv.start() { Ok(()) => json!({"connected": sv.connected()}), Err(e) => { *sv.last_error.lock().unwrap() = Some(e.clone()); json!({"connected": false, "lastError": e}) } } },
             "mcp_list" => { let sv = tango_core::mcp::server(&s("name"), i["spec"].clone()); if !sv.connected() { let _ = sv.start(); } match sv.list_tools() { Ok(v) => json!({"tools": v}), Err(e) => json!({"error": e}) } },
             "mcp_call" => tango_core::mcp::server(&s("name"), i["spec"].clone()).call_tool(&s("tool"), i["args"].clone()),
-            "parse_presets" => match tango_core::remote_presets::parse_remote_presets(&s("text")) { Ok(v) => json!({"ok": v}), Err(e) => json!({"error": e}) },
-            "verify_presets" => json!(tango_core::remote_presets::verify_presets_signature(&i["body"].as_array().map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u8).collect::<Vec<u8>>()).unwrap_or_default(), &s("sig"), &s("pem"))),
-            "enrich_preset" => tango_core::remote_presets::enrich_from_known(&i["spec"], i["known"].as_array().unwrap_or(&vec![])),
-            "merge_presets" => json!(tango_core::remote_presets::merge_presets(i["builtin"].as_array().unwrap_or(&vec![]), i["remote"].as_object().map(|_| &i["remote"]), i["user"].as_array().unwrap_or(&vec![]))),
-            "diff_presets" => tango_core::remote_presets::diff_presets(i["before"].as_array().unwrap_or(&vec![]), i["after"].as_array().unwrap_or(&vec![])),
             "snap_inventory" => json!(tango_core::git_snapshot::snapshot_inventory(std::path::Path::new(&s("base"))).iter().map(tango_core::git_snapshot::session_json).collect::<Vec<_>>()),
             "snap_prune" => match tango_core::git_snapshot::prune_snapshots(std::path::Path::new(&s("base")), i["minIdleMs"].as_i64(), i["all"].as_bool().unwrap_or(false), i["session"].as_str(), i["keep"].as_str(), i["now"].as_i64().unwrap_or(0)) { Ok(v) => v, Err(e) => json!({"error": e}) },
             "discover_skills" => json!(tango_core::context::discover_skills(cwd, i["includeDisabled"].as_bool().unwrap_or(false)).iter().map(|x| x.to_json()).collect::<Vec<_>>()),
@@ -100,7 +95,6 @@ fn main() {
             "bg_stop" => match tango_core::bgtask::stop_task(&s("id")) { Ok(v) => v, Err(e) => json!({"error": e}) },
             "bg_start" => { let l = tango_core::bgtask::ServeLauncher { program: s("program"), prefix: i["prefix"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<String>>()).unwrap_or_default() }; let a = tango_core::bgtask::StartArgs { prompt: &s("prompt"), name: &s("name"), role_model: i["roleModel"].as_str(), main_cwd: cwd, current_model: &s("currentModel"), parent: i["parent"].as_str() }; match tango_core::bgtask::start_bg_task(&a, &l) { Ok(v) => v, Err(e) => json!({"error": e}) } }
             "doctor" => { let c = tango_core::doctor::run_doctor(cwd, &i["model"], &i["config"]); json!({"checks": c.iter().map(|x| x.to_json()).collect::<Vec<_>>(), "text": tango_core::doctor::format_doctor(&c)}) }
-            "presets_status" => tango_core::remote_presets::presets_status(i["now"].as_f64().unwrap_or(0.0), &i["config"]),
             "load_models" => match tango_core::config::try_load_models() { Ok(v) => json!(v), Err(e) => json!({"error": e}) },
             "known_secrets" => json!(tango_core::redact::known_secrets().iter().map(|s| json!({"name": s.name, "value": s.value})).collect::<Vec<_>>()),
             "proxy_for_url" => json!(tango_core::net::proxy_for_url(&s("url"))),

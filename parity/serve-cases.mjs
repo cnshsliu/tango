@@ -178,7 +178,7 @@ export const CASES = [
     inspect: async ({ home, work }) => {
       const { readFile } = await import('node:fs/promises');
       const r = (p) => readFile(p, 'utf8').catch(() => null);
-      return { agents: await r(join(work, 'AGENTS.md')), memory: await r(join(home, 'AGENTS.md')), presets: await r(join(home, 'presets.json')) };
+      return { agents: await r(join(work, 'AGENTS.md')), memory: await r(join(home, 'AGENTS.md')), presets: await r(join(home, 'templates.json')) };
     }
   }
   ,{

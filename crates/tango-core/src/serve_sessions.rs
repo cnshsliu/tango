@@ -1,18 +1,45 @@
 //! serve.ts session reads: preview, resolve, rename, find, export, transcript, tree, handoff queue.
-use super::*;
 use super::cmds::arg;
+use super::*;
 
 fn text_of(m: &Value, sep: &str) -> String {
-    m["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join(sep)).unwrap_or_default()
+    m["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join(sep)
+        })
+        .unwrap_or_default()
 }
 
 /// JSON.stringify(x ?? {})
 fn input_json(v: &Value) -> String {
-    if v.is_null() { "{}".into() } else { v.to_string() }
+    if v.is_null() {
+        "{}".into()
+    } else {
+        v.to_string()
+    }
 }
 
 fn result_body(b: &Value, sep: &str) -> String {
-    b["content"].as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("") } else { "[image]" }).collect::<Vec<_>>().join(sep)).unwrap_or_default()
+    b["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|c| {
+                    if c["type"] == "text" {
+                        c["text"].as_str().unwrap_or("")
+                    } else {
+                        "[image]"
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(sep)
+        })
+        .unwrap_or_default()
 }
 
 /// text.split('\n')[0].slice(0, n)
@@ -29,7 +56,9 @@ impl Serve {
     pub(super) fn session_cmds(&self, cmd: &Value, name: &str) -> bool {
         match name {
             "session_preview" => {
-                let r = resolve_session_id(&arg(cmd, "session")).and_then(|id| SessionStore::open(&sessions_dir(), &id).map_err(|e| e.to_string()));
+                let r = resolve_session_id(&arg(cmd, "session")).and_then(|id| {
+                    SessionStore::open(&sessions_dir(), &id).map_err(|e| e.to_string())
+                });
                 match r {
                     Ok(other) => {
                         let mut lines: Vec<String> = Vec::new();
@@ -38,19 +67,31 @@ impl Serve {
                             if crate::jsstr::trim(&t).is_empty() {
                                 continue;
                             }
-                            let snip = crate::jsstr::take16(&crate::jsstr::collapse_ws(crate::jsstr::trim(&t)), 200);
-                            lines.push(if m["role"] == "user" { format!("❯ {snip}") } else { format!("• {snip}") });
+                            let snip = crate::jsstr::take16(
+                                &crate::jsstr::collapse_ws(crate::jsstr::trim(&t)),
+                                200,
+                            );
+                            lines.push(if m["role"] == "user" {
+                                format!("❯ {snip}")
+                            } else {
+                                format!("• {snip}")
+                            });
                             if lines.len() >= 20 {
                                 break;
                             }
                         }
-                        let p = if lines.is_empty() { "（无消息）".to_string() } else { lines.join("\n") };
+                        let p = if lines.is_empty() {
+                            "（无消息）".to_string()
+                        } else {
+                            lines.join("\n")
+                        };
                         self.ok(cmd, json!({"preview": p}));
                     }
                     Err(e) => self.reply(cmd, false, Some(json!({"error": e})), None),
                 }
             }
-            "session_resolve" => match resolve_session_id(crate::jsstr::trim(&arg(cmd, "session"))) {
+            "session_resolve" => match resolve_session_id(crate::jsstr::trim(&arg(cmd, "session")))
+            {
                 Ok(id) => self.ok(cmd, json!({"id": id})),
                 Err(e) => self.fail(cmd, e),
             },
@@ -60,7 +101,9 @@ impl Serve {
                     if id == self.st().id {
                         self.st().rename(&name).map_err(|e| e.to_string())
                     } else {
-                        SessionStore::open(&sessions_dir(), &id).and_then(|mut s| s.rename(&name)).map_err(|e| e.to_string())
+                        SessionStore::open(&sessions_dir(), &id)
+                            .and_then(|mut s| s.rename(&name))
+                            .map_err(|e| e.to_string())
                     }
                 });
                 match r {
@@ -70,20 +113,46 @@ impl Serve {
             }
             "session_alias" => {
                 let alias = crate::jsstr::trim(&arg(cmd, "alias")).to_string();
-                let target = if cmd["session"].is_null() { Ok(self.st().id.clone()) } else { resolve_session_id(&arg(cmd, "session")) };
+                let target = if cmd["session"].is_null() {
+                    Ok(self.st().id.clone())
+                } else {
+                    resolve_session_id(&arg(cmd, "session"))
+                };
                 let r = target.and_then(|id| {
                     if alias.chars().count() > 32 || alias.chars().any(|c| c.is_whitespace()) {
-                        return Err(format!("alias: at most 32 characters, no whitespace (got \"{alias}\")"));
+                        return Err(format!(
+                            "alias: at most 32 characters, no whitespace (got \"{alias}\")"
+                        ));
                     }
                     // one alias names one session: a taken alias is refused, whoever holds it
                     if !alias.is_empty() {
-                        let taken: Vec<String> = SessionStore::list(&sessions_dir(), true).iter().filter(|s| s["id"].as_str() != Some(id.as_str()) && s["alias"].as_str().map(|a| a.eq_ignore_ascii_case(&alias)).unwrap_or(false)).filter_map(|s| s["id"].as_str().map(crate::session::short_id)).collect();
+                        let taken: Vec<String> = SessionStore::list(&sessions_dir(), true)
+                            .iter()
+                            .filter(|s| {
+                                s["id"].as_str() != Some(id.as_str())
+                                    && s["alias"]
+                                        .as_str()
+                                        .map(|a| a.eq_ignore_ascii_case(&alias))
+                                        .unwrap_or(false)
+                            })
+                            .filter_map(|s| s["id"].as_str().map(crate::session::short_id))
+                            .collect();
                         if let Some(t) = taken.first() {
                             return Err(format!("alias \"{alias}\" already names session {t}"));
                         }
                     }
-                    let write = |st: &mut SessionStore| st.set_alias((!alias.is_empty()).then_some(alias.as_str()));
-                    if id == self.st().id { write(&mut self.st()) } else { write(&mut SessionStore::open(&sessions_dir(), &id).map_err(|e| e.to_string())?) }.map_err(|e| e.to_string())?;
+                    let write = |st: &mut SessionStore| {
+                        st.set_alias((!alias.is_empty()).then_some(alias.as_str()))
+                    };
+                    if id == self.st().id {
+                        write(&mut self.st())
+                    } else {
+                        write(
+                            &mut SessionStore::open(&sessions_dir(), &id)
+                                .map_err(|e| e.to_string())?,
+                        )
+                    }
+                    .map_err(|e| e.to_string())?;
                     Ok(id)
                 });
                 match r {
@@ -107,16 +176,26 @@ impl Serve {
             "export" => self.export(cmd),
             "transcript" => self.transcript(cmd),
             "tree" => {
-                let nodes: Vec<Value> = SessionStore::list(&sessions_dir(), false).iter().filter_map(|s| SessionStore::open(&sessions_dir(), s["id"].as_str()?).ok()).map(|st| {
-                    let m = st.meta().unwrap_or(Value::Null);
-                    let mut o = serde_json::Map::new();
-                    for (k, src) in [("sessionId", "id"), ("name", "name"), ("createdAt", "createdAt"), ("forkOf", "forkOf"), ("cwd", "cwd")] {
-                        if let Some(v) = m.get(src).filter(|v| !v.is_null()) {
-                            o.insert(k.into(), v.clone());
+                let nodes: Vec<Value> = SessionStore::list(&sessions_dir(), false)
+                    .iter()
+                    .filter_map(|s| SessionStore::open(&sessions_dir(), s["id"].as_str()?).ok())
+                    .map(|st| {
+                        let m = st.meta().unwrap_or(Value::Null);
+                        let mut o = serde_json::Map::new();
+                        for (k, src) in [
+                            ("sessionId", "id"),
+                            ("name", "name"),
+                            ("createdAt", "createdAt"),
+                            ("forkOf", "forkOf"),
+                            ("cwd", "cwd"),
+                        ] {
+                            if let Some(v) = m.get(src).filter(|v| !v.is_null()) {
+                                o.insert(k.into(), v.clone());
+                            }
                         }
-                    }
-                    Value::Object(o)
-                }).collect();
+                        Value::Object(o)
+                    })
+                    .collect();
                 self.ok(cmd, json!({"nodes": nodes}));
             }
             "handoff_list" => self.handoff_list(cmd),
@@ -141,9 +220,30 @@ impl Serve {
     fn handoff_list(&self, cmd: &Value) {
         let purged = crate::collab::purge_expired_handoffs(now_ms());
         if !purged.is_empty() {
-            let items = |sep: &str| purged.iter().map(|h| format!("{} ⇢ {}", h["queueId"].as_str().unwrap_or(""), short_id(h["target"].as_str().unwrap_or("")))).collect::<Vec<_>>().join(sep);
+            let items = |sep: &str| {
+                purged
+                    .iter()
+                    .map(|h| {
+                        format!(
+                            "{} ⇢ {}",
+                            h["queueId"].as_str().unwrap_or(""),
+                            short_id(h["target"].as_str().unwrap_or(""))
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(sep)
+            };
             let n = purged.len();
-            self.notice(self.ui(&format!("⌛ 已删除 {n} 条过期摘要/记录（超过 7 天未并入）：{}", items("，")), &format!("⌛ Removed {n} expired brief(s)/transcript(s) (unmerged for over 7 days): {}", items(", "))));
+            self.notice(self.ui(
+                &format!(
+                    "⌛ 已删除 {n} 条过期摘要/记录（超过 7 天未并入）：{}",
+                    items("，")
+                ),
+                &format!(
+                    "⌛ Removed {n} expired brief(s)/transcript(s) (unmerged for over 7 days): {}",
+                    items(", ")
+                ),
+            ));
         }
         let hs: Vec<Value> = crate::collab::list_handoffs(now_ms()).iter().map(|h| json!({
             "queueId": h["queueId"], "from": h["from"], "target": h["target"], "queuedAt": h["queuedAt"], "expired": h["expired"],
@@ -163,7 +263,12 @@ impl Serve {
             if hits.len() >= 200 {
                 break;
             }
-            let Some(st) = summ["id"].as_str().and_then(|id| SessionStore::open(&sessions_dir(), id).ok()) else { continue };
+            let Some(st) = summ["id"]
+                .as_str()
+                .and_then(|id| SessionStore::open(&sessions_dir(), id).ok())
+            else {
+                continue;
+            };
             let vis = st.visible_indices();
             let mut per = 0;
             for (index, entry) in st.entries().iter().enumerate() {
@@ -179,7 +284,9 @@ impl Serve {
                         Some("tool_call") => input_json(&b["input"]),
                         _ => String::new(),
                     };
-                    let Some(at) = js_index_of(&js_lower(&text), &needle) else { continue };
+                    let Some(at) = js_index_of(&js_lower(&text), &needle) else {
+                        continue;
+                    };
                     let from = at.saturating_sub(40);
                     hits.push(json!({"sessionId": summ["id"], "entryIndex": index, "ts": entry["ts"], "firstLine": first_line(&text, 80), "snippet": crate::jsstr::slice16(&text, from, from + 120), "orphaned": !vis.contains(&index)}));
                     per += 1;
@@ -198,7 +305,11 @@ fn js_index_of(hay: &str, needle: &str) -> Option<usize> {
 
 impl Serve {
     fn export(&self, cmd: &Value) {
-        let format = if cmd["format"] == "html" { "html" } else { "md" };
+        let format = if cmd["format"] == "html" {
+            "html"
+        } else {
+            "md"
+        };
         let mut parts: Vec<String> = Vec::new();
         let mut in_orphan = false;
         let st = self.st();
@@ -209,15 +320,29 @@ impl Serve {
             }
             let orph = !vis.contains(&i);
             if orph != in_orphan {
-                parts.push(if orph { "\n---\n**⟲ 以下为已回滚的未来（/redo 可找回）**\n".into() } else { "\n---\n**⟲ 回到当前时间线**\n".into() });
+                parts.push(if orph {
+                    "\n---\n**⟲ 以下为已回滚的未来（/redo 可找回）**\n".into()
+                } else {
+                    "\n---\n**⟲ 回到当前时间线**\n".into()
+                });
                 in_orphan = orph;
             }
             let role = e["message"]["role"].as_str().unwrap_or("");
             for b in e["message"]["content"].as_array().unwrap_or(&vec![]) {
                 match b["type"].as_str() {
-                    Some("text") => parts.push(format!("**{role}**: {}\n", b["text"].as_str().unwrap_or(""))),
-                    Some("tool_call") => parts.push(format!("*tool {}* `{}`\n", b["name"].as_str().unwrap_or(""), crate::jsstr::take16(&input_json(&b["input"]), 200))),
-                    Some("tool_result") => parts.push(format!("*result* {}\n", crate::jsstr::take16(&result_body(b, "\n"), 500))),
+                    Some("text") => parts.push(format!(
+                        "**{role}**: {}\n",
+                        b["text"].as_str().unwrap_or("")
+                    )),
+                    Some("tool_call") => parts.push(format!(
+                        "*tool {}* `{}`\n",
+                        b["name"].as_str().unwrap_or(""),
+                        crate::jsstr::take16(&input_json(&b["input"]), 200)
+                    )),
+                    Some("tool_result") => parts.push(format!(
+                        "*result* {}\n",
+                        crate::jsstr::take16(&result_body(b, "\n"), 500)
+                    )),
                     _ => {}
                 }
             }
@@ -234,8 +359,14 @@ impl Serve {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("tango-export-{}.{format}", &id[..8.min(id.len())]));
         match std::fs::write(&path, out) {
-            Ok(()) => self.ok(cmd, json!({"path": path.to_string_lossy(), "format": format})),
-            Err(e) => self.fail(cmd, crate::tools::node_err(&e, "open", &path.to_string_lossy())),
+            Ok(()) => self.ok(
+                cmd,
+                json!({"path": path.to_string_lossy(), "format": format}),
+            ),
+            Err(e) => self.fail(
+                cmd,
+                crate::tools::node_err(&e, "open", &path.to_string_lossy()),
+            ),
         }
     }
 
@@ -251,9 +382,19 @@ impl Serve {
             let role = e["message"]["role"].as_str().unwrap_or("");
             for b in e["message"]["content"].as_array().unwrap_or(&vec![]) {
                 match b["type"].as_str() {
-                    Some("text") => lines.push(format!("{tag} {role}: {}", b["text"].as_str().unwrap_or(""))),
-                    Some("tool_call") => lines.push(format!("{tag} tool {}: {}", b["name"].as_str().unwrap_or(""), crate::jsstr::take16(&input_json(&b["input"]), 200))),
-                    Some("tool_result") => lines.push(format!("{tag} result: {}", crate::jsstr::take16(&result_body(b, " "), 400))),
+                    Some("text") => lines.push(format!(
+                        "{tag} {role}: {}",
+                        b["text"].as_str().unwrap_or("")
+                    )),
+                    Some("tool_call") => lines.push(format!(
+                        "{tag} tool {}: {}",
+                        b["name"].as_str().unwrap_or(""),
+                        crate::jsstr::take16(&input_json(&b["input"]), 200)
+                    )),
+                    Some("tool_result") => lines.push(format!(
+                        "{tag} result: {}",
+                        crate::jsstr::take16(&result_body(b, " "), 400)
+                    )),
                     _ => {}
                 }
             }
@@ -269,7 +410,9 @@ fn fixed4(x: f64) -> String {
 }
 
 fn esc(t: &str) -> String {
-    t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    t.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 impl Serve {
@@ -278,18 +421,34 @@ impl Serve {
         let mut by_session: Vec<(String, String, f64, u64)> = Vec::new();
         let mut total = 0.0;
         let cur = self.model();
-        for summ in SessionStore::list(&sessions_dir(), false).into_iter().take(500) {
-            let Some(st) = summ["id"].as_str().and_then(|id| SessionStore::open(&sessions_dir(), id).ok()) else { continue };
+        for summ in SessionStore::list(&sessions_dir(), false)
+            .into_iter()
+            .take(500)
+        {
+            let Some(st) = summ["id"]
+                .as_str()
+                .and_then(|id| SessionStore::open(&sessions_dir(), id).ok())
+            else {
+                continue;
+            };
             let mut sc = 0.0;
             for m in st.all_messages() {
                 if m["role"] != "assistant" || !m["usage"].is_object() {
                     continue;
                 }
-                let spec = self.priced.iter().find(|p| p["id"] == m["model"]).cloned().unwrap_or_else(|| cur.clone());
+                let spec = self
+                    .priced
+                    .iter()
+                    .find(|p| p["id"] == m["model"])
+                    .cloned()
+                    .unwrap_or_else(|| cur.clone());
                 let c = crate::cost::cost_usd(&spec, &m["usage"]);
                 sc += c;
                 total += c;
-                let key = m["model"].as_str().map(String::from).unwrap_or_else(|| spec["id"].as_str().unwrap_or("").to_string());
+                let key = m["model"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| spec["id"].as_str().unwrap_or("").to_string());
                 let pos = by_model.iter().position(|r| r.0 == key).unwrap_or_else(|| {
                     by_model.push((key.clone(), 0, 0, 0, 0.0));
                     by_model.len() - 1
@@ -300,7 +459,12 @@ impl Serve {
                 r.3 += m["usage"]["output"].as_u64().unwrap_or(0);
                 r.4 += c;
             }
-            by_session.push((summ["id"].as_str().unwrap_or("").into(), summ["name"].as_str().unwrap_or("").into(), sc, summ["messages"].as_u64().unwrap_or(0)));
+            by_session.push((
+                summ["id"].as_str().unwrap_or("").into(),
+                summ["name"].as_str().unwrap_or("").into(),
+                sc,
+                summ["messages"].as_u64().unwrap_or(0),
+            ));
         }
         by_model.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
         by_session.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
@@ -323,7 +487,10 @@ impl Serve {
             rows("按会话", "<tr><th>会话</th><th>名称</th><th class=num>消息</th><th class=num>花费</th><th></th></tr>".to_string() + &sessions));
         let dir = crate::paths::tango_dir().join("exports");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join(format!("tango-insights-{}.html", &crate::session::iso_of(std::time::SystemTime::now())[..10]));
+        let path = dir.join(format!(
+            "tango-insights-{}.html",
+            &crate::session::iso_of(std::time::SystemTime::now())[..10]
+        ));
         let _ = std::fs::write(&path, html);
         self.ok(cmd, json!({"path": path.to_string_lossy()}));
     }
@@ -332,12 +499,40 @@ impl Serve {
 impl Serve {
     /// /version: what is running. The install root holds bin/ (…/target/<profile>/x → repo).
     pub(super) fn version(&self, cmd: &Value) {
-        let exe = std::env::current_exe().ok().and_then(|p| std::fs::canonicalize(p).ok());
-        let root = exe.as_ref().and_then(|p| p.ancestors().find(|a| a.join("package.json").exists() || a.join(".git").exists()).map(|a| a.to_path_buf())).or_else(|| exe.as_ref().and_then(|p| p.parent().map(|x| x.to_path_buf()))).unwrap_or_default();
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+        let root = exe
+            .as_ref()
+            .and_then(|p| {
+                p.ancestors()
+                    .find(|a| a.join("package.json").exists() || a.join(".git").exists())
+                    .map(|a| a.to_path_buf())
+            })
+            .or_else(|| {
+                exe.as_ref()
+                    .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            })
+            .unwrap_or_default();
         let r = root.to_string_lossy().into_owned();
-        let git = |a: &[&str]| std::process::Command::new("git").arg("-C").arg(&r).args(a).output().ok().filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        let commit = if root.join(".git").exists() { git(&["log", "-1", "--format=%h %cs"]) } else { String::new() };
-        let dirty = !commit.is_empty() && !git(&["status", "--porcelain", "--untracked-files=no"]).is_empty();
+        let git = |a: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&r)
+                .args(a)
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+        let commit = if root.join(".git").exists() {
+            git(&["log", "-1", "--format=%h %cs"])
+        } else {
+            String::new()
+        };
+        let dirty = !commit.is_empty()
+            && !git(&["status", "--porcelain", "--untracked-files=no"]).is_empty();
         self.ok(cmd, json!({
             "version": VERSION, "protocol": PROTOCOL, "commit": if commit.is_empty() { Value::Null } else { json!(commit) }, "dirty": dirty,
             "node": "none (rust)", "platform": format!("{}-{}", crate::jsstr::node_platform(), match std::env::consts::ARCH { "aarch64" => "arm64", "x86_64" => "x64", "x86" => "ia32", a => a }), "root": r, "model": self.model()["id"],

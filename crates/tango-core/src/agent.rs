@@ -17,10 +17,20 @@ pub fn message_tokens(m: &Value) -> u64 {
     for b in m["content"].as_array().unwrap_or(&Vec::new()) {
         match b["type"].as_str().unwrap_or("") {
             "text" | "thinking" => chars += len16(b["text"].as_str().unwrap_or("")),
-            "tool_call" => chars += len16(&if b["input"].is_null() { "{}".to_string() } else { serde_json::to_string(&b["input"]).unwrap_or_default() }) + len16(b["name"].as_str().unwrap_or("")),
+            "tool_call" => {
+                chars += len16(&if b["input"].is_null() {
+                    "{}".to_string()
+                } else {
+                    serde_json::to_string(&b["input"]).unwrap_or_default()
+                }) + len16(b["name"].as_str().unwrap_or(""))
+            }
             "tool_result" => {
                 for c in b["content"].as_array().unwrap_or(&Vec::new()) {
-                    chars += if c["type"] == "text" { len16(c["text"].as_str().unwrap_or("")) } else { 4000 };
+                    chars += if c["type"] == "text" {
+                        len16(c["text"].as_str().unwrap_or(""))
+                    } else {
+                        4000
+                    };
                 }
             }
             "image" => chars += 4000,
@@ -31,11 +41,28 @@ pub fn message_tokens(m: &Value) -> u64 {
 }
 
 fn text_of(m: &Value) -> String {
-    m["content"].as_array().map(|a| a.iter().map(|b| if b["type"] == "text" { b["text"].as_str().unwrap_or("") } else { "" }).collect()).unwrap_or_default()
+    m["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|b| {
+                    if b["type"] == "text" {
+                        b["text"].as_str().unwrap_or("")
+                    } else {
+                        ""
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn is_turn_start(m: &Value) -> bool {
-    m["role"] == "user" && !m["content"].as_array().map(|a| a.iter().any(|b| b["type"] == "tool_result")).unwrap_or(false)
+    m["role"] == "user"
+        && !m["content"]
+            .as_array()
+            .map(|a| a.iter().any(|b| b["type"] == "tool_result"))
+            .unwrap_or(false)
 }
 
 pub fn kept_tail(messages: &[Value], budget: u64) -> usize {
@@ -95,7 +122,9 @@ impl ModelError {
     pub fn message(&self) -> String {
         match self {
             ModelError::Aborted => "aborted".into(),
-            ModelError::Blocked { spec_id, detail } => format!("{spec_id}: content policy refusal ({detail})"),
+            ModelError::Blocked { spec_id, detail } => {
+                format!("{spec_id}: content policy refusal ({detail})")
+            }
             ModelError::Other(m) => m.clone(),
         }
     }
@@ -103,13 +132,27 @@ impl ModelError {
 
 pub trait ModelStream: Send {
     /// One request: stream events go to `on_event` (not `done`); returns the final message.
-    fn stream(&mut self, spec: &Value, req: &Value, abort: &Arc<AtomicBool>, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn FnMut(Value)) -> Result<Value, ModelError>;
+    fn stream(
+        &mut self,
+        spec: &Value,
+        req: &Value,
+        abort: &Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(&Value),
+        on_retry: &mut dyn FnMut(Value),
+    ) -> Result<Value, ModelError>;
 }
 pub trait ToolExec: Send {
     fn has(&self, name: &str) -> bool;
     fn schemas(&self) -> Vec<Value>;
     fn writes(&self, name: &str, input: &Value) -> bool;
-    fn execute(&mut self, name: &str, input: &Value, cwd: &str, session_id: &str, abort: &Arc<AtomicBool>) -> Result<Value, String>;
+    fn execute(
+        &mut self,
+        name: &str,
+        input: &Value,
+        cwd: &str,
+        session_id: &str,
+        abort: &Arc<AtomicBool>,
+    ) -> Result<Value, String>;
 }
 /// The event bus: returns a veto ({block, reason}) when a listener blocks the event. Listeners
 /// may rewrite `payload` in place (after_tool: hooks append to the result).
@@ -131,7 +174,10 @@ impl ContextSource for LiveContext {
         crate::context::build_context(cwd, None).system_prompt
     }
     fn agents_files(&self, cwd: &str) -> Vec<String> {
-        crate::context::find_agents_files(cwd).iter().map(|p| p.to_string_lossy().into_owned()).collect()
+        crate::context::find_agents_files(cwd)
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
     }
     fn redact(&self, content: Value) -> Value {
         let secrets = crate::redact::known_secrets();
@@ -139,15 +185,19 @@ impl ContextSource for LiveContext {
             return content;
         }
         match content {
-            Value::Array(a) => Value::Array(a.into_iter().map(|mut b| {
-                if b["type"] == "text" {
-                    let t = b["text"].as_str().unwrap_or("").to_string();
-                    if secrets.iter().any(|s| t.contains(&s.value)) {
-                        b["text"] = json!(crate::redact::redact_text(&t, &secrets));
-                    }
-                }
-                b
-            }).collect()),
+            Value::Array(a) => Value::Array(
+                a.into_iter()
+                    .map(|mut b| {
+                        if b["type"] == "text" {
+                            let t = b["text"].as_str().unwrap_or("").to_string();
+                            if secrets.iter().any(|s| t.contains(&s.value)) {
+                                b["text"] = json!(crate::redact::redact_text(&t, &secrets));
+                            }
+                        }
+                        b
+                    })
+                    .collect(),
+            ),
             other => other,
         }
     }
@@ -202,12 +252,36 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
-    pub fn new(store: Shared<SessionStore>, model_stream: M, tools: T, events: E, ctx: C, model: Value, cwd: &str) -> Self {
+    pub fn new(
+        store: Shared<SessionStore>,
+        model_stream: M,
+        tools: T,
+        events: E,
+        ctx: C,
+        model: Value,
+        cwd: &str,
+    ) -> Self {
         Agent {
-            store, model_stream, tools, events, ctx,
-            live: Arc::new(Mutex::new(Live { model, cwd: cwd.to_string(), effort: None, system_suffix: None, compact_at: 0.75, total_cost_usd: 0.0 })),
-            max_turns: 64, retries: None, inbox: Arc::new(Mutex::new(Inbox::default())), abort: Arc::new(AtomicBool::new(false)),
-            instructions_key: None, prompted: false, ended: false,
+            store,
+            model_stream,
+            tools,
+            events,
+            ctx,
+            live: Arc::new(Mutex::new(Live {
+                model,
+                cwd: cwd.to_string(),
+                effort: None,
+                system_suffix: None,
+                compact_at: 0.75,
+                total_cost_usd: 0.0,
+            })),
+            max_turns: 64,
+            retries: None,
+            inbox: Arc::new(Mutex::new(Inbox::default())),
+            abort: Arc::new(AtomicBool::new(false)),
+            instructions_key: None,
+            prompted: false,
+            ended: false,
         }
     }
 
@@ -246,7 +320,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             "supplement"
         } else {
             drop(ib);
-            let _ = self.st().append_message(json!({"role":"user","content":[{"type":"text","text":text}]}), None);
+            let _ = self.st().append_message(
+                json!({"role":"user","content":[{"type":"text","text":text}]}),
+                None,
+            );
             "stored"
         }
     }
@@ -276,7 +353,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         loop {
             let (ctx, sups) = {
                 let mut ib = self.inbox.lock().unwrap();
-                (std::mem::take(&mut ib.hook_context), std::mem::take(&mut ib.supplements))
+                (
+                    std::mem::take(&mut ib.hook_context),
+                    std::mem::take(&mut ib.supplements),
+                )
             };
             if ctx.is_empty() && sups.is_empty() {
                 return;
@@ -328,7 +408,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 pub fn supplement(inbox: &Shared<Inbox>, text: &str, images: Vec<Value>) {
     let t = crate::jsstr::trim(text);
     if !t.is_empty() || !images.is_empty() {
-        inbox.lock().unwrap().supplements.push((t.to_string(), images, false));
+        inbox
+            .lock()
+            .unwrap()
+            .supplements
+            .push((t.to_string(), images, false));
     }
 }
 pub fn add_context(inbox: &Shared<Inbox>, text: &str) {
@@ -345,12 +429,28 @@ pub fn request_stop(inbox: &Shared<Inbox>, reason: &str) {
 }
 
 fn text_blocks(m: &Value) -> String {
-    m["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect()).unwrap_or_default()
+    m["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
-    pub(crate) fn stream_model(&mut self, req: &Value, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
-        let retries = self.model().get("retries").and_then(Value::as_f64).or(self.retries);
+    pub(crate) fn stream_model(
+        &mut self,
+        req: &Value,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        let retries = self
+            .model()
+            .get("retries")
+            .and_then(Value::as_f64)
+            .or(self.retries);
         let mut req = req.clone();
         if let Some(r) = retries {
             req["retries"] = json!(r);
@@ -365,7 +465,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 events.emit("retry", &mut p);
                 retry_events.push(info);
             };
-            self.model_stream.stream(&model, &req, &abort, on_event, &mut on_retry)
+            self.model_stream
+                .stream(&model, &req, &abort, on_event, &mut on_retry)
         };
         r
     }
@@ -383,7 +484,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     fn request(&self) -> Value {
         let (cwd, suffix, effort, model) = {
             let l = self.lv();
-            (l.cwd.clone(), l.system_suffix.clone(), l.effort.clone(), l.model.clone())
+            (
+                l.cwd.clone(),
+                l.system_suffix.clone(),
+                l.effort.clone(),
+                l.model.clone(),
+            )
         };
         let system = self.ctx.system_prompt(&cwd) + suffix.as_deref().unwrap_or("");
         let mut req = json!({
@@ -411,7 +517,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         msg
     }
 
-    fn content_filtered(&mut self, prompt_at: usize, message: &Value, on_event: &mut dyn FnMut(&Value)) -> Value {
+    fn content_filtered(
+        &mut self,
+        prompt_at: usize,
+        message: &Value,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Value {
         let text = format!(
             "⚠️ {} 的内容审查拦截了这条提问，没有作答。原文已移出后续上下文（会话文件仍保留，/find 可找回）；改写后重发，或 /model 换一个模型。",
             self.model()["id"].as_str().unwrap_or("")
@@ -443,18 +554,26 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 Value::String(s) => crate::jsstr::take16(s, 300),
                 other => serde_json::to_string(other).unwrap_or_default(),
             };
-            return fail(format!("invalid arguments for {name}: expected a JSON object, got {raw}"));
+            return fail(format!(
+                "invalid arguments for {name}: expected a JSON object, got {raw}"
+            ));
         }
         let (veto, _) = self.emit("before_tool", json!({"call": call}));
         if let Some(v) = veto.filter(|v| v["block"] == json!(true)) {
             let result = json!({"content":[{"type":"text","text":format!("blocked: {}", v["reason"].as_str().unwrap_or(""))}],"isError":true});
-            self.emit("after_tool", json!({"call": call, "result": result, "ms": 0}));
+            self.emit(
+                "after_tool",
+                json!({"call": call, "result": result, "ms": 0}),
+            );
             return json!({"type":"tool_result","toolCallId":id,"content":result["content"],"isError":true});
         }
         let t0 = std::time::Instant::now();
         let sid = self.st().id.clone();
         let abort = self.abort.clone();
-        let mut result = match self.tools.execute(&name, &call["input"], &self.cwd(), &sid, &abort) {
+        let mut result = match self
+            .tools
+            .execute(&name, &call["input"], &self.cwd(), &sid, &abort)
+        {
             Ok(r) => r,
             Err(e) => {
                 if self.aborted() {
@@ -465,7 +584,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         };
         result["content"] = self.ctx.redact(result["content"].take());
         let ms = t0.elapsed().as_millis() as u64;
-        let (_, payload) = self.emit("after_tool", json!({"call": call, "result": result, "ms": ms}));
+        let (_, payload) = self.emit(
+            "after_tool",
+            json!({"call": call, "result": result, "ms": ms}),
+        );
         let mut result = payload["result"].clone();
         result["content"] = self.ctx.redact(result["content"].take());
         let mut out = json!({"type":"tool_result","toolCallId":id,"content":result["content"]});
@@ -478,7 +600,13 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
     /// Append a user message and loop (model → tools → model) until the model stops.
-    pub fn prompt(&mut self, text: &str, images: Vec<Value>, display: Option<&str>, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
+    pub fn prompt(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        display: Option<&str>,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
         let cwd = self.cwd();
         if !std::path::Path::new(&cwd).exists() {
             return Err(ModelError::Other(cwd_missing_message(&cwd)));
@@ -486,13 +614,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.prompted = true;
         let (veto, _) = self.emit("before_prompt", json!({"text": text}));
         if let Some(v) = veto.filter(|v| v["block"] == json!(true)) {
-            return Err(ModelError::Other(format!("prompt blocked by hook: {}", v["reason"].as_str().unwrap_or(""))));
+            return Err(ModelError::Other(format!(
+                "prompt blocked by hook: {}",
+                v["reason"].as_str().unwrap_or("")
+            )));
         }
         let mut content = vec![json!({"type":"text","text":text})];
         content.extend(images);
         let prompt_at = {
             let mut st = self.st();
-            st.append_message(json!({"role":"user","content":content}), display).map_err(|e| ModelError::Other(e.to_string()))?;
+            st.append_message(json!({"role":"user","content":content}), display)
+                .map_err(|e| ModelError::Other(e.to_string()))?;
             st.entry_count() - 1
         };
         self.emit("prompt_start", json!({"text": text}));
@@ -525,7 +657,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         result
     }
 
-    fn prompt_loop(&mut self, prompt_at: usize, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
+    fn prompt_loop(
+        &mut self,
+        prompt_at: usize,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
         for _turn in 0..self.max_turns {
             self.announce_instructions();
@@ -538,16 +674,37 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let model = self.model();
             self.emit("before_request", json!({"req": req, "model": model}));
             let message = self.stream_model(&req, on_event)?;
-            self.st().append_message(message.clone(), None).map_err(|e| ModelError::Other(e.to_string()))?;
-            let message = if message["stopReason"] == "content_filter" { self.content_filtered(prompt_at, &message, on_event) } else { message };
+            self.st()
+                .append_message(message.clone(), None)
+                .map_err(|e| ModelError::Other(e.to_string()))?;
+            let message = if message["stopReason"] == "content_filter" {
+                self.content_filtered(prompt_at, &message, on_event)
+            } else {
+                message
+            };
             self.emit("message", json!({"message": message.clone()}));
-            let usage = if message["usage"].is_object() { message["usage"].clone() } else { json!({"input":0,"output":0}) };
+            let usage = if message["usage"].is_object() {
+                message["usage"].clone()
+            } else {
+                json!({"input":0,"output":0})
+            };
             let cost = cost_usd(&self.model(), &usage);
             self.add_cost(cost);
             self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
-            let calls: Vec<Value> = message["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "tool_call").cloned().collect()).unwrap_or_default();
+            let calls: Vec<Value> = message["content"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter(|b| b["type"] == "tool_call")
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
             if calls.is_empty() {
-                let (keep, _) = self.emit("before_stop", json!({"message": message, "continued": continued > 0}));
+                let (keep, _) = self.emit(
+                    "before_stop",
+                    json!({"message": message, "continued": continued > 0}),
+                );
                 let keep = keep.filter(|v| v["block"] == json!(true));
                 if keep.is_none() || continued >= MAX_STOP_CONTINUES || self.aborted() {
                     return Ok(message);
@@ -561,7 +718,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             for call in &calls {
                 results.push(self.run_tool(call));
             }
-            let _ = self.st().append_message(json!({"role":"user","content":results}), None);
+            let _ = self
+                .st()
+                .append_message(json!({"role":"user","content":results}), None);
             if self.aborted() {
                 return Ok(json!({"role":"assistant","content":[],"stopReason":"aborted"}));
             }
@@ -573,7 +732,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     /// A side question with the current context, without tools or session writes.
-    pub fn ask(&mut self, text: &str, on_event: &mut dyn FnMut(&Value)) -> Result<Value, ModelError> {
+    pub fn ask(
+        &mut self,
+        text: &str,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
         self.abort.store(false, Ordering::Relaxed);
         let mut messages = self.st().messages();
         messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
@@ -583,7 +746,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
         match self.stream_model(&req, on_event) {
             Ok(message) => {
-                let usage = if message["usage"].is_object() { message["usage"].clone() } else { json!({"input":0,"output":0}) };
+                let usage = if message["usage"].is_object() {
+                    message["usage"].clone()
+                } else {
+                    json!({"input":0,"output":0})
+                };
                 let cost = cost_usd(&self.model(), &usage);
                 self.add_cost(cost);
                 self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
@@ -608,26 +775,64 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 match b["type"].as_str().unwrap_or("") {
                     "text" => lines.push(format!("{role}: {}", b["text"].as_str().unwrap_or(""))),
                     "tool_call" => {
-                        let input = if b["input"].is_null() { "{}".to_string() } else { serde_json::to_string(&b["input"]).unwrap_or_default() };
-                        lines.push(format!("assistant called {}: {}", b["name"].as_str().unwrap_or(""), crate::jsstr::take16(&input, 400)));
+                        let input = if b["input"].is_null() {
+                            "{}".to_string()
+                        } else {
+                            serde_json::to_string(&b["input"]).unwrap_or_default()
+                        };
+                        lines.push(format!(
+                            "assistant called {}: {}",
+                            b["name"].as_str().unwrap_or(""),
+                            crate::jsstr::take16(&input, 400)
+                        ));
                     }
                     "tool_result" => {
-                        let body: Vec<&str> = b["content"].as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("") } else { "[image]" }).collect()).unwrap_or_default();
+                        let body: Vec<&str> = b["content"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .map(|c| {
+                                        if c["type"] == "text" {
+                                            c["text"].as_str().unwrap_or("")
+                                        } else {
+                                            "[image]"
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         let body = crate::jsstr::take16(&body.join("\n"), tool_chars);
-                        lines.push(format!("tool result{}: {body}", if b["isError"] == json!(true) { " (error)" } else { "" }));
+                        lines.push(format!(
+                            "tool result{}: {body}",
+                            if b["isError"] == json!(true) {
+                                " (error)"
+                            } else {
+                                ""
+                            }
+                        ));
                     }
                     _ => {}
                 }
             }
         }
-        let cap = (self.model()["contextWindow"].as_f64().unwrap_or(128_000.0) * 0.6 * 3.5).round() as usize;
+        let cap = (self.model()["contextWindow"].as_f64().unwrap_or(128_000.0) * 0.6 * 3.5).round()
+            as usize;
         let all = lines.join("\n");
         let n = crate::jsstr::len16(&all);
         let keep = cap.max(60_000);
-        if n > keep { crate::jsstr::slice16(&all, n - keep, n) } else { all }
+        if n > keep {
+            crate::jsstr::slice16(&all, n - keep, n)
+        } else {
+            all
+        }
     }
 
-    fn summarize(&mut self, system: &str, text: String, max_tokens: u64) -> Result<String, ModelError> {
+    fn summarize(
+        &mut self,
+        system: &str,
+        text: String,
+        max_tokens: u64,
+    ) -> Result<String, ModelError> {
         let req = json!({"system": system, "messages": [{"role":"user","content":[{"type":"text","text":text}]}], "tools": [], "maxTokens": max_tokens});
         let m = self.stream_model(&req, &mut |_| {})?;
         Ok(text_blocks(&m))
@@ -643,8 +848,13 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if veto.map(|v| v["block"] == json!(true)).unwrap_or(false) {
             return Ok(false);
         }
-        let has_prev = messages[0]["role"] == "user" && text_of(&messages[0]).starts_with(SUMMARY_OPEN);
-        let body: Vec<Value> = if has_prev { messages[1..].to_vec() } else { messages.clone() };
+        let has_prev =
+            messages[0]["role"] == "user" && text_of(&messages[0]).starts_with(SUMMARY_OPEN);
+        let body: Vec<Value> = if has_prev {
+            messages[1..].to_vec()
+        } else {
+            messages.clone()
+        };
         let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
         let budget = COMPACT_KEEP_TOKENS.min((window * 0.25).round() as u64);
         let mut keep = kept_tail(&body, budget);
@@ -666,19 +876,27 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 keep = 0;
             }
         }
-        let prev = if has_prev { self.st().last_summary() } else { None };
+        let prev = if has_prev {
+            self.st().last_summary()
+        } else {
+            None
+        };
         let transcript = self.transcript(&older, COMPACT_TOOL_CHARS);
         let text = match prev {
             Some(p) => format!("<previous summary>\n{p}\n</previous summary>\n\n{transcript}\n\nAbove is the summary from the previous compaction, followed by the conversation since then. Write an updated summary: keep everything from the previous one that still matters, fold in the new messages, drop what is obsolete. {COMPACT_FORMAT}"),
             None => format!("{transcript}\n\nSummarize the conversation above. {COMPACT_FORMAT}"),
         };
-        let summary = self.summarize("You summarize conversations for other models.", text, 4000)?;
+        let summary =
+            self.summarize("You summarize conversations for other models.", text, 4000)?;
         let summary = crate::jsstr::trim(&summary).to_string();
         if summary.is_empty() {
             return Ok(false);
         }
         let _ = self.st().compact(&summary, keep);
-        self.emit("after_compact", json!({"trigger": trigger, "summary": summary}));
+        self.emit(
+            "after_compact",
+            json!({"trigger": trigger, "summary": summary}),
+        );
         Ok(true)
     }
 
@@ -694,13 +912,28 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     /// Tool-free brief of `messages` for another session ('' when there is nothing to hand over).
-    pub fn handoff_brief(&mut self, messages: &[Value], note: Option<&str>) -> Result<String, ModelError> {
+    pub fn handoff_brief(
+        &mut self,
+        messages: &[Value],
+        note: Option<&str>,
+    ) -> Result<String, ModelError> {
         if messages.is_empty() {
             return Ok(String::new());
         }
-        let steer = note.map(crate::jsstr::trim).filter(|n| !n.is_empty()).map(|n| format!("\n\nThe user's note for the next session: {n}")).unwrap_or_default();
-        let text = format!("{}\n\n{HANDOFF_INSTRUCTION}{steer}", self.transcript(messages, 600));
-        let brief = self.summarize("You write handoff briefs so another model session can continue unfinished work.", text, 2000)?;
+        let steer = note
+            .map(crate::jsstr::trim)
+            .filter(|n| !n.is_empty())
+            .map(|n| format!("\n\nThe user's note for the next session: {n}"))
+            .unwrap_or_default();
+        let text = format!(
+            "{}\n\n{HANDOFF_INSTRUCTION}{steer}",
+            self.transcript(messages, 600)
+        );
+        let brief = self.summarize(
+            "You write handoff briefs so another model session can continue unfinished work.",
+            text,
+            2000,
+        )?;
         Ok(crate::jsstr::trim(&brief).to_string())
     }
 }
@@ -710,8 +943,19 @@ mod tests {
     use super::*;
     struct ScriptModel(Vec<Value>);
     impl ModelStream for ScriptModel {
-        fn stream(&mut self, _s: &Value, _req: &Value, _a: &Arc<AtomicBool>, _e: &mut dyn FnMut(&Value), _r: &mut dyn FnMut(Value)) -> Result<Value, ModelError> {
-            Ok(if self.0.is_empty() { json!({"role":"assistant","content":[{"type":"text","text":"end"}],"stopReason":"stop"}) } else { self.0.remove(0) })
+        fn stream(
+            &mut self,
+            _s: &Value,
+            _req: &Value,
+            _a: &Arc<AtomicBool>,
+            _e: &mut dyn FnMut(&Value),
+            _r: &mut dyn FnMut(Value),
+        ) -> Result<Value, ModelError> {
+            Ok(if self.0.is_empty() {
+                json!({"role":"assistant","content":[{"type":"text","text":"end"}],"stopReason":"stop"})
+            } else {
+                self.0.remove(0)
+            })
         }
     }
     struct EchoTools(bool);
@@ -725,12 +969,21 @@ mod tests {
         fn writes(&self, _n: &str, _i: &Value) -> bool {
             true
         }
-        fn execute(&mut self, _n: &str, input: &Value, _cwd: &str, _s: &str, abort: &Arc<AtomicBool>) -> Result<Value, String> {
+        fn execute(
+            &mut self,
+            _n: &str,
+            input: &Value,
+            _cwd: &str,
+            _s: &str,
+            abort: &Arc<AtomicBool>,
+        ) -> Result<Value, String> {
             if self.0 {
                 abort.store(true, Ordering::Relaxed);
                 return Err("boom".into());
             }
-            Ok(json!({"content":[{"type":"text","text":format!("ran {}", input["command"].as_str().unwrap_or(""))}],"isError":false}))
+            Ok(
+                json!({"content":[{"type":"text","text":format!("ran {}", input["command"].as_str().unwrap_or(""))}],"isError":false}),
+            )
         }
     }
     struct Bus(Option<bool>);
@@ -757,66 +1010,136 @@ mod tests {
     }
     fn store() -> Shared<SessionStore> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!("tango-agent-rs-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+        let dir = std::env::temp_dir().join(format!(
+            "tango-agent-rs-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        Arc::new(Mutex::new(SessionStore::create(&dir, ".", None, None, None, None).unwrap()))
+        Arc::new(Mutex::new(
+            SessionStore::create(&dir, ".", None, None, None, None).unwrap(),
+        ))
     }
     fn done(content: Value, stop: &str) -> Value {
         json!({"role":"assistant","content":content,"stopReason":stop,"usage":{"input":10,"output":2}})
     }
-    fn agent(model: ScriptModel, tools: EchoTools, bus: Bus) -> Agent<ScriptModel, EchoTools, Bus, NoCtx> {
-        Agent::new(store(), model, tools, bus, NoCtx, json!({"id":"m/x","cost":{"input":1,"output":2}}), ".")
+    fn agent(
+        model: ScriptModel,
+        tools: EchoTools,
+        bus: Bus,
+    ) -> Agent<ScriptModel, EchoTools, Bus, NoCtx> {
+        Agent::new(
+            store(),
+            model,
+            tools,
+            bus,
+            NoCtx,
+            json!({"id":"m/x","cost":{"input":1,"output":2}}),
+            ".",
+        )
     }
     #[test]
     fn tool_loop_then_stop() {
         let model = ScriptModel(vec![
-            done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"echo hi"}}]), "tool_use"),
+            done(
+                json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"echo hi"}}]),
+                "tool_use",
+            ),
             done(json!([{"type":"text","text":"all done"}]), "stop"),
         ]);
         let mut a = agent(model, EchoTools(false), Bus(None));
         let m = a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(m["content"][0]["text"], "all done");
-        assert!(a.store.lock().unwrap().messages().iter().any(|m| m["content"].as_array().map(|c| c.iter().any(|b| b["type"] == "tool_result")).unwrap_or(false)));
+        assert!(a
+            .store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .any(|m| m["content"]
+                .as_array()
+                .map(|c| c.iter().any(|b| b["type"] == "tool_result"))
+                .unwrap_or(false)));
         assert!(a.total_cost_usd() > 0.0);
     }
     #[test]
     fn max_turns_fuse() {
-        let l = done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"x"}}]), "tool_use");
-        let mut a = agent(ScriptModel(vec![l.clone(), l.clone(), l]), EchoTools(false), Bus(None));
+        let l = done(
+            json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"x"}}]),
+            "tool_use",
+        );
+        let mut a = agent(
+            ScriptModel(vec![l.clone(), l.clone(), l]),
+            EchoTools(false),
+            Bus(None),
+        );
         a.max_turns = 3;
         let e = a.prompt("loop", vec![], None, &mut |_| {}).unwrap_err();
         assert!(e.message().contains("上限 3"));
     }
     #[test]
     fn stop_hook_continue_capped() {
-        let msgs = ["one", "two", "three"].iter().map(|t| done(json!([{"type":"text","text":t}]), "stop")).collect();
+        let msgs = ["one", "two", "three"]
+            .iter()
+            .map(|t| done(json!([{"type":"text","text":t}]), "stop"))
+            .collect();
         let mut a = agent(ScriptModel(msgs), EchoTools(false), Bus(Some(false)));
         let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(m["content"][0]["text"], "two", "one continue then stop");
     }
     #[test]
     fn abort_returns_aborted_message() {
-        let model = ScriptModel(vec![done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{}}]), "tool_use")]);
+        let model = ScriptModel(vec![done(
+            json!([{"type":"tool_call","id":"c1","name":"bash","input":{}}]),
+            "tool_use",
+        )]);
         let mut a = agent(model, EchoTools(true), Bus(None));
         let m = a.prompt("x", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(m["stopReason"], "aborted");
     }
     #[test]
     fn content_filter_rewinds_prompt() {
-        let mut a = agent(ScriptModel(vec![done(json!([{"type":"text","text":""}]), "content_filter")]), EchoTools(false), Bus(None));
+        let mut a = agent(
+            ScriptModel(vec![done(
+                json!([{"type":"text","text":""}]),
+                "content_filter",
+            )]),
+            EchoTools(false),
+            Bus(None),
+        );
         let mut streamed = vec![];
-        let m = a.prompt("secret", vec![], None, &mut |e| streamed.push(e.clone())).unwrap();
+        let m = a
+            .prompt("secret", vec![], None, &mut |e| streamed.push(e.clone()))
+            .unwrap();
         assert_eq!(m["stopReason"], "content_filter");
-        assert!(!a.store.lock().unwrap().messages().iter().any(|m| text_of(m) == "secret"), "prompt left the context");
+        assert!(
+            !a.store
+                .lock()
+                .unwrap()
+                .messages()
+                .iter()
+                .any(|m| text_of(m) == "secret"),
+            "prompt left the context"
+        );
         assert_eq!(streamed.len(), 1);
     }
     #[test]
     fn supplements_flush_before_next_request() {
-        let mut a = agent(ScriptModel(vec![done(json!([{"type":"text","text":"ok"}]), "stop")]), EchoTools(false), Bus(None));
+        let mut a = agent(
+            ScriptModel(vec![done(json!([{"type":"text","text":"ok"}]), "stop")]),
+            EchoTools(false),
+            Bus(None),
+        );
         a.supplement("extra fact", vec![]);
         a.prompt("q", vec![], None, &mut |_| {}).unwrap();
-        assert!(a.store.lock().unwrap().messages().iter().any(|m| text_of(m) == "（补充）extra fact"));
+        assert!(a
+            .store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .any(|m| text_of(m) == "（补充）extra fact"));
     }
     #[test]
     fn kept_tail_cuts_on_turn_start() {

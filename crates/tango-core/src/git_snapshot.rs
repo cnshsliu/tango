@@ -6,16 +6,41 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
 pub const TAR_EXCLUDES: &[&str] = &[
-    ".git", "node_modules", "__pycache__", ".venv", "venv", "venvs", ".cache", ".npm", ".pnpm-store", ".yarn", ".gradle", ".m2",
-    "miniconda3", "anaconda3", ".conda", "Library", "AppData",
+    ".git",
+    "node_modules",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "venvs",
+    ".cache",
+    ".npm",
+    ".pnpm-store",
+    ".yarn",
+    ".gradle",
+    ".m2",
+    "miniconda3",
+    "anaconda3",
+    ".conda",
+    "Library",
+    "AppData",
 ];
 pub const TAR_LIMIT_FILES: u64 = 20_000;
 pub const TAR_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 pub const STALE_SESSION_MS: i64 = 7 * 24 * 3600_000;
 
-fn run(cmd: &str, args: &[String], cwd: &str, env: &[(String, String)], timeout_ms: u64) -> (i32, String, String) {
+fn run(
+    cmd: &str,
+    args: &[String],
+    cwd: &str,
+    env: &[(String, String)],
+    timeout_ms: u64,
+) -> (i32, String, String) {
     let mut c = Command::new(cmd);
-    c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    c.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in env {
         c.env(k, v);
     }
@@ -56,7 +81,15 @@ fn git(cwd: &str, args: &[&str], env: &[(String, String)]) -> Result<String, Str
     let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let (code, out, err) = run("git", &a, cwd, env, 10_000);
     if code != 0 {
-        return Err(format!("git {}: {}", args[0], if err.trim().is_empty() { out.trim() } else { err.trim() }));
+        return Err(format!(
+            "git {}: {}",
+            args[0],
+            if err.trim().is_empty() {
+                out.trim()
+            } else {
+                err.trim()
+            }
+        ));
     }
     Ok(out)
 }
@@ -81,7 +114,9 @@ pub fn list_files(root: &str) -> Vec<String> {
 }
 
 fn walk_files(root: &Path, dir: &Path, out: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -117,14 +152,18 @@ fn mtime_ms(p: &Path) -> i64 {
 
 /// Every session dir under the snapshots dir, biggest first.
 pub fn snapshot_inventory(base: &Path) -> Vec<SnapshotSession> {
-    let Ok(rd) = std::fs::read_dir(base) else { return vec![] };
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return vec![];
+    };
     let mut out = Vec::new();
     for e in rd.flatten() {
         if !e.path().is_dir() {
             continue;
         }
         let id = e.file_name().to_string_lossy().into_owned();
-        let Ok(files) = std::fs::read_dir(e.path()) else { continue };
+        let Ok(files) = std::fs::read_dir(e.path()) else {
+            continue;
+        };
         let mut bytes = 0u64;
         let mut mtime = 0i64;
         let mut count = 0u64;
@@ -138,7 +177,12 @@ pub fn snapshot_inventory(base: &Path) -> Vec<SnapshotSession> {
                 }
             }
         }
-        out.push(SnapshotSession { id, bytes, files: count, mtime_ms: mtime });
+        out.push(SnapshotSession {
+            id,
+            bytes,
+            files: count,
+            mtime_ms: mtime,
+        });
     }
     out.sort_by(|a, b| b.bytes.cmp(&a.bytes));
     out
@@ -149,20 +193,34 @@ pub fn session_json(s: &SnapshotSession) -> Value {
 }
 
 /// Remove idle/all/named session dirs; `keep` survives unless named.
-pub fn prune_snapshots(base: &Path, min_idle_ms: Option<i64>, all: bool, session: Option<&str>, keep: Option<&str>, now_ms: i64) -> Result<Value, String> {
+pub fn prune_snapshots(
+    base: &Path,
+    min_idle_ms: Option<i64>,
+    all: bool,
+    session: Option<&str>,
+    keep: Option<&str>,
+    now_ms: i64,
+) -> Result<Value, String> {
     let mut candidates = snapshot_inventory(base);
     if let Some(p) = session {
         if !p.is_empty() {
             let hits: Vec<SnapshotSession> = candidates
                 .iter()
-                .filter(|s| s.id.starts_with(p) || (!p.contains('-') && s.id.ends_with(&format!("-{p}"))))
+                .filter(|s| {
+                    s.id.starts_with(p) || (!p.contains('-') && s.id.ends_with(&format!("-{p}")))
+                })
                 .cloned()
                 .collect();
             if hits.is_empty() {
-                return Err(format!("no snapshot session matches \"{p}\" (/snapshot lists them)"));
+                return Err(format!(
+                    "no snapshot session matches \"{p}\" (/snapshot lists them)"
+                ));
             }
             if hits.len() > 1 {
-                let mut ids: Vec<String> = hits.iter().map(|s| crate::session::short_id(&s.id)).collect();
+                let mut ids: Vec<String> = hits
+                    .iter()
+                    .map(|s| crate::session::short_id(&s.id))
+                    .collect();
                 ids.sort();
                 return Err(format!("ambiguous \"{p}\": {}", ids.join(", ")));
             }
@@ -220,7 +278,9 @@ fn walk_measure(dir: &Path, lf: u64, lb: u64, files: &mut u64, bytes: &mut u64) 
     if *files > lf || *bytes > lb {
         return;
     }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -238,28 +298,64 @@ fn walk_measure(dir: &Path, lf: u64, lb: u64, files: &mut u64, bytes: &mut u64) 
 }
 
 fn tmp_dir(prefix: &str) -> PathBuf {
-    let p = std::env::temp_dir().join(format!("{prefix}{}-{}", std::process::id(), mtime_ms(Path::new(".")).max(0) + rand_n()));
+    let p = std::env::temp_dir().join(format!(
+        "{prefix}{}-{}",
+        std::process::id(),
+        mtime_ms(Path::new(".")).max(0) + rand_n()
+    ));
     let _ = std::fs::create_dir_all(&p);
     p
 }
 
 fn rand_n() -> i64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.subsec_nanos() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as i64)
+        .unwrap_or(0)
 }
 
 /// Snapshot cwd: a commit hash (git) or "tar:<path>" (plain dir); None when skipped/failed.
-pub fn take_snapshot(cwd: &str, session_id: &str, limit_files: u64, limit_bytes: u64) -> Option<String> {
+pub fn take_snapshot(
+    cwd: &str,
+    session_id: &str,
+    limit_files: u64,
+    limit_bytes: u64,
+) -> Option<String> {
     if let Some(root) = repo_root(cwd) {
         let tmp = tmp_dir("tango-idx-");
-        let env = vec![("GIT_INDEX_FILE".to_string(), tmp.join("index").to_string_lossy().into_owned())];
+        let env = vec![(
+            "GIT_INDEX_FILE".to_string(),
+            tmp.join("index").to_string_lossy().into_owned(),
+        )];
         let result = (|| -> Option<String> {
             git(&root, &["add", "-A", "--"], &env).ok()?;
             let tree = git(&root, &["write-tree"], &env).ok()?.trim().to_string();
             let refname = format!("refs/tango/checkpoints/{session_id}");
             let prev = git_ok(&root, &["rev-parse", "--verify", &refname], &[]);
             let hash = match prev {
-                Some(p) => git(&root, &["commit-tree", &tree, "-p", p.trim(), "-m", "tango checkpoint"], &env).ok()?.trim().to_string(),
-                None => git(&root, &["commit-tree", &tree, "-m", "tango checkpoint"], &env).ok()?.trim().to_string(),
+                Some(p) => git(
+                    &root,
+                    &[
+                        "commit-tree",
+                        &tree,
+                        "-p",
+                        p.trim(),
+                        "-m",
+                        "tango checkpoint",
+                    ],
+                    &env,
+                )
+                .ok()?
+                .trim()
+                .to_string(),
+                None => git(
+                    &root,
+                    &["commit-tree", &tree, "-m", "tango checkpoint"],
+                    &env,
+                )
+                .ok()?
+                .trim()
+                .to_string(),
             };
             git(&root, &["update-ref", &refname, &hash], &env).ok()?;
             Some(hash)
@@ -323,7 +419,10 @@ pub fn take_snapshot(cwd: &str, session_id: &str, limit_files: u64, limit_bytes:
 }
 
 fn now_ms() -> i64 {
-    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// Files inside a snapshot, workspace-relative posix paths.
@@ -344,7 +443,11 @@ pub fn snapshot_file_list(cwd: &str, snap: &str) -> Vec<String> {
     }
     let root = repo_root(cwd).unwrap_or_else(|| cwd.to_string());
     let out = git_ok(&root, &["ls-tree", "-r", "--name-only", snap], &[]).unwrap_or_default();
-    let mut v: Vec<String> = out.split('\n').filter(|s| !s.is_empty()).map(|s| s.to_string()).collect();
+    let mut v: Vec<String> = out
+        .split('\n')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
     v.sort();
     v.dedup();
     v
@@ -352,7 +455,12 @@ pub fn snapshot_file_list(cwd: &str, snap: &str) -> Vec<String> {
 
 /// Restore with smart-delete: target files back, later-only files removed (unless protected),
 /// unknown files kept, user edits about to be clobbered reported.
-pub fn restore_snapshot(cwd: &str, target: &str, later: &[String], protect: &[String]) -> Result<Value, String> {
+pub fn restore_snapshot(
+    cwd: &str,
+    target: &str,
+    later: &[String],
+    protect: &[String],
+) -> Result<Value, String> {
     let root = repo_root(cwd).unwrap_or_else(|| cwd.to_string());
     let mut overwritten: Vec<String> = Vec::new();
     let target_files = snapshot_file_list(cwd, target);
@@ -366,7 +474,18 @@ pub fn restore_snapshot(cwd: &str, target: &str, later: &[String], protect: &[St
     }
     if let Some(p) = target.strip_prefix("tar:") {
         let tmp = tmp_dir("tango-restore-");
-        let (code, _, err) = run("tar", &["-xzf".into(), p.into(), "-C".into(), tmp.to_string_lossy().into_owned()], cwd, &[], 60_000);
+        let (code, _, err) = run(
+            "tar",
+            &[
+                "-xzf".into(),
+                p.into(),
+                "-C".into(),
+                tmp.to_string_lossy().into_owned(),
+            ],
+            cwd,
+            &[],
+            60_000,
+        );
         if code != 0 {
             let _ = std::fs::remove_dir_all(&tmp);
             return Err(format!("tar extract failed: {}", err.trim()));
@@ -380,7 +499,17 @@ pub fn restore_snapshot(cwd: &str, target: &str, later: &[String], protect: &[St
             if let Some(parent) = dest.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let (c, _, e) = run("cp", &["-p".into(), src.to_string_lossy().into_owned(), dest.to_string_lossy().into_owned()], cwd, &[], 10_000);
+            let (c, _, e) = run(
+                "cp",
+                &[
+                    "-p".into(),
+                    src.to_string_lossy().into_owned(),
+                    dest.to_string_lossy().into_owned(),
+                ],
+                cwd,
+                &[],
+                10_000,
+            );
             if c != 0 {
                 let _ = std::fs::remove_dir_all(&tmp);
                 return Err(format!("cp failed for {f}: {}", e.trim()));
@@ -389,11 +518,18 @@ pub fn restore_snapshot(cwd: &str, target: &str, later: &[String], protect: &[St
         let _ = std::fs::remove_dir_all(&tmp);
     } else {
         let tmp = tmp_dir("tango-idx-");
-        let env = vec![("GIT_INDEX_FILE".to_string(), tmp.join("index").to_string_lossy().into_owned())];
+        let env = vec![(
+            "GIT_INDEX_FILE".to_string(),
+            tmp.join("index").to_string_lossy().into_owned(),
+        )];
         let r = (|| -> Result<(), String> {
             git(&root, &["read-tree", target], &env)?;
             let diff = git_ok(&root, &["diff", "--name-only", "--"], &env).unwrap_or_default();
-            overwritten = diff.split('\n').map(|l| l.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            overwritten = diff
+                .split('\n')
+                .map(|l| l.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             git(&root, &["checkout-index", "-a", "-f", "--"], &env)?;
             Ok(())
         })();
@@ -430,7 +566,9 @@ pub fn restore_snapshot(cwd: &str, target: &str, later: &[String], protect: &[St
             }
         }
     }
-    Ok(json!({"restored": target_files.len(), "deleted": deleted, "kept": kept, "overwritten": overwritten, "submodules": submodules}))
+    Ok(
+        json!({"restored": target_files.len(), "deleted": deleted, "kept": kept, "overwritten": overwritten, "submodules": submodules}),
+    )
 }
 
 #[cfg(test)]

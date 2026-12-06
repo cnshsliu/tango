@@ -1214,7 +1214,7 @@ test('presets: save/list/get round-trip in TANGO_HOME', async () => {
     await s.until((f: any) => f.type === 'result' && f.id === 201, 'save2');
     s.send({ id: 202, cmd: 'preset_save', name: 'daily', text: 'standup notes' });
     await s.until((f: any) => f.type === 'result' && f.id === 202, 'save3');
-    assert.ok(existsSync(join(home, 'presets.json')));
+    assert.ok(existsSync(join(home, 'templates.json')));
 
     s.send({ id: 203, cmd: 'preset_list' });
     const list = await s.until((f: any) => f.type === 'result' && f.id === 203, 'list');

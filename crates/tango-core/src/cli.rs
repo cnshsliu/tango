@@ -2,7 +2,7 @@
 //! --sessions, `task`, `doctor`, `serve`, `tui`. `run` is the whole command line.
 use crate::agent::{Agent, Inbox, Live, LiveContext, Shared};
 use crate::host::{HostBus, HttpModel, Listener, PermState, SharedBus, Toolset};
-use crate::serve::{interface_language, parse_language, sessions_dir, VERSION, Opened};
+use crate::serve::{interface_language, parse_language, sessions_dir, Opened, VERSION};
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,15 +108,23 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--format" => {
                 let f = next;
                 if f != Some("json") && f != Some("text") {
-                    return Err(format!("--format: expected json or text, got {}", f.unwrap_or("(nothing)")));
+                    return Err(format!(
+                        "--format: expected json or text, got {}",
+                        f.unwrap_or("(nothing)")
+                    ));
                 }
                 a.format = f.map(String::from);
                 i += 1;
             }
             "--max-tool-rounds" => {
                 let n = js_number(next);
-                if !n.is_some_and(|n| n.is_finite() && n.fract() == 0.0 && (1.0..=500.0).contains(&n)) {
-                    return Err(format!("--max-tool-rounds: expected an integer 1-500, got {}", next.unwrap_or("(nothing)")));
+                if !n.is_some_and(|n| {
+                    n.is_finite() && n.fract() == 0.0 && (1.0..=500.0).contains(&n)
+                }) {
+                    return Err(format!(
+                        "--max-tool-rounds: expected an integer 1-500, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
                 }
                 a.max_tool_rounds = n.map(|n| n as u32);
                 i += 1;
@@ -147,7 +155,10 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "--language" => {
                 let value = next;
                 if parse_language(value.unwrap_or("")).is_none() {
-                    return Err(format!("--language: expected zh, en or auto, got {}", value.unwrap_or("(nothing)")));
+                    return Err(format!(
+                        "--language: expected zh, en or auto, got {}",
+                        value.unwrap_or("(nothing)")
+                    ));
                 }
                 a.language = value.map(String::from);
                 i += 1;
@@ -171,29 +182,60 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
 
 pub type A = Agent<HttpModel, Toolset, SharedBus, LiveContext>;
 
-fn dim(s: &str) -> String { format!("\x1b[2m{s}\x1b[0m") }
-fn red(s: &str) -> String { format!("\x1b[31m{s}\x1b[0m") }
-fn cyan(s: &str) -> String { format!("\x1b[36m{s}\x1b[0m") }
-fn yellow(s: &str) -> String { format!("\x1b[33m{s}\x1b[0m") }
+fn dim(s: &str) -> String {
+    format!("\x1b[2m{s}\x1b[0m")
+}
+fn red(s: &str) -> String {
+    format!("\x1b[31m{s}\x1b[0m")
+}
+fn cyan(s: &str) -> String {
+    format!("\x1b[36m{s}\x1b[0m")
+}
+fn yellow(s: &str) -> String {
+    format!("\x1b[33m{s}\x1b[0m")
+}
 
 pub fn text_of(m: &Value) -> String {
-    m["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    m["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 fn text_of_joined(m: &Value) -> String {
-    m["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect::<String>()).unwrap_or_default()
+    m["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect::<String>()
+        })
+        .unwrap_or_default()
 }
 
 /// One line for a tool call in the one-shot tool printer.
 fn tool_summary(call: &Value) -> String {
     let i = &call["input"];
-    let key = ["command", "path", "url", "query", "pattern"].into_iter().find(|k| i[*k].is_string());
+    let key = ["command", "path", "url", "query", "pattern"]
+        .into_iter()
+        .find(|k| i[*k].is_string());
     let detail = match key {
         Some(k) => i[k].as_str().unwrap_or("").to_string(),
         None if i.is_null() => "{}".to_string(),
         None => i.to_string(),
     };
-    let cut = if crate::jsstr::len16(&detail) > 90 { crate::jsstr::take16(&detail, 90) + "…" } else { detail };
+    let cut = if crate::jsstr::len16(&detail) > 90 {
+        crate::jsstr::take16(&detail, 90) + "…"
+    } else {
+        detail
+    };
     cut.replace('\n', " ")
 }
 
@@ -210,18 +252,71 @@ pub struct Open {
 
 /// host.openAgent + makeAgent: the session, the config layers of where it runs, the model, and
 /// an agent with the hooks, the gate and checkpoints (no MCP tools: those are serve's).
-pub fn open_agent(args: &Args, perm: Shared<PermState>, abort: Arc<AtomicBool>, listeners: Vec<Listener>) -> Result<Open, String> {
-    let o = crate::serve::open_session(&crate::serve::Args { model: args.model.clone(), cwd: args.cwd.clone(), resume: args.resume.clone(), cont: args.cont, readonly: args.readonly, max_tool_rounds: args.max_tool_rounds })?;
-    let Opened { store, cwd, moved_from, config, sources, project, model, effort } = o;
+pub fn open_agent(
+    args: &Args,
+    perm: Shared<PermState>,
+    abort: Arc<AtomicBool>,
+    listeners: Vec<Listener>,
+) -> Result<Open, String> {
+    let o = crate::serve::open_session(&crate::serve::Args {
+        model: args.model.clone(),
+        cwd: args.cwd.clone(),
+        resume: args.resume.clone(),
+        cont: args.cont,
+        readonly: args.readonly,
+        max_tool_rounds: args.max_tool_rounds,
+    })?;
+    let Opened {
+        store,
+        cwd,
+        moved_from,
+        config,
+        sources,
+        project,
+        model,
+        effort,
+        model_note,
+    } = o;
     let store: Shared<crate::session::SessionStore> = Arc::new(Mutex::new(store));
-    let agent = make_agent(&store, &cwd, &config, project.as_ref(), &model, effort, args.max_tool_rounds, &perm, &abort, listeners);
-    let warning = crate::config::key_problem(&agent.model());
-    Ok(Open { agent, store, cwd, moved_from, warning, sources, project, config })
+    let agent = make_agent(
+        &store,
+        &cwd,
+        &config,
+        project.as_ref(),
+        &model,
+        effort,
+        args.max_tool_rounds,
+        &perm,
+        &abort,
+        listeners,
+    );
+    let warning = model_note.or_else(|| crate::config::key_problem(&agent.model()));
+    Ok(Open {
+        agent,
+        store,
+        cwd,
+        moved_from,
+        warning,
+        sources,
+        project,
+        config,
+    })
 }
 
 /// makeAgent: one agent on an open session.
 #[allow(clippy::too_many_arguments)]
-fn make_agent(store: &Shared<crate::session::SessionStore>, cwd: &str, config: &Value, project: Option<&Value>, model: &Value, effort: Option<String>, max_tool_rounds: Option<u32>, perm: &Shared<PermState>, abort: &Arc<AtomicBool>, listeners: Vec<Listener>) -> A {
+fn make_agent(
+    store: &Shared<crate::session::SessionStore>,
+    cwd: &str,
+    config: &Value,
+    project: Option<&Value>,
+    model: &Value,
+    effort: Option<String>,
+    max_tool_rounds: Option<u32>,
+    perm: &Shared<PermState>,
+    abort: &Arc<AtomicBool>,
+    listeners: Vec<Listener>,
+) -> A {
     let config = config.clone();
     let model = model.clone();
     let store = store.clone();
@@ -233,11 +328,32 @@ fn make_agent(store: &Shared<crate::session::SessionStore>, cwd: &str, config: &
         // the gate's rules follow the config of the first run that assembled an agent
         if !p.rules_set {
             p.rules_set = true;
-            p.rules = config["permissions"]["allow"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-            p.extra_dirs = config["extraDirs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+            p.rules = config["permissions"]["allow"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            p.extra_dirs = config["extraDirs"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
         }
     }
-    let live = Arc::new(Mutex::new(Live { model: model.clone(), cwd: cwd.clone(), effort, system_suffix: None, compact_at: 0.75, total_cost_usd: 0.0 }));
+    let live = Arc::new(Mutex::new(Live {
+        model: model.clone(),
+        cwd: cwd.clone(),
+        effort,
+        system_suffix: None,
+        compact_at: 0.75,
+        total_cost_usd: 0.0,
+    }));
     let inbox: Shared<Inbox> = Default::default();
     let sub = {
         let cfg = config.clone();
@@ -245,17 +361,55 @@ fn make_agent(store: &Shared<crate::session::SessionStore>, cwd: &str, config: &
         let live = live.clone();
         let store = store.clone();
         let inbox = inbox.clone();
-        let project_dir = project.as_ref().and_then(|p| p["root"].as_str().map(String::from));
-        Arc::new(crate::host::SubCtx { cfg, perm, live, store, inbox, mcp: Default::default(), project_dir, seq: Default::default(), running: Default::default(), emit: Arc::new(|_, _| {}) })
+        let project_dir = project
+            .as_ref()
+            .and_then(|p| p["root"].as_str().map(String::from));
+        Arc::new(crate::host::SubCtx {
+            cfg,
+            perm,
+            live,
+            store,
+            inbox,
+            mcp: Default::default(),
+            project_dir,
+            seq: Default::default(),
+            running: Default::default(),
+            emit: Arc::new(|_, _| {}),
+        })
     };
-    let tools = Toolset { mcp: Default::default(), sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(), task: Some(crate::host::task_runner(sub)), readonly: false };
-    let mut bus = HostBus::new(&config, perm.clone(), live.clone(), inbox.clone(), store.clone(), project.as_ref().and_then(|p| p["root"].as_str().map(String::from)), None);
+    let tools = Toolset {
+        mcp: Default::default(),
+        sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
+        task: Some(crate::host::task_runner(sub)),
+        readonly: false,
+    };
+    let mut bus = HostBus::new(
+        &config,
+        perm.clone(),
+        live.clone(),
+        inbox.clone(),
+        store.clone(),
+        project
+            .as_ref()
+            .and_then(|p| p["root"].as_str().map(String::from)),
+        None,
+    );
     bus.listeners.extend(listeners);
-    let mut agent = A::new(store, HttpModel, tools, SharedBus(Arc::new(Mutex::new(bus))), LiveContext, model, &cwd);
+    let mut agent = A::new(
+        store,
+        HttpModel,
+        tools,
+        SharedBus(Arc::new(Mutex::new(bus))),
+        LiveContext,
+        model,
+        &cwd,
+    );
     agent.live = live;
     agent.inbox = inbox;
     agent.abort = abort;
-    let max_turns = max_tool_rounds.map(|n| n as f64).or_else(|| config["maxTurns"].as_f64());
+    let max_turns = max_tool_rounds
+        .map(|n| n as f64)
+        .or_else(|| config["maxTurns"].as_f64());
     if let Some(n) = max_turns.filter(|n| (1.0..=500.0).contains(n)) {
         agent.max_turns = n.floor() as u32;
     }
@@ -294,22 +448,71 @@ pub fn print_models(models: &[Value], current: Option<&str>) {
         for m in &list {
             let has = crate::config::has_key(m);
             let mark = if has { "✓" } else { "·" };
-            let mut source = crate::modelutil::key_env_name(m).or_else(|| m["apiKey"].as_str().filter(|k| !k.is_empty()).map(|_| "literal key".to_string())).unwrap_or_else(|| "no key".to_string());
-            if m["provider"] == "xai" && std::env::var_os("TANGO_NO_GROK_SESSION").is_none() && crate::grok_auth::read_entry().is_some() {
+            let mut source = crate::modelutil::key_env_name(m)
+                .or_else(|| {
+                    m["apiKey"]
+                        .as_str()
+                        .filter(|k| !k.is_empty())
+                        .map(|_| "literal key".to_string())
+                })
+                .unwrap_or_else(|| "no key".to_string());
+            if m["provider"] == "xai"
+                && std::env::var_os("TANGO_NO_GROK_SESSION").is_none()
+                && crate::grok_auth::read_entry().is_some()
+            {
                 source = "grok login".to_string();
             }
-            let tag = match m["region"].as_str().filter(|r| !r.is_empty()) { Some(r) => format!("{r} · "), None => String::new() };
-            let note = if has { format!("  {tag}{source}") } else { format!("  {tag}({})", crate::config::key_problem(m).unwrap_or_default()) };
-            let absent = if crate::remote_presets::is_gateway_absent(m) { "网关上已没有 · " } else { "" };
+            let tag = match m["region"].as_str().filter(|r| !r.is_empty()) {
+                Some(r) => format!("{r} · "),
+                None => String::new(),
+            };
+            let note = if has {
+                format!("  {tag}{source}")
+            } else {
+                format!(
+                    "  {tag}({})",
+                    crate::config::key_problem(m).unwrap_or_default()
+                )
+            };
+            let absent = if crate::remote_presets::is_gateway_absent(m) {
+                "网关上已没有 · "
+            } else {
+                ""
+            };
             let efforts = crate::reasoning::efforts_for(m);
-            let levels = if efforts.is_empty() { String::new() } else { format!(" · effort {}", efforts.join("/")) };
+            let levels = if efforts.is_empty() {
+                String::new()
+            } else {
+                format!(" · effort {}", efforts.join("/"))
+            };
             let id = m["id"].as_str().unwrap_or("");
-            let cur = if Some(id) == current { cyan("  (current)") } else { String::new() };
-            let _ = writeln!(o, "  {mark} {id}{cur}{}{}", dim(&format!("{note}{levels}")), if absent.is_empty() { String::new() } else { yellow(&format!("  {absent}")) });
+            let cur = if Some(id) == current {
+                cyan("  (current)")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                o,
+                "  {mark} {id}{cur}{}{}",
+                dim(&format!("{note}{levels}")),
+                if absent.is_empty() {
+                    String::new()
+                } else {
+                    yellow(&format!("  {absent}"))
+                }
+            );
         }
     }
     let td = crate::paths::tango_dir();
-    let _ = writeln!(o, "{}", dim(&format!("\nconfig: {}/config.json · model overrides: {}/models.json", td.display(), td.display())));
+    let _ = writeln!(
+        o,
+        "{}",
+        dim(&format!(
+            "\nconfig: {}/config.json · model overrides: {}/models.json",
+            td.display(),
+            td.display()
+        ))
+    );
 }
 
 pub fn print_sessions(sessions: &[Value]) {
@@ -323,12 +526,22 @@ pub fn print_sessions(sessions: &[Value]) {
         // a name, else the first prompt: what tells two sessions apart when picking an id
         let what = match s.get("name").filter(|n| !n.is_null()) {
             Some(n) => n.as_str().unwrap_or("").to_string(),
-            None => s["topic"].as_str().map(|t| crate::jsstr::take16(t, 60)).unwrap_or_default(),
+            None => s["topic"]
+                .as_str()
+                .map(|t| crate::jsstr::take16(t, 60))
+                .unwrap_or_default(),
         };
         let mut line = String::new();
-        pad_end(&crate::session::short_id(s["id"].as_str().unwrap_or("")), 12, &mut line);
+        pad_end(
+            &crate::session::short_id(s["id"].as_str().unwrap_or("")),
+            12,
+            &mut line,
+        );
         line.push_str("  ");
-        line.push_str(&crate::jsstr::take16(s["createdAt"].as_str().unwrap_or(""), 16));
+        line.push_str(&crate::jsstr::take16(
+            s["createdAt"].as_str().unwrap_or(""),
+            16,
+        ));
         line.push_str("  ");
         pad_start(&crate::serve::js_num_str(&s["messages"]), 4, &mut line);
         line.push_str(" msgs  ");
@@ -436,7 +649,9 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
     let mut code = 0;
     let stop;
     {
-        emit_line(json!({"type": "start", "session": session_id, "model": agent.model()["id"], "cwd": agent.cwd()}));
+        emit_line(
+            json!({"type": "start", "session": session_id, "model": agent.model()["id"], "cwd": agent.cwd()}),
+        );
     }
     match agent.prompt(input, vec![], None, &mut |_| {}) {
         Ok(m) => {
@@ -475,7 +690,13 @@ fn stderr_lines(o: &Open, red_style: bool) {
     }
     for src in &o.sources {
         if let Some(e) = src["error"].as_str() {
-            eprintln!("{}", paint(&format!("⚠ 配置文件已跳过：{}（{e}）", src["path"].as_str().unwrap_or(""))));
+            eprintln!(
+                "{}",
+                paint(&format!(
+                    "⚠ 配置文件已跳过：{}（{e}）",
+                    src["path"].as_str().unwrap_or("")
+                ))
+            );
         }
     }
 }
@@ -485,37 +706,64 @@ fn cli_listeners() -> Vec<Listener> {
     let before: Listener = Box::new(|name: &str, p: &mut Value| {
         if name == "before_tool" && tty_out() {
             let call = &p["call"];
-            out_write(&format!("{}\n", dim(&format!("⚙ {} {}", call["name"].as_str().unwrap_or(""), tool_summary(call)))));
+            out_write(&format!(
+                "{}\n",
+                dim(&format!(
+                    "⚙ {} {}",
+                    call["name"].as_str().unwrap_or(""),
+                    tool_summary(call)
+                ))
+            ));
         }
     });
     let retry: Listener = Box::new(|name: &str, p: &mut Value| {
         if name == "retry" {
-            eprintln!("{}", dim(&crate::modelutil::retry_text(p["attempt"].as_u64().unwrap_or(0), p["max"].as_u64().unwrap_or(0), p["reason"].as_str().unwrap_or(""), p["delayMs"].as_f64().unwrap_or(0.0))));
+            eprintln!(
+                "{}",
+                dim(&crate::modelutil::retry_text(
+                    p["attempt"].as_u64().unwrap_or(0),
+                    p["max"].as_u64().unwrap_or(0),
+                    p["reason"].as_str().unwrap_or(""),
+                    p["delayMs"].as_f64().unwrap_or(0.0)
+                ))
+            );
         }
     });
     vec![before, retry]
 }
 
 /// host.openAgent + the one-shot's warnings (stderr) and tool printer.
-fn open_cli_agent(args: &Args, perm: &Shared<PermState>, abort: &Arc<AtomicBool>) -> Result<Open, String> {
-    // tknet's presets file: a stale copy is refreshed before the model is chosen (throttled;
-    // a failure never holds up the start)
-    let cfg = crate::config::load_config();
-    let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &cfg);
+fn open_cli_agent(
+    args: &Args,
+    perm: &Shared<PermState>,
+    abort: &Arc<AtomicBool>,
+) -> Result<Open, String> {
     let o = open_agent(args, perm.clone(), abort.clone(), cli_listeners())?;
     stderr_lines(&o, true);
     // a one-shot has no trust prompt: gated project keys stay off until trusted in the TUI
     if let Some(p) = o.project.as_ref().filter(|p| p["trusted"] != json!(true)) {
-        let gated: Vec<&str> = p["gated"].as_array().map(|a| a.iter().filter_map(|g| g.as_str()).collect()).unwrap_or_default();
+        let gated: Vec<&str> = p["gated"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|g| g.as_str()).collect())
+            .unwrap_or_default();
         if !gated.is_empty() {
-            eprintln!("{}", dim(&format!("项目配置中的 {} 未生效（项目未信任，可在 tango TUI 中确认）", gated.join(", "))));
+            eprintln!(
+                "{}",
+                dim(&format!(
+                    "项目配置中的 {} 未生效（项目未信任，可在 tango TUI 中确认）",
+                    gated.join(", ")
+                ))
+            );
         }
     }
     Ok(o)
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 struct RunOutcome {
@@ -525,17 +773,37 @@ struct RunOutcome {
 }
 
 /// One scheduled task: a headless prompt in its own session; a quiet run leaves no session.
-fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>, abort: &Arc<AtomicBool>) -> Result<RunOutcome, String> {
-    perm.lock().unwrap().mode = if t["mode"] == "auto" { "auto".into() } else { "readonly".into() };
+fn run_task(
+    t: &Value,
+    args: &Args,
+    perm: &Shared<PermState>,
+    abort: &Arc<AtomicBool>,
+) -> Result<RunOutcome, String> {
+    perm.lock().unwrap().mode = if t["mode"] == "auto" {
+        "auto".into()
+    } else {
+        "readonly".into()
+    };
     let mut a = args.clone();
     a.input = None;
     a.resume = None;
     a.cont = false;
-    a.cwd = t["cwd"].as_str().filter(|c| !c.is_empty()).map(String::from).or_else(|| args.cwd.clone());
+    a.cwd = t["cwd"]
+        .as_str()
+        .filter(|c| !c.is_empty())
+        .map(String::from)
+        .or_else(|| args.cwd.clone());
     a.yes = t["mode"] == "auto";
     let o = open_cli_agent(&a, perm, abort)?;
     let mut agent = o.agent;
-    let msg = agent.prompt(t["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {}).map_err(|e| e.message())?;
+    let msg = agent
+        .prompt(
+            t["prompt"].as_str().unwrap_or(""),
+            vec![],
+            None,
+            &mut |_| {},
+        )
+        .map_err(|e| e.message())?;
     agent.end("exit");
     let text = crate::jsstr::trim(&text_of(&msg)).to_string();
     let quiet = crate::scheduler::is_quiet(&text);
@@ -543,18 +811,42 @@ fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>, abort: &Arc<Atomic
         let _ = o.store.lock().unwrap().remove();
     }
     let stop = msg["stopReason"].as_str().unwrap_or("stop");
-    let output = crate::scheduler::summarize_output(&if text.is_empty() { format!("[no text; stopReason={stop}]") } else { text }, 800);
-    let hook = if quiet { None } else { crate::scheduler::feishu_webhook() };
+    let output = crate::scheduler::summarize_output(
+        &if text.is_empty() {
+            format!("[no text; stopReason={stop}]")
+        } else {
+            text
+        },
+        800,
+    );
+    let hook = if quiet {
+        None
+    } else {
+        crate::scheduler::feishu_webhook()
+    };
     if let Some(h) = hook {
-        if let Err(e) = crate::scheduler::send_feishu(&h, &format!("tango · {}", t["name"].as_str().unwrap_or("")), &output) {
+        if let Err(e) = crate::scheduler::send_feishu(
+            &h,
+            &format!("tango · {}", t["name"].as_str().unwrap_or("")),
+            &output,
+        ) {
             eprintln!("{}", red(&format!("feishu: {e}")));
         }
     }
-    Ok(RunOutcome { ok: stop != "error" && stop != "aborted", output, quiet })
+    Ok(RunOutcome {
+        ok: stop != "error" && stop != "aborted",
+        output,
+        quiet,
+    })
 }
 
 /// `tango task list | add | rm | run [--loop]`.
-fn task_main(args: &Args, rest: &[String], perm: &Shared<PermState>, abort: &Arc<AtomicBool>) -> Result<i32, String> {
+fn task_main(
+    args: &Args,
+    rest: &[String],
+    perm: &Shared<PermState>,
+    abort: &Arc<AtomicBool>,
+) -> Result<i32, String> {
     let a = rest;
     let sub = a.first().map(String::as_str).unwrap_or("");
     if sub.is_empty() || sub == "list" {
@@ -568,20 +860,49 @@ fn task_main(args: &Args, rest: &[String], perm: &Shared<PermState>, abort: &Arc
         for t in &tasks {
             let last = crate::scheduler::last_run_at(t["name"].as_str().unwrap_or(""));
             let l = match &last {
-                Some(l) => format!("{} {}", crate::jsstr::take16(l["ts"].as_str().unwrap_or(""), 16), if l["ok"] == json!(true) { "ok" } else { "FAILED" }),
+                Some(l) => format!(
+                    "{} {}",
+                    crate::jsstr::take16(l["ts"].as_str().unwrap_or(""), 16),
+                    if l["ok"] == json!(true) {
+                        "ok"
+                    } else {
+                        "FAILED"
+                    }
+                ),
                 None => "never".to_string(),
             };
-            let mode = t["mode"].as_str().filter(|m| !m.is_empty()).unwrap_or("readonly");
-            let _ = writeln!(o, "{}  every {}m  {mode}  last: {l}", t["name"].as_str().unwrap_or(""), crate::serve::js_num_str(&t["everyMinutes"]));
-            let _ = writeln!(o, "{}", dim(&format!("  {}", crate::jsstr::take16(t["prompt"].as_str().unwrap_or(""), 110))));
+            let mode = t["mode"]
+                .as_str()
+                .filter(|m| !m.is_empty())
+                .unwrap_or("readonly");
+            let _ = writeln!(
+                o,
+                "{}  every {}m  {mode}  last: {l}",
+                t["name"].as_str().unwrap_or(""),
+                crate::serve::js_num_str(&t["everyMinutes"])
+            );
+            let _ = writeln!(
+                o,
+                "{}",
+                dim(&format!(
+                    "  {}",
+                    crate::jsstr::take16(t["prompt"].as_str().unwrap_or(""), 110)
+                ))
+            );
         }
-        let _ = writeln!(o, "{}", dim("\ndaemon: tango task run --loop · run once now: tango task run"));
+        let _ = writeln!(
+            o,
+            "{}",
+            dim("\ndaemon: tango task run --loop · run once now: tango task run")
+        );
         return Ok(0);
     }
     if sub == "add" {
         let name = a.get(1).filter(|s| !s.is_empty());
         let every = a.get(2).filter(|s| !s.is_empty());
-        let (Some(name), Some(every)) = (name, every) else { return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into()) };
+        let (Some(name), Some(every)) = (name, every) else {
+            return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
+        };
         let mut prompt: Vec<&str> = a[3..].iter().map(String::as_str).collect();
         if prompt.is_empty() {
             return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
@@ -595,21 +916,36 @@ fn task_main(args: &Args, rest: &[String], perm: &Shared<PermState>, abort: &Arc
             mode = v.unwrap_or_default().to_string();
             prompt.drain(mi..mi + 2);
         }
-        crate::scheduler::add_task(json!({"name": name, "prompt": prompt.join(" "), "everyMinutes": crate::scheduler::parse_interval(every)?, "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "mode": mode}))?;
-        print(&dim(&format!("task \"{name}\" added; starts on the next \"tango task run --loop\" tick")));
+        crate::scheduler::add_task(
+            json!({"name": name, "prompt": prompt.join(" "), "everyMinutes": crate::scheduler::parse_interval(every)?, "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "mode": mode}),
+        )?;
+        print(&dim(&format!(
+            "task \"{name}\" added; starts on the next \"tango task run --loop\" tick"
+        )));
         return Ok(0);
     }
     if sub == "rm" {
-        let Some(n) = a.get(1).filter(|s| !s.is_empty()) else { return Err("usage: tango task rm <name>".into()) };
+        let Some(n) = a.get(1).filter(|s| !s.is_empty()) else {
+            return Err("usage: tango task rm <name>".into());
+        };
         let gone = crate::scheduler::remove_task(n)?;
-        print(&dim(&format!("removed \"{}\"", gone["name"].as_str().unwrap_or(""))));
+        print(&dim(&format!(
+            "removed \"{}\"",
+            gone["name"].as_str().unwrap_or("")
+        )));
         return Ok(0);
     }
     if sub == "run" {
         let p = perm.clone();
         let ab = abort.clone();
         let args2 = args.clone();
-        let mut runner = move |t: &Value| run_task(t, &args2, &p, &ab).map(|r| crate::scheduler::RunResult { ok: r.ok, output: r.output, quiet: r.quiet });
+        let mut runner = move |t: &Value| {
+            run_task(t, &args2, &p, &ab).map(|r| crate::scheduler::RunResult {
+                ok: r.ok,
+                output: r.output,
+                quiet: r.quiet,
+            })
+        };
         if !a.iter().any(|x| x == "--loop") {
             crate::scheduler::run_due_once(&mut runner)?;
             return Ok(0);
@@ -620,7 +956,9 @@ fn task_main(args: &Args, rest: &[String], perm: &Shared<PermState>, abort: &Arc
         crate::scheduler::daemon_loop(runner, 1.0, &stop);
         return Ok(0);
     }
-    Err(format!("unknown task command \"{sub}\" (list | add | rm | run [--loop])"))
+    Err(format!(
+        "unknown task command \"{sub}\" (list | add | rm | run [--loop])"
+    ))
 }
 
 /// ctrl-c / SIGTERM end the task daemon.
@@ -648,12 +986,17 @@ fn daemon_signals(_stop: &Arc<AtomicBool>) {}
 
 /// `tango doctor`: the /doctor checks printed; no session is opened.
 fn print_doctor(args: &Args) -> Result<(), String> {
-    let cwd = args.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    let cwd = args.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
     let (config, _, _) = crate::project_config::resolve_config(&cwd);
-    let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &config);
     let model = match crate::config::pick_model_with_catalogs(&config, args.model.as_deref()) {
         Ok((_, m)) => m,
-        Err(e) => json!({"id": args.model.clone().unwrap_or_else(|| "(default model)".into()), "problem": e}),
+        Err(e) => {
+            json!({"id": args.model.clone().unwrap_or_else(|| "(default model)".into()), "problem": e})
+        }
     };
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
@@ -663,7 +1006,13 @@ fn print_doctor(args: &Args) -> Result<(), String> {
         let detail = if c.detail.is_empty() {
             String::new()
         } else {
-            let indent = " ".repeat(c.name.chars().map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 }).sum::<usize>() + 4);
+            let indent = " ".repeat(
+                c.name
+                    .chars()
+                    .map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 })
+                    .sum::<usize>()
+                    + 4,
+            );
             format!("  {}", dim(&c.detail.replace('\n', &format!("\n{indent}"))))
         };
         let _ = writeln!(o, "{mark} {}{detail}", c.name);
@@ -673,11 +1022,31 @@ fn print_doctor(args: &Args) -> Result<(), String> {
 
 /// `tango tui` without an in-process TUI: hand the terminal to the Rust client binary.
 fn spawn_tui(args: &Args) -> i32 {
-    let exe = std::env::current_exe().map(|p| p.to_path_buf()).unwrap_or_default();
-    let root = exe.parent().and_then(std::path::Path::parent).map(|p| p.to_path_buf()).unwrap_or_default();
-    let bin = std::env::var_os("TANGO_TUI").map(std::path::PathBuf::from).unwrap_or_else(|| root.join("tui").join("target").join("release").join("tango-tui"));
+    let exe = std::env::current_exe()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let root = exe
+        .parent()
+        .and_then(std::path::Path::parent)
+        .map(|p| p.to_path_buf())
+        .unwrap_or_default();
+    let bin = std::env::var_os("TANGO_TUI")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            root.join("tui")
+                .join("target")
+                .join("release")
+                .join("tango-tui")
+        });
     if !bin.exists() {
-        eprintln!("{}", red(&format!("TUI not built: {}\n  build it with: cd {} && cargo build --release", bin.display(), root.join("tui").display())));
+        eprintln!(
+            "{}",
+            red(&format!(
+                "TUI not built: {}\n  build it with: cd {} && cargo build --release",
+                bin.display(),
+                root.join("tui").display()
+            ))
+        );
         return 1;
     }
     let mut cmd = std::process::Command::new(&bin);
@@ -687,7 +1056,9 @@ fn spawn_tui(args: &Args) -> i32 {
     } else if args.pick {
         cmd.env("TANGO_PICK_SESSION", "1");
     } else if args.cont {
-        let latest = crate::session::SessionStore::list(&sessions_dir(), false).into_iter().find(|x| x["parent"].is_null());
+        let latest = crate::session::SessionStore::list(&sessions_dir(), false)
+            .into_iter()
+            .find(|x| x["parent"].is_null());
         match latest {
             None => {
                 eprintln!("{}", red("no sessions to continue yet"));
@@ -710,7 +1081,11 @@ fn spawn_tui(args: &Args) -> i32 {
     if args.readonly {
         cmd.env("TANGO_MODE", "readonly");
     }
-    let cwd = args.cwd.clone().unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
+    let cwd = args.cwd.clone().unwrap_or_else(|| {
+        std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    });
     match cmd.current_dir(cwd).status() {
         Ok(s) => s.code().unwrap_or(1),
         Err(e) => {
@@ -729,7 +1104,10 @@ fn launch_tui(args: &Args, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
             } else if args.pick {
                 std::env::set_var("TANGO_PICK_SESSION", "1");
             } else if args.cont {
-                match crate::session::SessionStore::list(&sessions_dir(), false).into_iter().find(|x| x["parent"].is_null()) {
+                match crate::session::SessionStore::list(&sessions_dir(), false)
+                    .into_iter()
+                    .find(|x| x["parent"].is_null())
+                {
                     None => {
                         eprintln!("{}", red("no sessions to continue yet"));
                         return 1;
@@ -773,14 +1151,25 @@ pub fn run(argv: Vec<String>, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
     // the launch notice follows the interface language too: --language (TANGO_LANGUAGE) over
     // the saved setting over the locale
     let launch_cfg = crate::config::load_config();
-    let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default()).filter(|o| *o != "auto").map(String::from);
-    let setting = over.unwrap_or_else(|| launch_cfg["language"].as_str().unwrap_or("auto").to_string());
+    let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default())
+        .filter(|o| *o != "auto")
+        .map(String::from);
+    let setting = over.unwrap_or_else(|| {
+        launch_cfg["language"]
+            .as_str()
+            .unwrap_or("auto")
+            .to_string()
+    });
     let launch_lang = interface_language(&setting);
     if let Some(rescued) = crate::misc::rescue_launch_dir(launch_lang) {
         std::env::set_var("TANGO_LAUNCH_NOTICE", rescued);
         if !args.serve && !args.tui {
             let home = crate::paths::home_dir();
-            let tail = if launch_lang == "zh" { format!("本次改用 {}", home.display()) } else { format!("using {} this run", home.display()) };
+            let tail = if launch_lang == "zh" {
+                format!("本次改用 {}", home.display())
+            } else {
+                format!("using {} this run", home.display())
+            };
             eprintln!("{}", dim(&format!("{rescued} — {tail}")));
         }
     }
@@ -794,7 +1183,10 @@ pub fn run(argv: Vec<String>, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
 }
 
 fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, String> {
-    let (perm, abort): (Shared<PermState>, Arc<AtomicBool>) = (Arc::new(Mutex::new(PermState::new("ask"))), Arc::new(AtomicBool::new(false)));
+    let (perm, abort): (Shared<PermState>, Arc<AtomicBool>) = (
+        Arc::new(Mutex::new(PermState::new("ask"))),
+        Arc::new(AtomicBool::new(false)),
+    );
     if let Some(task) = &args.task {
         return task_main(&args, task, &perm, &abort);
     }
@@ -808,7 +1200,6 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     }
     if args.list_models {
         let cfg = crate::config::load_config();
-        let _ = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &cfg);
         crate::gateways::refresh_catalogs(now_ms());
         let models = crate::config::try_load_models()?;
         crate::remote_presets::check_gateway_models(&models, now_ms() as f64);
@@ -816,7 +1207,10 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         return Ok(0);
     }
     if args.list_sessions {
-        let list: Vec<Value> = crate::session::SessionStore::list(&sessions_dir(), false).into_iter().filter(|x| x["parent"].is_null()).collect();
+        let list: Vec<Value> = crate::session::SessionStore::list(&sessions_dir(), false)
+            .into_iter()
+            .filter(|x| x["parent"].is_null())
+            .collect();
         print_sessions(&list);
         return Ok(0);
     }
@@ -833,7 +1227,14 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         return Err("--yes and --readonly cannot be combined".into());
     }
     if args.serve {
-        return Ok(crate::serve::run(crate::serve::Args { model: args.model.clone(), cwd: args.cwd.clone(), resume: args.resume.clone(), cont: args.cont, readonly: args.readonly, max_tool_rounds: args.max_tool_rounds }));
+        return Ok(crate::serve::run(crate::serve::Args {
+            model: args.model.clone(),
+            cwd: args.cwd.clone(),
+            resume: args.resume.clone(),
+            cont: args.cont,
+            readonly: args.readonly,
+            max_tool_rounds: args.max_tool_rounds,
+        }));
     }
     if args.tui {
         return Ok(launch_tui(&args, tui));
@@ -842,11 +1243,26 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     if args.input.is_none() && std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
         return Ok(launch_tui(&args, tui));
     }
-    perm.lock().unwrap().mode = if args.yes { "auto" } else if args.readonly { "readonly" } else { "ask" }.to_string();
+    perm.lock().unwrap().mode = if args.yes {
+        "auto"
+    } else if args.readonly {
+        "readonly"
+    } else {
+        "ask"
+    }
+    .to_string();
     if args.format.as_deref() == Some("json") {
-        let input = args.input.clone().ok_or("--format json needs a prompt (tango --format json \"<prompt>\")")?;
+        let input = args
+            .input
+            .clone()
+            .ok_or("--format json needs a prompt (tango --format json \"<prompt>\")")?;
         // nothing but JSON lines on stdout: open the agent without the tool printer
-        let run = Arc::new(Mutex::new(JsonRun { step: 0, tools: 0, total: [0; 4], cost: 0.0 }));
+        let run = Arc::new(Mutex::new(JsonRun {
+            step: 0,
+            tools: 0,
+            total: [0; 4],
+            cost: 0.0,
+        }));
         let r2 = run.clone();
         let l: Listener = Box::new(move |name: &str, p: &mut Value| r2.lock().unwrap().on(name, p));
         let o = open_agent(&args, perm.clone(), abort.clone(), vec![l])?;
@@ -855,7 +1271,10 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         }
         for src in &o.sources {
             if let Some(e) = src["error"].as_str() {
-                eprintln!("⚠ 配置文件已跳过：{}（{e}）", src["path"].as_str().unwrap_or(""));
+                eprintln!(
+                    "⚠ 配置文件已跳过：{}（{e}）",
+                    src["path"].as_str().unwrap_or("")
+                );
             }
         }
         let sid = o.store.lock().unwrap().id.clone();
@@ -881,15 +1300,29 @@ pub fn login_cmd(rest: &[String]) -> Result<i32, String> {
         let s = crate::grok_auth::status()?;
         if s["loggedIn"] == true {
             let email = s["email"].as_str().unwrap_or("");
-            print(&dim(&format!("grok: logged in as {email} (token expires {}){}", s["expiresAt"].as_str().unwrap_or(""), if s["expired"] == true { " — expired; refreshes on next use" } else { "" })));
+            print(&dim(&format!(
+                "grok: logged in as {email} (token expires {}){}",
+                s["expiresAt"].as_str().unwrap_or(""),
+                if s["expired"] == true {
+                    " — expired; refreshes on next use"
+                } else {
+                    ""
+                }
+            )));
         } else {
             print(&dim("grok: not logged in — tango login grok"));
         }
         return Ok(0);
     }
     let e = crate::grok_auth::login(&|line| eprintln!("{}", dim(&line)))?;
-    let email = e["email"].as_str().filter(|e| !e.is_empty()).unwrap_or("(no email returned)");
-    print(&format!("grok: logged in as {email} — session written to {} (the Grok CLI reads the same file)", crate::grok_auth::auth_file().display()));
+    let email = e["email"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .unwrap_or("(no email returned)");
+    print(&format!(
+        "grok: logged in as {email} — session written to {} (the Grok CLI reads the same file)",
+        crate::grok_auth::auth_file().display()
+    ));
     Ok(0)
 }
 

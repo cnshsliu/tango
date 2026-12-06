@@ -46,7 +46,6 @@
     "parity:doctor": "node --import tsx parity/leaf-doctor.mjs",
     "parity:misc": "node --import tsx parity/leaf-misc.mjs",
     "parity:tool-schemas": "node --import tsx scripts/gen-tool-schemas.mjs --check",
-    "parity:presets": "node --import tsx parity/leaf-presets.mjs",
     "parity:mcp": "node --import tsx parity/leaf-mcp.mjs",
     "parity:mcp-remote": "node --import tsx parity/leaf-mcp-remote.mjs",
     "parity:serve-cmds": "node parity/serve-cmds.mjs",

@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentBlock {
-    Text { text: String },
+    Text {
+        text: String,
+    },
     Image {
         #[serde(rename = "mimeType")]
         mime_type: String,
@@ -54,7 +56,9 @@ mod tests {
         let json = r#"{"role":"assistant","content":[{"type":"tool_call","id":"c1","name":"bash","input":{"command":"echo hi"}}]}"#;
         let m: Message = serde_json::from_str(json).unwrap();
         assert_eq!(m.role, Role::Assistant);
-        assert!(matches!(&m.content[0], ContentBlock::ToolCall { id, name, .. } if id == "c1" && name == "bash"));
+        assert!(
+            matches!(&m.content[0], ContentBlock::ToolCall { id, name, .. } if id == "c1" && name == "bash")
+        );
         let back = serde_json::to_string(&m).unwrap();
         assert!(back.contains("\"tool_call\"") && back.contains("\"input\""));
     }
@@ -62,7 +66,15 @@ mod tests {
     fn tool_result_is_error_and_image_mime() {
         let json = r#"{"role":"user","content":[{"type":"tool_result","toolCallId":"c1","content":[{"type":"text","text":"ok"}],"isError":true},{"type":"image","mimeType":"image/png","data":"AA"}]}"#;
         let m: Message = serde_json::from_str(json).unwrap();
-        assert!(matches!(&m.content[0], ContentBlock::ToolResult { is_error: Some(true), .. }));
-        assert!(matches!(&m.content[1], ContentBlock::Image { mime_type, .. } if mime_type == "image/png"));
+        assert!(matches!(
+            &m.content[0],
+            ContentBlock::ToolResult {
+                is_error: Some(true),
+                ..
+            }
+        ));
+        assert!(
+            matches!(&m.content[1], ContentBlock::Image { mime_type, .. } if mime_type == "image/png")
+        );
     }
 }

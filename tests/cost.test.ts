@@ -7,30 +7,30 @@ import { costUsd, presets } from '../src/core/models/registry.js';
 import { parseUsage } from '../src/core/models/openai.js';
 import { anthropicAdapter } from '../src/core/models/anthropic.js';
 
-const preset = (id: string) => presets.find((p) => p.id === id)!;
 const near = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-9, `${a} != ${b}`);
+// Prices no longer come from built-in presets (tknet alone ships; see models.test.ts): these
+// are the numbers of three vendor price pages, as a user would write them in models.json.
+const priced = (cost: ModelSpec['cost']): ModelSpec => ({ id: 'x/m', provider: 'x', model: 'm', api: 'openai-completions', baseUrl: 'https://x', cost } as ModelSpec);
+const terra = () => priced({ input: 1, output: 5, cacheRead: 0.05, cacheWrite: 1.25, tiers: [{ above: 272_000, input: 2, output: 7.5, cacheRead: 0.1, cacheWrite: 2.5 }] });
+const haiku = () => priced({ input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125, tiers: [{ above: 100_000, input: 0.5, output: 2.5, cacheRead: 0.05, cacheWrite: 0.625 }] });
+const grok = () => priced({ input: 2, output: 6, cacheRead: 0.5, tiers: [{ above: 199_999, input: 4, output: 12, cacheRead: 1 }] });
 
 test('costUsd bills fresh, cached and cache-write tokens separately', () => {
-  const spec = preset('openai/gpt-6.1-terra');
+  const spec = terra();
   // 100k prompt: 60k cached, 10k written, 30k fresh; 1k output
   near(costUsd(spec, { input: 100_000, output: 1_000, cacheRead: 60_000, cacheWrite: 10_000 }),
     (30_000 * 1 + 60_000 * 0.05 + 10_000 * 1.25 + 1_000 * 5) / 1e6);
 });
 
 test('costUsd moves the whole request to the long-prompt tier', () => {
-  const haiku = preset('anthropic/claude-haiku-5-5');
-  near(costUsd(haiku, { input: 100_000, output: 0 }), (100_000 * 0.1) / 1e6);
+  near(costUsd(haiku(), { input: 100_000, output: 0 }), (100_000 * 0.1) / 1e6);
   // over 100K counts cache reads too, and the cached part pays the higher read price
-  near(costUsd(haiku, { input: 100_001, output: 10, cacheRead: 90_000 }),
+  near(costUsd(haiku(), { input: 100_001, output: 10, cacheRead: 90_000 }),
     (10_001 * 0.5 + 90_000 * 0.05 + 10 * 2.5) / 1e6);
-
-  const terra = preset('openai/gpt-6.1-terra');
-  near(costUsd(terra, { input: 272_000, output: 0 }), (272_000 * 1) / 1e6);
-  near(costUsd(terra, { input: 300_000, output: 1_000 }), (300_000 * 2 + 1_000 * 7.5) / 1e6);
-
-  const grok = preset('xai/grok-4.7');
-  near(costUsd(grok, { input: 199_999, output: 0 }), (199_999 * 2) / 1e6);
-  near(costUsd(grok, { input: 200_000, output: 0 }), (200_000 * 4) / 1e6);
+  near(costUsd(terra(), { input: 272_000, output: 0 }), (272_000 * 1) / 1e6);
+  near(costUsd(terra(), { input: 300_000, output: 1_000 }), (300_000 * 2 + 1_000 * 7.5) / 1e6);
+  near(costUsd(grok(), { input: 199_999, output: 0 }), (199_999 * 2) / 1e6);
+  near(costUsd(grok(), { input: 200_000, output: 0 }), (200_000 * 4) / 1e6);
 });
 
 test('parseUsage reads cache writes and counts Gemini thinking as output', () => {

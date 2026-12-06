@@ -10,7 +10,8 @@ pub const ENV_FROM_FILE: &str = "TANGO_ENV_FROM_FILE";
 
 /// KEY=VALUE lines of an env file, quoted or not, # comments skipped.
 pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
-    let re = regex::Regex::new(r#"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$"#).unwrap();
+    let re =
+        regex::Regex::new(r#"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$"#).unwrap();
     let mut out = Vec::new();
     for line in text.split('\n') {
         if line.trim_start().starts_with('#') {
@@ -31,7 +32,12 @@ pub fn parse_env_file(text: &str) -> Vec<(String, String)> {
 
 fn stamp_of(path: &std::path::Path) -> Option<String> {
     let md = std::fs::metadata(path).ok()?;
-    let mtime = md.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let mtime = md
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_millis();
     let size = md.len();
     #[cfg(unix)]
     let ino = std::os::unix::fs::MetadataExt::ino(&md);
@@ -69,7 +75,11 @@ pub fn env_file_values() -> BTreeMap<String, String> {
             return values;
         }
     }
-    let cache = Cache { path, stamp: stamp.unwrap_or_default(), values: values.clone() };
+    let cache = Cache {
+        path,
+        stamp: stamp.unwrap_or_default(),
+        values: values.clone(),
+    };
     *guard = Some(cache);
     values
 }
@@ -126,7 +136,10 @@ pub fn child_env(extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     if names.is_empty() {
         env.remove(ENV_FROM_FILE);
     } else {
-        env.insert(ENV_FROM_FILE.to_string(), names.iter().cloned().collect::<Vec<_>>().join(","));
+        env.insert(
+            ENV_FROM_FILE.to_string(),
+            names.iter().cloned().collect::<Vec<_>>().join(","),
+        );
     }
     env
 }

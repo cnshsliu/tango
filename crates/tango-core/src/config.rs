@@ -1,6 +1,6 @@
 //! Global config (~/.tango/config.json), key resolution and model picking.
 //! Mirrors src/core/config.ts + models/util.ts (M2a: global layer; project layers and the
-//! remote/catalog layers land with their milestones). Built-ins come from shared/presets.json
+//! remote/catalog layers land with their milestones). Built-ins come from shared/builtin-models.json
 //! so TS and Rust read one table.
 use crate::env_file::env_value;
 use crate::fs_retry::rename_retry;
@@ -35,7 +35,10 @@ pub fn save_config(cfg: &Value) -> std::io::Result<()> {
         }
     }
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Object(merged)).unwrap() + "\n")?;
+    std::fs::write(
+        &tmp,
+        serde_json::to_string_pretty(&Value::Object(merged)).unwrap() + "\n",
+    )?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -48,7 +51,10 @@ const ENV_NAME: &str = r"^[A-Z_][A-Z0-9_]*$";
 
 pub fn key_env_name(spec: &Value) -> Option<String> {
     let k = spec["apiKey"].as_str()?;
-    regex::Regex::new(ENV_NAME).unwrap().is_match(k).then(|| k.to_string())
+    regex::Regex::new(ENV_NAME)
+        .unwrap()
+        .is_match(k)
+        .then(|| k.to_string())
 }
 
 /// The spec's key: the named variable (user env first, then ~/.tango/env) or the literal apiKey.
@@ -61,7 +67,10 @@ pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
     }
     if let Some(k) = spec["apiKey"].as_str() {
         if k.starts_with('$') {
-            return Err(format!("{id}: apiKey \"{k}\": write the variable name without \"$\" ({})", &k[1..]));
+            return Err(format!(
+                "{id}: apiKey \"{k}\": write the variable name without \"$\" ({})",
+                &k[1..]
+            ));
         }
         if let Some(env) = key_env_name(spec) {
             // the model's own key first, then (on xAI's models) the Grok login session
@@ -142,7 +151,7 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Built-ins (shared/presets.json) then ~/.tango/models.json; later layer wins on id.
+/// Built-ins (shared/builtin-models.json) then ~/.tango/models.json; later layer wins on id.
 /// loadModels, lenient: an unreadable models.json yields an empty list (TS callers' `.catch(() => [])`).
 pub fn load_models() -> Vec<Value> {
     try_load_models().unwrap_or_default()
@@ -150,7 +159,11 @@ pub fn load_models() -> Vec<Value> {
 
 /// loadModels: a models.json that is not valid JSON is an error naming the file.
 pub fn try_load_models() -> Result<Vec<Value>, String> {
-    let builtin: Vec<Value> = serde_json::from_str(include_str!("../../../shared/presets.json")).unwrap_or_default();
+    let mut builtin: Vec<Value> =
+        serde_json::from_str(include_str!("../../../shared/builtin-models.json"))
+            .unwrap_or_default();
+    // address and key variable live on the gateway; the file's copies do not win
+    stamp_gateway_source(&mut builtin);
     // like readJson: a missing or unparsable models.json counts as none
     let path = tango_dir().join("models.json");
     let user: Vec<Value> = match std::fs::read_to_string(&path) {
@@ -161,11 +174,108 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
             Err(e) => return Err(format!("{}: invalid JSON — {e}", path.to_string_lossy())),
         },
     };
-    let remote = if crate::remote_presets::remote_presets_enabled(&load_config()) { crate::remote_presets::read_presets_cache_sync().map(|c| c["data"].clone()) } else { None };
-    let base = crate::remote_presets::merge_presets(&builtin, remote.as_ref(), &user);
-    let known: std::collections::HashSet<String> = base.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-    let extra: Vec<Value> = crate::gateways::catalog_specs().into_iter().filter(|m| !known.contains(m["id"].as_str().unwrap_or(""))).collect();
-    Ok(base.into_iter().chain(extra).collect())
+    let base = crate::remote_presets::merge_presets(&builtin, &user);
+    let user_ids: std::collections::HashSet<String> = user
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(String::from))
+        .collect();
+    Ok(fold_live_catalog(
+        base,
+        &user_ids,
+        &crate::gateways::catalog_specs(),
+    ))
+}
+
+/// A gateway that has a cached `/models` list is listed from that cache alone.
+/// A preset with the same id only fills in price, context and reasoning — the
+/// fields `/models` does not send. With no cache, the presets stay so a start
+/// still has the offline default. `models.json` entries are never replaced.
+pub fn fold_live_catalog(
+    base: Vec<Value>,
+    user_ids: &std::collections::HashSet<String>,
+    catalog: &[Value],
+) -> Vec<Value> {
+    let mut by_provider: std::collections::BTreeMap<String, Vec<&Value>> =
+        std::collections::BTreeMap::new();
+    for spec in catalog {
+        let Some(provider) = spec["provider"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if spec["id"].as_str().unwrap_or("").is_empty() {
+            continue;
+        }
+        by_provider
+            .entry(provider.to_string())
+            .or_default()
+            .push(spec);
+    }
+    if by_provider.is_empty() {
+        return base;
+    }
+    let prior: std::collections::HashMap<String, Value> = base
+        .iter()
+        .filter_map(|m| m["id"].as_str().map(|id| (id.to_string(), m.clone())))
+        .collect();
+    let mut emitted = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    let mut emit = |provider: &str, out: &mut Vec<Value>| {
+        if !emitted.insert(provider.to_string()) {
+            return;
+        }
+        for spec in by_provider.get(provider).into_iter().flatten() {
+            let id = spec["id"].as_str().unwrap_or("");
+            if user_ids.contains(id) {
+                continue;
+            }
+            let mut row = (*spec).clone();
+            if let Some(prev) = prior.get(id) {
+                for key in [
+                    "contextWindow",
+                    "maxTokens",
+                    "cost",
+                    "reasoning",
+                    "vision",
+                    "efforts",
+                ] {
+                    if prev.get(key).is_some_and(|v| !v.is_null()) {
+                        row[key] = prev[key].clone();
+                    }
+                }
+            }
+            out.push(row);
+        }
+    };
+    for m in &base {
+        let provider = m["provider"].as_str().unwrap_or("");
+        let id = m["id"].as_str().unwrap_or("");
+        if by_provider.contains_key(provider) {
+            emit(provider, &mut out);
+            if user_ids.contains(id) {
+                out.push(m.clone());
+            }
+            continue;
+        }
+        out.push(m.clone());
+    }
+    for provider in by_provider.keys() {
+        emit(provider, &mut out);
+    }
+    out
+}
+
+fn stamp_gateway_source(models: &mut [Value]) {
+    let gateways = crate::gateways::gateways();
+    for m in models.iter_mut() {
+        let Some(provider) = m["provider"].as_str() else {
+            continue;
+        };
+        let Some(g) = gateways.iter().find(|g| g.id == provider) else {
+            continue;
+        };
+        m["baseUrl"] = Value::String(g.base_url.to_string());
+        m["apiKey"] = Value::String(g.key_env.to_string());
+        m["platform"] = Value::String(g.label.to_string());
+    }
 }
 
 /// Exact id, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.
@@ -173,14 +283,24 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
     let q = wanted
         .map(String::from)
         .or_else(|| cfg["model"].as_str().map(String::from))
-        .map(|q| q.replace("hub-tknet/", "tkhub/").replace("hub-ruaara/", "ruaara/"));
+        .map(|q| {
+            q.replace("hub-tknet/", "tkhub/")
+                .replace("hub-ruaara/", "ruaara/")
+        });
     if let Some(q) = q {
         if let Some(m) = models.iter().find(|m| m["id"].as_str() == Some(q.as_str())) {
             return Ok(m.clone());
         }
-        let words: Vec<String> = q.to_lowercase().split_whitespace().map(String::from).collect();
+        let words: Vec<String> = q
+            .to_lowercase()
+            .split_whitespace()
+            .map(String::from)
+            .collect();
         let hit = |id: &str| words.iter().all(|w| fuzzy_match(id, w));
-        let hits: Vec<&Value> = models.iter().filter(|m| hit(m["id"].as_str().unwrap_or(""))).collect();
+        let hits: Vec<&Value> = models
+            .iter()
+            .filter(|m| hit(m["id"].as_str().unwrap_or("")))
+            .collect();
         if hits.len() == 1 {
             return Ok(hits[0].clone());
         }
@@ -188,18 +308,37 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
         let mut ranked = hits.clone();
         ranked.sort_by_key(|m| !m["id"].as_str().unwrap_or("").to_lowercase().contains(&ql));
         if ranked.len() > 1 {
-            let names: Vec<String> = ranked.iter().take(6).map(|m| m["id"].as_str().unwrap_or("").to_string()).collect();
-            return Err(format!("ambiguous model \"{q}\": {}{}", names.join(", "), if ranked.len() > 6 { " …" } else { "" }));
+            let names: Vec<String> = ranked
+                .iter()
+                .take(6)
+                .map(|m| m["id"].as_str().unwrap_or("").to_string())
+                .collect();
+            return Err(format!(
+                "ambiguous model \"{q}\": {}{}",
+                names.join(", "),
+                if ranked.len() > 6 { " …" } else { "" }
+            ));
         }
         let near: Vec<String> = models
             .iter()
-            .filter(|m| hit(m["id"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("")))
+            .filter(|m| {
+                hit(m["id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(""))
+            })
             .take(6)
             .map(|m| m["id"].as_str().unwrap_or("").to_string())
             .collect();
         return Err(format!(
             "unknown model \"{q}\"{}. Run `tango --models` to list what is available.",
-            if near.is_empty() { String::new() } else { format!(". Did you mean: {}?", near.join(", ")) }
+            if near.is_empty() {
+                String::new()
+            } else {
+                format!(". Did you mean: {}?", near.join(", "))
+            }
         ));
     }
     if let Some(m) = models.iter().find(|m| has_key(m)) {
@@ -210,7 +349,10 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
 
 /// Offline selection first; a keyed gateway with no usable cached model gets one live catalog
 /// fetch. This bootstraps fresh TokenHub/Ruaara-only installs without networking on normal starts.
-pub fn pick_model_with_catalogs(cfg: &Value, wanted: Option<&str>) -> Result<(Vec<Value>, Value), String> {
+pub fn pick_model_with_catalogs(
+    cfg: &Value,
+    wanted: Option<&str>,
+) -> Result<(Vec<Value>, Value), String> {
     let mut models = try_load_models()?;
     match pick_model(&models, cfg, wanted) {
         Ok(model) => Ok((models, model)),
@@ -221,7 +363,10 @@ pub fn pick_model_with_catalogs(cfg: &Value, wanted: Option<&str>) -> Result<(Ve
             if !keyed {
                 return Err(first_error);
             }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
             crate::gateways::refresh_catalogs(now);
             models = try_load_models()?;
             let model = pick_model(&models, cfg, wanted)?;
@@ -234,6 +379,48 @@ pub fn pick_model_with_catalogs(cfg: &Value, wanted: Option<&str>) -> Result<(Ve
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn live_catalog_replaces_presets_and_keeps_their_price() {
+        let base = vec![
+            json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":1000000,"cost":{"input":1.73,"output":8.65}}),
+            json!({"id":"tknet/claude-fable-5-1","provider":"tknet","contextWindow":1000000}),
+            json!({"id":"zhipu-plan/glm-5.4","provider":"zhipu-plan"}),
+        ];
+        let catalog = vec![
+            json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":128000}),
+            json!({"id":"tknet/claude-haiku-5-5","provider":"tknet","contextWindow":128000}),
+            json!({"id":"tkhub/gpt-6-sol","provider":"tkhub","contextWindow":128000}),
+        ];
+        let user = std::collections::HashSet::from(["zhipu-plan/glm-5.4".to_string()]);
+        let ids: Vec<String> = fold_live_catalog(base, &user, &catalog)
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "tknet/claude-sonnet-5-5",
+                "tknet/claude-haiku-5-5",
+                "zhipu-plan/glm-5.4",
+                "tkhub/gpt-6-sol"
+            ]
+        );
+        let folded = fold_live_catalog(
+            vec![
+                json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":1000000,"cost":{"input":1.73,"output":8.65}}),
+            ],
+            &std::collections::HashSet::new(),
+            &catalog,
+        );
+        let sonnet = folded
+            .iter()
+            .find(|m| m["id"] == "tknet/claude-sonnet-5-5")
+            .unwrap();
+        assert_eq!(sonnet["contextWindow"], 1000000);
+        assert_eq!(sonnet["cost"]["input"], 1.73);
+        assert!(folded.iter().all(|m| m["id"] != "tknet/claude-fable-5-1"));
+    }
+
     #[test]
     fn fuzzy_subsequence() {
         assert!(fuzzy_match("zhipu-plan/glm-5.4", "glm54"));
@@ -248,11 +435,23 @@ mod tests {
             json!({"id":"zhipu-plan/glm-5.4-air","apiKey":"NOPE_B"}),
             json!({"id":"mock/mock","apiKey":"NOPE_C"}),
         ];
-        assert_eq!(pick_model(&models, &json!({}), Some("mock/mock")).unwrap()["id"], "mock/mock");
-        assert_eq!(pick_model(&models, &json!({}), Some("mock")).unwrap()["id"], "mock/mock");
-        assert!(pick_model(&models, &json!({}), Some("glm54")).unwrap_err().starts_with("ambiguous"));
-        assert!(pick_model(&models, &json!({}), Some("zzz")).unwrap_err().starts_with("unknown model"));
-        assert!(pick_model(&models, &json!({}), None).unwrap_err().contains("no model configured"));
+        assert_eq!(
+            pick_model(&models, &json!({}), Some("mock/mock")).unwrap()["id"],
+            "mock/mock"
+        );
+        assert_eq!(
+            pick_model(&models, &json!({}), Some("mock")).unwrap()["id"],
+            "mock/mock"
+        );
+        assert!(pick_model(&models, &json!({}), Some("glm54"))
+            .unwrap_err()
+            .starts_with("ambiguous"));
+        assert!(pick_model(&models, &json!({}), Some("zzz"))
+            .unwrap_err()
+            .starts_with("unknown model"));
+        assert!(pick_model(&models, &json!({}), None)
+            .unwrap_err()
+            .contains("no model configured"));
     }
     #[test]
     fn hub_only_fresh_install_fetches_before_selection() {
@@ -266,15 +465,33 @@ mod tests {
             let n = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..n]);
             assert!(request.starts_with("GET /v1/models "), "{request}");
-            assert!(request.contains("authorization: Bearer hub-test-key") || request.contains("Authorization: Bearer hub-test-key"), "{request}");
+            assert!(
+                request.contains("authorization: Bearer hub-test-key")
+                    || request.contains("Authorization: Bearer hub-test-key"),
+                "{request}"
+            );
             let body = r#"{"data":[{"id":"hub-only-model"}]}"#;
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         });
-        let dir = std::env::temp_dir().join(format!("tango-gateway-bootstrap-rs-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("tango-gateway-bootstrap-rs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let names = ["TANGO_HOME", "TANGO_PRESETS", "TANGO_ENV_FROM_FILE", "TANGO_GATEWAYS_JSON", "HUB_TKNET_API_KEY", "TKNET_API_KEY", "HUB_RUAARA_API_KEY", "NO_PROXY", "no_proxy"];
-        let saved: Vec<_> = names.iter().map(|n| ((*n).to_string(), std::env::var_os(n))).collect();
+        let names = [
+            "TANGO_HOME",
+            "TANGO_PRESETS",
+            "TANGO_ENV_FROM_FILE",
+            "TANGO_GATEWAYS_JSON",
+            "HUB_TKNET_API_KEY",
+            "TKNET_API_KEY",
+            "HUB_RUAARA_API_KEY",
+            "NO_PROXY",
+            "no_proxy",
+        ];
+        let saved: Vec<_> = names
+            .iter()
+            .map(|n| ((*n).to_string(), std::env::var_os(n)))
+            .collect();
         std::env::set_var("TANGO_HOME", &dir);
         std::env::set_var("TANGO_PRESETS", "off");
         std::env::remove_var("TANGO_ENV_FROM_FILE");
@@ -285,7 +502,8 @@ mod tests {
         std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
         std::env::set_var("no_proxy", "127.0.0.1,localhost");
 
-        let (_, explicit) = pick_model_with_catalogs(&json!({}), Some("tkhub/hub-only-model")).unwrap();
+        let (_, explicit) =
+            pick_model_with_catalogs(&json!({}), Some("tkhub/hub-only-model")).unwrap();
         assert_eq!(explicit["id"], "tkhub/hub-only-model");
         let (_, automatic) = pick_model_with_catalogs(&json!({}), None).unwrap();
         assert_eq!(automatic["id"], "tkhub/hub-only-model");

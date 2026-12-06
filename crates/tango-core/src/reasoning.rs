@@ -24,7 +24,11 @@ pub fn is_effort_off(level: &str) -> bool {
 
 fn both_off(levels: &[&str]) -> Vec<String> {
     if levels.iter().any(|l| is_effort_off(l)) {
-        let mut v: Vec<String> = levels.iter().filter(|l| !is_effort_off(l)).map(|s| s.to_string()).collect();
+        let mut v: Vec<String> = levels
+            .iter()
+            .filter(|l| !is_effort_off(l))
+            .map(|s| s.to_string())
+            .collect();
         v.push("none".into());
         v
     } else {
@@ -42,23 +46,48 @@ pub struct ClaudeInfo {
 pub fn claude_info(model: &str) -> Option<ClaudeInfo> {
     let id = model.to_lowercase();
     let id = id.rsplit('/').next().unwrap_or("");
-    let re = Regex::new(r"(?:^|claude-)(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d+))?").unwrap();
+    let re =
+        Regex::new(r"(?:^|claude-)(opus|sonnet|haiku|fable|mythos)-(\d+)(?:[.-](\d+))?").unwrap();
     let re2 = Regex::new(r"claude-(\d+)(?:[.-](\d+))?-(opus|sonnet|haiku|fable|mythos)").unwrap();
     let (family, major, minor) = if let Some(m) = re.captures(id) {
-        (m.get(1).unwrap().as_str().to_string(), m.get(2).unwrap().as_str().parse().unwrap_or(0), m.get(3).map(|x| x.as_str().parse().unwrap_or(0)).unwrap_or(0))
+        (
+            m.get(1).unwrap().as_str().to_string(),
+            m.get(2).unwrap().as_str().parse().unwrap_or(0),
+            m.get(3)
+                .map(|x| x.as_str().parse().unwrap_or(0))
+                .unwrap_or(0),
+        )
     } else if let Some(m) = re2.captures(id) {
-        (m.get(3).unwrap().as_str().to_string(), m.get(1).unwrap().as_str().parse().unwrap_or(0), m.get(2).map(|x| x.as_str().parse().unwrap_or(0)).unwrap_or(0))
+        (
+            m.get(3).unwrap().as_str().to_string(),
+            m.get(1).unwrap().as_str().parse().unwrap_or(0),
+            m.get(2)
+                .map(|x| x.as_str().parse().unwrap_or(0))
+                .unwrap_or(0),
+        )
     } else {
         return None;
     };
-    Some(ClaudeInfo { modern: major > 4 || (major == 4 && minor >= 6), family, major, minor })
+    Some(ClaudeInfo {
+        modern: major > 4 || (major == 4 && minor >= 6),
+        family,
+        major,
+        minor,
+    })
 }
 
 fn glm_info(model: &str) -> Option<(u32, u32)> {
     let id = model.to_lowercase();
     let id = id.rsplit('/').next().unwrap_or("");
-    let m = Regex::new(r"^glm-(\d+)(?:[.-](\d+))?").unwrap().captures(id)?;
-    Some((m.get(1).unwrap().as_str().parse().unwrap_or(0), m.get(2).map(|x| x.as_str().parse().unwrap_or(0)).unwrap_or(0)))
+    let m = Regex::new(r"^glm-(\d+)(?:[.-](\d+))?")
+        .unwrap()
+        .captures(id)?;
+    Some((
+        m.get(1).unwrap().as_str().parse().unwrap_or(0),
+        m.get(2)
+            .map(|x| x.as_str().parse().unwrap_or(0))
+            .unwrap_or(0),
+    ))
 }
 
 fn base_id(model: &str) -> String {
@@ -69,7 +98,10 @@ fn base_id(model: &str) -> String {
 
 pub fn efforts_for(spec: &Value) -> Vec<String> {
     if let Some(a) = spec["efforts"].as_array() {
-        return a.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        return a
+            .iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect();
     }
     if spec["reasoning"] == json!(false) {
         return Vec::new();
@@ -77,7 +109,11 @@ pub fn efforts_for(spec: &Value) -> Vec<String> {
     let id = base_id(spec["model"].as_str().unwrap_or(""));
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     if let Some(c) = claude_info(&id) {
-        return if c.modern { s(&["low", "medium", "high", "xhigh", "max"]) } else { s(&["low", "medium", "high"]) };
+        return if c.modern {
+            s(&["low", "medium", "high", "xhigh", "max"])
+        } else {
+            s(&["low", "medium", "high"])
+        };
     }
     if let Some((major, minor)) = glm_info(&id) {
         if major > 5 || (major == 5 && minor >= 3) {
@@ -90,7 +126,10 @@ pub fn efforts_for(spec: &Value) -> Vec<String> {
     }
     let rules: &[(&str, &[&str])] = &[
         (r"^gpt-5\.5-pro", &["medium", "high", "xhigh"]),
-        (r"^gpt-5(\.\d+)?-codex", &["none", "low", "medium", "high", "xhigh"]),
+        (
+            r"^gpt-5(\.\d+)?-codex",
+            &["none", "low", "medium", "high", "xhigh"],
+        ),
         (r"^gpt-5", &["none", "low", "medium", "high", "xhigh"]),
         (r"^gpt-6", &["low", "medium", "high", "xhigh", "max"]),
         (r"^o[134](?:-|$)", &["low", "medium", "high"]),
@@ -118,12 +157,21 @@ pub fn anthropic_effort(model: &str, level: &str, max_tokens: u64) -> Value {
     let claude = claude_info(model);
     if let Some(c) = &claude {
         if !c.modern {
-            let mut budget: u64 = if level == "high" { 16_000 } else if level == "medium" { 8_000 } else { 4_000 };
+            let mut budget: u64 = if level == "high" {
+                16_000
+            } else if level == "medium" {
+                8_000
+            } else {
+                4_000
+            };
             budget = budget.min(max_tokens.saturating_sub(1024).max(1024));
             let mut out = Map::new();
             out.insert("max_tokens".into(), json!(max_tokens.max(budget + 1024)));
             if !off {
-                out.insert("thinking".into(), json!({"type":"enabled","budget_tokens":budget}));
+                out.insert(
+                    "thinking".into(),
+                    json!({"type":"enabled","budget_tokens":budget}),
+                );
             }
             return Value::Object(out);
         }
@@ -148,7 +196,10 @@ pub fn openai_effort(model: &str, base_url: &str, level: &str) -> Value {
         out.insert("reasoning_effort".into(), json!(level));
     }
     if Regex::new(r"deepseek|glm").unwrap().is_match(id) {
-        out.insert("thinking".into(), json!({"type": if off { "disabled" } else { "enabled" }}));
+        out.insert(
+            "thinking".into(),
+            json!({"type": if off { "disabled" } else { "enabled" }}),
+        );
     }
     if id.contains("qwen") {
         out.insert("enable_thinking".into(), json!(!off));
@@ -161,24 +212,66 @@ mod tests {
     use super::*;
     #[test]
     fn families_and_levels() {
-        assert_eq!(efforts_for(&json!({"model":"claude-opus-5-5"})), vec!["low", "medium", "high", "xhigh", "max"]);
-        assert_eq!(efforts_for(&json!({"model":"claude-sonnet-4-5"})), vec!["low", "medium", "high"]);
-        assert_eq!(efforts_for(&json!({"model":"glm-5.4"})), vec!["low", "high", "max"]);
-        assert_eq!(efforts_for(&json!({"model":"glm-5.2"})), vec!["low", "medium", "high", "xhigh", "max", "none"]);
-        assert_eq!(efforts_for(&json!({"model":"gpt-5.5-pro"})), vec!["medium", "high", "xhigh"]);
-        assert_eq!(efforts_for(&json!({"model":"qwen3.8-max"})), vec!["low", "medium", "xhigh"]);
+        assert_eq!(
+            efforts_for(&json!({"model":"claude-opus-5-5"})),
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            efforts_for(&json!({"model":"claude-sonnet-4-5"})),
+            vec!["low", "medium", "high"]
+        );
+        assert_eq!(
+            efforts_for(&json!({"model":"glm-5.4"})),
+            vec!["low", "high", "max"]
+        );
+        assert_eq!(
+            efforts_for(&json!({"model":"glm-5.2"})),
+            vec!["low", "medium", "high", "xhigh", "max", "none"]
+        );
+        assert_eq!(
+            efforts_for(&json!({"model":"gpt-5.5-pro"})),
+            vec!["medium", "high", "xhigh"]
+        );
+        assert_eq!(
+            efforts_for(&json!({"model":"qwen3.8-max"})),
+            vec!["low", "medium", "xhigh"]
+        );
         assert!(efforts_for(&json!({"model":"kimi-k2.7"})).is_empty());
-        assert_eq!(efforts_for(&json!({"model":"unknown"})), vec!["low", "medium", "high"]);
+        assert_eq!(
+            efforts_for(&json!({"model":"unknown"})),
+            vec!["low", "medium", "high"]
+        );
         assert!(efforts_for(&json!({"model":"x","reasoning":false})).is_empty());
-        assert_eq!(efforts_for(&json!({"model":"x","efforts":["a"]})), vec!["a"]);
+        assert_eq!(
+            efforts_for(&json!({"model":"x","efforts":["a"]})),
+            vec!["a"]
+        );
     }
     #[test]
     fn effort_spellings() {
-        assert_eq!(openai_effort("glm-5.4", "https://x/v1", "high"), json!({"reasoning_effort":"high","thinking":{"type":"enabled"}}));
-        assert_eq!(openai_effort("qwen3.8-max", "https://x/v1", "none"), json!({"reasoning_effort":"none","enable_thinking":false}));
-        assert_eq!(openai_effort("m", "https://openrouter.ai/api/v1", "low"), json!({"reasoning":{"effort":"low"}}));
-        assert_eq!(anthropic_effort("claude-opus-5-5", "high", 8192), json!({"max_tokens":8192,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}}));
-        assert_eq!(anthropic_effort("claude-sonnet-4-5", "high", 8192), json!({"max_tokens":8192,"thinking":{"type":"enabled","budget_tokens":7168}}));
-        assert_eq!(anthropic_effort("glm-5.4", "none", 8192), json!({"max_tokens":8192,"thinking":{"type":"disabled"}}));
+        assert_eq!(
+            openai_effort("glm-5.4", "https://x/v1", "high"),
+            json!({"reasoning_effort":"high","thinking":{"type":"enabled"}})
+        );
+        assert_eq!(
+            openai_effort("qwen3.8-max", "https://x/v1", "none"),
+            json!({"reasoning_effort":"none","enable_thinking":false})
+        );
+        assert_eq!(
+            openai_effort("m", "https://openrouter.ai/api/v1", "low"),
+            json!({"reasoning":{"effort":"low"}})
+        );
+        assert_eq!(
+            anthropic_effort("claude-opus-5-5", "high", 8192),
+            json!({"max_tokens":8192,"thinking":{"type":"adaptive"},"output_config":{"effort":"high"}})
+        );
+        assert_eq!(
+            anthropic_effort("claude-sonnet-4-5", "high", 8192),
+            json!({"max_tokens":8192,"thinking":{"type":"enabled","budget_tokens":7168}})
+        );
+        assert_eq!(
+            anthropic_effort("glm-5.4", "none", 8192),
+            json!({"max_tokens":8192,"thinking":{"type":"disabled"}})
+        );
     }
 }

@@ -30,10 +30,22 @@ pub struct StreamFail {
 
 impl StreamFail {
     fn plain(message: String) -> Self {
-        StreamFail { message, retry: "no", reason: String::new(), blocked: None, aborted: false }
+        StreamFail {
+            message,
+            retry: "no",
+            reason: String::new(),
+            blocked: None,
+            aborted: false,
+        }
     }
     fn aborted() -> Self {
-        StreamFail { message: "aborted".into(), retry: "no", reason: String::new(), blocked: None, aborted: true }
+        StreamFail {
+            message: "aborted".into(),
+            retry: "no",
+            reason: String::new(),
+            blocked: None,
+            aborted: true,
+        }
     }
 }
 
@@ -88,7 +100,10 @@ fn gave_up(n: u64) -> String {
     if n == 0 {
         String::new()
     } else {
-        format!(" (gave up after {n} {})", if n == 1 { "retry" } else { "retries" })
+        format!(
+            " (gave up after {n} {})",
+            if n == 1 { "retry" } else { "retries" }
+        )
     }
 }
 
@@ -97,10 +112,24 @@ fn fail(spec: &Value, url: &str, status: u16, body: &str, retried: u64) -> Strea
     let id = spec["id"].as_str().unwrap_or("?");
     let text: String = body.chars().take(2000).collect();
     if let Some(b) = crate::modelutil::content_block_detail(&text) {
-        return StreamFail { message: format!("{id}: content policy refusal ({b})"), retry: "no", reason: String::new(), blocked: Some(b), aborted: false };
+        return StreamFail {
+            message: format!("{id}: content policy refusal ({b})"),
+            retry: "no",
+            reason: String::new(),
+            blocked: Some(b),
+            aborted: false,
+        };
     }
     let env = crate::modelutil::key_env_name(spec);
-    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(|h| match u.port() { Some(p) => format!("{h}:{p}"), None => h.to_string() })).unwrap_or_default();
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
+        })
+        .unwrap_or_default();
     let after = gave_up(retried);
     let hint = if status == 401 || status == 403 {
         format!("\n{host} rejected the key {}. China and international accounts use different keys; check the key matches this endpoint.", env.map(|e| format!("from {e}")).unwrap_or_else(|| "set in apiKey".into()))
@@ -111,22 +140,48 @@ fn fail(spec: &Value, url: &str, status: u16, body: &str, retried: u64) -> Strea
     } else {
         String::new()
     };
-    StreamFail::plain(format!("{}{hint}", crate::jsstr::trim(&format!("{id}: HTTP {status} {text}"))))
+    StreamFail::plain(format!(
+        "{}{hint}",
+        crate::jsstr::trim(&format!("{id}: HTTP {status} {text}"))
+    ))
 }
 
 /// POST JSON; retries network errors and RETRY_STATUS with backoff. Returns the 200 response.
-pub fn post_json(spec: &Value, url: &str, headers: &[(&str, String)], body: &Value, r: &Request, on_retry: &mut dyn FnMut(Value)) -> Result<ureq::Response, StreamFail> {
+pub fn post_json(
+    spec: &Value,
+    url: &str,
+    headers: &[(&str, String)],
+    body: &Value,
+    r: &Request,
+    on_retry: &mut dyn FnMut(Value),
+) -> Result<ureq::Response, StreamFail> {
     let max = crate::modelutil::retry_count(spec, r.retries);
-    let parsed = url::Url::parse(url).map_err(|e| StreamFail::plain(format!("{}: invalid URL {url}: {e}", spec["id"].as_str().unwrap_or("?"))))?;
-    let host = match parsed.port() { Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")), None => parsed.host_str().unwrap_or("").to_string() };
-    let agent = crate::net::agent_for(url, Duration::from_secs(30), Duration::from_millis(STREAM_IDLE_MS)).build();
+    let parsed = url::Url::parse(url).map_err(|e| {
+        StreamFail::plain(format!(
+            "{}: invalid URL {url}: {e}",
+            spec["id"].as_str().unwrap_or("?")
+        ))
+    })?;
+    let host = match parsed.port() {
+        Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
+        None => parsed.host_str().unwrap_or("").to_string(),
+    };
+    let agent = crate::net::agent_for(
+        url,
+        Duration::from_secs(30),
+        Duration::from_millis(STREAM_IDLE_MS),
+    )
+    .build();
     let payload = serde_json::to_string(body).unwrap_or_default();
     let mut attempt: u64 = 0;
     loop {
         if r.abort.load(Ordering::Relaxed) {
             return Err(StreamFail::aborted());
         }
-        let mut q = agent.post(url).set("content-type", "application/json").set("user-agent", TANGO_UA);
+        let mut q = agent
+            .post(url)
+            .set("content-type", "application/json")
+            .set("user-agent", TANGO_UA);
         for (k, v) in headers {
             q = q.set(k, v);
         }
@@ -144,12 +199,17 @@ pub fn post_json(spec: &Value, url: &str, headers: &[(&str, String)], body: &Val
                 let (msg, code) = net_code(&t);
                 let reason = crate::modelutil::describe_net_error(&msg, code);
                 if attempt >= max {
-                    return Err(StreamFail::plain(format!("{}: cannot reach {host}: {reason}{}", spec["id"].as_str().unwrap_or("?"), gave_up(attempt))));
+                    return Err(StreamFail::plain(format!(
+                        "{}: cannot reach {host}: {reason}{}",
+                        spec["id"].as_str().unwrap_or("?"),
+                        gave_up(attempt)
+                    )));
                 }
                 (reason, None)
             }
         };
-        let wait = wait_hint.unwrap_or_else(|| (RETRY_BASE_MS << attempt.min(20)).min(RETRY_MAX_MS));
+        let wait =
+            wait_hint.unwrap_or_else(|| (RETRY_BASE_MS << attempt.min(20)).min(RETRY_MAX_MS));
         on_retry(json!({"attempt": attempt + 1, "max": max, "reason": reason, "delayMs": wait}));
         sleep_abortable(wait, &r.abort)?;
         attempt += 1;
@@ -157,7 +217,10 @@ pub fn post_json(spec: &Value, url: &str, headers: &[(&str, String)], body: &Val
 }
 
 fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 enum Fold {
@@ -190,22 +253,48 @@ impl Fold {
 }
 
 /// One request: post, then fold the SSE body line by line. `started` flips at the first event.
-fn stream_once(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn FnMut(Value), started: &mut bool) -> Result<Value, StreamFail> {
+fn stream_once(
+    r: &Request,
+    on_event: &mut dyn FnMut(&Value),
+    on_retry: &mut dyn FnMut(Value),
+    started: &mut bool,
+) -> Result<Value, StreamFail> {
     let spec = r.spec;
-    let base = spec["baseUrl"].as_str().unwrap_or("").trim_end_matches('/').to_string();
+    let base = spec["baseUrl"]
+        .as_str()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
     let anthropic = spec["api"] == "anthropic-messages";
     let key = crate::config::resolve_api_key(spec).map_err(StreamFail::plain)?;
     let (url, headers, body, mut fold) = if anthropic {
-        (format!("{base}/messages"), vec![("x-api-key", key), ("anthropic-version", "2023-06-01".to_string())], crate::anthropic::request_body(spec, r.req), Fold::Anthropic(crate::anthropic::Folder::new(spec["id"].as_str().unwrap_or("?"))))
+        (
+            format!("{base}/messages"),
+            vec![
+                ("x-api-key", key),
+                ("anthropic-version", "2023-06-01".to_string()),
+            ],
+            crate::anthropic::request_body(spec, r.req),
+            Fold::Anthropic(crate::anthropic::Folder::new(
+                spec["id"].as_str().unwrap_or("?"),
+            )),
+        )
     } else {
-        (format!("{base}/chat/completions"), vec![("authorization", format!("Bearer {key}"))], crate::openai::request_body(spec, r.req), Fold::OpenAi(crate::openai::Folder::new(spec)))
+        (
+            format!("{base}/chat/completions"),
+            vec![("authorization", format!("Bearer {key}"))],
+            crate::openai::request_body(spec, r.req),
+            Fold::OpenAi(crate::openai::Folder::new(spec)),
+        )
     };
     let res = post_json(spec, &url, &headers, &body, r, on_retry)?;
     let mut reader = BufReader::new(res.into_reader());
     let mut raw: Vec<u8> = Vec::new();
     let mut handle = |line: &str, fold: &mut Fold, started: &mut bool| -> Result<(), StreamFail> {
         let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some(data) = line.strip_prefix("data:") else { return Ok(()) };
+        let Some(data) = line.strip_prefix("data:") else {
+            return Ok(());
+        };
         match fold.feed(data.trim()) {
             Ok(evs) => {
                 for ev in evs {
@@ -215,7 +304,13 @@ fn stream_once(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn
                 Ok(())
             }
             Err(message) => Err(match fold.api_error() {
-                Some((retry, reason, blocked)) => StreamFail { message, retry, reason, blocked, aborted: false },
+                Some((retry, reason, blocked)) => StreamFail {
+                    message,
+                    retry,
+                    reason,
+                    blocked,
+                    aborted: false,
+                },
                 None => StreamFail::plain(message),
             }),
         }
@@ -245,12 +340,25 @@ fn stream_once(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn
                 if r.abort.load(Ordering::Relaxed) {
                     return Err(StreamFail::aborted());
                 }
-                let timed_out = matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock);
-                let reason = if timed_out { format!("stream stalled: no data for {}s", STREAM_IDLE_MS / 1000) } else { e.to_string() };
+                let timed_out = matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                );
+                let reason = if timed_out {
+                    format!("stream stalled: no data for {}s", STREAM_IDLE_MS / 1000)
+                } else {
+                    e.to_string()
+                };
                 if !timed_out {
                     return Err(StreamFail::plain(reason));
                 }
-                return Err(StreamFail { message: reason.clone(), retry: "yes", reason, blocked: None, aborted: false });
+                return Err(StreamFail {
+                    message: reason.clone(),
+                    retry: "yes",
+                    reason,
+                    blocked: None,
+                    aborted: false,
+                });
             }
         }
     }
@@ -258,7 +366,11 @@ fn stream_once(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn
 }
 
 /// streamWithRetry: a failure before the first event is retried; after it, passed on.
-pub fn stream(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn FnMut(Value)) -> Result<Value, StreamFail> {
+pub fn stream(
+    r: &Request,
+    on_event: &mut dyn FnMut(&Value),
+    on_retry: &mut dyn FnMut(Value),
+) -> Result<Value, StreamFail> {
     let max = crate::modelutil::retry_count(r.spec, r.retries);
     let mut attempt: u64 = 0;
     loop {
@@ -266,16 +378,27 @@ pub fn stream(r: &Request, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn 
         match stream_once(r, on_event, on_retry, &mut started) {
             Ok(m) => return Ok(m),
             Err(mut e) => {
-                if started || r.abort.load(Ordering::Relaxed) || e.aborted || e.retry == "no" || e.reason.is_empty() {
+                if started
+                    || r.abort.load(Ordering::Relaxed)
+                    || e.aborted
+                    || e.retry == "no"
+                    || e.reason.is_empty()
+                {
                     return Err(e);
                 }
-                let limit = if e.retry == "maybe" { max.min(UNCLASSIFIED_RETRIES) } else { max };
+                let limit = if e.retry == "maybe" {
+                    max.min(UNCLASSIFIED_RETRIES)
+                } else {
+                    max
+                };
                 if attempt >= limit {
                     e.message += &gave_up(attempt);
                     return Err(e);
                 }
                 let wait = (RETRY_BASE_MS << attempt.min(20)).min(RETRY_MAX_MS);
-                on_retry(json!({"attempt": attempt + 1, "max": limit, "reason": e.reason, "delayMs": wait}));
+                on_retry(
+                    json!({"attempt": attempt + 1, "max": limit, "reason": e.reason, "delayMs": wait}),
+                );
                 sleep_abortable(wait, &r.abort)?;
                 attempt += 1;
             }

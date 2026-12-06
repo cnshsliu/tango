@@ -31,15 +31,35 @@ fn main() {
             },
             "suggest" => json!({"rules": permissions::suggest_rules(&req["call"])}),
             "decide" => {
-                let rules: Vec<AllowRule> = req["rules"].as_array().map(|a| a.iter().filter_map(|r| {
-                    Some(match r["kind"].as_str()? {
-                        "tool" => AllowRule::Tool(r["value"].as_str()?.into()),
-                        "path" => AllowRule::Path(r["value"].as_str()?.into()),
-                        _ => AllowRule::Bash(r["value"].as_str()?.into()),
+                let rules: Vec<AllowRule> = req["rules"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|r| {
+                                Some(match r["kind"].as_str()? {
+                                    "tool" => AllowRule::Tool(r["value"].as_str()?.into()),
+                                    "path" => AllowRule::Path(r["value"].as_str()?.into()),
+                                    _ => AllowRule::Bash(r["value"].as_str()?.into()),
+                                })
+                            })
+                            .collect()
                     })
-                }).collect()).unwrap_or_default();
-                let extra: Vec<String> = req["extraDirs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                dec_json(permissions::decide(req["mode"].as_str().unwrap_or("ask"), &req["call"], req["cwd"].as_str().unwrap_or("/w"), &rules, &extra))
+                    .unwrap_or_default();
+                let extra: Vec<String> = req["extraDirs"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                dec_json(permissions::decide(
+                    req["mode"].as_str().unwrap_or("ask"),
+                    &req["call"],
+                    req["cwd"].as_str().unwrap_or("/w"),
+                    &rules,
+                    &extra,
+                ))
             }
             other => json!({"error": format!("bad op {other}")}),
         };

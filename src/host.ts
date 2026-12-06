@@ -9,7 +9,7 @@ import { join } from 'node:path';
  */
 import { Agent } from './core/agent.js';
 import { checkpointEnabled, installCheckpoints } from './core/checkpoint.js';
-import { keyProblem, loadModels, pickModel, sessionsDir, tangoDir } from './core/config.js';
+import { keyProblem, loadModels, pickModelWithCatalogs, sessionsDir, tangoDir } from './core/config.js';
 import { installDiagnostics } from './core/diagnostics.js';
 import { installLspDiagnostics } from './core/lsp-diagnostics.js';
 import { EventBus } from './core/events.js';
@@ -526,8 +526,7 @@ export async function openAgent(args: HostArgs, perm: PermState): Promise<Opened
   // config depends on where the session runs: global, then that project's layers
   const resolved = await resolveConfig(cwd);
   const cfg = resolved.config;
-  const models = await loadModels();
-  const model = pickModel(models, cfg, args.model);
+  const { models, model } = await pickModelWithCatalogs(cfg, args.model);
   // honour a model switch made earlier in a resumed session unless the user asked explicitly
   const stored = !args.model && !cfg.model ? store.lastModel() : undefined;
   const effective = stored ? models.find((m) => m.id === stored) ?? model : model;

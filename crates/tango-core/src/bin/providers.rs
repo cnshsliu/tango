@@ -14,14 +14,31 @@ fn main() {
             "usage" => openai::parse_usage(&req["u"]),
             "args" => openai::parse_args(req["raw"].as_str().unwrap_or("")),
             "args_object" => openai::args_object(&req["input"]),
-            "messages" => json!(openai::to_openai_messages(req["system"].as_str().unwrap_or(""), req["messages"].as_array().map(|a| a.as_slice()).unwrap_or(&[]), req["systemRole"].as_str().unwrap_or("system"))),
-            "stream" => match openai::stream_events(&req["spec"], req["body"].as_str().unwrap_or("")) {
-                Ok((events, message)) => json!({"events":events,"message":message}),
-                Err(e) => json!({"error":e}),
-            },
+            "messages" => json!(openai::to_openai_messages(
+                req["system"].as_str().unwrap_or(""),
+                req["messages"]
+                    .as_array()
+                    .map(|a| a.as_slice())
+                    .unwrap_or(&[]),
+                req["systemRole"].as_str().unwrap_or("system")
+            )),
+            "stream" => {
+                match openai::stream_events(&req["spec"], req["body"].as_str().unwrap_or("")) {
+                    Ok((events, message)) => json!({"events":events,"message":message}),
+                    Err(e) => json!({"error":e}),
+                }
+            }
             "efforts" => json!(reasoning::efforts_for(&req["spec"])),
-            "openai_effort" => reasoning::openai_effort(req["model"].as_str().unwrap_or(""), req["baseUrl"].as_str().unwrap_or(""), req["level"].as_str().unwrap_or("")),
-            "anthropic_effort" => reasoning::anthropic_effort(req["model"].as_str().unwrap_or(""), req["level"].as_str().unwrap_or(""), req["maxTokens"].as_u64().unwrap_or(8192)),
+            "openai_effort" => reasoning::openai_effort(
+                req["model"].as_str().unwrap_or(""),
+                req["baseUrl"].as_str().unwrap_or(""),
+                req["level"].as_str().unwrap_or(""),
+            ),
+            "anthropic_effort" => reasoning::anthropic_effort(
+                req["model"].as_str().unwrap_or(""),
+                req["level"].as_str().unwrap_or(""),
+                req["maxTokens"].as_u64().unwrap_or(8192),
+            ),
             "cost" => json!(cost::cost_usd(&req["spec"], &req["usage"])),
             other => json!({"error": format!("bad op {other}")}),
         };

@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import type { ModelSpec } from './types.js';
 import { tangoDir } from './paths.js';
 import { presets } from './models/registry.js';
-import { mergePresets, noteRemoteApplied, readPresetsCacheSync, remoteDefault, remotePresetsEnabled } from './remote-presets.js';
-import { catalogSpecs } from './gateways.js';
+import { mergePresets } from './remote-presets.js';
+import { catalogSpecs, gateways, noKeyHelp, refreshCatalogs } from './gateways.js';
 import { resolveApiKey } from './models/util.js';
 
 export { tangoDir };
@@ -55,8 +55,6 @@ export interface Config {
   disabledSkills?: string[];
   /** Input editing mode; missing/unknown values use the default Emacs-like editing */
   editor?: 'default' | 'vim';
-  /** false: never fetch or apply the remote presets file — built-ins and ~/.tango/models.json only */
-  remotePresets?: boolean;
   /** TUI action → key binding, e.g. { "expandTools": "ctrl+u" } */
   keys?: Record<string, string>;
   /** Neovim viewer preference; standard Vim is never used */
@@ -180,19 +178,65 @@ export function saveConfig(cfg: Config): Promise<void> {
 }
 
 /**
- * Built-in presets → the cached remote presets file (remove, override, add — see
- * remote-presets.ts) → ~/.tango/models.json; a later layer wins on id collision. Offline-safe:
- * the remote layer is whatever was last fetched, never a request. Keys are not loaded here:
- * resolveApiKey reads `~/.tango/env` itself, whenever it is asked (env-file.ts).
+ * Built-in model table → ~/.tango/models.json; a later layer wins on id collision.
+ * Keys are not loaded here: resolveApiKey reads `~/.tango/env` whenever it is asked.
  */
 export async function loadModels(): Promise<ModelSpec[]> {
-  const user = await readJson<ModelSpec[]>(join(tangoDir(), 'models.json'));
-  const remote = remotePresetsEnabled(await loadConfig()) ? readPresetsCacheSync()?.data : undefined;
-  noteRemoteApplied(remote?.default);
-  const base = mergePresets(presets, remote, user ?? []);
-  // the gateways' live catalogs add models nobody described yet; described ones keep their prices
-  const known = new Set(base.map((m) => m.id));
-  return [...base, ...catalogSpecs().filter((m) => !known.has(m.id))];
+  const user = (await readJson<ModelSpec[]>(join(tangoDir(), 'models.json'))) ?? [];
+  const builtin = presets.map((m) => {
+    const g = gateways().find((g) => g.id === m.provider);
+    return g ? { ...m, baseUrl: g.baseUrl, apiKey: g.keyEnv, platform: g.label } : m;
+  });
+  const base = mergePresets(builtin, user);
+  return foldLiveCatalog(base, new Set(user.map((m) => m.id)), catalogSpecs());
+}
+
+const OVERLAY = ['contextWindow', 'maxTokens', 'cost', 'reasoning', 'vision', 'efforts'] as const;
+
+/**
+ * A gateway with a cached `/models` list is listed from that cache. A preset with
+ * the same id only fills price, context and reasoning. No cache: presets stay.
+ * models.json entries are never replaced.
+ */
+export function foldLiveCatalog(base: ModelSpec[], userIds: Set<string>, catalog: ModelSpec[]): ModelSpec[] {
+  const by = new Map<string, ModelSpec[]>();
+  for (const spec of catalog) {
+    if (!spec.provider || !spec.id) continue;
+    const list = by.get(spec.provider) ?? [];
+    list.push(spec);
+    by.set(spec.provider, list);
+  }
+  if (by.size === 0) return base;
+  const prior = new Map(base.map((m) => [m.id, m]));
+  const emitted = new Set<string>();
+  const out: ModelSpec[] = [];
+  const emit = (provider: string) => {
+    if (emitted.has(provider)) return;
+    emitted.add(provider);
+    for (const spec of by.get(provider) ?? []) {
+      if (userIds.has(spec.id)) continue;
+      const prev = prior.get(spec.id);
+      if (!prev) {
+        out.push(spec);
+        continue;
+      }
+      const row: ModelSpec = { ...spec };
+      for (const key of OVERLAY) {
+        if (prev[key] != null) (row as ModelSpec)[key] = prev[key] as never;
+      }
+      out.push(row);
+    }
+  };
+  for (const m of base) {
+    if (m.provider && by.has(m.provider)) {
+      emit(m.provider);
+      if (userIds.has(m.id)) out.push(m);
+      continue;
+    }
+    out.push(m);
+  }
+  for (const provider of by.keys()) emit(provider);
+  return out;
 }
 
 export function hasKey(spec: ModelSpec): boolean {
@@ -253,17 +297,32 @@ export function pickModel(models: ModelSpec[], cfg: Config, wanted?: string): Mo
     const near = models.filter((m) => hit(m.id.split('/').pop() ?? m.id)).map((m) => m.id).slice(0, 6);
     throw new Error(`unknown model "${q}"${near.length ? `. Did you mean: ${near.join(', ')}?` : ''}. Run \`tango --models\` to list what is available.`);
   }
-  // the remote presets file may name the default; it counts when that model is listed and keyed
-  const named = remoteDefault();
-  if (named) {
-    const d = models.find((m) => m.id === named && hasKey(m));
-    if (d) return d;
-  }
   const usable = models.find(hasKey);
   if (usable) return usable;
-  throw new Error(
-    'no model configured and no API key found in the environment.\n' +
-      'Set one (e.g. export DEEPSEEK_API_KEY=sk-...) or create ~/.tango/models.json.\n' +
-      'Run `tango --models` to see all options.'
-  );
+  throw new Error(noKeyHelp());
+}
+
+/**
+ * Select from the offline list first. A keyed gateway with no cached catalog is the one reason to
+ * go to the network here: without this, a fresh TokenHub/Ruaara-only install can never reach the
+ * model picker that would populate its cache. Normal cached selection makes no request.
+ */
+export async function pickModelWithCatalogs(cfg: Config, wanted?: string): Promise<{ models: ModelSpec[]; model: ModelSpec }> {
+  let models = await loadModels();
+  try {
+    return { models, model: pickModel(models, cfg, wanted) };
+  } catch (firstError) {
+    const keyed = gateways().some((g) => {
+      try {
+        resolveApiKey({ id: g.id, apiKey: g.keyEnv } as ModelSpec);
+        return true;
+      } catch {
+        return false;
+      }
+    });
+    if (!keyed) throw firstError;
+    await refreshCatalogs();
+    models = await loadModels();
+    return { models, model: pickModel(models, cfg, wanted) };
+  }
 }

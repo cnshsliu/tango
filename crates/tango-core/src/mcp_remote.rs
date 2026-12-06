@@ -73,7 +73,12 @@ pub struct RemoteTransport {
 }
 
 fn agent(url: &str) -> ureq::Agent {
-    crate::net::agent_for(url, std::time::Duration::from_secs(15), std::time::Duration::from_secs(30)).build()
+    crate::net::agent_for(
+        url,
+        std::time::Duration::from_secs(15),
+        std::time::Duration::from_secs(30),
+    )
+    .build()
 }
 
 impl RemoteTransport {
@@ -95,7 +100,9 @@ impl RemoteTransport {
     }
 
     fn deliver(&self, data: &str) {
-        let Ok(msg) = serde_json::from_str::<Value>(data) else { return };
+        let Ok(msg) = serde_json::from_str::<Value>(data) else {
+            return;
+        };
         let mut inbox = self.inbox.lock().unwrap();
         match msg {
             Value::Array(a) => inbox.extend(a),
@@ -128,7 +135,9 @@ impl RemoteTransport {
         }
         let resp = match req.call() {
             Ok(r) => r,
-            Err(ureq::Error::Status(code, _)) => return Err(format!("GET {}: HTTP {code}", self.url)),
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("GET {}: HTTP {code}", self.url))
+            }
             Err(e) => return Err(format!("GET {}: {e}", self.url)),
         };
         let reader = resp.into_reader();
@@ -154,7 +163,12 @@ impl RemoteTransport {
                 data.push(d.strip_prefix(' ').unwrap_or(d).to_string());
             }
         }
-        let ep = endpoint.ok_or_else(|| format!("{}: the SSE stream did not start with an endpoint event", self.url))?;
+        let ep = endpoint.ok_or_else(|| {
+            format!(
+                "{}: the SSE stream did not start with an endpoint event",
+                self.url
+            )
+        })?;
         let base = url::Url::parse(&self.url).map_err(|e| e.to_string())?;
         let post = base.join(ep.trim()).map_err(|e| e.to_string())?.to_string();
         *self.post_url.lock().unwrap() = Some(post);
@@ -195,7 +209,11 @@ impl RemoteTransport {
         }
         let kind = *self.kind.lock().unwrap();
         let target = if kind == "sse" {
-            self.post_url.lock().unwrap().clone().ok_or("connection closed")?
+            self.post_url
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or("connection closed")?
         } else {
             self.url.clone()
         };
@@ -216,7 +234,14 @@ impl RemoteTransport {
             Err(ureq::Error::Status(code, r)) => {
                 let body = r.into_string().unwrap_or_default();
                 let b: String = body.chars().take(300).collect();
-                return Err(format!("POST {target}: HTTP {code}{}", if b.is_empty() { String::new() } else { format!(" {b}") }));
+                return Err(format!(
+                    "POST {target}: HTTP {code}{}",
+                    if b.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {b}")
+                    }
+                ));
             }
             Err(e) => return Err(format!("POST {target}: {e}")),
         };
@@ -261,12 +286,20 @@ impl RemoteTransport {
     }
 }
 
-static REMOTES: Mutex<Option<std::collections::HashMap<String, Arc<RemoteTransport>>>> = Mutex::new(None);
+static REMOTES: Mutex<Option<std::collections::HashMap<String, Arc<RemoteTransport>>>> =
+    Mutex::new(None);
 
-pub fn remote(name: &str, url: &str, headers: Vec<(String, String)>, kind: &str) -> Arc<RemoteTransport> {
+pub fn remote(
+    name: &str,
+    url: &str,
+    headers: Vec<(String, String)>,
+    kind: &str,
+) -> Arc<RemoteTransport> {
     let mut g = REMOTES.lock().unwrap();
     let map = g.get_or_insert_with(Default::default);
-    map.entry(name.to_string()).or_insert_with(|| RemoteTransport::new(url, headers, kind)).clone()
+    map.entry(name.to_string())
+        .or_insert_with(|| RemoteTransport::new(url, headers, kind))
+        .clone()
 }
 
 pub fn status_json(t: &RemoteTransport) -> Value {
@@ -278,22 +311,40 @@ mod tests {
     use super::*;
     #[test]
     fn sse_framing() {
-        let body = "event: endpoint\ndata: /msg\n\nevent: message\ndata: {\"a\":1}\ndata: {\"b\":2}\n\n";
-        assert_eq!(sse_events(body), vec![("endpoint".into(), "/msg".into()), ("message".into(), "{\"a\":1}\n{\"b\":2}".into())]);
+        let body =
+            "event: endpoint\ndata: /msg\n\nevent: message\ndata: {\"a\":1}\ndata: {\"b\":2}\n\n";
+        assert_eq!(
+            sse_events(body),
+            vec![
+                ("endpoint".into(), "/msg".into()),
+                ("message".into(), "{\"a\":1}\n{\"b\":2}".into())
+            ]
+        );
     }
     #[test]
     fn headers_expand() {
         std::env::set_var("TANGO_MCP_TEST_TOKEN", "tok123");
         let h = json!({"authorization": "Bearer ${TANGO_MCP_TEST_TOKEN}"});
-        assert_eq!(expand_headers(&h).unwrap(), vec![("authorization".into(), "Bearer tok123".into())]);
+        assert_eq!(
+            expand_headers(&h).unwrap(),
+            vec![("authorization".into(), "Bearer tok123".into())]
+        );
         let bad = json!({"x": "${TANGO_MCP_MISSING_VAR}"});
-        assert!(expand_headers(&bad).unwrap_err().contains("TANGO_MCP_MISSING_VAR"));
+        assert!(expand_headers(&bad)
+            .unwrap_err()
+            .contains("TANGO_MCP_MISSING_VAR"));
         std::env::remove_var("TANGO_MCP_TEST_TOKEN");
     }
 }
 
 /// One parity scenario: open → send initialize → (auto: fallback on 4xx) → send a call → status.
-pub fn scenario(name: &str, url: &str, headers: Vec<(String, String)>, kind: &str, scene: &str) -> Value {
+pub fn scenario(
+    name: &str,
+    url: &str,
+    headers: Vec<(String, String)>,
+    kind: &str,
+    scene: &str,
+) -> Value {
     let t = remote(name, url, headers, kind);
     let mut steps: Vec<Value> = Vec::new();
     let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}});

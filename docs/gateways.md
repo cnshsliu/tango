@@ -90,4 +90,4 @@ HUB_RUAARA_API_KEY=sk-tg-…
 - **401 / invalid API key**：密钥与源不匹配（三者独立），或前缀不对（hub 为 `sk-tg-`）。
 - **模型列表过期**：动态目录缓存 10 分钟；`/restart` 或等缓存过期即刷新。
 - **高级/测试**：`TANGO_GATEWAYS_JSON` 可用一个 `[{id,label,baseUrl,keyEnv}]` 数组替换内置三源
-  （私有网关或测试用）；`TANGO_PRESETS=off` 只关闭远程 presets，不影响网关动态目录。
+  （私有网关或测试用）。网关动态目录和内置模型表是分开的，没有远程模型文件可关。

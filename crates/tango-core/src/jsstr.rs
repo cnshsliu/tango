@@ -2,7 +2,17 @@
 
 /// `\s` in JS regexes and what String.prototype.trim strips.
 pub fn is_js_ws(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}' | '\u{feff}')
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
 }
 
 pub fn trim(s: &str) -> &str {
@@ -67,7 +77,11 @@ pub fn node_platform() -> &'static str {
 /// (Windows paths keep std semantics: join, then fold the components the same way.)
 pub fn js_resolve(cwd: &str, p: &str) -> std::path::PathBuf {
     use std::path::{Component, Path, PathBuf};
-    let joined = if Path::new(p).is_absolute() { PathBuf::from(p) } else { Path::new(cwd).join(p) };
+    let joined = if Path::new(p).is_absolute() {
+        PathBuf::from(p)
+    } else {
+        Path::new(cwd).join(p)
+    };
     let mut out = PathBuf::new();
     for c in joined.components() {
         match c {
@@ -103,11 +117,21 @@ mod tests {
 /// An approximation of `a.localeCompare(b)` (ICU root collation) for names: letters compare
 /// case-insensitively first, digits before letters, lowercase before uppercase on a tie.
 pub fn locale_compare(a: &str, b: &str) -> std::cmp::Ordering {
-    let key = |s: &str| s.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect::<String>();
+    let key = |s: &str| {
+        s.chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect::<String>()
+    };
     key(a).cmp(&key(b)).then_with(|| {
         for (x, y) in a.chars().zip(b.chars()) {
             if x != y {
-                return if x.is_lowercase() && y.is_uppercase() { std::cmp::Ordering::Less } else if x.is_uppercase() && y.is_lowercase() { std::cmp::Ordering::Greater } else { x.cmp(&y) };
+                return if x.is_lowercase() && y.is_uppercase() {
+                    std::cmp::Ordering::Less
+                } else if x.is_uppercase() && y.is_lowercase() {
+                    std::cmp::Ordering::Greater
+                } else {
+                    x.cmp(&y)
+                };
             }
         }
         a.len().cmp(&b.len())

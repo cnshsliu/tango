@@ -12,7 +12,13 @@ use std::time::{Duration, Instant};
 pub fn bridge_name(server: &str, tool: &str, taken: &mut Vec<String>) -> String {
     let base: String = format!("mcp_{server}_{tool}")
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let mut name = base.clone();
     let mut n = 2;
@@ -50,7 +56,12 @@ impl McpServer {
             name: name.to_string(),
             spec,
             last_error: Mutex::new(None),
-            state: Arc::new(Mutex::new(State { pending: HashMap::new(), seq: 0, connected: false, exited: false })),
+            state: Arc::new(Mutex::new(State {
+                pending: HashMap::new(),
+                seq: 0,
+                connected: false,
+                exited: false,
+            })),
             stdin: Mutex::new(None),
             child: Mutex::new(None),
             reconnects: Mutex::new(0),
@@ -97,18 +108,37 @@ impl McpServer {
         if self.spec["url"].as_str().is_some() {
             return Err("remote transport not available in this build".into());
         }
-        let cmd = self.spec["command"].as_str().filter(|s| !s.is_empty()).ok_or("needs command (stdio) or url (remote)")?;
-        let args: Vec<String> = self.spec["args"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        let cmd = self.spec["command"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or("needs command (stdio) or url (remote)")?;
+        let args: Vec<String> = self.spec["args"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
         let mut c = Command::new(cmd);
-        c.args(&args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        c.args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let extra: std::collections::BTreeMap<String, String> = self.spec["env"]
             .as_object()
-            .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
             .unwrap_or_default();
         for (k, v) in crate::env_file::child_env(&extra) {
             c.env(k, v);
         }
-        let mut child = c.spawn().map_err(|e| format!("mcp server \"{}\" failed to start: {e}", self.name))?;
+        let mut child = c
+            .spawn()
+            .map_err(|e| format!("mcp server \"{}\" failed to start: {e}", self.name))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
@@ -130,7 +160,9 @@ impl McpServer {
                     if t.is_empty() {
                         continue;
                     }
-                    let Ok(msg) = serde_json::from_str::<Value>(t) else { continue };
+                    let Ok(msg) = serde_json::from_str::<Value>(t) else {
+                        continue;
+                    };
                     let id = match msg.get("id").and_then(Value::as_u64) {
                         Some(i) => i,
                         None => continue,
@@ -138,7 +170,10 @@ impl McpServer {
                     let tx = st.lock().unwrap().pending.remove(&id);
                     if let Some(tx) = tx {
                         let res = if let Some(err) = msg.get("error") {
-                            Err(format!("mcp {name}: {}", err["message"].as_str().unwrap_or("")))
+                            Err(format!(
+                                "mcp {name}: {}",
+                                err["message"].as_str().unwrap_or("")
+                            ))
                         } else {
                             Ok(msg.get("result").cloned().unwrap_or(Value::Null))
                         };
@@ -162,7 +197,13 @@ impl McpServer {
                 let _ = r.read_to_string(&mut buf);
                 let t = buf.trim();
                 if !t.is_empty() {
-                    eprintln!("{}", format!("[mcp {name}] {t}").chars().take(300).collect::<String>());
+                    eprintln!(
+                        "{}",
+                        format!("[mcp {name}] {t}")
+                            .chars()
+                            .take(300)
+                            .collect::<String>()
+                    );
                 }
             });
         }
@@ -256,7 +297,13 @@ impl McpServer {
             .as_array()
             .map(|a| {
                 a.iter()
-                    .map(|c| if c["type"].as_str() == Some("text") { c["text"].as_str().unwrap_or("").to_string() } else { format!("[{}]", c["type"].as_str().unwrap_or("")) })
+                    .map(|c| {
+                        if c["type"].as_str() == Some("text") {
+                            c["text"].as_str().unwrap_or("").to_string()
+                        } else {
+                            format!("[{}]", c["type"].as_str().unwrap_or(""))
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             })
@@ -279,7 +326,9 @@ static SERVERS: Mutex<Option<HashMap<String, Arc<McpServer>>>> = Mutex::new(None
 pub fn server(name: &str, spec: Value) -> Arc<McpServer> {
     let mut g = SERVERS.lock().unwrap();
     let map = g.get_or_insert_with(HashMap::new);
-    map.entry(name.to_string()).or_insert_with(|| McpServer::new(name, spec)).clone()
+    map.entry(name.to_string())
+        .or_insert_with(|| McpServer::new(name, spec))
+        .clone()
 }
 
 /// Spawn+handshake every configured server; failures degrade to a disconnected entry.

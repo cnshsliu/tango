@@ -5,15 +5,24 @@ use serde_json::{json, Map, Value};
 pub fn parse_usage(u: &Value) -> Value {
     let input = u["prompt_tokens"].as_u64().unwrap_or(0);
     let d = &u["prompt_tokens_details"];
-    let output = (u["completion_tokens"].as_u64().unwrap_or(0)).max(u["total_tokens"].as_u64().unwrap_or(0).saturating_sub(input));
+    let output = (u["completion_tokens"].as_u64().unwrap_or(0)).max(
+        u["total_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_sub(input),
+    );
     let mut out = Map::new();
     out.insert("input".into(), json!(input));
     out.insert("output".into(), json!(output));
-    let read = d["cached_tokens"].as_u64().or_else(|| u["prompt_cache_hit_tokens"].as_u64());
+    let read = d["cached_tokens"]
+        .as_u64()
+        .or_else(|| u["prompt_cache_hit_tokens"].as_u64());
     if let Some(r) = read {
         out.insert("cacheRead".into(), json!(r));
     }
-    let write = d["cache_write_tokens"].as_u64().or_else(|| d["cache_creation_input_tokens"].as_u64());
+    let write = d["cache_write_tokens"]
+        .as_u64()
+        .or_else(|| d["cache_creation_input_tokens"].as_u64());
     if let Some(w) = write {
         out.insert("cacheWrite".into(), json!(w));
     }
@@ -41,10 +50,28 @@ pub fn to_openai_messages(system: &str, messages: &[Value], system_role: &str) -
         let content = m["content"].as_array().cloned().unwrap_or_default();
         if m["role"] == "user" {
             for r in content.iter().filter(|b| b["type"] == "tool_result") {
-                let text: Vec<String> = r["content"].as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("").to_string() } else { "[image]".to_string() }).collect()).unwrap_or_default();
-                out.push(json!({"role":"tool","tool_call_id":r["toolCallId"],"content":text.join("\n")}));
+                let text: Vec<String> = r["content"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|c| {
+                                if c["type"] == "text" {
+                                    c["text"].as_str().unwrap_or("").to_string()
+                                } else {
+                                    "[image]".to_string()
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                out.push(
+                    json!({"role":"tool","tool_call_id":r["toolCallId"],"content":text.join("\n")}),
+                );
             }
-            let rest: Vec<&Value> = content.iter().filter(|b| b["type"] != "tool_result").collect();
+            let rest: Vec<&Value> = content
+                .iter()
+                .filter(|b| b["type"] != "tool_result")
+                .collect();
             if !rest.is_empty() {
                 let parts: Vec<Value> = rest
                     .iter()
@@ -57,9 +84,20 @@ pub fn to_openai_messages(system: &str, messages: &[Value], system_role: &str) -
                 out.push(json!({"role":"user","content":parts}));
             }
         } else {
-            let text: String = content.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect();
-            let thinking: String = content.iter().filter(|b| b["type"] == "thinking").map(|b| b["text"].as_str().unwrap_or("")).collect();
-            let calls: Vec<&Value> = content.iter().filter(|b| b["type"] == "tool_call").collect();
+            let text: String = content
+                .iter()
+                .filter(|b| b["type"] == "text")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect();
+            let thinking: String = content
+                .iter()
+                .filter(|b| b["type"] == "thinking")
+                .map(|b| b["text"].as_str().unwrap_or(""))
+                .collect();
+            let calls: Vec<&Value> = content
+                .iter()
+                .filter(|b| b["type"] == "tool_call")
+                .collect();
             // nothing to say and nothing to call (an interrupted or refused turn): strict
             // endpoints reject an empty assistant message, so it is not sent at all
             if text.trim().is_empty() && calls.is_empty() {
@@ -133,7 +171,10 @@ impl Folder {
         Folder {
             spec_id: spec["id"].as_str().unwrap_or("?").to_string(),
             model_id: spec["id"].clone(),
-            rfield: spec["reasoningField"].as_str().unwrap_or("reasoning_content").to_string(),
+            rfield: spec["reasoningField"]
+                .as_str()
+                .unwrap_or("reasoning_content")
+                .to_string(),
             text: String::new(),
             thinking: String::new(),
             calls: Vec::new(),
@@ -154,9 +195,16 @@ impl Folder {
             self.ended = true;
             return Ok(events);
         }
-        let ev: Value = serde_json::from_str(data).map_err(|_| format!("{}: malformed stream event: {}", self.spec_id, &data.chars().take(200).collect::<String>()))?;
+        let ev: Value = serde_json::from_str(data).map_err(|_| {
+            format!(
+                "{}: malformed stream event: {}",
+                self.spec_id,
+                &data.chars().take(200).collect::<String>()
+            )
+        })?;
         if !ev["error"].is_null() {
-            let (msg, retry, reason, blocked) = crate::modelutil::stream_api_error(&self.spec_id, &ev["error"]);
+            let (msg, retry, reason, blocked) =
+                crate::modelutil::stream_api_error(&self.spec_id, &ev["error"]);
             self.api_error = Some((retry, reason, blocked));
             return Err(msg);
         }
@@ -166,7 +214,9 @@ impl Folder {
                 self.usage[k] = v.clone();
             }
         }
-        let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) else { return Ok(events) };
+        let Some(choice) = ev["choices"].as_array().and_then(|a| a.first()) else {
+            return Ok(events);
+        };
         let d = &choice["delta"];
         if let Some(rd) = d[self.rfield.as_str()].as_str() {
             if !rd.is_empty() {
@@ -186,7 +236,10 @@ impl Folder {
                 let pos = match self.calls.iter().position(|c| c.0 == idx) {
                     Some(p) => p,
                     None => {
-                        let id = tc["id"].as_str().map(String::from).unwrap_or_else(|| format!("call_{idx}"));
+                        let id = tc["id"]
+                            .as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| format!("call_{idx}"));
                         let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
                         events.push(json!({"type":"tool_call_start","id":id,"name":name}));
                         self.calls.push((idx, id, name, String::new(), None));
@@ -207,7 +260,9 @@ impl Folder {
                 if let Some(a) = tc["function"]["arguments"].as_str() {
                     if !a.is_empty() {
                         self.calls[pos].3 += a;
-                        events.push(json!({"type":"tool_call_delta","id":self.calls[pos].1,"delta":a}));
+                        events.push(
+                            json!({"type":"tool_call_delta","id":self.calls[pos].1,"delta":a}),
+                        );
                     }
                 }
             }
@@ -234,7 +289,10 @@ impl Folder {
             }
             content.push(c);
         }
-        let blocked = matches!(self.finish.as_deref(), Some("sensitive") | Some("content_filter") | Some("data_inspection_failed"));
+        let blocked = matches!(
+            self.finish.as_deref(),
+            Some("sensitive") | Some("content_filter") | Some("data_inspection_failed")
+        );
         let stop = if !self.calls.is_empty() {
             "tool_use"
         } else if self.finish.as_deref() == Some("length") {
@@ -266,10 +324,20 @@ pub fn stream_events(spec: &Value, body: &str) -> Result<(Vec<Value>, Value), St
 /// The chat-completions request body streamOnce posts (openai.ts).
 pub fn request_body(spec: &Value, req: &Value) -> Value {
     let base = spec["baseUrl"].as_str().unwrap_or("");
-    let native = regex::Regex::new(r"api\.openai\.com").unwrap().is_match(base);
+    let native = regex::Regex::new(r"api\.openai\.com")
+        .unwrap()
+        .is_match(base);
     let system_role = if native { "developer" } else { "system" };
-    let max_key = if native { "max_completion_tokens" } else { "max_tokens" };
-    let max_tokens = req.get("maxTokens").and_then(Value::as_u64).or_else(|| spec.get("maxTokens").and_then(Value::as_u64)).unwrap_or(8192);
+    let max_key = if native {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
+    let max_tokens = req
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .or_else(|| spec.get("maxTokens").and_then(Value::as_u64))
+        .unwrap_or(8192);
     let mut body = json!({
         "model": spec["model"],
         "messages": to_openai_messages(req["system"].as_str().unwrap_or(""), req["messages"].as_array().unwrap_or(&vec![]), system_role),
@@ -279,7 +347,8 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
     body[max_key] = json!(max_tokens);
     if let Some(effort) = req.get("effort").and_then(Value::as_str) {
         if !effort.is_empty() && spec["reasoning"].as_bool() != Some(false) {
-            let extra = crate::reasoning::openai_effort(spec["model"].as_str().unwrap_or(""), base, effort);
+            let extra =
+                crate::reasoning::openai_effort(spec["model"].as_str().unwrap_or(""), base, effort);
             if let (Some(a), Some(b)) = (body.as_object_mut(), extra.as_object()) {
                 for (k, v) in b {
                     a.insert(k.clone(), v.clone());
@@ -315,9 +384,18 @@ mod tests {
     }
     #[test]
     fn usage_and_args() {
-        assert_eq!(parse_usage(&json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12})), json!({"input":10,"output":2}));
-        assert_eq!(parse_usage(&json!({"prompt_tokens":10,"completion_tokens":0,"total_tokens":15})), json!({"input":10,"output":5}));
-        assert_eq!(parse_usage(&json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4}})), json!({"input":10,"output":0,"cacheRead":4}));
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":10,"completion_tokens":2,"total_tokens":12})),
+            json!({"input":10,"output":2})
+        );
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":10,"completion_tokens":0,"total_tokens":15})),
+            json!({"input":10,"output":5})
+        );
+        assert_eq!(
+            parse_usage(&json!({"prompt_tokens":10,"prompt_tokens_details":{"cached_tokens":4}})),
+            json!({"input":10,"output":0,"cacheRead":4})
+        );
         assert_eq!(parse_args(""), json!({}));
         assert_eq!(parse_args("not json"), json!("not json"));
         assert_eq!(parse_args("{\"a\":1}"), json!({"a":1}));
@@ -343,10 +421,19 @@ mod tests {
         let out = to_openai_messages("sys", &msgs, "system");
         assert_eq!(out[0]["role"], "system");
         assert_eq!(out[1]["role"], "tool");
-        assert_eq!(out[2]["content"][1]["image_url"]["url"], "data:image/png;base64,AA");
+        assert_eq!(
+            out[2]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AA"
+        );
         assert_eq!(out[3]["reasoning_content"], "t");
-        assert!(out[3].get("content").is_none(), "content omitted when only calls");
-        assert_eq!(out[3]["tool_calls"][0]["function"]["arguments"], "{\"command\":\"x\"}");
+        assert!(
+            out[3].get("content").is_none(),
+            "content omitted when only calls"
+        );
+        assert_eq!(
+            out[3]["tool_calls"][0]["function"]["arguments"],
+            "{\"command\":\"x\"}"
+        );
     }
     #[test]
     fn empty_assistant_turns_are_not_sent() {
@@ -360,7 +447,14 @@ mod tests {
             json!({"role":"assistant","content":[{"type":"text","text":"answer"}]}),
         ];
         let out = to_openai_messages("sys", &msgs, "system");
-        let roles: Vec<&str> = out.iter().map(|m| m["role"].as_str().unwrap_or("")).collect();
-        assert_eq!(roles, vec!["system", "user", "user", "assistant"], "no empty assistant message");
+        let roles: Vec<&str> = out
+            .iter()
+            .map(|m| m["role"].as_str().unwrap_or(""))
+            .collect();
+        assert_eq!(
+            roles,
+            vec!["system", "user", "user", "assistant"],
+            "no empty assistant message"
+        );
     }
 }

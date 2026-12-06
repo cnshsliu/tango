@@ -6,7 +6,10 @@ use serde_json::Value;
 /// An apiKey written in UPPER_SNAKE names an environment variable.
 pub fn key_env_name(spec: &Value) -> Option<String> {
     let k = spec.get("apiKey").and_then(Value::as_str)?;
-    if regex::Regex::new(r"^[A-Z_][A-Z0-9_]*$").unwrap().is_match(k) {
+    if regex::Regex::new(r"^[A-Z_][A-Z0-9_]*$")
+        .unwrap()
+        .is_match(k)
+    {
         Some(k.to_string())
     } else {
         None
@@ -23,7 +26,9 @@ const RETRY_STATUS: &[u64] = &[408, 409, 425, 429, 500, 502, 503, 504, 529];
 
 /// Resolve the retry count: request > model spec > default, clamped to 0-10.
 pub fn retry_count(spec: &Value, requested: Option<f64>) -> u64 {
-    let n = requested.or_else(|| spec.get("retries").and_then(Value::as_f64)).unwrap_or(DEFAULT_RETRIES as f64);
+    let n = requested
+        .or_else(|| spec.get("retries").and_then(Value::as_f64))
+        .unwrap_or(DEFAULT_RETRIES as f64);
     if n.is_finite() {
         (n.floor().max(0.0).min(10.0)) as u64
     } else {
@@ -39,7 +44,12 @@ pub fn retry_text(attempt: u64, max: u64, reason: &str, delay_ms: f64) -> String
 
 /// JSON.parse an SSE payload, with a readable error when a gateway sends something else.
 pub fn parse_event(spec_id: &str, data: &str) -> Result<Value, String> {
-    serde_json::from_str(data).map_err(|_| format!("{spec_id}: malformed stream event: {}", data.chars().take(200).collect::<String>()))
+    serde_json::from_str(data).map_err(|_| {
+        format!(
+            "{spec_id}: malformed stream event: {}",
+            data.chars().take(200).collect::<String>()
+        )
+    })
 }
 
 const CONTENT_BLOCK: &str = r#"(?i)data_inspection_failed|content_filter|content\s?policy|content\s?exists\s?risk|"code"\s*:\s*"?1301"?|errcode"?.{0,4}1301|sensitive_words|不安全或敏感|敏感词|内容审查|请求被拒绝|request\s+.{0,30}declined|high.?risk"#;
@@ -79,14 +89,18 @@ const TRANSIENT_ERROR: &str = r"(?i)overload|rate.?limit|too many requests|timeo
 /// Classify a stream `error` object: numeric status first, then words; unknown → "maybe".
 pub fn api_error_retry(err: &Value) -> &'static str {
     let e = if err.is_object() { err } else { &Value::Null };
-    let raw_code = e.get("status").filter(|v| !v.is_null()).or_else(|| e.get("http_status").filter(|v| !v.is_null())).or_else(|| {
-        let c = e.get("code")?;
-        match c {
-            Value::Number(_) => Some(c),
-            Value::String(s) if regex::Regex::new(r"^\d{3}$").unwrap().is_match(s) => Some(c),
-            _ => None,
-        }
-    });
+    let raw_code = e
+        .get("status")
+        .filter(|v| !v.is_null())
+        .or_else(|| e.get("http_status").filter(|v| !v.is_null()))
+        .or_else(|| {
+            let c = e.get("code")?;
+            match c {
+                Value::Number(_) => Some(c),
+                Value::String(s) if regex::Regex::new(r"^\d{3}$").unwrap().is_match(s) => Some(c),
+                _ => None,
+            }
+        });
     if let Some(c) = raw_code {
         let n = match c {
             Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
@@ -94,7 +108,11 @@ pub fn api_error_retry(err: &Value) -> &'static str {
             _ => f64::NAN,
         };
         if n.is_finite() {
-            return if RETRY_STATUS.contains(&(n as u64)) { "yes" } else { "no" };
+            return if RETRY_STATUS.contains(&(n as u64)) {
+                "yes"
+            } else {
+                "no"
+            };
         }
     }
     let mut parts: Vec<String> = Vec::new();
@@ -126,14 +144,22 @@ pub fn api_error_retry(err: &Value) -> &'static str {
 }
 
 /// (message, retry class, reason) for a stream `error` event; BlockedError detail when refusal.
-pub fn stream_api_error(spec_id: &str, err: &Value) -> (String, &'static str, String, Option<String>) {
+pub fn stream_api_error(
+    spec_id: &str,
+    err: &Value,
+) -> (String, &'static str, String, Option<String>) {
     let raw = match err {
         Value::String(s) => s.clone(),
         other => serde_json::to_string(other).unwrap(),
     };
     let quoted = serde_json::to_string(err).unwrap();
     if let Some(blocked) = content_block_detail(&raw) {
-        return (format!("{spec_id}: content policy refusal ({blocked})"), "no", String::new(), Some(blocked));
+        return (
+            format!("{spec_id}: content policy refusal ({blocked})"),
+            "no",
+            String::new(),
+            Some(blocked),
+        );
     }
     let e = if err.is_object() { err } else { &Value::Null };
     let type_ = ["type", "code"]
@@ -148,20 +174,31 @@ pub fn stream_api_error(spec_id: &str, err: &Value) -> (String, &'static str, St
         },
     };
     let reason = format!("{type_}: {message}").chars().take(120).collect();
-    (format!("{spec_id}: {quoted}"), api_error_retry(err), reason, None)
+    (
+        format!("{spec_id}: {quoted}"),
+        api_error_retry(err),
+        reason,
+        None,
+    )
 }
 
 /// Network cause hints (Node error codes) instead of a bare "fetch failed".
 pub fn describe_net_error(message: &str, code: Option<&str>) -> String {
     let hints: &[(&str, &str)] = &[
-        ("ENOTFOUND", "DNS lookup failed (offline, or a proxy is needed: set https_proxy)"),
+        (
+            "ENOTFOUND",
+            "DNS lookup failed (offline, or a proxy is needed: set https_proxy)",
+        ),
         ("EAI_AGAIN", "DNS lookup timed out"),
         ("ECONNREFUSED", "connection refused"),
         ("ECONNRESET", "connection reset"),
         ("ETIMEDOUT", "connection timed out"),
         ("UND_ERR_CONNECT_TIMEOUT", "connection timed out"),
         ("CERT_HAS_EXPIRED", "TLS certificate expired"),
-        ("UNABLE_TO_VERIFY_LEAF_SIGNATURE", "TLS certificate not trusted"),
+        (
+            "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+            "TLS certificate not trusted",
+        ),
     ];
     if let Some(c) = code {
         if let Some((_, h)) = hints.iter().find(|(k, _)| *k == c) {
@@ -191,13 +228,19 @@ pub fn retry_after_ms(header: Option<&str>, now_ms: i64) -> Option<u64> {
 
 fn http_date_ms(s: &str) -> Option<i64> {
     // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
-    let re = regex::Regex::new(r"^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$").unwrap();
+    let re = regex::Regex::new(
+        r"^[A-Za-z]{3}, (\d{2}) ([A-Za-z]{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$",
+    )
+    .unwrap();
     let c = re.captures(s)?;
-    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
     let m = months.iter().position(|x| *x == &c[2])? as i64 + 1;
     let d: i64 = c[1].parse().ok()?;
     let y: i64 = c[3].parse().ok()?;
-    let (hh, mm, ss): (i64, i64, i64) = (c[4].parse().ok()?, c[5].parse().ok()?, c[6].parse().ok()?);
+    let (hh, mm, ss): (i64, i64, i64) =
+        (c[4].parse().ok()?, c[5].parse().ok()?, c[6].parse().ok()?);
     let days = crate::liveness::days_from_civil_pub(y, m, d);
     Some((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000)
 }

@@ -1,40 +1,27 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { tangoDir } from './config.js';
+import { tangoDir } from './paths.js';
+import { GATEWAY_CONTEXT_WINDOW, gateways } from './gateway-defs.js';
 import { resolveApiKey } from './models/util.js';
 import type { ModelSpec } from './types.js';
 
+export {
+  GATEWAY_CONTEXT_WINDOW,
+  GATEWAYS,
+  gatewayById,
+  gatewayByKeyEnv,
+  gateways,
+  keyHelp,
+  noKeyHelp
+} from './gateway-defs.js';
+export type { Gateway } from './gateway-defs.js';
+
 /**
- * The three gateway sources tango knows out of the box. They are separate services with separate
- * keys; their catalogs are NOT baked in — `/models` on each source is asked with the user's key
- * and cached, so a new model shows up without a tango release. Built-in presets stay the offline,
- * price-checked recommendation layer on top.
+ * Live gateway catalogs. The three sources are separate services with separate keys; `/models` on
+ * each keyed source is cached so a new model shows up without a tango release. Static metadata and
+ * missing-key help live in gateway-defs.ts so model-key resolution does not import network code.
  */
-export interface Gateway {
-  id: string;
-  label: string;
-  baseUrl: string;
-  keyEnv: string;
-}
-
-export const GATEWAYS: Gateway[] = [
-  { id: 'tknet', label: 'Tknet', baseUrl: 'https://tknet.ai/api/v1', keyEnv: 'TKNET_API_KEY' },
-  { id: 'tkhub', label: 'TokenHub', baseUrl: 'https://hub.tknet.ai/v1', keyEnv: 'HUB_TKNET_API_KEY' },
-  { id: 'ruaara', label: 'Ruaara', baseUrl: 'https://hub.ruaara.com/v1', keyEnv: 'HUB_RUAARA_API_KEY' }
-];
-
-/** Test/advanced override: a JSON array of Gateway objects replaces the built-in three. */
-export function gateways(): Gateway[] {
-  const raw = process.env.TANGO_GATEWAYS_JSON;
-  if (raw) {
-    try {
-      const v = JSON.parse(raw);
-      if (Array.isArray(v) && v.length) return v as Gateway[];
-    } catch {}
-  }
-  return GATEWAYS;
-}
 
 export interface GatewayCache {
   fetchedAt: string;
@@ -78,7 +65,7 @@ export function catalogSpecs(): ModelSpec[] {
         api: 'openai-completions',
         baseUrl: g.baseUrl,
         apiKey: g.keyEnv,
-        contextWindow: 128_000,
+        contextWindow: GATEWAY_CONTEXT_WINDOW,
         region: 'gateway'
       });
     }

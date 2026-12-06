@@ -14,11 +14,22 @@ fn runs_file() -> PathBuf {
 pub fn parse_interval(s: &str) -> Result<u64, String> {
     let re = regex::Regex::new(r"^(\d+(?:\.\d+)?)\s*(m|h|d)?$").unwrap();
     let Some(m) = re.captures(s.trim()) else {
-        return Err(format!("bad interval \"{s}\" — use e.g. 90m, 2h, 36h or a plain minute count"));
+        return Err(format!(
+            "bad interval \"{s}\" — use e.g. 90m, 2h, 36h or a plain minute count"
+        ));
     };
     let n: f64 = m.get(1).unwrap().as_str().parse().unwrap_or(0.0);
-    let unit = m.get(2).map(|x| x.as_str().to_lowercase()).unwrap_or_default();
-    let mult = if unit == "h" { 60.0 } else if unit == "d" { 1440.0 } else { 1.0 };
+    let unit = m
+        .get(2)
+        .map(|x| x.as_str().to_lowercase())
+        .unwrap_or_default();
+    let mult = if unit == "h" {
+        60.0
+    } else if unit == "d" {
+        1440.0
+    } else {
+        1.0
+    };
     Ok(((n * mult).round() as u64).max(1))
 }
 
@@ -27,19 +38,25 @@ pub fn load_tasks() -> Result<Vec<Value>, String> {
         return Ok(Vec::new());
     }
     let raw = std::fs::read_to_string(tasks_file()).map_err(|e| e.to_string())?;
-    serde_json::from_str(&raw).map_err(|e| format!("{}: invalid JSON — {e}", tasks_file().display()))
+    serde_json::from_str(&raw)
+        .map_err(|e| format!("{}: invalid JSON — {e}", tasks_file().display()))
 }
 
 fn save(tasks: &[Value]) -> std::io::Result<()> {
     std::fs::create_dir_all(tango_dir())?;
-    std::fs::write(tasks_file(), serde_json::to_string_pretty(tasks).unwrap() + "\n")
+    std::fs::write(
+        tasks_file(),
+        serde_json::to_string_pretty(tasks).unwrap() + "\n",
+    )
 }
 
 pub fn add_task(t: Value) -> Result<(), String> {
     let mut tasks = load_tasks()?;
     let name = t["name"].as_str().unwrap_or("");
     if tasks.iter().any(|x| x["name"].as_str() == Some(name)) {
-        return Err(format!("task \"{name}\" already exists (tango task rm {name})"));
+        return Err(format!(
+            "task \"{name}\" already exists (tango task rm {name})"
+        ));
     }
     tasks.push(t);
     save(&tasks).map_err(|e| e.to_string())
@@ -61,7 +78,11 @@ pub fn slug(name: &str) -> String {
     let mut out = String::new();
     let mut in_run = false;
     for c in name.to_lowercase().chars() {
-        let keep = c.is_ascii_lowercase() || c.is_ascii_digit() || ('\u{4e00}'..='\u{9fff}').contains(&c) || c == '-' || c == '_';
+        let keep = c.is_ascii_lowercase()
+            || c.is_ascii_digit()
+            || ('\u{4e00}'..='\u{9fff}').contains(&c)
+            || c == '-'
+            || c == '_';
         if keep {
             out.push(c);
             in_run = false;
@@ -71,7 +92,11 @@ pub fn slug(name: &str) -> String {
         }
     }
     let t = out.trim_matches('-').to_string();
-    if t.is_empty() { "task".to_string() } else { t }
+    if t.is_empty() {
+        "task".to_string()
+    } else {
+        t
+    }
 }
 
 pub fn last_run_at(name: &str) -> Option<Value> {
@@ -84,11 +109,18 @@ pub fn last_run_at(name: &str) -> Option<Value> {
     }
     let dir = sessions_dir();
     let prefix = format!("task-{}-", slug(name));
-    let mut files: Vec<String> = std::fs::read_dir(&dir).ok()?.flatten().map(|f| f.file_name().to_string_lossy().to_string()).filter(|f| f.starts_with(&prefix) && f.ends_with(".jsonl")).collect();
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .ok()?
+        .flatten()
+        .map(|f| f.file_name().to_string_lossy().to_string())
+        .filter(|f| f.starts_with(&prefix) && f.ends_with(".jsonl"))
+        .collect();
     files.sort();
     let mut last: Option<Value> = None;
     for f in files {
-        let Ok(raw) = std::fs::read_to_string(dir.join(&f)) else { continue };
+        let Ok(raw) = std::fs::read_to_string(dir.join(&f)) else {
+            continue;
+        };
         for line in raw.split('\n') {
             if let Ok(e) = serde_json::from_str::<Value>(line) {
                 if e["kind"] == "task_run" {
@@ -102,21 +134,43 @@ pub fn last_run_at(name: &str) -> Option<Value> {
 
 pub fn feishu_webhook() -> Option<String> {
     let cfg = crate::config::load_config();
-    cfg["feishuWebhook"].as_str().map(String::from).filter(|s| !s.is_empty())
+    cfg["feishuWebhook"]
+        .as_str()
+        .map(String::from)
+        .filter(|s| !s.is_empty())
 }
 
 pub fn send_feishu(webhook: &str, title: &str, text: &str) -> Result<(), String> {
     let body = json!({"msg_type":"interactive","card":{"header":{"title":{"tag":"plain_text","content":title}},"elements":[{"tag":"markdown","content":text}]}});
     let out = std::process::Command::new("curl")
-        .args(["-s", "-m", "15", "-X", "POST", "-H", "content-type: application/json", "-d", &serde_json::to_string(&body).unwrap(), "-w", "\n%{http_code}", webhook])
+        .args([
+            "-s",
+            "-m",
+            "15",
+            "-X",
+            "POST",
+            "-H",
+            "content-type: application/json",
+            "-d",
+            &serde_json::to_string(&body).unwrap(),
+            "-w",
+            "\n%{http_code}",
+            webhook,
+        ])
         .output()
         .map_err(|e| e.to_string())?;
     let s = String::from_utf8_lossy(&out.stdout).to_string();
     let (body_txt, code) = s.rsplit_once('\n').unwrap_or((s.as_str(), "0"));
     let status: u16 = code.trim().parse().unwrap_or(0);
-    let feishu_code = serde_json::from_str::<Value>(body_txt).ok().and_then(|v| v["code"].as_i64()).unwrap_or(0);
+    let feishu_code = serde_json::from_str::<Value>(body_txt)
+        .ok()
+        .and_then(|v| v["code"].as_i64())
+        .unwrap_or(0);
     if !(200..300).contains(&status) || feishu_code != 0 {
-        return Err(format!("feishu webhook failed (HTTP {status}, code {feishu_code}): {}", body_txt.chars().take(200).collect::<String>()));
+        return Err(format!(
+            "feishu webhook failed (HTTP {status}, code {feishu_code}): {}",
+            body_txt.chars().take(200).collect::<String>()
+        ));
     }
     Ok(())
 }
@@ -130,7 +184,11 @@ pub fn is_quiet(text: &str) -> bool {
 /// One line of the log, one line of the Feishu message.
 pub fn summarize_output(text: &str, max: usize) -> String {
     let t = crate::jsstr::trim(text);
-    if crate::jsstr::len16(t) > max { crate::jsstr::take16(t, max) + "…" } else { t.to_string() }
+    if crate::jsstr::len16(t) > max {
+        crate::jsstr::take16(t, max) + "…"
+    } else {
+        t.to_string()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -147,7 +205,9 @@ pub fn due_tasks(now_ms: u64) -> Result<Vec<Value>, String> {
     for t in load_tasks()? {
         let due = match last_run_at(t["name"].as_str().unwrap_or("")) {
             Some(last) => match last["ts"].as_str().and_then(crate::liveness::parse_iso_ms) {
-                Some(ts) => now_ms as f64 - ts >= t["everyMinutes"].as_f64().unwrap_or(0.0) * 60_000.0,
+                Some(ts) => {
+                    now_ms as f64 - ts >= t["everyMinutes"].as_f64().unwrap_or(0.0) * 60_000.0
+                }
                 None => true,
             },
             None => true,
@@ -160,20 +220,37 @@ pub fn due_tasks(now_ms: u64) -> Result<Vec<Value>, String> {
 }
 
 fn record_run(name: &str, ts: &str, ok: bool) -> std::io::Result<()> {
-    let mut stamps: Value = std::fs::read_to_string(runs_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_else(|| json!({}));
+    let mut stamps: Value = std::fs::read_to_string(runs_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| json!({}));
     stamps[name] = json!({"ts": ts, "ok": ok});
     std::fs::create_dir_all(tango_dir())?;
-    std::fs::write(runs_file(), serde_json::to_string_pretty(&stamps).unwrap() + "\n")
+    std::fs::write(
+        runs_file(),
+        serde_json::to_string_pretty(&stamps).unwrap() + "\n",
+    )
 }
 
 /// Run every due task once: each run is a line in task-runs.json (that is what makes it due
 /// again later); a run with something to show is also recorded in its own session.
-pub fn run_due_once(mut run: impl FnMut(&Value) -> Result<RunResult, String>) -> Result<usize, String> {
+pub fn run_due_once(
+    mut run: impl FnMut(&Value) -> Result<RunResult, String>,
+) -> Result<usize, String> {
     let mut ran = 0;
-    for task in due_tasks(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0))? {
+    for task in due_tasks(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    )? {
         let res = match run(&task) {
             Ok(r) => r,
-            Err(e) => RunResult { ok: false, output: e, quiet: false },
+            Err(e) => RunResult {
+                ok: false,
+                output: e,
+                quiet: false,
+            },
         };
         let name = task["name"].as_str().unwrap_or("").to_string();
         let now = crate::session::iso_of(std::time::SystemTime::now());
@@ -183,18 +260,44 @@ pub fn run_due_once(mut run: impl FnMut(&Value) -> Result<RunResult, String>) ->
             continue;
         }
         let dir = sessions_dir();
-        let cwd = task["cwd"].as_str().filter(|c| !c.is_empty()).map(String::from).unwrap_or_else(|| std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default());
-        let stamp: String = now[..now.len().min(19)].chars().map(|c| if c == ':' || c == 'T' { '-' } else { c }).collect();
-        let mut store = crate::session::SessionStore::create(&dir, &cwd, Some(&format!("task:{name}")), Some(&format!("task-{}-{}", slug(&name), stamp)), None, None).map_err(|e| e.to_string())?;
+        let cwd = task["cwd"]
+            .as_str()
+            .filter(|c| !c.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| {
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        let stamp: String = now[..now.len().min(19)]
+            .chars()
+            .map(|c| if c == ':' || c == 'T' { '-' } else { c })
+            .collect();
+        let mut store = crate::session::SessionStore::create(
+            &dir,
+            &cwd,
+            Some(&format!("task:{name}")),
+            Some(&format!("task-{}-{}", slug(&name), stamp)),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())?;
         let _ = store.append_message(json!({"role": "user", "content": [{"type": "text", "text": format!("[scheduled task \"{name}\"] {}", task["prompt"].as_str().unwrap_or(""))}]}), None);
-        let _ = store.append_message(json!({"role": "assistant", "content": [{"type": "text", "text": res.output}]}), None);
+        let _ = store.append_message(
+            json!({"role": "assistant", "content": [{"type": "text", "text": res.output}]}),
+            None,
+        );
         let _ = store.append(json!({"kind": "task_run", "ts": now, "ok": res.ok}));
     }
     Ok(ran)
 }
 
 /// `tango task run --loop`: run what is due, wait at least pollMinutes, repeat until `stop`.
-pub fn daemon_loop(mut run: impl FnMut(&Value) -> Result<RunResult, String>, poll_minutes: f64, stop: &std::sync::atomic::AtomicBool) {
+pub fn daemon_loop(
+    mut run: impl FnMut(&Value) -> Result<RunResult, String>,
+    poll_minutes: f64,
+    stop: &std::sync::atomic::AtomicBool,
+) {
     use std::sync::atomic::Ordering;
     while !stop.load(Ordering::SeqCst) {
         if let Err(e) = run_due_once(&mut run) {

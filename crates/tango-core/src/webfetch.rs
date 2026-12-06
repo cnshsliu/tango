@@ -108,7 +108,12 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
         ws.replace_all(&decode_entities(&t), " ").trim().to_string()
     };
     let html = comments_removed(html);
-    let html = remove_paired(&html, &["script", "style", "noscript", "svg", "template", "iframe", "textarea"]);
+    let html = remove_paired(
+        &html,
+        &[
+            "script", "style", "noscript", "svg", "template", "iframe", "textarea",
+        ],
+    );
     let mut body = {
         let low = html.to_lowercase();
         match low.find("<body") {
@@ -210,7 +215,10 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
                     }
                 };
                 let attrs = &body[lt + 2..gt];
-                let href = regex::Regex::new(r##"href="([^"#][^"]*)""##).unwrap().captures(attrs).map(|c| c[1].to_string());
+                let href = regex::Regex::new(r##"href="([^"#][^"]*)""##)
+                    .unwrap()
+                    .captures(attrs)
+                    .map(|c| c[1].to_string());
                 let close = match low[gt..].find("</a>") {
                     Some(x) => gt + x,
                     None => {
@@ -235,7 +243,10 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
         out
     };
     let mut s = body;
-    s = regex::Regex::new(r"(?i)<li[^>]*>").unwrap().replace_all(&s, "\n- ").into_owned();
+    s = regex::Regex::new(r"(?i)<li[^>]*>")
+        .unwrap()
+        .replace_all(&s, "\n- ")
+        .into_owned();
     // <pre>…</pre> → fenced block
     s = {
         let low = s.to_lowercase();
@@ -262,13 +273,31 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
         out.push_str(&s[last..]);
         out
     };
-    s = regex::Regex::new(r"(?i)<br\s*/?>").unwrap().replace_all(&s, "\n").into_owned();
-    s = regex::Regex::new(r"(?i)</(p|div|section|tr|table|ul|ol|blockquote|header)>").unwrap().replace_all(&s, "\n\n").into_owned();
-    s = regex::Regex::new(r"(?i)<(td|th)[^>]*>").unwrap().replace_all(&s, " | ").into_owned();
-    s = regex::Regex::new(r"<[^>]+>").unwrap().replace_all(&s, "").into_owned();
+    s = regex::Regex::new(r"(?i)<br\s*/?>")
+        .unwrap()
+        .replace_all(&s, "\n")
+        .into_owned();
+    s = regex::Regex::new(r"(?i)</(p|div|section|tr|table|ul|ol|blockquote|header)>")
+        .unwrap()
+        .replace_all(&s, "\n\n")
+        .into_owned();
+    s = regex::Regex::new(r"(?i)<(td|th)[^>]*>")
+        .unwrap()
+        .replace_all(&s, " | ")
+        .into_owned();
+    s = regex::Regex::new(r"<[^>]+>")
+        .unwrap()
+        .replace_all(&s, "")
+        .into_owned();
     let mut s = decode_entities(&s);
-    s = regex::Regex::new(r"[ \t\x0c\x0b\r]+").unwrap().replace_all(&s, " ").into_owned();
-    s = regex::Regex::new(r" *\n *").unwrap().replace_all(&s, "\n").into_owned();
+    s = regex::Regex::new(r"[ \t\x0c\x0b\r]+")
+        .unwrap()
+        .replace_all(&s, " ")
+        .into_owned();
+    s = regex::Regex::new(r" *\n *")
+        .unwrap()
+        .replace_all(&s, "\n")
+        .into_owned();
     // ^- *\n+(?=\S) → "- " (lookahead hand-scanned)
     s = {
         let b = s.as_bytes();
@@ -286,7 +315,14 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
                 while k < b.len() && b[k] == b'\n' {
                     k += 1;
                 }
-                if k > j && k < b.len() && !s[k..].chars().next().map(|c| c.is_whitespace()).unwrap_or(true) {
+                if k > j
+                    && k < b.len()
+                    && !s[k..]
+                        .chars()
+                        .next()
+                        .map(|c| c.is_whitespace())
+                        .unwrap_or(true)
+                {
                     out.push_str(&s[last..i]);
                     out.push_str("- ");
                     last = k;
@@ -325,7 +361,10 @@ pub fn html_to_text(html: &str, base: Option<&str>) -> (String, String) {
         out.push_str(&s[last..]);
         out
     };
-    s = regex::Regex::new(r"\n{3,}").unwrap().replace_all(&s, "\n\n").into_owned();
+    s = regex::Regex::new(r"\n{3,}")
+        .unwrap()
+        .replace_all(&s, "\n\n")
+        .into_owned();
     (title, s.trim().to_string())
 }
 
@@ -336,13 +375,25 @@ pub fn decode(bytes: &[u8], content_type: &str) -> String {
         .unwrap()
         .captures(content_type)
         .map(|c| c[1].to_string())
-        .or_else(|| regex::Regex::new(r#"(?i)<meta[^>]+charset=["']?([\w-]+)"#).unwrap().captures(&sniff).map(|c| c[1].to_string()))
+        .or_else(|| {
+            regex::Regex::new(r#"(?i)<meta[^>]+charset=["']?([\w-]+)"#)
+                .unwrap()
+                .captures(&sniff)
+                .map(|c| c[1].to_string())
+        })
         .unwrap_or_else(|| "utf-8".to_string())
         .to_lowercase();
-    let label = if charset == "gb2312" { "gbk" } else { charset.as_str() };
+    let label = if charset == "gb2312" {
+        "gbk"
+    } else {
+        charset.as_str()
+    };
     match encoding_rs::Encoding::for_label(label.as_bytes()) {
         Some(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
-        None => encoding_rs::UTF_8.decode_without_bom_handling(bytes).0.into_owned(),
+        None => encoding_rs::UTF_8
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned(),
     }
 }
 
@@ -360,11 +411,16 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
         return crate::tools::error("only http and https URLs are supported".into());
     }
     let t = std::time::Duration::from_secs(30);
-    let agent = crate::net::agent_for(u.as_str(), t, t).timeout_write(t).build();
+    let agent = crate::net::agent_for(u.as_str(), t, t)
+        .timeout_write(t)
+        .build();
     let resp = match agent
         .get(u.as_str())
         .set("user-agent", UA)
-        .set("accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+        .set(
+            "accept",
+            "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5",
+        )
         // never pool: an early return (binary content) must not leave a dirty socket for the next call
         .set("connection", "close")
         .call()
@@ -383,11 +439,23 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
     let type_ = resp.header("content-type").unwrap_or("").to_string();
     let final_url = resp.get_url().to_string();
     let status = resp.status();
-    let head = format!("{status} {final_url}{}", if type_.is_empty() { String::new() } else { format!(" ({})", type_.split(';').next().unwrap_or("")) });
-    if regex::Regex::new(r"^(image|audio|video)/|application/(pdf|zip|octet-stream)").unwrap().is_match(&type_) {
+    let head = format!(
+        "{status} {final_url}{}",
+        if type_.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", type_.split(';').next().unwrap_or(""))
+        }
+    );
+    if regex::Regex::new(r"^(image|audio|video)/|application/(pdf|zip|octet-stream)")
+        .unwrap()
+        .is_match(&type_)
+    {
         let mut sink = Vec::new();
         let _ = resp.into_reader().read_to_end(&mut sink);
-        return crate::tools::error(format!("{head}\nbinary content; web_fetch only returns text"));
+        return crate::tools::error(format!(
+            "{head}\nbinary content; web_fetch only returns text"
+        ));
     }
     let mut bytes: Vec<u8> = Vec::new();
     let mut reader = resp.into_reader();
@@ -406,8 +474,21 @@ pub fn fetch_tool(url: &str, raw: bool) -> Value {
         return crate::tools::error(format!("{head}\n{}", crate::tools::truncate(&body, 2000)));
     }
     if raw || !regex::Regex::new("html|xml").unwrap().is_match(&type_) {
-        return crate::tools::text(crate::tools::truncate(&format!("{head}\n\n{body}"), crate::tools::MAX_OUTPUT));
+        return crate::tools::text(crate::tools::truncate(
+            &format!("{head}\n\n{body}"),
+            crate::tools::MAX_OUTPUT,
+        ));
     }
     let (title, text) = html_to_text(&body, Some(&final_url));
-    crate::tools::text(crate::tools::truncate(&format!("{head}\n{}\n{text}", if title.is_empty() { String::new() } else { format!("# {title}\n") }), crate::tools::MAX_OUTPUT))
+    crate::tools::text(crate::tools::truncate(
+        &format!(
+            "{head}\n{}\n{text}",
+            if title.is_empty() {
+                String::new()
+            } else {
+                format!("# {title}\n")
+            }
+        ),
+        crate::tools::MAX_OUTPUT,
+    ))
 }

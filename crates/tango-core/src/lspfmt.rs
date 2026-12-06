@@ -4,9 +4,33 @@
 use serde_json::Value;
 
 const SYMBOL_KINDS: &[&str] = &[
-    "", "file", "module", "namespace", "package", "class", "method", "property", "field", "constructor", "enum", "interface",
-    "function", "variable", "constant", "string", "number", "boolean", "array", "object", "key", "null", "enum member", "struct",
-    "event", "operator", "type parameter",
+    "",
+    "file",
+    "module",
+    "namespace",
+    "package",
+    "class",
+    "method",
+    "property",
+    "field",
+    "constructor",
+    "enum",
+    "interface",
+    "function",
+    "variable",
+    "constant",
+    "string",
+    "number",
+    "boolean",
+    "array",
+    "object",
+    "key",
+    "null",
+    "enum member",
+    "struct",
+    "event",
+    "operator",
+    "type parameter",
 ];
 
 fn is_word(c: char) -> bool {
@@ -62,7 +86,9 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16) {
+            if let Ok(v) =
+                u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or(""), 16)
+            {
                 out.push(v);
                 i += 3;
                 continue;
@@ -103,11 +129,21 @@ fn pathdiff_relative(base: &std::path::Path, target: &std::path::Path) -> Option
 fn line_of(file: &str, line0: usize) -> String {
     let text = std::fs::read_to_string(file).unwrap_or_default();
     let lines: Vec<&str> = text.split('\n').collect();
-    lines.get(line0).copied().unwrap_or("").trim().chars().take(160).collect()
+    lines
+        .get(line0)
+        .copied()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(160)
+        .collect()
 }
 
 fn start_of(loc: &Value) -> Option<(u64, u64)> {
-    let range = loc.get("targetSelectionRange").or(loc.get("targetRange")).or(loc.get("range"))?;
+    let range = loc
+        .get("targetSelectionRange")
+        .or(loc.get("targetRange"))
+        .or(loc.get("range"))?;
     let s = range.get("start")?;
     Some((s.get("line")?.as_u64()?, s.get("character")?.as_u64()?))
 }
@@ -122,7 +158,11 @@ pub fn format_locations(result: &Value, cwd: &str, limit: usize) -> Vec<String> 
     let mut out = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for loc in list {
-        let uri = loc.get("targetUri").or(loc.get("uri")).and_then(Value::as_str).unwrap_or("");
+        let uri = loc
+            .get("targetUri")
+            .or(loc.get("uri"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
         if !uri.starts_with("file:") {
             continue;
         }
@@ -139,7 +179,13 @@ pub fn format_locations(result: &Value, cwd: &str, limit: usize) -> Vec<String> 
             continue;
         }
         seen.insert(key);
-        out.push(format!("{}:{}:{}  {}", show(&file, cwd), line + 1, ch + 1, line_of(&file, line as usize)));
+        out.push(format!(
+            "{}:{}:{}  {}",
+            show(&file, cwd),
+            line + 1,
+            ch + 1,
+            line_of(&file, line as usize)
+        ));
         if out.len() >= limit {
             break;
         }
@@ -166,23 +212,53 @@ pub fn format_symbols(result: &Value, cwd: &str, depth: usize, with_path: bool) 
         ordered.sort_by_key(|s| sym_at(s));
     }
     for s in ordered {
-        let kind = s.get("kind").and_then(Value::as_u64).and_then(|k| SYMBOL_KINDS.get(k as usize).copied()).unwrap_or("symbol");
+        let kind = s
+            .get("kind")
+            .and_then(Value::as_u64)
+            .and_then(|k| SYMBOL_KINDS.get(k as usize).copied())
+            .unwrap_or("symbol");
         let name = s.get("name").and_then(Value::as_str).unwrap_or("");
-        let range = s.get("selectionRange").or(s.get("range")).or(s.get("location").and_then(|l| l.get("range")));
-        let where_ = match (s.get("location").and_then(|l| l.get("uri")).and_then(Value::as_str), with_path) {
-            (Some(uri), true) => format!("{}:", file_url_to_path(uri).map(|f| show(&f, cwd)).unwrap_or_default()),
+        let range = s
+            .get("selectionRange")
+            .or(s.get("range"))
+            .or(s.get("location").and_then(|l| l.get("range")));
+        let where_ = match (
+            s.get("location")
+                .and_then(|l| l.get("uri"))
+                .and_then(Value::as_str),
+            with_path,
+        ) {
+            (Some(uri), true) => format!(
+                "{}:",
+                file_url_to_path(uri)
+                    .map(|f| show(&f, cwd))
+                    .unwrap_or_default()
+            ),
             _ => String::new(),
         };
-        let line = match range.and_then(|r| r.get("start")).and_then(|st| st.get("line")).and_then(Value::as_u64) {
+        let line = match range
+            .and_then(|r| r.get("start"))
+            .and_then(|st| st.get("line"))
+            .and_then(Value::as_u64)
+        {
             Some(l) => format!("{where_}{}", l + 1),
             None => where_,
         };
         let container = s.get("containerName").and_then(Value::as_str).unwrap_or("");
-        let in_ = if !container.is_empty() && with_path { format!(" (in {container})") } else { String::new() };
+        let in_ = if !container.is_empty() && with_path {
+            format!(" (in {container})")
+        } else {
+            String::new()
+        };
         out.push(format!("{}{kind} {name}{in_}  {line}", "  ".repeat(depth)));
         if let Some(children) = s.get("children").and_then(Value::as_array) {
             if !children.is_empty() {
-                out.extend(format_symbols(&Value::Array(children.clone()), cwd, depth + 1, with_path));
+                out.extend(format_symbols(
+                    &Value::Array(children.clone()),
+                    cwd,
+                    depth + 1,
+                    with_path,
+                ));
             }
         }
     }
@@ -196,13 +272,23 @@ pub fn format_hover(result: &Value) -> String {
     };
     let part = |x: &Value| match x {
         Value::String(s) => s.clone(),
-        other => other.get("value").and_then(Value::as_str).unwrap_or("").to_string(),
+        other => other
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
     };
     let parts: Vec<String> = match c {
         Value::Array(a) => a.iter().map(part).collect(),
         other => vec![part(other)],
     };
-    parts.into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n").trim().to_string()
+    parts
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+        .trim()
+        .to_string()
 }
 
 /// An answer a still-loading server gives: "no …", or a definition that only reaches imports.
@@ -228,8 +314,14 @@ mod tests {
     use super::*;
     #[test]
     fn positions() {
-        assert_eq!(position_on("export const need = 1;", Some("need"), None), Some(13));
-        assert_eq!(position_on("export const need = 1;", Some("need"), Some(3)), Some(2));
+        assert_eq!(
+            position_on("export const need = 1;", Some("need"), None),
+            Some(13)
+        );
+        assert_eq!(
+            position_on("export const need = 1;", Some("need"), Some(3)),
+            Some(2)
+        );
         assert_eq!(position_on("  foo(bar)", None, None), Some(2));
         assert_eq!(position_on("none here", Some("need"), None), None);
         assert_eq!(position_on("a$needb need", Some("need"), None), Some(8));
@@ -243,7 +335,10 @@ mod tests {
     }
     #[test]
     fn hover() {
-        assert_eq!(format_hover(&serde_json::json!({"contents":["a",{"value":"b"},""]})), "a\n\nb");
+        assert_eq!(
+            format_hover(&serde_json::json!({"contents":["a",{"value":"b"},""]})),
+            "a\n\nb"
+        );
         assert_eq!(format_hover(&serde_json::json!(null)), "");
     }
 }

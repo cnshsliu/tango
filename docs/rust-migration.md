@@ -20,13 +20,14 @@
 1. **serve JSONL 协议**：命令集、帧集、字段名/语义、排队/中断/权限时序（README「Serve protocol」）。
 2. **会话 JSONL**：entry kind/字段/顺序；compaction、rewind、handoff/mail/todo 语义；跨实现互读互写。
 3. **磁盘布局**：`~/.tango/`（sessions/locks/messages/handoffs/todos.json/usage.json/gateway-catalog.json/
-   presets.cache.json/env/models.json/config.json/snapshots/worktrees）；git checkpoints refs 命名。
+   templates.json/env/models.json/config.json/snapshots/worktrees）；git checkpoints refs 命名。
+   `templates.json` 是 `/preset` 的输入模板。随程序发布的模型表是 `shared/builtin-models.json`。tango 不拉取远程模型文件。
 4. **hooks 语义**：事件集、matcher、exit 2 阻断、stdout JSON additionalContext、超时杀进程、env 注入
    （含 `TANGO_ENV_FROM_FILE`）、Windows pwsh/5.1 兼容。
 5. **vendor 适配**：openai-completions/responses、anthropic、gemini 的流式 deltas、tool-call 拼装、
    reasoning/thought signature 回传、重试/降级/错误文案。
 6. **权限规则**：suggestRules/parseRule/「a」记忆、full-access 确认、plan/ask/auto/readonly 语义。
-7. **presets/网关**：内置表、远程 presets 签名（ed25519）、三源动态目录与缓存、旧 id 别名。
+7. **presets/网关**：内置表、三源动态目录与缓存、旧 id 别名。没有远程模型文件，也不验签。
 8. **i18n 文案**：zh/en 字符串逐字一致（含 notice/错误/提示），由共享字符串表保证（见 §5.4）。
 9. **CLI/launch**：参数、`--resume/--continue/--sessions/--models`、launch 救援目录、task daemon/launchd。
 

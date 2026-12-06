@@ -63,11 +63,15 @@ test('tango doctor prints the /doctor checks and opens no session', { timeout: 6
 test('tango doctor: a missing key and a non-git directory are reported as ✗; -m picks the model', { timeout: 60_000 }, async () => {
   const home = await mkdtemp(join(tmpdir(), 'tango-doctor-'));
   try {
-    const r = doctor(home, { ZHIPU_CODING_PLAN_API_KEY: undefined }, '-m', 'zhipu-plan/glm-5.4', '--cwd', home);
+    const r = doctor(home, { TKNET_API_KEY: undefined }, '-m', 'tknet/claude-sonnet-5-5', '--cwd', home);
     assert.equal(r.status, 0, r.stderr);
     const out = plain(r.stdout);
-    assert.match(out, /✗ model key\s+zhipu-plan\/glm-5\.4: /);
-    assert.match(out, /ZHIPU_CODING_PLAN_API_KEY/, 'the line names the variable, never a value');
+    assert.match(out, /✗ model key\s+tknet\/claude-sonnet-5-5: /);
+    assert.match(out, /TKNET_API_KEY/, 'the line names the variable, never a value');
+    // a source tango ships with says where the key comes from and where to put it
+    assert.match(out, /https:\/\/tknet\.ai/, 'the site to create the key on');
+    assert.match(out, /export TKNET_API_KEY=\.\.\./, 'how to set it');
+    assert.match(out, /TKNET_API_KEY=\.\.\. .*[\\/]env/, 'and tango\'s own env file');
     assert.match(out, /✗ git\s+not a git repo/);
     assert.match(out, /✓ TANGO_HOME writable/);
     // a language server that is not installed says how to get it
@@ -99,6 +103,12 @@ test('tango doctor with no key anywhere reports it as the model finding and stil
     const out = plain(r.stdout);
     assert.match(out, /✗ model key\s+\(default model\): no model configured and no API key found/);
     assert.match(out, /✓ node\s+v\d+/, 'the rest of the checks still ran');
+    // the message is a how-to: every source tango ships with, its site and its variable
+    assert.match(out, /https:\/\/tknet\.ai\s+TKNET_API_KEY/);
+    assert.match(out, /https:\/\/hub\.tknet\.ai\s+HUB_TKNET_API_KEY/);
+    assert.match(out, /https:\/\/hub\.ruaara\.com\s+HUB_RUAARA_API_KEY/);
+    assert.match(out, /~\/\.zshrc/, 'the system environment');
+    assert.match(out, /models\.json/, 'any other service is the user\'s own entry');
     assert.match(out, /lsp typescript/);
     // an unknown -m is a finding too
     const u = spawnSync(process.execPath, ['--import', 'tsx', 'src/cli.ts', 'doctor', '-m', 'nope/x'], { cwd: process.cwd(), encoding: 'utf8', env: keylessEnv(home) });
@@ -124,15 +134,12 @@ test('runDoctor and formatDoctor: the same checks serve sends to /doctor', { tim
       config: { redactSecrets: false, lspDiagnostics: false }
     });
     const names = checks.map((c) => c.name);
-    assert.deepEqual(names.slice(0, 10), ['git', 'TANGO_HOME writable', 'sessions dir', 'snapshots', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics', 'remote presets']);
-    assert.equal(checks.length, 10 + 5, 'one line per language server');
+    assert.deepEqual(names.slice(0, 9), ['git', 'TANGO_HOME writable', 'sessions dir', 'snapshots', 'model key', 'proxy', 'node', 'secret redaction', 'lsp diagnostics']);
+    assert.equal(checks.length, 9 + 5, 'one line per language server');
     assert.equal(checks.find((c) => c.name === 'snapshots')?.ok, true);
     assert.equal(checks.find((c) => c.name === 'snapshots')?.detail, `3K · 2 sessions · ${join(home, 'snapshots')}`);
     assert.equal(checks.find((c) => c.name === 'secret redaction')?.detail, 'off (redactSecrets: false)');
     assert.equal(checks.find((c) => c.name === 'lsp diagnostics')?.detail, 'off (lspDiagnostics: false)');
-    // the line says where the presets come from and nothing is fetched for it: off under the
-    // suite's preload (tests/setup.mjs), "not fetched yet" when the file is run on its own
-    assert.match(String(checks.find((c) => c.name === 'remote presets')?.detail), /^(off \(remotePresets: false or TANGO_PRESETS=off\)|not fetched yet — built-ins only)/);
     const text = formatDoctor(checks);
     assert.match(text, /^(✓|✗) git  /);
     assert.equal(text.split('\n').length, checks.length, 'one line per check');

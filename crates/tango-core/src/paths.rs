@@ -36,7 +36,10 @@ mod tests {
         let prev = std::env::var_os("TANGO_HOME");
         std::env::set_var("TANGO_HOME", "/tmp/tango-paths-test");
         assert_eq!(tango_dir(), PathBuf::from("/tmp/tango-paths-test"));
-        assert_eq!(sessions_dir(), PathBuf::from("/tmp/tango-paths-test/sessions"));
+        assert_eq!(
+            sessions_dir(),
+            PathBuf::from("/tmp/tango-paths-test/sessions")
+        );
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),

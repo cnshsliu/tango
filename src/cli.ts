@@ -11,7 +11,7 @@ import {
   loadConfig,
   loadModels,
   parseLanguage,
-  pickModel,
+  pickModelWithCatalogs,
   saveConfig,
   sessionsDir,
   tangoDir
@@ -25,7 +25,8 @@ import { effortsFor } from './core/models/reasoning.js';
 import { SessionStore, shortId, type SessionSummary } from './core/session.js';
 import { resolveConfig, updateLocalConfig, type Resolved } from './core/project-config.js';
 import { runDoctor } from './core/doctor.js';
-import { checkGatewayModels, isGatewayAbsent, refreshRemotePresets } from './core/remote-presets.js';
+import { checkGatewayModels, isGatewayAbsent } from './core/remote-presets.js';
+import { refreshCatalogs } from './core/gateways.js';
 import { tangoBinValue } from './core/shell.js';
 import { suggestRules, type AskFn, type PermissionMode } from './core/permissions.js';
 import { addTask, daemonLoop, feishuWebhook, isQuiet, lastRunAt, loadTasks, parseInterval, removeTask, runDueOnce, sendFeishu, summarizeOutput } from './core/scheduler.js';
@@ -258,9 +259,6 @@ function printSessions(sessions: SessionSummary[]): void {
 
 /** host.openAgent + the one-shot's warnings and tool printer (stdout here is human output, not a protocol). */
 async function openCliAgent(args: Args): Promise<{ agent: Agent; store: SessionStore; resolved: Resolved }> {
-  // tknet's presets file: a stale copy is refreshed before the model is chosen (throttled; a
-  // failure never holds up the start) — this is the one-shot and every scheduled task
-  await refreshRemotePresets({ cfg: await loadConfig() }).catch(() => {});
   const { agent, store, warning, resolved } = await openAgent(args, perm);
   if (warning) console.error(red(`⚠ ${warning}`));
   for (const src of resolved.sources) if (src.error) console.error(red(`⚠ 配置文件已跳过：${src.path}（${src.error}）`));
@@ -365,16 +363,22 @@ async function runTask(t: Task, args: Args): Promise<RunResult> {
 async function printDoctor(args: Args): Promise<void> {
   const cwd = args.cwd ?? process.cwd();
   const { config } = await resolveConfig(cwd);
-  await refreshRemotePresets({ cfg: config }).catch(() => {});
   let model: Parameters<typeof runDoctor>[0]['model'];
   try {
-    model = pickModel(await loadModels(), config, args.model);
+    model = (await pickModelWithCatalogs(config, args.model)).model;
   } catch (e: any) {
     // no key anywhere, an unknown -m: a finding for doctor to report, not a reason to stop
-    model = { id: args.model ?? '(default model)', problem: String(e?.message ?? e).split('\n')[0] };
+    model = { id: args.model ?? '(default model)', problem: String(e?.message ?? e) };
   }
   for (const c of await runDoctor({ cwd, model, config })) {
-    console.log(`${c.ok ? cyan('✓') : red('✗')} ${c.name}${c.detail ? `  ${dim(c.detail)}` : ''}`);
+    // a multi-line finding (the no-key how-to) keeps its lines, indented under the first
+    let detail = '';
+    if (c.detail) {
+      const nameWidth = [...c.name].reduce((n, ch) => n + (ch.codePointAt(0)! > 0x2e7f ? 2 : 1), 0);
+      const indent = ' '.repeat(nameWidth + 4);
+      detail = `  ${dim(c.detail.replace(/\n/g, `\n${indent}`))}`;
+    }
+    console.log(`${c.ok ? cyan('✓') : red('✗')} ${c.name}${detail}`);
   }
 }
 
@@ -438,7 +442,7 @@ async function main(): Promise<void> {
 
   if (args.listModels) {
     const cfg = await loadConfig();
-    await refreshRemotePresets({ cfg }).catch(() => {});
+    await refreshCatalogs().catch(() => []);
     const models = await loadModels();
     await checkGatewayModels(models).catch(() => {});
     return printModels(models, cfg.model);

@@ -126,8 +126,21 @@ pub fn interface_language(setting: &str) -> &'static str {
         if v.is_empty() || v.eq_ignore_ascii_case("C") || v.eq_ignore_ascii_case("POSIX") {
             continue;
         }
-        let base = v.split('.').next().unwrap_or("").split('@').next().unwrap_or("").trim().to_lowercase().replace('_', "-");
-        return if base == "zh" || base.starts_with("zh-") { "zh" } else { "en" };
+        let base = v
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase()
+            .replace('_', "-");
+        return if base == "zh" || base.starts_with("zh-") {
+            "zh"
+        } else {
+            "en"
+        };
     }
     "en"
 }
@@ -145,7 +158,9 @@ pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let mut by_alias: Vec<String> = Vec::new();
     for s in &all {
         let Some(id) = s["id"].as_str() else { continue };
-        if id.starts_with(prefix) || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}"))) {
+        if id.starts_with(prefix)
+            || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}")))
+        {
             hits.push(id.to_string());
         } else if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
             let a = a.to_lowercase();
@@ -157,23 +172,61 @@ pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
         }
     }
     // an exact alias wins over everything; otherwise alias hits are candidates too
-    let exact: Vec<String> = all.iter().filter(|s| s["alias"].as_str().map(|a| a.eq_ignore_ascii_case(prefix)).unwrap_or(false)).filter_map(|s| s["id"].as_str().map(String::from)).collect();
-    let mut hits = if exact.len() == 1 { exact } else { hits.into_iter().chain(by_alias).collect() };
+    let exact: Vec<String> = all
+        .iter()
+        .filter(|s| {
+            s["alias"]
+                .as_str()
+                .map(|a| a.eq_ignore_ascii_case(prefix))
+                .unwrap_or(false)
+        })
+        .filter_map(|s| s["id"].as_str().map(String::from))
+        .collect();
+    let mut hits = if exact.len() == 1 {
+        exact
+    } else {
+        hits.into_iter().chain(by_alias).collect()
+    };
     hits.sort();
     hits.dedup();
     match hits.len() {
         1 => Ok(hits[0].clone()),
-        0 => Err(format!("no session matches \"{prefix}\" (tango --sessions)")),
-        _ => Err(format!("ambiguous \"{prefix}\": {}", hits.iter().map(|h| short_id(h)).collect::<Vec<_>>().join(", "))),
+        0 => Err(format!(
+            "no session matches \"{prefix}\" (tango --sessions)"
+        )),
+        _ => Err(format!(
+            "ambiguous \"{prefix}\": {}",
+            hits.iter()
+                .map(|h| short_id(h))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
     }
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 fn result_text(content: &Value) -> String {
-    content.as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("").to_string() } else { format!("[image {}]", c["mimeType"].as_str().unwrap_or("")) }).collect::<Vec<_>>().join("\n")).unwrap_or_default()
+    content
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|c| {
+                    if c["type"] == "text" {
+                        c["text"].as_str().unwrap_or("").to_string()
+                    } else {
+                        format!("[image {}]", c["mimeType"].as_str().unwrap_or(""))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
 }
 
 /// SHA-1 hex (the cwd lock key TS derives with node:crypto).
@@ -189,7 +242,12 @@ pub fn sha1_hex(data: &[u8]) -> String {
     for chunk in msg.chunks(64) {
         let mut w = [0u32; 80];
         for i in 0..16 {
-            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+            w[i] = u32::from_be_bytes([
+                chunk[4 * i],
+                chunk[4 * i + 1],
+                chunk[4 * i + 2],
+                chunk[4 * i + 3],
+            ]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
@@ -202,7 +260,12 @@ pub fn sha1_hex(data: &[u8]) -> String {
                 40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
                 _ => (b ^ c ^ d, 0xCA62C1D6),
             };
-            let t = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(*wi);
+            let t = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(*wi);
             e = d;
             d = c;
             c = b.rotate_left(30);
@@ -222,8 +285,28 @@ pub fn sha1_hex(data: &[u8]) -> String {
 mod tests {
     #[test]
     fn sha1_known() {
-        assert_eq!(super::sha1_hex(b"abc"), "a9993e364706816aba3e25717850c26c9cd0d89d");
-        assert_eq!(super::sha1_hex(b""), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            super::sha1_hex(b"abc"),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            super::sha1_hex(b""),
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+    }
+
+    #[test]
+    fn missing_model_names_model_command_and_models_json() {
+        let en =
+            super::missing_model_text("zhipu-plan/glm-5.4", Some("tknet/claude-sonnet-5-5"), false);
+        assert!(en.contains("zhipu-plan/glm-5.4"));
+        assert!(en.contains("/model"));
+        assert!(en.contains("models.json"));
+        assert!(en.contains("tknet/claude-sonnet-5-5"));
+        let zh = super::missing_model_text("zhipu-plan/glm-5.4", None, true);
+        assert!(zh.contains("/model"));
+        assert!(zh.contains("models.json"));
+        assert!(!zh.contains("本次改用"));
     }
 }
 
@@ -245,35 +328,158 @@ pub(crate) struct Opened {
     pub(crate) project: Option<Value>,
     pub(crate) model: Value,
     pub(crate) effort: Option<String>,
+    /// A configured or resumed model is not in the catalog. The sentence to show; serve still starts.
+    pub(crate) model_note: Option<String>,
 }
 
 pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     let dir = sessions_dir();
-    let start_cwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+    let start_cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let store = if let Some(r) = &args.resume {
         SessionStore::open(&dir, &resolve_session_id(r)?).map_err(|e| e.to_string())?
     } else if args.cont {
-        let latest = SessionStore::list(&dir, false).into_iter().find(|s| s["parent"].is_null()).ok_or("no sessions to continue yet")?;
+        let latest = SessionStore::list(&dir, false)
+            .into_iter()
+            .find(|s| s["parent"].is_null())
+            .ok_or("no sessions to continue yet")?;
         SessionStore::open(&dir, latest["id"].as_str().unwrap_or("")).map_err(|e| e.to_string())?
     } else {
         let at = args.cwd.clone().unwrap_or_else(|| start_cwd.clone());
-        let branch = std::process::Command::new("git").args(["rev-parse", "--abbrev-ref", "HEAD"]).current_dir(&at).stderr(std::process::Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
-        SessionStore::create(&dir, &at, None, None, (!branch.is_empty()).then_some(branch.as_str()), None).map_err(|e| e.to_string())?
+        let branch = std::process::Command::new("git")
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .current_dir(&at)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        SessionStore::create(
+            &dir,
+            &at,
+            None,
+            None,
+            (!branch.is_empty()).then_some(branch.as_str()),
+            None,
+        )
+        .map_err(|e| e.to_string())?
     };
     SessionStore::sweep_empty(&dir, Some(&store.id), 10 * 60_000);
     let mut moved_from = None;
-    let mut cwd = args.cwd.clone().or_else(|| store.meta().and_then(|m| m["cwd"].as_str().map(String::from))).unwrap_or_else(|| start_cwd.clone());
+    let mut cwd = args
+        .cwd
+        .clone()
+        .or_else(|| {
+            store
+                .meta()
+                .and_then(|m| m["cwd"].as_str().map(String::from))
+        })
+        .unwrap_or_else(|| start_cwd.clone());
     if args.cwd.is_none() && !std::path::Path::new(&cwd).exists() {
         moved_from = Some(cwd.clone());
-        cwd = if std::path::Path::new(&start_cwd).exists() { start_cwd.clone() } else { crate::paths::home_dir().to_string_lossy().into_owned() };
+        cwd = if std::path::Path::new(&start_cwd).exists() {
+            start_cwd.clone()
+        } else {
+            crate::paths::home_dir().to_string_lossy().into_owned()
+        };
     }
     let (config, sources, project) = crate::project_config::resolve_config(&cwd);
-    let (models, picked) = crate::config::pick_model_with_catalogs(&config, args.model.as_deref())?;
-    let stored = if args.model.is_none() && config["model"].is_null() { store.last_model() } else { None };
-    let model = stored.and_then(|id| models.iter().find(|m| m["id"].as_str() == Some(&id)).cloned()).unwrap_or(picked);
+    let zh = ui_zh(&config);
+    let (model, model_note) =
+        match crate::config::pick_model_with_catalogs(&config, args.model.as_deref()) {
+            Ok((models, picked)) => {
+                let stored = if args.model.is_none() && config["model"].is_null() {
+                    store.last_model()
+                } else {
+                    None
+                };
+                match stored {
+                    Some(id) if models.iter().any(|m| m["id"].as_str() == Some(id.as_str())) => {
+                        let model = models
+                            .iter()
+                            .find(|m| m["id"].as_str() == Some(id.as_str()))
+                            .cloned()
+                            .unwrap_or(picked);
+                        (model, None)
+                    }
+                    Some(id) => (
+                        picked.clone(),
+                        Some(missing_model_text(&id, picked["id"].as_str(), zh)),
+                    ),
+                    None => (picked, None),
+                }
+            }
+            Err(e) if model_not_found(&e) => {
+                let models = crate::config::try_load_models().unwrap_or_default();
+                let missing = args
+                    .model
+                    .clone()
+                    .or_else(|| config["model"].as_str().map(str::to_string))
+                    .unwrap_or_else(|| "unknown".into());
+                match fallback_model(&models) {
+                    Some(model) => (
+                        model.clone(),
+                        Some(missing_model_text(&missing, model["id"].as_str(), zh)),
+                    ),
+                    None => return Err(missing_model_text(&missing, None, zh)),
+                }
+            }
+            Err(e) => return Err(e),
+        };
     let id = model["id"].as_str().unwrap_or("").to_string();
-    let effort = config["efforts"][&id].as_str().filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e)).map(String::from);
-    Ok(Opened { store, cwd, moved_from, config, sources, project, model, effort })
+    let effort = config["efforts"][&id]
+        .as_str()
+        .filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e))
+        .map(String::from);
+    Ok(Opened {
+        store,
+        cwd,
+        moved_from,
+        config,
+        sources,
+        project,
+        model,
+        effort,
+        model_note,
+    })
+}
+
+fn model_not_found(err: &str) -> bool {
+    err.starts_with("unknown model") || err.starts_with("ambiguous model")
+}
+
+fn fallback_model(models: &[Value]) -> Option<Value> {
+    models
+        .iter()
+        .find(|m| crate::config::has_key(m))
+        .or_else(|| models.first())
+        .cloned()
+}
+
+fn ui_zh(cfg: &Value) -> bool {
+    let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default());
+    let setting = match over {
+        Some(o) if o != "auto" => o,
+        _ => cfg["language"].as_str().unwrap_or("auto"),
+    };
+    interface_language(setting) == "zh"
+}
+
+/// Shown in the session when the saved model is gone, and as the exit line when nothing can be selected.
+pub(crate) fn missing_model_text(id: &str, using: Option<&str>, zh: bool) -> String {
+    let mut s = if zh {
+        format!("找不到模型 \"{id}\"。用 /model 选择一个模型，也可以在 ~/.tango/models.json 里添加自定义模型。")
+    } else {
+        format!("Model \"{id}\" was not found. Choose one with /model, or add a custom model in ~/.tango/models.json.")
+    };
+    if let Some(u) = using {
+        if zh {
+            s.push_str(&format!("本次改用 {u}。"));
+        } else {
+            s.push_str(&format!(" Using {u} this run."));
+        }
+    }
+    s
 }
 
 struct Turn {
@@ -289,13 +495,19 @@ impl Serve {
             Some(o) if o != "auto" => o.to_string(),
             _ => self.lang_setting.lock().unwrap().clone(),
         };
-        if interface_language(&setting) == "zh" { zh.to_string() } else { en.to_string() }
+        if interface_language(&setting) == "zh" {
+            zh.to_string()
+        } else {
+            en.to_string()
+        }
     }
     fn notice(&self, text: String) {
         self.out.send(json!({"type": "notice", "text": text}));
     }
     fn reply(&self, cmd: &Value, ok: bool, data: Option<Value>, error: Option<String>) {
-        let Some(id) = cmd.get("id").filter(|v| !v.is_null()) else { return };
+        let Some(id) = cmd.get("id").filter(|v| !v.is_null()) else {
+            return;
+        };
         let mut f = json!({"type": "result", "id": id, "ok": ok});
         if ok {
             if let Some(d) = data {
@@ -327,10 +539,18 @@ impl Serve {
         self.live.lock().unwrap().cwd.clone()
     }
     fn window(&self) -> Value {
-        self.model().get("contextWindow").filter(|v| !v.is_null()).cloned().unwrap_or(json!(128000))
+        self.model()
+            .get("contextWindow")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(json!(128000))
     }
     fn token_estimate(&self) -> u64 {
-        self.st().messages().iter().map(crate::agent::message_tokens).sum()
+        self.st()
+            .messages()
+            .iter()
+            .map(crate::agent::message_tokens)
+            .sum()
     }
 }
 
@@ -350,10 +570,32 @@ impl Serve {
         }
         for h in &got.expired {
             let from = short_id(h["from"].as_str().unwrap_or(""));
-            let q: String = h["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
-            self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期摘要（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired brief from session {from} (queued {q}, over 7 days)")));
+            let q: String = h["queuedAt"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(10)
+                .collect();
+            self.notice(self.ui(
+                &format!("⌛ 丢弃来自会话 {from} 的过期摘要（排队于 {q}，超过 7 天）"),
+                &format!(
+                    "⌛ Dropped an expired brief from session {from} (queued {q}, over 7 days)"
+                ),
+            ));
         }
-        self.maybe_auto_run(got.merged.iter().map(|h| (h["from"].as_str().unwrap_or("").to_string(), h["summary"].as_str().unwrap_or("").to_string(), h["wake"] == json!(true), h["depth"].as_u64().unwrap_or(0))).collect());
+        self.maybe_auto_run(
+            got.merged
+                .iter()
+                .map(|h| {
+                    (
+                        h["from"].as_str().unwrap_or("").to_string(),
+                        h["summary"].as_str().unwrap_or("").to_string(),
+                        h["wake"] == json!(true),
+                        h["depth"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect(),
+        );
     }
 
     fn receive_mail(&self) {
@@ -365,7 +607,11 @@ impl Serve {
             let text = m["text"].as_str().unwrap_or("");
             let first = text.split('\n').next().unwrap_or("");
             let head = crate::jsstr::take16(first, 160);
-            let more = if crate::jsstr::len16(text) > crate::jsstr::len16(&head) { "…" } else { "" };
+            let more = if crate::jsstr::len16(text) > crate::jsstr::len16(&head) {
+                "…"
+            } else {
+                ""
+            };
             let from = short_id(m["from"].as_str().unwrap_or(""));
             self.notice(self.ui(
                 &format!("✉ 来自会话 {from} 的消息：{head}{more}（下次提问时并入上下文 · /send {from} 可回复）"),
@@ -375,10 +621,32 @@ impl Serve {
         for m in &got.expired {
             let full = m["from"].as_str().unwrap_or("");
             let from = short_id(full);
-            let q: String = m["queuedAt"].as_str().unwrap_or("").chars().take(10).collect();
-            self.notice(self.ui(&format!("⌛ 丢弃来自会话 {from} 的过期消息（排队于 {q}，超过 7 天）"), &format!("⌛ Dropped an expired message from session {full} (queued {q}, over 7 days)")));
+            let q: String = m["queuedAt"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(10)
+                .collect();
+            self.notice(self.ui(
+                &format!("⌛ 丢弃来自会话 {from} 的过期消息（排队于 {q}，超过 7 天）"),
+                &format!(
+                    "⌛ Dropped an expired message from session {full} (queued {q}, over 7 days)"
+                ),
+            ));
         }
-        self.maybe_auto_run(got.merged.iter().map(|m| (m["from"].as_str().unwrap_or("").to_string(), m["text"].as_str().unwrap_or("").to_string(), m["wake"] == json!(true), m["depth"].as_u64().unwrap_or(0))).collect());
+        self.maybe_auto_run(
+            got.merged
+                .iter()
+                .map(|m| {
+                    (
+                        m["from"].as_str().unwrap_or("").to_string(),
+                        m["text"].as_str().unwrap_or("").to_string(),
+                        m["wake"] == json!(true),
+                        m["depth"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect(),
+        );
     }
 
     fn hygiene_items(&self) -> Vec<Value> {
@@ -396,7 +664,8 @@ impl Serve {
             }
         }
         for it in items.iter_mut() {
-            let stale = it["enabled"] == json!(true) && it["days"].as_f64().unwrap_or(0.0) >= self.hygiene_days;
+            let stale = it["enabled"] == json!(true)
+                && it["days"].as_f64().unwrap_or(0.0) >= self.hygiene_days;
             it["stale"] = json!(stale);
         }
         items
@@ -416,7 +685,11 @@ impl Serve {
             if e["message"]["content"][0]["type"] != "text" {
                 continue;
             }
-            list.push(Turn { entry_index: i, end: i, hash: None });
+            list.push(Turn {
+                entry_index: i,
+                end: i,
+                hash: None,
+            });
         }
         for (i, e) in entries.iter().enumerate() {
             if e["kind"] != "checkpoint" {
@@ -430,7 +703,11 @@ impl Serve {
         }
         let n = list.len();
         for k in 0..n {
-            list[k].end = (if k + 1 < n { list[k + 1].entry_index } else { entries.len() }) - 1;
+            list[k].end = (if k + 1 < n {
+                list[k + 1].entry_index
+            } else {
+                entries.len()
+            }) - 1;
         }
         list
     }
@@ -479,9 +756,30 @@ impl Serve {
         }
         let drop_all = k == list.len();
         let target = &list[if drop_all { list.len() - 1 } else { k }];
-        let cut = if drop_all { target.end } else { target.entry_index - 1 };
-        let cps: Vec<(String, Option<String>, usize)> = self.st().entries().iter().enumerate().filter(|(_, e)| e["kind"] == "checkpoint").map(|(i, e)| (e["hash"].as_str().unwrap_or("").to_string(), e["note"].as_str().map(String::from), i)).collect();
-        let mut boundary: i64 = cps.iter().position(|c| c.2 > target.entry_index).map(|i| i as i64).unwrap_or(-1);
+        let cut = if drop_all {
+            target.end
+        } else {
+            target.entry_index - 1
+        };
+        let cps: Vec<(String, Option<String>, usize)> = self
+            .st()
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e["kind"] == "checkpoint")
+            .map(|(i, e)| {
+                (
+                    e["hash"].as_str().unwrap_or("").to_string(),
+                    e["note"].as_str().map(String::from),
+                    i,
+                )
+            })
+            .collect();
+        let mut boundary: i64 = cps
+            .iter()
+            .position(|c| c.2 > target.entry_index)
+            .map(|i| i as i64)
+            .unwrap_or(-1);
         if !drop_all && boundary < 0 {
             for (i, c) in cps.iter().enumerate() {
                 if c.2 < target.entry_index {
@@ -547,9 +845,19 @@ impl Serve {
             "rewind" => {
                 let at = cmd["entryIndex"].as_f64().unwrap_or(f64::NAN);
                 let Some(k) = list.iter().position(|t| t.entry_index as f64 == at) else {
-                    return self.fail(cmd, format!("rewind: no turn at entry {}", crate::serve::js_num_str(&cmd["entryIndex"])));
+                    return self.fail(
+                        cmd,
+                        format!(
+                            "rewind: no turn at entry {}",
+                            crate::serve::js_num_str(&cmd["entryIndex"])
+                        ),
+                    );
                 };
-                finish(self.rewind_to_turn(if cmd["include"] == json!(true) { k + 1 } else { k }))
+                finish(self.rewind_to_turn(if cmd["include"] == json!(true) {
+                    k + 1
+                } else {
+                    k
+                }))
             }
             "undo" if last < 0 => self.fail(cmd, "nothing to undo"),
             "undo" => finish(self.rewind_to_turn(last as usize)),
@@ -565,7 +873,10 @@ pub fn js_num_str(v: &Value) -> String {
     match v {
         Value::Null => "NaN".into(),
         Value::String(s) => s.clone(),
-        Value::Number(n) => n.as_f64().map(|f| jsnum(f).to_string()).unwrap_or_else(|| n.to_string()),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| jsnum(f).to_string())
+            .unwrap_or_else(|| n.to_string()),
         other => other.to_string(),
     }
 }
@@ -578,7 +889,12 @@ impl Serve {
         };
         let (model, effort, compact_at, cwd) = {
             let l = self.live.lock().unwrap();
-            (l.model.clone(), l.effort.clone(), l.compact_at, l.cwd.clone())
+            (
+                l.model.clone(),
+                l.effort.clone(),
+                l.compact_at,
+                l.cwd.clone(),
+            )
         };
         let s = self.stats.lock().unwrap();
         let tokens = json!({"input": s.input, "output": s.output, "cacheRead": s.cache_read});
@@ -607,7 +923,10 @@ impl Serve {
 
     fn models(&self, cmd: &Value) {
         let gateways = crate::gateways::refresh_catalogs(now_ms());
-        let all: Vec<Value> = crate::config::load_models().into_iter().filter(|m| !crate::remote_presets::is_gateway_absent(m)).collect();
+        let all: Vec<Value> = crate::config::load_models()
+            .into_iter()
+            .filter(|m| !crate::remote_presets::is_gateway_absent(m))
+            .collect();
         let models: Vec<Value> = crate::registry::group_models(&all).into_iter().flat_map(|(_, l)| l).map(|m| {
             let mut o = json!({"id": m["id"], "keyed": crate::config::has_key(&m), "contextWindow": m.get("contextWindow").filter(|v| !v.is_null()).cloned().unwrap_or(json!(0))});
             if let Some(p) = crate::registry::display_platform(&m) {
@@ -617,13 +936,22 @@ impl Serve {
             o["efforts"] = json!(crate::reasoning::efforts_for(&m));
             o
         }).collect();
-        self.ok(cmd, json!({"current": self.model()["id"], "gateways": gateways, "models": models}));
+        self.ok(
+            cmd,
+            json!({"current": self.model()["id"], "gateways": gateways, "models": models}),
+        );
     }
 
     fn sessions(&self, cmd: &Value) {
-        let mut list: Vec<Value> = SessionStore::list(&sessions_dir(), false).into_iter().filter(|s| s["parent"].is_null()).collect();
+        let mut list: Vec<Value> = SessionStore::list(&sessions_dir(), false)
+            .into_iter()
+            .filter(|s| s["parent"].is_null())
+            .collect();
         if cmd["live"] == json!(true) {
-            let live: Vec<String> = crate::session_lock::live_session_locks().into_iter().map(|(id, _)| id).collect();
+            let live: Vec<String> = crate::session_lock::live_session_locks()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
             list.retain(|s| live.iter().any(|l| Some(l.as_str()) == s["id"].as_str()));
         }
         let me = self.st().id.clone();
@@ -656,7 +984,13 @@ impl Serve {
         for m in st.all_visible_messages() {
             for b in m["content"].as_array().unwrap_or(&vec![]) {
                 if b["type"] == "tool_result" {
-                    results.insert(b["toolCallId"].as_str().unwrap_or("").to_string(), (b["isError"] == json!(true), crate::jsstr::take16(&result_text(&b["content"]), 4000)));
+                    results.insert(
+                        b["toolCallId"].as_str().unwrap_or("").to_string(),
+                        (
+                            b["isError"] == json!(true),
+                            crate::jsstr::take16(&result_text(&b["content"]), 4000),
+                        ),
+                    );
                 }
             }
         }
@@ -692,19 +1026,43 @@ impl Serve {
             }
         }
         drop(st);
-        let limit = cmd["limit"].as_f64().filter(|n| *n > 0.0).map(|n| n as usize).unwrap_or(300).max(1);
+        let limit = cmd["limit"]
+            .as_f64()
+            .filter(|n| *n > 0.0)
+            .map(|n| n as usize)
+            .unwrap_or(300)
+            .max(1);
         let total = items.len();
-        let tail: Vec<Value> = items.into_iter().skip(total.saturating_sub(limit)).collect();
+        let tail: Vec<Value> = items
+            .into_iter()
+            .skip(total.saturating_sub(limit))
+            .collect();
         self.ok(cmd, json!({"items": tail, "total": total}));
     }
 
     fn set_effort(&self, cmd: &Value) {
-        let raw = cmd["level"].as_str().map(|s| crate::jsstr::trim(s).to_lowercase()).unwrap_or_else(|| if cmd["level"].is_null() { "off".into() } else { js_num_str(&cmd["level"]).to_lowercase() });
+        let raw = cmd["level"]
+            .as_str()
+            .map(|s| crate::jsstr::trim(s).to_lowercase())
+            .unwrap_or_else(|| {
+                if cmd["level"].is_null() {
+                    "off".into()
+                } else {
+                    js_num_str(&cmd["level"]).to_lowercase()
+                }
+            });
         let model = self.model();
         let id = model["id"].as_str().unwrap_or("").to_string();
         let efforts = crate::reasoning::efforts_for(&model);
         if raw != "off" && !efforts.contains(&raw) {
-            return self.fail(cmd, if efforts.is_empty() { format!("effort \"{raw}\": {id} has no effort levels (only off)") } else { format!("effort \"{raw}\": {id} takes {} | off", efforts.join(" | ")) });
+            return self.fail(
+                cmd,
+                if efforts.is_empty() {
+                    format!("effort \"{raw}\": {id} has no effort levels (only off)")
+                } else {
+                    format!("effort \"{raw}\": {id} takes {} | off", efforts.join(" | "))
+                },
+            );
         }
         self.live.lock().unwrap().effort = (raw != "off").then(|| raw.clone());
         let mut cfg = crate::config::load_config();
@@ -721,7 +1079,9 @@ impl Serve {
 }
 
 fn holder_pid(id: &str) -> Value {
-    crate::session_lock::session_holder(id).map(|h| json!({"pid": h["pid"]})).unwrap_or(Value::Null)
+    crate::session_lock::session_holder(id)
+        .map(|h| json!({"pid": h["pid"]}))
+        .unwrap_or(Value::Null)
 }
 
 impl Serve {
@@ -730,28 +1090,56 @@ impl Serve {
             return self.fail(cmd, "a turn is running — interrupt it first");
         }
         let list = self.turns();
-        let entry = if cmd["entryIndex"].is_null() { self.last_visible_entry() as i64 } else { cmd["entryIndex"].as_f64().unwrap_or(0.0) as i64 };
+        let entry = if cmd["entryIndex"].is_null() {
+            self.last_visible_entry() as i64
+        } else {
+            cmd["entryIndex"].as_f64().unwrap_or(0.0) as i64
+        };
         let n = self.st().entries().len() as i64;
-        let to = list.iter().find(|t| t.entry_index as i64 == entry).map(|t| t.end).unwrap_or_else(|| entry.min(n - 1).max(0) as usize);
+        let to = list
+            .iter()
+            .find(|t| t.entry_index as i64 == entry)
+            .map(|t| t.end)
+            .unwrap_or_else(|| entry.min(n - 1).max(0) as usize);
         let id = crate::session::uuid_v4();
-        let name = cmd["name"].as_str().filter(|s| !s.is_empty()).map(String::from);
+        let name = cmd["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         match self.st().fork_to(&sessions_dir(), &id, to, name.as_deref()) {
-            Ok(_) => self.ok(cmd, json!({"sessionId": id, "name": cmd.get("name").cloned().unwrap_or(Value::Null)})),
+            Ok(_) => self.ok(
+                cmd,
+                json!({"sessionId": id, "name": cmd.get("name").cloned().unwrap_or(Value::Null)}),
+            ),
             Err(e) => self.fail(cmd, e.to_string()),
         }
     }
 
     fn send(&self, cmd: &Value) {
-        let r = cmd["session"].as_str().map(crate::jsstr::trim).unwrap_or("").to_string();
-        let text = crate::jsstr::take16(crate::jsstr::trim(cmd["text"].as_str().unwrap_or("")), 4000);
+        let r = cmd["session"]
+            .as_str()
+            .map(crate::jsstr::trim)
+            .unwrap_or("")
+            .to_string();
+        let text =
+            crate::jsstr::take16(crate::jsstr::trim(cmd["text"].as_str().unwrap_or("")), 4000);
         if r.is_empty() || text.is_empty() {
-            return self.fail(cmd, "send: which session, and what? (/send <session> <message>)");
+            return self.fail(
+                cmd,
+                "send: which session, and what? (/send <session> <message>)",
+            );
         }
         let me = self.st().id.clone();
         match resolve_session_id(&r) {
             Err(e) => self.fail(cmd, e),
             Ok(other) if other == me => self.fail(cmd, "send: that is the current session"),
-            Ok(other) => match crate::collab::send_mail(&other, &me, &text, Some(cmd["run"] == json!(true)), Some(0)) {
+            Ok(other) => match crate::collab::send_mail(
+                &other,
+                &me,
+                &text,
+                Some(cmd["run"] == json!(true)),
+                Some(0),
+            ) {
                 Ok(()) => self.ok(cmd, json!({"to": other, "targetLive": holder_pid(&other)})),
                 Err(e) => self.fail(cmd, e.to_string()),
             },
@@ -763,7 +1151,14 @@ impl Serve {
             return self.fail(cmd, "a turn is running — interrupt it first");
         }
         let list = self.turns();
-        let k = if cmd["entryIndex"].is_null() { self.last_visible_turn(&list) } else { list.iter().position(|t| Some(t.entry_index as f64) == cmd["entryIndex"].as_f64()).map(|k| k as i64).unwrap_or(-1) };
+        let k = if cmd["entryIndex"].is_null() {
+            self.last_visible_turn(&list)
+        } else {
+            list.iter()
+                .position(|t| Some(t.entry_index as f64) == cmd["entryIndex"].as_f64())
+                .map(|k| k as i64)
+                .unwrap_or(-1)
+        };
         if k < 0 || k as usize >= list.len() {
             return self.fail(cmd, "branch: no such turn");
         }
@@ -794,19 +1189,37 @@ impl Serve {
 }
 
 fn cwd_choices() -> Vec<String> {
-    let cwds: Vec<String> = SessionStore::list(&sessions_dir(), false).iter().filter_map(|s| s["cwd"].as_str().map(String::from)).collect();
+    let cwds: Vec<String> = SessionStore::list(&sessions_dir(), false)
+        .iter()
+        .filter_map(|s| s["cwd"].as_str().map(String::from))
+        .collect();
     crate::misc::list_cwds(&cwds)
 }
 
 /// The same-directory guard: warn when another live serve holds this cwd.
-fn cwd_lock(out: &Out, sv_ui: &dyn Fn(&str, &str) -> String, cwd: &str, sid: &str) -> std::path::PathBuf {
+fn cwd_lock(
+    out: &Out,
+    sv_ui: &dyn Fn(&str, &str) -> String,
+    cwd: &str,
+    sid: &str,
+) -> std::path::PathBuf {
     let key = &sha1_hex(cwd.as_bytes())[..16];
     let dir = crate::paths::tango_dir().join("locks");
     let file = dir.join(format!("{key}.json"));
-    if let Some(prev) = std::fs::read_to_string(&file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()) {
+    if let Some(prev) = std::fs::read_to_string(&file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    {
         let pid = prev["pid"].as_f64().unwrap_or(0.0);
-        if pid > 1.0 && pid as u32 != std::process::id() && crate::liveness::still_holds(pid as u32, prev["at"].as_str()) {
-            let sess = prev["sessionId"].as_str().filter(|s| !s.is_empty()).map(|s| format!(", session {}", short_id(s))).unwrap_or_default();
+        if pid > 1.0
+            && pid as u32 != std::process::id()
+            && crate::liveness::still_holds(pid as u32, prev["at"].as_str())
+        {
+            let sess = prev["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(", session {}", short_id(s)))
+                .unwrap_or_default();
             let p = pid as u64;
             out.send(json!({"type": "notice", "text": sv_ui(
                 &format!("⚠ 另一个 tango 会话正在此目录运行（pid {p}{sess}）— 主工作区是单写者约定，回滚/快照可能互相冲突；建议在不同 worktree 里并行（/worktree、/bg）"),
@@ -820,19 +1233,32 @@ fn cwd_lock(out: &Out, sv_ui: &dyn Fn(&str, &str) -> String, cwd: &str, sid: &st
 }
 
 fn release_cwd_lock(file: &std::path::Path) {
-    let mine = std::fs::read_to_string(file).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).map(|v| v["pid"].as_u64() == Some(std::process::id() as u64)).unwrap_or(false);
+    let mine = std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .map(|v| v["pid"].as_u64() == Some(std::process::id() as u64))
+        .unwrap_or(false);
     if mine {
         let _ = std::fs::remove_file(file);
     }
 }
 
 /// MCP servers from config, bridged as tools: (tools, chars per server for hygiene).
-fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize>, Vec<String>) {
+fn connect_mcp(
+    cfg: &Value,
+) -> (
+    Vec<crate::host::McpTool>,
+    HashMap<String, usize>,
+    Vec<String>,
+) {
     let mut tools = Vec::new();
     let mut chars: HashMap<String, usize> = HashMap::new();
     let mut taken: Vec<String> = Vec::new();
     let statuses = crate::mcp::connect_servers(&cfg["mcpServers"]);
-    let names: Vec<String> = statuses.iter().filter_map(|s| s["name"].as_str().map(String::from)).collect();
+    let names: Vec<String> = statuses
+        .iter()
+        .filter_map(|s| s["name"].as_str().map(String::from))
+        .collect();
     for s in statuses {
         if s["connected"] != json!(true) {
             continue;
@@ -841,11 +1267,20 @@ fn connect_mcp(cfg: &Value) -> (Vec<crate::host::McpTool>, HashMap<String, usize
         let server = crate::mcp::server(&name, cfg["mcpServers"][&name].clone());
         for t in server.list_tools().unwrap_or_default() {
             let desc = t["description"].as_str().unwrap_or("").to_string();
-            let schema = if t["inputSchema"].is_null() { json!({}) } else { t["inputSchema"].clone() };
-            *chars.entry(name.clone()).or_default() += crate::jsstr::len16(&desc) + crate::jsstr::len16(&schema.to_string());
+            let schema = if t["inputSchema"].is_null() {
+                json!({})
+            } else {
+                t["inputSchema"].clone()
+            };
+            *chars.entry(name.clone()).or_default() +=
+                crate::jsstr::len16(&desc) + crate::jsstr::len16(&schema.to_string());
             let remote = t["name"].as_str().unwrap_or("").to_string();
             let bridged = crate::mcp::bridge_name(&name, &remote, &mut taken);
-            tools.push(crate::host::McpTool { schema: json!({"name": bridged, "description": desc, "input": t["inputSchema"]}), server: server.clone(), remote_name: remote });
+            tools.push(crate::host::McpTool {
+                schema: json!({"name": bridged, "description": desc, "input": t["inputSchema"]}),
+                server: server.clone(),
+                remote_name: remote,
+            });
         }
     }
     (tools, chars, names)
@@ -872,7 +1307,11 @@ pub fn run(mut args: Args) -> i32 {
     if args.model.is_none() {
         args.model = std::env::var("TANGO_MODEL").ok().filter(|s| !s.is_empty());
     }
-    let mut mode = if args.readonly { "readonly".to_string() } else { "ask".to_string() };
+    let mut mode = if args.readonly {
+        "readonly".to_string()
+    } else {
+        "ask".to_string()
+    };
     if let Ok(m) = std::env::var("TANGO_MODE") {
         if !args.readonly && ["confirm", "ask", "auto", "readonly"].contains(&m.as_str()) {
             mode = m;
@@ -885,21 +1324,52 @@ pub fn run(mut args: Args) -> i32 {
             return 1;
         }
     };
-    let Opened { store, cwd, moved_from, config, sources, project, model, effort } = opened;
+    let Opened {
+        store,
+        cwd,
+        moved_from,
+        config,
+        sources,
+        project,
+        model,
+        effort,
+        model_note,
+    } = opened;
     let sid = store.id.clone();
     let resumed_at_open = store.message_count() > 0;
     let _ = resumed_at_open;
     let store = Arc::new(Mutex::new(store));
     let mut perm = PermState::new(&mode);
-    perm.rules = config["permissions"]["allow"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
-    perm.extra_dirs = config["extraDirs"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    perm.rules = config["permissions"]["allow"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    perm.extra_dirs = config["extraDirs"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let perm = Arc::new(Mutex::new(perm));
     let compact_at = match &config["autocompact"] {
         Value::String(s) if s == "off" => 0.0,
         Value::Number(n) => n.as_f64().unwrap_or(0.75),
         _ => 0.75,
     };
-    let live = Arc::new(Mutex::new(Live { model: model.clone(), cwd: cwd.clone(), effort, system_suffix: None, compact_at, total_cost_usd: 0.0 }));
+    let live = Arc::new(Mutex::new(Live {
+        model: model.clone(),
+        cwd: cwd.clone(),
+        effort,
+        system_suffix: None,
+        compact_at,
+        total_cost_usd: 0.0,
+    }));
     let inbox: Shared<Inbox> = Default::default();
     let abort = Arc::new(AtomicBool::new(false));
     let lang = config["language"].as_str().unwrap_or("auto").to_string();
@@ -907,8 +1377,15 @@ pub fn run(mut args: Args) -> i32 {
         let l = lang.clone();
         move |zh: &str, en: &str| -> String {
             let over = parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default());
-            let s = match over { Some(o) if o != "auto" => o.to_string(), _ => l.clone() };
-            if interface_language(&s) == "zh" { zh.to_string() } else { en.to_string() }
+            let s = match over {
+                Some(o) if o != "auto" => o.to_string(),
+                _ => l.clone(),
+            };
+            if interface_language(&s) == "zh" {
+                zh.to_string()
+            } else {
+                en.to_string()
+            }
         }
     };
     let lock_file = cwd_lock(&out, &ui0, &cwd, &sid);
@@ -917,23 +1394,87 @@ pub fn run(mut args: Args) -> i32 {
     let (mcp_tools, mcp_chars, mcp_names) = connect_mcp(&config);
     let mcp = Arc::new(Mutex::new(mcp_tools));
     let hygiene_skills = crate::context::discover_skills(&cwd, true);
-    let hygiene_disabled: Vec<String> = config["disabledSkills"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let hygiene_disabled: Vec<String> = config["disabledSkills"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let hygiene_days = config["hygieneDays"].as_f64().unwrap_or(14.0);
-    let _ = crate::hygiene::mark_seen("skills", &hygiene_skills.iter().map(|k| k.name.clone()).collect::<Vec<_>>());
-    let _ = crate::hygiene::mark_seen("mcp", &config["mcpServers"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>()).unwrap_or_default());
+    let _ = crate::hygiene::mark_seen(
+        "skills",
+        &hygiene_skills
+            .iter()
+            .map(|k| k.name.clone())
+            .collect::<Vec<_>>(),
+    );
+    let _ = crate::hygiene::mark_seen(
+        "mcp",
+        &config["mcpServers"]
+            .as_object()
+            .map(|m| m.keys().cloned().collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
     let priced = crate::config::load_models();
-    let cost0: f64 = store.lock().unwrap().all_messages().iter().filter(|m| m["role"] == "assistant" && m["usage"].is_object()).map(|m| {
-        let spec = priced.iter().find(|p| p["id"] == m["model"]).cloned().unwrap_or_else(|| model.clone());
-        crate::cost::cost_usd(&spec, &m["usage"])
-    }).sum();
+    let cost0: f64 = store
+        .lock()
+        .unwrap()
+        .all_messages()
+        .iter()
+        .filter(|m| m["role"] == "assistant" && m["usage"].is_object())
+        .map(|m| {
+            let spec = priced
+                .iter()
+                .find(|p| p["id"] == m["model"])
+                .cloned()
+                .unwrap_or_else(|| model.clone());
+            crate::cost::cost_usd(&spec, &m["usage"])
+        })
+        .sum();
     let sv = Arc::new(Serve {
-        out: out.clone(), store: store.clone(), live: live.clone(), perm: perm.clone(), inbox: inbox.clone(), abort: abort.clone(),
-        flow: Default::default(), stats: Arc::new(Mutex::new(Stats { cost: cost0, ..Default::default() })), pending: Default::default(),
-        req_seq: AtomicU64::new(0), config: Arc::new(Mutex::new(config.clone())), lang_setting: Arc::new(Mutex::new(lang)),
-        sources, project, hygiene_skills, hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)), hygiene_days, mcp_chars,
-        goal: Arc::new(Mutex::new(Goal { max_rounds: 20, ..Default::default() })), priced, bus: Default::default(), model_before_plan: Default::default(), mcp_names, autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))), jobs: Default::default(), looper: Default::default(), me: Default::default(), bg_watch: Default::default(), subagent_prompts: Default::default(), seen_subtasks: Default::default(), checking_subtasks: AtomicBool::new(false), warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))), last_stop: Mutex::new(String::new()),
+        out: out.clone(),
+        store: store.clone(),
+        live: live.clone(),
+        perm: perm.clone(),
+        inbox: inbox.clone(),
+        abort: abort.clone(),
+        flow: Default::default(),
+        stats: Arc::new(Mutex::new(Stats {
+            cost: cost0,
+            ..Default::default()
+        })),
+        pending: Default::default(),
+        req_seq: AtomicU64::new(0),
+        config: Arc::new(Mutex::new(config.clone())),
+        lang_setting: Arc::new(Mutex::new(lang)),
+        sources,
+        project,
+        hygiene_skills,
+        hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)),
+        hygiene_days,
+        mcp_chars,
+        goal: Arc::new(Mutex::new(Goal {
+            max_rounds: 20,
+            ..Default::default()
+        })),
+        priced,
+        bus: Default::default(),
+        model_before_plan: Default::default(),
+        mcp_names,
+        autorun: Arc::new(Mutex::new(more::AutoRun::from_config(&config))),
+        jobs: Default::default(),
+        looper: Default::default(),
+        me: Default::default(),
+        bg_watch: Default::default(),
+        subagent_prompts: Default::default(),
+        seen_subtasks: Default::default(),
+        checking_subtasks: AtomicBool::new(false),
+        warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
+        last_stop: Mutex::new(String::new()),
     });
-    run_serve(sv, args, config, mcp, moved_from, lock_file)
+    run_serve(sv, args, config, mcp, moved_from, model_note, lock_file)
 }
 
 impl Serve {
@@ -941,18 +1482,39 @@ impl Serve {
         let base = crate::paths::tango_dir().join("snapshots");
         let me = self.st().id.clone();
         let now = now_ms() as f64;
-        let stale: Vec<_> = crate::git_snapshot::snapshot_inventory(&base).into_iter().filter(|s| s.id != me && now - s.mtime_ms as f64 >= crate::git_snapshot::STALE_SESSION_MS as f64).collect();
+        let stale: Vec<_> = crate::git_snapshot::snapshot_inventory(&base)
+            .into_iter()
+            .filter(|s| {
+                s.id != me
+                    && now - s.mtime_ms as f64 >= crate::git_snapshot::STALE_SESSION_MS as f64
+            })
+            .collect();
         let bytes: u64 = stale.iter().map(|s| s.bytes).sum();
         let (model, effort, compact_at, cwd) = {
             let l = self.live.lock().unwrap();
-            (l.model.clone(), l.effort.clone(), l.compact_at, l.cwd.clone())
+            (
+                l.model.clone(),
+                l.effort.clone(),
+                l.compact_at,
+                l.cwd.clone(),
+            )
         };
         let st = self.st();
         let meta = st.meta().unwrap_or(json!({}));
-        let last_in = st.all_messages().iter().filter(|m| m["role"] == "assistant").last().and_then(|m| m["usage"]["input"].as_u64()).unwrap_or(0);
+        let last_in = st
+            .all_messages()
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .last()
+            .and_then(|m| m["usage"]["input"].as_u64())
+            .unwrap_or(0);
         let holds = st.holds_content();
         drop(st);
-        let ctx_tokens = if last_in > 0 { last_in } else { self.token_estimate() };
+        let ctx_tokens = if last_in > 0 {
+            last_in
+        } else {
+            self.token_estimate()
+        };
         let mode = self.perm.lock().unwrap().mode.clone();
         let mut f = json!({
             "type": "hello", "protocol": PROTOCOL, "version": VERSION, "sessionId": me, "holdsContent": holds,
@@ -964,24 +1526,47 @@ impl Serve {
         });
         let o = f.as_object_mut().unwrap();
         let opt = |k: &str| cfg.get(k).filter(|v| !v.is_null()).cloned();
-        if let Some(v) = opt("theme") { o.insert("theme".into(), v); }
+        if let Some(v) = opt("theme") {
+            o.insert("theme".into(), v);
+        }
         o.insert("language".into(), opt("language").unwrap_or(json!("auto")));
         o.insert("mouse".into(), opt("mouse").unwrap_or(json!(true)));
         o.insert("bubble".into(), opt("bubble").unwrap_or(json!(true)));
-        o.insert("bubbleFill".into(), opt("bubbleFill").unwrap_or(json!(false)));
-        o.insert("animations".into(), opt("animations").unwrap_or(json!(true)));
+        o.insert(
+            "bubbleFill".into(),
+            opt("bubbleFill").unwrap_or(json!(false)),
+        );
+        o.insert(
+            "animations".into(),
+            opt("animations").unwrap_or(json!(true)),
+        );
         o.insert("ascii".into(), opt("ascii").unwrap_or(json!(false)));
-        o.insert("clipboard".into(), opt("clipboard").unwrap_or(json!("auto")));
+        o.insert(
+            "clipboard".into(),
+            opt("clipboard").unwrap_or(json!("auto")),
+        );
         for k in ["editor", "keys", "nvimViewer"] {
-            if let Some(v) = opt(k) { o.insert(k.into(), v); }
+            if let Some(v) = opt(k) {
+                o.insert(k.into(), v);
+            }
         }
         o.insert("autocompact".into(), jsnum(compact_at));
-        if let Some(v) = opt("statusline") { o.insert("statusline".into(), v); }
+        if let Some(v) = opt("statusline") {
+            o.insert("statusline".into(), v);
+        }
         // only when set: the frame stays byte-identical for sessions without one
         if let Some(a) = meta["alias"].as_str().filter(|a| !a.is_empty()) {
             o.insert("sessionAlias".into(), json!(a));
         }
-        o.insert("tools".into(), Value::Array(tools.iter().map(|t| json!({"name": t["name"], "description": t["description"]})).collect()));
+        o.insert(
+            "tools".into(),
+            Value::Array(
+                tools
+                    .iter()
+                    .map(|t| json!({"name": t["name"], "description": t["description"]}))
+                    .collect(),
+            ),
+        );
         self.out.send(f);
     }
 }
@@ -994,10 +1579,19 @@ impl Serve {
             "message" => {
                 if p["message"]["role"] == "assistant" {
                     if let Some(t) = sv.autorun.lock().unwrap().turn.as_mut() {
-                        t.2 = p["message"]["content"].as_array().map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect()).unwrap_or_default();
+                        t.2 = p["message"]["content"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter(|b| b["type"] == "text")
+                                    .map(|b| b["text"].as_str().unwrap_or(""))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                     }
                 }
-                sv.out.send(json!({"type": "message", "message": p["message"]}))
+                sv.out
+                    .send(json!({"type": "message", "message": p["message"]}))
             }
             "turn_end" => {
                 let input = p["usage"]["input"].as_u64().unwrap_or(0);
@@ -1018,10 +1612,18 @@ impl Serve {
                 };
                 let mut f = json!({"type": "turn_end"});
                 for (k, v) in p.as_object().unwrap() {
-                    f[k] = if k == "costUsd" { jsnum(v.as_f64().unwrap_or(0.0)) } else { v.clone() };
+                    f[k] = if k == "costUsd" {
+                        jsnum(v.as_f64().unwrap_or(0.0))
+                    } else {
+                        v.clone()
+                    };
                 }
                 f["totalCostUsd"] = jsnum(total);
-                f["contextTokens"] = json!(if input > 0 { input } else { sv.token_estimate() });
+                f["contextTokens"] = json!(if input > 0 {
+                    input
+                } else {
+                    sv.token_estimate()
+                });
                 f["contextWindow"] = sv.window();
                 sv.out.send(f);
             }
@@ -1033,8 +1635,14 @@ impl Serve {
                         let _ = crate::hygiene::mark_used("mcp", server);
                     }
                 } else {
-                    let path = call["input"]["path"].as_str().or(call["input"]["file_path"].as_str()).unwrap_or("");
-                    if let Some(k) = sv.hygiene_skills.iter().find(|k| !path.is_empty() && path.starts_with(&k.path[..k.path.rfind('/').unwrap_or(0)])) {
+                    let path = call["input"]["path"]
+                        .as_str()
+                        .or(call["input"]["file_path"].as_str())
+                        .unwrap_or("");
+                    if let Some(k) = sv.hygiene_skills.iter().find(|k| {
+                        !path.is_empty()
+                            && path.starts_with(&k.path[..k.path.rfind('/').unwrap_or(0)])
+                    }) {
                         let _ = crate::hygiene::mark_used("skills", &k.name);
                     }
                 }
@@ -1042,7 +1650,12 @@ impl Serve {
             }
             "error" => sv.out.send(json!({"type": "error", "message": p["error"]})),
             "retry" => {
-                let text = crate::modelutil::retry_text(p["attempt"].as_u64().unwrap_or(0), p["max"].as_u64().unwrap_or(0), p["reason"].as_str().unwrap_or(""), p["delayMs"].as_f64().unwrap_or(0.0));
+                let text = crate::modelutil::retry_text(
+                    p["attempt"].as_u64().unwrap_or(0),
+                    p["max"].as_u64().unwrap_or(0),
+                    p["reason"].as_str().unwrap_or(""),
+                    p["delayMs"].as_f64().unwrap_or(0.0),
+                );
                 let mut f = json!({"type": "retry"});
                 for (k, v) in p.as_object().unwrap() {
                     f[k] = v.clone();
@@ -1061,7 +1674,10 @@ impl Serve {
             let request = sv.req_seq.fetch_add(1, Ordering::SeqCst) + 1;
             let (tx, rx) = mpsc::channel();
             sv.pending.lock().unwrap().insert(request, tx);
-            let brief = call["input"]["command"].as_str().map(crate::bash_brief::brief_command).unwrap_or_default();
+            let brief = call["input"]["command"]
+                .as_str()
+                .map(crate::bash_brief::brief_command)
+                .unwrap_or_default();
             sv.out.send(json!({"type": "permission_request", "request": request, "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "reason": reason, "brief": brief, "rules": crate::permissions::suggest_rules(call)}));
             // an aborted turn (interrupt, SIGTERM) must not stay parked on an unanswered gate
             loop {
@@ -1084,7 +1700,18 @@ impl Serve {
 impl Serve {
     fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
         let text = cmd["text"].as_str().unwrap_or("").to_string();
-        let paths: Vec<String> = cmd["images"].as_array().map(|a| a.iter().map(|v| v.as_str().map(String::from).unwrap_or_else(|| v.to_string())).collect()).unwrap_or_default();
+        let paths: Vec<String> = cmd["images"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|v| {
+                        v.as_str()
+                            .map(String::from)
+                            .unwrap_or_else(|| v.to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
             return self.fail(cmd, "prompt: empty text");
         }
@@ -1127,7 +1754,8 @@ impl Serve {
         let cwd = self.cwd();
         let auto = cmd["auto"] == json!(true);
         if !std::path::Path::new(&cwd).exists() {
-            self.out.send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
+            self.out
+                .send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
             return self.fail(cmd, crate::agent::cwd_missing_message(&cwd));
         }
         let images = if paths.is_empty() {
@@ -1147,7 +1775,11 @@ impl Serve {
             let id = self.model()["id"].as_str().unwrap_or("").to_string();
             self.notice(self.ui(&format!("▣ 当前模型 {id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型"), &format!("▣ The current model {id} is not marked vision-capable; images are still sent with the message. If the API errors, switch to a vision model with /model.")));
         }
-        let display = cmd["display"].as_str().map(crate::jsstr::trim).filter(|d| !d.is_empty()).map(String::from);
+        let display = cmd["display"]
+            .as_str()
+            .map(crate::jsstr::trim)
+            .filter(|d| !d.is_empty())
+            .map(String::from);
         let out = self.out.clone();
         let r = agent.prompt(&text, images, display.as_deref(), &mut |ev: &Value| {
             if ev["type"] != "done" {
@@ -1156,7 +1788,13 @@ impl Serve {
         });
         match &r {
             // auto-started turns (goal, loop, autorun) are not answered by the user: no prediction
-            Ok(m) => *self.last_stop.lock().unwrap() = if auto { String::new() } else { m["stopReason"].as_str().unwrap_or("stop").to_string() },
+            Ok(m) => {
+                *self.last_stop.lock().unwrap() = if auto {
+                    String::new()
+                } else {
+                    m["stopReason"].as_str().unwrap_or("stop").to_string()
+                }
+            }
             Err(_) => *self.last_stop.lock().unwrap() = String::new(),
         }
         if !auto {
@@ -1186,12 +1824,20 @@ impl Serve {
 
 impl Serve {
     fn handoff(&self, agent: &mut A, cmd: &Value) {
-        let what = if cmd["cmd"] == "takeover" { "takeover" } else { "handoff" };
+        let what = if cmd["cmd"] == "takeover" {
+            "takeover"
+        } else {
+            "handoff"
+        };
         let full = what == "handoff" && cmd["full"] == json!(true);
         if self.flow.lock().unwrap().in_flight && !full {
             return self.fail(cmd, "a turn is running — interrupt it first");
         }
-        let r = cmd["session"].as_str().map(crate::jsstr::trim).unwrap_or("").to_string();
+        let r = cmd["session"]
+            .as_str()
+            .map(crate::jsstr::trim)
+            .unwrap_or("")
+            .to_string();
         if r.is_empty() {
             return self.fail(cmd, format!("{what}: which session? (id or prefix)"));
         }
@@ -1208,39 +1854,69 @@ impl Serve {
         }
     }
 
-    fn handoff_inner(&self, agent: &mut A, cmd: &Value, what: &str, full: bool, r: &str) -> Result<Value, String> {
+    fn handoff_inner(
+        &self,
+        agent: &mut A,
+        cmd: &Value,
+        what: &str,
+        full: bool,
+        r: &str,
+    ) -> Result<Value, String> {
         let other = resolve_session_id(r)?;
         let me = self.st().id.clone();
         if other == me {
             return Err(format!("{what}: that is the current session"));
         }
-        let note = cmd["note"].as_str().filter(|n| !n.is_empty()).map(String::from);
+        let note = cmd["note"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(String::from);
         let wake = Some(cmd["run"] == json!(true));
         if full {
-            let msgs: Vec<crate::types::Message> = self.st().messages().into_iter().filter_map(|m| serde_json::from_value(m).ok()).collect();
+            let msgs: Vec<crate::types::Message> = self
+                .st()
+                .messages()
+                .into_iter()
+                .filter_map(|m| serde_json::from_value(m).ok())
+                .collect();
             let body = crate::collab::full_transcript(&msgs, crate::collab::FULL_COPY_TOKENS);
             if body.is_empty() {
                 return Err("handoff: nothing to copy yet".into());
             }
-            let t = match &note { Some(n) => format!("Note from the sender: {n}\n\n{body}"), None => body };
-            let q = crate::collab::queue_handoff(&other, &me, &t, Some("copy"), wake, Some(0)).map_err(|e| e.to_string())?;
-            return Ok(json!({"target": other, "full": true, "chars": crate::jsstr::len16(&t), "queueId": q, "targetLive": holder_pid(&other)}));
+            let t = match &note {
+                Some(n) => format!("Note from the sender: {n}\n\n{body}"),
+                None => body,
+            };
+            let q = crate::collab::queue_handoff(&other, &me, &t, Some("copy"), wake, Some(0))
+                .map_err(|e| e.to_string())?;
+            return Ok(
+                json!({"target": other, "full": true, "chars": crate::jsstr::len16(&t), "queueId": q, "targetLive": holder_pid(&other)}),
+            );
         }
         if what == "handoff" {
             let msgs = self.st().messages();
-            let brief = agent.handoff_brief(&msgs, note.as_deref()).map_err(|e| e.message())?;
+            let brief = agent
+                .handoff_brief(&msgs, note.as_deref())
+                .map_err(|e| e.message())?;
             if brief.is_empty() {
                 return Err("handoff: nothing to hand over yet".into());
             }
-            let q = crate::collab::queue_handoff(&other, &me, &brief, None, wake, Some(0)).map_err(|e| e.to_string())?;
-            return Ok(json!({"target": other, "brief": brief, "queueId": q, "targetLive": holder_pid(&other)}));
+            let q = crate::collab::queue_handoff(&other, &me, &brief, None, wake, Some(0))
+                .map_err(|e| e.to_string())?;
+            return Ok(
+                json!({"target": other, "brief": brief, "queueId": q, "targetLive": holder_pid(&other)}),
+            );
         }
         let source = SessionStore::open(&sessions_dir(), &other).map_err(|e| e.to_string())?;
-        let brief = agent.handoff_brief(&source.messages(), note.as_deref()).map_err(|e| e.message())?;
+        let brief = agent
+            .handoff_brief(&source.messages(), note.as_deref())
+            .map_err(|e| e.message())?;
         if brief.is_empty() {
             return Err("takeover: that session has nothing to take over".into());
         }
-        let _ = self.st().add_handoff(&other, &brief, "takeover", None, None);
+        let _ = self
+            .st()
+            .add_handoff(&other, &brief, "takeover", None, None);
         Ok(json!({"from": other, "brief": brief, "sourceLive": holder_pid(&other)}))
     }
 }
@@ -1286,13 +1962,29 @@ impl Serve {
             "set_mode" => {
                 let m = cmd["mode"].as_str().unwrap_or("");
                 if !["confirm", "ask", "auto", "readonly"].contains(&m) {
-                    return self.fail(cmd, format!("bad mode \"{}\" (confirm|ask|auto|readonly)", cmds::js_field(cmd, "mode")));
+                    return self.fail(
+                        cmd,
+                        format!(
+                            "bad mode \"{}\" (confirm|ask|auto|readonly)",
+                            cmds::js_field(cmd, "mode")
+                        ),
+                    );
                 }
                 self.perm.lock().unwrap().mode = m.to_string();
                 self.ok(cmd, json!({"mode": m}));
             }
             other => {
-                if !(self.misc_queued(cmd, other) || self.task_cmds(cmd, other) || self.tool_cmds(cmd, other) || self.more_cmds(cmd, other) || self.session_cmds(cmd, other) || self.setting(cmd, other) || self.config_cmds(cmd, other) || self.dir_cmds(cmd, other) || self.misc_settings(cmd, other) || self.model_cmds(cmd, other)) {
+                if !(self.misc_queued(cmd, other)
+                    || self.task_cmds(cmd, other)
+                    || self.tool_cmds(cmd, other)
+                    || self.more_cmds(cmd, other)
+                    || self.session_cmds(cmd, other)
+                    || self.setting(cmd, other)
+                    || self.config_cmds(cmd, other)
+                    || self.dir_cmds(cmd, other)
+                    || self.misc_settings(cmd, other)
+                    || self.model_cmds(cmd, other))
+                {
                     self.fail(cmd, format!("unknown command \"{other}\""))
                 }
             }
@@ -1301,35 +1993,139 @@ impl Serve {
 }
 
 const IMMEDIATE: &[&str] = &[
-    "set_mode", "set_plan", "set_effort", "status", "timeline", "context", "queue", "goal", "loop",
-    "models", "set_model", "agents_show", "agents_set",
-    "set_language", "set_theme", "set_mouse", "set_bubble", "set_animations", "set_ascii", "set_clipboard",
-    "set_statusline", "set_autocompact", "set_nvim_viewer", "set_snapshot_ask", "autorun", "set_bubble_fill",
-    "hygiene", "hygiene_set", "hygiene_close_all", "hygiene_snooze",
-    "config_show", "trust_status", "set_trust", "permissions_list", "permissions_add", "permissions_remove", "import",
-    "cd", "pwd", "cwds", "add_dir",
-    "bg", "subtask", "tasks", "stop_task",
-    "worktree_create", "worktree_list", "worktree_merge", "worktree_remove",
-    "sessions", "session_preview", "session_resolve", "session_rename", "session_alias", "find", "transcript", "export", "rename",
-    "handoff_list", "handoff_cancel", "send", "diff", "snapshot", "history", "version",
-    "usage", "stats", "insights", "doctor", "debug_zip", "init", "memory", "remember", "skills",
-    "preset_save", "preset_list", "preset_get", "someday", "login", "logout", "mcp_list", "mcp_add", "plugins_list",
-    "git_state", "git_commit", "git_push", "shell",
+    "set_mode",
+    "set_plan",
+    "set_effort",
+    "status",
+    "timeline",
+    "context",
+    "queue",
+    "goal",
+    "loop",
+    "models",
+    "set_model",
+    "agents_show",
+    "agents_set",
+    "set_language",
+    "set_theme",
+    "set_mouse",
+    "set_bubble",
+    "set_animations",
+    "set_ascii",
+    "set_clipboard",
+    "set_statusline",
+    "set_autocompact",
+    "set_nvim_viewer",
+    "set_snapshot_ask",
+    "autorun",
+    "set_bubble_fill",
+    "hygiene",
+    "hygiene_set",
+    "hygiene_close_all",
+    "hygiene_snooze",
+    "config_show",
+    "trust_status",
+    "set_trust",
+    "permissions_list",
+    "permissions_add",
+    "permissions_remove",
+    "import",
+    "cd",
+    "pwd",
+    "cwds",
+    "add_dir",
+    "bg",
+    "subtask",
+    "tasks",
+    "stop_task",
+    "worktree_create",
+    "worktree_list",
+    "worktree_merge",
+    "worktree_remove",
+    "sessions",
+    "session_preview",
+    "session_resolve",
+    "session_rename",
+    "session_alias",
+    "find",
+    "transcript",
+    "export",
+    "rename",
+    "handoff_list",
+    "handoff_cancel",
+    "send",
+    "diff",
+    "snapshot",
+    "history",
+    "version",
+    "usage",
+    "stats",
+    "insights",
+    "doctor",
+    "debug_zip",
+    "init",
+    "memory",
+    "remember",
+    "skills",
+    "preset_save",
+    "preset_list",
+    "preset_get",
+    "someday",
+    "login",
+    "logout",
+    "mcp_list",
+    "mcp_add",
+    "plugins_list",
+    "git_state",
+    "git_commit",
+    "git_push",
+    "shell",
 ];
 
-fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::host::McpTool>>, moved_from: Option<String>, lock_file: std::path::PathBuf) -> i32 {
-    let project_dir = sv.project.as_ref().and_then(|p| p["root"].as_str().map(String::from));
+fn run_serve(
+    sv: Arc<Serve>,
+    args: Args,
+    config: Value,
+    mcp: Shared<Vec<crate::host::McpTool>>,
+    moved_from: Option<String>,
+    model_note: Option<String>,
+    lock_file: std::path::PathBuf,
+) -> i32 {
+    let project_dir = sv
+        .project
+        .as_ref()
+        .and_then(|p| p["root"].as_str().map(String::from));
     sv.perm.lock().unwrap().ask = Some(sv.ask_fn());
     let sub = {
         let svc = sv.clone();
         Arc::new(crate::host::SubCtx {
-            cfg: config.clone(), perm: sv.perm.clone(), live: sv.live.clone(), store: sv.store.clone(), inbox: sv.inbox.clone(), mcp: mcp.clone(),
-            project_dir: project_dir.clone(), seq: Default::default(), running: Default::default(),
+            cfg: config.clone(),
+            perm: sv.perm.clone(),
+            live: sv.live.clone(),
+            store: sv.store.clone(),
+            inbox: sv.inbox.clone(),
+            mcp: mcp.clone(),
+            project_dir: project_dir.clone(),
+            seq: Default::default(),
+            running: Default::default(),
             emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
         })
     };
-    let tools = crate::host::Toolset { mcp: mcp.clone(), sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(), task: Some(crate::host::task_runner(sub)), readonly: false };
-    let mut bus = HostBus::new(&config, sv.perm.clone(), sv.live.clone(), sv.inbox.clone(), sv.store.clone(), project_dir, None);
+    let tools = crate::host::Toolset {
+        mcp: mcp.clone(),
+        sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
+        task: Some(crate::host::task_runner(sub)),
+        readonly: false,
+    };
+    let mut bus = HostBus::new(
+        &config,
+        sv.perm.clone(),
+        sv.live.clone(),
+        sv.inbox.clone(),
+        sv.store.clone(),
+        project_dir,
+        None,
+    );
     bus.listeners.push(sv.frames_listener());
     {
         let svd = sv.clone();
@@ -1345,11 +2141,22 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
     let cwd = sv.cwd();
     let bus = crate::host::SharedBus(Arc::new(Mutex::new(bus)));
     *sv.bus.lock().unwrap() = Some(bus.clone());
-    let mut agent: A = Agent::new(sv.store.clone(), HttpModel, tools, bus, LiveContext, model, &cwd);
+    let mut agent: A = Agent::new(
+        sv.store.clone(),
+        HttpModel,
+        tools,
+        bus,
+        LiveContext,
+        model,
+        &cwd,
+    );
     agent.live = sv.live.clone();
     agent.inbox = sv.inbox.clone();
     agent.abort = sv.abort.clone();
-    let max_turns = args.max_tool_rounds.map(|n| n as f64).or(config["maxTurns"].as_f64());
+    let max_turns = args
+        .max_tool_rounds
+        .map(|n| n as f64)
+        .or(config["maxTurns"].as_f64());
     if let Some(n) = max_turns.filter(|n| *n >= 1.0 && *n <= 500.0) {
         agent.max_turns = n.floor() as u32;
     }
@@ -1357,7 +2164,7 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
         agent.retries = Some(r.floor().clamp(0.0, 10.0));
     }
     let schemas = crate::agent::ToolExec::schemas(&agent.tools);
-    sv.startup(&schemas, &config, moved_from);
+    sv.startup(&schemas, &config, moved_from, model_note);
     sv.clone().background_refresh();
     sv.clone().idle_poll();
     let (tx, rx) = mpsc::channel::<Job>();
@@ -1410,7 +2217,8 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
                     agent.end(&reason);
                     cleanup();
                     if let Some(id) = id {
-                        svw.out.send(json!({"type": "result", "id": id, "ok": true, "data": {}}));
+                        svw.out
+                            .send(json!({"type": "result", "id": id, "ok": true, "data": {}}));
                     }
                     std::process::exit(0);
                 }
@@ -1427,46 +2235,96 @@ fn run_serve(sv: Arc<Serve>, args: Args, config: Value, mcp: Shared<Vec<crate::h
 }
 
 impl Serve {
-    fn startup(&self, schemas: &[Value], cfg: &Value, moved_from: Option<String>) {
+    fn startup(
+        &self,
+        schemas: &[Value],
+        cfg: &Value,
+        moved_from: Option<String>,
+        model_note: Option<String>,
+    ) {
         self.merge_inbox();
         self.receive_mail();
         self.adopt_goal_file(false);
         self.hello(schemas, cfg);
-        let idle: Vec<Value> = self.hygiene_items().into_iter().filter(|i| i["stale"] == json!(true)).collect();
+        if let Some(text) = model_note {
+            self.notice(text);
+        }
+        let idle: Vec<Value> = self
+            .hygiene_items()
+            .into_iter()
+            .filter(|i| i["stale"] == json!(true))
+            .collect();
         if !idle.is_empty() && cfg["hygieneSnooze"] != json!(true) {
             let tok: u64 = idle.iter().map(|i| i["tokens"].as_u64().unwrap_or(0)).sum();
             let (n, d) = (idle.len(), jsnum(self.hygiene_days));
             self.notice(self.ui(&format!("🧹 {n} 项技能/MCP 已 ≥{d} 天未使用，约 {tok} token 随每次请求携带 · /hygiene 查看或一键关闭"), &format!("🧹 {n} skill(s)/MCP unused for ≥{d} days, ~{tok} tokens riding every request · /hygiene to review or close them")));
         }
-        let rescued = std::env::var("TANGO_LAUNCH_NOTICE").ok().filter(|s| !s.is_empty());
+        let rescued = std::env::var("TANGO_LAUNCH_NOTICE")
+            .ok()
+            .filter(|s| !s.is_empty());
         std::env::remove_var("TANGO_LAUNCH_NOTICE");
         let cwd = self.cwd();
         if rescued.is_some() || moved_from.is_some() {
             let mut what: Vec<String> = Vec::new();
             what.extend(rescued.clone());
             if let Some(m) = &moved_from {
-                what.push(self.ui(&format!("会话目录 {m} 已不存在"), &format!("the session directory {m} no longer exists")));
+                what.push(self.ui(
+                    &format!("会话目录 {m} 已不存在"),
+                    &format!("the session directory {m} no longer exists"),
+                ));
             }
             let what = what.join(&self.ui("；", "; "));
-            let here = std::fs::canonicalize(&cwd).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let pcwd = std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
-            let tail = if moved_from.is_some() || here == pcwd { self.ui(&format!("— 本次改用 {cwd}；/cd <目录> 可切换"), &format!("— using {cwd} this run; switch with /cd <dir>")) } else { self.ui(&format!("— 会话仍在 {cwd} 里运行，不受影响"), &format!("— the session still runs in {cwd}, unaffected")) };
-            self.notice(format!("⚠ {} {tail}", what.strip_prefix("⚠ ").unwrap_or(&what)));
+            let here = std::fs::canonicalize(&cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let pcwd = std::env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let tail = if moved_from.is_some() || here == pcwd {
+                self.ui(
+                    &format!("— 本次改用 {cwd}；/cd <目录> 可切换"),
+                    &format!("— using {cwd} this run; switch with /cd <dir>"),
+                )
+            } else {
+                self.ui(
+                    &format!("— 会话仍在 {cwd} 里运行，不受影响"),
+                    &format!("— the session still runs in {cwd}, unaffected"),
+                )
+            };
+            self.notice(format!(
+                "⚠ {} {tail}",
+                what.strip_prefix("⚠ ").unwrap_or(&what)
+            ));
         }
         if std::path::Path::new(&cwd).exists() {
             crate::misc::remember_cwd(&cwd);
         } else {
-            self.out.send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
+            self.out
+                .send(json!({"type": "cwd_missing", "cwd": cwd, "dirs": cwd_choices()}));
         }
         for s in &self.sources {
             if let Some(e) = s["error"].as_str() {
                 let p = s["path"].as_str().unwrap_or("");
-                self.notice(self.ui(&format!("⚠ 配置文件已跳过：{p}（{e}）"), &format!("⚠ Config file skipped: {p} ({e})")));
+                self.notice(self.ui(
+                    &format!("⚠ 配置文件已跳过：{p}（{e}）"),
+                    &format!("⚠ Config file skipped: {p} ({e})"),
+                ));
             }
         }
         if let Some(p) = &self.project {
             if p["needsTrust"] == json!(true) {
-                let files: Vec<Value> = self.sources.iter().filter(|x| x["scope"] != "global" && x["ignored"].as_array().map(|a| a.iter().any(|i| i["why"] == "untrusted")).unwrap_or(false)).map(|x| x["path"].clone()).collect();
+                let files: Vec<Value> = self
+                    .sources
+                    .iter()
+                    .filter(|x| {
+                        x["scope"] != "global"
+                            && x["ignored"]
+                                .as_array()
+                                .map(|a| a.iter().any(|i| i["why"] == "untrusted"))
+                                .unwrap_or(false)
+                    })
+                    .map(|x| x["path"].clone())
+                    .collect();
                 self.out.send(json!({"type": "trust_request", "root": p["localRoot"], "keys": p["gated"], "files": files}));
             }
         }
@@ -1476,17 +2334,10 @@ impl Serve {
 impl Serve {
     fn background_refresh(self: Arc<Self>) {
         std::thread::spawn(move || {
-            let r = crate::remote_presets::refresh_remote_presets(false, now_ms() as f64, &crate::config::load_config());
-            crate::remote_presets::check_gateway_models(&crate::config::load_models(), now_ms() as f64);
-            let d = &r["diff"];
-            let list = |k: &str| d[k].as_array().cloned().unwrap_or_default();
-            if r["outcome"] == "updated" && (!list("added").is_empty() || !list("changed").is_empty() || !list("removed").is_empty()) {
-                let mut names: Vec<String> = list("added").iter().chain(list("changed").iter()).map(|v| v.as_str().unwrap_or("").to_string()).collect();
-                names.extend(list("removed").iter().map(|v| format!("−{}", v.as_str().unwrap_or(""))));
-                let names = names.into_iter().take(8).collect::<Vec<_>>().join(" · ");
-                let sum = d["summary"].as_str().unwrap_or("");
-                self.notice(self.ui(&format!("⇣ 预设已更新 {sum}：{names}"), &format!("⇣ Presets updated {sum}: {names}")));
-            }
+            crate::remote_presets::check_gateway_models(
+                &crate::config::load_models(),
+                now_ms() as f64,
+            );
         });
     }
 
@@ -1518,8 +2369,21 @@ impl Serve {
                     return;
                 }
                 let busy = self.inbox.lock().unwrap().is_busy();
-                let tail = if busy { self.ui("报告已交给模型", "report handed to the model") } else { self.ui("报告已写入会话，下一条消息时模型会读到", "report written to the session; the model reads it with the next message") };
-                let (a, id, desc, ok, sid) = (p["agent"].as_str().unwrap_or(""), p["id"].as_str().unwrap_or(""), p["description"].as_str().unwrap_or(""), p["ok"] == json!(true), short_id(p["sessionId"].as_str().unwrap_or("")));
+                let tail = if busy {
+                    self.ui("报告已交给模型", "report handed to the model")
+                } else {
+                    self.ui(
+                        "报告已写入会话，下一条消息时模型会读到",
+                        "report written to the session; the model reads it with the next message",
+                    )
+                };
+                let (a, id, desc, ok, sid) = (
+                    p["agent"].as_str().unwrap_or(""),
+                    p["id"].as_str().unwrap_or(""),
+                    p["description"].as_str().unwrap_or(""),
+                    p["ok"] == json!(true),
+                    short_id(p["sessionId"].as_str().unwrap_or("")),
+                );
                 self.notice(self.ui(
                     &format!("⑂ 后台 {a} {id}「{desc}」{} · {tail} · /resume {sid} 看全程", if ok { "完成" } else { "失败" }),
                     &format!("⑂ background {a} {id} \"{desc}\" {} · {tail} · /resume {sid} for the full run", if ok { "done" } else { "failed" }),
@@ -1568,14 +2432,27 @@ impl Serve {
         match name.as_str() {
             "supplement" => {
                 let text = cmd["text"].as_str().unwrap_or("").to_string();
-                let paths: Vec<String> = cmd["images"].as_array().map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+                let paths: Vec<String> = cmd["images"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|v| v.as_str().unwrap_or("").to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
-                    return self.out.send(json!({"type": "error", "message": "supplement: empty text"}));
+                    return self
+                        .out
+                        .send(json!({"type": "error", "message": "supplement: empty text"}));
                 }
                 if !self.flow.lock().unwrap().in_flight {
                     return self.out.send(json!({"type": "error", "message": "当前没有进行中的回合 — 直接发新提问即可"}));
                 }
-                let images = if paths.is_empty() { Ok(vec![]) } else { crate::misc::load_images(&paths, &self.cwd()) };
+                let images = if paths.is_empty() {
+                    Ok(vec![])
+                } else {
+                    crate::misc::load_images(&paths, &self.cwd())
+                };
                 match images {
                     Ok(i) => crate::agent::supplement(&self.inbox, &text, i),
                     Err(e) => self.out.send(json!({"type": "error", "message": e})),
@@ -1592,9 +2469,18 @@ impl Serve {
                 self.persist_goal();
             }
             "permission" => {
-                let req = cmd["request"].as_f64().map(|n| n as u64).or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
+                let req = cmd["request"]
+                    .as_f64()
+                    .map(|n| n as u64)
+                    .or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
                 if let Some(tx) = req.and_then(|r| self.pending.lock().unwrap().remove(&r)) {
-                    let allow = match &cmd["allow"] { Value::Bool(b) => *b, Value::Null => false, Value::Number(n) => n.as_f64() != Some(0.0), Value::String(s) => !s.is_empty(), _ => true };
+                    let allow = match &cmd["allow"] {
+                        Value::Bool(b) => *b,
+                        Value::Null => false,
+                        Value::Number(n) => n.as_f64() != Some(0.0),
+                        Value::String(s) => !s.is_empty(),
+                        _ => true,
+                    };
                     let _ = tx.send(allow);
                 }
             }
@@ -1602,14 +2488,31 @@ impl Serve {
                 self.handle_immediate(&cmd, n);
                 self.check_subtasks_later();
             }
-            n if ["rewind", "undo", "redo", "fork", "branch", "tree", "find", "export", "transcript", "rename"].contains(&n) => {
+            n if [
+                "rewind",
+                "undo",
+                "redo",
+                "fork",
+                "branch",
+                "tree",
+                "find",
+                "export",
+                "transcript",
+                "rename",
+            ]
+            .contains(&n) =>
+            {
                 self.handle_immediate(&cmd, n);
             }
             _ => {
                 let mut was_queued = false;
                 if name == "prompt" {
                     let text = cmd["text"].as_str().unwrap_or("").to_string();
-                    let has = !crate::jsstr::trim(&text).is_empty() || cmd["images"].as_array().map(|a| !a.is_empty()).unwrap_or(false);
+                    let has = !crate::jsstr::trim(&text).is_empty()
+                        || cmd["images"]
+                            .as_array()
+                            .map(|a| !a.is_empty())
+                            .unwrap_or(false);
                     let mut f = self.flow.lock().unwrap();
                     if f.in_flight && has {
                         f.queued.push((text, now_ms()));
@@ -1626,18 +2529,18 @@ impl Serve {
     }
 }
 
-#[path = "serve_cmds.rs"]
-mod cmds;
-#[path = "serve_sessions.rs"]
-mod sessions_cmds;
-#[path = "serve_more.rs"]
-mod more;
-#[path = "serve_tools.rs"]
-mod tools2;
-#[path = "serve_tasks.rs"]
-mod tasks;
 #[path = "serve_ask.rs"]
 mod ask;
+#[path = "serve_cmds.rs"]
+mod cmds;
+#[path = "serve_more.rs"]
+mod more;
+#[path = "serve_sessions.rs"]
+mod sessions_cmds;
+#[path = "serve_tasks.rs"]
+mod tasks;
+#[path = "serve_tools.rs"]
+mod tools2;
 
 /// SIGTERM → a worker job (handlers may only write to a pipe).
 #[cfg(unix)]

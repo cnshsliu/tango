@@ -45,7 +45,7 @@ import { costUsd, displayPlatform, groupModels } from './core/models/registry.js
 import { BlockedError, retryText } from './core/models/util.js';
 import { effortsFor } from './core/models/reasoning.js';
 import { runDoctor } from './core/doctor.js';
-import { checkGatewayModels, isGatewayAbsent, refreshRemotePresets } from './core/remote-presets.js';
+import { checkGatewayModels, isGatewayAbsent } from './core/remote-presets.js';
 import type { AskFn, PermissionMode } from './core/permissions.js';
 import type { ToolResult } from './core/types.js';
 import { describeSources, localFile, projectFile, projectRoots, readLayerJson, resolveConfig, setTrust, updateLocalConfig, type Resolved } from './core/project-config.js';
@@ -267,18 +267,8 @@ export async function serveStdio(args: HostArgs & { readonly?: boolean }): Promi
     void agent.end('sigterm').catch(() => {}).finally(() => process.exit(0));
   });
   const pricedModels = await loadModels();
-  // tknet's living presets file and the gateway's own /models: fetched in the background, never
-  // holding up the start. A changed list is announced here; the picker reads the new one the
-  // next time it opens, the next start takes the file's default.
-  void (async () => {
-    const r = await refreshRemotePresets({ cfg: await loadConfig() });
-    await checkGatewayModels(await loadModels()).catch(() => {});
-    const d = r.diff;
-    if (r.outcome === 'updated' && d && (d.added.length || d.changed.length || d.removed.length)) {
-      const names = [...d.added, ...d.changed, ...d.removed.map((id) => `−${id}`)].slice(0, 8).join(' · ');
-      out({ type: 'notice', text: uiText(`⇣ 预设已更新 ${d.summary}：${names}`, `⇣ Presets updated ${d.summary}: ${names}`) });
-    }
-  })().catch(() => {});
+  // each keyed gateway's /models, in the background: a failed fetch keeps the last catalog
+  void checkGatewayModels(await loadModels()).catch(() => {});
   let sessionCostUsd = store.allMessages().reduce((sum, m) => {
     if (m.role !== 'assistant' || !m.usage) return sum;
     const model = pricedModels.find((p) => p.id === m.model) ?? agent.model;
@@ -1872,9 +1862,21 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
       case 'preset_save':
       case 'preset_list':
       case 'preset_get': {
-        // prompt templates live in TANGO_HOME/presets.json as {name: text}
-        const { readFile: rf, writeFile: wf, rename: rn } = await import('node:fs/promises');
-        const file = join(sessionsDir(), '..', 'presets.json');
+        // prompt templates live in TANGO_HOME/templates.json as {name: text}.
+        // An old presets.json that is that object (not a model array) is moved once.
+        const { readFile: rf, writeFile: wf, rename: rn, access } = await import('node:fs/promises');
+        const home = join(sessionsDir(), '..');
+        const file = join(home, 'templates.json');
+        const old = join(home, 'presets.json');
+        try {
+          await access(file);
+        } catch {
+          try {
+            const raw = await rf(old, 'utf8');
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) await rn(old, file);
+          } catch { /* no old template file */ }
+        }
         let presets: Record<string, string> = {};
         try {
           presets = JSON.parse(await rf(file, 'utf8'));
@@ -1887,7 +1889,7 @@ ${rows('按会话', '<tr><th>会话</th><th>名称</th><th class=num>消息</th>
             } catch {
               try {
                 await wf(file + '.corrupt', await rf(file, 'utf8'), 'utf8');
-                process.stderr.write('[presets] corrupt file backed up to presets.json.corrupt\n');
+                process.stderr.write('[presets] corrupt file backed up to templates.json.corrupt\n');
               } catch {}
             }
           }

@@ -1,5 +1,5 @@
 //! models/registry.ts pure parts: platform naming, free-model detection, display grouping and
-//! api-kind validation. The preset catalog itself lives in shared/presets.json (M0) and is read
+//! api-kind validation. The builtin model table lives in shared/builtin-models.json (M0) and is read
 //! by config::load_models; costUsd is cost.rs.
 use serde_json::Value;
 
@@ -21,7 +21,10 @@ pub fn platform_of(m: &Value) -> Option<String> {
 /// A zero-cost model (input AND output priced 0). Unknown cost is NOT free.
 pub fn is_free_model(m: &Value) -> bool {
     match m.get("cost") {
-        Some(c) if c.is_object() => c.get("input").and_then(Value::as_f64) == Some(0.0) && c.get("output").and_then(Value::as_f64) == Some(0.0),
+        Some(c) if c.is_object() => {
+            c.get("input").and_then(Value::as_f64) == Some(0.0)
+                && c.get("output").and_then(Value::as_f64) == Some(0.0)
+        }
         _ => false,
     }
 }
@@ -33,7 +36,9 @@ pub fn display_platform(m: &Value) -> Option<String> {
     if is_free_model(m) {
         Some("free".to_string())
     } else {
-        m.get("provider").and_then(Value::as_str).map(|s| s.to_string())
+        m.get("provider")
+            .and_then(Value::as_str)
+            .map(|s| s.to_string())
     }
 }
 
@@ -75,7 +80,12 @@ mod tests {
             {"provider":"c"}
         ]);
         let g = group_models(ms.as_array().unwrap());
-        assert_eq!(g.iter().map(|(p, _)| p.as_deref().unwrap_or("")).collect::<Vec<_>>(), vec!["free", "B", "a", "c"]);
+        assert_eq!(
+            g.iter()
+                .map(|(p, _)| p.as_deref().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            vec!["free", "B", "a", "c"]
+        );
         assert_eq!(g[0].1.len(), 1);
     }
     #[test]
@@ -88,6 +98,9 @@ mod tests {
     fn api_kinds() {
         assert!(adapter_for(&json!({"api":"anthropic-messages"})).is_ok());
         assert!(adapter_for(&json!({"api":"openai-completions"})).is_ok());
-        assert_eq!(adapter_for(&json!({"api":"x"})).unwrap_err(), "unknown api kind: x");
+        assert_eq!(
+            adapter_for(&json!({"api":"x"})).unwrap_err(),
+            "unknown api kind: x"
+        );
     }
 }

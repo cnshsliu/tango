@@ -17,7 +17,11 @@ fn main() {
                 Err(e) => json!({ "error": e.to_string() }),
             },
             "models" => json!({ "models": config::load_models() }),
-            "pick" => match config::pick_model(&config::load_models(), &config::load_config(), req["wanted"].as_str()) {
+            "pick" => match config::pick_model(
+                &config::load_models(),
+                &config::load_config(),
+                req["wanted"].as_str(),
+            ) {
                 Ok(m) => json!({ "id": m["id"] }),
                 Err(e) => json!({ "error": e }),
             },

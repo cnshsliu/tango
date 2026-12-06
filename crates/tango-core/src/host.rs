@@ -1,7 +1,9 @@
 //! Assembly of a live agent (src/host.ts): the HTTP model transport, the tool set (built-ins,
 //! MCP bridges, `task`), and the event bus with its listeners — lifecycle hooks, the permission
 //! gate, checkpoints, project diagnostics — plus whatever the serve adds (frames out).
-use crate::agent::{Agent, ContextSource, EventSink, Inbox, LiveContext, ModelError, ModelStream, Shared, ToolExec};
+use crate::agent::{
+    Agent, ContextSource, EventSink, Inbox, LiveContext, ModelError, ModelStream, Shared, ToolExec,
+};
 use crate::hooks::{run_hooks, HookCommand};
 use crate::permissions::{decide, parse_rule, AllowRule, Decision};
 use crate::session::SessionStore;
@@ -10,23 +12,52 @@ use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-pub const READ_TOOLS: &[&str] = &["read", "grep", "find", "ls", "web_search", "web_fetch", "office_read", "diff", "session_search", "process_logs", "process_list", "schedule_list", "lsp"];
+pub const READ_TOOLS: &[&str] = &[
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "web_search",
+    "web_fetch",
+    "office_read",
+    "diff",
+    "session_search",
+    "process_logs",
+    "process_list",
+    "schedule_list",
+    "lsp",
+];
 
 // ---------- model transport ----------
 
 pub struct HttpModel;
 
 impl ModelStream for HttpModel {
-    fn stream(&mut self, spec: &Value, req: &Value, abort: &Arc<AtomicBool>, on_event: &mut dyn FnMut(&Value), on_retry: &mut dyn FnMut(Value)) -> Result<Value, ModelError> {
+    fn stream(
+        &mut self,
+        spec: &Value,
+        req: &Value,
+        abort: &Arc<AtomicBool>,
+        on_event: &mut dyn FnMut(&Value),
+        on_retry: &mut dyn FnMut(Value),
+    ) -> Result<Value, ModelError> {
         if let Err(e) = crate::registry::adapter_for(spec) {
             return Err(ModelError::Other(e));
         }
-        let r = crate::transport::Request { spec, req, retries: req["retries"].as_f64(), abort: abort.clone() };
+        let r = crate::transport::Request {
+            spec,
+            req,
+            retries: req["retries"].as_f64(),
+            abort: abort.clone(),
+        };
         crate::transport::stream(&r, on_event, on_retry).map_err(|e| {
             if e.aborted {
                 ModelError::Aborted
             } else if let Some(d) = e.blocked {
-                ModelError::Blocked { spec_id: spec["id"].as_str().unwrap_or("?").to_string(), detail: d }
+                ModelError::Blocked {
+                    spec_id: spec["id"].as_str().unwrap_or("?").to_string(),
+                    detail: d,
+                }
             } else {
                 ModelError::Other(e.message)
             }
@@ -45,16 +76,32 @@ pub struct Plugins {
 
 /// ~/.tango/plugins/<name>/plugin.json: hooks chain in (sorted by dir name); enabled:false skips.
 pub fn load_plugin_hooks() -> Plugins {
-    let mut p = Plugins { list: vec![], before_tool: vec![], after_tool: vec![], lifecycle: vec![] };
+    let mut p = Plugins {
+        list: vec![],
+        before_tool: vec![],
+        after_tool: vec![],
+        lifecycle: vec![],
+    };
     let dir = crate::paths::tango_dir().join("plugins");
-    let Ok(rd) = std::fs::read_dir(&dir) else { return p };
-    let mut names: Vec<String> = rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n != ".DS_Store").collect();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return p;
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != ".DS_Store")
+        .collect();
     names.sort();
     for name in names {
-        let meta: Value = match std::fs::read_to_string(dir.join(&name).join("plugin.json")).ok().and_then(|t| serde_json::from_str(&t).ok()) {
+        let meta: Value = match std::fs::read_to_string(dir.join(&name).join("plugin.json"))
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+        {
             Some(m) => m,
             None => {
-                p.list.push(json!({"name": name, "description": "plugin.json 解析失败", "enabled": false}));
+                p.list.push(
+                    json!({"name": name, "description": "plugin.json 解析失败", "enabled": false}),
+                );
                 continue;
             }
         };
@@ -84,7 +131,13 @@ fn run_legacy_hook(script: &str, payload: &Value) {
         let sh = crate::shell::shell_invocation(&script, true, true);
         let stdin = crate::shell::hook_stdin(&payload);
         let extra: BTreeMap<String, String> = stdin.env.iter().cloned().collect();
-        let child = std::process::Command::new(&sh.file).args(&sh.args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).envs(crate::env_file::child_env(&extra)).spawn();
+        let child = std::process::Command::new(&sh.file)
+            .args(&sh.args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .envs(crate::env_file::child_env(&extra))
+            .spawn();
         let Ok(mut child) = child else { return };
         if let Some(mut si) = child.stdin.take() {
             use std::io::Write;
@@ -101,7 +154,18 @@ fn run_legacy_hook(script: &str, payload: &Value) {
                         use std::io::Read;
                         let _ = e.read_to_string(&mut err);
                     }
-                    eprintln!("{}", format!("[hook] exit {}: {err}", st.code().map(|c| c.to_string()).unwrap_or_else(|| "null".into())).chars().take(500).collect::<String>());
+                    eprintln!(
+                        "{}",
+                        format!(
+                            "[hook] exit {}: {err}",
+                            st.code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "null".into())
+                        )
+                        .chars()
+                        .take(500)
+                        .collect::<String>()
+                    );
                 }
                 if let Some(f) = &stdin.file {
                     let _ = std::fs::remove_file(f);
@@ -127,7 +191,8 @@ pub struct McpTool {
 }
 
 /// Runs a `task` sub-agent: (def, input, callId, abort) → tool result.
-pub type TaskRunner = Arc<dyn Fn(&crate::task::SubAgentDef, &Value, &str, &Arc<AtomicBool>) -> Value + Send + Sync>;
+pub type TaskRunner =
+    Arc<dyn Fn(&crate::task::SubAgentDef, &Value, &str, &Arc<AtomicBool>) -> Value + Send + Sync>;
 
 pub struct Toolset {
     pub mcp: Shared<Vec<McpTool>>,
@@ -142,18 +207,33 @@ impl Toolset {
         !self.readonly || READ_TOOLS.contains(&name)
     }
     pub fn sub_agent_readonly(&self, name: &str) -> Option<bool> {
-        crate::task::all_sub_agents(&self.sub_agents).iter().find(|d| d.name == name).map(|d| d.readonly)
+        crate::task::all_sub_agents(&self.sub_agents)
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.readonly)
     }
 }
 
 impl ToolExec for Toolset {
     fn has(&self, name: &str) -> bool {
         (name == "task" && self.task.is_some())
-            || (crate::toolbox::builtin_schemas().iter().any(|s| s["name"] == name) && self.builtin_allowed(name))
-            || (!self.readonly && self.mcp.lock().unwrap().iter().any(|t| t.schema["name"] == name))
+            || (crate::toolbox::builtin_schemas()
+                .iter()
+                .any(|s| s["name"] == name)
+                && self.builtin_allowed(name))
+            || (!self.readonly
+                && self
+                    .mcp
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|t| t.schema["name"] == name))
     }
     fn schemas(&self) -> Vec<Value> {
-        let mut out: Vec<Value> = crate::toolbox::builtin_schemas().into_iter().filter(|s| self.builtin_allowed(s["name"].as_str().unwrap_or(""))).collect();
+        let mut out: Vec<Value> = crate::toolbox::builtin_schemas()
+            .into_iter()
+            .filter(|s| self.builtin_allowed(s["name"].as_str().unwrap_or("")))
+            .collect();
         if self.task.is_some() {
             out.push(json!({
                 "name": "task",
@@ -174,7 +254,14 @@ impl ToolExec for Toolset {
     fn writes(&self, name: &str, input: &Value) -> bool {
         crate::toolbox::writes_workspace(name, input, &|a| self.sub_agent_readonly(a))
     }
-    fn execute(&mut self, name: &str, input: &Value, cwd: &str, session_id: &str, abort: &Arc<AtomicBool>) -> Result<Value, String> {
+    fn execute(
+        &mut self,
+        name: &str,
+        input: &Value,
+        cwd: &str,
+        session_id: &str,
+        abort: &Arc<AtomicBool>,
+    ) -> Result<Value, String> {
         if name == "task" {
             if let Some(run) = &self.task {
                 return Ok(run_task(run, &self.sub_agents, input, abort));
@@ -183,10 +270,23 @@ impl ToolExec for Toolset {
         if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort)) {
             return Ok(r);
         }
-        let hit = self.mcp.lock().unwrap().iter().find(|t| t.schema["name"] == name).map(|t| (t.server.clone(), t.remote_name.clone()));
+        let hit = self
+            .mcp
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|t| t.schema["name"] == name)
+            .map(|t| (t.server.clone(), t.remote_name.clone()));
         match hit {
             Some((server, remote)) => {
-                let r = server.call_tool(&remote, if input.is_object() { input.clone() } else { json!({}) });
+                let r = server.call_tool(
+                    &remote,
+                    if input.is_object() {
+                        input.clone()
+                    } else {
+                        json!({})
+                    },
+                );
                 Ok(json!({"content":[{"type":"text","text":r["text"]}],"isError":r["isError"]}))
             }
             None => Err(format!("unknown tool: {name}")),
@@ -205,7 +305,11 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
     }
     fn run(&self, def: &crate::task::SubAgentDef, input: &Value) -> crate::task::TaskRunResult {
         let r = (self.run)(def, input, "", self.abort);
-        crate::task::TaskRunResult { text: r["text"].as_str().unwrap_or("").to_string(), session_id: r["sessionId"].as_str().unwrap_or("").to_string(), ok: r["ok"] == json!(true) }
+        crate::task::TaskRunResult {
+            text: r["text"].as_str().unwrap_or("").to_string(),
+            session_id: r["sessionId"].as_str().unwrap_or("").to_string(),
+            ok: r["ok"] == json!(true),
+        }
     }
     fn start(&self, def: &crate::task::SubAgentDef, input: &Value) -> Result<String, String> {
         let mut i = input.clone();
@@ -242,10 +346,21 @@ pub struct PermState {
 
 impl PermState {
     pub fn new(mode: &str) -> Self {
-        PermState { mode: mode.into(), rules: vec![], extra_dirs: vec![], plan: false, ask: None, refresh: None, rules_set: false }
+        PermState {
+            mode: mode.into(),
+            rules: vec![],
+            extra_dirs: vec![],
+            plan: false,
+            ask: None,
+            refresh: None,
+            rules_set: false,
+        }
     }
     pub fn parsed_rules(&self) -> Vec<AllowRule> {
-        self.rules.iter().filter_map(|r| parse_rule(r).ok()).collect()
+        self.rules
+            .iter()
+            .filter_map(|r| parse_rule(r).ok())
+            .collect()
     }
 }
 
@@ -278,7 +393,20 @@ pub struct HostBus {
 }
 
 fn result_text(result: &Value) -> String {
-    result["content"].as_array().map(|a| a.iter().map(|b| if b["type"] == "text" { b["text"].as_str().unwrap_or("") } else { "" }).collect::<String>()).unwrap_or_default()
+    result["content"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|b| {
+                    if b["type"] == "text" {
+                        b["text"].as_str().unwrap_or("")
+                    } else {
+                        ""
+                    }
+                })
+                .collect::<String>()
+        })
+        .unwrap_or_default()
 }
 fn take_chars(s: &str, n: usize) -> String {
     crate::jsstr::take16(s, n)
@@ -286,13 +414,27 @@ fn take_chars(s: &str, n: usize) -> String {
 
 impl HostBus {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(cfg: &Value, perm: Shared<PermState>, live: Shared<crate::agent::Live>, inbox: Shared<Inbox>, store: Shared<SessionStore>, project_dir: Option<String>, sub_readonly: Option<bool>) -> Self {
+    pub fn new(
+        cfg: &Value,
+        perm: Shared<PermState>,
+        live: Shared<crate::agent::Live>,
+        inbox: Shared<Inbox>,
+        store: Shared<SessionStore>,
+        project_dir: Option<String>,
+        sub_readonly: Option<bool>,
+    ) -> Self {
         let plugins = load_plugin_hooks();
         let mut sources = vec![cfg["hooks"].clone()];
         sources.extend(plugins.lifecycle.iter().cloned());
-        let mut before_chain: Vec<String> = cfg["hooks"]["beforeTool"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let mut before_chain: Vec<String> = cfg["hooks"]["beforeTool"]
+            .as_str()
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
         before_chain.extend(plugins.before_tool);
-        let mut after_chain: Vec<String> = cfg["hooks"]["afterTool"].as_str().map(|s| vec![s.to_string()]).unwrap_or_default();
+        let mut after_chain: Vec<String> = cfg["hooks"]["afterTool"]
+            .as_str()
+            .map(|s| vec![s.to_string()])
+            .unwrap_or_default();
         after_chain.extend(plugins.after_tool);
         let resumed = store.lock().unwrap().message_count() > 0;
         HostBus {
@@ -334,7 +476,14 @@ impl HostBus {
                 m.insert(k.clone(), v.clone());
             }
         }
-        run_hooks(&self.hooks, ev, &p, &cwd, tool, Some(self.project_dir.as_deref().unwrap_or(&cwd)))
+        run_hooks(
+            &self.hooks,
+            ev,
+            &p,
+            &cwd,
+            tool,
+            Some(self.project_dir.as_deref().unwrap_or(&cwd)),
+        )
     }
     fn later(&self, r: &crate::hooks::HookOutcome) {
         for c in &r.context {
@@ -350,7 +499,12 @@ impl HostBus {
         }
     }
     fn writes(&self, name: &str, input: &Value) -> bool {
-        crate::toolbox::writes_workspace(name, input, &|a| crate::task::all_sub_agents(&self.sub_agents).iter().find(|d| d.name == a).map(|d| d.readonly))
+        crate::toolbox::writes_workspace(name, input, &|a| {
+            crate::task::all_sub_agents(&self.sub_agents)
+                .iter()
+                .find(|d| d.name == a)
+                .map(|d| d.readonly)
+        })
     }
 }
 
@@ -363,17 +517,29 @@ pub fn to_problems(raw: &Value) -> Vec<Value> {
         if !d.is_object() {
             continue;
         }
-        let msg = crate::jsstr::take16(crate::jsstr::trim(&crate::jsstr::collapse_ws(d["message"].as_str().unwrap_or(""))), 400);
+        let msg = crate::jsstr::take16(
+            crate::jsstr::trim(&crate::jsstr::collapse_ws(
+                d["message"].as_str().unwrap_or(""),
+            )),
+            400,
+        );
         if msg.is_empty() {
             continue;
         }
-        let rank = d["severity"].as_u64().filter(|n| (1..=4).contains(n)).map(|n| n as usize - 1).unwrap_or(0);
+        let rank = d["severity"]
+            .as_u64()
+            .filter(|n| (1..=4).contains(n))
+            .map(|n| n as usize - 1)
+            .unwrap_or(0);
         let line = (d["range"]["start"]["line"].as_u64().unwrap_or(0) + 1).max(1);
         let col = (d["range"]["start"]["character"].as_u64().unwrap_or(0) + 1).max(1);
         let mut p = json!({"line": line, "col": col, "severity": SEVERITY[rank], "message": msg});
         let code = match &d["code"] {
             Value::Null => None,
-            Value::Object(o) => o.get("value").map(|v| match v { Value::String(s) => s.clone(), other => other.to_string() }),
+            Value::Object(o) => o.get("value").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            }),
             Value::String(s) => Some(s.clone()),
             other => Some(other.to_string()),
         };
@@ -401,7 +567,12 @@ impl HostBus {
             let text = take_chars(&result_text(&payload["result"]), 20_000);
             let is_err = payload["result"]["isError"] == json!(true);
             let r = self.run("PostToolUse", json!({"tool_name": name, "tool_input": call["input"], "tool_response": {"text": text, "is_error": is_err}}), Some(&name));
-            push_text(payload, r.block.as_ref().map(|b| format!("\n[PostToolUse hook] {b}")));
+            push_text(
+                payload,
+                r.block
+                    .as_ref()
+                    .map(|b| format!("\n[PostToolUse hook] {b}")),
+            );
             for c in &r.context {
                 push_text(payload, Some(format!("\n[PostToolUse hook context] {c}")));
             }
@@ -411,22 +582,38 @@ impl HostBus {
         }
         if self.has("PostToolUseFailure") && payload["result"]["isError"] == json!(true) {
             let error = take_chars(&result_text(&payload["result"]), 20_000);
-            let r = self.run("PostToolUseFailure", json!({"tool_name": name, "tool_input": call["input"], "error": error}), Some(&name));
-            push_text(payload, r.block.as_ref().map(|b| format!("\n[PostToolUseFailure hook] {b}")));
+            let r = self.run(
+                "PostToolUseFailure",
+                json!({"tool_name": name, "tool_input": call["input"], "error": error}),
+                Some(&name),
+            );
+            push_text(
+                payload,
+                r.block
+                    .as_ref()
+                    .map(|b| format!("\n[PostToolUseFailure hook] {b}")),
+            );
             for c in &r.context {
-                push_text(payload, Some(format!("\n[PostToolUseFailure hook context] {c}")));
+                push_text(
+                    payload,
+                    Some(format!("\n[PostToolUseFailure hook context] {c}")),
+                );
             }
             if let Some(s) = &r.stop {
                 self.stop(s);
             }
         }
-        let edited = (name == "write" || name == "edit") && payload["result"]["isError"] != json!(true);
+        let edited =
+            (name == "write" || name == "edit") && payload["result"]["isError"] != json!(true);
         let path = call["input"]["path"].as_str().map(String::from);
         if edited {
             if let Some(path) = &path {
                 let text = crate::diagnostics::diagnostics_for(path, &self.cwd());
                 if !text.is_empty() {
-                    push_text(payload, Some(format!("[diagnostics after this edit]\n{text}")));
+                    push_text(
+                        payload,
+                        Some(format!("[diagnostics after this edit]\n{text}")),
+                    );
                 }
                 if self.lsp_diagnostics {
                     self.watch_lsp(path);
@@ -434,7 +621,10 @@ impl HostBus {
             }
         }
         for script in &self.after_chain {
-            run_legacy_hook(script, &json!({"phase": "after", "name": name, "isError": payload["result"]["isError"] == json!(true), "ms": payload["ms"]}));
+            run_legacy_hook(
+                script,
+                &json!({"phase": "after", "name": name, "isError": payload["result"]["isError"] == json!(true), "ms": payload["ms"]}),
+            );
         }
     }
 
@@ -443,20 +633,28 @@ impl HostBus {
             return;
         }
         let root = crate::jsstr::js_resolve(&self.cwd(), ".");
-        let file = crate::jsstr::js_resolve(&root.to_string_lossy(), path).to_string_lossy().into_owned();
-        let Ok(client) = crate::lsp::client_for(&file, &root.to_string_lossy()) else { return };
+        let file = crate::jsstr::js_resolve(&root.to_string_lossy(), path)
+            .to_string_lossy()
+            .into_owned();
+        let Ok(client) = crate::lsp::client_for(&file, &root.to_string_lossy()) else {
+            return;
+        };
         let before = client.latest_diagnostics(&file);
         if client.open(&file).is_err() {
             return;
         }
-        let Some(sink) = self.on_diagnostics.clone() else { return };
+        let Some(sink) = self.on_diagnostics.clone() else {
+            return;
+        };
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
             while t0.elapsed() < std::time::Duration::from_secs(30) {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let now = client.latest_diagnostics(&file);
                 if now.is_some() && now != before {
-                    let rel = real(std::path::Path::new(&file)).strip_prefix(real(&root)).map(|p| p.to_string_lossy().into_owned());
+                    let rel = real(std::path::Path::new(&file))
+                        .strip_prefix(real(&root))
+                        .map(|p| p.to_string_lossy().into_owned());
                     if let Ok(rel) = rel {
                         sink(json!({"file": rel, "problems": to_problems(now.as_ref().unwrap())}));
                     }
@@ -471,7 +669,14 @@ impl HostBus {
         let veto = |r: String| Some(json!({"block": true, "reason": r}));
         let (plan, mode) = {
             let p = self.perm.lock().unwrap();
-            (p.plan, if self.sub_readonly == Some(true) { "readonly".to_string() } else { p.mode.clone() })
+            (
+                p.plan,
+                if self.sub_readonly == Some(true) {
+                    "readonly".to_string()
+                } else {
+                    p.mode.clone()
+                },
+            )
         };
         if plan && self.writes(name, &call["input"]) {
             return veto("plan mode — research only; /plan off to execute".into());
@@ -493,12 +698,20 @@ impl HostBus {
             let p = self.perm.lock().unwrap();
             (p.parsed_rules(), p.extra_dirs.clone(), p.ask.clone())
         };
-        dirs.push(crate::worktrees::worktree_root().to_string_lossy().into_owned());
+        dirs.push(
+            crate::worktrees::worktree_root()
+                .to_string_lossy()
+                .into_owned(),
+        );
         match decide(&mode, call, &self.cwd(), &rules, &dirs) {
             Decision::Allow => None,
             Decision::Deny(r) => veto(r),
             Decision::Ask(r) => {
-                let Some(ask) = ask else { return veto(format!("{r}; needs confirmation (rerun with --yes to allow)")) };
+                let Some(ask) = ask else {
+                    return veto(format!(
+                        "{r}; needs confirmation (rerun with --yes to allow)"
+                    ));
+                };
                 let mut note = json!({"message": take_chars(&format!("tango needs your permission to use {name}: {r}"), 2000), "type": "permission_prompt"});
                 self.emit("notification", &mut note);
                 if ask(call, &r) {
@@ -516,7 +729,10 @@ fn push_text(payload: &mut Value, text: Option<String>) {
     if !payload["result"]["content"].is_array() {
         payload["result"]["content"] = json!([]);
     }
-    payload["result"]["content"].as_array_mut().unwrap().push(json!({"type": "text", "text": t}));
+    payload["result"]["content"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type": "text", "text": t}));
 }
 
 impl EventSink for HostBus {
@@ -542,20 +758,29 @@ impl HostBus {
                 let call = payload["call"].clone();
                 let tool = call["name"].as_str().unwrap_or("").to_string();
                 if self.has("PreToolUse") {
-                    let r = self.run("PreToolUse", json!({"tool_name": tool, "tool_input": call["input"]}), Some(&tool));
+                    let r = self.run(
+                        "PreToolUse",
+                        json!({"tool_name": tool, "tool_input": call["input"]}),
+                        Some(&tool),
+                    );
                     self.later(&r);
                     if let Some(s) = &r.stop {
                         self.stop(s);
                     }
                     if let Some(b) = r.block.as_ref().or(r.stop.as_ref()) {
-                        return Some(json!({"block": true, "reason": format!("PreToolUse hook: {b}")}));
+                        return Some(
+                            json!({"block": true, "reason": format!("PreToolUse hook: {b}")}),
+                        );
                     }
                 }
                 if let Some(v) = self.gate(&call) {
                     return Some(v);
                 }
                 for script in &self.before_chain {
-                    run_legacy_hook(script, &json!({"phase": "before", "name": tool, "tool": tool, "input": call["input"]}));
+                    run_legacy_hook(
+                        script,
+                        &json!({"phase": "before", "name": tool, "tool": tool, "input": call["input"]}),
+                    );
                 }
                 if self.checkpoints && self.cp_armed && self.writes(&tool, &call["input"]) {
                     self.cp_armed = false;
@@ -584,7 +809,11 @@ impl HostBus {
             "before_prompt" => {
                 if self.has("SessionStart") && !self.session_started {
                     self.session_started = true;
-                    let r = self.run("SessionStart", json!({"source": if self.resumed { "resume" } else { "startup" }}), None);
+                    let r = self.run(
+                        "SessionStart",
+                        json!({"source": if self.resumed { "resume" } else { "startup" }}),
+                        None,
+                    );
                     Self::warn("SessionStart", &r.block);
                     self.later(&r);
                 } else {
@@ -600,8 +829,15 @@ impl HostBus {
                 None
             }
             "error" if self.has("StopFailure") => {
-                let msg = payload["error"].as_str().map(String::from).unwrap_or_else(|| payload["error"].to_string());
-                let r = self.run("StopFailure", json!({"error": take_chars(&msg, 20_000)}), None);
+                let msg = payload["error"]
+                    .as_str()
+                    .map(String::from)
+                    .unwrap_or_else(|| payload["error"].to_string());
+                let r = self.run(
+                    "StopFailure",
+                    json!({"error": take_chars(&msg, 20_000)}),
+                    None,
+                );
                 Self::warn("StopFailure", &r.block);
                 self.later(&r);
                 None
@@ -623,29 +859,47 @@ impl HostBus {
                 None
             }
             "cwd_changed" if self.has("CwdChanged") => {
-                let r = self.run("CwdChanged", json!({"old_cwd": payload["oldCwd"], "new_cwd": payload["newCwd"]}), None);
+                let r = self.run(
+                    "CwdChanged",
+                    json!({"old_cwd": payload["oldCwd"], "new_cwd": payload["newCwd"]}),
+                    None,
+                );
                 Self::warn("CwdChanged", &r.block);
                 self.later(&r);
                 None
             }
             "notification" if self.has("Notification") => {
                 let t = payload["type"].as_str().unwrap_or("").to_string();
-                let r = self.run("Notification", json!({"message": payload["message"], "notification_type": t}), Some(&t));
+                let r = self.run(
+                    "Notification",
+                    json!({"message": payload["message"], "notification_type": t}),
+                    Some(&t),
+                );
                 Self::warn("Notification", &r.block);
                 None
             }
             "subagent_start" | "task_created" => {
-                let ev = if name == "subagent_start" { "SubagentStart" } else { "TaskCreated" };
+                let ev = if name == "subagent_start" {
+                    "SubagentStart"
+                } else {
+                    "TaskCreated"
+                };
                 if !self.has(ev) {
                     return None;
                 }
                 let at = payload["agentType"].as_str().unwrap_or("").to_string();
                 let r = self.run(ev, json!({"agent_type": at, "description": take_chars(payload["description"].as_str().unwrap_or(""), 20_000)}), Some(&at));
                 self.later(&r);
-                r.block.or(r.stop).map(|b| json!({"block": true, "reason": b}))
+                r.block
+                    .or(r.stop)
+                    .map(|b| json!({"block": true, "reason": b}))
             }
             "subagent_stop" | "task_completed" => {
-                let ev = if name == "subagent_stop" { "SubagentStop" } else { "TaskCompleted" };
+                let ev = if name == "subagent_stop" {
+                    "SubagentStop"
+                } else {
+                    "TaskCompleted"
+                };
                 if !self.has(ev) {
                     return None;
                 }
@@ -689,7 +943,9 @@ impl HostBus {
 
     fn snapshot(&mut self, note: Option<&str>) {
         let sid = self.session_id();
-        if let Some(hash) = crate::git_snapshot::take_snapshot(&self.cwd(), &sid, 20_000, 512 * 1024 * 1024) {
+        if let Some(hash) =
+            crate::git_snapshot::take_snapshot(&self.cwd(), &sid, 20_000, 512 * 1024 * 1024)
+        {
             let mut st = self.store.lock().unwrap();
             let mut e = json!({"kind": "checkpoint", "ts": crate::session::iso_of(std::time::SystemTime::now()), "hash": hash});
             if let Some(n) = note {
@@ -703,7 +959,10 @@ impl HostBus {
 // ---------- sub-agents ----------
 
 fn call_gist(input: &Value) -> String {
-    let v = ["command", "path", "pattern", "query", "url"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+    let v = ["command", "path", "pattern", "query", "url"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .unwrap_or("");
     crate::jsstr::take16(&crate::jsstr::collapse_ws(v), 120)
 }
 
@@ -715,7 +974,15 @@ pub fn partial_report(messages: &[Value], cap: usize) -> String {
         for b in m["content"].as_array().unwrap_or(&vec![]) {
             match b["type"].as_str().unwrap_or("") {
                 "tool_call" => {
-                    names.insert(b["id"].as_str().unwrap_or("").into(), crate::jsstr::trim(&format!("{} {}", b["name"].as_str().unwrap_or(""), call_gist(&b["input"]))).to_string());
+                    names.insert(
+                        b["id"].as_str().unwrap_or("").into(),
+                        crate::jsstr::trim(&format!(
+                            "{} {}",
+                            b["name"].as_str().unwrap_or(""),
+                            call_gist(&b["input"])
+                        ))
+                        .to_string(),
+                    );
                 }
                 "text" if m["role"] == "assistant" => {
                     let t = crate::jsstr::trim(b["text"].as_str().unwrap_or(""));
@@ -724,10 +991,26 @@ pub fn partial_report(messages: &[Value], cap: usize) -> String {
                     }
                 }
                 "tool_result" => {
-                    let body: Vec<&str> = b["content"].as_array().map(|a| a.iter().map(|c| if c["type"] == "text" { c["text"].as_str().unwrap_or("") } else { "" }).collect()).unwrap_or_default();
+                    let body: Vec<&str> = b["content"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .map(|c| {
+                                    if c["type"] == "text" {
+                                        c["text"].as_str().unwrap_or("")
+                                    } else {
+                                        ""
+                                    }
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     let body = crate::jsstr::trim(&body.join("\n")).to_string();
                     if !body.is_empty() && body != "aborted" {
-                        let n = names.get(b["toolCallId"].as_str().unwrap_or("")).cloned().unwrap_or_else(|| "tool".into());
+                        let n = names
+                            .get(b["toolCallId"].as_str().unwrap_or(""))
+                            .cloned()
+                            .unwrap_or_else(|| "tool".into());
                         results.push(format!("[{n}]\n{body}"));
                     }
                 }
@@ -745,7 +1028,14 @@ pub fn partial_report(messages: &[Value], cap: usize) -> String {
             break;
         }
         let n = crate::jsstr::len16(r) as i64;
-        let piece = if n > room { format!("{}\n…(truncated)", crate::jsstr::take16(r, (room - 20) as usize)) } else { r.clone() };
+        let piece = if n > room {
+            format!(
+                "{}\n…(truncated)",
+                crate::jsstr::take16(r, (room - 20) as usize)
+            )
+        } else {
+            r.clone()
+        };
         room -= crate::jsstr::len16(&piece) as i64 + 2;
         parts.push(piece);
     }
@@ -780,30 +1070,89 @@ pub struct SubCtx {
 
 pub const MAX_BG_TASKS: usize = 4;
 
-fn run_sub(ctx: &Arc<SubCtx>, def: &crate::task::SubAgentDef, input: &Value, abort: Arc<AtomicBool>, id: &str, background: bool) -> (String, bool, String, Value) {
+fn run_sub(
+    ctx: &Arc<SubCtx>,
+    def: &crate::task::SubAgentDef,
+    input: &Value,
+    abort: Arc<AtomicBool>,
+    id: &str,
+    background: bool,
+) -> (String, bool, String, Value) {
     let (pcwd, pmodel, psuffix) = {
         let l = ctx.live.lock().unwrap();
         (l.cwd.clone(), l.model.clone(), l.system_suffix.clone())
     };
     let models = crate::config::load_models();
     let roles = crate::project_config::resolve_config(&pcwd).0["roles"].clone();
-    let wanted = def.model.clone().or_else(|| roles["subagent"].as_str().map(String::from));
-    let model = wanted.and_then(|w| models.iter().find(|m| m["id"].as_str() == Some(&w)).cloned()).unwrap_or(pmodel);
+    let wanted = def
+        .model
+        .clone()
+        .or_else(|| roles["subagent"].as_str().map(String::from));
+    let model = wanted
+        .and_then(|w| {
+            models
+                .iter()
+                .find(|m| m["id"].as_str() == Some(&w))
+                .cloned()
+        })
+        .unwrap_or(pmodel);
     let desc = input["description"].as_str().unwrap_or("").to_string();
     let label = crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80);
     let (pid, branch) = {
         let st = ctx.store.lock().unwrap();
-        (st.id.clone(), st.meta().and_then(|m| m["branch"].as_str().map(String::from)))
+        (
+            st.id.clone(),
+            st.meta()
+                .and_then(|m| m["branch"].as_str().map(String::from)),
+        )
     };
-    let sub_store = match SessionStore::create(&crate::paths::tango_dir().join("sessions"), &pcwd, Some(&label), None, branch.as_deref(), Some(&pid)) {
+    let sub_store = match SessionStore::create(
+        &crate::paths::tango_dir().join("sessions"),
+        &pcwd,
+        Some(&label),
+        None,
+        branch.as_deref(),
+        Some(&pid),
+    ) {
         Ok(s) => Arc::new(std::sync::Mutex::new(s)),
-        Err(e) => return (format!("sub-agent failed: {e}"), false, String::new(), Value::Null),
+        Err(e) => {
+            return (
+                format!("sub-agent failed: {e}"),
+                false,
+                String::new(),
+                Value::Null,
+            )
+        }
     };
     let sid = sub_store.lock().unwrap().id.clone();
-    let tools = Toolset { mcp: if def.readonly { Arc::new(std::sync::Mutex::new(vec![])) } else { ctx.mcp.clone() }, sub_agents: vec![], task: None, readonly: def.readonly };
+    let tools = Toolset {
+        mcp: if def.readonly {
+            Arc::new(std::sync::Mutex::new(vec![]))
+        } else {
+            ctx.mcp.clone()
+        },
+        sub_agents: vec![],
+        task: None,
+        readonly: def.readonly,
+    };
     let inbox: Shared<Inbox> = Default::default();
-    let live = Arc::new(std::sync::Mutex::new(crate::agent::Live { model: model.clone(), cwd: pcwd.clone(), effort: None, system_suffix: Some(sub_agent_prompt(def) + psuffix.as_deref().unwrap_or("")), compact_at: 0.75, total_cost_usd: 0.0 }));
-    let mut bus = HostBus::new(&ctx.cfg, ctx.perm.clone(), live.clone(), inbox.clone(), sub_store.clone(), ctx.project_dir.clone(), Some(def.readonly));
+    let live = Arc::new(std::sync::Mutex::new(crate::agent::Live {
+        model: model.clone(),
+        cwd: pcwd.clone(),
+        effort: None,
+        system_suffix: Some(sub_agent_prompt(def) + psuffix.as_deref().unwrap_or("")),
+        compact_at: 0.75,
+        total_cost_usd: 0.0,
+    }));
+    let mut bus = HostBus::new(
+        &ctx.cfg,
+        ctx.perm.clone(),
+        live.clone(),
+        inbox.clone(),
+        sub_store.clone(),
+        ctx.project_dir.clone(),
+        Some(def.readonly),
+    );
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
@@ -814,18 +1163,54 @@ fn run_sub(ctx: &Arc<SubCtx>, def: &crate::task::SubAgentDef, input: &Value, abo
             }
         }));
     }
-    let mut agent = Agent::new(sub_store.clone(), HttpModel, tools, bus, crate::agent::LiveContext, model, &pcwd);
+    let mut agent = Agent::new(
+        sub_store.clone(),
+        HttpModel,
+        tools,
+        bus,
+        crate::agent::LiveContext,
+        model,
+        &pcwd,
+    );
     agent.live = live;
     agent.inbox = inbox;
     agent.abort = abort;
-    let r = agent.prompt(input["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {});
+    let r = agent.prompt(
+        input["prompt"].as_str().unwrap_or(""),
+        vec![],
+        None,
+        &mut |_| {},
+    );
     let (text, ok) = match r {
         Ok(msg) => {
-            let text = crate::jsstr::trim(&msg["content"].as_array().map(|a| a.iter().map(|b| if b["type"] == "text" { b["text"].as_str().unwrap_or("") } else { "" }).collect::<String>()).unwrap_or_default()).to_string();
+            let text = crate::jsstr::trim(
+                &msg["content"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| {
+                                if b["type"] == "text" {
+                                    b["text"].as_str().unwrap_or("")
+                                } else {
+                                    ""
+                                }
+                            })
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default(),
+            )
+            .to_string();
             let ok = msg["stopReason"] != "aborted" && msg["stopReason"] != "error";
             if !ok && text.is_empty() {
                 let partial = partial_report(&sub_store.lock().unwrap().all_messages(), 8000);
-                (if partial.is_empty() { "aborted".to_string() } else { format!("interrupted before its report; work so far:\n\n{partial}") }, ok)
+                (
+                    if partial.is_empty() {
+                        "aborted".to_string()
+                    } else {
+                        format!("interrupted before its report; work so far:\n\n{partial}")
+                    },
+                    ok,
+                )
             } else {
                 (text, ok)
             }
@@ -841,40 +1226,55 @@ fn run_sub(ctx: &Arc<SubCtx>, def: &crate::task::SubAgentDef, input: &Value, abo
 /// The parent's `task` runner: foreground runs inline; `__background` starts a thread whose report
 /// is delivered to the parent's inbox.
 pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
-    Arc::new(move |def: &crate::task::SubAgentDef, input: &Value, _call: &str, abort: &Arc<AtomicBool>| {
-        use std::sync::atomic::Ordering::SeqCst;
-        if input["__background"] == json!(true) {
-            if ctx.running.load(SeqCst) >= MAX_BG_TASKS {
-                return json!({"error": format!("{MAX_BG_TASKS} background tasks already running; wait for one to report")});
+    Arc::new(
+        move |def: &crate::task::SubAgentDef,
+              input: &Value,
+              _call: &str,
+              abort: &Arc<AtomicBool>| {
+            use std::sync::atomic::Ordering::SeqCst;
+            if input["__background"] == json!(true) {
+                if ctx.running.load(SeqCst) >= MAX_BG_TASKS {
+                    return json!({"error": format!("{MAX_BG_TASKS} background tasks already running; wait for one to report")});
+                }
+                let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
+                ctx.running.fetch_add(1, SeqCst);
+                let (c, d, i, tid) = (ctx.clone(), def.clone(), input.clone(), id.clone());
+                std::thread::spawn(move || {
+                    let (text, ok, sid, done) =
+                        run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true);
+                    let note = format!(
+                        "（后台任务 {tid} · {}：{} {} · session {}）\n{text}",
+                        d.name,
+                        i["description"].as_str().unwrap_or(""),
+                        if ok { "完成" } else { "失败" },
+                        crate::session::short_id(&sid)
+                    );
+                    let busy = {
+                        let mut ib = c.inbox.lock().unwrap();
+                        if ib.is_busy() {
+                            ib.push_raw(&note);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !busy {
+                        let _ = c.store.lock().unwrap().append_message(
+                            json!({"role":"user","content":[{"type":"text","text":note}]}),
+                            None,
+                        );
+                    }
+                    (c.emit)("task_done", done);
+                    c.running.fetch_sub(1, SeqCst);
+                });
+                return json!({"id": id});
             }
             let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
-            ctx.running.fetch_add(1, SeqCst);
-            let (c, d, i, tid) = (ctx.clone(), def.clone(), input.clone(), id.clone());
-            std::thread::spawn(move || {
-                let (text, ok, sid, done) = run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true);
-                let note = format!("（后台任务 {tid} · {}：{} {} · session {}）\n{text}", d.name, i["description"].as_str().unwrap_or(""), if ok { "完成" } else { "失败" }, crate::session::short_id(&sid));
-                let busy = {
-                    let mut ib = c.inbox.lock().unwrap();
-                    if ib.is_busy() {
-                        ib.push_raw(&note);
-                        true
-                    } else {
-                        false
-                    }
-                };
-                if !busy {
-                    let _ = c.store.lock().unwrap().append_message(json!({"role":"user","content":[{"type":"text","text":note}]}), None);
-                }
-                (c.emit)("task_done", done);
-                c.running.fetch_sub(1, SeqCst);
-            });
-            return json!({"id": id});
-        }
-        let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
-        let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false);
-        (ctx.emit)("task_done", done);
-        json!({"text": text, "ok": ok, "sessionId": sid})
-    })
+            let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false);
+            (ctx.emit)("task_done", done);
+            json!({"text": text, "ok": ok, "sessionId": sid})
+        },
+    )
 }
 
 /// A bus both lanes can reach: the agent emits through it; the immediate lane (e.g. /cd) too.

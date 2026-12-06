@@ -23,7 +23,11 @@ impl SkillInfo {
 fn unquote(v: &str) -> String {
     let cs: Vec<char> = v.chars().collect();
     let line_break = |c: &char| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}');
-    if cs.len() >= 2 && (cs[0] == '"' || cs[0] == '\'') && cs[cs.len() - 1] == cs[0] && !cs.iter().any(line_break) {
+    if cs.len() >= 2
+        && (cs[0] == '"' || cs[0] == '\'')
+        && cs[cs.len() - 1] == cs[0]
+        && !cs.iter().any(line_break)
+    {
         return cs[1..cs.len() - 1].iter().collect();
     }
     v.to_string()
@@ -31,7 +35,9 @@ fn unquote(v: &str) -> String {
 
 /// The body of `/^---\r?\n([\s\S]*?)\r?\n---/`, if the source opens with frontmatter.
 pub fn frontmatter_body(src: &str) -> Option<&str> {
-    let rest = src.strip_prefix("---\r\n").or_else(|| src.strip_prefix("---\n"))?;
+    let rest = src
+        .strip_prefix("---\r\n")
+        .or_else(|| src.strip_prefix("---\n"))?;
     let start = src.len() - rest.len();
     for (off, _) in src[start..].char_indices() {
         let p = start + off;
@@ -45,7 +51,9 @@ pub fn frontmatter_body(src: &str) -> Option<&str> {
 /// Leading `---` frontmatter as ordered key/value pairs (later keys overwrite earlier ones).
 pub fn frontmatter(src: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
-    let Some(body) = frontmatter_body(src) else { return out };
+    let Some(body) = frontmatter_body(src) else {
+        return out;
+    };
     for line in body.split('\n') {
         let Some(i) = line.find(':') else { continue };
         if i == 0 {
@@ -66,11 +74,13 @@ fn fm_get<'a>(fm: &'a [(String, String)], k: &str) -> Option<&'a str> {
     fm.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str())
 }
 
-
 /// Roots in priority order: tango, project .tango, project .agents, home .agents.
 pub fn skill_roots(cwd: &str) -> Vec<PathBuf> {
     let td = crate::paths::tango_dir();
-    let home = td.parent().map(Path::to_path_buf).unwrap_or_else(|| td.clone());
+    let home = td
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| td.clone());
     vec![
         crate::paths::skills_dir(),
         Path::new(cwd).join(".tango").join("skills"),
@@ -81,14 +91,27 @@ pub fn skill_roots(cwd: &str) -> Vec<PathBuf> {
 
 pub fn discover_skills(cwd: &str, include_disabled: bool) -> Vec<SkillInfo> {
     let cfg = crate::config::load_config();
-    let disabled: Vec<String> = cfg["disabledSkills"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    let disabled: Vec<String> = cfg["disabledSkills"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut skills = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for root in skill_roots(cwd) {
         if !root.exists() {
             continue;
         }
-        let mut dirs: Vec<String> = std::fs::read_dir(&root).map(|rd| rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        let mut dirs: Vec<String> = std::fs::read_dir(&root)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
         dirs.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
         for dir in dirs {
             let file = root.join(&dir).join("SKILL.md");
@@ -97,19 +120,29 @@ pub fn discover_skills(cwd: &str, include_disabled: bool) -> Vec<SkillInfo> {
             }
             let src = std::fs::read_to_string(&file).unwrap_or_default();
             let fm = frontmatter(&src);
-            let name = fm_get(&fm, "name").filter(|s| !s.is_empty()).unwrap_or(&dir).to_string();
+            let name = fm_get(&fm, "name")
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&dir)
+                .to_string();
             if seen.contains(&name) || (!include_disabled && disabled.contains(&name)) {
                 continue;
             }
             seen.insert(name.clone());
-            skills.push(SkillInfo { name, description: fm_get(&fm, "description").unwrap_or("").to_string(), path: file.to_string_lossy().into_owned() });
+            skills.push(SkillInfo {
+                name,
+                description: fm_get(&fm, "description").unwrap_or("").to_string(),
+                path: file.to_string_lossy().into_owned(),
+            });
         }
     }
     skills
 }
 
 fn agents_file_in(dir: &Path) -> Option<PathBuf> {
-    ["AGENTS.override.md", "AGENTS.md"].iter().map(|n| dir.join(n)).find(|f| f.exists())
+    ["AGENTS.override.md", "AGENTS.md"]
+        .iter()
+        .map(|n| dir.join(n))
+        .find(|f| f.exists())
 }
 
 /// Global first, then from the filesystem root down to cwd (nearest last).
@@ -149,16 +182,33 @@ pub fn build_context(cwd: &str, date: Option<&str>) -> ContextInfo {
     let mut parts: Vec<String> = vec![BASE_PROMPT.to_string(), ASK_PROTOCOL.to_string()];
     let agents = load_agents_files(cwd);
     if !agents.is_empty() {
-        parts.push(format!("# Project instructions\n\n{}", agents.join("\n\n---\n\n")));
+        parts.push(format!(
+            "# Project instructions\n\n{}",
+            agents.join("\n\n---\n\n")
+        ));
     }
     let skills = discover_skills(cwd, false);
     if !skills.is_empty() {
-        let lines: Vec<String> = skills.iter().map(|s| format!("- {}: {} (at {}; read it before following it)", s.name, s.description, s.path)).collect();
+        let lines: Vec<String> = skills
+            .iter()
+            .map(|s| {
+                format!(
+                    "- {}: {} (at {}; read it before following it)",
+                    s.name, s.description, s.path
+                )
+            })
+            .collect();
         parts.push(format!("# Skills\n\nAvailable skills. When one matches the task, read its SKILL.md and follow it:\n\n{}", lines.join("\n")));
     }
     let today = date.map(String::from).unwrap_or_else(today_iso);
-    parts.push(format!("# Environment\n\ncwd: {cwd}\nplatform: {}\ndate: {today}", jsstr::node_platform()));
-    ContextInfo { system_prompt: parts.join("\n\n"), skills }
+    parts.push(format!(
+        "# Environment\n\ncwd: {cwd}\nplatform: {}\ndate: {today}",
+        jsstr::node_platform()
+    ));
+    ContextInfo {
+        system_prompt: parts.join("\n\n"),
+        skills,
+    }
 }
 
 pub fn today_iso() -> String {

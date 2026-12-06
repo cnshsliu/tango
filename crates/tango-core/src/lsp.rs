@@ -22,41 +22,72 @@ pub const SERVERS: &[ServerDef] = &[
         language: "typescript",
         exts: &[".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
         markers: &["tsconfig.json", "jsconfig.json", "package.json"],
-        commands: &[("node_modules/.bin/typescript-language-server", &["--stdio"]), ("typescript-language-server", &["--stdio"])],
-        install: &[("npm", "npm install -g typescript-language-server typescript")],
+        commands: &[
+            ("node_modules/.bin/typescript-language-server", &["--stdio"]),
+            ("typescript-language-server", &["--stdio"]),
+        ],
+        install: &[(
+            "npm",
+            "npm install -g typescript-language-server typescript",
+        )],
     },
     ServerDef {
         language: "python",
         exts: &[".py"],
-        markers: &["pyproject.toml", "setup.py", "setup.cfg", "requirements.txt"],
-        commands: &[(".venv/bin/pyright-langserver", &["--stdio"]), ("node_modules/.bin/pyright-langserver", &["--stdio"]), ("pyright-langserver", &["--stdio"])],
-        install: &[("npm", "npm install -g pyright"), ("pipx", "pipx install pyright"), ("brew", "brew install pyright")],
+        markers: &[
+            "pyproject.toml",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+        ],
+        commands: &[
+            (".venv/bin/pyright-langserver", &["--stdio"]),
+            ("node_modules/.bin/pyright-langserver", &["--stdio"]),
+            ("pyright-langserver", &["--stdio"]),
+        ],
+        install: &[
+            ("npm", "npm install -g pyright"),
+            ("pipx", "pipx install pyright"),
+            ("brew", "brew install pyright"),
+        ],
     },
     ServerDef {
         language: "rust",
         exts: &[".rs"],
         markers: &["Cargo.toml"],
         commands: &[("rust-analyzer", &[])],
-        install: &[("rustup", "rustup component add rust-analyzer"), ("brew", "brew install rust-analyzer")],
+        install: &[
+            ("rustup", "rustup component add rust-analyzer"),
+            ("brew", "brew install rust-analyzer"),
+        ],
     },
     ServerDef {
         language: "go",
         exts: &[".go"],
         markers: &["go.mod"],
         commands: &[("gopls", &[])],
-        install: &[("go", "go install golang.org/x/tools/gopls@latest"), ("brew", "brew install gopls")],
+        install: &[
+            ("go", "go install golang.org/x/tools/gopls@latest"),
+            ("brew", "brew install gopls"),
+        ],
     },
     ServerDef {
         language: "c",
         exts: &[".c", ".h", ".cc", ".cpp", ".hpp", ".m"],
         markers: &["compile_commands.json", "CMakeLists.txt", "Makefile"],
         commands: &[("clangd", &[])],
-        install: &[("brew", "brew install llvm"), ("apt-get", "sudo apt-get install -y clangd")],
+        install: &[
+            ("brew", "brew install llvm"),
+            ("apt-get", "sudo apt-get install -y clangd"),
+        ],
     },
 ];
 
 fn extname(file: &str) -> String {
-    std::path::Path::new(file).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
+    std::path::Path::new(file)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default()
 }
 
 pub fn server_for(file: &str) -> Option<&'static ServerDef> {
@@ -76,7 +107,10 @@ fn dirname(p: &str) -> String {
 pub fn find_root(file: &str, markers: &[&str], stop: Option<&str>) -> String {
     let mut dir = dirname(file);
     loop {
-        if markers.iter().any(|m| std::path::Path::new(&dir).join(m).exists()) {
+        if markers
+            .iter()
+            .any(|m| std::path::Path::new(&dir).join(m).exists())
+        {
             return dir;
         }
         let parent = dirname(&dir);
@@ -91,7 +125,10 @@ pub fn search_dirs() -> Vec<String> {
     let home = dirs_home();
     let mut extra = vec![
         format!("{home}/.cargo/bin"),
-        format!("{}/bin", std::env::var("GOPATH").unwrap_or_else(|_| format!("{home}/go"))),
+        format!(
+            "{}/bin",
+            std::env::var("GOPATH").unwrap_or_else(|_| format!("{home}/go"))
+        ),
         format!("{home}/.local/bin"),
         "/opt/homebrew/bin".to_string(),
         "/usr/local/bin".to_string(),
@@ -100,7 +137,13 @@ pub fn search_dirs() -> Vec<String> {
         extra.push(format!("{appdata}/npm"));
     }
     let sep = if cfg!(windows) { ';' } else { ':' };
-    let mut dirs: Vec<String> = std::env::var("PATH").unwrap_or_default().split(sep).map(|s| s.to_string()).chain(extra).filter(|s| !s.is_empty()).collect();
+    let mut dirs: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(sep)
+        .map(|s| s.to_string())
+        .chain(extra)
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut seen = std::collections::BTreeSet::new();
     dirs.retain(|d| seen.insert(d.clone()));
     dirs
@@ -111,7 +154,11 @@ fn dirs_home() -> String {
 }
 
 pub fn on_path(name: &str) -> Option<String> {
-    let suffixes: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    let suffixes: &[&str] = if cfg!(windows) {
+        &[".exe", ".cmd", ".bat", ""]
+    } else {
+        &[""]
+    };
     for p in search_dirs() {
         for suffix in suffixes {
             let full = std::path::Path::new(&p).join(format!("{name}{suffix}"));
@@ -124,7 +171,10 @@ pub fn on_path(name: &str) -> Option<String> {
 }
 
 pub fn install_command(def: &ServerDef) -> Option<&'static str> {
-    def.install.iter().find(|(needs, _)| on_path(needs).is_some()).map(|(_, cmd)| *cmd)
+    def.install
+        .iter()
+        .find(|(needs, _)| on_path(needs).is_some())
+        .map(|(_, cmd)| *cmd)
 }
 
 static RUNS: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
@@ -136,7 +186,14 @@ pub fn usable(path: &str) -> bool {
     if let Some(ok) = map.get(path) {
         return *ok;
     }
-    let ok = Command::new(path).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+    let ok = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
     map.insert(path.to_string(), ok);
     ok
 }
@@ -150,13 +207,38 @@ pub fn forget_probes() {
 /// npm-bin.ts: the shim on POSIX, `node <entry>` on Windows.
 pub fn npm_bin_command(root: &str, name: &str, extra: &[&str]) -> Option<(String, Vec<String>)> {
     if !cfg!(windows) {
-        let shim = std::path::Path::new(root).join("node_modules/.bin").join(name);
-        return if shim.exists() { Some((shim.to_string_lossy().into_owned(), extra.iter().map(|s| s.to_string()).collect())) } else { None };
+        let shim = std::path::Path::new(root)
+            .join("node_modules/.bin")
+            .join(name);
+        return if shim.exists() {
+            Some((
+                shim.to_string_lossy().into_owned(),
+                extra.iter().map(|s| s.to_string()).collect(),
+            ))
+        } else {
+            None
+        };
     }
-    let entry = bin_entry(&std::path::Path::new(root).join("node_modules").to_string_lossy(), name)
-        .or_else(|| std::env::var("APPDATA").ok().and_then(|a| bin_entry(&format!("{a}/npm/node_modules"), name)));
+    let entry = bin_entry(
+        &std::path::Path::new(root)
+            .join("node_modules")
+            .to_string_lossy(),
+        name,
+    )
+    .or_else(|| {
+        std::env::var("APPDATA")
+            .ok()
+            .and_then(|a| bin_entry(&format!("{a}/npm/node_modules"), name))
+    });
     // the native binary is not node: the entry script runs under the node on PATH
-    entry.map(|e| ("node".to_string(), std::iter::once(e).chain(extra.iter().map(|s| s.to_string())).collect()))
+    entry.map(|e| {
+        (
+            "node".to_string(),
+            std::iter::once(e)
+                .chain(extra.iter().map(|s| s.to_string()))
+                .collect(),
+        )
+    })
 }
 
 fn bin_entry(mods: &str, name: &str) -> Option<String> {
@@ -186,7 +268,11 @@ fn bin_entry(mods: &str, name: &str) -> Option<String> {
         let rel = match bin {
             Value::String(s) => {
                 let pn = pkg.get("name").and_then(Value::as_str).unwrap_or("");
-                if pn == name || pn.ends_with(&format!("/{name}")) { Some(s.clone()) } else { None }
+                if pn == name || pn.ends_with(&format!("/{name}")) {
+                    Some(s.clone())
+                } else {
+                    None
+                }
             }
             Value::Object(_) => bin.get(name).and_then(Value::as_str).map(|s| s.to_string()),
             _ => None,
@@ -258,7 +344,11 @@ fn frame(msg: &Value) -> Vec<u8> {
 }
 
 impl LspClient {
-    pub fn new(def: &'static ServerDef, root: &str, cmd: &(String, Vec<String>)) -> Result<Arc<LspClient>, String> {
+    pub fn new(
+        def: &'static ServerDef,
+        root: &str,
+        cmd: &(String, Vec<String>),
+    ) -> Result<Arc<LspClient>, String> {
         let mut child = Command::new(&cmd.0)
             .args(&cmd.1)
             .current_dir(root)
@@ -270,9 +360,24 @@ impl LspClient {
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
-        let state = Arc::new(Mutex::new(State { lang: def.language, pending: HashMap::new(), opened: HashMap::new(), published: HashMap::new(), exited: false, stderr: String::new(), seq: 0 }));
+        let state = Arc::new(Mutex::new(State {
+            lang: def.language,
+            pending: HashMap::new(),
+            opened: HashMap::new(),
+            published: HashMap::new(),
+            exited: false,
+            stderr: String::new(),
+            seq: 0,
+        }));
         let child = Arc::new(Mutex::new(child));
-        let client = Arc::new(LspClient { language: def.language, root: root.to_string(), started_at: Instant::now(), state: state.clone(), stdin: Mutex::new(stdin), child: child.clone() });
+        let client = Arc::new(LspClient {
+            language: def.language,
+            root: root.to_string(),
+            started_at: Instant::now(),
+            state: state.clone(),
+            stdin: Mutex::new(stdin),
+            child: child.clone(),
+        });
         // stderr tail (kept for error messages)
         {
             let st = state.clone();
@@ -298,7 +403,15 @@ impl LspClient {
                 };
                 let mut s = st.lock().unwrap();
                 s.exited = true;
-                let err = format!("{} language server exited ({}): {}", s.lang, status.code().map(|c| c.to_string()).unwrap_or_else(|| "null".into()), tail(&s.stderr, 500));
+                let err = format!(
+                    "{} language server exited ({}): {}",
+                    s.lang,
+                    status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "null".into()),
+                    tail(&s.stderr, 500)
+                );
                 for (_, tx) in s.pending.drain() {
                     let _ = tx.send(Err(err.clone()));
                 }
@@ -323,7 +436,10 @@ impl LspClient {
                             None => break,
                         };
                         let header = String::from_utf8_lossy(&buf[..sep]).into_owned();
-                        let len = regex::Regex::new(r"(?i)Content-Length:\s*(\d+)").unwrap().captures(&header).and_then(|c| c[1].parse::<usize>().ok());
+                        let len = regex::Regex::new(r"(?i)Content-Length:\s*(\d+)")
+                            .unwrap()
+                            .captures(&header)
+                            .and_then(|c| c[1].parse::<usize>().ok());
                         let len = match len {
                             Some(l) => l,
                             None => {
@@ -334,7 +450,8 @@ impl LspClient {
                         if buf.len() < sep + 4 + len {
                             break;
                         }
-                        let body = String::from_utf8_lossy(&buf[sep + 4..sep + 4 + len]).into_owned();
+                        let body =
+                            String::from_utf8_lossy(&buf[sep + 4..sep + 4 + len]).into_owned();
                         buf.drain(..sep + 4 + len);
                         let msg: Value = match serde_json::from_str(&body) {
                             Ok(v) => v,
@@ -350,7 +467,11 @@ impl LspClient {
                 }
                 let mut s = st.lock().unwrap();
                 s.exited = true;
-                let err = format!("{} language server exited (null): {}", s.lang, tail(&s.stderr, 500));
+                let err = format!(
+                    "{} language server exited (null): {}",
+                    s.lang,
+                    tail(&s.stderr, 500)
+                );
                 for (_, tx) in s.pending.drain() {
                     let _ = tx.send(Err(err.clone()));
                 }
@@ -374,7 +495,11 @@ impl LspClient {
         let (id, rx) = {
             let mut s = self.state.lock().unwrap();
             if s.exited {
-                return Err(format!("{} language server is not running: {}", self.language, tail(&s.stderr, 300)));
+                return Err(format!(
+                    "{} language server is not running: {}",
+                    self.language,
+                    tail(&s.stderr, 300)
+                ));
             }
             s.seq += 1;
             let id = s.seq;
@@ -387,7 +512,11 @@ impl LspClient {
             Ok(r) => r,
             Err(_) => {
                 self.state.lock().unwrap().pending.remove(&id);
-                Err(format!("{} language server: {method} timed out after {}s", self.language, timeout_ms / 1000))
+                Err(format!(
+                    "{} language server: {method} timed out after {}s",
+                    self.language,
+                    timeout_ms / 1000
+                ))
             }
         }
     }
@@ -438,7 +567,12 @@ impl LspClient {
         self.state.lock().unwrap().published.get(file).cloned()
     }
 
-    pub fn request(&self, method: &str, params: Value, timeout_ms: Option<u64>) -> Result<Value, String> {
+    pub fn request(
+        &self,
+        method: &str,
+        params: Value,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, String> {
         self.raw(method, params, timeout_ms.unwrap_or(30_000))
     }
 
@@ -467,7 +601,13 @@ impl LspClient {
 }
 
 fn tail(s: &str, n: usize) -> String {
-    s.chars().rev().take(n).collect::<String>().chars().rev().collect()
+    s.chars()
+        .rev()
+        .take(n)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect()
 }
 
 fn on_message(st: &Arc<Mutex<State>>, msg: &Value) -> Option<Value> {
@@ -475,7 +615,12 @@ fn on_message(st: &Arc<Mutex<State>>, msg: &Value) -> Option<Value> {
     let method = msg.get("method").and_then(Value::as_str);
     if id.is_some() && !id.unwrap().is_null() && method.is_some() {
         let result = if method == Some("workspace/configuration") {
-            Value::Array(msg["params"]["items"].as_array().map(|a| a.iter().map(|_| Value::Null).collect()).unwrap_or_default())
+            Value::Array(
+                msg["params"]["items"]
+                    .as_array()
+                    .map(|a| a.iter().map(|_| Value::Null).collect())
+                    .unwrap_or_default(),
+            )
         } else {
             Value::Null
         };
@@ -486,7 +631,10 @@ fn on_message(st: &Arc<Mutex<State>>, msg: &Value) -> Option<Value> {
             if uri.starts_with("file:") {
                 if let Some(file) = crate::lspfmt::file_url_to_path(uri) {
                     let diags = msg["params"]["diagnostics"].clone();
-                    st.lock().unwrap().published.insert(file, if diags.is_null() { json!([]) } else { diags });
+                    st.lock()
+                        .unwrap()
+                        .published
+                        .insert(file, if diags.is_null() { json!([]) } else { diags });
                 }
             }
         }
@@ -498,7 +646,14 @@ fn on_message(st: &Arc<Mutex<State>>, msg: &Value) -> Option<Value> {
     };
     let tx = st.lock().unwrap().pending.remove(&id)?;
     let res = if let Some(err) = msg.get("error") {
-        Err(format!("{} language server: {}", st.lock().unwrap().lang, err.get("message").and_then(Value::as_str).map(|s| s.to_string()).unwrap_or_else(|| err.to_string())))
+        Err(format!(
+            "{} language server: {}",
+            st.lock().unwrap().lang,
+            err.get("message")
+                .and_then(Value::as_str)
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| err.to_string())
+        ))
     } else {
         Ok(msg.get("result").cloned().unwrap_or(Value::Null))
     };
@@ -512,7 +667,9 @@ pub fn path_to_file_url(p: &str) -> String {
     let encoded: String = s
         .bytes()
         .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => (b as char).to_string(),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                (b as char).to_string()
+            }
             _ => format!("%{b:02X}"),
         })
         .collect();
@@ -526,8 +683,16 @@ pub fn client_for(file: &str, cwd: &str) -> Result<Arc<LspClient>, String> {
     let def = server_for(file).ok_or_else(|| {
         format!(
             "no language server for {} (supported: {})",
-            if extname(file).is_empty() { "this file type".to_string() } else { extname(file) },
-            SERVERS.iter().flat_map(|s| s.exts.iter().copied()).collect::<Vec<_>>().join(" ")
+            if extname(file).is_empty() {
+                "this file type".to_string()
+            } else {
+                extname(file)
+            },
+            SERVERS
+                .iter()
+                .flat_map(|s| s.exts.iter().copied())
+                .collect::<Vec<_>>()
+                .join(" ")
         )
     })?;
     let root = find_root(file, def.markers, None);
@@ -554,7 +719,11 @@ pub fn client_for(file: &str, cwd: &str) -> Result<Arc<LspClient>, String> {
                 Some(how) => format!("It can be installed with `{how}`: ask the user, then call lsp with op \"install\" and this path (they approve the command), or use grep meanwhile."),
                 None => format!("No installer for it was found here ({}); tell the user what to install, and use grep meanwhile.", def.install.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")),
             };
-            return Err(format!("no {} language server found (looked for {} under {root} and on PATH). {next}", def.language, names.join(", ")));
+            return Err(format!(
+                "no {} language server found (looked for {} under {root} and on PATH). {next}",
+                def.language,
+                names.join(", ")
+            ));
         }
     };
     let client = LspClient::new(def, &root, &cmd)?;
@@ -573,7 +742,17 @@ pub fn stop_all() {
 
 // ---------- the lsp tool execute path (src/core/tools/lsp.ts) ----------
 
-pub const OPS: &[&str] = &["install", "definition", "references", "hover", "symbols", "workspace_symbols", "implementation", "incoming_calls", "outgoing_calls"];
+pub const OPS: &[&str] = &[
+    "install",
+    "definition",
+    "references",
+    "hover",
+    "symbols",
+    "workspace_symbols",
+    "implementation",
+    "incoming_calls",
+    "outgoing_calls",
+];
 
 fn warm_retry<T, F: Fn() -> T, E: Fn(&T) -> bool>(client: &LspClient, ask: F, empty: E) -> T {
     let mut r = ask();
@@ -593,7 +772,14 @@ pub fn lsp_tool(cwd: &str, input: &Value) -> Value {
         return crate::tools::error(format!("op must be one of: {}", OPS.join(", ")));
     }
     let p = std::path::Path::new(s("path"));
-    let file = if p.is_absolute() { s("path").to_string() } else { std::path::Path::new(cwd).join(s("path")).to_string_lossy().into_owned() };
+    let file = if p.is_absolute() {
+        s("path").to_string()
+    } else {
+        std::path::Path::new(cwd)
+            .join(s("path"))
+            .to_string_lossy()
+            .into_owned()
+    };
     if op == "install" {
         return crate::tools::error("install is not available in this build".into());
     }
@@ -606,12 +792,20 @@ pub fn lsp_tool(cwd: &str, input: &Value) -> Value {
         Err(e) => return crate::tools::error(e),
     };
     if op == "symbols" {
-        let r = client.request("textDocument/documentSymbol", json!({"textDocument": {"uri": uri}}), None);
+        let r = client.request(
+            "textDocument/documentSymbol",
+            json!({"textDocument": {"uri": uri}}),
+            None,
+        );
         let lines = match r {
             Ok(v) => crate::lspfmt::format_symbols(&v, cwd, 0, false),
             Err(e) => return crate::tools::error(e),
         };
-        return crate::tools::text(if lines.is_empty() { "no symbols".into() } else { crate::tools::truncate(&lines.join("\n"), crate::tools::MAX_OUTPUT) });
+        return crate::tools::text(if lines.is_empty() {
+            "no symbols".into()
+        } else {
+            crate::tools::truncate(&lines.join("\n"), crate::tools::MAX_OUTPUT)
+        });
     }
     if op == "workspace_symbols" {
         let q = s("query");
@@ -623,7 +817,19 @@ pub fn lsp_tool(cwd: &str, input: &Value) -> Value {
             Err(_) => vec![],
         };
         let lines = warm_retry(&client, ask, |r: &Vec<String>| r.is_empty());
-        return crate::tools::text(if lines.is_empty() { format!("no symbol matches \"{q}\"") } else { crate::tools::truncate(&lines.iter().take(100).cloned().collect::<Vec<_>>().join("\n"), crate::tools::MAX_OUTPUT) });
+        return crate::tools::text(if lines.is_empty() {
+            format!("no symbol matches \"{q}\"")
+        } else {
+            crate::tools::truncate(
+                &lines
+                    .iter()
+                    .take(100)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                crate::tools::MAX_OUTPUT,
+            )
+        });
     }
     let line = input.get("line").and_then(Value::as_u64).unwrap_or(0);
     if line < 1 {
@@ -636,30 +842,61 @@ pub fn lsp_tool(cwd: &str, input: &Value) -> Value {
     let lines: Vec<&str> = src.split('\n').collect();
     let line_text = match lines.get((line - 1) as usize) {
         Some(l) => *l,
-        None => return crate::tools::error(format!("line {line} is past the end of {} ({} lines)", s("path"), lines.len())),
+        None => {
+            return crate::tools::error(format!(
+                "line {line} is past the end of {} ({} lines)",
+                s("path"),
+                lines.len()
+            ))
+        }
     };
-    let character = match crate::lspfmt::position_on(line_text, input.get("symbol").and_then(Value::as_str), input.get("column").and_then(Value::as_u64)) {
+    let character = match crate::lspfmt::position_on(
+        line_text,
+        input.get("symbol").and_then(Value::as_str),
+        input.get("column").and_then(Value::as_u64),
+    ) {
         Some(c) => c,
-        None => return crate::tools::error(format!("\"{}\" is not on line {line}: {}", s("symbol"), line_text.trim().chars().take(120).collect::<String>())),
+        None => {
+            return crate::tools::error(format!(
+                "\"{}\" is not on line {line}: {}",
+                s("symbol"),
+                line_text.trim().chars().take(120).collect::<String>()
+            ))
+        }
     };
     let pos = json!({"textDocument": {"uri": uri}, "position": {"line": line - 1, "character": character}});
     let ask = || answer(&client, op, &pos, cwd);
-    let pred = |r: &Value| !r["isError"].as_bool().unwrap_or(false) && crate::lspfmt::not_ready(op, r["content"][0]["text"].as_str().unwrap_or(""));
+    let pred = |r: &Value| {
+        !r["isError"].as_bool().unwrap_or(false)
+            && crate::lspfmt::not_ready(op, r["content"][0]["text"].as_str().unwrap_or(""))
+    };
     warm_retry(&client, ask, pred)
 }
 
 fn answer(client: &LspClient, op: &str, pos: &Value, cwd: &str) -> Value {
-    let none = |what: &str| crate::tools::text(format!("no {what} found (the server may still be indexing; retry, or fall back to grep)"));
+    let none = |what: &str| {
+        crate::tools::text(format!(
+            "no {what} found (the server may still be indexing; retry, or fall back to grep)"
+        ))
+    };
     match op {
         "hover" => match client.request("textDocument/hover", pos.clone(), None) {
             Ok(v) => {
                 let h = crate::lspfmt::format_hover(&v);
-                if h.is_empty() { none("hover info") } else { crate::tools::text(crate::tools::truncate(&h, crate::tools::MAX_OUTPUT)) }
+                if h.is_empty() {
+                    none("hover info")
+                } else {
+                    crate::tools::text(crate::tools::truncate(&h, crate::tools::MAX_OUTPUT))
+                }
             }
             Err(e) => crate::tools::error(e),
         },
         "definition" | "implementation" | "references" => {
-            let method = if op == "references" { "textDocument/references".to_string() } else { format!("textDocument/{op}") };
+            let method = if op == "references" {
+                "textDocument/references".to_string()
+            } else {
+                format!("textDocument/{op}")
+            };
             let params = if op == "references" {
                 let mut p = pos.as_object().unwrap().clone();
                 p.insert("context".into(), json!({"includeDeclaration": true}));
@@ -670,13 +907,18 @@ fn answer(client: &LspClient, op: &str, pos: &Value, cwd: &str) -> Value {
             match client.request(&method, params, None) {
                 Ok(v) => {
                     let lines = crate::lspfmt::format_locations(&v, cwd, 100);
-                    if lines.is_empty() { none(op) } else { crate::tools::text(lines.join("\n")) }
+                    if lines.is_empty() {
+                        none(op)
+                    } else {
+                        crate::tools::text(lines.join("\n"))
+                    }
                 }
                 Err(e) => crate::tools::error(e),
             }
         }
         _ => {
-            let items = match client.request("textDocument/prepareCallHierarchy", pos.clone(), None) {
+            let items = match client.request("textDocument/prepareCallHierarchy", pos.clone(), None)
+            {
                 Ok(v) => v,
                 Err(e) => return crate::tools::error(e),
             };
@@ -684,7 +926,11 @@ fn answer(client: &LspClient, op: &str, pos: &Value, cwd: &str) -> Value {
             if arr.is_empty() {
                 return none("call hierarchy item");
             }
-            let method = if op == "incoming_calls" { "callHierarchy/incomingCalls" } else { "callHierarchy/outgoingCalls" };
+            let method = if op == "incoming_calls" {
+                "callHierarchy/incomingCalls"
+            } else {
+                "callHierarchy/outgoingCalls"
+            };
             let calls = match client.request(method, json!({"item": arr[0]}), None) {
                 Ok(v) => v.as_array().cloned().unwrap_or_default(),
                 Err(e) => return crate::tools::error(e),
@@ -694,20 +940,35 @@ fn answer(client: &LspClient, op: &str, pos: &Value, cwd: &str) -> Value {
                 if op == "incoming_calls" {
                     let from = &c["from"];
                     let ranges = from["fromRanges"].as_array().cloned().unwrap_or_default();
-                    let sites: Vec<Value> = if ranges.is_empty() { vec![from["selectionRange"].clone()] } else { ranges };
-                    let locs = sites.iter().map(|r| json!({"uri": from["uri"], "range": r})).collect::<Vec<_>>();
+                    let sites: Vec<Value> = if ranges.is_empty() {
+                        vec![from["selectionRange"].clone()]
+                    } else {
+                        ranges
+                    };
+                    let locs = sites
+                        .iter()
+                        .map(|r| json!({"uri": from["uri"], "range": r}))
+                        .collect::<Vec<_>>();
                     for loc in crate::lspfmt::format_locations(&Value::Array(locs), cwd, 100) {
                         lines.push(format!("{}  {loc}", from["name"].as_str().unwrap_or("")));
                     }
                 } else {
                     let to = &c["to"];
-                    let locs = crate::lspfmt::format_locations(&json!({"uri": to["uri"], "range": to["selectionRange"]}), cwd, 100);
+                    let locs = crate::lspfmt::format_locations(
+                        &json!({"uri": to["uri"], "range": to["selectionRange"]}),
+                        cwd,
+                        100,
+                    );
                     if let Some(loc) = locs.first() {
                         lines.push(format!("{}  {loc}", to["name"].as_str().unwrap_or("")));
                     }
                 }
             }
-            if lines.is_empty() { none(&op.replace('_', " ")) } else { crate::tools::text(lines.join("\n")) }
+            if lines.is_empty() {
+                none(&op.replace('_', " "))
+            } else {
+                crate::tools::text(lines.join("\n"))
+            }
         }
     }
 }
@@ -719,10 +980,23 @@ mod tests {
     fn npm_shim_only_when_present() {
         let dir = std::env::temp_dir().join(format!("tango-lsp-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        assert!(npm_bin_command(&dir.to_string_lossy(), "typescript-language-server", &["--stdio"]).is_none());
+        assert!(npm_bin_command(
+            &dir.to_string_lossy(),
+            "typescript-language-server",
+            &["--stdio"]
+        )
+        .is_none());
         std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
-        std::fs::write(dir.join("node_modules/.bin/typescript-language-server"), "#!/bin/sh\nexit 0\n").unwrap();
-        let got = npm_bin_command(&dir.to_string_lossy(), "typescript-language-server", &["--stdio"]);
+        std::fs::write(
+            dir.join("node_modules/.bin/typescript-language-server"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .unwrap();
+        let got = npm_bin_command(
+            &dir.to_string_lossy(),
+            "typescript-language-server",
+            &["--stdio"],
+        );
         assert!(got.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -733,7 +1007,10 @@ mod tests {
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         let f = dir.join("sub/a.ts");
         std::fs::write(&f, "x").unwrap();
-        assert_eq!(find_root(&f.to_string_lossy(), &["package.json"], None), dir.to_string_lossy());
+        assert_eq!(
+            find_root(&f.to_string_lossy(), &["package.json"], None),
+            dir.to_string_lossy()
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

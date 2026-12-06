@@ -50,10 +50,17 @@ pub fn parse_etime(s: &str) -> Option<f64> {
 /// The command line of pid as the OS reports it; empty when there is no such process.
 pub fn process_command_line(pid: u32) -> Vec<String> {
     #[cfg(unix)]
-    let out = Command::new("ps").args(["-o", "command=", "-p", &pid.to_string()]).output();
+    let out = Command::new("ps")
+        .args(["-o", "command=", "-p", &pid.to_string()])
+        .output();
     #[cfg(not(unix))]
     let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine")])
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!("(Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\").CommandLine"),
+        ])
         .output();
     match out {
         Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
@@ -66,7 +73,10 @@ pub fn process_command_line(pid: u32) -> Vec<String> {
 }
 
 fn now_ms() -> f64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as f64)
+        .unwrap_or(0.0)
 }
 
 /// Estimated start (ms epoch) per pid, from `ps -o pid=,etime=`; one bad entry falls back to
@@ -80,8 +90,17 @@ pub fn process_starts(pids: &[u32]) -> BTreeMap<u32, f64> {
     #[cfg(unix)]
     {
         fn ask(list: &[u32], out: &mut BTreeMap<u32, f64>) {
-            let ids = list.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(",");
-            let Ok(r) = Command::new("ps").args(["-o", "pid=,etime=", "-p", &ids]).output() else { return };
+            let ids = list
+                .iter()
+                .map(|p| p.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            let Ok(r) = Command::new("ps")
+                .args(["-o", "pid=,etime=", "-p", &ids])
+                .output()
+            else {
+                return;
+            };
             if !r.status.success() && list.len() > 1 {
                 return;
             }
@@ -90,20 +109,31 @@ pub fn process_starts(pids: &[u32]) -> BTreeMap<u32, f64> {
             for line in String::from_utf8_lossy(&r.stdout).split('\n') {
                 if let Some(m) = re.captures(line) {
                     if let Some(sec) = parse_etime(m.get(2).unwrap().as_str()) {
-                        out.insert(m.get(1).unwrap().as_str().parse().unwrap(), now - sec * 1000.0);
+                        out.insert(
+                            m.get(1).unwrap().as_str().parse().unwrap(),
+                            now - sec * 1000.0,
+                        );
                     }
                 }
             }
         };
         ask(&want, &mut out);
-        let missing: Vec<u32> = want.iter().copied().filter(|p| !out.contains_key(p)).collect();
+        let missing: Vec<u32> = want
+            .iter()
+            .copied()
+            .filter(|p| !out.contains_key(p))
+            .collect();
         for p in missing {
             ask(&[p], &mut out);
         }
     }
     #[cfg(not(unix))]
     {
-        let filter = want.iter().map(|p| format!("ProcessId={p}")).collect::<Vec<_>>().join(" or ");
+        let filter = want
+            .iter()
+            .map(|p| format!("ProcessId={p}"))
+            .collect::<Vec<_>>()
+            .join(" or ");
         if let Ok(r) = Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-Command", &format!("Get-CimInstance Win32_Process -Filter \"{filter}\" | ForEach-Object {{ \"$($_.ProcessId) $($_.CreationDate.ToUniversalTime().ToString('o'))\" }}")])
             .output()
@@ -128,7 +158,9 @@ fn chrono_like_parse(s: &str) -> Result<f64, ()> {
     if b.len() < 19 {
         return Err(());
     }
-    let num = |r: std::ops::Range<usize>| -> Result<f64, ()> { s.get(r).and_then(|x| x.parse().ok()).ok_or(()) };
+    let num = |r: std::ops::Range<usize>| -> Result<f64, ()> {
+        s.get(r).and_then(|x| x.parse().ok()).ok_or(())
+    };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
     let days = days_from_civil(y as i64, mo as i64, d as i64);
@@ -171,7 +203,11 @@ pub fn parse_iso_ms(s: &str) -> Option<f64> {
     let num = |r: std::ops::Range<usize>| -> Option<f64> { s.get(r)?.parse().ok() };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    let frac = if b.len() > 20 && b[19] == b'.' { s.get(20..23)?.parse::<f64>().ok()? } else { 0.0 };
+    let frac = if b.len() > 20 && b[19] == b'.' {
+        s.get(20..23)?.parse::<f64>().ok()?
+    } else {
+        0.0
+    };
     let days = days_from_civil(y as i64, mo as i64, d as i64);
     Some(((days * 86400 + h as i64 * 3600 + mi as i64 * 60 + sec as i64) as f64) * 1000.0 + frac)
 }
@@ -198,7 +234,10 @@ mod tests {
     fn etime_shapes() {
         assert_eq!(parse_etime("05"), Some(5.0));
         assert_eq!(parse_etime("1:03"), Some(63.0));
-        assert_eq!(parse_etime("21-04:51:59"), Some(21.0 * 86400.0 + 4.0 * 3600.0 + 51.0 * 60.0 + 59.0));
+        assert_eq!(
+            parse_etime("21-04:51:59"),
+            Some(21.0 * 86400.0 + 4.0 * 3600.0 + 51.0 * 60.0 + 59.0)
+        );
         assert_eq!(parse_etime("0:00.13"), Some(0.13));
         assert_eq!(parse_etime("nonsense"), None);
     }
@@ -212,18 +251,30 @@ mod tests {
         let me = std::process::id();
         assert!(pid_alive(me));
         assert!(!pid_alive(0));
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
         let at = format_iso(now as f64);
         assert!(still_holds(me, Some(&at)));
         // a record written before this process started cannot be ours
-        assert!(!is_same_process(me, Some("1970-01-01T00:00:00Z"), process_starts(&[me]).get(&me).copied()));
+        assert!(!is_same_process(
+            me,
+            Some("1970-01-01T00:00:00Z"),
+            process_starts(&[me]).get(&me).copied()
+        ));
     }
     fn format_iso(ms: f64) -> String {
         let secs = (ms / 1000.0) as i64;
         let days = secs.div_euclid(86400);
         let rem = secs.rem_euclid(86400);
         let (y, m, d) = civil_from_days(days);
-        format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, (rem % 3600) / 60, rem % 60)
+        format!(
+            "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+            rem / 3600,
+            (rem % 3600) / 60,
+            rem % 60
+        )
     }
     fn civil_from_days(z: i64) -> (i64, i64, i64) {
         let z = z + 719468;

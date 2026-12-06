@@ -13,14 +13,30 @@ fn now_iso() -> String {
 }
 
 pub fn read_all() -> Vec<Value> {
-    std::fs::read_to_string(registry_file()).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default()
+    std::fs::read_to_string(registry_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default()
 }
 
 fn write_all(tasks: &[Value]) -> Result<(), String> {
     std::fs::create_dir_all(crate::paths::tango_dir()).map_err(|e| e.to_string())?;
-    let nonce: u64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0);
-    let tmp = PathBuf::from(format!("{}.{}.{:x}.tmp", registry_file().to_string_lossy(), std::process::id(), nonce));
-    std::fs::write(&tmp, crate::worktrees::pretty(&Value::Array(tasks.to_vec()))).map_err(|e| e.to_string())?;
+    let nonce: u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let tmp = PathBuf::from(format!(
+        "{}.{}.{:x}.tmp",
+        registry_file().to_string_lossy(),
+        std::process::id(),
+        nonce
+    ));
+    std::fs::write(
+        &tmp,
+        crate::worktrees::pretty(&Value::Array(tasks.to_vec())),
+    )
+    .map_err(|e| e.to_string())?;
     crate::fs_retry::rename_retry(&tmp, &registry_file()).map_err(|e| e.to_string())
 }
 
@@ -33,7 +49,9 @@ pub fn find_task(id_or_name: &str) -> Option<Value> {
 
 pub fn update_task(id: &str, patch: &Value) -> Result<(), String> {
     let mut tasks = read_all();
-    let Some(t) = tasks.iter_mut().find(|x| x["id"] == id) else { return Ok(()) };
+    let Some(t) = tasks.iter_mut().find(|x| x["id"] == id) else {
+        return Ok(());
+    };
     if let (Some(o), Some(p)) = (t.as_object_mut(), patch.as_object()) {
         for (k, v) in p {
             o.insert(k.clone(), v.clone());
@@ -43,7 +61,11 @@ pub fn update_task(id: &str, patch: &Value) -> Result<(), String> {
 }
 
 fn pid_of(t: &Value) -> u32 {
-    t["pid"].as_f64().filter(|p| *p > 1.0 && p.fract() == 0.0).map(|p| p as u32).unwrap_or(0)
+    t["pid"]
+        .as_f64()
+        .filter(|p| *p > 1.0 && p.fract() == 0.0)
+        .map(|p| p as u32)
+        .unwrap_or(0)
 }
 
 fn alive(t: &Value) -> bool {
@@ -53,22 +75,32 @@ fn alive(t: &Value) -> bool {
 
 /// The live process still looks like our child: a `serve` command line naming the worktree.
 fn is_our_child(t: &Value) -> bool {
-    if !t["command"].as_str().map(|c| !c.is_empty()).unwrap_or(false) {
+    if !t["command"]
+        .as_str()
+        .map(|c| !c.is_empty())
+        .unwrap_or(false)
+    {
         return false;
     }
     let wt = t["worktree"].as_str().unwrap_or("");
-    crate::liveness::process_command_line(pid_of(t)).iter().any(|c| c.contains("serve") && c.contains(wt))
+    crate::liveness::process_command_line(pid_of(t))
+        .iter()
+        .any(|c| c.contains("serve") && c.contains(wt))
 }
 
 /// The child's log: its session id (hello frame) and whether result #1 was ok.
 pub fn parse_log(log_file: &str) -> (Option<String>, Option<bool>) {
-    let Ok(src) = std::fs::read_to_string(log_file) else { return (None, None) };
+    let Ok(src) = std::fs::read_to_string(log_file) else {
+        return (None, None);
+    };
     let (mut sid, mut ok) = (None, None);
     for line in src.split('\n') {
         if crate::jsstr::trim(line).is_empty() {
             continue;
         }
-        let Ok(f) = serde_json::from_str::<Value>(line) else { continue };
+        let Ok(f) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
         if f["type"] == "hello" {
             if let Some(s) = f["sessionId"].as_str().filter(|s| !s.is_empty()) {
                 sid = Some(s.to_string());
@@ -91,7 +123,10 @@ pub fn reconcile_tasks() -> Result<Vec<Value>, String> {
         }
         let (sid, ok) = parse_log(t["logFile"].as_str().unwrap_or(""));
         let o = t.as_object_mut().unwrap();
-        o.insert("status".into(), json!(if ok == Some(true) { "done" } else { "failed" }));
+        o.insert(
+            "status".into(),
+            json!(if ok == Some(true) { "done" } else { "failed" }),
+        );
         if let Some(s) = sid {
             o.insert("sessionId".into(), json!(s));
         }
@@ -112,8 +147,13 @@ pub struct ServeLauncher {
 
 impl Default for ServeLauncher {
     fn default() -> Self {
-        let exe = std::env::current_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| "tango".into());
-        ServeLauncher { program: exe, prefix: vec![] }
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "tango".into());
+        ServeLauncher {
+            program: exe,
+            prefix: vec![],
+        }
     }
 }
 
@@ -143,8 +183,15 @@ fn base36(mut n: u128) -> String {
 /// Create a worktree, spawn a one-shot serve in it (stdout+stderr → log), send the prompt, close stdin.
 pub fn start_bg_task(args: &StartArgs, launcher: &ServeLauncher) -> Result<Value, String> {
     use std::io::Write;
-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
-    let rnd = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0) as u128 ^ (std::process::id() as u128 * 7919);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let rnd = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0) as u128
+        ^ (std::process::id() as u128 * 7919);
     let tail = base36(rnd % (36 * 36 * 36) + 36 * 36 * 36);
     let seq = format!("{}{}", base36(ms), &tail[tail.len() - 3..]);
     let wt_name = format!("bg-{seq}");
@@ -156,12 +203,17 @@ pub fn start_bg_task(args: &StartArgs, launcher: &ServeLauncher) -> Result<Value
     let log = std::fs::File::create(&log_file).map_err(|e| e.to_string())?;
     let log2 = log.try_clone().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(&launcher.program);
-    cmd.args(&launcher.prefix).args(["serve", "-m", &model, "--cwd", &wt_path]).current_dir(args.main_cwd);
+    cmd.args(&launcher.prefix)
+        .args(["serve", "-m", &model, "--cwd", &wt_path])
+        .current_dir(args.main_cwd);
     // never leak the parent's session identity; the child runs alone in its worktree in auto mode
     for k in ["TANGO_RESUME", "TANGO_MODE", "TANGO_MODEL"] {
         cmd.env_remove(k);
     }
-    cmd.env("TANGO_MODE", "auto").stdin(std::process::Stdio::piped()).stdout(log).stderr(log2);
+    cmd.env("TANGO_MODE", "auto")
+        .stdin(std::process::Stdio::piped())
+        .stdout(log)
+        .stderr(log2);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -173,7 +225,11 @@ pub fn start_bg_task(args: &StartArgs, launcher: &ServeLauncher) -> Result<Value
         Ok(mut child) => {
             let pid = child.id() as i64;
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = writeln!(stdin, "{}", json!({ "id": 1, "cmd": "prompt", "text": args.prompt }));
+                let _ = writeln!(
+                    stdin,
+                    "{}",
+                    json!({ "id": 1, "cmd": "prompt", "text": args.prompt })
+                );
             } // dropped: EOF, the child finishes the prompt then exits
             std::thread::spawn(move || {
                 let _ = child.wait();

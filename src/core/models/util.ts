@@ -1,6 +1,7 @@
 import type { CompletionRequest, ModelSpec, RetryInfo, StreamEvent } from '../types.js';
 import { readFileSync } from 'node:fs';
 import { envFilePath, envValue } from '../env-file.js';
+import { gatewayByKeyEnv, keyHelp } from '../gateway-defs.js';
 
 /** What tango calls itself over HTTP. Gateways capacity-split by user agent
  * (Zhipu's anthropic endpoint 529s generic `node`/`python-requests` agents on
@@ -32,7 +33,12 @@ export function resolveApiKey(spec: ModelSpec): string {
   const env = keyEnvName(spec);
   if (env) {
     const v = envValue(env);
-    if (!v) throw new Error(`${spec.id}: environment variable ${env} is not set (export it, or add a ${env}=… line to ${envFilePath()})`);
+    // a source tango ships with says where its key comes from
+    if (!v) {
+      const known = gatewayByKeyEnv(env);
+      const help = known ? ` — ${keyHelp(env)}` : ` (export it, or add a ${env}=… line to ${envFilePath()})`;
+      throw new Error(`${spec.id}: environment variable ${env} is not set${help}`);
+    }
     return v;
   }
   if (spec.apiKey) return spec.apiKey;

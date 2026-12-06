@@ -16,8 +16,11 @@ pub fn session_holds_content(kind: &str) -> bool {
 
 /// A session id as people type it: a uuid's last '-' part (12 hex); other ids stay whole.
 pub fn short_id(id: &str) -> String {
-    let re = regex::Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-([0-9a-f]{12})$").unwrap();
-    re.captures(id).map(|m| m.get(1).unwrap().as_str().to_string()).unwrap_or_else(|| id.to_string())
+    let re = regex::Regex::new(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-([0-9a-f]{12})$")
+        .unwrap();
+    re.captures(id)
+        .map(|m| m.get(1).unwrap().as_str().to_string())
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn iso_now() -> String {
@@ -25,11 +28,20 @@ fn iso_now() -> String {
 }
 
 pub fn iso_of(t: SystemTime) -> String {
-    let ms = t.duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    let ms = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
     let secs = (ms / 1000) as i64;
     let (y, mo, d) = civil_from_days(secs.div_euclid(86400));
     let rem = secs.rem_euclid(86400);
-    format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, (rem % 3600) / 60, rem % 60, ms % 1000)
+    format!(
+        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        ms % 1000
+    )
 }
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
@@ -86,10 +98,22 @@ impl SessionStore {
         self
     }
 
-    pub fn create(dir: &Path, cwd: &str, name: Option<&str>, id: Option<&str>, branch: Option<&str>, parent: Option<&str>) -> std::io::Result<Self> {
+    pub fn create(
+        dir: &Path,
+        cwd: &str,
+        name: Option<&str>,
+        id: Option<&str>,
+        branch: Option<&str>,
+        parent: Option<&str>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let id = id.map(String::from).unwrap_or_else(uuid_v4);
-        let mut store = SessionStore { dir: dir.to_path_buf(), id: id.clone(), entries: Vec::new(), clock: SystemTime::now };
+        let mut store = SessionStore {
+            dir: dir.to_path_buf(),
+            id: id.clone(),
+            entries: Vec::new(),
+            clock: SystemTime::now,
+        };
         let mut meta = json!({ "kind": "meta", "id": id, "createdAt": store.now(), "cwd": cwd });
         if let Some(n) = name {
             meta["name"] = json!(n);
@@ -107,7 +131,10 @@ impl SessionStore {
     pub fn open(dir: &Path, id: &str) -> std::io::Result<Self> {
         let file = dir.join(format!("{id}.jsonl"));
         if !file.exists() {
-            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("session not found: {}", file.display())));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("session not found: {}", file.display()),
+            ));
         }
         let raw = std::fs::read_to_string(&file)?;
         let mut entries = Vec::new();
@@ -119,7 +146,12 @@ impl SessionStore {
                 entries.push(v); // tolerate a torn last line
             }
         }
-        Ok(SessionStore { dir: dir.to_path_buf(), id: id.to_string(), entries, clock: SystemTime::now })
+        Ok(SessionStore {
+            dir: dir.to_path_buf(),
+            id: id.to_string(),
+            entries,
+            clock: SystemTime::now,
+        })
     }
 
     pub fn append(&mut self, entry: Value) -> std::io::Result<()> {
@@ -133,7 +165,10 @@ impl SessionStore {
             }
         }
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().append(true).create(true).open(&file)?;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&file)?;
         writeln!(f, "{}", serde_json::to_string(&entry).unwrap())?;
         Ok(())
     }
@@ -147,11 +182,17 @@ impl SessionStore {
     }
 
     pub fn meta(&self) -> Option<Value> {
-        self.entries.iter().rev().find(|e| e["kind"] == "meta").cloned()
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "meta")
+            .cloned()
     }
 
     pub fn holds_content(&self) -> bool {
-        self.entries.iter().any(|e| session_holds_content(e["kind"].as_str().unwrap_or("")))
+        self.entries
+            .iter()
+            .any(|e| session_holds_content(e["kind"].as_str().unwrap_or("")))
     }
 
     pub fn remove(&self) -> std::io::Result<bool> {
@@ -185,7 +226,14 @@ impl SessionStore {
         self.append(json!({ "kind": "rewind", "ts": self.now(), "to": entry_index }))
     }
 
-    pub fn add_handoff(&mut self, from: &str, summary: &str, via: &str, wake: Option<bool>, depth: Option<u32>) -> std::io::Result<()> {
+    pub fn add_handoff(
+        &mut self,
+        from: &str,
+        summary: &str,
+        via: &str,
+        wake: Option<bool>,
+        depth: Option<u32>,
+    ) -> std::io::Result<()> {
         let mut e = json!({ "kind": "handoff", "ts": self.now(), "from": from, "summary": summary, "via": via });
         if let Some(w) = wake {
             e["wake"] = json!(w);
@@ -196,7 +244,13 @@ impl SessionStore {
         self.append(e)
     }
 
-    pub fn add_mail(&mut self, from: &str, text: &str, wake: Option<bool>, depth: Option<u32>) -> std::io::Result<()> {
+    pub fn add_mail(
+        &mut self,
+        from: &str,
+        text: &str,
+        wake: Option<bool>,
+        depth: Option<u32>,
+    ) -> std::io::Result<()> {
         let mut e = json!({ "kind": "mail", "ts": self.now(), "from": from, "text": text });
         if let Some(w) = wake {
             e["wake"] = json!(w);
@@ -221,12 +275,16 @@ impl SessionStore {
         }
         e.insert("kind".into(), json!("meta"));
         e.insert("id".into(), json!(self.id));
-        e.entry("createdAt".to_string()).or_insert_with(|| json!(self.now()));
+        e.entry("createdAt".to_string())
+            .or_insert_with(|| json!(self.now()));
         self.append(Value::Object(e))
     }
 
     pub fn rename(&mut self, name: &str) -> std::io::Result<()> {
-        let cwd = self.meta().and_then(|m| m["cwd"].as_str().map(String::from)).unwrap_or_default();
+        let cwd = self
+            .meta()
+            .and_then(|m| m["cwd"].as_str().map(String::from))
+            .unwrap_or_default();
         self.write_meta(json!({"cwd": cwd, "name": name}))
     }
 
@@ -240,13 +298,19 @@ impl SessionStore {
 
     /// An id prefix, the id's last part, or an alias (case-insensitive, whole or prefix).
     pub fn alias(&self) -> Option<String> {
-        self.meta().and_then(|m| m["alias"].as_str().filter(|a| !a.is_empty()).map(String::from))
+        self.meta().and_then(|m| {
+            m["alias"]
+                .as_str()
+                .filter(|a| !a.is_empty())
+                .map(String::from)
+        })
     }
 
     pub fn visible_indices(&self) -> Vec<usize> {
         for i in (0..self.entries.len()).rev() {
             if self.entries[i]["kind"] == "rewind" {
-                let to = (self.entries[i]["to"].as_u64().unwrap_or(0) as usize).min(self.entries.len() - 1);
+                let to = (self.entries[i]["to"].as_u64().unwrap_or(0) as usize)
+                    .min(self.entries.len() - 1);
                 return (0..=to).chain(i + 1..self.entries.len()).collect();
             }
         }
@@ -266,15 +330,28 @@ impl SessionStore {
     }
 
     pub fn last_summary(&self) -> Option<String> {
-        self.visible_entries().iter().rev().find(|e| e["kind"] == "compaction").and_then(|e| e["summary"].as_str()).map(String::from)
+        self.visible_entries()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "compaction")
+            .and_then(|e| e["summary"].as_str())
+            .map(String::from)
     }
 
     pub fn all_messages(&self) -> Vec<Value> {
-        self.entries.iter().filter(|e| e["kind"] == "message").map(|e| e["message"].clone()).collect()
+        self.entries
+            .iter()
+            .filter(|e| e["kind"] == "message")
+            .map(|e| e["message"].clone())
+            .collect()
     }
 
     pub fn all_visible_messages(&self) -> Vec<Value> {
-        self.visible_entries().iter().filter(|e| e["kind"] == "message").map(|e| e["message"].clone()).collect()
+        self.visible_entries()
+            .iter()
+            .filter(|e| e["kind"] == "message")
+            .map(|e| e["message"].clone())
+            .collect()
     }
 
     pub fn last_model(&self) -> Option<String> {
@@ -314,7 +391,11 @@ impl SessionStore {
     /// user message plus the compaction's verbatim `keep` tail (budgeted across earlier compactions).
     pub fn messages(&self) -> Vec<Value> {
         let visible = self.visible_entries();
-        let start = visible.iter().rposition(|e| e["kind"] == "compaction").map(|i| i as i64).unwrap_or(-1);
+        let start = visible
+            .iter()
+            .rposition(|e| e["kind"] == "compaction")
+            .map(|i| i as i64)
+            .unwrap_or(-1);
         let mut out: Vec<Value> = Vec::new();
         if start >= 0 {
             let e = &visible[start as usize];
@@ -366,9 +447,19 @@ impl SessionStore {
         self.append(e)
     }
 
-    pub fn fork_to(&self, dir: &Path, new_id: &str, to_index: usize, name: Option<&str>) -> std::io::Result<SessionStore> {
+    pub fn fork_to(
+        &self,
+        dir: &Path,
+        new_id: &str,
+        to_index: usize,
+        name: Option<&str>,
+    ) -> std::io::Result<SessionStore> {
         let meta = self.meta();
-        let prefix: Vec<Value> = self.entries[..=to_index.min(self.entries.len() - 1)].iter().filter(|e| e["kind"] != "meta").cloned().collect();
+        let prefix: Vec<Value> = self.entries[..=to_index.min(self.entries.len() - 1)]
+            .iter()
+            .filter(|e| e["kind"] != "meta")
+            .cloned()
+            .collect();
         let mut meta_entry = json!({
             "kind": "meta", "id": new_id, "createdAt": self.now(),
             "cwd": meta.as_ref().and_then(|m| m["cwd"].as_str()).unwrap_or(""),
@@ -380,21 +471,33 @@ impl SessionStore {
         std::fs::create_dir_all(dir)?;
         let mut entries = vec![meta_entry];
         entries.extend(prefix);
-        let body: String = entries.iter().map(|e| serde_json::to_string(e).unwrap() + "\n").collect();
+        let body: String = entries
+            .iter()
+            .map(|e| serde_json::to_string(e).unwrap() + "\n")
+            .collect();
         std::fs::write(dir.join(format!("{new_id}.jsonl")), body)?;
-        Ok(SessionStore { dir: dir.to_path_buf(), id: new_id.to_string(), entries, clock: self.clock })
+        Ok(SessionStore {
+            dir: dir.to_path_buf(),
+            id: new_id.to_string(),
+            entries,
+            clock: self.clock,
+        })
     }
 
     /// All sessions, newest first; skips meta-less and content-less files unless include_empty.
     pub fn list(dir: &Path, include_empty: bool) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
-        let Ok(rd) = std::fs::read_dir(dir) else { return out };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return out;
+        };
         for f in rd.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
             if !name.ends_with(".jsonl") {
                 continue;
             }
-            let Ok(raw) = std::fs::read_to_string(f.path()) else { continue };
+            let Ok(raw) = std::fs::read_to_string(f.path()) else {
+                continue;
+            };
             let mut meta: Option<Value> = None;
             let mut messages = 0u64;
             let mut topic = String::new();
@@ -403,7 +506,9 @@ impl SessionStore {
                 if line.trim().is_empty() {
                     continue;
                 }
-                let Ok(e) = serde_json::from_str::<Value>(line) else { continue };
+                let Ok(e) = serde_json::from_str::<Value>(line) else {
+                    continue;
+                };
                 let kind = e["kind"].as_str().unwrap_or("");
                 if kind == "meta" {
                     meta = Some(e.clone());
@@ -414,7 +519,10 @@ impl SessionStore {
                 if kind == "message" {
                     messages += 1;
                     if topic.is_empty() && e["message"]["role"] == "user" {
-                        if let Some(b) = e["message"]["content"].as_array().and_then(|a| a.iter().find(|b| b["type"] == "text")) {
+                        if let Some(b) = e["message"]["content"]
+                            .as_array()
+                            .and_then(|a| a.iter().find(|b| b["type"] == "text"))
+                        {
                             let t = b["text"].as_str().unwrap_or("").trim();
                             if !t.is_empty() {
                                 topic = t.chars().take(80).collect();
@@ -434,26 +542,39 @@ impl SessionStore {
                 }
             }
         }
-        out.sort_by(|a, b| b["createdAt"].as_str().unwrap_or("").cmp(a["createdAt"].as_str().unwrap_or("")));
+        out.sort_by(|a, b| {
+            b["createdAt"]
+                .as_str()
+                .unwrap_or("")
+                .cmp(a["createdAt"].as_str().unwrap_or(""))
+        });
         out
     }
 
     /// Remove content-less session files older than keep_age_ms that no live tango holds.
     pub fn sweep_empty(dir: &Path, keep: Option<&str>, keep_age_ms: u64) -> usize {
         let mut removed = 0;
-        let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return 0;
+        };
         for f in rd.flatten() {
             let name = f.file_name().to_string_lossy().to_string();
             if !name.ends_with(".jsonl") || keep == Some(name.trim_end_matches(".jsonl")) {
                 continue;
             }
             let Ok(md) = f.metadata() else { continue };
-            let age = SystemTime::now().duration_since(md.modified().unwrap_or(UNIX_EPOCH)).map(|d| d.as_millis() as u64).unwrap_or(0);
+            let age = SystemTime::now()
+                .duration_since(md.modified().unwrap_or(UNIX_EPOCH))
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
             if age < keep_age_ms {
                 continue;
             }
             let id = name.trim_end_matches(".jsonl");
-            let lock = tango_dir().join("locks").join("sessions").join(format!("{id}.json"));
+            let lock = tango_dir()
+                .join("locks")
+                .join("sessions")
+                .join(format!("{id}.json"));
             if let Ok(raw) = std::fs::read_to_string(&lock) {
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     let pid = v["pid"].as_u64().unwrap_or(0) as u32;
@@ -474,7 +595,9 @@ impl SessionStore {
 }
 
 fn file_holds_content(file: &Path) -> bool {
-    let Ok(raw) = std::fs::read_to_string(file) else { return false };
+    let Ok(raw) = std::fs::read_to_string(file) else {
+        return false;
+    };
     for line in raw.split('\n') {
         if line.trim().is_empty() {
             continue;
@@ -497,7 +620,14 @@ pub fn uuid_v4() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 fn getrandom(buf: &mut [u8]) {
@@ -511,7 +641,11 @@ fn getrandom(buf: &mut [u8]) {
         }
     }
     // fallback: time + pid entropy (only reached when /dev/urandom is unavailable)
-    let seed = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0) ^ ((std::process::id() as u64) << 32);
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ ((std::process::id() as u64) << 32);
     let mut s = seed;
     for b in buf.iter_mut() {
         s ^= s << 13;
@@ -536,7 +670,8 @@ mod tests {
         let mut st = SessionStore::create(&d, "/w", Some("n1"), None, Some("main"), None).unwrap();
         st.set_alias(Some("bugfix")).unwrap();
         st.rename("n2").unwrap();
-        st.write_meta(json!({"cwd": "/elsewhere", "branch": null})).unwrap();
+        st.write_meta(json!({"cwd": "/elsewhere", "branch": null}))
+            .unwrap();
         assert_eq!(st.alias().as_deref(), Some("bugfix"));
         let back = SessionStore::open(&d, &st.id).unwrap();
         assert_eq!(back.alias().as_deref(), Some("bugfix"));
@@ -551,7 +686,10 @@ mod tests {
 
     #[test]
     fn short_id_and_relative_time() {
-        assert_eq!(short_id("427f7386-2f24-4923-93f7-0ad2040a8182"), "0ad2040a8182");
+        assert_eq!(
+            short_id("427f7386-2f24-4923-93f7-0ad2040a8182"),
+            "0ad2040a8182"
+        );
         assert_eq!(short_id("task-x"), "task-x");
         let now = crate::liveness::parse_iso_ms("2026-12-04T12:00:00Z").unwrap();
         assert_eq!(relative_time("2026-12-04T11:00:00Z", now), "1 小时前");
@@ -561,19 +699,46 @@ mod tests {
     #[test]
     fn append_open_visible_rewind_compact() {
         let dir = tmp("proj");
-        let mut s = SessionStore::create(&dir, "/w", None, Some("aaaa1111-2222-3333-4444-555566667777"), None, None).unwrap();
-        s.append_message(json!({"role":"user","content":[{"type":"text","text":"one"}]}), None).unwrap();
-        s.append_message(json!({"role":"assistant","content":[{"type":"text","text":"two"}]}), None).unwrap();
-        s.append_message(json!({"role":"user","content":[{"type":"text","text":"three"}]}), None).unwrap();
+        let mut s = SessionStore::create(
+            &dir,
+            "/w",
+            None,
+            Some("aaaa1111-2222-3333-4444-555566667777"),
+            None,
+            None,
+        )
+        .unwrap();
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"one"}]}),
+            None,
+        )
+        .unwrap();
+        s.append_message(
+            json!({"role":"assistant","content":[{"type":"text","text":"two"}]}),
+            None,
+        )
+        .unwrap();
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"three"}]}),
+            None,
+        )
+        .unwrap();
         assert_eq!(s.message_count(), 3);
         s.rewind_to(1).unwrap();
         assert_eq!(s.message_count(), 1, "rewind abandons the future");
-        s.append_message(json!({"role":"user","content":[{"type":"text","text":"new"}]}), None).unwrap();
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"new"}]}),
+            None,
+        )
+        .unwrap();
         assert_eq!(s.message_count(), 2);
         s.compact("sum", 1).unwrap();
         let msgs = s.messages();
         assert_eq!(msgs.len(), 2, "summary + kept tail");
-        assert!(msgs[0]["content"][0]["text"].as_str().unwrap().starts_with(SUMMARY_OPEN));
+        assert!(msgs[0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with(SUMMARY_OPEN));
         assert_eq!(msgs[1]["content"][0]["text"], "new");
         let re = SessionStore::open(&dir, &s.id).unwrap();
         assert_eq!(re.messages().len(), 2, "reopen sees the same projection");
@@ -583,9 +748,29 @@ mod tests {
     #[test]
     fn list_skips_empty_and_sorts_newest_first() {
         let dir = tmp("list");
-        let mut a = SessionStore::create(&dir, "/w", None, Some("11111111-1111-1111-1111-111111111111"), None, None).unwrap();
-        a.append_message(json!({"role":"user","content":[{"type":"text","text":"topic a"}]}), None).unwrap();
-        let _b = SessionStore::create(&dir, "/w", None, Some("22222222-2222-2222-2222-222222222222"), None, None).unwrap();
+        let mut a = SessionStore::create(
+            &dir,
+            "/w",
+            None,
+            Some("11111111-1111-1111-1111-111111111111"),
+            None,
+            None,
+        )
+        .unwrap();
+        a.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"topic a"}]}),
+            None,
+        )
+        .unwrap();
+        let _b = SessionStore::create(
+            &dir,
+            "/w",
+            None,
+            Some("22222222-2222-2222-2222-222222222222"),
+            None,
+            None,
+        )
+        .unwrap();
         let list = SessionStore::list(&dir, false);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0]["topic"], "topic a");

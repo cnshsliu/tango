@@ -7,18 +7,11 @@ import { adapterFor, presets } from '../src/core/models/registry.js';
 
 const spec = (model: string, extra: object = {}) => ({ id: `x/${model}`, provider: 'x', model, api: 'openai-completions' as const, baseUrl: 'https://x.example/v1', apiKey: 'k', ...extra });
 
-test('effortsFor: the levels differ per model, and come from the preset table', () => {
-  const of = (id: string) => effortsFor(presets.find((p) => p.id === id)!);
-  assert.deepEqual(of('anthropic/claude-opus-5-5'), ['low', 'medium', 'high', 'xhigh', 'max']);
-  assert.deepEqual(of('zhipu-plan/glm-5.4'), ['low', 'high', 'max'], 'measured on the live endpoint');
-  assert.deepEqual(of('openai/gpt-6.1-terra'), ['none', 'low', 'medium', 'high', 'xhigh', 'max']);
-  assert.deepEqual(of('opencode/gpt-5.5-pro'), ['medium', 'high', 'xhigh']);
-  assert.deepEqual(of('google/gemini-4-carbon'), ['none', 'low', 'medium', 'high']);
-  assert.deepEqual(of('qwen/qwen3.8-max'), ['low', 'medium', 'xhigh']);
-  assert.deepEqual(of('openrouter/google/gemma-4-31b-it:free'), [], 'a switch only: nothing to choose');
-  // the same model behind another provider
-  assert.deepEqual(of('deepseek/deepseek-v4-pro'), ['low', 'high', 'max']);
-  assert.deepEqual(of('tknet/claude-sonnet-5-5'), ['low', 'medium', 'high', 'xhigh', 'max'], 'not in the table: from the name');
+test('effortsFor: the levels differ per model, read from the name (a user may pin them with `efforts`)', () => {
+  // no built-in carries a table any more (tknet alone ships): the model's name decides, and a
+  // models.json entry can say `efforts` itself
+  assert.deepEqual(effortsFor(presets[0]), ['low', 'medium', 'high', 'xhigh', 'max'], 'tknet/claude-sonnet-5-5, from the name');
+  assert.deepEqual(effortsFor(spec('some-model', { efforts: ['low', 'high'] })), ['low', 'high'], 'an explicit list wins');
 });
 
 test('effortsFor: a model nobody described yet is read from its name', () => {

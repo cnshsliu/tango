@@ -10,9 +10,23 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const HOOK_EVENTS: &[&str] = &[
-    "PreToolUse", "PostToolUse", "PostToolUseFailure", "UserPromptSubmit", "Stop", "StopFailure",
-    "SessionStart", "SessionEnd", "PreCompact", "PostCompact", "InstructionsLoaded", "CwdChanged",
-    "Notification", "SubagentStart", "SubagentStop", "TaskCreated", "TaskCompleted",
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "UserPromptSubmit",
+    "Stop",
+    "StopFailure",
+    "SessionStart",
+    "SessionEnd",
+    "PreCompact",
+    "PostCompact",
+    "InstructionsLoaded",
+    "CwdChanged",
+    "Notification",
+    "SubagentStart",
+    "SubagentStop",
+    "TaskCreated",
+    "TaskCompleted",
 ];
 
 #[derive(Clone, Debug)]
@@ -34,7 +48,9 @@ pub fn parse_hook_json(stdout: &str) -> Value {
     if !t.starts_with('{') {
         return json!({});
     }
-    let Ok(o) = serde_json::from_str::<Value>(t) else { return json!({}) };
+    let Ok(o) = serde_json::from_str::<Value>(t) else {
+        return json!({});
+    };
     if !o.is_object() {
         return json!({});
     }
@@ -60,7 +76,9 @@ pub fn parse_hook_json(stdout: &str) -> Value {
 }
 
 pub fn parse_hook_entries(raw: &Value) -> Vec<HookCommand> {
-    let Some(arr) = raw.as_array() else { return Vec::new() };
+    let Some(arr) = raw.as_array() else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
     for e in arr {
         if !e.is_object() {
@@ -72,7 +90,9 @@ pub fn parse_hook_entries(raw: &Value) -> Vec<HookCommand> {
             None => vec![e],
         };
         for h in inner {
-            let Some(cmd) = h["command"].as_str() else { continue };
+            let Some(cmd) = h["command"].as_str() else {
+                continue;
+            };
             if cmd.trim().is_empty() {
                 continue;
             }
@@ -80,7 +100,11 @@ pub fn parse_hook_entries(raw: &Value) -> Vec<HookCommand> {
                 continue;
             }
             let timeout = h["timeout"].as_f64().filter(|t| *t > 0.0);
-            out.push(HookCommand { matcher: matcher.clone(), command: cmd.to_string(), timeout });
+            out.push(HookCommand {
+                matcher: matcher.clone(),
+                command: cmd.to_string(),
+                timeout,
+            });
         }
     }
     out
@@ -119,7 +143,12 @@ struct RunResult {
     stderr: String,
 }
 
-fn run_one(cmd: &HookCommand, payload: &Value, cwd: &str, env: &BTreeMap<String, String>) -> RunResult {
+fn run_one(
+    cmd: &HookCommand,
+    payload: &Value,
+    cwd: &str,
+    env: &BTreeMap<String, String>,
+) -> RunResult {
     let inv = shell_invocation(&cmd.command, true, true);
     let stdin = hook_stdin(&serde_json::to_string(payload).unwrap());
     let mut e = env.clone();
@@ -127,7 +156,13 @@ fn run_one(cmd: &HookCommand, payload: &Value, cwd: &str, env: &BTreeMap<String,
         e.insert(k.clone(), v.clone());
     }
     let mut command = Command::new(&inv.file);
-    command.args(&inv.args).current_dir(cwd).envs(&e).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    command
+        .args(&inv.args)
+        .current_dir(cwd)
+        .envs(&e)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -141,7 +176,11 @@ fn run_one(cmd: &HookCommand, payload: &Value, cwd: &str, env: &BTreeMap<String,
             if let Some(f) = &stdin.file {
                 let _ = std::fs::remove_file(f);
             }
-            return RunResult { code: None, stdout: String::new(), stderr: err.to_string() };
+            return RunResult {
+                code: None,
+                stdout: String::new(),
+                stderr: err.to_string(),
+            };
         }
     };
     if let Some(p) = &stdin.payload {
@@ -179,16 +218,37 @@ fn run_one(cmd: &HookCommand, payload: &Value, cwd: &str, env: &BTreeMap<String,
             if timed_out {
                 stderr += &format!("timed out after {}s", cmd.timeout.unwrap_or(10.0));
             }
-            let stdout: String = String::from_utf8_lossy(&o.stdout).chars().take(100_000).collect();
-            RunResult { code: if timed_out { None } else { o.status.code() }, stdout, stderr }
+            let stdout: String = String::from_utf8_lossy(&o.stdout)
+                .chars()
+                .take(100_000)
+                .collect();
+            RunResult {
+                code: if timed_out { None } else { o.status.code() },
+                stdout,
+                stderr,
+            }
         }
-        Err(err) => RunResult { code: None, stdout: String::new(), stderr: err.to_string() },
+        Err(err) => RunResult {
+            code: None,
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
     }
 }
 
-pub fn run_hooks(cfg: &BTreeMap<String, Vec<HookCommand>>, event: &str, payload: &Value, cwd: &str, tool: Option<&str>, project_dir: Option<&str>) -> HookOutcome {
+pub fn run_hooks(
+    cfg: &BTreeMap<String, Vec<HookCommand>>,
+    event: &str,
+    payload: &Value,
+    cwd: &str,
+    tool: Option<&str>,
+    project_dir: Option<&str>,
+) -> HookOutcome {
     let mut extra = BTreeMap::new();
-    extra.insert("TANGO_PROJECT_DIR".to_string(), project_dir.unwrap_or(cwd).to_string());
+    extra.insert(
+        "TANGO_PROJECT_DIR".to_string(),
+        project_dir.unwrap_or(cwd).to_string(),
+    );
     let env = child_env(&extra);
     let mut context: Vec<String> = Vec::new();
     let empty = Vec::new();
@@ -210,10 +270,26 @@ pub fn run_hooks(cfg: &BTreeMap<String, Vec<HookCommand>>, event: &str, payload:
         }
         if r.code == Some(2) {
             let reason = r.stderr.trim().chars().take(2000).collect::<String>();
-            return with_context(HookOutcome { block: Some(if reason.is_empty() { format!("blocked by {event} hook") } else { reason }), ..Default::default() }, &context);
+            return with_context(
+                HookOutcome {
+                    block: Some(if reason.is_empty() {
+                        format!("blocked by {event} hook")
+                    } else {
+                        reason
+                    }),
+                    ..Default::default()
+                },
+                &context,
+            );
         }
         if r.code != Some(0) {
-            eprintln!("{}", format!("[hook {event}] exit {:?}: {}", r.code, r.stderr).chars().take(500).collect::<String>());
+            eprintln!(
+                "{}",
+                format!("[hook {event}] exit {:?}: {}", r.code, r.stderr)
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            );
             continue;
         }
         let j = parse_hook_json(&r.stdout);
@@ -221,15 +297,50 @@ pub fn run_hooks(cfg: &BTreeMap<String, Vec<HookCommand>>, event: &str, payload:
             context.push(c.trim().chars().take(10_000).collect());
         }
         if j["decision"] == "block" {
-            let reason = j["reason"].as_str().unwrap_or("").trim().chars().take(2000).collect::<String>();
-            return with_context(HookOutcome { block: Some(if reason.is_empty() { format!("blocked by {event} hook") } else { reason }), ..Default::default() }, &context);
+            let reason = j["reason"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(2000)
+                .collect::<String>();
+            return with_context(
+                HookOutcome {
+                    block: Some(if reason.is_empty() {
+                        format!("blocked by {event} hook")
+                    } else {
+                        reason
+                    }),
+                    ..Default::default()
+                },
+                &context,
+            );
         }
         if j["continue"] == json!(false) {
-            let reason = j["stopReason"].as_str().unwrap_or("").trim().chars().take(2000).collect::<String>();
-            return with_context(HookOutcome { stop: Some(if reason.is_empty() { format!("stopped by {event} hook") } else { reason }), ..Default::default() }, &context);
+            let reason = j["stopReason"]
+                .as_str()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(2000)
+                .collect::<String>();
+            return with_context(
+                HookOutcome {
+                    stop: Some(if reason.is_empty() {
+                        format!("stopped by {event} hook")
+                    } else {
+                        reason
+                    }),
+                    ..Default::default()
+                },
+                &context,
+            );
         }
     }
-    HookOutcome { context, ..Default::default() }
+    HookOutcome {
+        context,
+        ..Default::default()
+    }
 }
 
 #[cfg(test)]
@@ -260,7 +371,9 @@ mod tests {
     fn hook_json_shapes() {
         assert_eq!(parse_hook_json("not json"), json!({}));
         assert_eq!(parse_hook_json("[1]"), json!({}));
-        let j = parse_hook_json(r#"{"decision":"block","reason":"no","additionalContext":" ctx ","continue":false}"#);
+        let j = parse_hook_json(
+            r#"{"decision":"block","reason":"no","additionalContext":" ctx ","continue":false}"#,
+        );
         assert_eq!(j["decision"], "block");
         assert_eq!(j["additionalContext"], " ctx ");
         assert_eq!(j["continue"], false);
@@ -272,14 +385,26 @@ mod tests {
             {"command":"node -e \"process.stdout.write(JSON.stringify({additionalContext:'from hook'}))\""},
             {"command":"node -e \"process.stderr.write('no rm'); process.exit(2)\""}
         ])));
-        let o = run_hooks(&cfg, "PreToolUse", &json!({"tool_name":"bash"}), ".", Some("bash"), None);
+        let o = run_hooks(
+            &cfg,
+            "PreToolUse",
+            &json!({"tool_name":"bash"}),
+            ".",
+            Some("bash"),
+            None,
+        );
         assert_eq!(o.block.as_deref(), Some("no rm"));
         assert_eq!(o.context, vec!["from hook"]);
     }
     #[test]
     fn timeout_kills_and_does_not_block() {
         let mut cfg = BTreeMap::new();
-        cfg.insert("Stop".to_string(), parse_hook_entries(&json!([{"command":"node -e \"setTimeout(()=>{},5000)\"","timeout":0.5}])));
+        cfg.insert(
+            "Stop".to_string(),
+            parse_hook_entries(
+                &json!([{"command":"node -e \"setTimeout(()=>{},5000)\"","timeout":0.5}]),
+            ),
+        );
         let o = run_hooks(&cfg, "Stop", &json!({}), ".", None, None);
         assert!(o.block.is_none());
         assert!(o.stop.is_none());

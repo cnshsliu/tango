@@ -34,5 +34,5 @@ const { presets } = await import('../src/core/models/registry.ts');
 await mkdir(join(ROOT, 'shared'), { recursive: true });
 await writeFile(join(ROOT, 'shared/strings.json'), JSON.stringify(strings, null, 1) + '\n');
 await writeFile(join(ROOT, 'shared/efforts.json'), JSON.stringify({ notes: EFFORT_NOTES, default: DEFAULT_EFFORTS }, null, 1) + '\n');
-await writeFile(join(ROOT, 'shared/presets.json'), JSON.stringify(presets, null, 1) + '\n');
+await writeFile(join(ROOT, 'shared/builtin-models.json'), JSON.stringify(presets, null, 1) + '\n');
 console.log(`extracted ${Object.keys(strings).length} string pairs, ${presets.length} presets`);

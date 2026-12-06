@@ -6,7 +6,10 @@ use std::time::Duration;
 fn transient(e: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
-        matches!(e.raw_os_error(), Some(1) | Some(13) | Some(16) | Some(39) | Some(66))
+        matches!(
+            e.raw_os_error(),
+            Some(1) | Some(13) | Some(16) | Some(39) | Some(66)
+        )
     }
     #[cfg(not(unix))]
     {
