@@ -16,7 +16,7 @@ the [README](../README.md).
 ## Get started
 
 0. Install: `curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh`
-   (macOS or Linux, no Node needed; it links `tango` into `~/.local/bin`), or on Windows in
+   (macOS or Linux, a single binary with no Node; it links `tango` into `~/.local/bin`), or on Windows in
    PowerShell `irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex` (it puts
    `tango` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
    options are in the README's Quick start.
@@ -288,7 +288,7 @@ and all of them are killed when tango exits, so nothing keeps running after you 
 ### Behind a proxy
 
 Set `http_proxy`, `https_proxy` and `no_proxy` as you would for curl, and tango's model requests go
-through the proxy. (Node ignores these variables on its own; on the current Node versions tango has
+through the proxy. `no_proxy` is honoured, so a local model address goes direct.
 to start itself once more to turn them on, which costs about a tenth of a second and changes
 nothing else.) Models listed in `no_proxy`, such as a local Ollama, are reached directly. `/doctor`
 shows how the proxy is being handled in the line `proxy`.

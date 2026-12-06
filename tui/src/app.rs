@@ -25451,31 +25451,23 @@ mod tests {
     /// WAITS_FOR_TURN, is the silent-wait bug again: every such arm is named there
     #[test]
     fn every_command_serve_holds_mid_turn_is_named_in_waits_for_turn() {
-        let serve = include_str!("../../src/serve.ts");
-        let set = serve
-            .split("const IMMEDIATE = new Set([")
-            .nth(1)
-            .and_then(|s| s.split("]);").next())
-            .expect("serve.ts: the IMMEDIATE set");
-        let immediate: BTreeSet<&str> = set
-            .split(|c| c == ',' || c == '\n')
-            .map(str::trim)
-            .filter(|s| s.starts_with('\''))
-            .map(|s| s.trim_matches('\''))
-            .collect();
-        assert!(immediate.contains("set_model"), "parsed serve's immediate lane: {immediate:?}");
-        // the Rust serve (the default core) names its immediate lane in serve.rs; a command
-        // that exists there only is immediate too
+        // serve's immediate lane: the IMMEDIATE list, plus the `[..].contains(&n)` lists its
+        // dispatcher tests a command against before queueing it behind the running turn
         let rust = include_str!("../../crates/tango-core/src/serve.rs");
-        let rset = rust
-            .split("const IMMEDIATE: &[&str] = &[")
-            .nth(1)
-            .and_then(|s| s.split("];").next())
-            .expect("serve.rs: the IMMEDIATE set");
-        let immediate: BTreeSet<&str> = immediate
-            .into_iter()
-            .chain(rset.split(|c| c == ',' || c == '\n').map(str::trim).filter(|s| s.starts_with('"')).map(|s| s.trim_matches('"')))
-            .collect();
+        let list = |src: &str, open: &str, close: &str| -> Vec<String> {
+            src.split(open)
+                .nth(1)
+                .and_then(|s| s.split(close).next())
+                .map(|set| set.split(|c| c == ',' || c == '\n').map(str::trim).filter(|s| s.starts_with('"')).map(|s| s.trim_matches('"').to_string()).collect())
+                .unwrap_or_default()
+        };
+        let mut immediate: BTreeSet<String> = list(rust, "const IMMEDIATE: &[&str] = &[", "];").into_iter().collect();
+        assert!(immediate.contains("models"), "parsed serve's immediate lane: {immediate:?}");
+        for (i, _) in rust.match_indices("].contains(&n)") {
+            let start = rust[..i].rfind('[').expect("the list a dispatcher tests a command against");
+            immediate.extend(list(&rust[start..], "[", "]"));
+        }
+        assert!(immediate.contains("rewind"), "the dispatcher's own lists are immediate too: {immediate:?}");
         // dispatched on their own path before the immediate lane
         let own = [
             "supplement", "editlast", "shutdown", "interrupt", "permission", "prompt", "rewind", "undo", "redo",

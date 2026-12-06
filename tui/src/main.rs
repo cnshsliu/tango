@@ -144,21 +144,20 @@ enum Exit {
 }
 
 /// `tango` on PATH is this binary: interactive launches fall through to the TUI,
-/// everything else is exec'd into the Node CLI (src/cli.ts) with the same args.
+/// everything else runs the native CLI (one-shot, task, doctor, serve) in this process.
 fn entry() {
     use std::io::IsTerminal;
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let root = launch::repo_root();
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let utf8: Option<Vec<String>> = raw.iter().map(|a| a.to_str().map(String::from)).collect();
     match utf8.clone().and_then(|args| launch::parse(&args, tty)) {
         Some(opts) => {
-            if let Err(e) = launch::apply(&opts, root.as_deref()) {
+            if let Err(e) = launch::apply(&opts) {
                 eprintln!("\x1b[31m{e}\x1b[0m");
                 std::process::exit(1);
             }
         }
-        None => match utf8.filter(|_| launch::core_is_rust()) {
+        None => match utf8 {
             // the native core: the CLI (one-shot, task, doctor, serve) runs in here
             Some(args) => {
                 static TUI: AtomicBool = AtomicBool::new(false);
@@ -174,7 +173,7 @@ fn entry() {
                         language: a.language.clone(),
                     };
                     TUI.store(true, Ordering::SeqCst);
-                    if let Err(e) = launch::apply(&o, root.as_deref()) {
+                    if let Err(e) = launch::apply(&o) {
                         TUI.store(false, Ordering::SeqCst);
                         eprintln!("\x1b[31m{e}\x1b[0m");
                         1
@@ -186,13 +185,11 @@ fn entry() {
                     std::process::exit(code);
                 }
             }
-            None => match &root {
-            Some(root) => launch::exec_node(root, &raw),
             None => {
-                eprintln!("tango: bin/tango.js not found next to this binary (expected <repo>/tui/target/release/)");
+                eprintln!("tango: arguments are not valid UTF-8");
                 std::process::exit(1);
             }
-        }},
+        },
     }
 }
 
@@ -225,7 +222,7 @@ fn restart_env(resume: Option<&str>, mode: &str, model: &str) -> Vec<(&'static s
 }
 
 /// Replace this process with a fresh copy of the TUI binary (picks up a rebuilt
-/// executable; its serve child picks up a rebuilt dist/): resuming the same session, or —
+/// executable, and so does the serve child it starts): resuming the same session, or —
 /// when nothing was said in it yet — opening a new one with the model in use.
 fn restart(request: &RestartRequest, language: &str, model: &str) {
     let session = request.resume.as_deref();

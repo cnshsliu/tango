@@ -40,7 +40,7 @@ impl Serve {
         mode: Option<&str>,
         model: Option<&str>,
     ) -> std::io::Result<Self> {
-        // TANGO_BIN can hold args too, e.g. `node /path/to/bin/tango.js` for dev builds.
+        // TANGO_BIN can hold args too (a quoted path with spaces is split by split_bin).
         let bin = std::env::var("TANGO_BIN").unwrap_or_else(|_| "tango".into());
         let parts = split_bin(&bin);
         let mut cmd = Command::new(parts.first().map(String::as_str).unwrap_or("tango"));

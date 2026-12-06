@@ -1,8 +1,7 @@
 # Install tango from a GitHub release on Windows: pick the package for this CPU, check its
 # SHA-256 against the release's SHA256SUMS, unpack it under the tango home, and put `tango`
 # (and `tang`) commands into %LOCALAPPDATA%\tango\bin, adding that directory to the user PATH
-# once. The binary embeds the native core: no Node is needed (only the `TANGO_CORE=ts`
-# fallback runs the bundled Node CLI).
+# once. The binary embeds the native core: no Node is needed.
 #
 #   irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex
 #   $env:TANGO_VERSION = '0.2.0'   before the line above: a given release (default: the latest)

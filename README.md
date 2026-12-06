@@ -5,7 +5,7 @@
 A light agent harness for work and code. It ships with a small set of Tknet model recommendations
 and the Tknet / TokenHub / Ruaara gateway sources; other providers are your own `models.json` entries.
 
-How to use it day to day: [docs/handbook.md](docs/handbook.md). The full-Rust rewrite plan and parity scheme live in [docs/rust-migration.md](docs/rust-migration.md).
+How to use it day to day: [docs/handbook.md](docs/handbook.md). The history of the rewrite from TypeScript (2026-12-04 → 2026-12-06) is in [docs/rust-migration.md](docs/rust-migration.md).
 
 ## Status
 
@@ -22,16 +22,9 @@ with a tool call through tango). The gateway no longer carries Qwen or DeepSeek,
 GPT and Haiku model on it answered 500 on all three routes, so none of them is a preset;
 `https://tknet.ai/api/v1/models` lists what it has. Costs are tknet list prices, which is what tknet bills (it has no per-account discounts; custom
 prices come from pricing groups, which tango doesn't see). If
-`http(s)_proxy` is set, tango routes its requests through it. Node's fetch ignores those variables
-by itself, and how tango turns them on depends on the Node version (`env-proxy.ts`): Node 25+ has
-`http.setGlobalProxyFromEnv()`, which tango calls; Node 22.21+ and 24+ read the `NODE_USE_ENV_PROXY=1`
-switch only once at startup, so there tango starts itself once more with the switch on — the first
-process then only passes stdio and signals on and exits with the same status, so a serve started by
-the TUI or launchd behaves as before; an older Node ignores the variables, and tango says so once on
-stderr. `no_proxy` is honoured (a local model goes direct); `all_proxy` is not read by node. Set
-`NODE_USE_ENV_PROXY=1` yourself to skip the extra start. The relaunched copy gets
-`TANGO_ENV_PROXY_LAUNCHER` (the launcher's pid) so it exits when the launcher is killed outright.
-`/doctor`'s `proxy` row shows which of these is in effect, without the credentials of a proxy URL.
+`http(s)_proxy` is set, tango routes its model, web and MCP requests through it (the HTTP client
+reads `http_proxy`, `https_proxy` and `no_proxy` with Node's matching rules; `all_proxy` is not
+read; `no_proxy` is honoured, so a local model goes direct). `/doctor`'s `proxy` row shows which of these is in effect, without the credentials of a proxy URL.
 
 ## Model presets
 
@@ -137,7 +130,7 @@ fail, and then nothing is hidden); `tango --models` marks it `网关上已没有
 The file is signed, because a preset names a `baseUrl` and an API key by variable: a tampered
 file could send keys elsewhere. `scripts/sign-presets.mjs presets.json` writes `presets.json.sig`
 (Ed25519 over the file's exact bytes; the key is `~/.tango/keys/presets-ed25519.pem`, the public
-half is pinned in `src/core/remote-presets.ts`). Only HTTPS, no redirects; a file without a
+half is pinned in `crates/tango-core/src/remote_presets.rs`). Only HTTPS, no redirects; a file without a
 verifying signature is treated as never fetched.
 
 | switch                    | effect                                                                                                                     |
@@ -156,8 +149,7 @@ higher tier. The built-in tknet presets have no tiers (tknet bills its list pric
 
 ## Quick start
 
-From a release (macOS on Apple silicon or Intel, Linux on x64 or arm64; no Node needed —
-only the `TANGO_CORE=ts` fallback uses it):
+From a release (macOS on Apple silicon or Intel, Linux on x64 or arm64; a single binary, no Node):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh
@@ -183,37 +175,35 @@ which is added to the user PATH once. The same variables apply (`TANGO_VERSION`,
 From source:
 
 ```sh
-npm install
-npm run dev -- --help
+cargo build --release            # the core (crates/tango-core), as the TUI's dependency
+(cd tui && cargo build --release)
 export TKNET_API_KEY=sk-...
-npm run dev -- "list the files here and summarize the project"   # one-shot
-npm run build && (cd tui && cargo build --release) && tango          # TUI
+tui/target/release/tango-tui --help
+tui/target/release/tango-tui "list the files here and summarize the project"   # one-shot
+tui/target/release/tango-tui                                                       # TUI
 ```
 
-Install globally (`npm link`) after `npm run build` and `cargo build --release` in `tui/`;
-`tango` / `tang` are the bin names. Both point at the Rust binary `tui/target/release/tango-tui`:
-an interactive launch (`tango`, `-c`, `-r`, `-m`, `-y`, `--readonly`, `--cwd`, `tango tui`)
-opens the TUI in that process. Everything else (prompts, `task`, `serve`, `--help`,
-pipes) runs in the same process too: the binary embeds the native core (`crates/tango-core`,
-a Rust rewrite of `src/`), and the session's `serve` child is this binary with `serve`, so
-neither Node nor a launcher process is involved. `TANGO_CORE=ts` selects the Node CLI
-instead (`node bin/tango.js`, exec'd with the same arguments, `serve` through `TANGO_BIN`) —
-the fallback kept for one release after the rewrite. A release package has the same shape: `bin/tango.js`, `dist/`,
-`package.json`, `install.sh`, `VERSION` and `tui/target/release/tango-tui` under one root —
-the launcher finds `bin/tango.js` three levels up from itself.
+`tango` is that one binary, `tui/target/release/tango-tui`: an interactive launch (`tango`, `-c`,
+`-r`, `-m`, `-y`, `--readonly`, `--cwd`, `tango tui`) opens the TUI in that process. Everything
+else (prompts, `task`, `serve`, `doctor`, `--help`, pipes) runs in the same process too: the
+binary embeds the core (`crates/tango-core`), and the session's `serve` child is this binary with
+`serve`, so neither Node nor a launcher process is involved. To put it on PATH run
+`npm link` from the checkout (`package.json`'s `bin` names it) or link the file yourself. A
+release package holds `install.sh`, `install.ps1`, `VERSION` and `tui/target/release/tango-tui`
+under one root. tango was a TypeScript program until 2026-12-06; the last commit with it is the
+tag `ts-final` (history and rationale: [docs/rust-migration.md](docs/rust-migration.md)).
 
 **Builds and releases.** GitHub Actions (`.github/workflows/ci.yml`) runs the checks on every
-push to main and every pull request — typecheck, docs and hook coverage, the TypeScript and
-Rust tests — and then packages the six targets (`darwin-arm64`, `darwin-x64`, `linux-x64`,
+push to main and every pull request — the Rust tests (`cargo test -p tango-core`, `cargo test`
+in `tui/`), the docs coverage and hook guards — and then packages the six targets (`darwin-arm64`, `darwin-x64`, `linux-x64`,
 `linux-arm64`, `windows-x64`, `windows-arm64`; the Windows ones as zips), each smoke-tested by
 running its own `tango --version` and `tango doctor`. The `check` job runs on ubuntu-24.04 and
-a `check-windows` job repeats the typecheck and both test suites on windows-2025; the build waits
-for both.
+a `check-windows` job repeats the TUI tests on windows-2025; the build waits for both.
 The packages are kept as workflow artifacts for two weeks, named `dev.<commit>`. A release is
 a decision, not a push: tag `vX.Y.Z` and the same packages become a GitHub Release with
 `SHA256SUMS` and generated notes — what `install.sh` downloads. The version lives in three
-places (`package.json`, `tui/Cargo.toml`, `src/host.ts`) and `tests/release.test.ts` keeps them
-equal, so bump all three before tagging. `scripts/package.sh <version> <platform> <out-dir>
+places (`package.json`, `tui/Cargo.toml`, `crates/tango-core/Cargo.toml`); nothing checks that
+they are equal, so bump all three before tagging. `scripts/package.sh <version> <platform> <out-dir>
 [binary]` builds one package by hand from a built tree.
 
 ## CLI
@@ -1079,9 +1069,9 @@ click lands on exactly the lit row; each row shows the number that picks it — 
 Enter) to pick at once, busy or not (the reply queues); the same numbers show on the other
 plain lists (theme, language, …). A preset prompt is sent in full but shown as its short
 label (`❯ 去做`, `❯ /commit-push`) — the model reads the instructions, the chat reads the intent;
-Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (e.g. `TANGO_BIN="node bin/tango.js"`
-for dev builds; the value is a program and its arguments, and a part with a space in its path may be
-double-quoted, as the launcher writes it on Windows: `"C:\Program Files\nodejs\node.exe" "C:\Users\My Name\tango\bin\tango.js"`).
+Esc closes popups, else does the same (OpenCode-style): with a dialog open (picker, completion list, `/todo`, `/queue`, `/problems`, a `?choice` panel), the first Esc only closes it, even mid-turn, and the next Esc interrupts. `TANGO_BIN` overrides the server binary (by default this binary with `serve`; the value is a
+program and its arguments, and a part with a space in its path may be double-quoted, as the
+launcher writes it on Windows: `"C:\Program Files\tango\tango-tui.exe"`).
 Bare `/model` and `/resume` open centered pickers (`/resume <id or prefix>` switches directly); picking a session kills the
 serve child and respawns it with `TANGO_RESUME`, so both the model context and the visible
 transcript come back. `/new` starts fresh while keeping the current model and permission mode.
@@ -1089,8 +1079,8 @@ transcript come back. `/new` starts fresh while keeping the current model and pe
 (every `/resume`, picker pick, `/new` and `/fork` pushes the session it left; a new switch clears
 forward history; kept in the TUI process only), so `/resume`-ing a subagent's session and then
 `/back` returns to the parent; the welcome line after a switch names the `/back` target.
-`/restart` quits and re-execs the TUI (and with it a fresh serve), so a rebuilt `tango-tui` or
-`dist/` takes effect; it resumes the current session with the same permission mode. It refuses
+`/restart` quits and re-execs the TUI (and with it a fresh serve), so a rebuilt `tango-tui`
+takes effect; it resumes the current session with the same permission mode. It refuses
 while a turn is running. A session nothing was said in yet is not resumed — serve deletes its
 file as it closes, and the fresh TUI used to die on "no session matches": it opens a new session
 instead, with the model and the mode in use (`hello`'s `holdsContent` says which case it is, and a
@@ -1200,8 +1190,8 @@ fewer keys. In auto already, `/auto` only says so.
 
 In the TUI's permission dialog, answer `y`, `n` or `a` (always: saves allow rules for the
 commands in the call, taking effect mid-turn). One-shot runs
-can't ask, so risky calls are refused there unless `--yes` is given. The gate is a `before_tool`
-handler in `src/core/permissions.ts`.
+can't ask, so risky calls are refused there unless `--yes` is given. The gate is the `before_tool`
+handler in `crates/tango-core/src/permissions.rs`.
 
 ## Search tools
 
@@ -1340,7 +1330,7 @@ command. One server runs per language and root, started on first use
 and stopped when tango exits. A server that just started is still loading the project: for its
 first 20 s an empty answer (or a TypeScript definition that only reaches the import line) is
 retried every 1.5 s. `lsp` counts as a read, so `explore` sub-agents and `readonly` mode have it.
-In the TUI the call line reads `⚙ lsp definition · src/host.ts:40 lspTool`.
+In the TUI the call line reads `⚙ lsp definition · crates/tango-core/src/host.rs:40 lsp`.
 
 ## Past conversations
 
@@ -1420,6 +1410,9 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `nvimViewer` | `ask`, `readonly` (Neovim for read-only views) or `internal` (built-in viewer) | Neovim picker |
 | `checkpoint` | `off` disables per-turn workspace snapshots (default on) | edit |
 | `snapshotAsk` | `false` turns off the launch question about other sessions' tar snapshots idle for 7+ days (default on; `/snapshot prune` and the automatic 7-day pruning keep working; see "/snapshot") | edit, or the question's 不再询问 row |
+| `autoRun` | consent for cross-session wake requests (`/send --run`, `/share --run`): `auto` (default: receive, auto-start, auto-feedback), `ask` (confirm first) or `off` (ignore wake flags); per session it is `/autorun [auto\|ask\|off]` | `/autorun` |
+| `autoRunMaxDepth` | how deep an auto-started turn may go (default 2); the auto-feedback sent back carries depth+1 and is non-wake at the cap, so two sessions cannot loop | edit |
+| `autoRunPerHour` | caps auto-starts per hour (default 6) | edit |
 | `autocompact` | compact when context passes this share of the window (default `0.75`); `off` disables | `/autocompact` |
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
 | `gatewayHidden` | extra gateway models kept out of `/model` and `tango --models`: a list of case-insensitive substrings or bare model names, added to the built-in image/speech/embedding/video patterns (see "Gateway sources") | edit |
@@ -1428,7 +1421,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
 | `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
-Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. While logged in, the session is the **only** credential models of provider `xai` use — their own `apiKey` and `XAI_API_KEY` are ignored until `tango logout grok`; `--models` shows `grok login` as their source, and only the models the session offers (`api.x.ai/v1/models`, cached an hour under the tango home) are usable — the others read `your Grok login does not include …`. Without a session the presets apply as before. `TANGO_NO_GROK_SESSION=1` turns the session fallback off (the parity harness uses it, so a machine's own login cannot colour a comparison).
+Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. While logged in, the session is the **only** credential models of provider `xai` use — their own `apiKey` and `XAI_API_KEY` are ignored until `tango logout grok`; `--models` shows `grok login` as their source, and only the models the session offers (`api.x.ai/v1/models`, cached an hour under the tango home) are usable — the others read `your Grok login does not include …`. Without a session the presets apply as before. `TANGO_NO_GROK_SESSION=1` turns the session fallback off.
 | `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |
@@ -1465,70 +1458,85 @@ unless git tracks it. Project hooks get `$TANGO_PROJECT_DIR` (the git toplevel),
 ## Layout
 
 ```
-src/core/
-  types.ts      shared message/model/tool/session types (imports nothing)
-  events.ts     typed bus; before_tool can veto, before_request can mutate
-  agent.ts      the loop: model → tools → model, persist + emit each step
-  session.ts    append-only JSONL store, compaction = summary entry + kept verbatim tail (keep)
-  context.ts    system prompt = base + AGENTS.md / AGENTS.override.md (upward + global) + skills + env
-  skills.ts     /save-as-skill drafts → SKILL.md
-  diagnostics.ts after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
-  scheduler.ts  tango task: due-check, per-run sessions, Feishu webhook, daemon loop
-  remote-presets.ts  the living list: fetch, verify, cache and merge tknet's presets.json; the gateway's /models liveness
-  config.ts     ~/.tango loading, model picking, key availability
-  permissions.ts  ask / auto / readonly gate on before_tool
-  models/       anthropic-messages + openai-completions adapters, presets, cost
-  tools/        registry + read/write/edit/bash + grep/find/ls + web_search/web_fetch + notify + diff
-                + process_logs/process_stop/process_list (state in core/processes.ts)
-                + task (sub-agent delegation; host.ts runs the sub-agents)
-                office/ = office_read (zip + xml readers) + office_write (zip writer, docx/xlsx)
-src/host.ts     shared agent assembly for every host (serve, one-shot, tasks)
-src/serve.ts    tango serve: JSONL protocol for external UIs (the TUI seam)
-src/cli.ts      one-shot / task / serve entry
+crates/tango-core/src/        the core: a Rust library (tango-core), no UI
+  agent.rs        the loop: model → tools → model, persist + emit each step
+  host.rs         assembly of a live agent: transport, tool set, event bus, hooks, checkpoints
+  session.rs      append-only JSONL store (byte-compatible with the sessions the TS version wrote)
+  context.rs      system prompt = base + AGENTS.md (upward + global) + skills + env
+  skills.rs       /save-as-skill drafts → SKILL.md
+  diagnostics.rs  after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
+  scheduler.rs    tango task: due-check, per-run sessions, Feishu webhook, daemon loop
+  remote_presets.rs  the signed living preset file: fetch, verify, cache, merge
+  gateways.rs     the three gateway sources and their live /models catalogs
+  config.rs       ~/.tango loading, key resolution, model picking
+  permissions.rs  ask / auto / readonly gate on before_tool, allow rules
+  hooks.rs        lifecycle hooks: matchers, the ordered runner, exit-2 blocking
+  anthropic.rs, openai.rs, net.rs   the model adapters and the HTTP client
+  tools.rs, toolbox.rs, tool_schemas.json   the built-in tools and their schemas
+  serve.rs, serve_*.rs   tango serve: JSONL protocol for external UIs (the TUI seam)
+  cli.rs          one-shot / task / doctor / serve / login entry
+  bin/tango-serve.rs   `serve` as a stand-alone binary
+tui/src/                     the TUI (a Rust binary that embeds the core): app.rs is the screens,
+                             launch.rs the entry, keys.rs the key actions, lang.rs the two languages
+scripts/hooks/               the repo's own guards (docs coverage, hook tests), run as tango hooks
+shared/                      tables the core reads at compile time (the built-in model list)
 ```
 
 Design rules (keep them):
 
-1. `core` stays UI-free; shells (TUI, serve, message bots) sit on top of `Agent`.
+1. The core stays UI-free; shells (TUI, serve, message bots) sit on top of the agent loop.
 2. New capability = a tool or an event handler, not a change to the loop.
-3. `types.ts` imports nothing; adapters translate, core never speaks vendor formats.
+3. Adapters translate vendor formats; the rest of the core never speaks them.
+4. Rust is the only implementation. The TypeScript one was deleted on 2026-12-06; read it with
+   `git show ts-final:<path>` when a behaviour needs its original reasoning, and do not add TS.
 
 ## Development
 
 ```sh
-npm run typecheck
-npm test            # test:ts (node) + test:tui (cargo test in tui/)
+npm test                      # everything below, in order
+npm run test:core             # cargo test -p tango-core
+npm run test:tui              # cargo test in tui/
+npm run test:hooks            # the hook tests (see "Adding a hook event")
+npm run docs-check            # docs coverage (see below)
+npm run build                 # the TUI binary: tui/target/release/tango-tui
 ```
 
-`npm test` needs a Rust toolchain because `test:tui` runs `cargo test` in `tui/`. Among those
+`npm` here is only a runner for these commands: the repo has no npm dependencies. Among the TUI
 tests is the slash-command sync check: TUI handlers, `/help`, `docs/handbook.md` and the command
-list above must agree. Use `npm run test:ts` for the TypeScript tests alone. `npm run parity` replays the recorded serve fixtures (parity harness for the Rust rewrite; `npm run parity:record` re-records, `npm run tables:extract` refreshes `shared/`). The Rust port lives in `crates/tango-core` (M1 leaf modules); `cargo test -p tango-core`, `npm run parity:leaf` (235 TS-vs-Rust command briefs) and `npm run parity:interop` (session/config written by one implementation, read by the other) guard it.
+list above must agree.
+
+What the TS test suite (65 files, 429 tests) and the parity harness covered is gone with it; the
+Rust tests are what CI runs now. Known to be missing on the Rust side at the deletion: the
+`editlast` serve command (`/editlast`, edit and resend the last prompt), and per-event hook
+tests (15 of 17 events).
 
 ### Docs coverage
 
 Docs are part of every feature: other agents may compare tango by reading these docs alone.
-`node scripts/docs-check.mjs` reads the source and lists every tool, CLI flag and subcommand,
+`node scripts/docs-check.mjs` reads the Rust source and lists every tool, CLI flag and subcommand,
 config key, serve command and frame, env var, hook event and TUI key action that the docs
-don't name (in backticks or a code block, in the section it belongs to). Slash commands are
-checked by a cargo test against `SLASH`, the handbook reference and the list above.
-`tests/docs-guard.test.ts` keeps coverage at zero gaps.
+don't name (in backticks or a code block, in the section it belongs to), plus a config key the
+README's table names that the source never reads. The inventories are read off the source by
+pattern (`match name { … }` arms, `"type": "…"` frames, `cfg["key"]`), so they are only as
+exact as those patterns. Slash commands are checked by a cargo test against `SLASH`, the
+handbook reference and the list above.
 
 In this repo `scripts/hooks/docs-guard.mjs` also runs as project hooks (`.tango/config.json`).
 `UserPromptSubmit` records where the turn started. At `Stop`, if the turn changed code under
-`src/`, `tui/src/`, `scripts/` or `bin/`, it sends the model back while coverage has gaps, and
+`crates/tango-core/src/`, `tui/src/` or `scripts/`, it sends the model back while coverage has gaps, and
 once more if no doc file (`README.md`, `AGENTS.md`, `docs/*.md` outside `docs/notes/`) changed.
 After that one reminder the model may finish, for example by saying nothing user-visible changed.
 
 ### Adding a hook event
 
-Every event in `HOOK_EVENTS` (`src/core/hooks.ts`) needs at least one end-to-end test in
-`tests/hooks-e2e.test.ts` whose title starts with `<Event>:`. Ideally that means one blocking case
-(exit 2) and one payload case using `tests/fixtures/hooks/record.sh`. `npm run test:hooks` checks
-the coverage and then runs every hook test (`hooks`, `hooks-e2e`, `hook-guard`).
+Add it to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs`, document it under "Hooks", and add a
+`#[test]` in `crates/tango-core/src` that names the event (a blocking case with exit 2 and a
+payload case is what the TS suite had per event). `npm run test:hooks` runs the hook unit tests
+(`cargo test -p tango-core hooks`) and reports which events no test names.
 
-The repo enforces this on itself: `.tango/config.json` runs `scripts/hooks/hook-guard.mjs` as
-project hooks. They apply once you trust the tango checkout (the TUI asks on first start, or
-`/trust yes`):
+The repo enforces the test part on itself: `.tango/config.json` runs
+`scripts/hooks/hook-guard.mjs` as project hooks. They apply once you trust the tango checkout
+(the TUI asks on first start, or `/trust yes`):
 
 ```json
 { "hooks": {
@@ -1537,8 +1545,9 @@ project hooks. They apply once you trust the tango checkout (the TUI asks on fir
 } }
 ```
 
-After an edit to hook code, `PostToolUse` tells the model which events still lack a test. At the
-end of a turn with unpushed hook changes, `Stop` runs the coverage check and all hook tests and
-sends the model back while either fails. A passing run is cached by content hash in a
-`hook-guard-ok` file inside the checkout's git directory (`git rev-parse --git-dir`: `.git/`, or
-`.git/worktrees/<name>/` in a worktree, whose `.git` is a file), so unchanged code is not retested.
+After an edit to hook code, `PostToolUse` prints which events still lack a test (a warning, not a
+blocker: most Rust-side events have none yet). At the end of a turn with unpushed hook changes,
+`Stop` runs the hook unit tests and sends the model back while they fail. A passing run is cached
+by content hash in a `hook-guard-ok` file inside the checkout's git directory
+(`git rev-parse --git-dir`: `.git/`, or `.git/worktrees/<name>/` in a worktree, whose `.git` is a
+file), so unchanged code is not retested.

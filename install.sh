@@ -1,8 +1,7 @@
 #!/bin/sh
 # Install tango from a GitHub release: pick the package for this OS and CPU, check its
 # SHA-256 against the release's SHA256SUMS, unpack it under the tango home and link `tango`
-# into ~/.local/bin. The binary embeds the native core: no Node is needed (only the
-# `TANGO_CORE=ts` fallback runs the bundled Node CLI).
+# into ~/.local/bin. The binary embeds the native core: no Node is needed.
 #
 #   curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh
 #   TANGO_VERSION=v0.2.0 … | sh           a given release (default: the latest)

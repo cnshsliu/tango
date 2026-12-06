@@ -3,7 +3,7 @@
  * Docs guard for tango itself, run as a tango hook. Goal: every feature ships with its docs.
  *
  *   UserPromptSubmit: remember where the turn started (HEAD + a hash of each dirty file).
- *   Stop: if this turn changed code (src/, tui/src/, scripts/, bin/):
+ *   Stop: if this turn changed code (crates/tango-core/src/, tui/src/, scripts/):
  *     1. scripts/docs-check.mjs must pass (every tool, flag, config key, serve command, …
  *        named in the docs) — otherwise exit 2 with the gaps, every time;
  *     2. if no doc file changed this turn, exit 2 once with a reminder. When the model is sent
@@ -32,7 +32,8 @@ const ROOT = process.env.TANGO_PROJECT_DIR || process.cwd();
 const git = (...args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' }).stdout ?? '';
 
 /** paths whose change can change behaviour a user sees */
-export const isCode = (f) => /^(src|tui\/src|scripts|bin)\//.test(f) && !/\.test\.|\/tests?\//.test(f);
+/** the Rust core, the TUI and the repo scripts (the TS tree, `src/`, went with the TS on 2026-12-06) */
+export const isCode = (f) => /^(crates\/tango-core\/src|tui\/src|scripts)\//.test(f) && !/\/tests?\//.test(f);
 /** paths that count as documentation */
 export const isDoc = (f) => f === 'README.md' || f === 'AGENTS.md' || (/^docs\/.+\.md$/.test(f) && !f.startsWith('docs/notes/'));
 
@@ -80,7 +81,12 @@ export function changedSinceBase() {
 
 function coverageGaps() {
   const r = spawnSync(process.execPath, [join(ROOT, 'scripts/docs-check.mjs'), '--json'], { cwd: ROOT, encoding: 'utf8' });
-  return JSON.parse(r.stdout || '{"gaps":[]}').gaps;
+  if (r.status !== 0 && !r.stdout.trim().startsWith('{')) return [{ kind: 'docs-check', name: '(it crashed)', where: String(r.stderr).split('\n')[0] }];
+  try {
+    return JSON.parse(r.stdout).gaps;
+  } catch {
+    return [{ kind: 'docs-check', name: '(unreadable output)', where: String(r.stderr).split('\n')[0] }];
+  }
 }
 
 /** Decide for a Stop event: a message means "send the model back with it". */

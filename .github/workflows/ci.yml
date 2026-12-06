@@ -5,7 +5,8 @@
 #
 # A push of a tag `vX.Y.Z` is the release decision: the same packages then become a GitHub
 # Release with SHA256SUMS, which is what install.sh downloads. Bump the version first (the
-# three places tests/release.test.ts keeps in sync), write docs/releases/vX.Y.Z.md, then
+# three places: package.json, tui/Cargo.toml, crates/tango-core/Cargo.toml), write
+# docs/releases/vX.Y.Z.md, then
 # `git tag vX.Y.Z && git push origin vX.Y.Z`.
 #
 # Manual run (workflow_dispatch): checks and packages only, no release.
@@ -31,15 +32,17 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked -p tango-core
+      # the two repo guards are small Node scripts with no dependencies (docs coverage, hook tests)
       - uses: actions/setup-node@v7
         with:
           node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
       - run: node scripts/docs-check.mjs
-      - run: npm run test:hooks
-      - run: npm run test:ts
+      - run: node scripts/hooks/hook-guard.mjs --check
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
@@ -49,8 +52,7 @@ jobs:
       - run: cargo test --release --locked
         working-directory: tui
 
-  # The same checks on Windows. The TypeScript tests run with a per-test timeout (the suite is
-  # slower there); 5 minutes is above any real test and only ends a hang.
+  # The same Rust tests on Windows.
   check-windows:
     name: check and test (windows)
     runs-on: windows-2025
@@ -64,14 +66,6 @@ jobs:
         run: Add-Content -Path $env:GITHUB_PATH -Value "C:\ProgramData\chocolatey\bin"
       - run: rg --version
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run typecheck
-      # a per-test timeout: a test that hangs on Windows fails in minutes instead of holding the run
-      - run: node --import tsx --test --test-timeout=300000 "tests/*.test.ts"
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
@@ -80,74 +74,6 @@ jobs:
           workspaces: tui
       - run: cargo test --release --locked
         working-directory: tui
-
-  leaf-rust:
-    name: leaf Rust port (tango-core)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - run: cargo test -p tango-core
-      - run: cargo build -p tango-core
-      - run: npm run parity:leaf
-      - run: npm run parity:interop
-      - run: npm run parity:rules
-      - run: npm run parity:hooks
-      - run: npm run parity:collab
-      - run: npm run parity:providers
-      - run: npm run parity:tools
-      - run: npm run parity:more
-      - run: npm run parity:sched
-      - run: npm run parity:office
-      - run: npm run parity:web
-      - run: npm run parity:lsp
-      - run: npm run parity:webfetch
-      - run: npm run parity:lspclient
-      - run: npm run parity:task
-      - run: npm run parity:webfetch-tool
-      - run: npm run parity:modelutil
-      - run: npm run parity:anthropic
-      - run: npm run parity:openai-adapter
-      - run: npm run parity:registry
-      - run: npm run parity:project
-      - run: npm run parity:snapshot
-      - run: npm run parity:context
-      - run: npm run parity:worktrees
-      - run: npm run parity:doctor
-      - run: npm run parity:misc
-      - run: npm run parity:tool-schemas
-      - run: npm run parity:presets
-      - run: npm run parity:mcp
-      - run: npm run parity:mcp-remote
-
-  parity:
-    name: parity fixtures (TS reference)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
-      - run: node parity/replay.mjs
-      - uses: dtolnay/rust-toolchain@v1
-        with:
-          toolchain: stable
-      - run: cargo build -p tango-core --bin tango-serve
-      - run: npm run parity:serve-rust
-      - run: npm run parity:serve-cmds
-      - run: cargo build --release --locked
-        working-directory: tui
-      - run: npm run parity:cli
 
   build:
     name: package ${{ matrix.platform }}
@@ -183,12 +109,6 @@ jobs:
             binary: tui/target/aarch64-pc-windows-msvc/release/tango-tui.exe
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: npm
-      - run: npm ci
-      - run: npm run build
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
@@ -266,5 +186,5 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" --notes-file "$notes"
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" \
-              --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh\` — or download the package for your platform below and unpack it (needs Node 20+)."
+              --notes "Install: \`curl -fsSL https://raw.githubusercontent.com/cnshsliu/tango/main/install.sh | sh\` — or download the package for your platform below and unpack it."
           fi

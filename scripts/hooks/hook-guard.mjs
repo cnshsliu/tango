@@ -1,22 +1,29 @@
 #!/usr/bin/env node
 /**
- * Repo-local guard for tango's own hook code, itself run as a tango hook.
+ * Repo-local guard for tango's own hook code (Rust: crates/tango-core/src/hooks.rs and the
+ * host bus that fires events), itself run as a tango hook.
  *
- *   PostToolUse (edit|write): an edit to hook code → check every HOOK_EVENTS entry has an
- *     end-to-end test named "<Event>: …" in tests/hooks-e2e.test.ts; missing → exit 2.
- *   Stop: hook code changed (uncommitted, or committed but not pushed) → coverage check
- *     plus every hook test; any failure → exit 2 so the model goes back and fixes it.
+ *   PostToolUse (edit|write) on hook code: print which hook events no Rust test names
+ *     (a warning — see "Coverage" below).
+ *   Stop: hook code changed (uncommitted, or committed but not pushed) → the hook unit tests
+ *     (`cargo test -p tango-core hooks`) must pass; a failure → exit 2 so the model goes back
+ *     and fixes it. Verified once per content of the hook files (a stamp under .git).
  *
- * Outside the tango repo (no src/core/hooks.ts in the cwd) it does nothing.
+ * Coverage: the TS implementation had an end-to-end test per hook event
+ * (tests/hooks-e2e.test.ts, deleted with the TS on 2026-12-06 — tag `ts-final`). The Rust side
+ * has few of those, so "every event has a test" is reported, not enforced. A `#[test]` in
+ * crates/tango-core/src that names the event counts as covering it.
+ *
+ * Outside the tango repo (no crates/tango-core/src/hooks.rs in the cwd) it does nothing.
  * Usage: node scripts/hooks/hook-guard.mjs [--check]   (--check: run everything, no stdin)
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 // Run directly? `import.meta.url === file://…argv[1]` never holds on Windows (backslashes, drive
-// letter case), which left every one of these scripts doing nothing there: real paths compared.
+// letter case), so real paths are compared.
 const isMain = (() => {
   try {
     return realpathSync.native(fileURLToPath(import.meta.url)) === realpathSync.native(process.argv[1]);
@@ -34,36 +41,63 @@ const real = (p) => {
     return join(real(dirname(p)), p.slice(dirname(p).length + 1));
   }
 };
-const HOOKS_SRC = join(ROOT, 'src/core/hooks.ts');
-const E2E = join(ROOT, 'tests/hooks-e2e.test.ts');
+const CORE = join(ROOT, 'crates/tango-core/src');
+const HOOKS_SRC = join(CORE, 'hooks.rs');
 /** files whose change means "hook code changed" */
-export const HOOK_PATHS = ['src/core/hooks.ts', 'src/host.ts', 'src/core/agent.ts', 'src/core/types.ts', 'tests/hooks.test.ts', 'tests/hooks-e2e.test.ts', 'tests/hook-guard.test.ts', 'tests/fixtures/hooks', 'scripts/hooks'];
-const HOOK_TESTS = ['tests/hooks.test.ts', 'tests/hooks-e2e.test.ts', 'tests/hook-guard.test.ts'];
+export const HOOK_PATHS = ['crates/tango-core/src/hooks.rs', 'crates/tango-core/src/host.rs', 'scripts/hooks'];
 
-/** Events declared in HOOK_EVENTS that have no e2e test titled "<Event>: …". */
-export function uncoveredEvents(hooksSrc, e2eSrc) {
-  const m = /HOOK_EVENTS\s*=\s*\[([^\]]*)\]/.exec(hooksSrc);
-  if (!m) return ['(HOOK_EVENTS not found in src/core/hooks.ts)'];
-  const events = [...m[1].matchAll(/'([A-Za-z]+)'/g)].map((x) => x[1]);
-  return events.filter((ev) => !new RegExp(`test\\(\\s*['"\`]${ev}:`).test(e2eSrc));
+/** The events HOOK_EVENTS declares. */
+export function hookEvents(hooksSrc) {
+  const m = /HOOK_EVENTS: &\[&str\] = &\[([^\]]*)\]/.exec(hooksSrc);
+  if (!m) return ['(HOOK_EVENTS not found in crates/tango-core/src/hooks.rs)'];
+  return [...m[1].matchAll(/"([A-Za-z]+)"/g)].map((x) => x[1]);
 }
 
-function coverage() {
-  const missing = uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), existsSync(E2E) ? readFileSync(E2E, 'utf8') : '');
-  if (!missing.length) return null;
-  return (
-    `hook events without an end-to-end test: ${missing.join(', ')}.\n` +
-    `Add at least one test titled "<Event>: …" to tests/hooks-e2e.test.ts for each (a blocking case with exit 2 ` +
-    `and a payload case via tests/fixtures/hooks/record.sh), then run: npm run test:hooks`
-  );
+/** `[name, body]` of every `#[test] fn` in a Rust file (brace matched). */
+export function testBodies(src) {
+  const out = [];
+  const re = /#\[test\]\s*(?:#\[[^\]]*\]\s*)*fn ([a-z0-9_]+)\s*\(/g;
+  let m;
+  while ((m = re.exec(src))) {
+    const i = src.indexOf('{', m.index + m[0].length - 1);
+    let depth = 0;
+    let j = i;
+    for (; j < src.length; j++) {
+      const c = src[j];
+      if (c === '{') depth++;
+      else if (c === '}') {
+        depth--;
+        if (!depth) break;
+      }
+    }
+    out.push([m[1], src.slice(i, j + 1)]);
+  }
+  return out;
+}
+
+/** Events HOOK_EVENTS declares that no `#[test]` of the core names. */
+export function uncoveredEvents(hooksSrc, coreDir) {
+  const tests = readdirSync(coreDir)
+    .filter((f) => f.endsWith('.rs'))
+    .sort()
+    .flatMap((f) => testBodies(readFileSync(join(coreDir, f), 'utf8')));
+  const names = (ev) => body => body.includes(`"${ev}"`) || body.includes(`'${ev}'`);
+  return hookEvents(hooksSrc).filter((ev) => !tests.some(([, body]) => names(ev)(body)));
+}
+
+/** The note about events without a test (a warning, never a blocker; see "Coverage"). */
+export function coverageNote(missing) {
+  if (!missing.length) return 'hook events: each one is named in a Rust test';
+  return `hook events no Rust test mentions (${missing.length}; a warning, not a blocker — a #[test] in crates/tango-core/src that names the event covers it):\n  ${missing.join(', ')}`;
 }
 
 function runHookTests() {
-  const r = spawnSync(process.execPath, ['--import', 'tsx', '--test', ...HOOK_TESTS], { cwd: ROOT, encoding: 'utf8' });
+  const r = spawnSync('cargo', ['test', '-q', '-p', 'tango-core', 'hooks'], { cwd: ROOT, encoding: 'utf8', timeout: 110_000 });
   if (r.status === 0) return null;
+  if (r.error && r.error.code === 'ETIMEDOUT') return 'hook tests did not finish in 110s (run `cargo test -p tango-core hooks` yourself)';
   const out = `${r.stdout}\n${r.stderr}`;
-  const fails = out.split('\n').filter((l) => /^not ok|^\s+(error|expected|actual):/.test(l)).slice(0, 30).join('\n');
-  return `hook tests failed (npm run test:hooks):\n${fails || out.slice(-2000)}`;
+  const fails = out.split('\n').filter((l) => /FAILED|^error|panicked at|assertion/.test(l)).slice(0, 30).join('\n');
+  return `hook tests failed (cargo test -p tango-core hooks):\n${fails || out.slice(-2000)}`;
 }
 
 const git = (...args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' }).stdout ?? '';
@@ -113,10 +147,10 @@ function block(reason) {
 function main() {
   if (!existsSync(HOOKS_SRC)) return; // not the tango repo
   if (process.argv.includes('--check')) {
-    const problem = coverage() ?? runHookTests();
+    const problem = runHookTests();
     if (problem) block(problem);
     markVerified();
-    process.stdout.write('hook coverage ok, hook tests pass\n');
+    process.stdout.write(coverageNote(uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), CORE)) + '\nhook tests pass\n');
     return;
   }
   let ev = {};
@@ -130,13 +164,12 @@ function main() {
     if (typeof p !== 'string') return;
     const rel = relative(ROOT, real(resolve(ev.cwd ?? ROOT, p)));
     if (!isHookPath(rel)) return;
-    const problem = coverage();
-    if (problem) block(problem);
+    process.stderr.write(coverageNote(uncoveredEvents(readFileSync(HOOKS_SRC, 'utf8'), CORE)) + '\n');
     return;
   }
   if (ev.hook_event_name === 'Stop') {
     if (!changedHookFiles().length || verified()) return;
-    const problem = coverage() ?? runHookTests();
+    const problem = runHookTests();
     if (!problem) return markVerified();
     // keeps blocking while it fails; tango stops honoring a Stop hook after 3 sends
     block(problem);

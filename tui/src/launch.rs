@@ -60,33 +60,6 @@ pub fn parse(args: &[String], tty: bool) -> Option<Opts> {
     }
 }
 
-/// The repo root: this binary lives at <root>/tui/target/{release,debug}/,
-/// reached through the npm-link symlink, so resolve that first.
-pub fn repo_root() -> Option<PathBuf> {
-    let exe = plain_path(std::env::current_exe().ok()?.canonicalize().ok()?);
-    let root = exe.parent()?.parent()?.parent()?.parent()?.to_path_buf();
-    root.join("bin").join("tango.js").exists().then_some(root)
-}
-
-/// canonicalize() on Windows answers with a verbatim path, `\\?\D:\…`, which node cannot take
-/// as a module path (it read `\\?\D:` as a UNC host and looked for a directory called `D:`):
-/// the plain path, with the prefix removed (a UNC share keeps its leading `\\`).
-fn plain_path(p: PathBuf) -> PathBuf {
-    let s = p.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{rest}"))
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(rest)
-    } else {
-        p
-    }
-}
-
-/// `node <root>/bin/tango.js` — the Node CLI, run with the node on PATH.
-pub fn node_cli(root: &Path) -> (String, PathBuf) {
-    ("node".to_string(), root.join("bin").join("tango.js"))
-}
-
 fn tango_dir() -> PathBuf {
     match std::env::var_os("TANGO_HOME") {
         Some(d) => PathBuf::from(d),
@@ -148,19 +121,14 @@ pub fn latest_session(dir: &Path) -> Option<String> {
 }
 
 /// Apply an interactive launch: working directory and the TANGO_* environment
-/// the serve child reads (same mapping src/cli.ts launchTui used).
-pub fn apply(o: &Opts, root: Option<&Path>) -> Result<(), String> {
+/// the serve child reads.
+pub fn apply(o: &Opts) -> Result<(), String> {
     // SAFETY (set_var): runs at startup, before any thread is spawned
     if let Some(dir) = &o.cwd {
         std::env::set_current_dir(dir).map_err(|e| format!("--cwd {dir}: {e}"))?;
     }
     if std::env::var_os("TANGO_BIN").is_none() {
-        if core_is_rust() {
-            set_native_bin();
-        } else if let Some(root) = root {
-            let (node, cli) = node_cli(root);
-            unsafe { std::env::set_var("TANGO_BIN", tango_bin_value(&node, &cli)) };
-        }
+        set_native_bin();
     }
     let resume = match (&o.resume, o.cont) {
         (Some(id), _) => Some(id.clone()),
@@ -193,27 +161,7 @@ pub fn apply(o: &Opts, root: Option<&Path>) -> Result<(), String> {
     Ok(())
 }
 
-/// The `TANGO_BIN` value the TUI spawns: the program and the script, each double-quoted
-/// when it has a space (a Windows install under `C:\Program Files`, a user directory with a
-/// space in its name). The TUI's split_bin honors the quotes.
-pub fn tango_bin_value(node: &str, cli: &Path) -> String {
-    let quote = |s: &str| {
-        if s.contains(char::is_whitespace) {
-            format!("\"{s}\"")
-        } else {
-            s.to_string()
-        }
-    };
-    format!("{} {}", quote(node), quote(&cli.display().to_string()))
-}
-
-/// Which core runs: the native one (default) or, for `TANGO_CORE=ts`, the Node CLI — the
-/// fallback kept for one release after the rewrite (docs/rust-migration.md).
-pub fn core_is_rust() -> bool {
-    std::env::var("TANGO_CORE").map(|v| v != "ts").unwrap_or(true)
-}
-
-/// The native session child is this binary with `serve`: `TANGO_BIN` names it unless the
+/// The session child is this binary with `serve`: `TANGO_BIN` names it unless the
 /// launch environment already did (the quoted form is the one child.rs splits).
 pub fn set_native_bin() {
     if std::env::var_os("TANGO_BIN").is_none()
@@ -222,28 +170,6 @@ pub fn set_native_bin() {
         let s = exe.to_string_lossy().into_owned();
         let value = if s.contains(' ') { format!("\"{s}\"") } else { s };
         unsafe { std::env::set_var("TANGO_BIN", value) };
-    }
-}
-
-/// Replace this process with the Node CLI, passing the original args through.
-pub fn exec_node(root: &Path, args: &[OsString]) -> ! {
-    let (node, cli) = node_cli(root);
-    let mut cmd = std::process::Command::new(&node);
-    cmd.arg(&cli).args(args);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let e = cmd.exec(); // only returns on failure
-        eprintln!("tango: cannot run {node} {}: {e}", cli.display());
-        std::process::exit(1);
-    }
-    #[cfg(not(unix))]
-    match cmd.status() {
-        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
-        Err(e) => {
-            eprintln!("tango: cannot run {node} {}: {e}", cli.display());
-            std::process::exit(1);
-        }
     }
 }
 
@@ -279,12 +205,12 @@ mod tests {
         let o = p(&["--language", "zh"], true).unwrap();
         assert_eq!(o.language.as_deref(), Some("zh"), "--language zh|en|auto, for this run");
         assert_eq!(p(&["--language", "auto"], true).unwrap().language.as_deref(), Some("auto"));
-        assert_eq!(p(&["--language"], true), None, "missing value: Node says what it takes");
-        assert_eq!(p(&["--language", "french"], true), None, "not one of them: Node reports it");
+        assert_eq!(p(&["--language"], true), None, "missing value: the CLI says what it takes");
+        assert_eq!(p(&["--language", "french"], true), None, "not one of them: the CLI reports it");
     }
 
     #[test]
-    fn everything_else_goes_to_the_node_cli() {
+    fn everything_else_goes_to_the_cli() {
         assert_eq!(p(&[], false), None, "pipes / launchd");
         assert_eq!(p(&["list", "files"], true), None, "one-shot prompt");
         for sub in ["task", "serve", "doctor"] {
@@ -296,29 +222,13 @@ mod tests {
         assert_eq!(
             p(&["-y", "--readonly"], true),
             None,
-            "Node reports the conflict"
+            "the CLI reports the conflict"
         );
         assert_eq!(p(&["-m"], true), None, "missing value");
         assert_eq!(
             p(&["--weird"], true),
             None,
-            "unknown flags are prompt text in Node"
-        );
-    }
-
-    #[test]
-    fn a_verbatim_path_becomes_a_plain_one() {
-        assert_eq!(plain_path(PathBuf::from(r"\\?\D:\a\tango\tui\target\release\tango-tui.exe")), PathBuf::from(r"D:\a\tango\tui\target\release\tango-tui.exe"));
-        assert_eq!(plain_path(PathBuf::from(r"\\?\UNC\server\share\tango\x.exe")), PathBuf::from(r"\\server\share\tango\x.exe"));
-        assert_eq!(plain_path(PathBuf::from("/opt/t/tui/target/release/tango-tui")), PathBuf::from("/opt/t/tui/target/release/tango-tui"));
-    }
-
-    #[test]
-    fn tango_bin_quotes_paths_with_spaces() {
-        assert_eq!(tango_bin_value("node", Path::new("/opt/t/bin/tango.js")), "node /opt/t/bin/tango.js");
-        assert_eq!(
-            tango_bin_value("C:\\Program Files\\nodejs\\node.exe", Path::new("C:\\Users\\L Wang\\tango\\bin\\tango.js")),
-            "\"C:\\Program Files\\nodejs\\node.exe\" \"C:\\Users\\L Wang\\tango\\bin\\tango.js\""
+            "unknown flags are prompt text for the CLI"
         );
     }
 
