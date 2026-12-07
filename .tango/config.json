@@ -1,14 +1,14 @@
 {
   "hooks": {
     "UserPromptSubmit": [
-      { "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/docs-guard.mjs\"", "timeout": 10 }
+      { "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" docs-guard", "timeout": 10 }
     ],
     "PostToolUse": [
-      { "matcher": "edit|write", "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/hook-guard.mjs\"", "timeout": 10 }
+      { "matcher": "edit|write", "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" hook-guard", "timeout": 10 }
     ],
     "Stop": [
-      { "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/hook-guard.mjs\"", "timeout": 120 },
-      { "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/docs-guard.mjs\"", "timeout": 30 }
+      { "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" hook-guard", "timeout": 120 },
+      { "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" docs-guard", "timeout": 30 }
     ]
   }
 }

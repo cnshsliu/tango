@@ -406,6 +406,21 @@ mod tests {
     }
 
     #[test]
+    fn the_flagship_is_the_dearest_reasoning_model() {
+        let s = |id: &str, input: f64, reasoning: bool| {
+            json!({"id": format!("xai/{id}"), "model": id, "reasoning": reasoning, "cost": {"input": input}})
+        };
+        let specs = vec![
+            s("grok-4.7", 2.0, true),
+            s("grok-4.7-fast", 0.2, true),
+            s("grok-4.20", 2.0, true),
+            s("grok-4.7-non-reasoning", 2.0, false),
+        ];
+        let m = default_from_specs(&specs).unwrap();
+        assert_eq!(m["id"], "xai/grok-4.20", "dearest prompt price wins; a tie keeps the API's last");
+        assert!(default_from_specs(&[]).is_none());
+    }
+
     fn claims_and_form() {
         let p = jwt_payload("x.eyJzdWIiOiJ1MSIsImV4cCI6MTc2NDk2MDAwMH0.sig");
         assert_eq!(p["sub"], "u1");
@@ -518,6 +533,24 @@ fn specs_from_list(models: &[Value]) -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+/// The model a fresh login switches to when the session is on no `xai/…` model: the flagship of
+/// the session's list — the chat model with the dearest prompt price (ties keep the API's order).
+/// None: the list is not known yet (the picker still shows it once it is).
+pub fn session_default_model() -> Option<Value> {
+    default_from_specs(&session_specs())
+}
+
+fn default_from_specs(specs: &[Value]) -> Option<Value> {
+    specs
+        .iter()
+        .filter(|s| s["reasoning"] == json!(true))
+        .max_by(|a, b| {
+            let price = |s: &Value| s["cost"]["input"].as_f64().unwrap_or(0.0);
+            price(a).partial_cmp(&price(b)).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .cloned()
 }
 
 /// Whether the session's model list (when known) offers this spec: `model` or the id's tail.

@@ -1,0 +1,13 @@
+[package]
+name = "tango-guard"
+version = "0.2.0"
+edition = "2021"
+description = "tango's repo guards: docs coverage, and the test-every-hook-event rule (no Node needed)"
+license = "MIT"
+publish = false
+
+# The binary is `tango-guard`; `tui/` does not depend on it (it is development tooling, not shipped).
+[dependencies]
+regex = "1"
+serde_json = "1"
+sha2 = "0.10"

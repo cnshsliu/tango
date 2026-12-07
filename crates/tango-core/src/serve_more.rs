@@ -503,9 +503,52 @@ impl Serve {
         });
         match r {
             Ok(e) => {
-                let email = e["email"].as_str().unwrap_or("");
-                self.notice(self.ui(&format!("✓ 已登录 Grok：{email}（/model 选 xai/… 即可用）"), &format!("✓ Logged in to Grok: {email} (pick an xai/… model with /model)")));
-                self.ok(&cmd, json!({"provider": "grok", "loggedIn": true, "email": email}))
+                let email = e["email"].as_str().unwrap_or("").to_string();
+                // The login switches this session to the session's flagship model, unless it is
+                // on an xai model already (the one chosen stays). The config default is not
+                // touched: `/model <id> save` is how a model becomes the default.
+                let cur = self.model()["id"].as_str().unwrap_or("").to_string();
+                let switched = if cur.starts_with("xai/") {
+                    None
+                } else {
+                    crate::grok_auth::session_default_model().map(|m| {
+                        let id = m["id"].as_str().unwrap_or("").to_string();
+                        // an effort the new model does not take is dropped for this session only
+                        let efforts = crate::reasoning::efforts_for(&m);
+                        let dropped = {
+                            let mut live = self.live.lock().unwrap();
+                            match &live.effort {
+                                Some(eff) if !efforts.contains(eff) => live.effort.take(),
+                                _ => None,
+                            }
+                        };
+                        self.switch_model(&m);
+                        (id, dropped)
+                    })
+                };
+                let msg = match &switched {
+                    Some((id, _)) => self.ui(
+                        &format!("✓ 已登录 Grok：{email} — 模型已切到 {id}"),
+                        &format!("✓ Logged in to Grok: {email} — model switched to {id}"),
+                    ),
+                    None if cur.starts_with("xai/") => self.ui(
+                        &format!("✓ 已登录 Grok：{email}（仍在 {cur}）"),
+                        &format!("✓ Logged in to Grok: {email} (still on {cur})"),
+                    ),
+                    None => self.ui(
+                        &format!("✓ 已登录 Grok：{email}（/model 选 xai/… 即可用）"),
+                        &format!("✓ Logged in to Grok: {email} (pick an xai/… model with /model)"),
+                    ),
+                };
+                self.notice(msg);
+                let mut d = json!({"provider": "grok", "loggedIn": true, "email": email});
+                if let Some((id, dropped)) = switched {
+                    d["model"] = json!(id);
+                    if let Some(x) = dropped {
+                        d["effortDropped"] = json!(x);
+                    }
+                }
+                self.ok(&cmd, d)
             }
             Err(e) => self.fail(&cmd, e),
         }

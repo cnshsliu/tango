@@ -488,7 +488,7 @@ fn is_pct(s: &str) -> bool {
 
 impl Serve {
     /// The agent's model switch from the immediate lane: live state + the session's model entry.
-    fn switch_model(&self, m: &Value) {
+    pub(super) fn switch_model(&self, m: &Value) {
         self.live.lock().unwrap().model = m.clone();
         let _ = self.st().set_model(m["id"].as_str().unwrap_or(""));
     }

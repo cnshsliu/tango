@@ -187,8 +187,9 @@ tui/target/release/tango-tui                                                    
 `-r`, `-m`, `-y`, `--readonly`, `--cwd`, `tango tui`) opens the TUI in that process. Everything
 else (prompts, `task`, `serve`, `doctor`, `--help`, pipes) runs in the same process too: the
 binary embeds the core (`crates/tango-core`), and the session's `serve` child is this binary with
-`serve`, so neither Node nor a launcher process is involved. To put it on PATH run
-`npm link` from the checkout (`package.json`'s `bin` names it) or link the file yourself. A
+`serve`, so neither Node nor a launcher process is involved. To put it on PATH, link
+the file yourself: `ln -s "$PWD/tui/target/release/tango-tui" /usr/local/bin/tango` (and
+`tang` for the short name, which `tango` also answers to). Nothing needs Node or npm. A
 release package holds `install.sh`, `install.ps1`, `VERSION` and `tui/target/release/tango-tui`
 under one root. tango was a TypeScript program until 2026-12-06; the last commit with it is the
 tag `ts-final` (history and rationale: [docs/rust-migration.md](docs/rust-migration.md)).
@@ -201,9 +202,9 @@ running its own `tango --version` and `tango doctor`. The `check` job runs on ub
 a `check-windows` job repeats the TUI tests on windows-2025; the build waits for both.
 The packages are kept as workflow artifacts for two weeks, named `dev.<commit>`. A release is
 a decision, not a push: tag `vX.Y.Z` and the same packages become a GitHub Release with
-`SHA256SUMS` and generated notes — what `install.sh` downloads. The version lives in three
-places (`package.json`, `tui/Cargo.toml`, `crates/tango-core/Cargo.toml`); nothing checks that
-they are equal, so bump all three before tagging. `scripts/package.sh <version> <platform> <out-dir>
+`SHA256SUMS` and generated notes — what `install.sh` downloads. The version lives in two
+places (`tui/Cargo.toml`, `crates/tango-core/Cargo.toml`); nothing checks that they are equal,
+so bump both before tagging. `scripts/package.sh <version> <platform> <out-dir>
 [binary]` builds one package by hand from a built tree.
 
 ## CLI
@@ -220,7 +221,7 @@ tango doctor           the /doctor checks in the shell (git, home, key, proxy, s
 tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
                         no argument shows who is logged in
 tango logout [grok]     forget that login
-tango tui              start the Rust TUI from node (dev; TANGO_TUI=<path> picks the binary)
+tango tui              start the TUI in this process (an interactive launch does the same; `TANGO_TUI=<path>` picks another binary)
 tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
 tango task list        scheduled tasks (also `tango task` alone)
 tango task add <name> <interval> <prompt...> [--mode auto|readonly]
@@ -235,7 +236,7 @@ another live tango holds open stay). "Said in" includes a `/send` message or a h
 it. An id you name yourself still resolves.
 
 `tango doctor` prints what `/doctor` shows in the TUI — git, whether the tango home is writable, the
-model's key (whether one resolves, never the key), the proxy handling, node, secret redaction, the
+model's key (whether one resolves, never the key), the proxy handling, secret redaction, the
 remote presets copy in use and the language servers, with the install command for a missing one —
 then returns to the shell. It opens no
 session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` checks another model's key,
@@ -907,7 +908,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
 | during a turn | `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
-| login | `login` (`provider` `grok`; empty = status → `{provider,loggedIn,email,expired}` or an error when not logged in; with `grok` it runs the PKCE flow beside the queue, reports by `notice`, answers `{provider,loggedIn:true,email}`), `logout` (`provider`) — the session is `~/.grok/auth.json`, the one the Grok CLI reads; xAI model specs without their own key use it |
+| login | `login` (`provider` `grok`; empty = status → `{provider,loggedIn,email,expired}` or an error when not logged in; with `grok` it runs the PKCE flow beside the queue, reports by `notice`, answers `{provider,loggedIn:true,email}`, plus `model` — and `effortDropped` when the session's effort does not fit — when it switched the session to the login's flagship `xai/…` model because it was on no `xai/…` model; the config default is not rewritten), `logout` (`provider`) — the session is `~/.grok/auth.json`, the one the Grok CLI reads; xAI model specs without their own key use it |
 | someday | `someday` (`text`: empty lists `{items:[{n,id,createdAt,cwd,text}]}`, other text appends to `~/.tango/someday.json` and answers `added` + `items`, `rm <n>` removes that line of the list) — kept for reference only: never in the context, never shown to the model |
 | sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
 | memory and skills | `memory` (→ `text`, `path`), `remember` (`text`), `skills` (→ `skills`), `preset_save` / `preset_get` (`name`, `text`), `preset_list` (→ `presets`), `init` (`force`; writes AGENTS.md) |
@@ -930,7 +931,9 @@ prompt; terminals that don't know the sequence ignore it. Markers are directives
  directive form: `?choice` / `?todos` / `?done` stand alone on their line, `?suggest` may sit inline;
  backticked or mid-sentence mentions of a marker are prose and never create to-dos or choices.
  A `?choice` block from the model opens a
-pick panel (↑↓/click, Enter, or an option number + Enter). Long questions and option labels wrap inside the
+pick panel (↑↓/click, Enter, or an option number + Enter). An option with no letter in its label (a bare
+number such as `4. 1`) and an option that repeats an earlier one are left out, each with its annotation; a block
+of nothing else opens no panel. Long questions and option labels wrap inside the
 panel — it grows to 100 columns on a wide terminal, and on a narrow one its key hint wraps too, so nothing is
 cut off. Its last line takes your own answer: type it
 there (the input box below shows no draft while the panel is open) and Enter sends it, framed by the
@@ -1425,7 +1428,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
 | `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
-Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. While logged in, the session is the **only** credential models of provider `xai` use — their own `apiKey` and `XAI_API_KEY` are ignored until `tango logout grok`; `--models` shows `grok login` as their source, and the picker lists the models the session offers as `xai/<model>` under **Grok login** — straight from `api.x.ai/v1/models` (cached an hour under the tango home), so a login is all it takes: no preset or `models.json` entry has to name them. Each row carries the context window and list prices the API reports; image and video models stay out, aliases are not listed as rows. A stale preset the session does not offer reads `your Grok login does not include …`. Without a session the presets apply as before. Nothing else turns the session on or off: logging out (`tango logout grok`) is how it stops being used.
+Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. While logged in, the session is the **only** credential models of provider `xai` use — their own `apiKey` and `XAI_API_KEY` are ignored until `tango logout grok`; `--models` shows `grok login` as their source, and the picker lists the models the session offers as `xai/<model>` under **Grok login** — straight from `api.x.ai/v1/models` (cached an hour under the tango home), so a login is all it takes: no preset or `models.json` entry has to name them. A login (`tango login grok`, `/login grok`) also switches the running session to the flagship of that list — the reasoning model with the dearest prompt price — when the session is on no `xai/…` model; the default in `config.json` is left alone. Each row carries the context window and list prices the API reports; image and video models stay out, aliases are not listed as rows. A stale preset the session does not offer reads `your Grok login does not include …`. Without a session the presets apply as before. Nothing else turns the session on or off: logging out (`tango logout grok`) is how it stops being used.
 | `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |
@@ -1482,7 +1485,8 @@ crates/tango-core/src/        the core: a Rust library (tango-core), no UI
   bin/tango-serve.rs   `serve` as a stand-alone binary
 tui/src/                     the TUI (a Rust binary that embeds the core): app.rs is the screens,
                              launch.rs the entry, keys.rs the key actions, lang.rs the two languages
-scripts/hooks/               the repo's own guards (docs coverage, hook tests), run as tango hooks
+crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
+                             binary, run as tango hooks and by CI
 shared/                      tables the core reads at compile time (the built-in model list)
 ```
 
@@ -1497,15 +1501,16 @@ Design rules (keep them):
 ## Development
 
 ```sh
-npm test                      # everything below, in order
-npm run test:core             # cargo test -p tango-core
-npm run test:tui              # cargo test in tui/
-npm run test:hooks            # the hook tests (see "Adding a hook event")
-npm run docs-check            # docs coverage (see below)
-npm run build                 # the TUI binary: tui/target/release/tango-tui
+cargo test -p tango-core       # the core
+(cd tui && cargo test)        # the TUI
+cargo test -p tango-guard     # the repo guards themselves
+target/debug/tango-guard hook-guard --check   # hook coverage + the hook tests (see "Adding a hook event")
+target/debug/tango-guard docs-check           # docs coverage (see below)
+(cd tui && cargo build --release)             # the TUI binary: tui/target/release/tango-tui
 ```
 
-`npm` here is only a runner for these commands: the repo has no npm dependencies. Among the TUI
+Build the guards once with `cargo build -p tango-guard` (the commands below assume it). There is
+no Node and no npm in the repo: the guards are the `crates/tango-guard` crate. Among the TUI
 tests is the slash-command sync check: TUI handlers, `/help`, `docs/handbook.md` and the command
 list above must agree.
 
@@ -1515,7 +1520,7 @@ Rust tests are what CI runs now.
 ### Docs coverage
 
 Docs are part of every feature: other agents may compare tango by reading these docs alone.
-`node scripts/docs-check.mjs` reads the Rust source and lists every tool, CLI flag and subcommand,
+`target/debug/tango-guard docs-check` reads the Rust source and lists every tool, CLI flag and subcommand,
 config key, serve command and frame, env var, hook event and TUI key action that the docs
 don't name (in backticks or a code block, in the section it belongs to), plus a config key the
 README's table names that the source never reads. The inventories are read off the source by
@@ -1523,7 +1528,7 @@ pattern (`match name { … }` arms, `"type": "…"` frames, `cfg["key"]`), so th
 exact as those patterns. Slash commands are checked by a cargo test against `SLASH`, the
 handbook reference and the list above.
 
-In this repo `scripts/hooks/docs-guard.mjs` also runs as project hooks (`.tango/config.json`).
+In this repo `tango-guard docs-guard` also runs as project hooks (`.tango/config.json`).
 `UserPromptSubmit` records where the turn started. At `Stop`, if the turn changed code under
 `crates/tango-core/src/`, `tui/src/` or `scripts/`, it sends the model back while coverage has gaps, and
 once more if no doc file (`README.md`, `AGENTS.md`, `docs/*.md` outside `docs/notes/`) changed.
@@ -1536,17 +1541,18 @@ Add it to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs`, document it under "
 `crates/tango-core/src/host_hook_tests.rs`: each builds the real event bus with a hook command
 that really runs (plain `sh`, it records the JSON it was given), fires the event, and checks the
 payload the hook received and what the bus did with its answer (a veto, `additionalContext`, a
-`continue: false`). `npm run test:hooks` requires every event to be named by a test and runs the
+`continue: false`). `target/debug/tango-guard hook-guard --check` requires every event to be named by a test and runs the
 hook unit tests (`cargo test -p tango-core hooks`).
 
 The repo enforces the test part on itself: `.tango/config.json` runs
-`scripts/hooks/hook-guard.mjs` as project hooks. They apply once you trust the tango checkout
+`tango-guard hook-guard` as project hooks (the command builds the guard when needed, then runs
+it). They apply once you trust the tango checkout
 (the TUI asks on first start, or `/trust yes`):
 
 ```json
 { "hooks": {
-  "PostToolUse": [{ "matcher": "edit|write", "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/hook-guard.mjs\"", "timeout": 10 }],
-  "Stop":        [{ "command": "node \"$TANGO_PROJECT_DIR/scripts/hooks/hook-guard.mjs\"", "timeout": 120 }]
+  "PostToolUse": [{ "matcher": "edit|write", "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" hook-guard", "timeout": 10 }],
+  "Stop":        [{ "command": "cargo build -q -p tango-guard 2>/dev/null; exec \"$TANGO_PROJECT_DIR/target/debug/tango-guard\" hook-guard", "timeout": 120 }]
 } }
 ```
 

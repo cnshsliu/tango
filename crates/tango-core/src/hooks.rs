@@ -269,8 +269,8 @@ mod tests {
     fn exit2_blocks_and_context_collects() {
         let mut cfg = BTreeMap::new();
         cfg.insert("PreToolUse".to_string(), parse_hook_entries(&json!([
-            {"command":"node -e \"process.stdout.write(JSON.stringify({additionalContext:'from hook'}))\""},
-            {"command":"node -e \"process.stderr.write('no rm'); process.exit(2)\""}
+            {"command":"printf '%s' '{\"additionalContext\":\"from hook\"}'"},
+            {"command":"printf '%s' 'no rm' >&2; exit 2"}
         ])));
         let o = run_hooks(&cfg, "PreToolUse", &json!({"tool_name":"bash"}), ".", Some("bash"), None);
         assert_eq!(o.block.as_deref(), Some("no rm"));
@@ -279,7 +279,7 @@ mod tests {
     #[test]
     fn timeout_kills_and_does_not_block() {
         let mut cfg = BTreeMap::new();
-        cfg.insert("Stop".to_string(), parse_hook_entries(&json!([{"command":"node -e \"setTimeout(()=>{},5000)\"","timeout":0.5}])));
+        cfg.insert("Stop".to_string(), parse_hook_entries(&json!([{"command":"sleep 5","timeout":0.5}])));
         let o = run_hooks(&cfg, "Stop", &json!({}), ".", None, None);
         assert!(o.block.is_none());
         assert!(o.stop.is_none());

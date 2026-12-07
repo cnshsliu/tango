@@ -745,6 +745,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tango-guard"
+version = "0.2.0"
+dependencies = [
+ "regex",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "tinystr"
 version = "0.8.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

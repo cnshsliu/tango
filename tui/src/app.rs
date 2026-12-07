@@ -1150,7 +1150,6 @@ fn version_text(d: &Value) -> String {
         let dirty = if d["dirty"].as_bool() == Some(true) { t(" +未提交改动", " +uncommitted changes") } else { "" };
         out.push_str(&format!("\n  commit    {c}{dirty}"));
     }
-    out.push_str(&format!("\n  node      {}", s("node")));
     out.push_str(&format!("\n  platform  {}", s("platform")));
     out.push_str(&format!("\n  protocol  {}", d["protocol"].as_u64().map(|p| p.to_string()).unwrap_or("?".into())));
     out.push_str(&format!("\n  model     {}", s("model")));
@@ -5116,6 +5115,9 @@ impl App {
         let mut choice_options: Vec<ChoiceOption> = Vec::new();
         let mut choice_preview: Vec<String> = Vec::new();
         let mut last_text = String::new();
+        // the option just read was left out (nothing to choose, or a repeat): the indented
+        // line under it is its annotation and is left out too
+        let mut skipped_option = false;
         let mut i = 0;
         while i < lines.len() {
             let line = lines[i].trim_end();
@@ -5125,6 +5127,7 @@ impl App {
                 continue;
             }
             if in_fence {
+                skipped_option = false;
                 self.push(format!("  {line}"), Tone::Muted);
                 i += 1;
                 continue;
@@ -5144,9 +5147,13 @@ impl App {
             // annotations for the option above
             if in_choice {
                 if let Some(rest) = Self::option_label(line) {
-                    choice_options.push(ChoiceOption {
-                        label: rest.to_string(),
-                        note: None, act: None });
+                    skipped_option = !Self::option_says_something(rest)
+                        || choice_options.iter().any(|o| Self::option_key(&o.label) == Self::option_key(rest));
+                    if !skipped_option {
+                        choice_options.push(ChoiceOption {
+                            label: rest.to_string(),
+                            note: None, act: None });
+                    }
                     i += 1;
                     continue;
                 }
@@ -5155,7 +5162,7 @@ impl App {
                     i += 1;
                     continue;
                 }
-                let indented = line.starts_with("   ") || line.starts_with('\t');
+                let indented = !skipped_option && (line.starts_with("   ") || line.starts_with('\t'));
                 if indented && let Some(last) = choice_options.last_mut() {
                     last.note = Some(line.trim().to_string());
                     i += 1;
@@ -5168,6 +5175,7 @@ impl App {
                 }
                 // first non-option line closes the block; fall through to render it
                 in_choice = false;
+                skipped_option = false;
             }
             // side suggestion: strip the marker (wherever it sits in the line), keep the
             // text in context, park it in todo
@@ -5351,6 +5359,19 @@ impl App {
             .or_else(|| after.strip_prefix(") "))
             .map(str::trim)
             .filter(|rest| !rest.is_empty())
+    }
+
+    /// Does this option label give the user anything to choose? A label with no letter in it
+    /// — a bare number, punctuation, an arrow — is noise the model left between the real
+    /// options (`4. 1`, `5. 2`), not a choice.
+    fn option_says_something(label: &str) -> bool {
+        label.chars().any(|c| c.is_alphabetic())
+    }
+
+    /// What makes two option labels the same choice: letters only, case and whitespace and
+    /// emphasis ignored, so `**现在就改**` repeats `现在就改`.
+    fn option_key(label: &str) -> String {
+        label.chars().filter(|c| !c.is_whitespace() && *c != '*' && *c != '`').flat_map(|c| c.to_lowercase()).collect()
     }
 
     /// Re-flow a markdown table into fixed-width terminal columns (CJK-aware padding).
@@ -20153,13 +20174,14 @@ mod tests {
         assert_eq!(sentv["cmd"], "version");
         app.frame(
             json!({"type": "result", "id": sentv["id"], "ok": true, "data": {"version": "0.0.1", "protocol": 1,
-                "commit": "abc1234 2026-11-30", "dirty": true, "node": "v22.0.0", "platform": "darwin-arm64",
+                "commit": "abc1234 2026-11-30", "dirty": true, "platform": "darwin-arm64",
                 "root": "/opt/tango", "model": "mock/mock"}}),
             &mut serve,
         );
         let text = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         assert!(text.contains("tango 0.0.1") && text.contains("abc1234") && text.contains("/opt/tango"), "{text}");
         assert!(text.contains(env!("CARGO_PKG_VERSION")), "TUI version shown: {text}");
+        assert!(text.contains("platform  darwin-arm64") && !text.contains("node"), "no node line in a Rust-only build: {text}");
         serve.sent.pop();
         app.run_slash("/cd sub", &mut serve);
         let sent4: Value = serde_json::from_str(&serve.sent[2]).unwrap();
@@ -22858,6 +22880,39 @@ mod tests {
         dblclick(&mut app, 0, 3);
         assert!(app.viewer.is_none(), "double-click off the path opens nothing");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_option_with_nothing_to_choose_or_one_that_repeats_is_left_out() {
+        let mut app = App::new();
+        // the model left bare numbers and a repeat among the options
+        app.stream = "怎么开始？\n?choice\n1. 开始读码\n   只读不改\n2. 先改 origin\n3. 先不动\n4. 1\n   这行是 4 的注释\n5. 2\n6. **开始读码**\n   重复项的注释\n7. ——\n\n正文".into();
+        app.commit_stream();
+        let c = app.choices.as_ref().expect("the panel opened");
+        let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, vec!["开始读码", "先改 origin", "先不动"]);
+        assert_eq!(c.options[0].note.as_deref(), Some("只读不改"), "a kept option keeps its annotation");
+        assert_eq!(c.options[2].note, None, "a left-out option's annotation does not land on the one before it");
+        assert!(app.todos.iter().all(|t| !matches!(&t.kind, TodoKind::Choice { options, .. } if options.len() != 3)));
+    }
+
+    #[test]
+    fn a_choice_of_bare_numbers_alone_shows_no_panel() {
+        let mut app = App::new();
+        app.stream = "选哪个？\n?choice\n1. 2\n2. 3\n\n正文".into();
+        app.commit_stream();
+        assert!(app.choices.is_none());
+        assert!(app.todos.is_empty());
+    }
+
+    #[test]
+    fn an_option_key_ignores_case_space_and_emphasis() {
+        assert!(App::option_says_something("现在就改"));
+        assert!(App::option_says_something("30 分钟"));
+        assert!(!App::option_says_something("1"));
+        assert!(!App::option_says_something("-->"));
+        assert_eq!(App::option_key("**Now** do it"), App::option_key("now doit"));
+        assert_ne!(App::option_key("改 origin"), App::option_key("改 upstream"));
     }
 
     #[test]

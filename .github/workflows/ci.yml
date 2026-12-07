@@ -5,7 +5,7 @@
 #
 # A push of a tag `vX.Y.Z` is the release decision: the same packages then become a GitHub
 # Release with SHA256SUMS, which is what install.sh downloads. Bump the version first (the
-# three places: package.json, tui/Cargo.toml, crates/tango-core/Cargo.toml), write
+# two places: tui/Cargo.toml, crates/tango-core/Cargo.toml), write
 # docs/releases/vX.Y.Z.md, then
 # `git tag vX.Y.Z && git push origin vX.Y.Z`.
 #
@@ -36,14 +36,12 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      # Node first: two hook tests in the core run their hook command with `node -e`, and the
-      # two repo guards below are small Node scripts with no dependencies
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
       - run: cargo test --locked -p tango-core
-      - run: node scripts/docs-check.mjs
-      - run: node scripts/hooks/hook-guard.mjs --check
+      # the repo guards (docs coverage, hook-event tests) are Rust too: no Node anywhere
+      - run: cargo build --locked -p tango-guard
+      - run: target/debug/tango-guard docs-check
+      - run: target/debug/tango-guard hook-guard --check
+      - run: cargo test --locked -p tango-guard
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
