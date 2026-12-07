@@ -362,11 +362,10 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     let store = if let Some(r) = &args.resume {
         SessionStore::open(&dir, &resolve_session_id(r)?).map_err(|e| e.to_string())?
     } else if args.cont {
-        let latest = SessionStore::list(&dir, false)
-            .into_iter()
-            .find(|s| s["parent"].is_null())
-            .ok_or("no sessions to continue yet")?;
-        SessionStore::open(&dir, latest["id"].as_str().unwrap_or("")).map_err(|e| e.to_string())?
+        // the newest session of this directory, not of the whole machine
+        let latest = SessionStore::latest_in(&dir, std::path::Path::new(&start_cwd))
+            .ok_or_else(|| format!("no session of this directory to continue yet ({start_cwd})"))?;
+        SessionStore::open(&dir, &latest).map_err(|e| e.to_string())?
     } else {
         let at = args.cwd.clone().unwrap_or_else(|| start_cwd.clone());
         let branch = std::process::Command::new("git")

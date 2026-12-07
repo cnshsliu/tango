@@ -485,6 +485,23 @@ impl SessionStore {
     }
 
     /// All sessions, newest first; skips meta-less and content-less files unless include_empty.
+    /// Is `a` the directory `cwd` now is? Text first, then both resolved through symlinks
+    /// (`/tmp` and `/private/tmp`, a checkout reached by another path).
+    pub fn same_dir(a: &str, cwd: &Path) -> bool {
+        let a = std::path::Path::new(a);
+        a == cwd
+            || std::fs::canonicalize(a).ok().zip(std::fs::canonicalize(cwd).ok()).is_some_and(|(x, y)| x == y)
+    }
+
+    /// `tango -c`: the newest session that ran in `cwd` (SessionStore.list order). A session
+    /// is of the directory it was started in — its meta `cwd` — wherever `/cd` took it later.
+    pub fn latest_in(dir: &Path, cwd: &Path) -> Option<String> {
+        Self::list(dir, false)
+            .into_iter()
+            .find(|x| x["parent"].is_null() && x["cwd"].as_str().is_some_and(|c| Self::same_dir(c, cwd)))
+            .and_then(|x| x["id"].as_str().map(String::from))
+    }
+
     pub fn list(dir: &Path, include_empty: bool) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
         let Ok(rd) = std::fs::read_dir(dir) else {

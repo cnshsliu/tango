@@ -67,11 +67,12 @@ fn tango_dir() -> PathBuf {
     }
 }
 
-/// `tango -c`: the newest session by its meta createdAt (SessionStore.list order).
+/// `tango -c`: the newest session that was started in `cwd`, by its meta createdAt.
 /// The meta entry is always a session file's first line, and renames keep createdAt.
 /// A file without a content entry — a start that was never prompted, see
-/// SessionStore.sweepEmpty — is not a session and is skipped.
-pub fn latest_session(dir: &Path) -> Option<String> {
+/// SessionStore.sweepEmpty — is not a session and is skipped. A session of another
+/// directory is never picked, however recent: `-c` continues this directory's work.
+pub fn latest_session(dir: &Path, cwd: &Path) -> Option<String> {
     use std::io::BufRead;
     let mut best: Option<(String, String)> = None;
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
@@ -90,6 +91,9 @@ pub fn latest_session(dir: &Path) -> Option<String> {
             continue;
         };
         if meta["kind"] != "meta" {
+            continue;
+        }
+        if !meta["cwd"].as_str().is_some_and(|c| tango_core::session::SessionStore::same_dir(c, cwd)) {
             continue;
         }
         // what was said in, sent to, handed over to or summarized in it (sessionHoldsContent)
@@ -133,7 +137,8 @@ pub fn apply(o: &Opts) -> Result<(), String> {
     let resume = match (&o.resume, o.cont) {
         (Some(id), _) => Some(id.clone()),
         (None, true) => Some(
-            latest_session(&tango_dir().join("sessions")).ok_or(t("还没有可续的会话", "no sessions to continue yet"))?,
+            latest_session(&tango_dir().join("sessions"), &std::env::current_dir().map_err(|e| e.to_string())?)
+                .ok_or(t("这个目录还没有可续的会话", "no session of this directory to continue yet"))?,
         ),
         _ => None,
     };
@@ -256,20 +261,41 @@ mod tests {
             "{\"kind\":\"meta\",\"id\":\"txt\",\"createdAt\":\"2027-01-01T00:00:00Z\"}\n",
         );
         assert_eq!(
-            latest_session(&dir).as_deref(),
-            Some("new"),
-            "the newest one that holds something"
+            latest_session(&dir, Path::new("/")).as_deref(),
+            None,
+            "a session without a cwd belongs to no directory"
         );
+        let set_cwd = |name: &str, cwd: &str| {
+            let p = dir.join(name);
+            let body = std::fs::read_to_string(&p).unwrap().replacen("\"createdAt\"", &format!("\"cwd\":\"{}\",\"createdAt\"", cwd), 1);
+            std::fs::write(p, body).unwrap();
+        };
+        // the newest session ran elsewhere; this directory's newest is the older one
+        set_cwd("new.jsonl", "/elsewhere");
+        // old.jsonl held meta only so far (the "not a session" case above): give it a prompt
+        std::fs::write(
+            dir.join("old.jsonl"),
+            std::fs::read_to_string(dir.join("old.jsonl")).unwrap()
+                + "{\"kind\":\"message\",\"ts\":\"2026-01-01T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[]}}\n",
+        )
+        .unwrap();
+        set_cwd("old.jsonl", &dir.display().to_string());
+        assert_eq!(
+            latest_session(&dir, &dir).as_deref(),
+            Some("old"),
+            "the newest one of this directory that holds something"
+        );
+        assert_eq!(latest_session(&dir, &dir.canonicalize().unwrap()).as_deref(), Some("old"), "through a symlink");
         w(
             "onlymail.jsonl",
-            "{\"kind\":\"meta\",\"id\":\"onlymail\",\"createdAt\":\"2026-04-01T00:00:00Z\"}\n{\"kind\":\"mail\",\"ts\":\"2026-04-01T00:00:01Z\",\"from\":\"x\",\"text\":\"hi\"}\n",
+            "{\"kind\":\"meta\",\"id\":\"onlymail\",\"cwd\":\"/\",\"createdAt\":\"2026-04-01T00:00:00Z\"}\n{\"kind\":\"mail\",\"ts\":\"2026-04-01T00:00:01Z\",\"from\":\"x\",\"text\":\"hi\"}\n",
         );
         assert_eq!(
-            latest_session(&dir).as_deref(),
+            latest_session(&dir, Path::new("/")).as_deref(),
             Some("onlymail"),
             "a message sent to it counts"
         );
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(latest_session(&dir), None);
+        assert_eq!(latest_session(&dir, Path::new("/")), None);
     }
 }

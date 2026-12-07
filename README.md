@@ -202,7 +202,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 
 | flag | short | meaning |
 | --- | --- | --- |
-| `--continue` | `-c` | continue the most recent session (one nothing was said in does not count) |
+| `--continue` | `-c` | continue the most recent session started in the current directory (one nothing was said in does not count; a session of another directory is never picked, however recent) |
 | `--resume [id]` | `-r` | continue a given session (id, id prefix, or the id's last `-` part, e.g. `0ad2040a8182`). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
 | `--model <id>` | `-m` | model for this run (fuzzy: `sonnet` finds `tknet/claude-sonnet-5-5`) |
 | `--language <lang>` | | the TUI's own text in `zh` or `en` for this run, or `auto` (the first of `LC_ALL`, `LC_MESSAGES`, `LANG` that names a locale: `zh*` is Chinese, anything else English). Not saved — `/language` saves — and nothing to a one-shot prompt |

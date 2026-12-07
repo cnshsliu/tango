@@ -12,7 +12,7 @@ pub const HELP: &str = r#"tango __V__ — a light agent harness
 
 usage:
   tango                  fullscreen TUI (new session)
-  tango -c               TUI, continue the most recent session
+  tango -c               TUI, continue the most recent session started in this directory
   tango -r <id>          TUI, resume a session by id or prefix
   tango -r               TUI, pick the session from a list first, then resume it
   tango -m <model>       pick a model (see --models)
@@ -1054,16 +1054,15 @@ fn spawn_tui(args: &Args) -> i32 {
     } else if args.pick {
         cmd.env("TANGO_PICK_SESSION", "1");
     } else if args.cont {
-        let latest = crate::session::SessionStore::list(&sessions_dir(), false)
-            .into_iter()
-            .find(|x| x["parent"].is_null());
+        // the newest session of this directory, not of the whole machine
+        let latest = std::env::current_dir().ok().and_then(|d| crate::session::SessionStore::latest_in(&sessions_dir(), &d));
         match latest {
             None => {
-                eprintln!("{}", red("no sessions to continue yet"));
+                eprintln!("{}", red("no session of this directory to continue yet"));
                 return 1;
             }
             Some(l) => {
-                cmd.env("TANGO_RESUME", l["id"].as_str().unwrap_or(""));
+                cmd.env("TANGO_RESUME", &l);
             }
         }
     }
@@ -1102,15 +1101,15 @@ fn launch_tui(args: &Args, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
             } else if args.pick {
                 std::env::set_var("TANGO_PICK_SESSION", "1");
             } else if args.cont {
-                match crate::session::SessionStore::list(&sessions_dir(), false)
-                    .into_iter()
-                    .find(|x| x["parent"].is_null())
-                {
+                match crate::session::SessionStore::latest_in(
+                    &sessions_dir(),
+                    &std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                ) {
                     None => {
-                        eprintln!("{}", red("no sessions to continue yet"));
+                        eprintln!("{}", red("no session of this directory to continue yet"));
                         return 1;
                     }
-                    Some(l) => std::env::set_var("TANGO_RESUME", l["id"].as_str().unwrap_or("")),
+                    Some(l) => std::env::set_var("TANGO_RESUME", l),
                 }
             }
             if let Some(m) = &args.model {
