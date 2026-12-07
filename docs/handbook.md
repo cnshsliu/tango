@@ -452,11 +452,15 @@ To stop being asked about something specific without going fully `auto`, add an 
 /permissions add tool:web_fetch       always allow one tool
 /permissions add path:src             allow writes under src/ (not src-old/)
 /permissions add bash:git status      allow commands starting with "git status"
+/permissions add global bash:git push allow it in every project (~/.tango/config.json)
 /permissions                          list rules · /permissions rm <rule> removes one
 ```
 
 Rules are saved in the project's personal `.tango/config.local.json` (outside a project: in
-`~/.tango/config.json`); `/permissions` labels each rule with its file. They apply at once, everywhere they are
+`~/.tango/config.json`). A **global grant** is a rule in that global file: it holds in every
+project and directory and adds up with each project's rules. `/permissions add global <rule>`
+writes one and `/permissions rm global <rule>` removes it; in a permission dialog, `g`
+(全局始终允许) saves the call's rules there, where `a` keeps them to the project; `/permissions` labels each rule with its file. They apply at once, everywhere they are
 in force: an `a` pressed in one window counts in every open session from its next decision on,
 and after `/cd` the rules of the directory you are in now apply (the ones you left stop). They
 only turn "ask" into "allow" and never
@@ -692,7 +696,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/interrupt` | Stop the current turn (same as Ctrl+C) |
 | `/mcp [add <名字>]` | MCP servers and the tools they provide, each with its address or the reason it is down. `/mcp add context7` adds a well-known remote server (Context7, DeepWiki, GitHub, Sentry) to `~/.tango/config.json`; GitHub and Sentry also need a token in `GITHUB_PAT` / `SENTRY_ACCESS_TOKEN`. `/restart` connects it |
 | `/plugins` | Installed local plugins |
-| `/permissions [add\|rm <rule>]` | List, add or remove allow rules |
+| `/permissions [add\|rm [global] <rule>]` | List, add or remove allow rules (`global`: `~/.tango/config.json`, every project) |
 | `/import claude-code\|grok\|codex [path]` | Copy another agent's allow list into tango's rules |
 | `/config` | View the merged config and the files it came from |
 | `/trust [yes\|no]` | Whether this project's hooks, rules and MCP servers apply. Bare: show state and ask |

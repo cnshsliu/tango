@@ -457,11 +457,15 @@ first-class: per-model `reasoningField` (qwen/dashscope `reasoning_content` by d
 
 Three rule kinds, persisted in `permissions.allow` and live via `/permissions` (which adds to the
 project's personal `.tango/config.local.json`, or the global file outside a project):
+A rule in the global `~/.tango/config.json` is a **global grant**: it holds in every project and
+directory, with no trust step, and adds up with the project's rules. `/permissions add global <rule>`
+writes one; in a permission dialog `g` (全局始终允许) saves the call's rules there, where `a` saves
+them to the project only. `/permissions rm global <rule>` removes one from the global file.
 `tool:<name>` (always allow that tool), `path:<prefix>` (allow writes under a path — relative to
 cwd or absolute, segment-boundary matched so `src` never matches `src-evil/`), `bash:<prefix>`
 (first command tokens, so `bash:git status` matches `git status -s` but not `git_status`).
 Rules never override readonly mode; they only turn "ask" into "allow". Answering `a`
-(始终允许) in a permission dialog creates such rules for the pending call — `bash:git
+(始终允许) in a permission dialog creates such rules for the pending call (in the project's personal file) — `bash:git
 branch` for `git branch -D x`, the directory for an outside write, `tool:<name>` otherwise — and
 allows the call (it no longer flips the session to auto mode). A command line with several
 `; && || |` segments gets one rule per segment: `osascript … && rm -f x` saves `bash:osascript`
@@ -584,7 +588,7 @@ encodings; or change session files that already exist.
   and open upward (a dropdown beside the button), while the other pickers stay centered; in the input box, a click moves the cursor there, drag selects text and release copies it, and a
   double-click selects the whole prompt and copies it (paste chips expand to the full pasted
   text), the highlight clearing on the next key; the permission modal takes `c` to copy the pending command before
-  answering y/n/a. `/mouse off` still hands selection back to the terminal natively.
+  answering y/n/a/g. `/mouse off` still hands selection back to the terminal natively.
 - **Clipboard** (`/clipboard auto|osc52|native`, config `clipboard`): every copy (selection,
   `/copy`, viewer `c`, prompt menu, session id) goes through one path and confirms with a toast
   (`✓ 已复制 N 个字符到剪贴板`) in the chat's top-right corner that disappears after 2 seconds; only a
@@ -858,7 +862,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | --- | --- |
 | settings | `set_language` (`language`: `auto`, `zh` or `en`, also a locale such as `zh-CN`; saved to config.json; → `language`), `set_effort` (`level`: one the current model takes, or `off`; → `effort`, `efforts`; one it does not take is an error naming those it does), `set_plan` (`on`; → `plan`, `model`, `contextWindow`, `warning` when `roles.plan` is unknown), `set_autocompact` (`value`, 0 = off), `set_statusline` (`template`, null clears), `hygiene` (→ `items`, `days`, `snoozed`), `hygiene_set` (`kind`, `name`, `enabled`), `hygiene_close_all`, `hygiene_snooze`, `set_bubble_fill` (`fill`: tint the user bubble's background; default false = rounded border only), `set_bubble` (`bubble`), `set_animations` (`animations`), `set_ascii` (`ascii`), `set_clipboard` (`clipboard`: auto, osc52 or native) |
 | config and trust | `config_show` (→ merged `config`, `sources`, `line`), `trust_status` (→ `root`, `trusted`, `gated`, `line`), `set_trust` (`trusted` → `reload`: restart serve to apply) |
-| permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
+| permissions | `permissions_list` (→ `allow` with each rule's layer), `permissions_add` / `permissions_remove` (`rule`, optional `scope: "global"` for `~/.tango/config.json` → `allow`, `path` of the file written), `import` (`source`: claude-code, grok or codex; `path` → `imported`, `skipped`) |
 | version | `version` (→ `version`, `protocol`, `commit` + `dirty` for a git checkout else null, `node`, `platform`, `root`, `model`) |
 | git | `git_state` (→ `inside`, `dirty`, `ahead` — null without an upstream —, `branch`, `sig` — a fingerprint of the working tree, null outside a repo; the TUI's idle-rule labels, and `sig` lets the `commit` label retire after a `/commit` turn that changed nothing), `git_commit` (`message` → `short`, `message`; the typed-`/commit <message>` path: `git add -A` first, new files included), `git_push` (→ `pushed`) |
 | shell | `shell` (`command` → `output`, `code`): the `!cmd` escape — runs in the local shell, no model turn; output capped at 200k, killed after 120s |
@@ -884,7 +888,7 @@ so supporting terminals swap whole frames and streaming or animation never flick
 it). The TUI also reports its state to the terminal with OSC 7501 ([Program Status
 Protocol](https://www.superlogical.com/rex/docs/build/program-status), `app=tango`), sent only on
 change: `idle` at the input box (including a collapsed `?choice` panel), `working` while a turn
-runs, `blocked:kind=permission` while the y/n/a dialog is open, `blocked:kind=question` while a
+runs, `blocked:kind=permission` while the y/n/a/g dialog is open, `blocked:kind=question` while a
 `?choice` panel is open, and `clear` while Neovim owns the terminal and on exit. Orca uses this to
 recognize a tango pane and to type `orca orchestration check` mail notes only when tango is at its
 prompt; terminals that don't know the sequence ignore it. Markers are directives only in their
@@ -901,7 +905,7 @@ ask as a lead-in ending in `": "` (关于…，Tango 在等你选择: …) in th
 you write is sent — and the ask is settled: it leaves `/todo` and never takes the panel again (a `?suggest`
 answered in free text likewise). Tab still preloads that lead-in in the input box for a longer edit; Esc clears the
 typed words first, then hides the panel. Also: mouse wheel scrolling, streaming answers, thinking lines, tool status lines with
-durations, a centered permission modal (y/n/a), and an input block. Every dialog's key hint is its last row inside the frame,
+durations, a centered permission modal (y/n/a/g), and an input block. Every dialog's key hint is its last row inside the frame,
 one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does
 what pressing the key does; words that aren't keys (`输入`, `滚轮`) stay plain. The input block has a tinted background (its own
 shade in the light theme) with a left bar colored by risk — plan orange, auto red, readonly gray,
@@ -1324,6 +1328,7 @@ Old binary .xls/.ppt are refused with a hint to re-save as .xlsx/.pptx. `brew in
 gives much better PDF output than the PDFKit fallback. Counts as a read for permissions.
 
 `office_write` creates .docx (markdown-ish text: `#` headings, lists, `| tables |`, **bold**)
+`g` saves the same rules to the global `~/.tango/config.json`, so every project stops asking.
 and .xlsx (tab-separated rows, or `[{name, rows}]` for several sheets — the same shape
 `office_read` prints, so read → edit → write round-trips). No dependencies; the generated files
 open in Word, WPS, Numbers and macOS textutil. Counts as a write for permissions.
@@ -1392,7 +1397,7 @@ Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the b
 | `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |
 | `warming` | keep prompt caches warm: `true` or `{ "interval": 240, "duration": 1800 }` (see "Session warming") | edit |
 | `statusline` | status bar template with `{model} {mode} {cost} {ctx} {pct} {session} {tokens}` | `/statusline` |
-| `permissions` | `{ "allow": [rules] }` (see "Permissions rules"; trust-gated in project files) | `/permissions add` |
+| `permissions` | `{ "allow": [rules] }` (see "Permissions rules"; trust-gated in project files; in this global file a rule holds in every project) | `/permissions add global` |
 | `extraDirs` | extra writable directories (trust-gated in project files) | `/add_dir` |
 | `hooks` | lifecycle hooks (see "Hooks"; trust-gated in project files) | edit |
 | `roles` | models for `driver`, `subagent`, `longContext`, `plan` | `/agents` |
@@ -1407,7 +1412,7 @@ A session merges up to three config files, lowest first:
 | --- | --- | --- |
 | global | `~/.tango/config.json` | `/theme`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/model` write here |
 | project shared | `<git toplevel>/.tango/config.json` | committed with the repo |
-| project personal | `<main checkout>/.tango/config.local.json` | `/permissions add`, `/import`, `/add_dir` write here; tango adds it to `.git/info/exclude` |
+| project personal | `<main checkout>/.tango/config.local.json` | `/permissions add`, the dialog's `a`, `/import`, `/add_dir` write here; tango adds it to `.git/info/exclude`. The dialog's `g` and `/permissions add global` write to the global file |
 
 CLI flags and environment variables still win over all three. Single values come from the
 nearest layer. `permissions.allow`, `extraDirs` and each hook event's list add up across layers;

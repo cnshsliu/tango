@@ -273,6 +273,24 @@ fn str_list(v: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `cfg` with `rules` appended to `permissions.allow` (no duplicates, other keys kept).
+pub fn with_allow_added(cfg: &Value, rules: &[String]) -> Value {
+    let mut c = cfg.clone();
+    c["permissions"] = json!({"allow": add_unique(&c["permissions"]["allow"], rules)});
+    c
+}
+
+/// `cfg` with one rule dropped from `permissions.allow`.
+pub fn with_allow_dropped(cfg: &Value, raw: &str) -> Value {
+    let mut c = cfg.clone();
+    let keep: Vec<String> = str_list(&c["permissions"]["allow"])
+        .into_iter()
+        .filter(|x| x != raw)
+        .collect();
+    c["permissions"] = json!({"allow": keep});
+    c
+}
+
 fn add_unique(list: &Value, more: &[String]) -> Vec<String> {
     let mut out = str_list(list);
     for m in more {
@@ -319,13 +337,48 @@ impl Serve {
         Ok((path, self.effective().0))
     }
 
+    /// `scope: "global"` on `permissions_add` / `permissions_remove`: the rule goes into
+    /// `~/.tango/config.json`, so it holds in every directory, not only this project.
+    fn global_scope(cmd: &Value) -> bool {
+        arg(cmd, "scope") == "global"
+    }
+
+    fn global_file(&self) -> String {
+        crate::paths::tango_dir()
+            .join("config.json")
+            .to_string_lossy()
+            .into_owned()
+    }
+
     fn add_rules(&self, rules: &[String]) -> Result<(String, Value), String> {
         let rules = rules.to_vec();
         self.edit_nearest(move |mut c| {
-            let allow = add_unique(&c["permissions"]["allow"], &rules);
-            c["permissions"] = json!({"allow": allow});
+            c["permissions"] = json!({"allow": add_unique(&c["permissions"]["allow"], &rules)});
             c
         })
+    }
+
+    fn add_rules_global(&self, rules: &[String]) -> Result<String, String> {
+        let rules = rules.to_vec();
+        crate::config::update_config(|m| {
+            if let Value::Object(n) = with_allow_added(&Value::Object(m.clone()), &rules) {
+                *m = n;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        self.refresh_live_rules();
+        Ok(self.global_file())
+    }
+
+    fn remove_rule_global(&self, raw: &str) -> Result<String, String> {
+        crate::config::update_config(|m| {
+            if let Value::Object(n) = with_allow_dropped(&Value::Object(m.clone()), raw) {
+                *m = n;
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        self.refresh_live_rules();
+        Ok(self.global_file())
     }
 
     pub(super) fn add_rules_pub(&self, rules: &[String]) -> Result<String, String> {
@@ -407,9 +460,15 @@ impl Serve {
             "permissions_list" => self.permissions_list(cmd),
             "permissions_add" => {
                 let raw = crate::jsstr::trim(&arg(cmd, "rule")).to_string();
-                match crate::permissions::parse_rule(&raw)
-                    .and_then(|_| self.add_rules(&[raw.clone()]))
-                {
+                let saved = crate::permissions::parse_rule(&raw).and_then(|_| {
+                    if Self::global_scope(cmd) {
+                        self.add_rules_global(&[raw.clone()])
+                            .map(|path| (path, self.effective().0))
+                    } else {
+                        self.add_rules(&[raw.clone()])
+                    }
+                });
+                match saved {
                     Ok((path, c)) => self.ok(
                         cmd,
                         json!({"allow": str_list(&c["permissions"]["allow"]), "path": path}),
@@ -418,7 +477,13 @@ impl Serve {
                 }
             }
             "permissions_remove" => {
-                match self.permissions_remove(&crate::jsstr::trim(&arg(cmd, "rule")).to_string()) {
+                let raw = crate::jsstr::trim(&arg(cmd, "rule")).to_string();
+                let removed = if Self::global_scope(cmd) {
+                    self.remove_rule_global(&raw)
+                } else {
+                    self.permissions_remove(&raw)
+                };
+                match removed {
                     Ok(path) => {
                         self.refresh_live_rules();
                         self.ok(cmd, json!({"allow": str_list(&self.effective().0["permissions"]["allow"]), "path": path}))
@@ -814,5 +879,41 @@ impl Serve {
             d["effortDropped"] = json!(x);
         }
         self.ok(cmd, d);
+    }
+}
+
+#[cfg(test)]
+mod global_scope_tests {
+    use super::*;
+    use crate::permissions::{decide, parse_rule, AllowRule, Decision};
+
+    #[test]
+    fn allow_edits_keep_the_other_keys_and_merge_across_layers() {
+        let global = with_allow_added(
+            &json!({"model": "m", "permissions": {"allow": ["tool:diff"]}}),
+            &["bash:git push".into(), "tool:diff".into()],
+        );
+        assert_eq!(global["model"], "m");
+        assert_eq!(
+            global["permissions"]["allow"],
+            json!(["tool:diff", "bash:git push"])
+        );
+        let dropped = with_allow_dropped(&global, "tool:diff");
+        assert_eq!(dropped["permissions"]["allow"], json!(["bash:git push"]));
+
+        // a global rule and a project rule add up: the gate sees both, in any directory
+        let project = json!({"permissions": {"allow": ["bash:cargo test"]}});
+        let merged = crate::project_config::merge_layer(&dropped, &project, Some("/w"));
+        let rules: Vec<AllowRule> = merged["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| parse_rule(v.as_str().unwrap_or("")).ok())
+            .collect();
+        let call = json!({"name": "bash", "input": {"command": "git push origin main"}});
+        assert_eq!(
+            decide("ask", &call, "/other/project", &rules, &[]),
+            Decision::Allow
+        );
     }
 }

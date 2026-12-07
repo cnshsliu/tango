@@ -577,6 +577,7 @@ enum Pending {
     PermissionsList,
     PermissionsAdd,
     /// a second+ rule of one "a" press (multi-segment command): saved silently
+    PermissionsAddGlobal,
     PermissionsAddQuiet,
     Import,
     PermissionsRemove,
@@ -6820,20 +6821,28 @@ impl App {
             }
             "/permissions" => {
                 let arg = rest.trim();
-                if let Some(rule) = arg.strip_prefix("add ") {
-                    let id = serve.command(
-                        "permissions_add",
-                        vec![("rule", Value::String(rule.trim().into()))],
-                    );
+                // `add global <rule>` / `rm global <rule>`: ~/.tango/config.json, every project
+                let scope = |action: &str| -> Option<(bool, &str)> {
+                    let rest = arg.strip_prefix(action)?.trim_start();
+                    match rest.strip_prefix("global ") {
+                        Some(rule) => Some((true, rule.trim())),
+                        None => Some((false, rest)),
+                    }
+                };
+                let kv = |rule: &str, global: bool| {
+                    let mut kv = vec![("rule", Value::String(rule.into()))];
+                    if global {
+                        kv.push(("scope", Value::String("global".into())));
+                    }
+                    kv
+                };
+                if let Some((global, rule)) = scope("add ") {
+                    let id = serve.command("permissions_add", kv(rule, global));
                     self.pending.push((id, Pending::PermissionsAdd));
-                } else if let Some(rule) = arg
-                    .strip_prefix("rm ")
-                    .or_else(|| arg.strip_prefix("remove "))
+                } else if let Some((global, rule)) =
+                    scope("rm ").or_else(|| scope("remove "))
                 {
-                    let id = serve.command(
-                        "permissions_remove",
-                        vec![("rule", Value::String(rule.trim().into()))],
-                    );
+                    let id = serve.command("permissions_remove", kv(rule, global));
                     self.pending.push((id, Pending::PermissionsRemove));
                 } else {
                     let id = serve.command("permissions_list", vec![]);
@@ -9183,6 +9192,26 @@ impl App {
                             vec![("rule", Value::String(rule.clone()))],
                         );
                         self.pending.push((id, if rule == &rules[0] { Pending::PermissionsAdd } else { Pending::PermissionsAddQuiet }));
+                    }
+                    self.answer(serve, true);
+                }
+                // g: the same rules, saved globally — ~/.tango/config.json, so every
+                // project stops asking, not only this one
+                KeyCode::Char('g') | KeyCode::Char('G') => {
+                    let rules: Vec<String> = self
+                        .permission
+                        .as_ref()
+                        .map(Self::always_rules)
+                        .unwrap_or_default();
+                    for rule in &rules {
+                        let id = serve.command(
+                            "permissions_add",
+                            vec![
+                                ("rule", Value::String(rule.clone())),
+                                ("scope", Value::String("global".into())),
+                            ],
+                        );
+                        self.pending.push((id, if rule == &rules[0] { Pending::PermissionsAddGlobal } else { Pending::PermissionsAddQuiet }));
                     }
                     self.answer(serve, true);
                 }
@@ -11793,7 +11822,7 @@ impl App {
                                 .unwrap_or_default();
                             if items.is_empty() {
                                 self.push(
-                                    t("暂无允许规则 · /permissions add tool:diff|path:src|bash:git status", "No allow rules yet · /permissions add tool:diff|path:src|bash:git status"),
+                                    t("暂无允许规则 · /permissions add [global] tool:diff|path:src|bash:git status", "No allow rules yet · /permissions add [global] tool:diff|path:src|bash:git status"),
                                     Tone::Muted,
                                 );
                             } else {
@@ -11810,7 +11839,16 @@ impl App {
                                 Tone::Success,
                             );
                         }
-                        // a later segment's rule of the same "a" press: saved, not re-announced
+                        (Pending::PermissionsAddGlobal, true) => {
+                            self.push(
+                                tr!(
+                                    "规则已加入全局配置，所有项目生效 → {}" | "Rule added globally, in effect in every project → {}",
+                                    d["path"].as_str().unwrap_or("config.json")
+                                ),
+                                Tone::Success,
+                            );
+                        }
+                        // a later segment's rule of the same "a"/"g" press: saved, not re-announced
                         (Pending::PermissionsAddQuiet, true) => {}
 
                         (Pending::Import, true) => {
@@ -14772,6 +14810,7 @@ impl App {
                 Some(what) => hint.push_str(&tr!(" · a 始终允许（记住 {what}）" | " · a always allow (remember {what})")),
                 None => hint.push_str(t(" · a 始终允许", " · a always allow")),
             }
+            hint.push_str(t(" · g 全局始终允许", " · g always allow, all projects"));
             hint.push_str(t(" · c 复制命令", " · c copy the command"));
             if total > max_rows {
                 hint = tr!(
@@ -15800,6 +15839,60 @@ mod tests {
             App::always_hint(&p("bash", "osascript -e x; rm -f y")).as_deref(),
             Some("osascript · rm")
         );
+    }
+
+    #[test]
+    fn permission_g_saves_the_rule_globally() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.permission = Some(Permission {
+            request: 7,
+            name: "bash".into(),
+            detail: "git branch -D backup-pre-split".into(),
+            reason: "deletes a branch".into(),
+            brief: String::new(),
+            rules: Vec::new(),
+        });
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE),
+            &mut serve,
+        );
+        let add: Value = serde_json::from_str(
+            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+        )
+        .unwrap();
+        assert_eq!(add["rule"], "bash:git branch");
+        assert_eq!(add["scope"], "global");
+        let ans: Value = serde_json::from_str(
+            serve.sent.iter().find(|m| m.contains("\"permission\"")).expect("answered"),
+        )
+        .unwrap();
+        assert_eq!(ans["allow"], true);
+        assert!(app.permission.is_none());
+
+        // /permissions add global <rule> and rm global <rule> carry the same scope
+        let mut serve = Serve::mock();
+        app.run_slash("/permissions add global bash:cargo test", &mut serve);
+        let add: Value = serde_json::from_str(
+            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+        )
+        .unwrap();
+        assert_eq!((add["rule"].as_str(), add["scope"].as_str()), (Some("bash:cargo test"), Some("global")));
+        let mut serve = Serve::mock();
+        app.run_slash("/permissions rm global bash:cargo test", &mut serve);
+        let rm: Value = serde_json::from_str(
+            serve.sent.iter().find(|m| m.contains("permissions_remove")).expect("rule removed"),
+        )
+        .unwrap();
+        assert_eq!(rm["scope"], "global");
+        // without the word, the rule stays with the project
+        let mut serve = Serve::mock();
+        app.run_slash("/permissions add bash:cargo test", &mut serve);
+        let add: Value = serde_json::from_str(
+            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+        )
+        .unwrap();
+        assert!(add["scope"].is_null());
     }
 
     #[test]
