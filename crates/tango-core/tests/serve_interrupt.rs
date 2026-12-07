@@ -191,8 +191,15 @@ fn start(blocker: Blocker) -> (Fixture, Child, mpsc::Receiver<Value>) {
         .unwrap(),
     )
     .unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tango-serve"))
-        .args(["--cwd", ws.to_str().unwrap(), "-m", "mock/mock"])
+    // the freshly built serve by default; TANGO_SERVE_BIN names another (an installed release)
+    let custom = std::env::var("TANGO_SERVE_BIN").ok();
+    let serve_bin = custom.clone().unwrap_or_else(|| env!("CARGO_BIN_EXE_tango-serve").into());
+    let mut child = Command::new(serve_bin)
+        // the tango binary takes the subcommand; tango-serve is serve already
+        .args(if custom.is_some() { ["serve"].as_slice() } else { [].as_slice() })
+        .arg("--cwd")
+        .arg(&ws)
+        .args(["-m", "mock/mock"])
         .env_clear()
         .env("PATH", std::env::join_paths(path).unwrap())
         .env("HOME", &home)
