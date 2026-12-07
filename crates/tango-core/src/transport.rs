@@ -4,8 +4,37 @@
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
+
+/// How long the turn waits for the next SSE line before it looks at the interrupt flag. A line
+/// is read on another thread (the socket read cannot be cut short): a model that keeps one line
+/// going without a newline for minutes must not hold a Ctrl+C until the line ends.
+const LINE_TICK: Duration = Duration::from_millis(100);
+
+/// The SSE lines of a response, one message per line, read on their own thread: an empty line
+/// is EOF, an `Err` the read error. The thread ends with the response; when the turn is
+/// interrupted first, it is left to finish on its own (it holds the socket, nothing else).
+fn read_lines<R: std::io::Read + Send + 'static>(
+    reader: BufReader<R>,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            let mut raw = Vec::new();
+            let next = match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => Ok(Vec::new()),
+                Ok(_) => Ok(raw),
+                Err(e) => Err(e),
+            };
+            if tx.send(next).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
 
 pub const DEFAULT_RETRIES: u64 = 10;
 const RETRY_BASE_MS: u64 = 1000;
@@ -288,8 +317,7 @@ fn stream_once(
         )
     };
     let res = post_json(spec, &url, &headers, &body, r, on_retry)?;
-    let mut reader = BufReader::new(res.into_reader());
-    let mut raw: Vec<u8> = Vec::new();
+    let lines = read_lines(BufReader::new(res.into_reader()));
     let mut handle = |line: &str, fold: &mut Fold, started: &mut bool| -> Result<(), StreamFail> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let Some(data) = line.strip_prefix("data:") else {
@@ -319,10 +347,15 @@ fn stream_once(
         if r.abort.load(Ordering::Relaxed) {
             return Err(StreamFail::aborted());
         }
-        raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
-            Ok(0) => break,
-            Ok(_) => {
+        // a tick at a time: a quiet socket yields Timeout, and the loop looks at the flag again
+        let line = match lines.recv_timeout(LINE_TICK) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        match line {
+            Ok(raw) if raw.is_empty() => break,
+            Ok(raw) => {
                 let line = String::from_utf8_lossy(&raw);
                 let line = line.strip_suffix('\n').unwrap_or(&line).to_string();
                 if !raw.ends_with(b"\n") {
@@ -403,5 +436,65 @@ pub fn stream(
                 attempt += 1;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    /// A model that keeps one SSE line going a byte at a time: no newline arrives for seconds.
+    #[test]
+    fn an_interrupt_ends_a_stream_inside_an_unterminated_line() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let saved = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            loop {
+                let Ok(k) = s.read(&mut buf) else { break };
+                if k == 0 || String::from_utf8_lossy(&buf[..k]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+            let _ = s.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"");
+            for _ in 0..40 {
+                if s.write_all(b"x").is_err() {
+                    return;
+                }
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            let _ = s.write_all(b"\"}}]}\n\ndata: [DONE]\n\n");
+        });
+        let abort = Arc::new(AtomicBool::new(false));
+        let timer = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(800));
+            timer.store(true, Ordering::Relaxed);
+        });
+        let spec = json!({"id": "t/m", "api": "openai-completions", "baseUrl": format!("http://{addr}/v1"), "apiKey": "k", "retries": 0});
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let r = Request { spec: &spec, req: &req, retries: Some(0.0), abort: abort.clone() };
+        let t0 = std::time::Instant::now();
+        let out = stream(&r, &mut |_| {}, &mut |_| {});
+        let elapsed = t0.elapsed();
+        match saved {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        assert!(matches!(&out, Err(e) if e.aborted), "{out:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the interrupt waited {elapsed:?} for the line to end"
+        );
+        // the fake model keeps its line going to the end on its own; nothing waits for it
+        drop(server);
     }
 }

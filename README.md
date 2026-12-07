@@ -397,6 +397,9 @@ running when it lands is killed, and no further hook of that turn starts (`Sessi
 one event that still runs: it closes the session, not the turn). A hook that started something
 in the background (`cmd &`) does not wait for it: its output is drained for 100 ms after the hook
 exits and the turn moves on.
+The model's stream obeys the same rule: an interrupt is honored within 100 ms even while the
+model is in the middle of a line it has not ended (a slow provider cannot hold a Ctrl+C by
+never sending a newline); the socket's own read is left to finish on its own.
 
 | Event | When | Fields (match field first) |
 | --- | --- | --- |
