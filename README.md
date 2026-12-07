@@ -1241,8 +1241,13 @@ console is switched to UTF-8 (a Chinese Windows console is GBK), a failing cmdle
 with exit 1, a native command's exit code is the command's own, and a command that reads stdin gets
 it forwarded (PowerShell reads a redirected stdin itself and hands nothing to the commands inside).
 A killed command takes everything it started with it: the process group here, the process tree on
-Windows. `grep` and `find` need ripgrep there — Windows has no POSIX `grep`, and its `find` searches
-strings. Commands npm installed (`tsc`, pyright, the language servers) are run through their package's
+Windows. Thus Ctrl+C also stops a command's background subshells and loops (and the child they are
+currently running), not just the outer `bash -lc`. When a foreground shell has itself exited after
+starting a raw `cmd &`, the tool returns its output after a short drain instead of waiting for the
+background descendant to close the inherited output pipes; use `background: true` for a watcher that
+you want to inspect and stop later with `process_stop`. `grep` and `find` need ripgrep there —
+Windows has no POSIX `grep`, and its `find` searches strings. Commands npm installed (`tsc`, pyright,
+the language servers) are run through their package's
 entry script on Windows, a global one from `%APPDATA%\npm`, since Node cannot spawn npm's `.cmd` shims
 without a shell. PowerShell 7 (`pwsh`) is preferred where it is installed; `TANGO_POWERSHELL` names
 the executable outright (Windows PowerShell 5.1 is the fallback every Windows has: there `&&` and

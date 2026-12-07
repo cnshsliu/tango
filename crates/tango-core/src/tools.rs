@@ -417,6 +417,7 @@ pub fn bash_tool_abortable(
         }
     };
     let out = Arc::new(Mutex::new(String::new()));
+    let reader_stop = Arc::new(AtomicBool::new(false));
     let mut readers = Vec::new();
     #[cfg(unix)]
     {
@@ -425,6 +426,7 @@ pub fn bash_tool_abortable(
         let so = child.stdout.take();
         let se = child.stderr.take();
         let o = out.clone();
+        let stop = reader_stop.clone();
         readers.push(std::thread::spawn(move || {
             let mut fds: Vec<(i32, bool)> = Vec::new();
             if let Some(f) = &so {
@@ -441,6 +443,9 @@ pub fn bash_tool_abortable(
             }
             let mut buf = [0u8; 8192];
             loop {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let mut pf: Vec<libc::pollfd> = fds
                     .iter()
                     .filter(|(_, done)| !done)
@@ -545,8 +550,26 @@ pub fn bash_tool_abortable(
             Err(_) => break None,
         }
     };
+    // The direct child is the foreground command. A command ending in `&` can leave a
+    // background descendant holding our pipes open, so EOF may not arrive for minutes or
+    // ever. Drain output already in flight briefly, then stop the readers instead of
+    // joining them until the background command exits. This bound also covers a killed
+    // child whose grandchild escaped the process-group kill.
+    if status.is_some() {
+        let drain_deadline = std::time::Instant::now() + Duration::from_millis(100);
+        while std::time::Instant::now() < drain_deadline && readers.iter().any(|r| !r.is_finished())
+        {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    reader_stop.store(true, Ordering::Relaxed);
     for r in readers {
-        let _ = r.join();
+        #[cfg(unix)]
+        let _ = r.join(); // the poll loop observes reader_stop at least every 50 ms
+        #[cfg(not(unix))]
+        if r.is_finished() {
+            let _ = r.join(); // never wait on a background descendant's inherited pipe
+        }
     }
     let mut body = out.lock().unwrap().clone();
     if killed {
@@ -635,6 +658,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
+    #[cfg(unix)]
+    fn bash_background_child_does_not_hold_the_result_open() {
+        let d = tmp("bash-background");
+        let t0 = std::time::Instant::now();
+        let r = bash_tool(
+            &d.to_string_lossy(),
+            "sh -c 'echo refresh-failed >&2; exec sleep 8' & echo watcher-started",
+            20.0,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "the foreground shell exited; its background child must not hold the tool result open"
+        );
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("watcher-started"), "{text}");
+        assert!(text.contains("refresh-failed"), "{text}");
+        assert_eq!(r["isError"], false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
     fn bash_interrupted() {
         let d = tmp("bash-int");
         let abort = Arc::new(AtomicBool::new(true));
@@ -648,6 +691,54 @@ mod tests {
         assert!(text.ends_with("[interrupted]"), "{text}");
         assert!(!text.contains("exit"), "{text}");
         assert_eq!(r["isError"], true);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    #[cfg(unix)]
+    fn bash_interrupt_kills_a_background_loop_and_its_children() {
+        let d = tmp("bash-int-group");
+        let abort = Arc::new(AtomicBool::new(false));
+        let in_child = abort.clone();
+        let cwd = d.to_string_lossy().into_owned();
+        let handle = std::thread::spawn(move || {
+            bash_tool_abortable(
+                &cwd,
+                "(for i in $(seq 1 100); do echo \"$i\" >> beats; sleep 0.1; done) & echo $! > watcher.pid; wait",
+                60.0,
+                Some(&in_child),
+            )
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !d.join("beats").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(d.join("beats").exists(), "the watcher did not start");
+        abort.store(true, Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        let r = handle.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(r["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("[interrupted]"));
+        let stopped = std::fs::read_to_string(d.join("beats")).unwrap();
+        std::thread::sleep(Duration::from_millis(350));
+        let later = std::fs::read_to_string(d.join("beats")).unwrap();
+        assert_eq!(
+            later, stopped,
+            "the outer for is still running after Ctrl+C"
+        );
+        assert!(
+            !d.join("watcher.pid").exists() || {
+                let pid = std::fs::read_to_string(d.join("watcher.pid"))
+                    .unwrap()
+                    .trim()
+                    .parse::<i32>()
+                    .unwrap();
+                (unsafe { libc::kill(pid, 0) }) != 0
+            },
+            "the background watcher process is still alive"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
     #[test]
