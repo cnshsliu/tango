@@ -863,7 +863,8 @@ that is written nowhere. The TUI shows them in the choices panel — the same pa
 block opens: a fixed-width column at the left edge (never centered), text left-aligned, every
 row wrapped rather than cut. With no ask open the panel is the guesses (titled as likely next
 replies, no explain row), one guess included; with a `?choice` panel open the guesses join it as
-extra numbered rows and a guess that repeats an option is dropped — so there is only ever one
+extra numbered rows; a guess that repeats an option, and a guess with nothing to send (a bare
+number — how the user answers an ask, which the keys already do), is dropped — so there is only ever one
 panel, in one place, in one look. Picking any row sends its text; nothing shows while a picker
 or dialog is open.
 `predictNext: false` in config turns it off. This is the seam the TUI —

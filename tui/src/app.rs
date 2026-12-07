@@ -3655,22 +3655,31 @@ impl App {
         }
     }
 
-    /// Clickable file paths: show the file's content in the shared read-only viewer.
-    /// The picked option goes out as the next prompt; the matching todo entry retires.
     /// The model's guess at the next reply shows in the choices panel — the one place,
     /// one look: an open ask gets the guesses as extra rows (a guess that repeats an
     /// option is dropped), otherwise the panel is the guesses.
+    ///
+    /// A guess with nothing to send — a bare number, most of all — is no guess: facing an
+    /// open ask the predictor answers "1", "2", "3", "4" (how the user picks an option), and
+    /// as numbered rows those read as options 5-8 of the ask. Number keys already pick.
     fn show_predictions(&mut self, options: Vec<String>) {
-        if options.is_empty() {
+        let mut kept: Vec<String> = Vec::new();
+        for o in options {
+            if !Self::option_says_something(&o) || kept.iter().any(|k| Self::option_key(k) == Self::option_key(&o)) {
+                continue;
+            }
+            kept.push(o);
+        }
+        if kept.is_empty() {
             return;
         }
         if let Some(c) = self.choices.as_mut() {
             let norm = |x: &str| x.trim().trim_end_matches(['?', '？', '.', '。', '!', '！']).trim().to_lowercase();
-            for o in options {
+            for o in kept {
                 if c.options.len() >= 9 {
                     break;
                 }
-                if !c.options.iter().any(|opt| norm(&opt.label) == norm(&o)) {
+                if !c.options.iter().any(|opt| norm(&opt.label) == norm(&o) || Self::option_key(&opt.label) == Self::option_key(&o)) {
                     c.options.push(ChoiceOption { label: o, note: None, act: None });
                 }
             }
@@ -3679,11 +3688,11 @@ impl App {
         self.choices = Some(Choices {
             question: t("可能的下一句 · 选一条即发送", "Likely next replies · picking one sends it").to_string(),
             preview: Vec::new(),
-            options: options.into_iter().map(|label| ChoiceOption { label, note: None, act: None }).collect(),
+            options: kept.into_iter().map(|label| ChoiceOption { label, note: None, act: None }).collect(),
             sel: 0,
             suggest: None,
             predicted: true,
-        quick: false,
+            quick: false,
         });
         self.choices_collapsed = false;
     }
@@ -24248,6 +24257,26 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_guess_that_is_only_a_number_is_no_guess() {
+        let mut app = App::new();
+        // an open ask, and the predictor answering it the way the user would: 1, 2, 3, 4
+        app.stream = "下一项？\n?choice\n1. 你来指定\n2. 删掉 node 字段\n3. 盘点未提交改动\n4. 处理文档".into();
+        app.commit_stream();
+        app.show_predictions(vec!["1".into(), "2".into(), "3".into(), "4".into()]);
+        let c = app.choices.as_ref().unwrap();
+        assert_eq!(c.options.len(), 4, "nothing joined the ask: {:?}", c.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>());
+        // a real guess still joins, after the ask's options, and one that repeats an option does not
+        app.show_predictions(vec!["5".into(), "都不要，先歇会儿".into(), " 都不要，先歇会儿 ".into(), "删掉 node 字段".into()]);
+        let c = app.choices.as_ref().unwrap();
+        let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
+        assert_eq!(labels, vec!["你来指定", "删掉 node 字段", "盘点未提交改动", "处理文档", "都不要，先歇会儿"]);
+        // with no ask open, numbers alone open no panel
+        app.choices = None;
+        app.show_predictions(vec!["1".into(), "2".into()]);
+        assert!(app.choices.is_none());
+    }
+
     #[test]
     fn a_single_prediction_is_a_one_row_panel_at_the_left_edge() {
         let mut app = App::new();
