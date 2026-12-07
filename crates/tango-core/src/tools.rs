@@ -497,9 +497,17 @@ pub fn bash_tool_abortable(
         // and a background descendant holding the pipes can neither hold the result nor leak
         // the reader
         use crate::shell::{drain_pipes, windows_pipe, Pipe};
-        let pipes: Vec<Pipe<_>> = [
-            child.stdout.take().map(windows_pipe),
-            child.stderr.take().map(windows_pipe),
+        use std::os::windows::io::AsRawHandle;
+        let peek = |p: _| {
+            let handle = p.as_raw_handle();
+            windows_pipe(p, handle)
+        };
+        let pipes: Vec<Pipe<Box<dyn std::io::Read + Send>>> = [
+            child.stdout.take().map(peek),
+            child.stderr.take().map(|p| {
+                let handle = p.as_raw_handle();
+                windows_pipe(p, handle)
+            }),
         ]
         .into_iter()
         .flatten()

@@ -154,40 +154,44 @@ struct HookPipe {
     stop: Arc<AtomicBool>,
 }
 
+#[cfg(not(windows))]
 fn drain<R: Read + Send + 'static>(mut pipe: Option<R>) -> HookPipe {
     let stop = Arc::new(AtomicBool::new(false));
-    #[cfg(windows)]
-    let handle = {
-        let (text, flag) = (Arc::new(std::sync::Mutex::new(String::new())), stop.clone());
-        let sink = text.clone();
-        let _ = &pipe;
-        std::thread::spawn(move || {
-            match pipe {
-                Some(p) => crate::shell::drain_pipes(vec![crate::shell::windows_pipe(p)], &flag, |s| {
-                    sink.lock().unwrap().push_str(s)
-                }),
-                None => {}
-            }
-            text.lock().unwrap().clone()
-        })
-    };
-    #[cfg(not(windows))]
-    let handle = {
-        let _ = &stop;
-        std::thread::spawn(move || {
-            let mut text = String::new();
-            if let Some(p) = pipe.as_mut() {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match p.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
-                    }
+    let handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(p) = pipe.as_mut() {
+            let mut buf = [0u8; 8192];
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
                 }
             }
-            text
-        })
-    };
+        }
+        text
+    });
+    HookPipe { handle, stop }
+}
+
+/// Windows: the read never blocks (PeekNamedPipe), so it ends when `stop` is set.
+#[cfg(windows)]
+fn drain<R: Read + std::os::windows::io::AsRawHandle + Send + 'static>(
+    pipe: Option<R>,
+) -> HookPipe {
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let handle = std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(p) = pipe {
+            let handle = p.as_raw_handle();
+            crate::shell::drain_pipes(
+                vec![crate::shell::windows_pipe(p, handle)],
+                &flag,
+                |s| text.push_str(s),
+            );
+        }
+        text
+    });
     HookPipe { handle, stop }
 }
 

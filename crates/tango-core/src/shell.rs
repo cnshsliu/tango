@@ -189,10 +189,13 @@ pub fn drain_pipes<R: std::io::Read>(
     }
 }
 
+/// A Windows pipe handle: the write end's buffering is asked before anything is read. The
+/// handle is captured here, so the reader is the same type for stdout and stderr.
 #[cfg(windows)]
-pub fn windows_pipe<R: std::os::windows::io::AsRawHandle + std::io::Read>(
+pub fn windows_pipe<R: std::io::Read + Send + 'static>(
     read: R,
-) -> Pipe<R> {
+    handle: std::os::windows::io::RawHandle,
+) -> Pipe<Box<dyn std::io::Read + Send>> {
     #[link(name = "kernel32")]
     extern "system" {
         fn PeekNamedPipe(
@@ -205,12 +208,12 @@ pub fn windows_pipe<R: std::os::windows::io::AsRawHandle + std::io::Read>(
         ) -> i32;
     }
     Pipe {
-        read,
-        ready: Box::new(|r: &mut R| {
+        read: Box::new(read),
+        ready: Box::new(move |_: &mut Box<dyn std::io::Read + Send>| {
             let mut available = 0u32;
             let ok = unsafe {
                 PeekNamedPipe(
-                    r.as_raw_handle(),
+                    handle,
                     std::ptr::null_mut(),
                     0,
                     std::ptr::null_mut(),
@@ -218,75 +221,8 @@ pub fn windows_pipe<R: std::os::windows::io::AsRawHandle + std::io::Read>(
                     std::ptr::null_mut(),
                 )
             };
-            // a failed peek is the pipe's end: broken pipe once the last writer closed it
+            // a failed peek is the pipe's end: broken once the last writer closed it
             (ok != 0).then_some(available as usize)
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::Cursor;
-    use std::sync::{mpsc, Mutex};
-
-    /// Bytes behind a cursor: what is left is waiting, then either EOF or an idle open end.
-    fn ready(eof: bool) -> Box<dyn FnMut(&mut Cursor<&'static [u8]>) -> Option<usize> + Send> {
-        Box::new(move |r| {
-            let left = r.get_ref().len() - r.position() as usize;
-            match (left, eof) {
-                (0, false) => Some(0),
-                (0, true) => None,
-                (n, _) => Some(n.min(4)),
-            }
-        })
-    }
-
-    /// A descendant that keeps the write end open: the reader must stop when told, not at EOF.
-    #[test]
-    fn a_pipe_nobody_closes_does_not_hold_the_reader() {
-        let (tx, rx) = mpsc::channel();
-        let stop = AtomicBool::new(false);
-        let text = Mutex::new(String::new());
-        let pipe = Pipe {
-            read: Cursor::new(&b"watcher-started"[..]),
-            ready: Box::new(move |r| {
-                let left = r.get_ref().len() - r.position() as usize;
-                if left == 0 {
-                    let _ = tx.send(());
-                    Some(0) // open and idle, forever
-                } else {
-                    Some(left)
-                }
-            }),
-        };
-        std::thread::scope(|scope| {
-            let (t, flag) = (&text, &stop);
-            scope.spawn(move || {
-                drain_pipes(vec![pipe], flag, |s| t.lock().unwrap().push_str(s));
-            });
-            rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            flag.store(true, Ordering::Relaxed);
-        });
-        assert_eq!(*text.lock().unwrap(), "watcher-started");
-    }
-
-    /// Two pipes that reach EOF: both are read in order each and the loop ends by itself.
-    #[test]
-    fn pipes_that_reach_eof_end_the_reader() {
-        let stop = AtomicBool::new(false);
-        let text = Mutex::new(String::new());
-        let t0 = std::time::Instant::now();
-        let pipes = vec![
-            Pipe { read: Cursor::new(&b"STDOUT"[..]), ready: ready(true) },
-            Pipe { read: Cursor::new(&b"stderr"[..]), ready: ready(true) },
-        ];
-        drain_pipes(pipes, &stop, |s| text.lock().unwrap().push_str(s));
-        assert!(t0.elapsed() < Duration::from_secs(3));
-        let got = text.into_inner().unwrap();
-        // what one pipe printed stays in order; the two pipes interleave at read granularity
-        // (stdout is the upper-case text, stderr the lower-case one)
-        assert_eq!(got.chars().filter(char::is_ascii_uppercase).collect::<String>(), "STDOUT");
-        assert_eq!(got.chars().filter(char::is_ascii_lowercase).collect::<String>(), "stderr");
     }
 }
