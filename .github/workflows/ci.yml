@@ -78,7 +78,10 @@ jobs:
       # Windows before and 23 of them fail there for platform reasons (hook fixtures written in
       # POSIX shell, path separators) — they are not hidden by this list, it is the list of what
       # is known to hold on Windows; widen it as those are fixed.
-      - run: cargo test --release --locked -p tango-core --lib -- tools:: shell:: hooks::tests::an_interrupt hooks::tests::a_hook_is_not hooks::tests::timeout agent:: git_snapshot::
+      - run: >-
+          cargo test --release --locked -p tango-core --lib --
+          tools:: shell:: agent:: git_snapshot::
+          hooks::tests::an_interrupt hooks::tests::a_hook_is_not hooks::tests::timeout
 
   build:
     name: package ${{ matrix.platform }}
