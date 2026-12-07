@@ -207,13 +207,15 @@ pub fn windows_pipe<R: std::io::Read + Send + 'static>(
             left: *mut u32,
         ) -> i32;
     }
+    // a raw handle is a pointer, which is not Send: it crosses to the reader as an integer
+    let handle = handle as usize;
     Pipe {
         read: Box::new(read),
         ready: Box::new(move |_: &mut Box<dyn std::io::Read + Send>| {
             let mut available = 0u32;
             let ok = unsafe {
                 PeekNamedPipe(
-                    handle,
+                    handle as std::os::windows::io::RawHandle,
                     std::ptr::null_mut(),
                     0,
                     std::ptr::null_mut(),

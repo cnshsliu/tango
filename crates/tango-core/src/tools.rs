@@ -498,13 +498,13 @@ pub fn bash_tool_abortable(
         // the reader
         use crate::shell::{drain_pipes, windows_pipe, Pipe};
         use std::os::windows::io::AsRawHandle;
-        let peek = |p: _| {
+        let peek = |p: std::process::ChildStdout| {
             let handle = p.as_raw_handle();
             windows_pipe(p, handle)
         };
         let pipes: Vec<Pipe<Box<dyn std::io::Read + Send>>> = [
             child.stdout.take().map(peek),
-            child.stderr.take().map(|p| {
+            child.stderr.take().map(|p: std::process::ChildStderr| {
                 let handle = p.as_raw_handle();
                 windows_pipe(p, handle)
             }),
