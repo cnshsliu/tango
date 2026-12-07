@@ -633,7 +633,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             st.entry_count() - 1
         };
         self.emit("prompt_start", json!({"text": text}));
-        self.abort.store(false, Ordering::Relaxed);
+        // the abort flag is the host's (serve clears it when a turn starts, and only when no
+        // interrupt landed since): a prompt that cleared it here could erase a Ctrl+C that
+        // arrived between the prompt's dispatch and this line, and a foreground sub-agent
+        // sharing the flag would clear its parent's interrupt
         {
             let mut ib = self.inbox.lock().unwrap();
             ib.busy = true;
@@ -721,6 +724,16 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             let mut results: Vec<Value> = Vec::new();
             for call in &calls {
+                // an interrupt ends the turn now: the calls behind the interrupted one never run
+                if self.aborted() {
+                    results.push(json!({
+                        "type": "tool_result",
+                        "toolCallId": call["id"],
+                        "content": [{"type": "text", "text": "aborted"}],
+                        "isError": true
+                    }));
+                    continue;
+                }
                 results.push(self.run_tool(call));
             }
             let _ = self
@@ -742,7 +755,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         text: &str,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.abort.store(false, Ordering::Relaxed);
         let mut messages = self.st().messages();
         messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
         let mut req = json!({"system": self.ctx.system_prompt(&self.cwd()), "messages": messages, "tools": []});

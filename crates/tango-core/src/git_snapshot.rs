@@ -3,7 +3,16 @@
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
+
+/// The turn's interrupt reached a snapshot command: it was killed and the checkpoint is skipped.
+pub const ABORTED: &str = "aborted";
+
+fn interrupted(abort: Option<&Arc<AtomicBool>>) -> bool {
+    abort.is_some_and(|a| a.load(Ordering::Relaxed))
+}
 
 pub const TAR_EXCLUDES: &[&str] = &[
     ".git",
@@ -34,6 +43,7 @@ fn run(
     cwd: &str,
     env: &[(String, String)],
     timeout_ms: u64,
+    abort: Option<&Arc<AtomicBool>>,
 ) -> (i32, String, String) {
     let mut c = Command::new(cmd);
     c.args(args)
@@ -65,10 +75,19 @@ fn run(
                 return (st.code().unwrap_or(-1), out, err);
             }
             Ok(None) => {
-                if std::time::Instant::now() >= deadline {
+                // a snapshot is the turn's own work: an interrupt (Ctrl+C) stops it too
+                if interrupted(abort) || std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return (-1, String::new(), "timeout".into());
+                    return (
+                        -1,
+                        String::new(),
+                        if interrupted(abort) {
+                            ABORTED.into()
+                        } else {
+                            "timeout".into()
+                        },
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -77,9 +96,14 @@ fn run(
     }
 }
 
-fn git(cwd: &str, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
+fn git_with(
+    cwd: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    abort: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
     let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
-    let (code, out, err) = run("git", &a, cwd, env, 10_000);
+    let (code, out, err) = run("git", &a, cwd, env, 10_000, abort);
     if code != 0 {
         return Err(format!(
             "git {}: {}",
@@ -94,12 +118,18 @@ fn git(cwd: &str, args: &[&str], env: &[(String, String)]) -> Result<String, Str
     Ok(out)
 }
 
+fn git(cwd: &str, args: &[&str], env: &[(String, String)]) -> Result<String, String> {
+    git_with(cwd, args, env, None)
+}
+
 fn git_ok(cwd: &str, args: &[&str], env: &[(String, String)]) -> Option<String> {
     git(cwd, args, env).ok()
 }
 
-fn repo_root(cwd: &str) -> Option<String> {
-    git_ok(cwd, &["rev-parse", "--show-toplevel"], &[]).map(|s| s.trim().to_string())
+fn repo_root(cwd: &str, abort: Option<&Arc<AtomicBool>>) -> Option<String> {
+    git_with(cwd, &["rev-parse", "--show-toplevel"], &[], abort)
+        .ok()
+        .map(|s| s.trim().to_string())
 }
 
 fn snapshots_dir() -> PathBuf {
@@ -320,18 +350,28 @@ pub fn take_snapshot(
     session_id: &str,
     limit_files: u64,
     limit_bytes: u64,
+    abort: Option<&Arc<AtomicBool>>,
 ) -> Option<String> {
-    if let Some(root) = repo_root(cwd) {
+    if interrupted(abort) {
+        return None;
+    }
+    if let Some(root) = repo_root(cwd, abort) {
         let tmp = tmp_dir("tango-idx-");
         let env = vec![(
             "GIT_INDEX_FILE".to_string(),
             tmp.join("index").to_string_lossy().into_owned(),
         )];
         let result = (|| -> Option<String> {
-            git(&root, &["add", "-A", "--"], &env).ok()?;
-            let tree = git(&root, &["write-tree"], &env).ok()?.trim().to_string();
+            git_with(&root, &["add", "-A", "--"], &env, abort).ok()?;
+            let tree = git_with(&root, &["write-tree"], &env, abort)
+                .ok()?
+                .trim()
+                .to_string();
             let refname = format!("refs/tango/checkpoints/{session_id}");
-            let prev = git_ok(&root, &["rev-parse", "--verify", &refname], &[]);
+            let prev = git_with(&root, &["rev-parse", "--verify", &refname], &[], abort).ok();
+            if interrupted(abort) {
+                return None;
+            }
             let hash = match prev {
                 Some(p) => git(
                     &root,
@@ -357,7 +397,7 @@ pub fn take_snapshot(
                 .trim()
                 .to_string(),
             };
-            git(&root, &["update-ref", &refname, &hash], &env).ok()?;
+            git_with(&root, &["update-ref", &refname, &hash], &env, abort).ok()?;
             Some(hash)
         })();
         let _ = std::fs::remove_dir_all(&tmp);
@@ -365,6 +405,9 @@ pub fn take_snapshot(
     }
     let home = std::env::var("HOME").unwrap_or_default();
     if std::fs::canonicalize(cwd).ok() == std::fs::canonicalize(&home).ok() {
+        return None;
+    }
+    if interrupted(abort) {
         return None;
     }
     let (files, bytes) = measure_tree(Path::new(cwd), limit_files, limit_bytes);
@@ -394,7 +437,7 @@ pub fn take_snapshot(
     args.push("-C".into());
     args.push(cwd.into());
     args.push(".".into());
-    let (code, _, _) = run("tar", &args, cwd, &[], 60_000);
+    let (code, _, _) = run("tar", &args, cwd, &[], 60_000, abort);
     if code != 0 {
         let _ = std::fs::remove_file(&path);
         return None;
@@ -428,7 +471,7 @@ fn now_ms() -> i64 {
 /// Files inside a snapshot, workspace-relative posix paths.
 pub fn snapshot_file_list(cwd: &str, snap: &str) -> Vec<String> {
     if let Some(p) = snap.strip_prefix("tar:") {
-        let (code, out, _) = run("tar", &["-tzf".into(), p.into()], cwd, &[], 10_000);
+        let (code, out, _) = run("tar", &["-tzf".into(), p.into()], cwd, &[], 10_000, None);
         if code != 0 {
             return vec![];
         }
@@ -441,8 +484,8 @@ pub fn snapshot_file_list(cwd: &str, snap: &str) -> Vec<String> {
         v.dedup();
         return v;
     }
-    let root = repo_root(cwd).unwrap_or_else(|| cwd.to_string());
-    let out = git_ok(&root, &["ls-tree", "-r", "--name-only", snap], &[]).unwrap_or_default();
+    let root = repo_root(cwd, None).unwrap_or_else(|| cwd.to_string());
+    let out = git(&root, &["ls-tree", "-r", "--name-only", snap], &[]).unwrap_or_default();
     let mut v: Vec<String> = out
         .split('\n')
         .filter(|s| !s.is_empty())
@@ -461,7 +504,7 @@ pub fn restore_snapshot(
     later: &[String],
     protect: &[String],
 ) -> Result<Value, String> {
-    let root = repo_root(cwd).unwrap_or_else(|| cwd.to_string());
+    let root = repo_root(cwd, None).unwrap_or_else(|| cwd.to_string());
     let mut overwritten: Vec<String> = Vec::new();
     let target_files = snapshot_file_list(cwd, target);
     let mut later_files: Vec<String> = Vec::new();
@@ -485,6 +528,7 @@ pub fn restore_snapshot(
             cwd,
             &[],
             60_000,
+            None,
         );
         if code != 0 {
             let _ = std::fs::remove_dir_all(&tmp);
@@ -509,6 +553,7 @@ pub fn restore_snapshot(
                 cwd,
                 &[],
                 10_000,
+                None,
             );
             if c != 0 {
                 let _ = std::fs::remove_dir_all(&tmp);

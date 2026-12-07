@@ -392,7 +392,11 @@ Each command runs as `sh -c` in the session's cwd with the event JSON on stdin: 
 `session_id`, `cwd`, plus the event's own fields below. `matcher` is an anchored regex over the
 event's match field; missing or `*` matches everything. The nested
 `{matcher, hooks: [{type: "command", command}]}` form works too. `timeout` is in seconds (default
-10) and a timed-out hook is killed.
+10) and a timed-out hook is killed. An interrupt (Esc / Ctrl+C) is one too: a hook that is
+running when it lands is killed, and no further hook of that turn starts (`SessionEnd` is the
+one event that still runs: it closes the session, not the turn). A hook that started something
+in the background (`cmd &`) does not wait for it: its output is drained for 100 ms after the hook
+exits and the turn moves on.
 
 | Event | When | Fields (match field first) |
 | --- | --- | --- |
@@ -714,6 +718,8 @@ state is snapshotted too. Snapshots live in the session log; the JSONL log is th
 - Sessions from before checkpoints degrade gracefully: rewind restores the conversation only and
   the timeline marks those turns 无代码快照. Non-git directories fall back to tar snapshots under
   `~/.tango/snapshots/`. Set `"checkpoint": "off"` in `~/.tango/config.json` to disable.
+A snapshot belongs to the turn that asked for it: an interrupt (Esc / Ctrl+C) kills the git or
+tar it is running and skips the checkpoint, and an interrupted turn takes no closing snapshot.
 
 ## Session warming
 

@@ -106,6 +106,7 @@ impl Fixture {
             sub_agents: vec![],
             listeners: vec![],
             on_diagnostics: None,
+            abort: None,
             session_started: false,
             cp_armed: false,
             cp_dirty: false,

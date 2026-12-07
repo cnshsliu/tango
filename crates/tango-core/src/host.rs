@@ -9,7 +9,7 @@ use crate::permissions::{decide, parse_rule, AllowRule, Decision};
 use crate::session::SessionStore;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The hook events, one test per event, through the real bus (a child module of this file, so it
@@ -393,6 +393,8 @@ pub struct HostBus {
     pub listeners: Vec<Listener>,
     /// LSP diagnostics land later, from a watcher thread: they go straight to this sink
     pub on_diagnostics: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    /// the turn's interrupt (Ctrl+C): hooks and checkpoints behind it are stopped and skipped
+    pub abort: Option<Arc<AtomicBool>>,
     session_started: bool,
     cp_armed: bool,
     cp_dirty: bool,
@@ -459,6 +461,7 @@ impl HostBus {
             sub_agents: cfg["subAgents"].as_array().cloned().unwrap_or_default(),
             listeners: vec![],
             on_diagnostics: None,
+            abort: None,
             session_started: false,
             cp_armed: false,
             cp_dirty: false,
@@ -473,6 +476,13 @@ impl HostBus {
     }
     fn has(&self, ev: &str) -> bool {
         self.hooks.get(ev).map(|v| !v.is_empty()).unwrap_or(false)
+    }
+    /// The turn was interrupted (Ctrl+C). What is still queued behind that — hooks, the
+    /// legacy chains, a checkpoint — is the turn's own work and stops with it.
+    fn aborted(&self) -> bool {
+        self.abort
+            .as_ref()
+            .is_some_and(|a| a.load(Ordering::Relaxed))
     }
     fn run(&self, ev: &str, payload: Value, tool: Option<&str>) -> crate::hooks::HookOutcome {
         let cwd = self.cwd();
@@ -489,6 +499,13 @@ impl HostBus {
             &cwd,
             tool,
             Some(self.project_dir.as_deref().unwrap_or(&cwd)),
+            // the session's last words are said even when the user is leaving with an interrupt
+            // pending; every other hook belongs to the turn the interrupt ends
+            if ev == "SessionEnd" {
+                None
+            } else {
+                self.abort.as_ref()
+            },
         )
     }
     fn later(&self, r: &crate::hooks::HookOutcome) {
@@ -627,6 +644,9 @@ impl HostBus {
             }
         }
         for script in &self.after_chain {
+            if self.aborted() {
+                break;
+            }
             run_legacy_hook(
                 script,
                 &json!({"phase": "after", "name": name, "isError": payload["result"]["isError"] == json!(true), "ms": payload["ms"]}),
@@ -779,16 +799,27 @@ impl HostBus {
                         );
                     }
                 }
+                // the interrupt landed in the hook above: the tool itself does not start
+                if self.aborted() {
+                    return Some(json!({"block": true, "reason": "aborted"}));
+                }
                 if let Some(v) = self.gate(&call) {
                     return Some(v);
                 }
                 for script in &self.before_chain {
+                    if self.aborted() {
+                        break;
+                    }
                     run_legacy_hook(
                         script,
                         &json!({"phase": "before", "name": tool, "tool": tool, "input": call["input"]}),
                     );
                 }
-                if self.checkpoints && self.cp_armed && self.writes(&tool, &call["input"]) {
+                if self.checkpoints
+                    && self.cp_armed
+                    && !self.aborted()
+                    && self.writes(&tool, &call["input"])
+                {
                     self.cp_armed = false;
                     self.cp_dirty = true;
                     self.snapshot(None);
@@ -805,7 +836,7 @@ impl HostBus {
             }
             "prompt_end" => {
                 self.cp_armed = false;
-                if self.checkpoints && self.cp_dirty {
+                if self.checkpoints && self.cp_dirty && !self.aborted() {
                     self.cp_dirty = false;
                     self.snapshot(Some("post"));
                 }
@@ -949,9 +980,16 @@ impl HostBus {
 
     fn snapshot(&mut self, note: Option<&str>) {
         let sid = self.session_id();
-        if let Some(hash) =
-            crate::git_snapshot::take_snapshot(&self.cwd(), &sid, 20_000, 512 * 1024 * 1024)
-        {
+        if self.aborted() {
+            return;
+        }
+        if let Some(hash) = crate::git_snapshot::take_snapshot(
+            &self.cwd(),
+            &sid,
+            20_000,
+            512 * 1024 * 1024,
+            self.abort.as_ref(),
+        ) {
             let mut st = self.store.lock().unwrap();
             let mut e = json!({"kind": "checkpoint", "ts": crate::session::iso_of(std::time::SystemTime::now()), "hash": hash});
             if let Some(n) = note {
@@ -1159,6 +1197,7 @@ fn run_sub(
         ctx.project_dir.clone(),
         Some(def.readonly),
     );
+    bus.abort = Some(abort);
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
@@ -1180,7 +1219,6 @@ fn run_sub(
     );
     agent.live = live;
     agent.inbox = inbox;
-    agent.abort = abort;
     let r = agent.prompt(
         input["prompt"].as_str().unwrap_or(""),
         vec![],

@@ -555,7 +555,9 @@ pub fn bash_tool_abortable(
     // ever. Drain output already in flight briefly, then stop the readers instead of
     // joining them until the background command exits. This bound also covers a killed
     // child whose grandchild escaped the process-group kill.
-    if status.is_some() {
+    // The same drain on a timeout or an interrupt: the group is dead, so what the command
+    // wrote before the kill is in the pipes and is still reported.
+    {
         let drain_deadline = std::time::Instant::now() + Duration::from_millis(100);
         while std::time::Instant::now() < drain_deadline && readers.iter().any(|r| !r.is_finished())
         {

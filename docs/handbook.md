@@ -102,6 +102,9 @@ A tool line always takes one row: long or multi-line commands (heredocs, loops) 
 line, cut to the terminal width, with `…（共 N 行）`; the viewer shows the full command above the output. Interrupting a running command
 (Esc / Ctrl+C) kills it at once — even a long `sleep` — marks its output `[interrupted]` and its line `· 已中断`
 in the warning color instead of a red error. Pressing the interrupt key repeatedly resends it but adds only one
+The interrupt reaches everything the turn is doing, not only the command: a checkpoint's git, a
+hook that is running (a later hook of the same turn does not start), and the tool calls queued
+behind the interrupted one. Pressing the interrupt key repeatedly resends it but adds only one
 `[interrupt requested]` line. A command
 that fails stays one line too, in the warning color, ending `· 出错 · 双击查看`: double-click it
 (or Ctrl+O) to read the error output.

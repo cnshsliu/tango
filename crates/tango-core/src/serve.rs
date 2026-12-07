@@ -2175,6 +2175,7 @@ fn run_serve(
         None,
     );
     bus.listeners.push(sv.frames_listener());
+    bus.abort = Some(sv.abort.clone());
     {
         let svd = sv.clone();
         bus.on_diagnostics = Some(Arc::new(move |d: Value| {
@@ -2254,7 +2255,16 @@ fn run_serve(
                         }
                         continue;
                     }
+                    // A turn starts with a clean abort flag — unless an interrupt landed since
+                    // the command was dispatched (it bumped flow.gen on the reader lane): then
+                    // the flag stays and the turn unwinds at once. The agent no longer clears
+                    // the flag itself, so a Ctrl+C between dispatch and start is never erased.
+                    if svw.flow.lock().unwrap().gen == gen {
+                        svw.abort.store(false, Ordering::SeqCst);
+                    }
                     svw.handle_queued(&mut agent, &cmd);
+                    // nothing of this turn is running any more: the next one must not inherit it
+                    svw.abort.store(false, Ordering::SeqCst);
                 }
                 Job::Notify(tx) => {
                     let _ = tx.send(());

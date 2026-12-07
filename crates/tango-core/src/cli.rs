@@ -395,6 +395,7 @@ fn make_agent(
         None,
     );
     bus.listeners.extend(listeners);
+    bus.abort = Some(abort.clone());
     let mut agent = A::new(
         store,
         HttpModel,

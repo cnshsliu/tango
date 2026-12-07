@@ -5,9 +5,56 @@ use crate::env_file::child_env;
 use crate::shell::{hook_stdin, kill_process_tree, shell_invocation, DETACHED};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// How long a hook's output is drained after the hook itself is gone: a background descendant
+/// that kept the pipes must not hold the turn (the Bash tool drains the same way).
+pub const HOOK_DRAIN: Duration = Duration::from_millis(100);
+
+fn interrupted(abort: Option<&Arc<AtomicBool>>) -> bool {
+    abort.is_some_and(|a| a.load(Ordering::Relaxed))
+}
+
+/// A pipe read on its own thread: the turn takes what arrived within `HOOK_DRAIN` and moves on.
+fn drain<R: Read + Send + 'static>(mut pipe: Option<R>) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        if let Some(p) = pipe.as_mut() {
+            let mut buf = [0u8; 8192];
+            loop {
+                match p.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+                }
+            }
+        }
+        text
+    })
+}
+
+fn settled(readers: Vec<std::thread::JoinHandle<String>>) -> (String, String) {
+    let deadline = std::time::Instant::now() + HOOK_DRAIN;
+    while std::time::Instant::now() < deadline && readers.iter().any(|r| !r.is_finished()) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut out = Vec::new();
+    for r in readers {
+        // a hook's background descendant still holds the pipe: its handle is dropped, not joined
+        out.push(if r.is_finished() {
+            r.join().unwrap_or_default()
+        } else {
+            String::new()
+        });
+    }
+    (
+        out.first().cloned().unwrap_or_default(),
+        out.get(1).cloned().unwrap_or_default(),
+    )
+}
 
 pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
@@ -141,6 +188,8 @@ struct RunResult {
     code: Option<i32>,
     stdout: String,
     stderr: String,
+    /// the interrupt reached this hook: it was killed, and none of its output counts
+    aborted: bool,
 }
 
 fn run_one(
@@ -148,6 +197,7 @@ fn run_one(
     payload: &Value,
     cwd: &str,
     env: &BTreeMap<String, String>,
+    abort: Option<&Arc<AtomicBool>>,
 ) -> RunResult {
     let inv = shell_invocation(&cmd.command, true, true);
     let stdin = hook_stdin(&serde_json::to_string(payload).unwrap());
@@ -180,9 +230,11 @@ fn run_one(
                 code: None,
                 stdout: String::new(),
                 stderr: err.to_string(),
+                aborted: false,
             };
         }
     };
+    let readers = vec![drain(child.stdout.take()), drain(child.stderr.take())];
     if let Some(p) = &stdin.payload {
         if let Some(mut si) = child.stdin.take() {
             let _ = si.write_all(p.as_bytes());
@@ -197,9 +249,10 @@ fn run_one(
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
-                if start.elapsed() >= timeout {
+                // an interrupt (Ctrl+C) reaches a running hook like any other command
+                if interrupted(abort) || start.elapsed() >= timeout {
                     kill_process_tree(child.id());
-                    timed_out = true;
+                    timed_out = start.elapsed() >= timeout && !interrupted(abort);
                     let _ = child.wait();
                     break;
                 }
@@ -208,31 +261,25 @@ fn run_one(
             Err(_) => break,
         }
     }
-    let out = child.wait_with_output();
+    let status = child.wait();
     if let Some(f) = &stdin.file {
         let _ = std::fs::remove_file(f);
     }
-    match out {
-        Ok(o) => {
-            let mut stderr = String::from_utf8_lossy(&o.stderr).to_string();
-            if timed_out {
-                stderr += &format!("timed out after {}s", cmd.timeout.unwrap_or(10.0));
-            }
-            let stdout: String = String::from_utf8_lossy(&o.stdout)
-                .chars()
-                .take(100_000)
-                .collect();
-            RunResult {
-                code: if timed_out { None } else { o.status.code() },
-                stdout,
-                stderr,
-            }
-        }
-        Err(err) => RunResult {
-            code: None,
-            stdout: String::new(),
-            stderr: err.to_string(),
+    let aborted = interrupted(abort);
+    let (stdout, stderr) = settled(readers);
+    let mut stderr = stderr;
+    if timed_out {
+        stderr += &format!("timed out after {}s", cmd.timeout.unwrap_or(10.0));
+    }
+    RunResult {
+        code: if timed_out || aborted {
+            None
+        } else {
+            status.ok().and_then(|s| s.code())
         },
+        stdout: stdout.chars().take(100_000).collect(),
+        stderr,
+        aborted,
     }
 }
 
@@ -243,6 +290,7 @@ pub fn run_hooks(
     cwd: &str,
     tool: Option<&str>,
     project_dir: Option<&str>,
+    abort: Option<&Arc<AtomicBool>>,
 ) -> HookOutcome {
     let mut extra = BTreeMap::new();
     extra.insert(
@@ -261,7 +309,14 @@ pub fn run_hooks(
             _ => Map::new(),
         };
         p.insert("hook_event_name".into(), json!(event));
-        let r = run_one(cmd, &Value::Object(p), cwd, &env);
+        // an interrupted turn runs no further hook: the next ones are the user's to keep
+        if interrupted(abort) {
+            break;
+        }
+        let r = run_one(cmd, &Value::Object(p), cwd, &env, abort);
+        if r.aborted {
+            break;
+        }
         fn with_context(mut o: HookOutcome, context: &[String]) -> HookOutcome {
             if !context.is_empty() {
                 o.context = context.to_vec();
@@ -381,16 +436,20 @@ mod tests {
     #[test]
     fn exit2_blocks_and_context_collects() {
         let mut cfg = BTreeMap::new();
-        cfg.insert("PreToolUse".to_string(), parse_hook_entries(&json!([
-            {"command":"printf '%s' '{\"additionalContext\":\"from hook\"}'"},
-            {"command":"printf '%s' 'no rm' >&2; exit 2"}
-        ])));
+        cfg.insert(
+            "PreToolUse".to_string(),
+            parse_hook_entries(&json!([
+                {"command":"printf '%s' '{\"additionalContext\":\"from hook\"}'"},
+                {"command":"printf '%s' 'no rm' >&2; exit 2"}
+            ])),
+        );
         let o = run_hooks(
             &cfg,
             "PreToolUse",
             &json!({"tool_name":"bash"}),
             ".",
             Some("bash"),
+            None,
             None,
         );
         assert_eq!(o.block.as_deref(), Some("no rm"));
@@ -401,12 +460,68 @@ mod tests {
         let mut cfg = BTreeMap::new();
         cfg.insert(
             "Stop".to_string(),
-            parse_hook_entries(
-                &json!([{"command":"sleep 5","timeout":0.5}]),
-            ),
+            parse_hook_entries(&json!([{"command":"sleep 5","timeout":0.5}])),
         );
-        let o = run_hooks(&cfg, "Stop", &json!({}), ".", None, None);
+        let o = run_hooks(&cfg, "Stop", &json!({}), ".", None, None, None);
         assert!(o.block.is_none());
         assert!(o.stop.is_none());
+    }
+    #[test]
+    fn an_interrupt_kills_a_running_hook_and_skips_the_rest() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "PostToolUse".to_string(),
+            parse_hook_entries(&json!([
+                {"command":"echo before; sleep 30; echo after"},
+                {"command":"echo second >> hook-ran.txt"}
+            ])),
+        );
+        let d = std::env::temp_dir().join(format!("tango-hook-abort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let abort = Arc::new(AtomicBool::new(false));
+        let flag = abort.clone();
+        let (dir, a) = (d.clone(), abort.clone());
+        let t0 = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            a.store(true, Ordering::Relaxed);
+        });
+        let o = run_hooks(
+            &cfg,
+            "PostToolUse",
+            &json!({}),
+            dir.to_str().unwrap(),
+            Some("bash"),
+            None,
+            Some(&flag),
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "the hook outlived the interrupt"
+        );
+        assert!(o.block.is_none());
+        assert!(
+            !d.join("hook-ran.txt").exists(),
+            "a hook started after the interrupt"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn a_hook_is_not_held_open_by_its_background_child() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert(
+            "Stop".to_string(),
+            parse_hook_entries(
+                &json!([{"command":"echo from-hook; sh -c 'sleep 8' &", "timeout": 30}]),
+            ),
+        );
+        let t0 = std::time::Instant::now();
+        let o = run_hooks(&cfg, "Stop", &json!({}), ".", None, None, None);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "a background child held the hook open"
+        );
+        assert!(o.block.is_none());
     }
 }
