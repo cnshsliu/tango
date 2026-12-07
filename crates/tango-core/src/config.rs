@@ -121,7 +121,7 @@ pub fn key_problem(spec: &Value) -> Option<String> {
 }
 
 fn grok_session_applies(spec: &Value) -> bool {
-    spec["provider"] == "xai" && std::env::var_os("TANGO_NO_GROK_SESSION").is_none()
+    spec["provider"] == "xai"
 }
 
 /// Plain subsequence, case-insensitive: "glm54" matches "zhipu-plan/glm-5.4".

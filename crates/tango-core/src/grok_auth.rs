@@ -425,10 +425,6 @@ pub fn session_models() -> Option<Vec<String>> {
 /// names, whether or not a preset or models.json names it — a login is all it takes. Image and
 /// video models stay out (by name, like the gateways' catalogs); aliases are not listed.
 pub fn session_specs() -> Vec<Value> {
-    // the same switch that turns the session off as a credential (config.rs) hides its models
-    if std::env::var_os("TANGO_NO_GROK_SESSION").is_some() {
-        return Vec::new();
-    }
     let Some(c) = session_cache_at(now_ms(), std::time::Duration::from_secs(5)) else { return Vec::new() };
     specs_from_list(c["models"].as_array().map(|a| a.as_slice()).unwrap_or(&[]))
 }

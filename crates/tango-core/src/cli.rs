@@ -295,7 +295,7 @@ pub fn print_models(models: &[Value], current: Option<&str>) {
             let has = crate::config::has_key(m);
             let mark = if has { "✓" } else { "·" };
             let mut source = crate::modelutil::key_env_name(m).or_else(|| m["apiKey"].as_str().filter(|k| !k.is_empty()).map(|_| "literal key".to_string())).unwrap_or_else(|| "no key".to_string());
-            if m["provider"] == "xai" && std::env::var_os("TANGO_NO_GROK_SESSION").is_none() && crate::grok_auth::read_entry().is_some() {
+            if m["provider"] == "xai" && crate::grok_auth::read_entry().is_some() {
                 source = "grok login".to_string();
             }
             let tag = match m["region"].as_str().filter(|r| !r.is_empty()) { Some(r) => format!("{r} · "), None => String::new() };
