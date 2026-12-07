@@ -661,7 +661,9 @@ mod tests {
             20.0,
         );
         assert!(
-            t0.elapsed() < Duration::from_secs(3),
+            // the descendant sleeps 8s: well under that is "not held", with room for a loaded
+            // machine (a login shell's startup is part of the measured time)
+            t0.elapsed() < Duration::from_secs(5),
             "the foreground shell exited; its background child must not hold the tool result open"
         );
         let text = r["content"][0]["text"].as_str().unwrap();
