@@ -3,7 +3,6 @@
  "— 本次改用 ${cwd}；/cd <目录> 可切换": "— using ${cwd} this run; switch with /cd <dir>",
  "⇠ 收到来自会话 ${shortId(h.from)} 的完整对话记录，已并入上下文": "⇠ Full transcript from session ${shortId(h.from)} received and merged into the context",
  "⇠ 收到来自会话 ${shortId(h.from)} 的进展摘要，已并入上下文": "⇠ Brief from session ${shortId(h.from)} received and merged into the context",
- "⇣ 预设已更新 ${d.summary}：${names}": "⇣ Presets updated ${d.summary}: ${names}",
  "⌛ 丢弃来自会话 ${shortId(h.from)} 的过期摘要（排队于 ${h.queuedAt.slice(0, 10)}，超过 7 天）": "⌛ Dropped an expired brief from session ${shortId(h.from)} (queued ${h.queuedAt.slice(0, 10)}, over 7 days)",
  "⌛ 丢弃来自会话 ${shortId(m.from)} 的过期消息（排队于 ${m.queuedAt.slice(0, 10)}，超过 7 天）": "⌛ Dropped an expired message from session ${m.from} (queued ${m.queuedAt.slice(0, 10)}, over 7 days)",
  "⑂ subagent ${s.name} ${t.status === 'failed' ? '失败' : '停止'}": "⑂ subagent ${s.name} ${t.status === 'failed' ? 'failed' : 'stopped'}",
@@ -11,6 +10,7 @@
  "⑂ 后台 ${e.agent} ${e.id}「${e.description}」${e.ok ? '完成' : '失败'} · ${tail} · /resume ${shortId(e.sessionId)} 看全程": "⑂ background ${e.agent} ${e.id} \"${e.description}\" ${e.ok ? 'done' : 'failed'} · ${tail} · /resume ${shortId(e.sessionId)} for the full run",
  "▣ 当前模型 ${agent.model.id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型": "▣ The current model ${agent.model.id} is not marked vision-capable; images are still sent with the message. If the API errors, switch to a vision model with /model.",
  "● goal 自动继续（第 ${goal.rounds}/${goal.maxRounds} 轮）：${goal.text}": "● goal auto-continue (round ${goal.rounds}/${goal.maxRounds}): ${goal.text}",
+ "● goal（外部设置）：${text} · 上限 ${maxRounds === 0 ? '不限' : maxRounds + ' 轮'}": "● goal (set externally): ${text} · cap ${maxRounds === 0 ? 'unlimited' : maxRounds + ' rounds'}",
  "⚠ 另一个 tango 会话正在此目录运行（pid ${prev.pid}${prev.sessionId ? ', session ' + shortId(String(prev.sessionId)) : ''}）— 主工作区是单写者约定，回滚/快照可能互相冲突；建议在不同 worktree 里并行（/worktree、/bg）": "⚠ Another tango session is running in this directory (pid ${prev.pid}${prev.sessionId ? ', session ' + shortId(String(prev.sessionId)) : ''}) — the main workspace is single-writer by convention; rewinds/snapshots could conflict. Run in separate worktrees (/worktree, /bg) instead.",
  "⚠ 配置文件已跳过：${src.path}（${src.error}）": "⚠ Config file skipped: ${src.path} (${src.error})",
  "⚡ 来自会话 ${shortId(it.from)} 的开工请求到深度上限（${autoMaxDepth}），只并入不开跑": "⚡ Wake from session ${shortId(it.from)} hit the depth cap (${autoMaxDepth}); merged, not started",
@@ -22,5 +22,5 @@
  "🧹 ${idle.length} 项技能/MCP 已 ≥${hygieneDays} 天未使用，约 ${tok} token 随每次请求携带 · /hygiene 查看或一键关闭": "🧹 ${idle.length} skill(s)/MCP unused for ≥${hygieneDays} days, ~${tok} tokens riding every request · /hygiene to review or close them",
  "会话 ${shortId(it.from)} 请求你自动开工": "Session ${shortId(it.from)} asks you to auto-start",
  "会话目录 ${movedFrom} 已不存在": "the session directory ${movedFrom} no longer exists",
- "目标未在 ${goal.maxRounds} 轮内完成，已停止自动继续（/goal max N 调整）": "Goal not finished within ${goal.maxRounds} rounds; auto-continue stopped (adjust with /goal max N)"
+ "目标连续 ${goal.maxRounds} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）": "Goal not met after ${goal.maxRounds} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)"
 }

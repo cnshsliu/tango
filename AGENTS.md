@@ -19,6 +19,6 @@
     "Slash-command reference". A new slash command also goes into `SLASH` in `tui/src/app.rs`
     and README's "TUI commands" list (a cargo test checks all four agree).
   - `target/debug/tango-guard docs-check` lists anything in the Rust source that the docs don't
-    name; CI runs it, and the docs-guard Stop hook sends you back when a turn
+    name, CI runs it, and the docs-guard Stop hook sends you back when a turn
     changes code without touching docs or leaves coverage gaps. If nothing user-visible
     changed, say so and finish.

@@ -41,6 +41,9 @@ providers. TokenHub and Ruaara remain built-in **gateway sources**, not hardcode
 their keys are set, their live `/models` catalogs are merged into the picker as described below.
 
 The default model is the first available preset with a key, normally `tknet/claude-sonnet-5-5`.
+If the saved model is no longer in the catalog, tango still starts on another available model and
+says so: choose one with `/model`, or add a custom model in `~/.tango/models.json`. When none can
+be selected, that same message is the line tango prints as it exits.
 A user entry can override a built-in with the same id or add any new provider/model id.
 
 ### Gateway sources: three, catalogs live
@@ -48,20 +51,20 @@ A user entry can override a built-in with the same id or add any new provider/mo
 Tango knows three gateway sources out of the box — separate services, separate keys:
 **Tknet** `tknet.ai/api/v1` (`TKNET_API_KEY`, source id `tknet`), **TokenHub** `hub.tknet.ai/v1`
 (`HUB_TKNET_API_KEY`, id `tkhub`) and **Ruaara** `hub.ruaara.com/v1` (`HUB_RUAARA_API_KEY`, id `ruaara`). Their model catalogs are **not** baked in: `/models`
-on each keyed source is asked when the model picker opens (cache-first, 10 min), and the answers
-merge into `/model` grouped by source, beside the built-in and `models.json` presets. A source
+on each keyed source is asked when the model picker opens (cache-first, 10 min). Once that
+answer is cached, it is the list for that source; a built-in or remote preset with the same id
+only adds price, context and reasoning. `models.json` still overrides by id. A source
 without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
 good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
 0) and a 128k context default; described presets keep their checked prices. The built-in tknet
 presets above remain the offline, price-checked recommendation and the default.
 A source's `/models` carries no type field, so a model that is not a chat model is recognised by
-its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `dalle`, `flux`, `sdxl`,
+its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `flux`, `sdxl`,
 `stable-diffusion`, `sora`, `veo`, `kling`, `tts`, `whisper`, `speech`, `audio`, `embed`, `rerank`,
 `moderation`, `transcribe`, `video` (case-insensitive) is left out of `/model` and `tango --models`
-— e.g. TokenHub's `seedream-5-5`, `grok-imagine-image`, `gpt-image-2.6-*`. A source that lists the
-same id more than once (tknet: once per channel) gets one row per id. Entries in `models.json` are
-never filtered. `gatewayHidden` and `gatewayShown` in `config.json` override this (see the
-"`config.json` keys" table).
+— e.g. TokenHub's `seedream-5-5`, `grok-imagine-image`, `gpt-image-2.6-*`. A source that lists the same id more than once (tknet: once per channel) gets one row per id. Entries in
+`models.json` are never filtered. `gatewayHidden` and `gatewayShown` in `config.json` override
+this (see the "`config.json` keys" table).
 Usage walkthrough (keys, picking, caching, overrides, FAQ): [docs/gateways.md](docs/gateways.md).
 
 If a required key is missing, model selection and `tango doctor` name the provider's site, the exact
@@ -80,66 +83,21 @@ TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and
 `HUB_RUAARA_API_KEY` from [hub.ruaara.com](https://hub.ruaara.com). Tknet keys are created at
 [tknet.ai](https://tknet.ai). The env file is reread when it changes; exported values win over it.
 
-### Remote presets: the living list
+### Builtin models
 
-The built-in presets are a snapshot that works offline. On top of them tango reads a file
-published by tknet — `https://tknet.ai/tango/presets.json` — which is the living one: a model
-the gateway retired, a model it added, which one is the default. A fresh install runs on the
-built-ins; a start applies the last copy that was fetched (`~/.tango/presets.cache.json`) and,
-in the background, fetches a new one when that copy is older than the file's `expiresHours`
-(default 12). The fetch never holds up a start and never breaks one: a 404 (not published yet),
-a timeout, invalid JSON, a newer `schema` or a bad signature all mean "keep what I have".
-`tango doctor`'s `remote presets` line says which copy is in use and how old it is. A changed
-list is announced in the TUI (`⇣ 预设已更新 +1 ~1 −1: …`); the picker reads it the next time it
-opens, and the next start takes the file's default.
+`shared/builtin-models.json` is the offline model table (prices and context), compiled into
+the binary. There is no remote model file: `https://tknet.ai/tango/presets.json` answers with
+the site's HTML, not a model list, and tango does not fetch it. When a gateway's `/models`
+cache exists, that cache is the list for that source; a built-in row with the same id only
+fills in price, context and reasoning. With no cache yet, this table is the list, so a start
+still has a default. Your `models.json` overrides by id.
 
-```json
-{
-  "schema": 1,
-  "updatedAt": "2026-11-29T12:00:00+08:00",
-  "expiresHours": 12,
-  "default": "tknet/claude-sonnet-5-5",
-  "remove": ["tknet/claude-fable-5-1"],
-  "presets": [
-    { "id": "tknet/claude-haiku-5-5", "provider": "tknet", "model": "claude-haiku-5-5",
-      "api": "openai-completions", "baseUrl": "https://tknet.ai/api/v1", "apiKey": "TKNET_API_KEY",
-      "cost": { "input": 0.0865, "output": 0.43 } },
-    { "id": "tknet/claude-sonnet-5-5", "cost": { "input": 1.5, "output": 7 } }
-  ]
-}
-```
-
-- `presets[]` have the fields of `models.json` entries. A new id is added; an id a built-in
-  preset has is merged over it (a patch: `{ "id": "…", "cost": { … } }` changes the price and
-  keeps the rest). A short entry is filled in from a built-in preset for the same `model`
-  (context window, max tokens, reasoning, efforts) — the built-ins are the knowledge table; an
-  entry that ends up without `model`, `api` and `baseUrl` is refused before it is cached.
-- `remove` drops built-in presets by id: the gateway retired them.
-- The file may only describe the three sources tango ships with (tknet, tkhub, ruaara). An entry
-  for any other provider — in an old cache or a newly published file — is ignored, so the file
-  cannot bring back vendors the release dropped. Your own `models.json` takes any provider.
-- `default` names the default model; it counts when that model is listed and its key is set,
-  else the first preset with a key (as before).
-- `remove` and `presets` are applied before `~/.tango/models.json`, which still wins.
-- `schema` larger than this tango reads: the whole file is ignored, the previous copy stays.
-
-When a gateway key is set, the picker also asks that source's own `/models` (cache-first): a tknet preset
-the gateway no longer lists is not offered in the picker (it is not deleted — the listing may
-fail, and then nothing is hidden); `tango --models` marks it `网关上已没有`.
-
-The file is signed, because a preset names a `baseUrl` and an API key by variable: a tampered
-file could send keys elsewhere. `scripts/sign-presets.mjs presets.json` writes `presets.json.sig`
-(Ed25519 over the file's exact bytes; the key is `~/.tango/keys/presets-ed25519.pem`, the public
-half is pinned in `crates/tango-core/src/remote_presets.rs`). Only HTTPS, no redirects; a file without a
-verifying signature is treated as never fetched.
-
-| switch                    | effect                                                                                                                     |
-| ------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| `remotePresets: false`    | in `config.json`: neither fetch nor apply the file — built-ins and `models.json` only                                      |
-| `TANGO_PRESETS=off`       | the same, for one run                                                                                                      |
-| `TANGO_GATEWAYS_JSON`   | replaces the three built-in gateway sources with a JSON array of `{id,label,baseUrl,keyEnv,site}` (tests and private gateways) |
-| `TANGO_PRESETS_URL`       | another file (a test, a self-hosted one); it is not redirected from and must be signed like the default                    |
-| `TANGO_PRESETS_PUBKEY`    | the verifying key as SPKI PEM: a rotation, or a test's own pair                                                           |
+When a gateway key is set, the picker asks that source's own `/models` (cache-first). A
+successful cache replaces the built-in rows for that source; the built-in price and context
+stay on ids the cache still contains. A failed fetch hides nothing and keeps the previous
+list. `tango --models` marks a described model the gateway no longer lists as `网关上已没有`
+only when the answer was good. `TANGO_GATEWAYS_JSON` replaces the three built-in gateway
+sources with a JSON array of `{id,label,baseUrl,keyEnv,site}` (tests and private gateways).
 
 Costs follow each vendor's pricing page, including long-prompt tiers: when a request's prompt
 (input plus cache reads and writes) passes the threshold, the whole request is billed at the
@@ -189,7 +147,7 @@ else (prompts, `task`, `serve`, `doctor`, `--help`, pipes) runs in the same proc
 binary embeds the core (`crates/tango-core`), and the session's `serve` child is this binary with
 `serve`, so neither Node nor a launcher process is involved. To put it on PATH, link
 the file yourself: `ln -s "$PWD/tui/target/release/tango-tui" /usr/local/bin/tango` (and
-`tang` for the short name, which `tango` also answers to). Nothing needs Node or npm. A
+`tang` for the short name, which `tango` also answers to). Nothing needs Node or npm.
 release package holds `install.sh`, `install.ps1`, `VERSION` and `tui/target/release/tango-tui`
 under one root. tango was a TypeScript program until 2026-12-06; the last commit with it is the
 tag `ts-final` (history and rationale: [docs/rust-migration.md](docs/rust-migration.md)).
@@ -237,7 +195,7 @@ it. An id you name yourself still resolves.
 
 `tango doctor` prints what `/doctor` shows in the TUI — git, whether the tango home is writable, the
 model's key (whether one resolves, never the key), the proxy handling, secret redaction, the
-remote presets copy in use and the language servers, with the install command for a missing one —
+language servers, with the install command for a missing one —
 then returns to the shell. It opens no
 session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` checks another model's key,
 `--cwd <dir>` another directory.
@@ -684,7 +642,7 @@ encodings; or change session files that already exist.
   4000 output tokens. Sessions compacted before this keep their old meaning (nothing verbatim).
 - `/statusline '<tpl>'` customizes the bottom bar with `{model} {mode} {cost} {ctx} {pct} {session}
 {tokens} {work}`; unknown placeholders pass through; `off` restores the default.
-- `/preset save <name>` stores the current draft as a reusable template (`~/.tango/presets.json`);
+- `/preset save <name>` stores the current draft as a reusable template (`~/.tango/templates.json`; an old `presets.json` that holds templates is moved once);
   bare `/preset` opens a filtered picker and fills the input without sending.
 
 ## Time travel
@@ -886,7 +844,8 @@ the TUI prints `text` as a muted line),
 `lspDiagnostics` is on and the file's language server is installed — `line`, `col`, `severity`
 error/warning/info/hint, `message`, `code`, `source`; errors first, at most 200; the newest list
 replaces the file's older one and an empty list drops the file),
-`error` (a failed command without a request id; `fatal: true` when serve cannot start),
+`error` (a failed command without a request id; `fatal: true` when serve cannot start —
+the TUI then exits and prints that `message` in full, instead of only "tango serve exited"),
 `cwd_missing` (`cwd`, `dirs`: the session directory is gone; `dirs` are directories the user
 has used that still exist; the TUI opens a picker, and `/cd` or a typed `/路径` switches), and
 `trust_request` (`root`, `keys`, `files`: the project's config has trust-gated keys and no
@@ -999,7 +958,7 @@ in the session file, transcript or exports), cannot be selected or clicked, and 
 under 20 rows or 30 columns.
 A custom `/statusline` template can still place `{work}` in the status bar. A prompt that starts with an existing file or directory path is sent as `文件：<path>` (or `目录：`) plus the rest of the text, or a request to read it when nothing follows; known slash commands still win. A line starting with `!` is a shell escape: `!git status` runs
 in the local shell at once (no model turn, no permission gate) and shows the output and exit code.
-Slash commands run while a turn runs too: settings and reads (`/model`, `/mode`, `/theme`, `/diff`, `/resume`, `/bg`, …) land at once — a model switch applies from the running turn's next request — while the few that need the turn over (`/compact`, `/btw`, `/recap`, `/review`, `/skill`, `/share`, `/takeover`) say so with a `⏳ … 等当前回合结束后执行` line and go out, in the order typed, when it ends; `/commit-push` and `/commit-pr` queue like a prompt. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style; `/cd <partial path>` + Tab completes the path and lists candidate directories, Enter switches to the highlighted one) and `@file` inlining (contents ride along in the
+Slash commands run while a turn runs too: settings and reads (`/model`, `/mode`, `/theme`, `/diff`, `/resume`, `/bg`, …) land at once — a model switch applies from the running turn's next request — while the few that need the turn over (`/compact`, `/btw`, `/recap`, `/review`, `/skill`, `/share`, `/takeover`) say so with a `⏳ … 等当前回合结束后执行` line and go out, in the order typed, when it ends; `/commit-push` and `/commit-pr` queue like a prompt. The input is multi-line with Tab-completed `/` commands (also while a turn runs) and arguments (`/mode`, `/effort`, `/model`, `/send`, `/resume`: Tab inserts the first match, each further Tab the next one, Shift+Tab goes back, zsh-style; `/model zhi glm 5.4` keeps a model whose id matches every word, such as `zhipu-plan/glm-5.4`; `/cd <partial path>` + Tab completes the path and lists candidate directories, Enter switches to the highlighted one) and `@file` inlining (contents ride along in the
 prompt, 6KB cap), fences render as indented gray blocks, and long pasted prompts collapse to a
 short summary (over 600 chars or 8 lines). Ctrl+O opens the latest full prompt/tool output in an
 independent scrollable viewer; double-clicking a specific summary/tool line opens that item. That viewer
@@ -1377,9 +1336,10 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
 | `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task daemon without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
-| `models.json`            | extra/overriding model specs, same shape as built-in presets; `efforts` names the reasoning levels `/effort` may take for that model                                    |
+| `models.json`            | your own model specs; an id here replaces a preset or a live catalog entry. `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
-| `presets.cache.json`     | the last remote presets file fetched (see "Remote presets"), with when it was last tried; delete it to fall back to the built-ins until the next start |
+| `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
+| `gateway-catalog.json`   | the last `/models` id list per gateway. When present, that list is what `/model` shows for the source |
 | `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok } }`), written by every run; `tango task list` reads it
 | `AGENTS.md`              | global instructions appended to the system prompt. Project ones are read from cwd up to `/`; an `AGENTS.override.md` replaces the `AGENTS.md` of its own directory |
 | `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
@@ -1427,7 +1387,6 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `gatewayShown` | gateway models the built-in patterns hide that you want listed after all: a list of case-insensitive substrings or bare model names; it wins over `gatewayHidden` and the built-in patterns | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |
 | `lspDiagnostics` | `false` turns off language-server diagnostics in the TUI: after tango edits a file whose language server is installed, the server's errors and warnings show as ` ✗2 ⚠1 /problems ` in the status bar and in `/problems` (default on; see "TUI") | edit |
-| `remotePresets` | `false` turns the remote presets file off: not fetched, not applied — built-ins and `models.json` only (see "Remote presets"). Default on |
 | `retries` | retries for a model request that fails before any output: network errors (reset, refused, DNS, timeout), HTTP 408/409/425/429/5xx/529, and a failure inside an HTTP 200 stream before its first event — an `error` event (overload, rate limit, a gateway's `upstream_error`) or a stream that stays silent (0-10, default 10; `0` turns retrying off). Waits 1s, 2s, 4s, 8s, then 15s each (or the server's `Retry-After`); each retry is announced ("第 1/10 次重试") with the reason; Esc cancels the wait. 401/403/400 are never retried, nor a stream that already started; an `error` event tango cannot classify gets at most 3 retries. A model in `models.json` can set its own `retries` | edit |
 Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the browser and writes the session to `~/.grok/auth.json` (mode `0600`, the key `https://auth.x.ai::b1a00492-…`), the file the Grok CLI reads — CLI and tango share one session, and refresh under the same `auth.json.lock`. `tango login` shows who is logged in, `tango logout grok` forgets it. While logged in, the session is the **only** credential models of provider `xai` use — their own `apiKey` and `XAI_API_KEY` are ignored until `tango logout grok`; `--models` shows `grok login` as their source, and the picker lists the models the session offers as `xai/<model>` under **Grok login** — straight from `api.x.ai/v1/models` (cached an hour under the tango home), so a login is all it takes: no preset or `models.json` entry has to name them. A login (`tango login grok`, `/login grok`) also switches the running session to the flagship of that list — the reasoning model with the dearest prompt price — when the session is on no `xai/…` model; the default in `config.json` is left alone. Each row carries the context window and list prices the API reports; image and video models stay out, aliases are not listed as rows. A stale preset the session does not offer reads `your Grok login does not include …`. Without a session the presets apply as before. Nothing else turns the session on or off: logging out (`tango logout grok`) is how it stops being used.
 | `predictNext` | `false` turns off the prediction of the user's next message after each turn (default on; one small extra model request per turn, never added to the context) | edit |

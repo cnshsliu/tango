@@ -2797,6 +2797,9 @@ pub struct App {
     /// remembered working directories (from /cd bare), offered by /cd path completion
     cwds_cache: Vec<String>,
     pub err: Option<String>,
+    /// `error` with `fatal: true`: serve is about to exit. Kept so the exit line is this
+    /// message, not the generic "tango serve exited" (the chat line dies with the alt screen).
+    fatal_exit: Option<String>,
 }
 
 impl App {
@@ -2972,6 +2975,7 @@ impl App {
             transfer_run: false,
             cwds_cache: Vec::new(),
             err: None,
+            fatal_exit: None,
         }
     }
 
@@ -5486,10 +5490,12 @@ impl App {
             }
             return;
         }
-        // argument palette: "/mode a", "/model gl" … (one argument, cursor at the end)
+        // argument palette: "/mode a", "/model zhi glm 5.4" … (cursor at the end).
+        // A space ends the argument for every command except /model, whose words
+        // each filter the id ("zhi" and "glm" and "5.4" → zhipu-plan/glm-5.4).
         if self.pastes.is_empty() && self.cursor == self.input.len() {
             if let Some((cmd, arg)) = text.split_once(' ')
-                && !arg.contains(char::is_whitespace)
+                && (cmd == "/model" || !arg.contains(char::is_whitespace))
                 && let Some(pop) = self.arg_popup(cmd, arg)
             {
                 self.popup = Some(pop);
@@ -5531,6 +5537,28 @@ impl App {
             return;
         }
         self.popup = None;
+    }
+
+    fn model_ids(d: &Value) -> Vec<String> {
+        d["models"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            .unwrap_or_default()
+    }
+
+    /// `/model` completion and the picker both ask serve, which rereads `models.json`.
+    /// One request at a time; the reply fills `arg_models` and redraws the popup.
+    fn request_models_if_typing(&mut self, serve: &mut Serve) {
+        let t: String = self.input.iter().collect();
+        let head = t.trim_start();
+        if head != "/model" && !head.starts_with("/model ") {
+            return;
+        }
+        if self.pending.iter().any(|(_, k)| matches!(k, Pending::ArgModels | Pending::Models)) {
+            return;
+        }
+        let id = serve.command("models", vec![]);
+        self.pending.push((id, Pending::ArgModels));
     }
 
     /// candidates for the argument of `cmd`, filtered by the typed prefix `arg`:
@@ -5600,14 +5628,19 @@ impl App {
             _ => return None,
         };
         let needle = arg.to_lowercase();
+        // /model "zhi glm 5.4" : each word is its own subsequence of the id, so the
+        // spaces do not have to occur in "zhipu-plan/glm-5.4"
+        let words: Vec<&str> = if cmd == "/model" { needle.split_whitespace().collect() } else { vec![needle.as_str()] };
         let subseq = |hay: &str| {
-            let mut it = needle.chars().peekable();
-            for c in hay.chars() {
-                if it.peek() == Some(&c) {
-                    it.next();
+            words.iter().all(|word| {
+                let mut it = word.chars().peekable();
+                for c in hay.chars() {
+                    if it.peek() == Some(&c) {
+                        it.next();
+                    }
                 }
-            }
-            it.peek().is_none()
+                it.peek().is_none()
+            })
         };
         let mut hits: Vec<&(String, String, String)> =
             all.iter().filter(|(s, _, _)| s.to_lowercase().starts_with(&needle)).collect();
@@ -7949,7 +7982,9 @@ impl App {
         match ev {
             Event::Gone(_) => {
                 if !self.quit {
-                    self.err = Some(t("tango serve 已退出", "tango serve exited").into());
+                    self.err = Some(self.fatal_exit.clone().unwrap_or_else(|| {
+                        t("tango serve 已退出", "tango serve exited").to_string()
+                    }));
                 }
                 return true;
             }
@@ -9792,6 +9827,8 @@ impl App {
             KeyCode::Enter => {}
             KeyCode::Char(c) if !ctrl && (!self.vim || self.edit_mode == EditMode::Insert) => {
                 self.insert_char(c);
+                // models.json can change under a running tango: reread it when /model is typed
+                self.request_models_if_typing(serve);
                 // other sessions start while this one runs: refetch the /send /resume
                 // candidates as the argument begins (the popup fills in on the reply)
                 if c == ' ' {
@@ -9808,10 +9845,12 @@ impl App {
             KeyCode::Backspace => {
                 self.backspace_input();
                 self.refresh_popup();
+                self.request_models_if_typing(serve);
             }
             KeyCode::Delete => {
                 self.delete_input();
                 self.refresh_popup();
+                self.request_models_if_typing(serve);
             }
             KeyCode::Left => self.move_input_cursor(true),
             KeyCode::Right => self.move_input_cursor(false),
@@ -10745,14 +10784,9 @@ impl App {
                     match (kind, ok) {
                         (Pending::ArgModels, ok) => {
                             if ok {
-                                self.arg_models = d["models"]
-                                    .as_array()
-                                    .map(|a| {
-                                        a.iter()
-                                            .filter_map(|m| m["id"].as_str().map(String::from))
-                                            .collect()
-                                    })
-                                    .unwrap_or_default();
+                                self.arg_models = Self::model_ids(d);
+                                // the list arrived while "/model …" is still being typed
+                                self.refresh_popup();
                             }
                         }
                         (Pending::ArgSessions, ok) => {
@@ -10839,6 +10873,7 @@ impl App {
                             }
                             // grok's model picker: each model shows its reasoning level, ←→ changes
                             // it for the highlighted row, Enter switches to both
+                            self.arg_models = Self::model_ids(d);
                             let mut picker = Picker::new(PickerKind::Model, items);
                             picker.efforts = d["models"]
                                 .as_array()
@@ -12444,10 +12479,13 @@ impl App {
                 });
                 self.push(text, Tone::Muted);
             }
-            "error" => self.push(
-                format!("error: {}", v["message"].as_str().unwrap_or("?")),
-                Tone::Error,
-            ),
+            "error" => {
+                let msg = v["message"].as_str().unwrap_or("?").to_string();
+                if v["fatal"].as_bool() == Some(true) && msg != "?" {
+                    self.fatal_exit = Some(msg.clone());
+                }
+                self.push(format!("error: {msg}"), Tone::Error);
+            }
             // a language server's view of a file tango edited (lsp-diagnostics.ts): the
             // newest list replaces the file's old one; an empty list drops the file
             "diagnostics" => {
@@ -16987,6 +17025,8 @@ mod tests {
         // every word must match (id, label or note)
         picker.query = "afn opus".into();
         assert_eq!(ids(&picker), vec!["apikeyfan/claude-opus-5-5"]);
+        picker.query = "zhi glm 5.4".into();
+        assert_eq!(ids(&picker), vec!["zhipu-plan/glm-5.4"]);
         picker.query = "afn glm".into();
         assert_eq!(ids(&picker), Vec::<String>::new());
         // notes are searched too
@@ -17147,6 +17187,45 @@ mod tests {
         assert!(!app.quit);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "interrupt");
+    }
+
+    #[test]
+    fn typing_model_rereads_the_catalog() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for c in "/model ".chars() {
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut serve);
+        }
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "models");
+        // still in flight: typing the id does not ask again
+        let n = serve.sent.len();
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), &mut serve);
+        assert_eq!(serve.sent.len(), n);
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{"models":[{"id":"zhipu-plan/glm-5.4"}]}}),
+            &mut serve,
+        );
+        assert_eq!(app.arg_models, vec!["zhipu-plan/glm-5.4"]);
+    }
+
+    #[test]
+    fn fatal_serve_error_is_the_exit_line() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let message = "unknown model \"zhipu-plan/glm-5.4\". Run `tango --models` to list what is available.";
+        app.handle(
+            Event::Server(0, json!({"type": "error", "fatal": true, "message": message})),
+            &mut serve,
+        );
+        assert!(app.handle(Event::Gone(0), &mut serve));
+        assert_eq!(app.err.as_deref(), Some(message));
+
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            assert!(app.handle(Event::Gone(0), &mut serve));
+        });
+        assert_eq!(app.err.as_deref(), Some("tango serve exited"));
     }
 
     #[test]
@@ -23178,6 +23257,14 @@ mod tests {
         type_str(&mut app, &mut serve, "/model glm54");
         app.key(KeyCode::Tab.into(), &mut serve);
         assert_eq!(typed(&app), "/model zhipu-plan/glm-5.4", "subsequence match like the picker");
+
+        app.clear_input();
+        type_str(&mut app, &mut serve, "/model zhi glm 5.4");
+        assert_eq!(
+            app.popup.as_ref().unwrap().items,
+            vec!["zhipu-plan/glm-5.4"],
+            "each word filters the model list"
+        );
 
         app.clear_input();
         type_str(&mut app, &mut serve, "/send ");

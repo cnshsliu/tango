@@ -29,10 +29,12 @@ the [README](../README.md).
      key at all, tango prints this table (sites, variables, both places to set them). Any other
      provider is your own entry in `~/.tango/models.json` (README, "Model presets").
    `tango --models` shows every preset and which variable it reads.
-   The list is not frozen: tango reads a presets file published by tknet in the background
-   (built-ins first, so a fresh install works before anything is fetched), and `/doctor`'s
-   `remote presets` line says how old the copy in use is. `remotePresets: false` in config.json
-   or `TANGO_PRESETS=off` keeps the built-ins only; your own `models.json` always wins.
+   The shipped table is `shared/builtin-models.json`, compiled into the binary. Tango does not
+   fetch a remote model file. Your own `models.json` always wins.
+   If the saved model is gone, tango still opens and names it: pick another with `/model`, or add
+   one in `~/.tango/models.json`. With nothing to fall back to, that same line is what it prints
+   as it exits. Typing `/model` rereads `models.json`, so a model added while tango is open can
+   be selected without restarting.
 2. Open a project directory and run `tango`. The fullscreen TUI starts a new session there.
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
    with their durations.
@@ -673,7 +675,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/skills` | List global and project skills (`~/.tango/skills`, `.tango/skills`, `.agents/skills`, and `~/.agents/skills` where global installers put theirs; first root wins a name clash). Idle ones can be closed reversibly via `/hygiene` |
 | `/skill [title]` (`/save-as-skill`) | Turn this session into a skill draft in `~/.tango/skill-drafts/`. *Waits for the turn* (`/skill finish` too) |
 | `/skill finish <file>` | Install an edited draft as a project skill |
-| `/preset save <name>` | Save the current input as a reusable prompt template |
+| `/preset save <name>` | Save the current input as a reusable prompt template (`~/.tango/templates.json`) |
 | `/preset [name]` | Fill the input with a saved template (bare: open the picker). Doesn't send |
 
 ### Usage and diagnostics
