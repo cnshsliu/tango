@@ -19,43 +19,6 @@ fn interrupted(abort: Option<&Arc<AtomicBool>>) -> bool {
     abort.is_some_and(|a| a.load(Ordering::Relaxed))
 }
 
-/// A pipe read on its own thread: the turn takes what arrived within `HOOK_DRAIN` and moves on.
-fn drain<R: Read + Send + 'static>(mut pipe: Option<R>) -> std::thread::JoinHandle<String> {
-    std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(p) = pipe.as_mut() {
-            let mut buf = [0u8; 8192];
-            loop {
-                match p.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
-                }
-            }
-        }
-        text
-    })
-}
-
-fn settled(readers: Vec<std::thread::JoinHandle<String>>) -> (String, String) {
-    let deadline = std::time::Instant::now() + HOOK_DRAIN;
-    while std::time::Instant::now() < deadline && readers.iter().any(|r| !r.is_finished()) {
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    let mut out = Vec::new();
-    for r in readers {
-        // a hook's background descendant still holds the pipe: its handle is dropped, not joined
-        out.push(if r.is_finished() {
-            r.join().unwrap_or_default()
-        } else {
-            String::new()
-        });
-    }
-    (
-        out.first().cloned().unwrap_or_default(),
-        out.get(1).cloned().unwrap_or_default(),
-    )
-}
-
 pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
@@ -182,6 +145,72 @@ pub fn hook_matches(matcher: Option<&str>, tool: Option<&str>) -> bool {
         Ok(re) => re.is_match(tool.unwrap()),
         Err(_) => false,
     }
+}
+
+/// A hook's output, read on its own thread: the turn takes what arrived within `HOOK_DRAIN`.
+struct HookPipe {
+    handle: std::thread::JoinHandle<String>,
+    /// Windows reads never block, so they stop when told; a Unix read is woken by EOF alone
+    stop: Arc<AtomicBool>,
+}
+
+fn drain<R: Read + Send + 'static>(mut pipe: Option<R>) -> HookPipe {
+    let stop = Arc::new(AtomicBool::new(false));
+    #[cfg(windows)]
+    let handle = {
+        let (text, flag) = (Arc::new(std::sync::Mutex::new(String::new())), stop.clone());
+        let sink = text.clone();
+        let _ = &pipe;
+        std::thread::spawn(move || {
+            match pipe {
+                Some(p) => crate::shell::drain_pipes(vec![crate::shell::windows_pipe(p)], &flag, |s| {
+                    sink.lock().unwrap().push_str(s)
+                }),
+                None => {}
+            }
+            text.lock().unwrap().clone()
+        })
+    };
+    #[cfg(not(windows))]
+    let handle = {
+        let _ = &stop;
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(p) = pipe.as_mut() {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match p.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => text.push_str(&String::from_utf8_lossy(&buf[..n])),
+                    }
+                }
+            }
+            text
+        })
+    };
+    HookPipe { handle, stop }
+}
+
+fn settled(readers: Vec<HookPipe>) -> (String, String) {
+    let deadline = std::time::Instant::now() + HOOK_DRAIN;
+    while std::time::Instant::now() < deadline && readers.iter().any(|r| !r.handle.is_finished()) {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let mut out = Vec::new();
+    for r in readers {
+        let handle = r.handle;
+        if !handle.is_finished() {
+            // the hook left a background descendant holding the pipe: stop reading what it
+            // may still print (Unix cannot, and drops the handle instead of joining it)
+            r.stop.store(true, Ordering::Relaxed);
+            let until = std::time::Instant::now() + HOOK_DRAIN;
+            while !handle.is_finished() && std::time::Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        out.push(if handle.is_finished() { handle.join().unwrap_or_default() } else { String::new() });
+    }
+    (out.first().cloned().unwrap_or_default(), out.get(1).cloned().unwrap_or_default())
 }
 
 struct RunResult {

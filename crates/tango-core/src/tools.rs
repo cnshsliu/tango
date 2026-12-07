@@ -3,7 +3,6 @@
 use crate::env_file::child_env;
 use crate::shell::{kill_process_tree, shell_invocation, DETACHED};
 use serde_json::{json, Value};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -494,36 +493,24 @@ pub fn bash_tool_abortable(
     }
     #[cfg(not(unix))]
     {
-        if let Some(mut so) = child.stdout.take() {
-            let o = out.clone();
-            readers.push(std::thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match so.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => o
-                            .lock()
-                            .unwrap()
-                            .push_str(&String::from_utf8_lossy(&buf[..n])),
-                    }
-                }
-            }));
-        }
-        if let Some(mut se) = child.stderr.take() {
-            let o = out.clone();
-            readers.push(std::thread::spawn(move || {
-                let mut buf = [0u8; 8192];
-                loop {
-                    match se.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => o
-                            .lock()
-                            .unwrap()
-                            .push_str(&String::from_utf8_lossy(&buf[..n])),
-                    }
-                }
-            }));
-        }
+        // the same loop as Unix, on PeekNamedPipe: nothing blocks, so reader_stop is honored
+        // and a background descendant holding the pipes can neither hold the result nor leak
+        // the reader
+        use crate::shell::{drain_pipes, windows_pipe, Pipe};
+        let pipes: Vec<Pipe<_>> = [
+            child.stdout.take().map(windows_pipe),
+            child.stderr.take().map(windows_pipe),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let o = out.clone();
+        let stop = reader_stop.clone();
+        readers.push(std::thread::spawn(move || {
+            drain_pipes(pipes, &stop, |text| {
+                o.lock().unwrap().push_str(text);
+            });
+        }));
     }
     let start = std::time::Instant::now();
     let mut killed = false;
@@ -566,12 +553,8 @@ pub fn bash_tool_abortable(
     }
     reader_stop.store(true, Ordering::Relaxed);
     for r in readers {
-        #[cfg(unix)]
-        let _ = r.join(); // the poll loop observes reader_stop at least every 50 ms
-        #[cfg(not(unix))]
-        if r.is_finished() {
-            let _ = r.join(); // never wait on a background descendant's inherited pipe
-        }
+        // the poll loops observe reader_stop: within 50 ms on Unix, 5 ms on Windows
+        let _ = r.join();
     }
     let mut body = out.lock().unwrap().clone();
     if killed {
@@ -671,6 +654,28 @@ mod tests {
         );
         assert!(
             t0.elapsed() < Duration::from_secs(3),
+            "the foreground shell exited; its background child must not hold the tool result open"
+        );
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("watcher-started"), "{text}");
+        assert!(text.contains("refresh-failed"), "{text}");
+        assert_eq!(r["isError"], false);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    /// The Windows reader (PeekNamedPipe): the shell exits after starting a raw background
+    /// process that keeps both pipes; the result must not wait for it and keeps the stderr.
+    #[test]
+    #[cfg(windows)]
+    fn bash_background_child_does_not_hold_the_result_open() {
+        let d = tmp("bash-background");
+        let t0 = std::time::Instant::now();
+        let r = bash_tool(
+            &d.to_string_lossy(),
+            "Start-Process -NoNewWindow ping.exe -ArgumentList '-n','9','127.0.0.1' | Out-Null; Write-Output watcher-started; [Console]::Error.WriteLine('refresh-failed')",
+            20.0,
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(6),
             "the foreground shell exited; its background child must not hold the tool result open"
         );
         let text = r["content"][0]["text"].as_str().unwrap();

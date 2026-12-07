@@ -1251,7 +1251,9 @@ Windows. Thus Ctrl+C also stops a command's background subshells and loops (and 
 currently running), not just the outer `bash -lc`. When a foreground shell has itself exited after
 starting a raw `cmd &`, the tool returns its output after a short drain instead of waiting for the
 background descendant to close the inherited output pipes; use `background: true` for a watcher that
-you want to inspect and stop later with `process_stop`. `grep` and `find` need ripgrep there —
+you want to inspect and stop later with `process_stop`. Windows reads the same way: the reader
+asks the pipe what is buffered (`PeekNamedPipe`) and reads only that, so it never blocks and
+stops with the drain (it does not wait on the descendant, and no reader thread is left behind). `grep` and `find` need ripgrep there —
 Windows has no POSIX `grep`, and its `find` searches strings. Commands npm installed (`tsc`, pyright,
 the language servers) are run through their package's
 entry script on Windows, a global one from `%APPDATA%\npm`, since Node cannot spawn npm's `.cmd` shims

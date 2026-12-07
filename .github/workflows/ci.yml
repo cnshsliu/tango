@@ -73,6 +73,9 @@ jobs:
           workspaces: tui
       - run: cargo test --release --locked
         working-directory: tui
+      # tui's run covers the TUI only; the core's tests (shell tools, hooks, the Windows pipe
+      # reader) are the core package's own
+      - run: cargo test --release --locked -p tango-core
 
   build:
     name: package ${{ matrix.platform }}
