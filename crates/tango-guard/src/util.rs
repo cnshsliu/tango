@@ -95,7 +95,17 @@ pub fn run_timeout(root: &Path, program: &str, args: &[&str], env: &[(&str, &str
             }
         }
     };
-    (out.join().unwrap_or_default(), err.join().unwrap_or_default(), status.and_then(|s| s.code()))
+    match status {
+        Some(s) => (out.join().unwrap_or_default(), err.join().unwrap_or_default(), s.code()),
+        // killed at the deadline: don't join the drain threads — a grandchild the shell
+        // spawned keeps the pipes open (e.g. `sh -c "sleep 20"`), so joining waits out
+        // the grandchild's lifetime instead of the timeout. Return what arrived so far.
+        None => {
+            let _ = child.stdout.take();
+            let _ = child.stderr.take();
+            (String::new(), String::new(), None)
+        }
+    }
 }
 
 #[cfg(test)]
