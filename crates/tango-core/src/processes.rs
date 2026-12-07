@@ -27,12 +27,17 @@ static PROCS: Mutex<Option<BTreeMap<String, BgProcess>>> = Mutex::new(None);
 static SEQ: Mutex<u64> = Mutex::new(0);
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn list_processes() -> Vec<BgProcess> {
     let g = PROCS.lock().unwrap();
-    g.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    g.as_ref()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default()
 }
 
 pub fn running() -> Vec<BgProcess> {
@@ -47,20 +52,34 @@ pub fn get_process(id: &str) -> Option<BgProcess> {
 impl Clone for BgProcess {
     fn clone(&self) -> Self {
         BgProcess {
-            id: self.id.clone(), pid: self.pid, command: self.command.clone(), cwd: self.cwd.clone(),
-            started_at: self.started_at, exit_code: self.exit_code, signal: self.signal.clone(),
-            done: self.done, output: self.output.clone(), dropped: self.dropped,
+            id: self.id.clone(),
+            pid: self.pid,
+            command: self.command.clone(),
+            cwd: self.cwd.clone(),
+            started_at: self.started_at,
+            exit_code: self.exit_code,
+            signal: self.signal.clone(),
+            done: self.done,
+            output: self.output.clone(),
+            dropped: self.dropped,
         }
     }
 }
 
 pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
     if running().len() >= MAX_RUNNING {
-        return Err(format!("already {MAX_RUNNING} background processes running; stop one with process_stop first"));
+        return Err(format!(
+            "already {MAX_RUNNING} background processes running; stop one with process_stop first"
+        ));
     }
     let inv = shell_invocation(command, false, false);
     let mut cmd = std::process::Command::new(&inv.file);
-    cmd.args(&inv.args).current_dir(cwd).envs(child_env(&Default::default())).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    cmd.args(&inv.args)
+        .current_dir(cwd)
+        .envs(child_env(&Default::default()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -76,10 +95,21 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
     drop(seq);
     {
         let mut g = PROCS.lock().unwrap();
-        g.get_or_insert_with(BTreeMap::new).insert(id.clone(), BgProcess {
-            id: id.clone(), pid, command: command.to_string(), cwd: cwd.to_string(), started_at: now_ms(),
-            exit_code: None, signal: None, done: false, output: String::new(), dropped: 0,
-        });
+        g.get_or_insert_with(BTreeMap::new).insert(
+            id.clone(),
+            BgProcess {
+                id: id.clone(),
+                pid,
+                command: command.to_string(),
+                cwd: cwd.to_string(),
+                started_at: now_ms(),
+                exit_code: None,
+                signal: None,
+                done: false,
+                output: String::new(),
+                dropped: 0,
+            },
+        );
     }
     let id2 = id.clone();
     std::thread::spawn(move || {
@@ -109,7 +139,16 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
             }
             let mut open: Vec<bool> = fds.iter().map(|_| true).collect();
             loop {
-                let mut pf: Vec<libc::pollfd> = fds.iter().enumerate().filter(|(i, _)| open[*i]).map(|(_, fd)| libc::pollfd { fd: *fd, events: libc::POLLIN, revents: 0 }).collect();
+                let mut pf: Vec<libc::pollfd> = fds
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| open[*i])
+                    .map(|(_, fd)| libc::pollfd {
+                        fd: *fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    })
+                    .collect();
                 if pf.is_empty() {
                     break;
                 }
@@ -121,7 +160,9 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
                     if p.revents & (libc::POLLIN | libc::POLLHUP) == 0 {
                         continue;
                     }
-                    let n = unsafe { libc::read(p.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                    let n = unsafe {
+                        libc::read(p.fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                    };
                     if n > 0 {
                         let chunk = String::from_utf8_lossy(&buf[..n as usize]).to_string();
                         let mut g = PROCS.lock().unwrap();
@@ -133,7 +174,10 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
                                 pr.dropped += cut;
                             }
                         }
-                    } else if n == 0 || (n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)) {
+                    } else if n == 0
+                        || (n < 0
+                            && std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN))
+                    {
                         if let Some(i) = fds.iter().position(|f| *f == p.fd) {
                             open[i] = false;
                         }
@@ -189,7 +233,9 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
 }
 
 pub fn stop_process(id: &str, grace_ms: u64) -> bool {
-    let Some(p) = get_process(id) else { return false };
+    let Some(p) = get_process(id) else {
+        return false;
+    };
     if p.done {
         return true;
     }
@@ -220,7 +266,12 @@ pub fn describe(p: &BgProcess) -> String {
     } else if let Some(sig) = &p.signal {
         format!("killed ({sig})")
     } else {
-        format!("exited {}", p.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "null".into()))
+        format!(
+            "exited {}",
+            p.exit_code
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "null".into())
+        )
     };
     format!("{} pid {} [{state}] {}", p.id, p.pid, p.command)
 }

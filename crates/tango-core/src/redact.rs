@@ -18,9 +18,15 @@ pub struct Secret {
 pub fn collect_secrets(src: &Value) -> Vec<Secret> {
     let mut by_value: Vec<(String, String)> = Vec::new();
     let mut add = |value: Option<&Value>, name: String| {
-        let Some(Value::String(v)) = value else { return };
+        let Some(Value::String(v)) = value else {
+            return;
+        };
         for part in v.trim().split_whitespace() {
-            if part.encode_utf16().count() < MIN_SECRET_LENGTH || part.starts_with("${") || part.starts_with('/') || part.starts_with('~') {
+            if part.encode_utf16().count() < MIN_SECRET_LENGTH
+                || part.starts_with("${")
+                || part.starts_with('/')
+                || part.starts_with('~')
+            {
                 continue;
             }
             if !by_value.iter().any(|(val, _)| val == part) {
@@ -51,7 +57,10 @@ pub fn collect_secrets(src: &Value) -> Vec<Secret> {
         for m in models {
             if let Some(k) = m["apiKey"].as_str() {
                 if !k.is_empty() && !regex::Regex::new(ENV_NAME).unwrap().is_match(k) {
-                    add(Some(&Value::String(k.to_string())), format!("{} apiKey", m["id"].as_str().unwrap_or("")));
+                    add(
+                        Some(&Value::String(k.to_string())),
+                        format!("{} apiKey", m["id"].as_str().unwrap_or("")),
+                    );
                 }
             }
         }
@@ -65,7 +74,10 @@ pub fn collect_secrets(src: &Value) -> Vec<Secret> {
         }
     }
     by_value.sort_by(|a, b| b.0.encode_utf16().count().cmp(&a.0.encode_utf16().count()));
-    by_value.into_iter().map(|(value, name)| Secret { name, value }).collect()
+    by_value
+        .into_iter()
+        .map(|(value, name)| Secret { name, value })
+        .collect()
 }
 
 /// Replace each secret (and its JSON-escaped form) with `[REDACTED <name>]`.
@@ -81,7 +93,10 @@ pub fn redact_text(text: &str, secrets: &[Secret]) -> String {
         let mut next = out.clone();
         for form in forms {
             if next.contains(&form) {
-                next = next.split(&form).collect::<Vec<_>>().join(&format!("[REDACTED {}]", s.name));
+                next = next
+                    .split(&form)
+                    .collect::<Vec<_>>()
+                    .join(&format!("[REDACTED {}]", s.name));
             }
         }
         out = next;
@@ -90,7 +105,12 @@ pub fn redact_text(text: &str, secrets: &[Secret]) -> String {
 }
 
 pub fn secrets_to_json(secrets: &[Secret]) -> Value {
-    Value::Array(secrets.iter().map(|s| serde_json::json!({"name": s.name, "value": s.value})).collect())
+    Value::Array(
+        secrets
+            .iter()
+            .map(|s| serde_json::json!({"name": s.name, "value": s.value}))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -112,8 +132,15 @@ mod tests {
     }
     #[test]
     fn redacts_json_form() {
-        let s = vec![Secret { name: "K".into(), value: "ab\"cd\\efghijklmnop".into() }];
-        let text = format!("plain {} json {}", s[0].value, serde_json::to_string(&s[0].value).unwrap());
+        let s = vec![Secret {
+            name: "K".into(),
+            value: "ab\"cd\\efghijklmnop".into(),
+        }];
+        let text = format!(
+            "plain {} json {}",
+            s[0].value,
+            serde_json::to_string(&s[0].value).unwrap()
+        );
         let out = redact_text(&text, &s);
         assert!(!out.contains(&s[0].value));
         assert!(out.contains("[REDACTED K]"));
@@ -126,7 +153,12 @@ pub fn known_secrets() -> Vec<Secret> {
     if cfg["redactSecrets"] == Value::Bool(false) {
         return vec![];
     }
-    let env_file = std::fs::read_to_string(crate::paths::tango_dir().join("env")).unwrap_or_default();
-    let env: serde_json::Map<String, Value> = std::env::vars().map(|(k, v)| (k, Value::String(v))).collect();
-    collect_secrets(&serde_json::json!({ "envFile": env_file, "config": cfg, "models": crate::config::load_models(), "env": env }))
+    let env_file =
+        std::fs::read_to_string(crate::paths::tango_dir().join("env")).unwrap_or_default();
+    let env: serde_json::Map<String, Value> = std::env::vars()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    collect_secrets(
+        &serde_json::json!({ "envFile": env_file, "config": cfg, "models": crate::config::load_models(), "env": env }),
+    )
 }

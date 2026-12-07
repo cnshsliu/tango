@@ -13,18 +13,34 @@ pub fn auth_file() -> std::path::PathBuf {
     crate::paths::home_dir().join(".grok").join("auth.json")
 }
 fn lock_file() -> std::path::PathBuf {
-    crate::paths::home_dir().join(".grok").join("auth.json.lock")
+    crate::paths::home_dir()
+        .join(".grok")
+        .join("auth.json.lock")
 }
 
 fn b64url(data: &[u8], pad: bool) -> String {
     const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (c.get(1).copied().unwrap_or(0) as u32) << 8 | c.get(2).copied().unwrap_or(0) as u32;
+        let n = (c[0] as u32) << 16
+            | (c.get(1).copied().unwrap_or(0) as u32) << 8
+            | c.get(2).copied().unwrap_or(0) as u32;
         out.push(A[(n >> 18 & 63) as usize] as char);
         out.push(A[(n >> 12 & 63) as usize] as char);
-        out.push(if c.len() > 1 { A[(n >> 6 & 63) as usize] as char } else if pad { '=' } else { break });
-        out.push(if c.len() > 2 { A[(n & 63) as usize] as char } else if pad { '=' } else { break });
+        out.push(if c.len() > 1 {
+            A[(n >> 6 & 63) as usize] as char
+        } else if pad {
+            '='
+        } else {
+            break;
+        });
+        out.push(if c.len() > 2 {
+            A[(n & 63) as usize] as char
+        } else if pad {
+            '='
+        } else {
+            break;
+        });
     }
     out
 }
@@ -61,7 +77,12 @@ fn b64url_decode(s: &str) -> Option<Vec<u8>> {
 pub fn iso_micros(ms: i64) -> String {
     let days = ms.div_euclid(86_400_000);
     let rem = ms.rem_euclid(86_400_000);
-    let (h, m, s, us) = (rem / 3_600_000, rem % 3_600_000 / 60_000, rem % 60_000 / 1000, rem % 1000 * 1000);
+    let (h, m, s, us) = (
+        rem / 3_600_000,
+        rem % 3_600_000 / 60_000,
+        rem % 60_000 / 1000,
+        rem % 1000 * 1000,
+    );
     // civil_from_days (Howard Hinnant)
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -77,12 +98,17 @@ pub fn iso_micros(ms: i64) -> String {
 }
 
 pub fn now_ms() -> i64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 /// The session under the one key the Grok CLI expects; other keys in the file stay.
 pub fn read_entry() -> Option<Value> {
-    let v = std::fs::read_to_string(auth_file()).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
+    let v = std::fs::read_to_string(auth_file())
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())?;
     v.get(&key()).filter(|e| e.is_object()).cloned()
 }
 
@@ -94,13 +120,17 @@ fn write_entry(entry: &Value) -> Result<(), String> {
     let path = auth_file();
     let dir = path.parent().unwrap();
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let mut v = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({}));
+    let mut v = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_else(|| json!({}));
     if !v.is_object() {
         v = json!({});
     }
     v[key()] = entry.clone();
     let tmp = path.with_extension("json.tango-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+    std::fs::write(&tmp, serde_json::to_string_pretty(&v).unwrap() + "\n")
+        .map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -122,11 +152,21 @@ fn expires_ms(e: &Value) -> Option<i64> {
 }
 
 fn jwt_payload(token: &str) -> Value {
-    token.split('.').nth(1).and_then(b64url_decode).and_then(|b| String::from_utf8(b).ok()).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({}))
+    token
+        .split('.')
+        .nth(1)
+        .and_then(b64url_decode)
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| json!({}))
 }
 
 fn form(pairs: &[(&str, &str)]) -> String {
-    pairs.iter().map(|(k, v)| format!("{}={}", k, url_encode(v))).collect::<Vec<_>>().join("&")
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{}={}", k, url_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// application/x-www-form-urlencoded
@@ -134,7 +174,9 @@ pub fn url_encode(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
             _ => out.push_str(&format!("%{b:02X}")),
         }
     }
@@ -143,12 +185,24 @@ pub fn url_encode(s: &str) -> String {
 
 fn token_post(body: &str) -> Result<Value, String> {
     let agent = crate::net::agent_for(&format!("{ISSUER}/oauth2/token"), T, T).build();
-    let res = agent.post(&format!("{ISSUER}/oauth2/token")).set("content-type", "application/x-www-form-urlencoded").send_string(body).map_err(|e| format!("auth.x.ai: {e}"))?;
+    let res = agent
+        .post(&format!("{ISSUER}/oauth2/token"))
+        .set("content-type", "application/x-www-form-urlencoded")
+        .send_string(body)
+        .map_err(|e| format!("auth.x.ai: {e}"))?;
     let status = res.status();
     let text = res.into_string().map_err(|e| e.to_string())?;
     let v: Value = serde_json::from_str(&text).unwrap_or_else(|_| json!({}));
     if !(200..300).contains(&status) {
-        return Err(format!("auth.x.ai: HTTP {status} {}", v["error_description"].as_str().or(v["error"].as_str()).or(v["message"].as_str()).map(String::from).unwrap_or_else(|| text.chars().take(200).collect())));
+        return Err(format!(
+            "auth.x.ai: HTTP {status} {}",
+            v["error_description"]
+                .as_str()
+                .or(v["error"].as_str())
+                .or(v["message"].as_str())
+                .map(String::from)
+                .unwrap_or_else(|| text.chars().take(200).collect())
+        ));
     }
     Ok(v)
 }
@@ -158,7 +212,10 @@ pub fn status() -> Result<Value, String> {
     match read_entry() {
         Some(e) => {
             let exp = expires_ms(&e).unwrap_or(0);
-            let fresh = e["refresh_token"].as_str().map(|r| !r.is_empty()).unwrap_or(false);
+            let fresh = e["refresh_token"]
+                .as_str()
+                .map(|r| !r.is_empty())
+                .unwrap_or(false);
             Ok(json!({
                 "loggedIn": true, "email": e["email"], "firstName": e["first_name"],
                 "expiresAt": e["expires_at"], "expired": exp <= now_ms(), "refreshable": fresh,
@@ -171,19 +228,32 @@ pub fn status() -> Result<Value, String> {
 /// The browser flow: bind a loopback port, open the authorize URL, wait for `/callback`.
 /// `log` hears progress lines (they go to the user, never the tokens).
 pub fn login(log: &dyn Fn(String)) -> Result<Value, String> {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").map_err(|e| format!("grok login: no loopback port: {e}"))?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("grok login: no loopback port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
-    let verifier = format!("{}{}", crate::session::uuid_v4().replace('-', ""), &crate::session::uuid_v4().replace('-', "")[..28]);
+    let verifier = format!(
+        "{}{}",
+        crate::session::uuid_v4().replace('-', ""),
+        &crate::session::uuid_v4().replace('-', "")[..28]
+    );
     let challenge = b64url(&Sha256::digest(verifier.as_bytes()), false);
     let state = crate::session::uuid_v4();
     let url = format!(
-        "{ISSUER}/oauth2/authorize?{}", form(&[
-            ("response_type", "code"), ("client_id", CLIENT_ID), ("redirect_uri", redirect.as_str()), ("scope", SCOPE),
-            ("code_challenge", challenge.as_str()), ("code_challenge_method", "S256"), ("state", state.as_str()),
+        "{ISSUER}/oauth2/authorize?{}",
+        form(&[
+            ("response_type", "code"),
+            ("client_id", CLIENT_ID),
+            ("redirect_uri", redirect.as_str()),
+            ("scope", SCOPE),
+            ("code_challenge", challenge.as_str()),
+            ("code_challenge_method", "S256"),
+            ("state", state.as_str()),
         ])
     );
-    log(format!("grok login: opening the browser — if it does not open, visit\n{url}"));
+    log(format!(
+        "grok login: opening the browser — if it does not open, visit\n{url}"
+    ));
     open_browser(&url);
     log(format!("waiting for the login in the browser (5 min) …"));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
@@ -204,18 +274,33 @@ pub fn login(log: &dyn Fn(String)) -> Result<Value, String> {
                 let mut first = String::new();
                 let _ = reader.read_line(&mut first);
                 let _ = reader.read_to_string(&mut String::new()); // drain headers
-                let q = first.split_whitespace().nth(1).unwrap_or("").split_once('?').map(|x| x.1.to_string()).unwrap_or_default();
-                let param = |k: &str| q.split('&').find_map(|p| p.strip_prefix(&format!("{k}="))).map(|v| url_decode(v));
+                let q = first
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .split_once('?')
+                    .map(|x| x.1.to_string())
+                    .unwrap_or_default();
+                let param = |k: &str| {
+                    q.split('&')
+                        .find_map(|p| p.strip_prefix(&format!("{k}=")))
+                        .map(|v| url_decode(v))
+                };
                 if param("error").is_some() {
                     let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\n\r\nLogin was refused — back to tango.");
-                    return Err(format!("grok login: refused by the browser ({})", param("error").unwrap_or_default()));
+                    return Err(format!(
+                        "grok login: refused by the browser ({})",
+                        param("error").unwrap_or_default()
+                    ));
                 }
                 code = param("code").unwrap_or_default();
                 got_state = param("state").unwrap_or_default();
                 let _ = write!(s, "HTTP/1.1 200 OK\r\ncontent-type: text/plain; charset=utf-8\r\nconnection: close\r\n\r\nLogged in to Grok — back to tango.");
                 break;
             }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(50))
+            }
             Err(e) => return Err(e.to_string()),
         }
     }
@@ -225,7 +310,13 @@ pub fn login(log: &dyn Fn(String)) -> Result<Value, String> {
     if code.is_empty() {
         return Err("grok login: no code in the callback".into());
     }
-    let tok = token_post(&form(&[("grant_type", "authorization_code"), ("code", code.as_str()), ("redirect_uri", redirect.as_str()), ("client_id", CLIENT_ID), ("code_verifier", verifier.as_str())]))?;
+    let tok = token_post(&form(&[
+        ("grant_type", "authorization_code"),
+        ("code", code.as_str()),
+        ("redirect_uri", redirect.as_str()),
+        ("client_id", CLIENT_ID),
+        ("code_verifier", verifier.as_str()),
+    ]))?;
     build_entry(&tok, None)
 }
 
@@ -262,21 +353,42 @@ fn open_browser(url: &str) {
     let (prog, arg): (&str, Vec<String>) = if cfg!(target_os = "macos") {
         ("open", vec![url.to_string()])
     } else if cfg!(windows) {
-        ("cmd", vec!["/c".into(), "start".into(), "".into(), url.to_string()])
+        (
+            "cmd",
+            vec!["/c".into(), "start".into(), "".into(), url.to_string()],
+        )
     } else {
         ("xdg-open", vec![url.to_string()])
     };
-    let _ = std::process::Command::new(prog).args(&arg).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    let _ = std::process::Command::new(prog)
+        .args(&arg)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }
 
 /// From a token response: the access token's claims plus `userinfo`, in the CLI's shape.
 fn build_entry(tok: &Value, prev: Option<&Value>) -> Result<Value, String> {
-    let access = tok["access_token"].as_str().ok_or("grok login: the token response has no access_token")?;
-    let refresh = tok["refresh_token"].as_str().or_else(|| prev.and_then(|p| p["refresh_token"].as_str())).unwrap_or("");
+    let access = tok["access_token"]
+        .as_str()
+        .ok_or("grok login: the token response has no access_token")?;
+    let refresh = tok["refresh_token"]
+        .as_str()
+        .or_else(|| prev.and_then(|p| p["refresh_token"].as_str()))
+        .unwrap_or("");
     let claims = jwt_payload(access);
     let agent = crate::net::agent_for(&format!("{ISSUER}/oauth2/userinfo"), T, T).build();
-    let info = agent.get(&format!("{ISSUER}/oauth2/userinfo")).set("Authorization", &format!("Bearer {access}")).call().ok().and_then(|r| r.into_json::<Value>().ok()).unwrap_or_else(|| json!({}));
-    let exp_s = claims["exp"].as_i64().map(|e| iso_micros(e * 1000)).unwrap_or_else(|| iso_micros(now_ms() + 3600_000));
+    let info = agent
+        .get(&format!("{ISSUER}/oauth2/userinfo"))
+        .set("Authorization", &format!("Bearer {access}"))
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Value>().ok())
+        .unwrap_or_else(|| json!({}));
+    let exp_s = claims["exp"]
+        .as_i64()
+        .map(|e| iso_micros(e * 1000))
+        .unwrap_or_else(|| iso_micros(now_ms() + 3600_000));
     let mut e = json!({
         "key": access, "refresh_token": refresh, "auth_mode": "oidc",
         "create_time": iso_micros(now_ms()), "expires_at": exp_s,
@@ -301,7 +413,11 @@ fn with_lock<T>(f: impl FnOnce() -> T) -> T {
     #[cfg(unix)]
     {
         let _ = std::fs::create_dir_all(lock_file().parent().unwrap());
-        if let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(lock_file()) {
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(lock_file())
+        {
             use std::os::unix::io::AsRawFd;
             let _ = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
             let out = f();
@@ -319,10 +435,20 @@ pub fn access_token() -> Result<String, String> {
         let e = read_entry().ok_or("not logged in to Grok (tango login grok)")?;
         let exp = expires_ms(&e).unwrap_or(0);
         if exp > now_ms() + 5 * 60_000 {
-            return e["key"].as_str().map(String::from).ok_or_else(|| "grok session has no key".to_string());
+            return e["key"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| "grok session has no key".to_string());
         }
-        let refresh = e["refresh_token"].as_str().filter(|r| !r.is_empty()).ok_or("grok session expired and has no refresh token (tango login grok)")?;
-        let tok = token_post(&form(&[("grant_type", "refresh_token"), ("refresh_token", refresh), ("client_id", CLIENT_ID)]))?;
+        let refresh = e["refresh_token"]
+            .as_str()
+            .filter(|r| !r.is_empty())
+            .ok_or("grok session expired and has no refresh token (tango login grok)")?;
+        let tok = token_post(&form(&[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh),
+            ("client_id", CLIENT_ID),
+        ]))?;
         let e = build_entry(&tok, Some(&e))?;
         let key = e["key"].as_str().unwrap_or("").to_string();
         write_entry(&e)?;
@@ -334,10 +460,14 @@ pub fn access_token() -> Result<String, String> {
 pub fn logout() -> Result<(), String> {
     with_lock(|| {
         let path = auth_file();
-        let mut v = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()).unwrap_or_else(|| json!({}));
+        let mut v = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+            .unwrap_or_else(|| json!({}));
         let had = v.as_object_mut().map(|o| o.shift_remove(&key())).is_some();
         if had {
-            std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n").map_err(|e| e.to_string())?;
+            std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap() + "\n")
+                .map_err(|e| e.to_string())?;
         }
         Ok(())
     })
@@ -357,17 +487,35 @@ mod tests {
     #[test]
     fn time_round_trips() {
         assert_eq!(iso_micros(0), "1970-01-01T00:00:00.000000Z");
-        assert_eq!(expires_ms(&json!({"expires_at": "2026-12-05T18:00:00.000000Z"})), Some(1_796_493_600_000));
+        assert_eq!(
+            expires_ms(&json!({"expires_at": "2026-12-05T18:00:00.000000Z"})),
+            Some(1_796_493_600_000)
+        );
         assert_eq!(iso_micros(1_796_493_600_000), "2026-12-05T18:00:00.000000Z");
         let s = iso_micros(1_764_960_000_000);
         assert!(s.ends_with('Z') && s.len() == 27, "{s}");
     }
     #[test]
     fn the_session_list_matches_model_or_id_tail() {
-        let ids: Vec<String> = ["grok-4.7", "grok-4.20", "grok-code-fast"].iter().map(|s| s.to_string()).collect();
-        assert!(session_offers(&json!({"id": "xai/grok-4.7", "model": "grok-4.7"}), &ids));
-        assert!(session_offers(&json!({"id": "xai/grok-4.20", "model": "grok-4.20-0309"}), &ids), "the id's tail counts");
-        assert!(!session_offers(&json!({"id": "xai/grok-build-0.1", "model": "grok-build-0.1"}), &ids));
+        let ids: Vec<String> = ["grok-4.7", "grok-4.20", "grok-code-fast"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(session_offers(
+            &json!({"id": "xai/grok-4.7", "model": "grok-4.7"}),
+            &ids
+        ));
+        assert!(
+            session_offers(
+                &json!({"id": "xai/grok-4.20", "model": "grok-4.20-0309"}),
+                &ids
+            ),
+            "the id's tail counts"
+        );
+        assert!(!session_offers(
+            &json!({"id": "xai/grok-build-0.1", "model": "grok-build-0.1"}),
+            &ids
+        ));
     }
     fn api_answer() -> Vec<Value> {
         serde_json::from_value(json!([
@@ -432,7 +580,11 @@ mod tests {
 /// on disk under the tango home for an hour; a failed fetch falls back to the stale copy.
 /// None: no session, or nothing known yet — callers then do not filter.
 pub fn session_models() -> Option<Vec<String>> {
-    let c = session_cache_at(now_ms(), T)?;
+    session_models_at(now_ms())
+}
+
+fn session_models_at(now: i64) -> Option<Vec<String>> {
+    let c = session_cache_at(now, T)?;
     c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
 }
 
@@ -556,6 +708,10 @@ fn default_from_specs(specs: &[Value]) -> Option<Value> {
 /// Whether the session's model list (when known) offers this spec: `model` or the id's tail.
 pub fn session_offers(spec: &Value, ids: &[String]) -> bool {
     let model = spec["model"].as_str().unwrap_or("");
-    let tail = spec["id"].as_str().and_then(|id| id.rsplit('/').next()).unwrap_or("");
-    ids.iter().any(|i| !i.is_empty() && (i == model || i == tail))
+    let tail = spec["id"]
+        .as_str()
+        .and_then(|id| id.rsplit('/').next())
+        .unwrap_or("");
+    ids.iter()
+        .any(|i| !i.is_empty() && (i == model || i == tail))
 }

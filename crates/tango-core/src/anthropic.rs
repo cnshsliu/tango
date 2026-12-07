@@ -84,7 +84,11 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
     });
     if let Some(effort) = req.get("effort").and_then(Value::as_str) {
         if !effort.is_empty() {
-            let extra = crate::reasoning::anthropic_effort(spec["model"].as_str().unwrap_or(""), effort, max_tokens);
+            let extra = crate::reasoning::anthropic_effort(
+                spec["model"].as_str().unwrap_or(""),
+                effort,
+                max_tokens,
+            );
             if let (Some(a), Some(b)) = (body.as_object_mut(), extra.as_object()) {
                 for (k, v) in b {
                     a.insert(k.clone(), v.clone());
@@ -118,7 +122,15 @@ pub struct Folder {
 
 impl Folder {
     pub fn new(spec_id: &str) -> Self {
-        Folder { spec_id: spec_id.to_string(), blocks: BTreeMap::new(), partial: BTreeMap::new(), usage: json!({"input": 0, "output": 0}), stop_reason: "stop", saw_event: false, api_error: None }
+        Folder {
+            spec_id: spec_id.to_string(),
+            blocks: BTreeMap::new(),
+            partial: BTreeMap::new(),
+            usage: json!({"input": 0, "output": 0}),
+            stop_reason: "stop",
+            saw_event: false,
+            api_error: None,
+        }
     }
 
     pub fn feed(&mut self, data: &str) -> Result<Vec<Value>, String> {
@@ -130,88 +142,95 @@ impl Folder {
         self.saw_event = true;
         let ev = parse_event(spec_id, data)?;
         {
-        let idx = ev["index"].as_u64().unwrap_or(0);
-        match ev["type"].as_str().unwrap_or("") {
-            "message_start" => read_input_usage(usage, &ev["message"]["usage"]),
-            "content_block_start" => {
-                let cb = &ev["content_block"];
-                match cb["type"].as_str().unwrap_or("") {
-                    "text" => {
-                        blocks.insert(idx, json!({"type": "text", "text": ""}));
-                    }
-                    "thinking" => {
-                        blocks.insert(idx, json!({"type": "thinking", "text": ""}));
-                    }
-                    "tool_use" => {
-                        blocks.insert(idx, json!({"type": "tool_call", "id": cb["id"], "name": cb["name"], "input": {}}));
-                        partial.insert(idx, String::new());
-                        events.push(json!({"type": "tool_call_start", "id": cb["id"], "name": cb["name"]}));
-                    }
-                    _ => {}
-                }
-            }
-            "content_block_delta" => {
-                let d = &ev["delta"];
-                let btype = blocks.get(&idx).and_then(|b| b["type"].as_str()).unwrap_or("").to_string();
-                match (d["type"].as_str().unwrap_or(""), btype.as_str()) {
-                    ("text_delta", "text") => {
-                        let t = d["text"].as_str().unwrap_or("");
-                        if let Some(b) = blocks.get_mut(&idx) {
-                            let cur = b["text"].as_str().unwrap_or("").to_string();
-                            b["text"] = json!(format!("{cur}{t}"));
+            let idx = ev["index"].as_u64().unwrap_or(0);
+            match ev["type"].as_str().unwrap_or("") {
+                "message_start" => read_input_usage(usage, &ev["message"]["usage"]),
+                "content_block_start" => {
+                    let cb = &ev["content_block"];
+                    match cb["type"].as_str().unwrap_or("") {
+                        "text" => {
+                            blocks.insert(idx, json!({"type": "text", "text": ""}));
                         }
-                        events.push(json!({"type": "text", "delta": d["text"]}));
-                    }
-                    ("thinking_delta", "thinking") => {
-                        let t = d["thinking"].as_str().unwrap_or("");
-                        if let Some(b) = blocks.get_mut(&idx) {
-                            let cur = b["text"].as_str().unwrap_or("").to_string();
-                            b["text"] = json!(format!("{cur}{t}"));
+                        "thinking" => {
+                            blocks.insert(idx, json!({"type": "thinking", "text": ""}));
                         }
-                        events.push(json!({"type": "thinking", "delta": d["thinking"]}));
+                        "tool_use" => {
+                            blocks.insert(idx, json!({"type": "tool_call", "id": cb["id"], "name": cb["name"], "input": {}}));
+                            partial.insert(idx, String::new());
+                            events.push(json!({"type": "tool_call_start", "id": cb["id"], "name": cb["name"]}));
+                        }
+                        _ => {}
                     }
-                    ("signature_delta", "thinking") => {
+                }
+                "content_block_delta" => {
+                    let d = &ev["delta"];
+                    let btype = blocks
+                        .get(&idx)
+                        .and_then(|b| b["type"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    match (d["type"].as_str().unwrap_or(""), btype.as_str()) {
+                        ("text_delta", "text") => {
+                            let t = d["text"].as_str().unwrap_or("");
+                            if let Some(b) = blocks.get_mut(&idx) {
+                                let cur = b["text"].as_str().unwrap_or("").to_string();
+                                b["text"] = json!(format!("{cur}{t}"));
+                            }
+                            events.push(json!({"type": "text", "delta": d["text"]}));
+                        }
+                        ("thinking_delta", "thinking") => {
+                            let t = d["thinking"].as_str().unwrap_or("");
+                            if let Some(b) = blocks.get_mut(&idx) {
+                                let cur = b["text"].as_str().unwrap_or("").to_string();
+                                b["text"] = json!(format!("{cur}{t}"));
+                            }
+                            events.push(json!({"type": "thinking", "delta": d["thinking"]}));
+                        }
+                        ("signature_delta", "thinking") => {
+                            if let Some(b) = blocks.get_mut(&idx) {
+                                b["signature"] = d["signature"].clone();
+                            }
+                        }
+                        ("input_json_delta", "tool_call") => {
+                            let add = d["partial_json"].as_str().unwrap_or("");
+                            let cur = partial.get(&idx).cloned().unwrap_or_default();
+                            partial.insert(idx, format!("{cur}{add}"));
+                            let id = blocks
+                                .get(&idx)
+                                .map(|b| b["id"].clone())
+                                .unwrap_or(Value::Null);
+                            events.push(json!({"type": "tool_call_delta", "id": id, "delta": d["partial_json"]}));
+                        }
+                        _ => {}
+                    }
+                }
+                "content_block_stop" => {
+                    if blocks.get(&idx).and_then(|b| b["type"].as_str()) == Some("tool_call") {
+                        let raw = partial.get(&idx).cloned().unwrap_or_default();
                         if let Some(b) = blocks.get_mut(&idx) {
-                            b["signature"] = d["signature"].clone();
+                            b["input"] = parse_args(&raw);
                         }
                     }
-                    ("input_json_delta", "tool_call") => {
-                        let add = d["partial_json"].as_str().unwrap_or("");
-                        let cur = partial.get(&idx).cloned().unwrap_or_default();
-                        partial.insert(idx, format!("{cur}{add}"));
-                        let id = blocks.get(&idx).map(|b| b["id"].clone()).unwrap_or(Value::Null);
-                        events.push(json!({"type": "tool_call_delta", "id": id, "delta": d["partial_json"]}));
+                }
+                "message_delta" => {
+                    if let Some(o) = ev["usage"]["output_tokens"].as_u64() {
+                        usage["output"] = json!(o);
                     }
-                    _ => {}
+                    read_input_usage(usage, &ev["usage"]);
+                    self.stop_reason = match ev["delta"]["stop_reason"].as_str() {
+                        Some("tool_use") => "tool_use",
+                        Some("max_tokens") => "length",
+                        _ => "stop",
+                    };
                 }
-            }
-            "content_block_stop" => {
-                if blocks.get(&idx).and_then(|b| b["type"].as_str()) == Some("tool_call") {
-                    let raw = partial.get(&idx).cloned().unwrap_or_default();
-                    if let Some(b) = blocks.get_mut(&idx) {
-                        b["input"] = parse_args(&raw);
-                    }
+                "error" => {
+                    let (msg, retry, reason, blocked) = stream_api_error(spec_id, &ev["error"]);
+                    self.api_error = Some((retry, reason, blocked));
+                    return Err(msg);
                 }
+                _ => {}
             }
-            "message_delta" => {
-                if let Some(o) = ev["usage"]["output_tokens"].as_u64() {
-                    usage["output"] = json!(o);
-                }
-                read_input_usage(usage, &ev["usage"]);
-                self.stop_reason = match ev["delta"]["stop_reason"].as_str() {
-                    Some("tool_use") => "tool_use",
-                    Some("max_tokens") => "length",
-                    _ => "stop",
-                };
-            }
-            "error" => {
-                let (msg, retry, reason, blocked) = stream_api_error(spec_id, &ev["error"]);
-                self.api_error = Some((retry, reason, blocked));
-                return Err(msg);
-            }
-            _ => {}
         }
-    }
         Ok(events)
     }
 
@@ -220,7 +239,9 @@ impl Folder {
             return Err(format!("{}: endpoint returned no SSE events (HTTP 200) — likely a wrong baseUrl or model name for this gateway", self.spec_id));
         }
         let content: Vec<Value> = self.blocks.values().cloned().collect();
-        Ok(json!({"role": "assistant", "content": content, "usage": self.usage, "model": self.spec_id, "stopReason": self.stop_reason}))
+        Ok(
+            json!({"role": "assistant", "content": content, "usage": self.usage, "model": self.spec_id, "stopReason": self.stop_reason}),
+        )
     }
 }
 
@@ -243,9 +264,15 @@ mod tests {
         let mut u = json!({"input": 10, "output": 0});
         read_input_usage(&mut u, &json!({"output_tokens": 3}));
         assert_eq!(u["input"], json!(10));
-        read_input_usage(&mut u, &json!({"input_tokens": 0, "cache_read_input_tokens": 0}));
+        read_input_usage(
+            &mut u,
+            &json!({"input_tokens": 0, "cache_read_input_tokens": 0}),
+        );
         assert_eq!(u["input"], json!(10));
-        read_input_usage(&mut u, &json!({"input_tokens": 1, "cache_read_input_tokens": 2}));
+        read_input_usage(
+            &mut u,
+            &json!({"input_tokens": 1, "cache_read_input_tokens": 2}),
+        );
         assert_eq!(u["input"], json!(3));
         assert_eq!(u["cacheRead"], json!(2));
     }

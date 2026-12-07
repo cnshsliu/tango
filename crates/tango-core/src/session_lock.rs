@@ -44,17 +44,29 @@ pub fn session_holder(session_id: &str) -> Option<Value> {
     if pid == std::process::id() {
         return None;
     }
-    is_same_process(pid, lock["at"].as_str(), process_starts(&[pid]).get(&pid).copied()).then_some(lock)
+    is_same_process(
+        pid,
+        lock["at"].as_str(),
+        process_starts(&[pid]).get(&pid).copied(),
+    )
+    .then_some(lock)
 }
 
 fn json_files(dir: &std::path::Path) -> Option<Vec<String>> {
     let rd = std::fs::read_dir(dir).ok()?;
-    Some(rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).filter(|f| f.ends_with(".json")).collect())
+    Some(
+        rd.filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f.ends_with(".json"))
+            .collect(),
+    )
 }
 
 /// Every session a live process holds open (this one included), as (sessionId, lock).
 pub fn live_session_locks() -> Vec<(String, Value)> {
-    let Some(files) = json_files(&lock_dir()) else { return vec![] };
+    let Some(files) = json_files(&lock_dir()) else {
+        return vec![];
+    };
     let mut found: Vec<(String, Value, u32)> = Vec::new();
     for f in files {
         if let Some(lock) = read_json(&lock_dir().join(&f)) {
@@ -64,19 +76,29 @@ pub fn live_session_locks() -> Vec<(String, Value)> {
         }
     }
     let starts = process_starts(&found.iter().map(|x| x.2).collect::<Vec<_>>());
-    found.into_iter().filter(|(_, l, pid)| is_same_process(*pid, l["at"].as_str(), starts.get(pid).copied())).map(|(s, l, _)| (s, l)).collect()
+    found
+        .into_iter()
+        .filter(|(_, l, pid)| is_same_process(*pid, l["at"].as_str(), starts.get(pid).copied()))
+        .map(|(s, l, _)| (s, l))
+        .collect()
 }
 
 /// Remove lock files whose process died or whose pid was recycled. Returns how many went.
 pub fn clean_stale_locks() -> usize {
     let mut removed = 0;
     for dir in [lock_root(), lock_dir()] {
-        let Some(files) = json_files(&dir) else { continue };
+        let Some(files) = json_files(&dir) else {
+            continue;
+        };
         let mut locks: Vec<(PathBuf, u32, Option<String>)> = Vec::new();
         for f in files {
             let p = dir.join(&f);
             if let Some(v) = read_json(&p) {
-                if let Some(pid) = v["pid"].as_f64().filter(|_| v["pid"].is_number()).and_then(|_| pid_of(&v)) {
+                if let Some(pid) = v["pid"]
+                    .as_f64()
+                    .filter(|_| v["pid"].is_number())
+                    .and_then(|_| pid_of(&v))
+                {
                     locks.push((p, pid, v["at"].as_str().map(String::from)));
                 }
             }
@@ -86,7 +108,9 @@ pub fn clean_stale_locks() -> usize {
             if is_same_process(pid, at.as_deref(), starts.get(&pid).copied()) {
                 continue;
             }
-            let Some(again) = read_json(&file) else { continue };
+            let Some(again) = read_json(&file) else {
+                continue;
+            };
             match pid_of(&again) {
                 Some(p) if !still_holds(p, again["at"].as_str()) => {}
                 _ => continue,

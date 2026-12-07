@@ -2,7 +2,8 @@
 use super::cmds::arg;
 use super::*;
 
-const SUB_SUFFIX: &str = "\n\n（你是子代理：在当前目录独立完成这个小任务，最后一句话总结你做了什么。）";
+const SUB_SUFFIX: &str =
+    "\n\n（你是子代理：在当前目录独立完成这个小任务，最后一句话总结你做了什么。）";
 
 impl Serve {
     /// Emit on the agent bus and wait for the hook's verdict (bounded: a turn holding the bus on
@@ -16,13 +17,28 @@ impl Serve {
             let mut b = bus;
             let _ = tx.send(crate::agent::EventSink::emit(&mut b, &name, &mut p));
         });
-        rx.recv_timeout(std::time::Duration::from_secs(30)).ok().flatten()
+        rx.recv_timeout(std::time::Duration::from_secs(30))
+            .ok()
+            .flatten()
     }
 
-    fn start_task(&self, prompt: &str, name: &str, role_model: Option<String>, parent: Option<String>) -> Result<Value, String> {
+    fn start_task(
+        &self,
+        prompt: &str,
+        name: &str,
+        role_model: Option<String>,
+        parent: Option<String>,
+    ) -> Result<Value, String> {
         let cur = self.model()["id"].as_str().unwrap_or("").to_string();
         let cwd = self.cwd();
-        let a = crate::bgtask::StartArgs { prompt, name, role_model: role_model.as_deref(), main_cwd: &cwd, current_model: &cur, parent: parent.as_deref() };
+        let a = crate::bgtask::StartArgs {
+            prompt,
+            name,
+            role_model: role_model.as_deref(),
+            main_cwd: &cwd,
+            current_model: &cur,
+            parent: parent.as_deref(),
+        };
         crate::bgtask::start_bg_task(&a, &crate::bgtask::ServeLauncher::default())
     }
 
@@ -35,18 +51,45 @@ impl Serve {
                     self.fail(cmd, format!("{name}: empty prompt"));
                     return true;
                 }
-                let (ev, at) = if name == "bg" { ("task_created", "bg") } else { ("subagent_start", "subtask") };
-                if let Some(v) = self.emit_sync(ev, json!({"agentType": at, "description": prompt})).filter(|v| v["block"] == json!(true)) {
-                    self.fail(cmd, format!("{name} blocked by hook: {}", super::cmds::js_field(&v, "reason")));
+                let (ev, at) = if name == "bg" {
+                    ("task_created", "bg")
+                } else {
+                    ("subagent_start", "subtask")
+                };
+                if let Some(v) = self
+                    .emit_sync(ev, json!({"agentType": at, "description": prompt}))
+                    .filter(|v| v["block"] == json!(true))
+                {
+                    self.fail(
+                        cmd,
+                        format!(
+                            "{name} blocked by hook: {}",
+                            super::cmds::js_field(&v, "reason")
+                        ),
+                    );
                     return true;
                 }
                 let roles = crate::project_config::resolve_config(&cwd).0["roles"].clone();
                 let r = if name == "bg" {
-                    let k = if cmd["long"] == json!(true) { "longContext" } else { "subagent" };
-                    self.start_task(&prompt, &arg(cmd, "name"), roles[k].as_str().map(String::from), None)
+                    let k = if cmd["long"] == json!(true) {
+                        "longContext"
+                    } else {
+                        "subagent"
+                    };
+                    self.start_task(
+                        &prompt,
+                        &arg(cmd, "name"),
+                        roles[k].as_str().map(String::from),
+                        None,
+                    )
                 } else {
                     let me = self.st().id.clone();
-                    self.start_task(&format!("{prompt}{SUB_SUFFIX}"), &arg(cmd, "name"), roles["subagent"].as_str().map(String::from), Some(me))
+                    self.start_task(
+                        &format!("{prompt}{SUB_SUFFIX}"),
+                        &arg(cmd, "name"),
+                        roles["subagent"].as_str().map(String::from),
+                        Some(me),
+                    )
                 };
                 match r {
                     Ok(task) => {
@@ -63,39 +106,63 @@ impl Serve {
             }
             "tasks" => match crate::bgtask::reconcile_tasks() {
                 Ok(ts) => {
-                    let list: Vec<Value> = ts.iter().map(|t| {
-                        let p = t["prompt"].as_str().unwrap_or("");
-                        let prompt = if crate::jsstr::len16(p) > 60 { crate::jsstr::take16(p, 60) + "…" } else { p.to_string() };
-                        let mut o = serde_json::Map::new();
-                        for k in ["id", "name", "status", "model"] {
-                            if let Some(v) = t.get(k) { o.insert(k.into(), v.clone()); }
-                        }
-                        o.insert("prompt".into(), json!(prompt));
-                        for k in ["worktree", "sessionId", "startedAt", "endedAt"] {
-                            if let Some(v) = t.get(k) { o.insert(k.into(), v.clone()); }
-                        }
-                        Value::Object(o)
-                    }).collect();
+                    let list: Vec<Value> = ts
+                        .iter()
+                        .map(|t| {
+                            let p = t["prompt"].as_str().unwrap_or("");
+                            let prompt = if crate::jsstr::len16(p) > 60 {
+                                crate::jsstr::take16(p, 60) + "…"
+                            } else {
+                                p.to_string()
+                            };
+                            let mut o = serde_json::Map::new();
+                            for k in ["id", "name", "status", "model"] {
+                                if let Some(v) = t.get(k) {
+                                    o.insert(k.into(), v.clone());
+                                }
+                            }
+                            o.insert("prompt".into(), json!(prompt));
+                            for k in ["worktree", "sessionId", "startedAt", "endedAt"] {
+                                if let Some(v) = t.get(k) {
+                                    o.insert(k.into(), v.clone());
+                                }
+                            }
+                            Value::Object(o)
+                        })
+                        .collect();
                     self.ok(cmd, json!({"tasks": list}));
                 }
                 Err(e) => self.fail(cmd, e),
             },
             "stop_task" => {
-                let id = if cmd["task"].is_null() { super::cmds::js_str(&cmd["id"]) } else { super::cmds::js_str(&cmd["task"]) };
+                let id = if cmd["task"].is_null() {
+                    super::cmds::js_str(&cmd["id"])
+                } else {
+                    super::cmds::js_str(&cmd["task"])
+                };
                 match crate::bgtask::stop_task(&id) {
                     Ok(t) => self.ok(cmd, json!({"task": {"id": t["id"], "status": t["status"]}})),
                     Err(e) => self.fail(cmd, e),
                 }
             }
             "worktree_create" => {
-                let base = cmd["base"].as_str().filter(|b| !b.is_empty()).map(String::from);
+                let base = cmd["base"]
+                    .as_str()
+                    .filter(|b| !b.is_empty())
+                    .map(String::from);
                 match crate::worktrees::worktree_create(&cwd, &arg(cmd, "name"), base.as_deref()) {
                     Ok(e) => self.ok(cmd, e),
                     Err(e) => self.fail(cmd, e),
                 }
             }
-            "worktree_list" => self.ok(cmd, json!({"worktrees": crate::worktrees::worktree_list()})),
-            "worktree_remove" => match crate::worktrees::worktree_remove(&cwd, &arg(cmd, "name"), cmd["force"] == json!(true)) {
+            "worktree_list" => {
+                self.ok(cmd, json!({"worktrees": crate::worktrees::worktree_list()}))
+            }
+            "worktree_remove" => match crate::worktrees::worktree_remove(
+                &cwd,
+                &arg(cmd, "name"),
+                cmd["force"] == json!(true),
+            ) {
                 Ok(()) => {
                     let mut d = json!({});
                     if let Some(n) = cmd.get("name") {
@@ -121,7 +188,9 @@ impl Serve {
         if self.bg_watch.lock().unwrap().is_empty() {
             return;
         }
-        let Ok(tasks) = crate::bgtask::reconcile_tasks() else { return };
+        let Ok(tasks) = crate::bgtask::reconcile_tasks() else {
+            return;
+        };
         let watch = self.bg_watch.lock().unwrap().clone();
         for (id, prompt) in watch {
             let t = tasks.iter().find(|x| x["id"] == id.as_str());
@@ -129,7 +198,10 @@ impl Serve {
                 continue;
             }
             self.bg_watch.lock().unwrap().retain(|w| w.0 != id);
-            let status = t.and_then(|t| t["status"].as_str()).unwrap_or("failed").to_string();
+            let status = t
+                .and_then(|t| t["status"].as_str())
+                .unwrap_or("failed")
+                .to_string();
             self.emit_sync("task_completed", json!({"agentType": "bg", "description": prompt, "taskId": id, "success": status == "done", "status": status}));
         }
     }
@@ -143,7 +215,10 @@ impl Serve {
         }
         let me = self.st().id.clone();
         for t in crate::bgtask::reconcile_tasks().unwrap_or_default() {
-            if t["parent"] != me.as_str() || t["reported"] == json!(true) || t["status"] == "running" {
+            if t["parent"] != me.as_str()
+                || t["reported"] == json!(true)
+                || t["status"] == "running"
+            {
                 continue;
             }
             let id = t["id"].as_str().unwrap_or("").to_string();
@@ -170,20 +245,64 @@ impl Serve {
 
     fn see_subtask(&self, t: &Value) -> (String, Option<String>, bool) {
         let id = t["id"].as_str().unwrap_or("").to_string();
-        let name = t["name"].as_str().filter(|n| !n.is_empty()).or(t["worktreeName"].as_str()).unwrap_or("").to_string();
-        let prompt = self.subagent_prompts.lock().unwrap().remove(&id).unwrap_or_else(|| t["prompt"].as_str().unwrap_or("").split("\n\n（你是子代理").next().unwrap_or("").to_string());
+        let name = t["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .or(t["worktreeName"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let prompt = self
+            .subagent_prompts
+            .lock()
+            .unwrap()
+            .remove(&id)
+            .unwrap_or_else(|| {
+                t["prompt"]
+                    .as_str()
+                    .unwrap_or("")
+                    .split("\n\n（你是子代理")
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            });
         let mut summary = None;
         if t["status"] == "done" {
-            if let Some(sub) = t["sessionId"].as_str().and_then(|sid| SessionStore::open(&sessions_dir(), sid).ok()) {
+            if let Some(sub) = t["sessionId"]
+                .as_str()
+                .and_then(|sid| SessionStore::open(&sessions_dir(), sid).ok())
+            {
                 let msgs = sub.all_messages();
-                let last = msgs.iter().rev().find(|m| m["role"] == "assistant" && m["content"].as_array().map(|a| a.iter().any(|b| b["type"] == "text")).unwrap_or(false));
-                let text: String = last.and_then(|m| m["content"].as_array()).map(|a| a.iter().filter(|b| b["type"] == "text").map(|b| b["text"].as_str().unwrap_or("")).collect()).unwrap_or_default();
-                let lines: Vec<&str> = crate::jsstr::trim(&text).split('\n').filter(|l| !l.is_empty()).collect();
-                summary = Some(crate::jsstr::take16(&lines[lines.len().saturating_sub(6)..].join(" "), 500));
+                let last = msgs.iter().rev().find(|m| {
+                    m["role"] == "assistant"
+                        && m["content"]
+                            .as_array()
+                            .map(|a| a.iter().any(|b| b["type"] == "text"))
+                            .unwrap_or(false)
+                });
+                let text: String = last
+                    .and_then(|m| m["content"].as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter(|b| b["type"] == "text")
+                            .map(|b| b["text"].as_str().unwrap_or(""))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let lines: Vec<&str> = crate::jsstr::trim(&text)
+                    .split('\n')
+                    .filter(|l| !l.is_empty())
+                    .collect();
+                summary = Some(crate::jsstr::take16(
+                    &lines[lines.len().saturating_sub(6)..].join(" "),
+                    500,
+                ));
             }
         }
         let s = (name, summary, false);
-        self.seen_subtasks.lock().unwrap().insert(id.clone(), s.clone());
+        self.seen_subtasks
+            .lock()
+            .unwrap()
+            .insert(id.clone(), s.clone());
         self.emit_sync("subagent_stop", json!({"agentType": "subtask", "description": prompt, "taskId": id, "success": t["status"] == "done", "status": t["status"]}));
         s
     }
@@ -193,13 +312,40 @@ impl Serve {
         let sid = super::cmds::js_field(t, "sessionId");
         let text = match &s.1 {
             Some(sum) => {
-                let tail = if later { self.ui(" · 本回合结束后写入会话", " · written to the session after this turn") } else { String::new() };
-                let (zs, es) = if sum.is_empty() { ("（没有文字回复）", "(no text reply)") } else { (sum.as_str(), sum.as_str()) };
-                self.ui(&format!("⑂ subagent {} 完成：{zs}（/resume {sid} 看全程{tail}）", s.0), &format!("⑂ subagent {} done: {es} (/resume {sid} for the full run{tail})", s.0))
+                let tail = if later {
+                    self.ui(
+                        " · 本回合结束后写入会话",
+                        " · written to the session after this turn",
+                    )
+                } else {
+                    String::new()
+                };
+                let (zs, es) = if sum.is_empty() {
+                    ("（没有文字回复）", "(no text reply)")
+                } else {
+                    (sum.as_str(), sum.as_str())
+                };
+                self.ui(
+                    &format!(
+                        "⑂ subagent {} 完成：{zs}（/resume {sid} 看全程{tail}）",
+                        s.0
+                    ),
+                    &format!(
+                        "⑂ subagent {} done: {es} (/resume {sid} for the full run{tail})",
+                        s.0
+                    ),
+                )
             }
             None => {
                 let f = t["status"] == "failed";
-                self.ui(&format!("⑂ subagent {} {}", s.0, if f { "失败" } else { "停止" }), &format!("⑂ subagent {} {}", s.0, if f { "failed" } else { "stopped" }))
+                self.ui(
+                    &format!("⑂ subagent {} {}", s.0, if f { "失败" } else { "停止" }),
+                    &format!(
+                        "⑂ subagent {} {}",
+                        s.0,
+                        if f { "failed" } else { "stopped" }
+                    ),
+                )
             }
         };
         self.notice(text);

@@ -87,7 +87,16 @@ impl Zip {
                     break;
                 }
             }
-            entries.insert(name, Entry { method, flags, offset, comp_size, size });
+            entries.insert(
+                name,
+                Entry {
+                    method,
+                    flags,
+                    offset,
+                    comp_size,
+                    size,
+                },
+            );
             p += 46 + name_len + extra_len + comment_len;
         }
         Ok(Zip { buf, entries })
@@ -105,7 +114,8 @@ impl Zip {
         if u32le(&self.buf, off) != 0x0403_4b50 {
             return Err(format!("corrupt zip (local header of {name})"));
         }
-        let start = off + 30 + u16le(&self.buf, off + 26) as usize + u16le(&self.buf, off + 28) as usize;
+        let start =
+            off + 30 + u16le(&self.buf, off + 26) as usize + u16le(&self.buf, off + 28) as usize;
         let data = &self.buf[start..start + e.comp_size as usize];
         match e.method {
             0 => Ok(Some(data.to_vec())),
@@ -151,7 +161,11 @@ fn find_eocd(buf: &[u8]) -> Result<usize, String> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Token {
-    Elem { kind: &'static str, name: String, attrs: String },
+    Elem {
+        kind: &'static str,
+        name: String,
+        attrs: String,
+    },
     Text(String),
 }
 
@@ -187,11 +201,21 @@ pub fn tokens(xml: &str) -> Vec<Token> {
                 j += 1;
             }
             let name_start = j;
-            while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] == b'-' || b[j] == b'.' || b[j] == b':') {
+            while j < b.len()
+                && (b[j].is_ascii_alphanumeric()
+                    || b[j] == b'_'
+                    || b[j] == b'-'
+                    || b[j] == b'.'
+                    || b[j] == b':')
+            {
                 j += 1;
             }
             let full_name = &xml[name_start..j];
-            let name = full_name.rsplit(':').next().unwrap_or(full_name).to_string();
+            let name = full_name
+                .rsplit(':')
+                .next()
+                .unwrap_or(full_name)
+                .to_string();
             // attrs until '>' respecting quotes
             let attr_start = j;
             let mut self_close = false;
@@ -212,8 +236,16 @@ pub fn tokens(xml: &str) -> Vec<Token> {
                 }
                 j += 1;
             }
-            let attrs = xml[attr_start..j.min(b.len())].trim_end_matches('/').to_string();
-            let kind = if closing { "close" } else if self_close { "self" } else { "open" };
+            let attrs = xml[attr_start..j.min(b.len())]
+                .trim_end_matches('/')
+                .to_string();
+            let kind = if closing {
+                "close"
+            } else if self_close {
+                "self"
+            } else {
+                "open"
+            };
             out.push(Token::Elem { kind, name, attrs });
             i = (j + 1).min(b.len());
         } else {
@@ -226,7 +258,8 @@ pub fn tokens(xml: &str) -> Vec<Token> {
 }
 
 pub fn attr(attrs: &str, name: &str) -> Option<String> {
-    let re = regex::Regex::new(r#"(?:^|\s)(?:[\w.-]+:)?([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap();
+    let re = regex::Regex::new(r#"(?:^|\s)(?:[\w.-]+:)?([\w.-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')"#)
+        .unwrap();
     for c in re.captures_iter(attrs) {
         if &c[1] == name {
             return Some(decode_xml(c.get(2).or(c.get(3)).unwrap().as_str()));
@@ -238,7 +271,8 @@ pub fn attr(attrs: &str, name: &str) -> Option<String> {
 pub fn rel_id(attrs: &str) -> Option<String> {
     // any prefixed :id attribute
     let re = regex::Regex::new(r#"(?:^|\s)[\w.-]+:id\s*=\s*(?:"([^"]*)"|'([^']*)')"#).unwrap();
-    re.captures(attrs).map(|c| c.get(1).or(c.get(2)).unwrap().as_str().to_string())
+    re.captures(attrs)
+        .map(|c| c.get(1).or(c.get(2)).unwrap().as_str().to_string())
 }
 
 pub fn decode_xml(s: &str) -> String {
@@ -307,7 +341,13 @@ pub fn rels(xml: Option<&str>, base_dir: &str) -> BTreeMap<String, (String, Stri
                 if attr(&attrs, "TargetMode").as_deref() == Some("External") {
                     continue;
                 }
-                out.insert(id, (resolve_part(base_dir, &target), attr(&attrs, "Type").unwrap_or_default()));
+                out.insert(
+                    id,
+                    (
+                        resolve_part(base_dir, &target),
+                        attr(&attrs, "Type").unwrap_or_default(),
+                    ),
+                );
             }
         }
     }
@@ -326,7 +366,9 @@ pub fn parse_range(s: Option<&str>) -> Result<Option<Range>, String> {
         _ => return Ok(None),
     };
     let re = regex::Regex::new(r"^\s*(\d+)\s*(?:-\s*(\d*)\s*)?$").unwrap();
-    let c = re.captures(s).ok_or_else(|| format!("bad range \"{s}\" (expected e.g. \"3\" or \"3-10\" or \"3-\")"))?;
+    let c = re
+        .captures(s)
+        .ok_or_else(|| format!("bad range \"{s}\" (expected e.g. \"3\" or \"3-10\" or \"3-\")"))?;
     let from: u64 = c[1].parse().unwrap();
     let to = match c.get(2) {
         None => from,
@@ -376,7 +418,9 @@ fn table_to_markdown(rows: &[Vec<String>]) -> String {
     }
     let width = rows.iter().map(|r| r.len()).max().unwrap();
     let pad = |r: &Vec<String>| {
-        let cells: Vec<String> = (0..width).map(|i| r.get(i).cloned().unwrap_or_default()).collect();
+        let cells: Vec<String> = (0..width)
+            .map(|i| r.get(i).cloned().unwrap_or_default())
+            .collect();
         format!("| {} |", cells.join(" | "))
     };
     let mut lines = vec![pad(&rows[0]), format!("|{}", " --- |".repeat(width))];
@@ -387,7 +431,9 @@ fn table_to_markdown(rows: &[Vec<String>]) -> String {
 }
 
 pub fn docx_to_text(zip: &Zip) -> Result<String, String> {
-    let xml = zip.text("word/document.xml")?.ok_or("not a .docx (word/document.xml missing)")?;
+    let xml = zip
+        .text("word/document.xml")?
+        .ok_or("not a .docx (word/document.xml missing)")?;
     let levels = heading_levels(zip.text("word/styles.xml")?.as_deref());
     let mut out: Vec<String> = Vec::new();
     struct Tbl {
@@ -447,13 +493,22 @@ pub fn docx_to_text(zip: &Zip) -> Result<String, String> {
                 } else if (name == "br" || name == "cr") && kind == "self" {
                     para.push('\n');
                 } else if name == "pStyle" {
-                    level = levels.get(&attr(&attrs, "val").unwrap_or_default()).copied().unwrap_or(0);
+                    level = levels
+                        .get(&attr(&attrs, "val").unwrap_or_default())
+                        .copied()
+                        .unwrap_or(0);
                 } else if name == "ilvl" {
-                    list_depth = attr(&attrs, "val").and_then(|v| v.parse().ok()).unwrap_or(0);
+                    list_depth = attr(&attrs, "val")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
                 } else if name == "numPr" && kind != "close" && list_depth < 0 {
                     list_depth = 0;
                 } else if name == "tbl" && kind == "open" {
-                    tables.push(Tbl { rows: vec![], row: vec![], cell: vec![] });
+                    tables.push(Tbl {
+                        rows: vec![],
+                        row: vec![],
+                        cell: vec![],
+                    });
                 } else if name == "tc" && kind == "close" {
                     if let Some(tbl) = tables.last_mut() {
                         let joined = tbl.cell.join(" / ").replace('|', "\\|").replace('\n', " ");
@@ -469,7 +524,13 @@ pub fn docx_to_text(zip: &Zip) -> Result<String, String> {
                     if let Some(tbl) = tables.pop() {
                         let md = table_to_markdown(&tbl.rows);
                         if let Some(parent) = tables.last_mut() {
-                            parent.cell.push(tbl.rows.iter().map(|r| r.join(" ; ")).collect::<Vec<_>>().join(" // "));
+                            parent.cell.push(
+                                tbl.rows
+                                    .iter()
+                                    .map(|r| r.join(" ; "))
+                                    .collect::<Vec<_>>()
+                                    .join(" // "),
+                            );
                         } else if !md.is_empty() {
                             out.push(md);
                         }
@@ -519,8 +580,13 @@ fn drawing_text(xml: &str) -> String {
 }
 
 pub fn pptx_to_text(zip: &Zip, slides: Option<Range>) -> Result<String, String> {
-    let pres = zip.text("ppt/presentation.xml")?.ok_or("not a .pptx (ppt/presentation.xml missing)")?;
-    let pres_rels = rels(zip.text("ppt/_rels/presentation.xml.rels")?.as_deref(), "ppt");
+    let pres = zip
+        .text("ppt/presentation.xml")?
+        .ok_or("not a .pptx (ppt/presentation.xml missing)")?;
+    let pres_rels = rels(
+        zip.text("ppt/_rels/presentation.xml.rels")?.as_deref(),
+        "ppt",
+    );
     let mut paths: Vec<String> = Vec::new();
     for t in tokens(&pres) {
         if let Token::Elem { name, attrs, .. } = t {
@@ -548,8 +614,15 @@ pub fn pptx_to_text(zip: &Zip, slides: Option<Range>) -> Result<String, String> 
         } else {
             "(no text)".to_string()
         };
-        let mut section = format!("--- slide {} ---\n{}", i + 1, if body.is_empty() { fallback } else { body });
-        for (_, (target, ty)) in rels(zip.text(&format!("{dir}/_rels/{file}.rels"))?.as_deref(), dir) {
+        let mut section = format!(
+            "--- slide {} ---\n{}",
+            i + 1,
+            if body.is_empty() { fallback } else { body }
+        );
+        for (_, (target, ty)) in rels(
+            zip.text(&format!("{dir}/_rels/{file}.rels"))?.as_deref(),
+            dir,
+        ) {
             if !ty.ends_with("/notesSlide") {
                 continue;
             }
@@ -578,18 +651,32 @@ fn date_styles(styles: Option<&str>) -> Vec<Option<&'static str>> {
     for t in tokens(styles) {
         if let Token::Elem { kind, name, attrs } = t {
             if name == "numFmt" {
-                custom.insert(attr(&attrs, "numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0), attr(&attrs, "formatCode").unwrap_or_default());
+                custom.insert(
+                    attr(&attrs, "numFmtId")
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0),
+                    attr(&attrs, "formatCode").unwrap_or_default(),
+                );
             } else if name == "cellXfs" {
                 in_cell_xfs = kind == "open";
             } else if name == "xf" && in_cell_xfs && kind != "close" {
-                let id: i64 = attr(&attrs, "numFmtId").and_then(|v| v.parse().ok()).unwrap_or(0);
+                let id: i64 = attr(&attrs, "numFmtId")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 let code = regex::Regex::new(r#""[^"]*"|\[[^\]]*\]|\\."#)
                     .unwrap()
                     .replace_all(custom.get(&id).map(|s| s.as_str()).unwrap_or(""), "")
                     .to_lowercase();
-                let kind = if time_fmts.contains(&id) || (custom.contains_key(&id) && regex::Regex::new("[hs]").unwrap().is_match(&code) && !regex::Regex::new("[yd]").unwrap().is_match(&code)) {
+                let kind = if time_fmts.contains(&id)
+                    || (custom.contains_key(&id)
+                        && regex::Regex::new("[hs]").unwrap().is_match(&code)
+                        && !regex::Regex::new("[yd]").unwrap().is_match(&code))
+                {
                     Some("time")
-                } else if builtin_date.contains(&id) || regex::Regex::new("[yd]").unwrap().is_match(&code) || regex::Regex::new("m").unwrap().is_match(&code) {
+                } else if builtin_date.contains(&id)
+                    || regex::Regex::new("[yd]").unwrap().is_match(&code)
+                    || regex::Regex::new("m").unwrap().is_match(&code)
+                {
                     Some("date")
                 } else {
                     None
@@ -607,7 +694,13 @@ fn serial_to_iso(v: f64, kind: &str, date1904: bool) -> String {
     let millis = ms.rem_euclid(1000);
     let (y, mo, d) = civil_from_days(secs.div_euclid(86400));
     let sec_of_day = secs.rem_euclid(86400);
-    let iso = format!("{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", sec_of_day / 3600, (sec_of_day % 3600) / 60, sec_of_day % 60, millis);
+    let iso = format!(
+        "{y:04}-{mo:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
+        sec_of_day / 3600,
+        (sec_of_day % 3600) / 60,
+        sec_of_day % 60,
+        millis
+    );
     if kind == "time" && v < 1.0 {
         return iso[11..19].to_string();
     }
@@ -645,7 +738,13 @@ fn shared_strings(xml: Option<&str>) -> Vec<String> {
             }
             Token::Elem { kind, name, .. } => {
                 if name == "rPh" {
-                    phonetic += if kind == "open" { 1 } else if kind == "close" { -1 } else { 0 };
+                    phonetic += if kind == "open" {
+                        1
+                    } else if kind == "close" {
+                        -1
+                    } else {
+                        0
+                    };
                 } else if name == "t" {
                     in_text = kind == "open";
                 } else if name == "si" && kind == "close" {
@@ -660,21 +759,32 @@ fn shared_strings(xml: Option<&str>) -> Vec<String> {
 }
 
 pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Result<String, String> {
-    let wb = zip.text("xl/workbook.xml")?.ok_or("not a .xlsx (xl/workbook.xml missing)")?;
+    let wb = zip
+        .text("xl/workbook.xml")?
+        .ok_or("not a .xlsx (xl/workbook.xml missing)")?;
     let wb_rels = rels(zip.text("xl/_rels/workbook.xml.rels")?.as_deref(), "xl");
     let mut sheets: Vec<(String, String, bool)> = Vec::new();
     let mut date1904 = false;
     for t in tokens(&wb) {
         if let Token::Elem { name, attrs, .. } = t {
             if name == "workbookPr" {
-                date1904 = matches!(attr(&attrs, "date1904").as_deref(), Some("1") | Some("true"));
+                date1904 = matches!(
+                    attr(&attrs, "date1904").as_deref(),
+                    Some("1") | Some("true")
+                );
             }
             if name != "sheet" {
                 continue;
             }
             if let Some(id) = rel_id(&attrs) {
                 if let Some((target, _)) = wb_rels.get(&id) {
-                    sheets.push((attr(&attrs, "name").unwrap_or_else(|| "?".into()), target.clone(), attr(&attrs, "state").map(|s| s.contains("hidden")).unwrap_or(false)));
+                    sheets.push((
+                        attr(&attrs, "name").unwrap_or_else(|| "?".into()),
+                        target.clone(),
+                        attr(&attrs, "state")
+                            .map(|s| s.contains("hidden"))
+                            .unwrap_or(false),
+                    ));
                 }
             }
         }
@@ -683,10 +793,26 @@ pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Resu
     let styles = date_styles(zip.text("xl/styles.xml")?.as_deref());
     let chosen: Vec<&(String, String, bool)> = match sheet {
         Some(s) if !s.is_empty() => {
-            let n: usize = if s.chars().all(|c| c.is_ascii_digit()) { s.parse().unwrap_or(0) } else { 0 };
-            let c: Vec<_> = sheets.iter().enumerate().filter(|(i, sh)| sh.0 == s || i + 1 == n).map(|(_, sh)| sh).collect();
+            let n: usize = if s.chars().all(|c| c.is_ascii_digit()) {
+                s.parse().unwrap_or(0)
+            } else {
+                0
+            };
+            let c: Vec<_> = sheets
+                .iter()
+                .enumerate()
+                .filter(|(i, sh)| sh.0 == s || i + 1 == n)
+                .map(|(_, sh)| sh)
+                .collect();
             if c.is_empty() {
-                return Err(format!("no sheet \"{s}\". Sheets: {}", sheets.iter().map(|s| s.0.clone()).collect::<Vec<_>>().join(", ")));
+                return Err(format!(
+                    "no sheet \"{s}\". Sheets: {}",
+                    sheets
+                        .iter()
+                        .map(|s| s.0.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
             c
         }
@@ -694,7 +820,12 @@ pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Resu
     };
     let mut out = vec![format!(
         "Sheets: {}",
-        sheets.iter().enumerate().map(|(i, s)| format!("{}. {}{}", i + 1, s.0, if s.2 { " (hidden)" } else { "" })).collect::<Vec<_>>().join(", ")
+        sheets
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {}{}", i + 1, s.0, if s.2 { " (hidden)" } else { "" }))
+            .collect::<Vec<_>>()
+            .join(", ")
     )];
     for (name, path, _) in chosen {
         let range = rows.unwrap_or(Range { from: 1, to: 500 });
@@ -716,7 +847,9 @@ pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Resu
                 }
                 Token::Elem { kind, name, attrs } => {
                     if name == "row" && kind != "close" {
-                        row_num = attr(&attrs, "r").and_then(|v| v.parse().ok()).unwrap_or(row_num + 1);
+                        row_num = attr(&attrs, "r")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(row_num + 1);
                         row.clear();
                     } else if name == "c" && kind != "close" {
                         let ref_ = attr(&attrs, "r");
@@ -729,9 +862,16 @@ pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Resu
                     } else if name == "c" && kind == "close" {
                         let mut v = cell_value.clone();
                         if cell_type == "s" {
-                            v = strings.get(v.parse::<usize>().unwrap_or(usize::MAX)).cloned().unwrap_or_default();
+                            v = strings
+                                .get(v.parse::<usize>().unwrap_or(usize::MAX))
+                                .cloned()
+                                .unwrap_or_default();
                         } else if cell_type == "b" {
-                            v = if v == "1" { "TRUE".into() } else { "FALSE".into() };
+                            v = if v == "1" {
+                                "TRUE".into()
+                            } else {
+                                "FALSE".into()
+                            };
                         } else if cell_type == "n" && !v.is_empty() {
                             if let Some(k) = styles.get(cell_style).copied().flatten() {
                                 v = serial_to_iso(v.parse().unwrap_or(0.0), k, date1904);
@@ -764,11 +904,17 @@ pub fn xlsx_to_text(zip: &Zip, sheet: Option<&str>, rows: Option<Range>) -> Resu
         } else {
             String::new()
         };
-        out.push(format!("## {name}{note}\n{}", if lines.is_empty() { "(empty)".to_string() } else { lines.join("\n") }));
+        out.push(format!(
+            "## {name}{note}\n{}",
+            if lines.is_empty() {
+                "(empty)".to_string()
+            } else {
+                lines.join("\n")
+            }
+        ));
     }
     Ok(out.join("\n\n"))
 }
-
 
 fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let z = z + 719468;
@@ -800,8 +946,16 @@ fn precision15(n: f64) -> String {
 const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
 
 fn run_cmd(cmd: &str, args: &[&str], cwd: &str) -> (i32, String, String) {
-    match std::process::Command::new(cmd).args(args).current_dir(cwd).output() {
-        Ok(o) => (o.status.code().unwrap_or(-1), String::from_utf8_lossy(&o.stdout).into_owned(), String::from_utf8_lossy(&o.stderr).into_owned()),
+    match std::process::Command::new(cmd)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+    {
+        Ok(o) => (
+            o.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&o.stdout).into_owned(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        ),
         Err(_) => (-1, String::new(), String::new()),
     }
 }
@@ -825,16 +979,37 @@ fn pdf_text(path: &str, range: Option<Range>, cwd: &str) -> Result<String, Strin
             pages.pop();
         }
         let (_, info, _) = run_cmd("pdfinfo", &[path], cwd);
-        let total = regex::Regex::new(r"(?m)^Pages:\s+(\d+)").unwrap().captures(&info).and_then(|c| c[1].parse::<u64>().ok());
+        let total = regex::Regex::new(r"(?m)^Pages:\s+(\d+)")
+            .unwrap()
+            .captures(&info)
+            .and_then(|c| c[1].parse::<u64>().ok());
         (pages, total, "pdftotext".to_string())
-    } else if regex::Regex::new("(?i)password|encrypt").unwrap().is_match(&err) {
+    } else if regex::Regex::new("(?i)password|encrypt")
+        .unwrap()
+        .is_match(&err)
+    {
         return Err("PDF is password-protected".into());
     } else {
-        return Err(format!("pdftotext not available ({}). Install poppler-utils.", if err.trim().is_empty() { "not installed" } else { err.trim() }));
+        return Err(format!(
+            "pdftotext not available ({}). Install poppler-utils.",
+            if err.trim().is_empty() {
+                "not installed"
+            } else {
+                err.trim()
+            }
+        ));
     };
-    let chars: usize = pages.iter().map(|p| p.chars().filter(|c| !c.is_whitespace()).count()).sum();
-    let showing = range.map(|r| format!(", showing {}-{}", first, r.to.min(total.unwrap_or(last)))).unwrap_or_default();
-    let header = format!("(PDF, {} pages{showing}; via {engine})", total.map(|t| t.to_string()).unwrap_or_else(|| "?".into()));
+    let chars: usize = pages
+        .iter()
+        .map(|p| p.chars().filter(|c| !c.is_whitespace()).count())
+        .sum();
+    let showing = range
+        .map(|r| format!(", showing {}-{}", first, r.to.min(total.unwrap_or(last))))
+        .unwrap_or_default();
+    let header = format!(
+        "(PDF, {} pages{showing}; via {engine})",
+        total.map(|t| t.to_string()).unwrap_or_else(|| "?".into())
+    );
     if chars < 20 * pages.len().max(1) {
         return Ok(format!("{header}\nThis PDF has little or no text layer ({chars} characters over {} pages). It is probably scanned images; OCR is needed to read it.", pages.len()));
     }
@@ -842,28 +1017,61 @@ fn pdf_text(path: &str, range: Option<Range>, cwd: &str) -> Result<String, Strin
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            let trimmed = regex::Regex::new(r"(?m)[ \t]+$").unwrap().replace_all(p, "");
-            let collapsed = regex::Regex::new(r"\n{3,}").unwrap().replace_all(&trimmed, "\n\n");
+            let trimmed = regex::Regex::new(r"(?m)[ \t]+$")
+                .unwrap()
+                .replace_all(p, "");
+            let collapsed = regex::Regex::new(r"\n{3,}")
+                .unwrap()
+                .replace_all(&trimmed, "\n\n");
             format!("--- page {} ---\n{}", first + i as u64, collapsed.trim())
         })
         .collect();
-    Ok(std::iter::once(header).chain(body).collect::<Vec<_>>().join("\n\n"))
+    Ok(std::iter::once(header)
+        .chain(body)
+        .collect::<Vec<_>>()
+        .join("\n\n"))
 }
 
-pub fn office_text(path: &str, pages: Option<&str>, sheet: Option<&str>, rows: Option<&str>, cwd: &str) -> Result<String, String> {
-    let ext = std::path::Path::new(path).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
-    let size = std::fs::metadata(path).map(|m| m.len()).map_err(|e| crate::tools::node_err(&e, "stat", path))?;
+pub fn office_text(
+    path: &str,
+    pages: Option<&str>,
+    sheet: Option<&str>,
+    rows: Option<&str>,
+    cwd: &str,
+) -> Result<String, String> {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
+    let size = std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| crate::tools::node_err(&e, "stat", path))?;
     if size > MAX_FILE_BYTES {
-        return Err(format!("file is {} MB, over the {} MB limit", (size as f64 / 1e6).round(), MAX_FILE_BYTES / 1_000_000));
+        return Err(format!(
+            "file is {} MB, over the {} MB limit",
+            (size as f64 / 1e6).round(),
+            MAX_FILE_BYTES / 1_000_000
+        ));
     }
     match ext.as_str() {
         ".pdf" => pdf_text(path, parse_range(pages)?, cwd),
-        ".docx" | ".docm" => docx_to_text(&Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?),
-        ".xlsx" | ".xlsm" => xlsx_to_text(&Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?, sheet, parse_range(rows)?),
-        ".pptx" | ".pptm" => pptx_to_text(&Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?, parse_range(pages)?),
+        ".docx" | ".docm" => {
+            docx_to_text(&Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?)
+        }
+        ".xlsx" | ".xlsm" => xlsx_to_text(
+            &Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?,
+            sheet,
+            parse_range(rows)?,
+        ),
+        ".pptx" | ".pptm" => pptx_to_text(
+            &Zip::new(std::fs::read(path).map_err(|e| e.to_string())?)?,
+            parse_range(pages)?,
+        ),
         ".doc" | ".rtf" | ".odt" | ".wps" => {
             if !cfg!(target_os = "macos") {
-                return Err(format!("{ext} needs macOS textutil; convert to .docx first"));
+                return Err(format!(
+                    "{ext} needs macOS textutil; convert to .docx first"
+                ));
             }
             let (code, out, err) = run_cmd("textutil", &["-convert", "txt", "-stdout", path], cwd);
             if code != 0 {
@@ -871,14 +1079,31 @@ pub fn office_text(path: &str, pages: Option<&str>, sheet: Option<&str>, rows: O
             }
             Ok(out)
         }
-        ".xls" | ".ppt" => Err(format!("old binary {ext} is not supported; save it as {ext}x and retry")),
-        _ => Err(format!("unsupported file type \"{ext}\". Supported: pdf, docx, xlsx, pptx, doc, rtf, odt")),
+        ".xls" | ".ppt" => Err(format!(
+            "old binary {ext} is not supported; save it as {ext}x and retry"
+        )),
+        _ => Err(format!(
+            "unsupported file type \"{ext}\". Supported: pdf, docx, xlsx, pptx, doc, rtf, odt"
+        )),
     }
 }
 
-pub fn office_read_tool(cwd: &str, path: &str, pages: Option<&str>, sheet: Option<&str>, rows: Option<&str>) -> Value {
+pub fn office_read_tool(
+    cwd: &str,
+    path: &str,
+    pages: Option<&str>,
+    sheet: Option<&str>,
+    rows: Option<&str>,
+) -> Value {
     let p = std::path::Path::new(path);
-    let full = if p.is_absolute() { path.to_string() } else { std::path::Path::new(cwd).join(path).to_string_lossy().into_owned() };
+    let full = if p.is_absolute() {
+        path.to_string()
+    } else {
+        std::path::Path::new(cwd)
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    };
     match office_text(&full, pages, sheet, rows, cwd) {
         Ok(t) => crate::tools::text(crate::tools::truncate(&t, crate::tools::MAX_OUTPUT)),
         Err(e) => crate::tools::error(format!("office_read failed: {e}")),
@@ -892,7 +1117,11 @@ fn crc32(buf: &[u8]) -> u32 {
     for (n, t) in table.iter_mut().enumerate() {
         let mut c = n as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb8_8320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
         *t = c;
     }
@@ -961,11 +1190,15 @@ pub fn zip_write(files: &[(String, String)]) -> Vec<u8> {
 }
 
 pub fn esc(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 pub fn sanitize(s: &str) -> String {
-    s.chars().filter(|c| !matches!(*c as u32, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f)).collect()
+    s.chars()
+        .filter(|c| !matches!(*c as u32, 0x00..=0x08 | 0x0b | 0x0c | 0x0e..=0x1f))
+        .collect()
 }
 
 const W_NS: &str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"";
@@ -978,7 +1211,15 @@ fn runs(text: &str) -> String {
         if t.is_empty() {
             return;
         }
-        parts.push(format!("<w:r>{}<w:t xml:space=\"preserve\">{}</w:t></w:r>", if props.is_empty() { String::new() } else { format!("<w:rPr>{props}</w:rPr>") }, esc(t)));
+        parts.push(format!(
+            "<w:r>{}<w:t xml:space=\"preserve\">{}</w:t></w:r>",
+            if props.is_empty() {
+                String::new()
+            } else {
+                format!("<w:rPr>{props}</w:rPr>")
+            },
+            esc(t)
+        ));
     };
     for m in re.captures_iter(text) {
         let m0 = m.get(0).unwrap();
@@ -1006,9 +1247,20 @@ fn para(text: &str, style: Option<&str>, list_indent: Option<usize>) -> String {
         pr.push(format!("<w:pStyle w:val=\"{s}\"/>"));
     }
     if let Some(l) = list_indent {
-        pr.push(format!("<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"1\"/></w:numPr>", l.min(8)));
+        pr.push(format!(
+            "<w:numPr><w:ilvl w:val=\"{}\"/><w:numId w:val=\"1\"/></w:numPr>",
+            l.min(8)
+        ));
     }
-    format!("<w:p>{}{}</w:p>", if pr.is_empty() { String::new() } else { format!("<w:pPr>{}</w:pPr>", pr.join("")) }, runs(text))
+    format!(
+        "<w:p>{}{}</w:p>",
+        if pr.is_empty() {
+            String::new()
+        } else {
+            format!("<w:pPr>{}</w:pPr>", pr.join(""))
+        },
+        runs(text)
+    )
 }
 
 fn split_row(line: &str) -> Vec<String> {
@@ -1039,7 +1291,10 @@ fn docx_table(rows: &[Vec<String>]) -> String {
             let tcs: String = (0..grid)
                 .map(|c| {
                     let cell = cells.get(c).cloned().unwrap_or_default();
-                    format!("<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr>{}</w:tc>", para(&cell, if i == 0 { Some("TableHeader") } else { None }, None))
+                    format!(
+                        "<w:tc><w:tcPr><w:tcW w:w=\"0\" w:type=\"auto\"/></w:tcPr>{}</w:tc>",
+                        para(&cell, if i == 0 { Some("TableHeader") } else { None }, None)
+                    )
                 })
                 .collect();
             format!("<w:tr>{tcs}</w:tr>")
@@ -1072,14 +1327,19 @@ pub fn text_to_docx(text: &str) -> Vec<u8> {
             i += 1;
             continue;
         }
-        if let Some(h) = regex::Regex::new(r"^(#{1,6})\s+(.*)$").unwrap().captures(line) {
+        if let Some(h) = regex::Regex::new(r"^(#{1,6})\s+(.*)$")
+            .unwrap()
+            .captures(line)
+        {
             body.push(para(&h[2], Some(&format!("Heading{}", h[1].len())), None));
             i += 1;
             continue;
         }
         if regex::Regex::new(r"^\s*\|").unwrap().is_match(line)
             && i + 1 < lines.len()
-            && regex::Regex::new(r"^\s*\|[\s:|-]+\|?\s*$").unwrap().is_match(lines[i + 1])
+            && regex::Regex::new(r"^\s*\|[\s:|-]+\|?\s*$")
+                .unwrap()
+                .is_match(lines[i + 1])
         {
             let mut rows = vec![split_row(line)];
             i += 2;
@@ -1091,12 +1351,21 @@ pub fn text_to_docx(text: &str) -> Vec<u8> {
             body.push("<w:p/>".to_string());
             continue;
         }
-        if let Some(li) = regex::Regex::new(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$").unwrap().captures(line) {
+        if let Some(li) = regex::Regex::new(r"^(\s*)([-*+]|\d+[.)])\s+(.*)$")
+            .unwrap()
+            .captures(line)
+        {
             body.push(para(&li[3], Some("ListParagraph"), Some(li[1].len() / 2)));
             i += 1;
             continue;
         }
-        body.push(para(&regex::Regex::new(r"^(?:---+|\*\*\*+)$").unwrap().replace(line, "⁘"), None, None));
+        body.push(para(
+            &regex::Regex::new(r"^(?:---+|\*\*\*+)$")
+                .unwrap()
+                .replace(line, "⁘"),
+            None,
+            None,
+        ));
         i += 1;
     }
     if body.is_empty() {
@@ -1109,7 +1378,14 @@ pub fn text_to_docx(text: &str) -> Vec<u8> {
         )
     };
     let headings: String = (1..=6)
-        .map(|n| style(&format!("Heading{n}"), &format!("heading {n}"), "Normal", &format!("<w:rPr><w:b/><w:sz w:val=\"{}\"/></w:rPr>", 36 - n * 3)))
+        .map(|n| {
+            style(
+                &format!("Heading{n}"),
+                &format!("heading {n}"),
+                "Normal",
+                &format!("<w:rPr><w:b/><w:sz w:val=\"{}\"/></w:rPr>", 36 - n * 3),
+            )
+        })
         .collect();
     let lvls: String = (0..9)
         .map(|l| format!("<w:lvl w:ilvl=\"{l}\"><w:start w:val=\"1\"/><w:numFmt w:val=\"bullet\"/><w:lvlText w:val=\"•\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{}\" w:hanging=\"213\"/></w:pPr></w:lvl>", (l + 1) * 425))
@@ -1134,7 +1410,11 @@ fn col_name(i: usize) -> String {
     let mut s = String::new();
     let mut i = i + 1;
     while i > 0 {
-        s = format!("{}{}", char::from_u32(65 + ((i - 1) % 26) as u32).unwrap(), s);
+        s = format!(
+            "{}{}",
+            char::from_u32(65 + ((i - 1) % 26) as u32).unwrap(),
+            s
+        );
         i = (i - 1) / 26;
     }
     s
@@ -1203,19 +1483,44 @@ pub fn sheets_to_xlsx(sheets: &[(String, Vec<Vec<Value>>)]) -> Result<Vec<u8>, S
     let mut used: std::collections::BTreeSet<String> = Default::default();
     let mut clean: Vec<(String, &Vec<Vec<Value>>)> = Vec::new();
     for (i, (name, rows)) in sheets.iter().enumerate() {
-        let base = if name.is_empty() { format!("Sheet{}", i + 1) } else { name.clone() };
-        let mut nm: String = sanitize(&base).chars().map(|c| if "\\/*?:[]".contains(c) { ' ' } else { c }).collect::<String>().trim().chars().take(31).collect();
+        let base = if name.is_empty() {
+            format!("Sheet{}", i + 1)
+        } else {
+            name.clone()
+        };
+        let mut nm: String = sanitize(&base)
+            .chars()
+            .map(|c| if "\\/*?:[]".contains(c) { ' ' } else { c })
+            .collect::<String>()
+            .trim()
+            .chars()
+            .take(31)
+            .collect();
         if nm.is_empty() {
             nm = format!("Sheet{}", i + 1);
         }
         while used.contains(&nm.to_lowercase()) {
-            nm = format!("{}~{}", nm.chars().take(28).collect::<String>(), used.len()).chars().take(31).collect();
+            nm = format!("{}~{}", nm.chars().take(28).collect::<String>(), used.len())
+                .chars()
+                .take(31)
+                .collect();
         }
         used.insert(nm.to_lowercase());
         clean.push((nm, rows));
     }
     let overrides: String = (0..clean.len()).map(|i| format!("<Override PartName=\"/xl/worksheets/sheet{}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>", i + 1)).collect();
-    let sheet_tags: String = clean.iter().enumerate().map(|(i, (n, _))| format!("<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>", esc(n), i + 1, i + 1)).collect();
+    let sheet_tags: String = clean
+        .iter()
+        .enumerate()
+        .map(|(i, (n, _))| {
+            format!(
+                "<sheet name=\"{}\" sheetId=\"{}\" r:id=\"rId{}\"/>",
+                esc(n),
+                i + 1,
+                i + 1
+            )
+        })
+        .collect();
     let rel_tags: String = (0..clean.len()).map(|i| format!("<Relationship Id=\"rId{}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{}.xml\"/>", i + 1, i + 1)).collect();
     let mut files = vec![
         ("[Content_Types].xml".to_string(), format!("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n      <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\n        <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\n        {overrides}\n      </Types>")),
@@ -1231,13 +1536,27 @@ pub fn sheets_to_xlsx(sheets: &[(String, Vec<Vec<Value>>)]) -> Result<Vec<u8>, S
 
 pub fn office_write_tool(cwd: &str, path: &str, content: &Value) -> Value {
     let p = std::path::Path::new(path);
-    let file = if p.is_absolute() { path.to_string() } else { std::path::Path::new(cwd).join(path).to_string_lossy().into_owned() };
-    let ext = std::path::Path::new(&file).extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default();
+    let file = if p.is_absolute() {
+        path.to_string()
+    } else {
+        std::path::Path::new(cwd)
+            .join(path)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let ext = std::path::Path::new(&file)
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy().to_lowercase()))
+        .unwrap_or_default();
     let buf = match ext.as_str() {
         ".docx" => {
             let text = match content {
                 Value::String(s) => s.clone(),
-                Value::Array(a) => a.iter().filter_map(|s| s["rows"].as_str()).collect::<Vec<_>>().join("\n"),
+                Value::Array(a) => a
+                    .iter()
+                    .filter_map(|s| s["rows"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
                 _ => String::new(),
             };
             text_to_docx(&text)
@@ -1246,13 +1565,18 @@ pub fn office_write_tool(cwd: &str, path: &str, content: &Value) -> Value {
             let sheets: Vec<(String, Vec<Vec<Value>>)> = match content {
                 Value::Array(a) => {
                     if a.is_empty() {
-                        return crate::tools::error("office_write failed: sheets array is empty".into());
+                        return crate::tools::error(
+                            "office_write failed: sheets array is empty".into(),
+                        );
                     }
                     a.iter()
                         .map(|s| {
                             let rows = match &s["rows"] {
                                 Value::String(t) => parse_tsv(t),
-                                Value::Array(r) => r.iter().map(|row| row.as_array().cloned().unwrap_or_default()).collect(),
+                                Value::Array(r) => r
+                                    .iter()
+                                    .map(|row| row.as_array().cloned().unwrap_or_default())
+                                    .collect(),
                                 _ => vec![],
                             };
                             (s["name"].as_str().unwrap_or("").to_string(), rows)
@@ -1260,7 +1584,11 @@ pub fn office_write_tool(cwd: &str, path: &str, content: &Value) -> Value {
                         .collect()
                 }
                 Value::String(t) => {
-                    let lines: Vec<&str> = t.split("\r\n").flat_map(|s| s.split('\n')).filter(|l| !l.trim().is_empty()).collect();
+                    let lines: Vec<&str> = t
+                        .split("\r\n")
+                        .flat_map(|s| s.split('\n'))
+                        .filter(|l| !l.trim().is_empty())
+                        .collect();
                     if lines.len() > 5 && !t.contains('\t') {
                         return crate::tools::error("office_write failed: xlsx content looks like plain prose, not tab-separated rows; pass one sheet per row of tab-separated cells (what office_read prints)".into());
                     }
@@ -1273,10 +1601,17 @@ pub fn office_write_tool(cwd: &str, path: &str, content: &Value) -> Value {
                 Err(e) => return crate::tools::error(format!("office_write failed: {e}")),
             }
         }
-        _ => return crate::tools::error(format!("office_write writes .docx and .xlsx only, got \"{ext}\"")),
+        _ => {
+            return crate::tools::error(format!(
+                "office_write writes .docx and .xlsx only, got \"{ext}\""
+            ))
+        }
     };
     if let Err(e) = std::fs::write(&file, &buf) {
-        return crate::tools::error(format!("office_write failed: {}", crate::tools::node_err(&e, "open", &file)));
+        return crate::tools::error(format!(
+            "office_write failed: {}",
+            crate::tools::node_err(&e, "open", &file)
+        ));
     }
     crate::tools::text(format!("wrote {} bytes → {file}", buf.len()))
 }

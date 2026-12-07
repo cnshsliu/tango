@@ -13,13 +13,20 @@ fn canon(dir: &str) -> Option<String> {
     if dir.is_empty() || !Path::new(dir).exists() {
         return None;
     }
-    std::fs::canonicalize(dir).ok().map(|p| p.to_string_lossy().into_owned())
+    std::fs::canonicalize(dir)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
 }
 
 fn read_cwds() -> Vec<String> {
-    let Ok(t) = std::fs::read_to_string(cwds_file()) else { return vec![] };
+    let Ok(t) = std::fs::read_to_string(cwds_file()) else {
+        return vec![];
+    };
     match serde_json::from_str::<Value>(&t) {
-        Ok(Value::Array(a)) => a.into_iter().filter_map(|x| x.as_str().map(String::from)).collect(),
+        Ok(Value::Array(a)) => a
+            .into_iter()
+            .filter_map(|x| x.as_str().map(String::from))
+            .collect(),
         _ => vec![],
     }
 }
@@ -67,14 +74,24 @@ pub fn load_images(paths: &[String], cwd: &str) -> Result<Vec<Value>, String> {
         let p = crate::jsstr::js_resolve(cwd, raw);
         let ps = p.to_string_lossy().into_owned();
         let Some(mime) = image_mime_for(&ps) else {
-            return Err(format!("不支持的图片格式：{raw}（支持 png / jpg / jpeg / gif / webp）"));
+            return Err(format!(
+                "不支持的图片格式：{raw}（支持 png / jpg / jpeg / gif / webp）"
+            ));
         };
         let meta = std::fs::metadata(&p).ok().filter(|m| m.is_file());
-        let Some(meta) = meta else { return Err(format!("图片不存在或不是文件：{raw}")) };
+        let Some(meta) = meta else {
+            return Err(format!("图片不存在或不是文件：{raw}"));
+        };
         if meta.len() > MAX_IMAGE_BYTES {
-            return Err(format!("图片过大：{raw}（{:.1}MB，上限 {}MB）", meta.len() as f64 / 1024.0 / 1024.0, MAX_IMAGE_BYTES / 1024 / 1024));
+            return Err(format!(
+                "图片过大：{raw}（{:.1}MB，上限 {}MB）",
+                meta.len() as f64 / 1024.0 / 1024.0,
+                MAX_IMAGE_BYTES / 1024 / 1024
+            ));
         }
-        let data = std::fs::read(&p).map_err(|e| e.to_string())?.encode_base64();
+        let data = std::fs::read(&p)
+            .map_err(|e| e.to_string())?
+            .encode_base64();
         blocks.push(json!({ "type": "image", "mimeType": mime, "data": data, "path": ps }));
     }
     Ok(blocks)
@@ -117,7 +134,10 @@ pub fn goal_achieved(ans: &str) -> bool {
     static YES: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     // JS \b is ASCII-only: (?-u:\b) keeps 中文 next to NO from counting as a word character
     let neg = NEG.get_or_init(|| regex::Regex::new(r"(?i)(?-u:\b)NO(?-u:\b)|(?-u:\b)NOT(?-u:\b)|否|尚未|未完成|没有|还没|未能|无法|not yet|not done|incomplete").unwrap());
-    let yes = YES.get_or_init(|| regex::Regex::new(r"(?i)^(YES|DONE)(?-u:\b)|^(是|已达成|已完成|达成|目标完成|目标已达成)").unwrap());
+    let yes = YES.get_or_init(|| {
+        regex::Regex::new(r"(?i)^(YES|DONE)(?-u:\b)|^(是|已达成|已完成|达成|目标完成|目标已达成)")
+            .unwrap()
+    });
     let s = crate::jsstr::trim(ans);
     !s.is_empty() && !neg.is_match(s) && yes.is_match(s)
 }

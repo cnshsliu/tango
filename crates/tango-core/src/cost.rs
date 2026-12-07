@@ -2,7 +2,9 @@
 use serde_json::Value;
 
 pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
-    let Some(cost) = spec.get("cost") else { return 0.0 };
+    let Some(cost) = spec.get("cost") else {
+        return 0.0;
+    };
     if cost.is_null() {
         return 0.0;
     }
@@ -22,7 +24,11 @@ pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
     let write = u["cacheWrite"].as_u64().unwrap_or(0) as f64;
     let fresh = (input - read - write).max(0.0);
     let pin = num(&p, "input");
-    (fresh * pin + read * p["cacheRead"].as_f64().unwrap_or(pin) + write * p["cacheWrite"].as_f64().unwrap_or(pin) + output * num(&p, "output")) / 1_000_000.0
+    (fresh * pin
+        + read * p["cacheRead"].as_f64().unwrap_or(pin)
+        + write * p["cacheWrite"].as_f64().unwrap_or(pin)
+        + output * num(&p, "output"))
+        / 1_000_000.0
 }
 
 #[cfg(test)]

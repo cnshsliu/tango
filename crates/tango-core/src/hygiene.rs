@@ -17,11 +17,17 @@ pub fn load_usage() -> Value {
 
 fn save_usage(u: &Value) -> std::io::Result<()> {
     std::fs::create_dir_all(tango_dir())?;
-    std::fs::write(usage_file(), serde_json::to_string_pretty(u).unwrap() + "\n")
+    std::fs::write(
+        usage_file(),
+        serde_json::to_string_pretty(u).unwrap() + "\n",
+    )
 }
 
 fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub fn mark_used(kind: &str, name: &str) -> std::io::Result<()> {
@@ -53,7 +59,10 @@ pub fn est_tokens(chars: usize) -> u64 {
 }
 
 pub fn item_age_days(u: &Value, kind: &str, name: &str, now: u64) -> u64 {
-    let at = u[kind][name].as_u64().or_else(|| u["seen"][kind][name].as_u64()).unwrap_or(now);
+    let at = u[kind][name]
+        .as_u64()
+        .or_else(|| u["seen"][kind][name].as_u64())
+        .unwrap_or(now);
     (now.saturating_sub(at)) / 86_400_000
 }
 

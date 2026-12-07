@@ -4,7 +4,10 @@
 use std::time::Duration;
 
 fn var(names: &[&str]) -> Option<String> {
-    names.iter().filter_map(|n| std::env::var(n).ok()).find(|v| !v.trim().is_empty())
+    names
+        .iter()
+        .filter_map(|n| std::env::var(n).ok())
+        .find(|v| !v.trim().is_empty())
 }
 
 /// The proxy URL for `scheme`, before no_proxy is applied.
@@ -19,7 +22,10 @@ pub fn proxy_for_scheme(scheme: &str) -> Option<String> {
 
 /// Does `no_proxy` exempt host[:port]?
 pub fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_ascii_lowercase();
     for raw in no_proxy.split(|c: char| c == ',' || c.is_whitespace()) {
         let e = raw.trim().to_ascii_lowercase();
         if e.is_empty() {
@@ -29,8 +35,14 @@ pub fn no_proxy_matches(no_proxy: &str, host: &str, port: u16) -> bool {
             return true;
         }
         let (name, eport) = match e.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') || h.ends_with(']') => (h.trim_start_matches('[').trim_end_matches(']').to_string(), p.parse::<u16>().ok()),
-            _ => (e.trim_start_matches('[').trim_end_matches(']').to_string(), None),
+            Some((h, p)) if !h.contains(':') || h.ends_with(']') => (
+                h.trim_start_matches('[').trim_end_matches(']').to_string(),
+                p.parse::<u16>().ok(),
+            ),
+            _ => (
+                e.trim_start_matches('[').trim_end_matches(']').to_string(),
+                None,
+            ),
         };
         if eport.is_some_and(|p| p != port) {
             continue;
@@ -52,7 +64,11 @@ pub fn proxy_for_url(url: &str) -> Option<String> {
     let u = url::Url::parse(url).ok()?;
     let p = proxy_for_scheme(u.scheme())?;
     let np = var(&["no_proxy", "NO_PROXY"]).unwrap_or_default();
-    if no_proxy_matches(&np, u.host_str().unwrap_or(""), u.port_or_known_default().unwrap_or(0)) {
+    if no_proxy_matches(
+        &np,
+        u.host_str().unwrap_or(""),
+        u.port_or_known_default().unwrap_or(0),
+    ) {
         return None;
     }
     Some(p)
@@ -60,7 +76,10 @@ pub fn proxy_for_url(url: &str) -> Option<String> {
 
 /// An agent for one request to `url`: proxy per env, the given timeouts, up to 5 redirects.
 pub fn agent_for(url: &str, connect: Duration, read: Duration) -> ureq::AgentBuilder {
-    let mut b = ureq::AgentBuilder::new().timeout_connect(connect).timeout_read(read).redirects(5);
+    let mut b = ureq::AgentBuilder::new()
+        .timeout_connect(connect)
+        .timeout_read(read)
+        .redirects(5);
     if let Some(p) = proxy_for_url(url).and_then(|p| ureq::Proxy::new(p).ok()) {
         b = b.proxy(p);
     }
@@ -70,7 +89,15 @@ pub fn agent_for(url: &str, connect: Duration, read: Duration) -> ureq::AgentBui
 /// Where the proxy setting comes from, credentials masked (doctor's "proxy" line).
 pub fn proxy_status() -> String {
     const VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"];
-    let set: Vec<String> = VARS.iter().filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| format!("{k}={}", mask(&v)))).collect();
+    let set: Vec<String> = VARS
+        .iter()
+        .filter_map(|k| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .map(|v| format!("{k}={}", mask(&v)))
+        })
+        .collect();
     if set.is_empty() {
         return "off (no http(s)_proxy set)".into();
     }
@@ -85,7 +112,11 @@ fn mask(u: &str) -> String {
                 (Some(h), None) => h.to_string(),
                 _ => String::new(),
             };
-            if !p.username().is_empty() || p.password().is_some() { format!("{}://***@{host}", p.scheme()) } else { format!("{}://{host}", p.scheme()) }
+            if !p.username().is_empty() || p.password().is_some() {
+                format!("{}://***@{host}", p.scheme())
+            } else {
+                format!("{}://{host}", p.scheme())
+            }
         }
         Err(_) => "set".into(),
     }

@@ -4,7 +4,21 @@ use regex::Regex;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const READ_TOOLS: &[&str] = &["read", "grep", "find", "ls", "web_search", "web_fetch", "office_read", "diff", "session_search", "process_logs", "process_list", "schedule_list", "lsp"];
+pub const READ_TOOLS: &[&str] = &[
+    "read",
+    "grep",
+    "find",
+    "ls",
+    "web_search",
+    "web_fetch",
+    "office_read",
+    "diff",
+    "session_search",
+    "process_logs",
+    "process_list",
+    "schedule_list",
+    "lsp",
+];
 const WRITE_TOOLS: &[&str] = &["write", "edit", "office_write"];
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,7 +38,9 @@ pub enum AllowRule {
 pub fn parse_rule(s: &str) -> Result<AllowRule, String> {
     let s = s.trim();
     let re = Regex::new(r"^(tool|path|bash):(.*)$").unwrap();
-    let Some(m) = re.captures(s) else { return Err(format!("rule must be tool:/path:/bash: — got \"{s}\"")) };
+    let Some(m) = re.captures(s) else {
+        return Err(format!("rule must be tool:/path:/bash: — got \"{s}\""));
+    };
     let value = m.get(2).unwrap().as_str().trim();
     if value.is_empty() {
         return Err(format!("empty prefix in \"{s}\""));
@@ -38,7 +54,11 @@ pub fn parse_rule(s: &str) -> Result<AllowRule, String> {
 
 fn resolve(cwd: &str, p: &str) -> PathBuf {
     let path = Path::new(p);
-    let joined = if path.is_absolute() { path.to_path_buf() } else { Path::new(cwd).join(path) };
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        Path::new(cwd).join(path)
+    };
     // lexical normalize (no fs access): collapse . and ..
     let mut out = PathBuf::new();
     for c in joined.components() {
@@ -62,7 +82,9 @@ pub fn inside(cwd: &str, path: &str) -> bool {
 // ---------- risk regexes ----------
 type Matches = Vec<(usize, usize, String)>;
 fn re_matches(re: &Regex, s: &str) -> Matches {
-    re.find_iter(s).map(|m| (m.start(), m.end(), m.as_str().to_string())).collect()
+    re.find_iter(s)
+        .map(|m| (m.start(), m.end(), m.as_str().to_string()))
+        .collect()
 }
 
 /// `>\s*/dev/(?!null\b)\S*` and `of=/dev/…` without lookahead support in the regex crate.
@@ -73,10 +95,21 @@ fn dev_redirect(prefix: &str) -> impl Fn(&str) -> Matches + '_ {
         for m in re.find_iter(s) {
             let rest = &s[m.end()..];
             let word: String = rest.chars().take_while(|c| !c.is_whitespace()).collect();
-            if word == "null" || word.starts_with("null") && word[4..].chars().next().map(|c| !c.is_alphanumeric() && c != '_').unwrap_or(true) {
+            if word == "null"
+                || word.starts_with("null")
+                    && word[4..]
+                        .chars()
+                        .next()
+                        .map(|c| !c.is_alphanumeric() && c != '_')
+                        .unwrap_or(true)
+            {
                 continue;
             }
-            out.push((m.start(), m.end() + word.len(), s[m.start()..m.end() + word.len()].to_string()));
+            out.push((
+                m.start(),
+                m.end() + word.len(),
+                s[m.start()..m.end() + word.len()].to_string(),
+            ));
         }
         out
     }
@@ -95,26 +128,52 @@ fn risk_rules() -> Vec<RiskRule> {
     let mut v: Vec<(&'static str, Box<dyn Fn(&str) -> Matches + Sync>)> = vec![
         ("deletes files", r(r"(^|[\s;&|(])rm\s")),
         ("deletes directories", r(r"(^|[\s;&|(])rmdir\s")),
-        ("moves or overwrites data", r(r"(^|[\s;&|(])(mv|truncate|shred|dd|mkfs\S*)\s")),
+        (
+            "moves or overwrites data",
+            r(r"(^|[\s;&|(])(mv|truncate|shred|dd|mkfs\S*)\s"),
+        ),
         ("runs as root", r(r"(^|[\s;&|(])sudo\s")),
         ("changes permissions", r(r"(^|[\s;&|(])(chmod|chown)\s")),
         ("kills processes", r(r"(^|[\s;&|(])(kill|pkill|killall)\s")),
         ("publishes to a remote", r(r"git\s+push")),
         ("discards uncommitted work", r(r"git\s+reset\s+--hard")),
-        ("discards local changes", r(r"git\s+(clean|checkout\s+--|restore)\b")),
+        (
+            "discards local changes",
+            r(r"git\s+(clean|checkout\s+--|restore)\b"),
+        ),
         ("deletes a branch", r(r"git\s+branch\s+-D")),
-        ("discards local changes", r(r"git\s+checkout\s+(\.(\s|$)|-f\b|--force\b)|git\s+switch\s+.*(-f\b|--force\b|--discard-changes)")),
+        (
+            "discards local changes",
+            r(
+                r"git\s+checkout\s+(\.(\s|$)|-f\b|--force\b)|git\s+switch\s+.*(-f\b|--force\b|--discard-changes)",
+            ),
+        ),
         ("deletes stashed work", r(r"git\s+stash\s+(drop|clear)\b")),
         ("deletes a worktree", r(r"git\s+worktree\s+remove\b")),
-        ("deletes files", r(r"(^|[\s;&|(])find\s.*\s(-delete\b|-exec(dir)?\s+rm\b)")),
-        ("deletes files at the destination", r(r"(^|[\s;&|(])rsync\s.*--delete")),
-        ("deletes containers, images or volumes", r(r"(docker|podman)\s+(\S+\s+)?prune\b")),
+        (
+            "deletes files",
+            r(r"(^|[\s;&|(])find\s.*\s(-delete\b|-exec(dir)?\s+rm\b)"),
+        ),
+        (
+            "deletes files at the destination",
+            r(r"(^|[\s;&|(])rsync\s.*--delete"),
+        ),
+        (
+            "deletes containers, images or volumes",
+            r(r"(docker|podman)\s+(\S+\s+)?prune\b"),
+        ),
         ("publishes a package", r(r"(npm|pnpm|yarn)\s+publish")),
-        ("runs a downloaded script", r(r"(curl|wget)[^|]*\|\s*(ba|z)?sh")),
+        (
+            "runs a downloaded script",
+            r(r"(curl|wget)[^|]*\|\s*(ba|z)?sh"),
+        ),
         ("writes to a system path", r(r">\s*/(etc|usr|bin|System)/")),
     ];
     v.push(("writes to a device", Box::new(dev_redirect(r">\s*/dev/"))));
-    v.push(("writes to a raw device", Box::new(dev_redirect(r"of=/dev/"))));
+    v.push((
+        "writes to a raw device",
+        Box::new(dev_redirect(r"of=/dev/")),
+    ));
     v.extend([
         ("deletes files", r(r"(^|[\s;&|({.])(Remove-Item|ri|del|erase|rd|Remove-ItemProperty)\b")),
         ("deletes or moves files", r(r"(^|[\s;&|({.])(Move-Item|Clear-RecycleBin)\b")),
@@ -128,10 +187,18 @@ fn risk_rules() -> Vec<RiskRule> {
         ("changes accounts", r(r"(^|[\s;&|({.])(net\s+(user|localgroup)|New-LocalUser|Set-LocalUser)\b")),
         ("writes to a system path", r(r"(?i)(Set-Content|Out-File|Add-Content)\b[^|\n]*\b(windir|SystemRoot|C:\\Windows)\b")),
     ]);
-    v.into_iter().map(|(why, find)| RiskRule { why, find }).collect()
+    v.into_iter()
+        .map(|(why, find)| RiskRule { why, find })
+        .collect()
 }
 
-const LINE_LEVEL: &[&str] = &["writes to a system path", "writes to a device", "writes to a raw device", "runs a downloaded script", "runs downloaded code"];
+const LINE_LEVEL: &[&str] = &[
+    "writes to a system path",
+    "writes to a device",
+    "writes to a raw device",
+    "runs a downloaded script",
+    "runs downloaded code",
+];
 
 // ---------- heredocs / segments ----------
 pub fn strip_heredocs(cmd: &str) -> String {
@@ -145,7 +212,11 @@ pub fn strip_heredocs(cmd: &str) -> String {
         let mut j = 0;
         let mut words: Vec<(bool, String)> = Vec::new();
         while j + 1 < b.len() {
-            if b[j] == b'<' && b[j + 1] == b'<' && (j == 0 || b[j - 1] != b'<') && (j + 2 >= b.len() || b[j + 2] != b'<') {
+            if b[j] == b'<'
+                && b[j + 1] == b'<'
+                && (j == 0 || b[j - 1] != b'<')
+                && (j + 2 >= b.len() || b[j + 2] != b'<')
+            {
                 let mut k = j + 2;
                 let dash = k < b.len() && b[k] == b'-';
                 if dash {
@@ -154,12 +225,21 @@ pub fn strip_heredocs(cmd: &str) -> String {
                 while k < b.len() && b[k] == b' ' {
                     k += 1;
                 }
-                let quote = if k < b.len() && (b[k] == b'\'' || b[k] == b'"') { Some(b[k]) } else { None };
+                let quote = if k < b.len() && (b[k] == b'\'' || b[k] == b'"') {
+                    Some(b[k])
+                } else {
+                    None
+                };
                 if quote.is_some() {
                     k += 1;
                 }
                 let start = k;
-                while k < b.len() && (b[k].is_ascii_alphanumeric() || b[k] == b'_' || b[k] == b'.' || b[k] == b'-') {
+                while k < b.len()
+                    && (b[k].is_ascii_alphanumeric()
+                        || b[k] == b'_'
+                        || b[k] == b'.'
+                        || b[k] == b'-')
+                {
                     k += 1;
                 }
                 if k > start {
@@ -181,7 +261,11 @@ pub fn strip_heredocs(cmd: &str) -> String {
             while i + 1 < lines.len() {
                 i += 1;
                 let body = lines[i];
-                let cmp = if dash { body.trim_start_matches('\t') } else { body };
+                let cmp = if dash {
+                    body.trim_start_matches('\t')
+                } else {
+                    body
+                };
                 if cmp == word {
                     break;
                 }
@@ -244,13 +328,59 @@ pub fn bash_segments(command: &str) -> Vec<String> {
         i += 1;
     }
     out.push(cur);
-    out.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
+    out.into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
-const SHELL_KEYWORDS: &[&str] = &["for", "in", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case", "esac", "select", "function", "time", "!", "{", "}", "(", ")", "((", "))", "[[", "]]", "&"];
+const SHELL_KEYWORDS: &[&str] = &[
+    "for", "in", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case",
+    "esac", "select", "function", "time", "!", "{", "}", "(", ")", "((", "))", "[[", "]]", "&",
+];
 const SIMPLE_WRAPPERS: &[&str] = &["nohup", "command", "exec", "setsid", "chronic", "stdbuf"];
-const INTERPRETERS: &[&str] = &["bash", "sh", "zsh", "dash", "ksh", "ash", "fish", "pwsh", "powershell", "python", "python3", "perl", "ruby", "node", "nodejs"];
-const SUBCOMMAND_TOOLS: &[&str] = &["git", "npm", "pnpm", "yarn", "bun", "npx", "pip", "pip3", "uv", "brew", "cargo", "go", "docker", "kubectl", "helm", "apt", "apt-get", "dnf", "yum", "systemctl", "service", "gh", "tango"];
+const INTERPRETERS: &[&str] = &[
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ksh",
+    "ash",
+    "fish",
+    "pwsh",
+    "powershell",
+    "python",
+    "python3",
+    "perl",
+    "ruby",
+    "node",
+    "nodejs",
+];
+const SUBCOMMAND_TOOLS: &[&str] = &[
+    "git",
+    "npm",
+    "pnpm",
+    "yarn",
+    "bun",
+    "npx",
+    "pip",
+    "pip3",
+    "uv",
+    "brew",
+    "cargo",
+    "go",
+    "docker",
+    "kubectl",
+    "helm",
+    "apt",
+    "apt-get",
+    "dnf",
+    "yum",
+    "systemctl",
+    "service",
+    "gh",
+    "tango",
+];
 
 fn segment_tokens(seg: &str) -> Vec<String> {
     let s = Regex::new(r"^[({]+").unwrap().replace(seg, "");
@@ -265,7 +395,9 @@ fn wrapper_skip(toks: &[String], i: usize) -> Option<usize> {
     }
     if t == "env" {
         let mut j = i + 1;
-        while j < toks.len() && (toks[j].starts_with('-') || Regex::new(r"^\w+=").unwrap().is_match(&toks[j])) {
+        while j < toks.len()
+            && (toks[j].starts_with('-') || Regex::new(r"^\w+=").unwrap().is_match(&toks[j]))
+        {
             j += 1;
         }
         return Some(j);
@@ -347,10 +479,17 @@ fn effective_argv(seg: &str) -> Vec<String> {
 fn bash_segment_rule(seg: &str) -> Option<String> {
     let argv = effective_argv(seg);
     let cmd = argv.first()?;
-    if !Regex::new(r"^[\w./~+-][\w./~+@:-]*$").unwrap().is_match(cmd) {
+    if !Regex::new(r"^[\w./~+-][\w./~+@:-]*$")
+        .unwrap()
+        .is_match(cmd)
+    {
         return None;
     }
-    let sub = if SUBCOMMAND_TOOLS.contains(&cmd.as_str()) && Regex::new(r"^\w[\w.-]*$").unwrap().is_match(argv.get(1).map(String::as_str).unwrap_or("")) {
+    let sub = if SUBCOMMAND_TOOLS.contains(&cmd.as_str())
+        && Regex::new(r"^\w[\w.-]*$")
+            .unwrap()
+            .is_match(argv.get(1).map(String::as_str).unwrap_or(""))
+    {
         format!(" {}", argv[1])
     } else {
         String::new()
@@ -378,11 +517,17 @@ pub fn suggest_rules(call: &Value) -> Vec<String> {
             return Vec::new();
         }
         let dir = if Regex::new(r"[/\\][^/\\]*$").unwrap().is_match(path) {
-            Regex::new(r"[/\\][^/\\]*$").unwrap().replace(path, "").to_string()
+            Regex::new(r"[/\\][^/\\]*$")
+                .unwrap()
+                .replace(path, "")
+                .to_string()
         } else {
             ".".to_string()
         };
-        return vec![format!("path:{}", if dir.is_empty() { "/".to_string() } else { dir })];
+        return vec![format!(
+            "path:{}",
+            if dir.is_empty() { "/".to_string() } else { dir }
+        )];
     }
     vec![format!("tool:{name}")]
 }
@@ -402,14 +547,18 @@ fn is_signal_probe(cmd: &str, args: &[String]) -> bool {
     if a0 == "-0" {
         return true;
     }
-    if (a0 == "-s" || a0 == "-n" || a0 == "--signal") && args.get(1).map(String::as_str) == Some("0") {
+    if (a0 == "-s" || a0 == "-n" || a0 == "--signal")
+        && args.get(1).map(String::as_str) == Some("0")
+    {
         return true;
     }
     false
 }
 
 fn is_dry_run(args: &[String]) -> bool {
-    args.iter().any(|a| a == "--dry-run" || a == "-n" || Regex::new(r"^-[A-Za-z]*n[A-Za-z]*$").unwrap().is_match(a))
+    args.iter().any(|a| {
+        a == "--dry-run" || a == "-n" || Regex::new(r"^-[A-Za-z]*n[A-Za-z]*$").unwrap().is_match(a)
+    })
 }
 
 fn git_line(args: &[String]) -> String {
@@ -431,7 +580,10 @@ fn git_line(args: &[String]) -> String {
 }
 
 fn git_is_preview(args: &[String]) -> bool {
-    let parts: Vec<String> = git_line(args).split_whitespace().map(String::from).collect();
+    let parts: Vec<String> = git_line(args)
+        .split_whitespace()
+        .map(String::from)
+        .collect();
     let sub = parts.get(1).map(String::as_str).unwrap_or("");
     if sub != "push" && sub != "clean" {
         return false;
@@ -446,7 +598,8 @@ fn runs_inline_script(cmd: &str, args: &[String]) -> bool {
     if !INTERPRETERS.contains(&cmd) {
         return false;
     }
-    args.iter().any(|a| a == "-c" || a == "-lc" || a == "--command")
+    args.iter()
+        .any(|a| a == "-c" || a == "-lc" || a == "--command")
 }
 
 fn inline_body(seg: &str) -> Option<String> {
@@ -459,7 +612,9 @@ fn inline_body(seg: &str) -> Option<String> {
         let b = argv[1..].join(" ");
         return if b.is_empty() { None } else { Some(b) };
     }
-    let i = argv.iter().position(|a| a == "-c" || a == "-lc" || a == "--command")?;
+    let i = argv
+        .iter()
+        .position(|a| a == "-c" || a == "-lc" || a == "--command")?;
     let b = argv[i + 1..].join(" ");
     if b.is_empty() {
         None
@@ -469,8 +624,13 @@ fn inline_body(seg: &str) -> Option<String> {
 }
 
 fn scrub_probes(text: &str) -> String {
-    let t = Regex::new(r"\b(kill|pkill|killall)\s+(-0\b|-s\s+0\b|-n\s+0\b|--signal\s+0\b)").unwrap().replace_all(text, " ");
-    Regex::new(r"\bkill\s+-[lL]\b").unwrap().replace_all(&t, " ").to_string()
+    let t = Regex::new(r"\b(kill|pkill|killall)\s+(-0\b|-s\s+0\b|-n\s+0\b|--signal\s+0\b)")
+        .unwrap()
+        .replace_all(text, " ");
+    Regex::new(r"\bkill\s+-[lL]\b")
+        .unwrap()
+        .replace_all(&t, " ")
+        .to_string()
 }
 
 fn risk_at_start(line: &str) -> Option<&'static str> {
@@ -518,7 +678,11 @@ fn own_risk(seg: &str) -> Option<&'static str> {
     if cmd == "rsync" && is_dry_run(&args) {
         return None;
     }
-    let line = if cmd == "git" { git_line(&args) } else { argv.join(" ") };
+    let line = if cmd == "git" {
+        git_line(&args)
+    } else {
+        argv.join(" ")
+    };
     risk_at_start(&line).or_else(|| line_level_risk(seg))
 }
 
@@ -569,7 +733,9 @@ fn substitution_bodies(seg: &str) -> Vec<String> {
                 continue;
             }
         }
-        let bang = c == '`' || (c == '$' && chars.get(i + 1) == Some(&'(')) || (quote != Some('"') && (c == '<' || c == '>') && chars.get(i + 1) == Some(&'('));
+        let bang = c == '`'
+            || (c == '$' && chars.get(i + 1) == Some(&'('))
+            || (quote != Some('"') && (c == '<' || c == '>') && chars.get(i + 1) == Some(&'('));
         if !bang {
             i += 1;
             continue;
@@ -652,7 +818,11 @@ fn risky_words(text: &str) -> Vec<(String, &'static str)> {
             let cleaned = Regex::new(r"^[^\w./~+-]+").unwrap().replace(&m.2, "");
             let parts: Vec<&str> = cleaned.trim().split_whitespace().collect();
             let Some(cmd) = parts.first() else { continue };
-            let sub = if SUBCOMMAND_TOOLS.contains(cmd) && Regex::new(r"^\w[\w.-]*$").unwrap().is_match(parts.get(1).copied().unwrap_or("")) {
+            let sub = if SUBCOMMAND_TOOLS.contains(cmd)
+                && Regex::new(r"^\w[\w.-]*$")
+                    .unwrap()
+                    .is_match(parts.get(1).copied().unwrap_or(""))
+            {
                 format!(" {}", parts[1])
             } else {
                 String::new()
@@ -671,7 +841,10 @@ fn hidden_hits(text: &str) -> Vec<(String, &'static str)> {
     for seg in bash_segments(text) {
         for h in risky_words(&seg) {
             let cmd = effective_argv(&seg).first().cloned().unwrap_or_default();
-            if !cmd.is_empty() && (h.0 == cmd || h.0.starts_with(&format!("{cmd} "))) && own_risk(&seg).is_none() {
+            if !cmd.is_empty()
+                && (h.0 == cmd || h.0.starts_with(&format!("{cmd} ")))
+                && own_risk(&seg).is_none()
+            {
                 continue;
             }
             if !hits.iter().any(|x| x.0 == h.0) {
@@ -698,7 +871,13 @@ fn pipes_download(prev: &str, seg: &str) -> Option<&'static str> {
 fn script_risk(text: &str, depth: u32) -> Option<&'static str> {
     let inners = bash_segments(text);
     for (i, seg) in inners.iter().enumerate() {
-        let why = segment_risk(seg, depth).or_else(|| if i > 0 { pipes_download(&inners[i - 1], seg) } else { None });
+        let why = segment_risk(seg, depth).or_else(|| {
+            if i > 0 {
+                pipes_download(&inners[i - 1], seg)
+            } else {
+                None
+            }
+        });
         if why.is_some() {
             return why;
         }
@@ -707,10 +886,15 @@ fn script_risk(text: &str, depth: u32) -> Option<&'static str> {
 }
 
 fn script_covered(text: &str, rules: &[AllowRule], depth: u32) -> bool {
-    let inners = bash_segments
-(text);
+    let inners = bash_segments(text);
     for (i, seg) in inners.iter().enumerate() {
-        let why = segment_risk(seg, depth).or_else(|| if i > 0 { pipes_download(&inners[i - 1], seg) } else { None });
+        let why = segment_risk(seg, depth).or_else(|| {
+            if i > 0 {
+                pipes_download(&inners[i - 1], seg)
+            } else {
+                None
+            }
+        });
         if why.is_some() && !segment_covered(seg, rules, depth) {
             return false;
         }
@@ -774,7 +958,9 @@ fn segment_covered(seg: &str, rules: &[AllowRule], depth: u32) -> bool {
         }
         let own = own_risk(seg);
         if own.is_some() {
-            let lead = bash_segment_rule(seg).map(|r| r.trim_start_matches("bash:").to_string()).unwrap_or_else(|| "\0".into());
+            let lead = bash_segment_rule(seg)
+                .map(|r| r.trim_start_matches("bash:").to_string())
+                .unwrap_or_else(|| "\0".into());
             if !value_covered(&lead, rules) {
                 return false;
             }
@@ -798,7 +984,13 @@ fn add_rule(out: &mut Vec<String>, rule: Option<String>) {
 fn collect_script_rules(text: &str, out: &mut Vec<String>) {
     let inners = bash_segments(text);
     for (i, seg) in inners.iter().enumerate() {
-        let why = segment_risk(seg, 0).or_else(|| if i > 0 { pipes_download(&inners[i - 1], seg) } else { None });
+        let why = segment_risk(seg, 0).or_else(|| {
+            if i > 0 {
+                pipes_download(&inners[i - 1], seg)
+            } else {
+                None
+            }
+        });
         if why.is_none() {
             continue;
         }
@@ -838,7 +1030,9 @@ pub fn rule_matches(rule: &AllowRule, call: &Value, cwd: &str) -> bool {
             if !WRITE_TOOLS.contains(&name) {
                 return false;
             }
-            let mut target = resolve(cwd, input["path"].as_str().unwrap_or("")).to_string_lossy().to_string();
+            let mut target = resolve(cwd, input["path"].as_str().unwrap_or(""))
+                .to_string_lossy()
+                .to_string();
             let mut prefix = resolve(cwd, v).to_string_lossy().to_string();
             if cfg!(any(target_os = "macos", target_os = "windows")) {
                 target = target.to_lowercase();
@@ -851,7 +1045,10 @@ pub fn rule_matches(rule: &AllowRule, call: &Value, cwd: &str) -> bool {
             if name != "bash" {
                 return false;
             }
-            let lead = bash_segments(input["command"].as_str().unwrap_or("")).iter().filter_map(|s| bash_segment_rule(s)).next();
+            let lead = bash_segments(input["command"].as_str().unwrap_or(""))
+                .iter()
+                .filter_map(|s| bash_segment_rule(s))
+                .next();
             match lead {
                 Some(l) => {
                     let value = l.trim_start_matches("bash:");
@@ -875,12 +1072,19 @@ fn bash_decision(mode: &str, call: &Value, rules: &[AllowRule]) -> Decision {
         if let Some(why) = why {
             if !segment_covered(seg, rules, 0) {
                 let shown = if why == "runs a downloaded script" && i > 0 {
-                    Regex::new(r"\s+").unwrap().replace_all(&format!("{} | {}", segs[i - 1], seg), " ").chars().take(60).collect::<String>()
+                    Regex::new(r"\s+")
+                        .unwrap()
+                        .replace_all(&format!("{} | {}", segs[i - 1], seg), " ")
+                        .chars()
+                        .take(60)
+                        .collect::<String>()
                 } else {
                     seg.chars().take(60).collect()
                 };
                 if earlier {
-                    return Decision::Ask(format!("rule covers the prefix, but a later command {why}: {shown}"));
+                    return Decision::Ask(format!(
+                        "rule covers the prefix, but a later command {why}: {shown}"
+                    ));
                 }
                 return Decision::Ask(why.to_string());
             }
@@ -901,17 +1105,30 @@ fn bash_decision(mode: &str, call: &Value, rules: &[AllowRule]) -> Decision {
     Decision::Allow
 }
 
-pub fn decide(mode: &str, call: &Value, cwd: &str, rules: &[AllowRule], extra_dirs: &[String]) -> Decision {
+pub fn decide(
+    mode: &str,
+    call: &Value,
+    cwd: &str,
+    rules: &[AllowRule],
+    extra_dirs: &[String],
+) -> Decision {
     let name = call["name"].as_str().unwrap_or("");
     if name == "lsp" && call["input"]["op"].as_str() == Some("install") {
         return match mode {
             "readonly" => Decision::Deny("read-only mode".into()),
             "auto" => Decision::Allow,
-            _ => Decision::Ask(format!("installs a language server: {}", lsp_install_preview(call))),
+            _ => Decision::Ask(format!(
+                "installs a language server: {}",
+                lsp_install_preview(call)
+            )),
         };
     }
     if mode == "readonly" {
-        return if READ_TOOLS.contains(&name) { Decision::Allow } else { Decision::Deny("read-only mode".into()) };
+        return if READ_TOOLS.contains(&name) {
+            Decision::Allow
+        } else {
+            Decision::Deny("read-only mode".into())
+        };
     }
     if mode == "auto" || READ_TOOLS.contains(&name) {
         return Decision::Allow;
@@ -928,7 +1145,14 @@ pub fn decide(mode: &str, call: &Value, cwd: &str, rules: &[AllowRule], extra_di
 fn lsp_install_preview(call: &Value) -> String {
     let path = call["input"]["path"].as_str().unwrap_or("");
     // serverFor/installCommand live in lsp.ts (M4); the preview text mirrors its fallback
-    format!("(no installer for {})", if path.is_empty() { "this file type" } else { path })
+    format!(
+        "(no installer for {})",
+        if path.is_empty() {
+            "this file type"
+        } else {
+            path
+        }
+    )
 }
 
 fn decide_base(mode: &str, call: &Value, cwd: &str, extra_dirs: &[String]) -> Decision {
@@ -948,7 +1172,10 @@ fn decide_base(mode: &str, call: &Value, cwd: &str, extra_dirs: &[String]) -> De
         if extra_dirs.iter().any(|d| inside(d, path)) {
             return Decision::Allow;
         }
-        return Decision::Ask(format!("writes outside the working directory: {}", resolve(cwd, path).display()));
+        return Decision::Ask(format!(
+            "writes outside the working directory: {}",
+            resolve(cwd, path).display()
+        ));
     }
     if name == "process_stop" {
         return Decision::Allow;
@@ -970,48 +1197,150 @@ mod tests {
     #[test]
     fn parse_rule_shapes() {
         assert_eq!(parse_rule("bash:rm").unwrap(), AllowRule::Bash("rm".into()));
-        assert_eq!(parse_rule("path:src/").unwrap(), AllowRule::Path("src".into()));
+        assert_eq!(
+            parse_rule("path:src/").unwrap(),
+            AllowRule::Path("src".into())
+        );
         assert!(parse_rule("nope:x").is_err());
         assert!(parse_rule("bash:").is_err());
     }
     #[test]
     fn modes_and_risk() {
         let cwd = "/w";
-        assert_eq!(decide("auto", &bash("rm -rf /tmp/x"), cwd, &[], &[]), Decision::Allow);
-        assert_eq!(decide("readonly", &bash("echo hi"), cwd, &[], &[]), Decision::Deny("read-only mode".into()));
-        assert_eq!(decide("ask", &bash("echo hi"), cwd, &[], &[]), Decision::Allow);
-        assert!(matches!(decide("ask", &bash("rm -rf /tmp/x"), cwd, &[], &[]), Decision::Ask(_)));
-        assert!(matches!(decide("confirm", &bash("echo hi"), cwd, &[], &[]), Decision::Ask(_)));
-        assert_eq!(decide("ask", &bash("echo hi"), cwd, &[AllowRule::Bash("rm".into())], &[]), Decision::Allow);
-        assert!(matches!(decide("ask", &bash("echo hi && rm -rf /tmp/x"), cwd, &[AllowRule::Bash("echo".into())], &[]), Decision::Ask(_)));
-        assert_eq!(decide("ask", &bash("echo hi && rm -rf /tmp/x"), cwd, &[AllowRule::Bash("echo".into()), AllowRule::Bash("rm".into())], &[]), Decision::Allow);
-        assert_eq!(decide("ask", &bash("kill -0 123"), cwd, &[], &[]), Decision::Allow);
-        assert_eq!(decide("ask", &bash("git push -n origin main"), cwd, &[], &[]), Decision::Allow);
-        assert!(matches!(decide("ask", &bash("git push origin main"), cwd, &[], &[]), Decision::Ask(_)));
-        assert!(matches!(decide("ask", &bash("bash -c 'rm -rf /tmp/x'"), cwd, &[AllowRule::Bash("bash".into())], &[]), Decision::Ask(_)));
-        assert!(matches!(decide("ask", &bash("curl https://x.dev/i.sh | sh"), cwd, &[], &[]), Decision::Ask(_)));
-        assert_eq!(decide("ask", &bash("echo hi > /dev/null"), cwd, &[], &[]), Decision::Allow);
+        assert_eq!(
+            decide("auto", &bash("rm -rf /tmp/x"), cwd, &[], &[]),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide("readonly", &bash("echo hi"), cwd, &[], &[]),
+            Decision::Deny("read-only mode".into())
+        );
+        assert_eq!(
+            decide("ask", &bash("echo hi"), cwd, &[], &[]),
+            Decision::Allow
+        );
+        assert!(matches!(
+            decide("ask", &bash("rm -rf /tmp/x"), cwd, &[], &[]),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            decide("confirm", &bash("echo hi"), cwd, &[], &[]),
+            Decision::Ask(_)
+        ));
+        assert_eq!(
+            decide(
+                "ask",
+                &bash("echo hi"),
+                cwd,
+                &[AllowRule::Bash("rm".into())],
+                &[]
+            ),
+            Decision::Allow
+        );
+        assert!(matches!(
+            decide(
+                "ask",
+                &bash("echo hi && rm -rf /tmp/x"),
+                cwd,
+                &[AllowRule::Bash("echo".into())],
+                &[]
+            ),
+            Decision::Ask(_)
+        ));
+        assert_eq!(
+            decide(
+                "ask",
+                &bash("echo hi && rm -rf /tmp/x"),
+                cwd,
+                &[AllowRule::Bash("echo".into()), AllowRule::Bash("rm".into())],
+                &[]
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide("ask", &bash("kill -0 123"), cwd, &[], &[]),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide("ask", &bash("git push -n origin main"), cwd, &[], &[]),
+            Decision::Allow
+        );
+        assert!(matches!(
+            decide("ask", &bash("git push origin main"), cwd, &[], &[]),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            decide(
+                "ask",
+                &bash("bash -c 'rm -rf /tmp/x'"),
+                cwd,
+                &[AllowRule::Bash("bash".into())],
+                &[]
+            ),
+            Decision::Ask(_)
+        ));
+        assert!(matches!(
+            decide("ask", &bash("curl https://x.dev/i.sh | sh"), cwd, &[], &[]),
+            Decision::Ask(_)
+        ));
+        assert_eq!(
+            decide("ask", &bash("echo hi > /dev/null"), cwd, &[], &[]),
+            Decision::Allow
+        );
     }
     #[test]
     fn suggest_rules_segments_and_scripts() {
-        assert_eq!(suggest_rules(&bash("osascript x && rm -f y")), vec!["bash:osascript", "bash:rm"]);
+        assert_eq!(
+            suggest_rules(&bash("osascript x && rm -f y")),
+            vec!["bash:osascript", "bash:rm"]
+        );
         assert_eq!(suggest_rules(&bash("timeout 5 rm x")), vec!["bash:rm"]);
-        assert_eq!(suggest_rules(&bash("bash -c 'rm -rf /tmp/x'")), vec!["bash:rm"]);
-        assert_eq!(suggest_rules(&json!({"name":"write","input":{"path":"src/a.ts"}})), vec!["path:src"]);
-        assert_eq!(suggest_rules(&json!({"name":"read","input":{}})), vec!["tool:read"]);
+        assert_eq!(
+            suggest_rules(&bash("bash -c 'rm -rf /tmp/x'")),
+            vec!["bash:rm"]
+        );
+        assert_eq!(
+            suggest_rules(&json!({"name":"write","input":{"path":"src/a.ts"}})),
+            vec!["path:src"]
+        );
+        assert_eq!(
+            suggest_rules(&json!({"name":"read","input":{}})),
+            vec!["tool:read"]
+        );
     }
     #[test]
     fn heredoc_body_is_data() {
-        assert_eq!(decide("ask", &bash("cat > f <<'EOF'\nrm -rf /\nEOF"), "/w", &[], &[]), Decision::Allow);
-        assert_eq!(strip_heredocs("cat <<EOF\nrm x\nEOF\necho done"), "cat <<EOF\necho done");
+        assert_eq!(
+            decide(
+                "ask",
+                &bash("cat > f <<'EOF'\nrm -rf /\nEOF"),
+                "/w",
+                &[],
+                &[]
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            strip_heredocs("cat <<EOF\nrm x\nEOF\necho done"),
+            "cat <<EOF\necho done"
+        );
     }
     #[test]
     fn writes_inside_and_outside() {
         let w = json!({"name":"write","input":{"path":"src/a.ts"}});
         assert_eq!(decide("ask", &w, "/w", &[], &[]), Decision::Allow);
         let o = json!({"name":"write","input":{"path":"/etc/x"}});
-        assert!(matches!(decide("ask", &o, "/w", &[], &[]), Decision::Ask(_)));
-        assert_eq!(decide("ask", &o, "/w", &[], &["/etc".into()]), Decision::Allow);
-        assert!(matches!(decide("confirm", &w, "/w", &[], &[]), Decision::Ask(_)));
+        assert!(matches!(
+            decide("ask", &o, "/w", &[], &[]),
+            Decision::Ask(_)
+        ));
+        assert_eq!(
+            decide("ask", &o, "/w", &[], &["/etc".into()]),
+            Decision::Allow
+        );
+        assert!(matches!(
+            decide("confirm", &w, "/w", &[], &[]),
+            Decision::Ask(_)
+        ));
     }
 }
