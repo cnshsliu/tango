@@ -164,7 +164,13 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
     let remote = if crate::remote_presets::remote_presets_enabled(&load_config()) { crate::remote_presets::read_presets_cache_sync().map(|c| c["data"].clone()) } else { None };
     let base = crate::remote_presets::merge_presets(&builtin, remote.as_ref(), &user);
     let known: std::collections::HashSet<String> = base.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
-    let extra: Vec<Value> = crate::gateways::catalog_specs().into_iter().filter(|m| !known.contains(m["id"].as_str().unwrap_or(""))).collect();
+    // the three gateway catalogs, then the Grok login session's own list (a login is all it
+    // takes: no preset has to name those models); a preset or models.json entry wins on id
+    let extra: Vec<Value> = crate::gateways::catalog_specs()
+        .into_iter()
+        .chain(crate::grok_auth::session_specs())
+        .filter(|m| !known.contains(m["id"].as_str().unwrap_or("")))
+        .collect();
     Ok(base.into_iter().chain(extra).collect())
 }
 

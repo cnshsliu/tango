@@ -159,7 +159,7 @@ are swept on the next start.
 | Name the session | `/rename <name>` |
 | Alias the session | `/alias <alias>` |
 | Keep an idea for later | `/someday <text>` |
-| Log in to Grok | `/login grok` |
+| Log in to Grok, then pick a model: the login does not switch by itself — `/model` lists the session's models as `xai/<model>` under **Grok login** (straight from `api.x.ai/v1/models`), so `/model grok` switches | `/login grok` |
 | Search all past conversations | `/find <text>` |
 | Ask the model about an earlier chat | Just ask ("what did we decide last time about X?"). It searches past sessions itself |
 | Export a transcript | `/export md` or `/export html` (written to `~/.tango/exports/`) |

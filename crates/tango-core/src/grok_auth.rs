@@ -369,6 +369,42 @@ mod tests {
         assert!(session_offers(&json!({"id": "xai/grok-4.20", "model": "grok-4.20-0309"}), &ids), "the id's tail counts");
         assert!(!session_offers(&json!({"id": "xai/grok-build-0.1", "model": "grok-build-0.1"}), &ids));
     }
+    fn api_answer() -> Vec<Value> {
+        serde_json::from_value(json!([
+            {"id": "grok-4.7", "aliases": ["grok-4.7-latest"], "context_length": 500000, "prompt_text_token_price": 20000, "completion_text_token_price": 60000,
+             "cached_prompt_text_token_price": 5000, "long_context_threshold": 200000, "prompt_text_token_price_long_context": 40000,
+             "completion_text_token_price_long_context": 120000, "cached_prompt_text_token_price_long_context": 10000, "owned_by": "xai"},
+            {"id": "grok-4.20-0309-non-reasoning", "aliases": [], "context_length": 1000000, "prompt_text_token_price": 12500, "completion_text_token_price": 25000},
+            {"id": "grok-imagine-video", "aliases": ["grok-imagine-video-1.5"], "context_length": 0},
+            {"id": "", "context_length": 1}
+        ])).unwrap()
+    }
+
+    /// The API's 1e-7-USD-per-token prices become tango's USD per million, tier included.
+    #[test]
+    fn api_prices_become_cost_per_million() {
+        let kept = models_from_api(&api_answer());
+        assert_eq!(kept.iter().map(|m| m["id"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["grok-4.7", "grok-4.20-0309-non-reasoning", "grok-imagine-video"], "no id, no model");
+        assert_eq!(kept[0]["context_length"], 500000);
+        assert_eq!(kept[0]["cost"], json!({"input": 2.0, "output": 6.0, "cacheRead": 0.5, "tiers": [{"above": 200000, "input": 4.0, "output": 12.0, "cacheRead": 1.0}]}), "grok-4.7's list prices, as the old hand-written preset had them");
+        assert_eq!(kept[1]["cost"], json!({"input": 1.25, "output": 2.5, "cacheRead": 0.0}), "no long-context prices, no tier");
+        assert!(kept[2].get("cost").is_none(), "an image/video model carries no token prices");
+    }
+
+    /// A login is enough: every chat model the session lists becomes an `xai/<model>` spec.
+    #[test]
+    fn the_session_list_becomes_model_specs() {
+        let specs = specs_from_list(&models_from_api(&api_answer()));
+        assert_eq!(specs.iter().map(|s| s["id"].as_str().unwrap_or("")).collect::<Vec<_>>(), ["xai/grok-4.7", "xai/grok-4.20-0309-non-reasoning"], "video models stay out; no alias rows");
+        let g = &specs[0];
+        assert_eq!((g["provider"].as_str(), g["model"].as_str(), g["platform"].as_str(), g["apiKey"].as_str()), (Some("xai"), Some("grok-4.7"), Some("Grok login"), Some("XAI_API_KEY")));
+        assert_eq!((g["contextWindow"].as_u64(), g["baseUrl"].as_str()), (Some(500000), Some("https://api.x.ai/v1")));
+        assert_eq!(g["efforts"], json!(["low", "medium", "high", "xhigh"]));
+        assert_eq!(g["cost"]["input"], 2.0);
+        let nr = &specs[1];
+        assert_eq!((nr["reasoning"].as_bool(), nr["efforts"].as_array().map(|a| a.len())), (Some(false), Some(0)), "a non-reasoning model takes no effort");
+    }
+
     #[test]
     fn claims_and_form() {
         let p = jwt_payload("x.eyJzdWIiOiJ1MSIsImV4cCI6MTc2NDk2MDAwMH0.sig");
@@ -381,43 +417,111 @@ mod tests {
 /// on disk under the tango home for an hour; a failed fetch falls back to the stale copy.
 /// None: no session, or nothing known yet — callers then do not filter.
 pub fn session_models() -> Option<Vec<String>> {
-    session_models_at(now_ms())
+    let c = session_cache_at(now_ms(), T)?;
+    c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+}
+
+/// The session's model list as model specs: one `xai/<model>` per model `api.x.ai/v1/models`
+/// names, whether or not a preset or models.json names it — a login is all it takes. Image and
+/// video models stay out (by name, like the gateways' catalogs); aliases are not listed.
+pub fn session_specs() -> Vec<Value> {
+    // the same switch that turns the session off as a credential (config.rs) hides its models
+    if std::env::var_os("TANGO_NO_GROK_SESSION").is_some() {
+        return Vec::new();
+    }
+    let Some(c) = session_cache_at(now_ms(), std::time::Duration::from_secs(5)) else { return Vec::new() };
+    specs_from_list(c["models"].as_array().map(|a| a.as_slice()).unwrap_or(&[]))
 }
 
 fn models_cache() -> std::path::PathBuf {
     crate::paths::tango_dir().join("cache").join("grok-models.json")
 }
 
-fn session_models_at(now: i64) -> Option<Vec<String>> {
+/// `GET api.x.ai/v1/models` → what tango keeps per model: id, context window and the list
+/// prices. The API's prices are in 1e-7 USD per token (grok-4.7: prompt 20000 = $2 per million);
+/// tango's are USD per million tokens, with a tier for prompts past `long_context_threshold`.
+fn models_from_api(data: &[Value]) -> Vec<Value> {
+    let price = |m: &Value, k: &str| m[k].as_f64().map(|p| p / 10_000.0).filter(|p| *p > 0.0);
+    data.iter()
+        .filter_map(|m| {
+            let id = m["id"].as_str().filter(|s| !s.is_empty())?.to_string();
+            let mut out = json!({"id": id, "context_length": m["context_length"].as_u64().unwrap_or(0)});
+            if let (Some(input), Some(output)) = (price(m, "prompt_text_token_price"), price(m, "completion_text_token_price")) {
+                let mut cost = json!({"input": input, "output": output, "cacheRead": price(m, "cached_prompt_text_token_price").unwrap_or(0.0)});
+                if let (Some(above), Some(li), Some(lo)) = (m["long_context_threshold"].as_u64(), price(m, "prompt_text_token_price_long_context"), price(m, "completion_text_token_price_long_context")) {
+                    cost["tiers"] = json!([{"above": above, "input": li, "output": lo, "cacheRead": price(m, "cached_prompt_text_token_price_long_context").unwrap_or(0.0)}]);
+                }
+                out["cost"] = cost;
+            }
+            Some(out)
+        })
+        .collect()
+}
+
+/// The cached list, fetched when missing or older than an hour. A cache from before the
+/// list was kept per model (ids only) is refreshed once.
+fn session_cache_at(now: i64, timeout: std::time::Duration) -> Option<Value> {
     read_entry()?;
     let path = models_cache();
     let cached: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
     if let Some(c) = &cached {
-        if now - c["at"].as_i64().unwrap_or(0) < 3_600_000 {
-            return c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect());
+        if now - c["at"].as_i64().unwrap_or(0) < 3_600_000 && c["ids"].is_array() && c["models"].is_array() {
+            return Some(c.clone());
         }
     }
     let fetched = access_token().ok().and_then(|key| {
-        let agent = crate::net::agent_for("https://api.x.ai/v1/models", T, T).build();
+        let agent = crate::net::agent_for("https://api.x.ai/v1/models", timeout, timeout).build();
         let res = agent.get("https://api.x.ai/v1/models").set("Authorization", &format!("Bearer {key}")).call().ok()?;
         let v = res.into_json::<Value>().ok()?;
+        let data: Vec<Value> = v["data"].as_array().cloned()?;
+        let models = models_from_api(&data);
         let mut ids: Vec<String> = Vec::new();
-        for m in v["data"].as_array()? {
+        for m in &data {
             ids.extend(m["id"].as_str().map(String::from));
             if let Some(a) = m["aliases"].as_array() {
                 ids.extend(a.iter().filter_map(|x| x.as_str().map(String::from)));
             }
         }
-        Some(ids)
+        Some(json!({"at": now, "ids": ids, "models": models}))
     });
-    match fetched {
-        Some(ids) => {
-            let _ = std::fs::create_dir_all(path.parent().unwrap());
-            let _ = std::fs::write(&path, json!({"at": now, "ids": ids}).to_string());
-            Some(ids)
-        }
-        None => cached.and_then(|c| c["ids"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())),
+    if let Some(fresh) = fetched {
+        let _ = std::fs::create_dir_all(path.parent().unwrap());
+        let _ = std::fs::write(&path, fresh.to_string());
+        return Some(fresh);
     }
+    cached
+}
+
+/// The chat models of a kept list as specs. `apiKey` names `XAI_API_KEY`: with none set,
+/// resolve_api_key uses the login session for provider `xai`. No preset knowledge is needed.
+fn specs_from_list(models: &[Value]) -> Vec<Value> {
+    models
+        .iter()
+        .filter(|m| m["cost"].is_object())
+        .filter_map(|m| {
+            let id = m["id"].as_str()?;
+            if crate::gateways::gateway_model_hidden(id, &json!({})) {
+                return None;
+            }
+            let reasoning = !id.contains("non-reasoning");
+            Some(json!({
+                "id": format!("xai/{id}"),
+                "region": "intl",
+                "provider": "xai",
+                "platform": "Grok login",
+                "model": id,
+                "api": "openai-completions",
+                "baseUrl": "https://api.x.ai/v1",
+                "apiKey": "XAI_API_KEY",
+                "contextWindow": m["context_length"].as_u64().filter(|c| *c > 0).unwrap_or(131_072),
+                "maxTokens": 32768,
+                "reasoning": reasoning,
+                "vision": true,
+                "efforts": if reasoning { json!(["low", "medium", "high", "xhigh"]) } else { json!([]) },
+                "cost": m["cost"].clone(),
+            }))
+        })
+        .collect()
 }
 
 /// Whether the session's model list (when known) offers this spec: `model` or the id's tail.
