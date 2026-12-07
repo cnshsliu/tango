@@ -267,7 +267,10 @@ mod tests {
         );
         let set_cwd = |name: &str, cwd: &str| {
             let p = dir.join(name);
-            let body = std::fs::read_to_string(&p).unwrap().replacen("\"createdAt\"", &format!("\"cwd\":\"{}\",\"createdAt\"", cwd), 1);
+            // JSON-escape the path: Windows cwd has backslashes, which are
+            // invalid inside a JSON string and would make this fixture unparsable
+            let cwd = serde_json::to_string(cwd).unwrap();
+            let body = std::fs::read_to_string(&p).unwrap().replacen("\"createdAt\"", &format!("\"cwd\":{cwd},\"createdAt\""), 1);
             std::fs::write(p, body).unwrap();
         };
         // the newest session ran elsewhere; this directory's newest is the older one
