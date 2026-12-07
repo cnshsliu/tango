@@ -39,7 +39,8 @@ the [README](../README.md).
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
    with their durations.
 4. When tango wants to do something risky (delete files, `git push`, write outside the
-   project), a dialog asks first. Press `y` to allow, `n` to refuse, or `a` to allow
+   project — the temp directories `$TMPDIR` and `/tmp` excepted: a draft written there is
+   never asked for), a dialog asks first. Press `y` to allow, `n` to refuse, or `a` to allow
    everything for the rest of the session.
 5. Leave with `/exit`. Nothing else closes the session. Ctrl+C clears a non-empty
    input first; only when the input is empty does it interrupt the current reply.

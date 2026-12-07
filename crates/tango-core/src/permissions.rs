@@ -1142,6 +1142,39 @@ pub fn decide(
     decide_base(mode, call, cwd, extra_dirs)
 }
 
+/// The scratch directories anyone may write: the system temp dir (`TMPDIR`, `/var/folders/…/T`
+/// on macOS) and `/tmp`. A draft, a probe or a report written there touches no project, so
+/// `ask` mode does not prompt for it (`confirm` still asks for every write).
+pub fn temp_roots() -> Vec<PathBuf> {
+    let mut roots = vec![std::env::temp_dir()];
+    if !roots[0].as_os_str().eq("/tmp") && Path::new("/tmp").exists() {
+        roots.push(PathBuf::from("/tmp"));
+    }
+    roots
+}
+
+/// Is `path` (resolved against `cwd`) inside a temp root? Symlinks are followed on both
+/// sides (`/tmp` → `/private/tmp` on macOS), and the target's existing ancestor is the one
+/// resolved, so a link that leads out of the temp dir — or one in the temp dir that points
+/// into a project — does not count.
+fn in_temp_dir(cwd: &str, path: &str, roots: &[PathBuf]) -> bool {
+    let target = resolve(cwd, path);
+    let real = |p: &Path| -> Option<PathBuf> {
+        let mut cur = p.to_path_buf();
+        loop {
+            match std::fs::canonicalize(&cur) {
+                Ok(r) => return Some(r),
+                Err(_) => match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => cur = parent.to_path_buf(),
+                    _ => return None,
+                },
+            }
+        }
+    };
+    let Some(target) = real(&target) else { return false };
+    roots.iter().filter_map(|r| real(r)).any(|root| target.starts_with(&root))
+}
+
 fn lsp_install_preview(call: &Value) -> String {
     let path = call["input"]["path"].as_str().unwrap_or("");
     // serverFor/installCommand live in lsp.ts (M4); the preview text mirrors its fallback
@@ -1170,6 +1203,9 @@ fn decide_base(mode: &str, call: &Value, cwd: &str, extra_dirs: &[String]) -> De
             return Decision::Allow;
         }
         if extra_dirs.iter().any(|d| inside(d, path)) {
+            return Decision::Allow;
+        }
+        if in_temp_dir(cwd, path, &temp_roots()) {
             return Decision::Allow;
         }
         return Decision::Ask(format!(
@@ -1325,6 +1361,38 @@ mod tests {
             "cat <<EOF\necho done"
         );
     }
+    #[test]
+    fn a_write_into_a_temp_directory_needs_no_ask() {
+        let tmp = std::env::temp_dir().join(format!("tango-perm-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("deep")).unwrap();
+        let roots = vec![std::fs::canonicalize(&tmp).unwrap()];
+        let w = |p: &str| json!({"name":"write","input":{"path":p}});
+        // a new file under an existing directory, a relative path, and .. on the way
+        assert!(in_temp_dir("/w", &format!("{}/deep/new.html", tmp.display()), &roots));
+        assert!(in_temp_dir(&format!("{}/deep", tmp.display()), "out.html", &roots));
+        assert!(in_temp_dir(&format!("{}/deep", tmp.display()), "../x/out.html", &roots));
+        assert!(!in_temp_dir("/w", "src/a.rs", &roots), "the project is not temp");
+        assert!(!in_temp_dir("/w", &format!("../{}", tmp.file_name().unwrap().to_string_lossy()), &roots), "a sibling with the same name is not temp either");
+        assert!(!in_temp_dir("/w", "/etc/x", &roots));
+        assert!(!in_temp_dir("/w", "/", &roots), "a root is not inside its child");
+        // a link in the temp dir that leads into a project is a write into that project
+        #[cfg(unix)]
+        {
+            let outside = tmp.parent().unwrap().join(format!("tango-perm-out-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&outside);
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, tmp.join("deep/away")).unwrap();
+            assert!(!in_temp_dir("/w", &format!("{}/deep/away/x", tmp.display()), &roots));
+            assert!(in_temp_dir("/w", "/tmp/anything.txt", &temp_roots()), "/tmp is a temp root on this machine");
+            let _ = std::fs::remove_dir_all(&outside);
+        }
+        assert_eq!(decide("ask", &w(&format!("{}/deep/new.html", tmp.display())), "/w", &[], &[]), Decision::Allow);
+        assert!(matches!(decide("confirm", &w(&format!("{}/deep/new.html", tmp.display())), "/w", &[], &[]), Decision::Ask(_)), "confirm asks for every write");
+        assert!(matches!(decide("readonly", &w(&format!("{}/deep/new.html", tmp.display())), "/w", &[], &[]), Decision::Deny(_)));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn writes_inside_and_outside() {
         let w = json!({"name":"write","input":{"path":"src/a.ts"}});
