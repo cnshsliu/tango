@@ -159,7 +159,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # the notes ship with the tag: docs/releases/vX.Y.Z.md (zh + en). A tag without that file
+      # the notes ship with the tag: docs/releases/vX.Y.Z.md (English first, then 中文). A tag without that file
       # falls back to the one-line install hint; GitHub's generated commit list is never used.
       # The checkout comes first: it cleans the workspace, which would take the packages with it.
       - uses: actions/checkout@v7
