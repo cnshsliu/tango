@@ -601,6 +601,8 @@ enum Pending {
     Remember,
     Skills,
     Goal,
+    /// /goal <text>: a new goal — once serve confirms it, the work on it starts at once
+    GoalSet,
     Loop,
     Worktree,
     Bg,
@@ -983,6 +985,14 @@ const WAITS_FOR_TURN: &[&str] = &[
 ];
 
 /// Whether this typed command has to wait for the running turn: `rest` is the typed argument.
+/// The prompt a new /goal sends at once (the model sees it; the chat shows `Go: <goal>`):
+/// start now, in autopilot, toward the goal just set — the context says what it is about
+fn goal_kickoff(goal: &str) -> String {
+    format!(
+        "Goal set: {goal}\nStart working toward it now, from where this conversation stands. Work in autopilot: do not stop to ask or wait for confirmation; keep going until the goal is met, then say clearly that it is done. Reply in the language the user writes in."
+    )
+}
+
 fn waits_for_turn(head: &str, rest: &str) -> bool {
     // /orch <sub> … waits exactly as /<sub> … does
     if head == "/orch" {
@@ -6852,8 +6862,13 @@ impl App {
                 }
             }
             "/goal" => {
-                let id = serve.command("goal", vec![("text", Value::String(rest.trim().into()))]);
-                self.pending.push((id, Pending::Goal));
+                let arg = rest.trim();
+                let id = serve.command("goal", vec![("text", Value::String(arg.into()))]);
+                // bare /goal shows it, off/pause/resume/max N adjust it; only a new goal starts work
+                let sub = arg.is_empty()
+                    || matches!(arg, "off" | "pause" | "resume")
+                    || arg.strip_prefix("max ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                self.pending.push((id, if sub { Pending::Goal } else { Pending::GoalSet }));
             }
             "/skills" => {
                 let id = serve.command("skills", vec![]);
@@ -12281,9 +12296,14 @@ impl App {
                                 self.picker = Some(Picker::new(PickerKind::Skills, items));
                             }
                         }
-                        (Pending::Goal, true) => match d["goal"].as_str() {
+                        (k @ (Pending::Goal | Pending::GoalSet), true) => match d["goal"].as_str() {
                             Some(g) if !g.is_empty() => {
                                 self.goal_text = Some(g.to_string());
+                                let g = g.to_string();
+                                if matches!(k, Pending::GoalSet) {
+                                    // the context already holds the goal's why; one prompt sets it going
+                                    self.commit_prompt(serve, &goal_kickoff(&g), Some(tr!("开始：{g}" | "Go: {g}")));
+                                }
                                 let max = d["maxRounds"].as_u64().unwrap_or(20);
                                 if max == 0 {
                                     self.push(
@@ -21670,9 +21690,8 @@ mod tests {
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"goal": "abc", "maxRounds": 20}}), &mut serve);
         let badge = |app: &mut App| app.status_spans(200).iter().any(|s| s.content.contains("goal"));
         assert!(badge(&mut app));
-        type_str(&mut app, &mut serve, "hello");
-        app.key(KeyCode::Enter.into(), &mut serve);
-        assert!(app.busy);
+        // the new goal starts work at once: that turn is the one Ctrl+C interrupts
+        assert!(app.busy, "/goal abc started a turn");
         app.key(crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut serve);
         let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(last["cmd"], "interrupt");
@@ -21680,6 +21699,23 @@ mod tests {
         // the interrupted turn's end, and the status refresh after it, keep it too
         app.frame(json!({"type": "result", "id": app.prompt_id, "ok": false, "error": "aborted"}), &mut serve);
         assert!(badge(&mut app), "still there once the round has stopped");
+    }
+
+    #[test]
+    fn a_goal_set_during_a_turn_starts_work_when_the_turn_ends() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.run_slash("/goal 发布 0.3", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "goal", "setting a goal is a state op: it goes out at once");
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"goal": "发布 0.3", "maxRounds": 20}}), &mut serve);
+        assert_eq!(serve.sent.len(), 1, "the running turn is not overwritten");
+        assert_eq!(app.local_queue[0].label.as_deref(), Some("开始：发布 0.3"));
+        app.busy = false;
+        app.turn_over(&mut serve);
+        let kick: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((kick["cmd"].as_str(), kick["display"].as_str()), (Some("prompt"), Some("开始：发布 0.3")));
     }
 
     #[test]
@@ -21699,8 +21735,25 @@ mod tests {
         let spans = app.status_spans(200);
         let text: String = spans.iter().map(|s| s.content.to_string()).collect();
         assert!(text.contains("goal"), "badge shows: {text}");
+        // a new goal goes to work at once: one prompt, shown as "Go: <goal>"
+        let kick: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(kick["cmd"], "prompt");
+        assert!(kick["text"].as_str().unwrap().contains("完成示例"), "{kick}");
+        assert!(kick["text"].as_str().unwrap().contains("autopilot"), "{kick}");
+        assert_eq!(kick["display"], "开始：完成示例");
+        assert!(app.busy);
+        app.frame(json!({"type": "result", "id": kick["id"], "ok": true, "data": {}}), &mut serve);
+        // bare /goal, max N, pause and resume adjust it: none of them starts a turn
+        for sub in ["", "max 3", "pause", "resume"] {
+            app.run_slash(&format!("/goal {sub}").trim_end().to_string(), &mut serve);
+            let q: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            app.frame(json!({"type": "result", "id": q["id"], "ok": true, "data": {"goal": "完成示例", "maxRounds": 3}}), &mut serve);
+            let after: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!(after["cmd"], "goal", "/goal {sub} sends no prompt");
+            assert!(!app.busy, "/goal {sub} starts no turn");
+        }
         app.run_slash("/goal off", &mut serve);
-        let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        let sent2: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent2["text"], "off");
         app.frame(
             json!({"type": "result", "id": sent2["id"], "ok": true, "data": {"goal": null}}),

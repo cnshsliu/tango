@@ -321,7 +321,9 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
-- `/goal <text>` — keep working toward a goal (autopilot): after each turn tango asks (tool-free)
+- `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI
+  sends one prompt ("start now, don't stop to ask" — the chat shows `Go: <text>`), queued behind a running turn.
+  After each turn tango asks (tool-free)
   whether the goal is done; only an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
   like "NO，尚未完成" continues), anything else enqueues an auto-continuation that carries a
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
