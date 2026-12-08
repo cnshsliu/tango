@@ -617,7 +617,7 @@ encodings; or change session files that already exist.
   step instead of waiting for the turn to end (with no turn running it goes out at once), and the
   title row collapses the list to one line; `✎` (Edit) takes that prompt out of the queue and back
   into the input box, text and image chips, to be changed and sent (a half-written draft goes to
-  the Alt+S stash first; with both the box and the stash full the edit waits and says so), and `✕`
+  the Ctrl+S stash first; with both the box and the stash full the edit waits and says so), and `✕`
   (Cancel) drops it from the queue, sending nothing (ASCII mode: `e` and `x`). `/queue` opens a
   clickable dialog (per-item [改]/[并入当前]/[删], footer [全部并入]/[清空]);
   it also works from the keyboard: ↑↓/`j` `k` or `1`–`9` select a row, Enter/`m` merges it, `e` edits it, `d`/Delete
@@ -1001,7 +1001,7 @@ Unchanged saves submit nothing. Leaving Neovim returns to the prompt (or to the 
 picker when submitted text changed), not to the internal viewer. In the input, Ctrl+E opens the
 current unsubmitted draft in external Neovim; bare `/nvim` starts with an empty draft. Saving and
 quitting returns the edited text to the input without submitting it or opening the diff-resolution
-picker; Enter or Ctrl+S sends it explicitly. If Neovim is unavailable, the draft stays in place.
+picker; Enter or Alt+S sends it explicitly. If Neovim is unavailable, the draft stays in place.
 Bracketed paste never submits by itself: multi-line and long pasted text is
 shown as `[Pasted text #N +M lines]` followed by a fresh input line. Resting the cursor on the chip
 (or hovering it) opens a preview box above the input with the first/last lines and `… (N more lines)`;
@@ -1012,7 +1012,7 @@ kept for submission. Further typing stays visible, and the input scrolls to keep
 Pasting an **image** works like the CLI agents: terminals drop a clipboard image to a temp file and
 paste its path (e.g. `/var/folders/…/orca-paste-….png`); tango recognizes a single-line paste naming an
 existing `.png/.jpg/.jpeg/.gif/.webp` file and turns it into a compact `[图片 #N]` chip instead of the
-long path. The chip is atomic (Backspace/Delete removes it whole), survives Alt+S draft stashing, and
+long path. The chip is atomic (Backspace/Delete removes it whole), survives Ctrl+S draft stashing, and
 is **mouse-clickable** — double-clicking it, in the input box or in the chat transcript, opens the image in the system viewer (macOS `open` / Linux `xdg-open`). On submit the image rides the next prompt as a
 base64 upload (`images` field → `ImageBlock` → vendor `image_url`/`image` content), with the chip text
 `[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-supplemented
@@ -1096,7 +1096,7 @@ and the like opens it again. Shift+Tab steps through the modes
 routing. `/history` — or the 🕘 at the left end of the status bar (`H` in ASCII mode) — lists this
 conversation's prompts, one per line, in the popup where slash completion appears: oldest at the
 top, the newest selected. ↑↓ (wheel, click) picks one, Enter scrolls the chat to that prompt and
-closes the list, Esc closes without moving. Ctrl+R searches original prompt history, and Alt+S stashes/restores the complete draft
+closes the list, Esc closes without moving. Ctrl+R searches original prompt history, and Ctrl+S stashes/restores the complete draft
 (including collapsed paste metadata) without submitting it. File references accept inclusive line
 ranges: `@path#20-45`, `@path#L20-L45`, or `@path#20`. A bare `@` lists the working directory at once (no
 letter of a name needed first) and narrows as you type; a `@` token ending in `/` lists that directory. A `@` token without `/` also lists repo files whose name (or path)
@@ -1132,12 +1132,14 @@ Vim-style key handling, not an embedded Neovim process. Entry prints a short key
 status bar continuously shows `VIM INSERT`, `VIM NORMAL`, or `VIM COMMAND`. Vim starts in INSERT;
 Esc enters NORMAL, where `h`/`l`, `0`/`$`, `x`, `i`/`a`/`I`/`A` edit and `j`/`k` move the input
 cursor between logical lines (arrow keys still scroll chat). `/` and `@` return to INSERT. In Vim INSERT, Enter adds a newline instead of submitting; NORMAL Enter does
-nothing. Ctrl+S submits the complete draft in either mode (and in non-Vim mode); NORMAL `:wq` and
+nothing. Alt+S submits the complete draft in either mode (and in non-Vim mode); NORMAL `:wq` and
 `:wqa` also submit. Entering `:` expands the input by one row: the draft stays visible above and
 the command has its own bottom line. Esc cancels that line without clearing the draft. The optional `keys`
 object remaps `expandTools`, `editLast` (Alt+E: interrupt and edit the last prompt), `newline`, `interrupt`, `clearInput`,
 `scrollUp`, `scrollDown`, `pageUp`, `pageDown`, `promptPrev`, `promptNext`, `foldTurn` (Alt+F: the newest turn to its
-`Worked for` line) and `foldRun` (Alt+G: the newest run of tool calls), using values such as `ctrl+u` or `alt+enter`.
+`Worked for` line) and `foldRun` (Alt+G: the newest run of tool calls), `stash` (Ctrl+S: park the draft in the stash, press
+again to bring it back) and `send` (Alt+S: send the box as it is, Vim mode included; while a turn runs
+it queues — as Ctrl+S did before the two keys swapped places), using values such as `ctrl+u` or `alt+enter`.
 Unknown actions, keys, and editor values fall back to defaults. Ctrl+C always remains a safe
 interrupt/clear binding even when `interrupt` is remapped, and Shift+Enter always inserts a
 newline. Shift+Enter needs the Kitty keyboard protocol: at startup the TUI asks the terminal

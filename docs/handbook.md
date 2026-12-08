@@ -56,7 +56,7 @@ git diff | tango "review this patch"
 
 | You want to | Do this |
 | --- | --- |
-| Send | Enter (Ctrl+S always sends, also in Vim mode) |
+| Send | Enter (Alt+S always sends, also in Vim mode; while a turn runs Alt+S queues it) |
 | Add a newline | Alt+Enter while idle; Shift+Enter in terminals with the Kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2 with CSI u); or switch Enter's meaning with `/multiline` |
 | Include a file | `@src/app.ts`, or a line range: `@src/app.ts#20-45`. A bare `@` lists the working directory at once (no letter of a name needed first), and narrows as you type; typing a bare name (`@handler`) also lists matching files from anywhere in the git repo, fuzzily (`@srvts` finds `src/serve.ts`); git-ignored files are left out |
 | Ask about a file by its path | Paste or drag the full path (`/Users/me/notes.md`, `~/x.md`, quoted or with `\ ` escapes), alone or followed by your question. It goes to the model as `文件：<path>` plus your text; a bare path asks the model to read and understand the file. It is never taken for a slash command; a path that doesn't exist says so |
@@ -74,7 +74,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Commit / push without typing | When a turn ends, the same line also grows `commit` / `push` labels when the repo has uncommitted changes or unpushed commits. Click `commit` and the model summarizes the work, writes the message and commits — one turn, nothing to type, the draft in the input box stays; click `push` and it pushes at once. If a `/commit` turn ends with the working tree unchanged, there was nothing of this work to commit (the remaining changes belong to other sessions) — the `commit` label then hides until the tree changes again, instead of offering a commit that would only say "nothing to commit" |
 | Search earlier prompts | Ctrl+R |
 | Jump to an earlier prompt in the chat | `/history`, or click the 🕘 at the left end of the status bar (`H` in ASCII mode). This conversation's prompts are listed where slash completion appears, oldest at the top and the newest selected; ↑↓ picks one, Enter (or a click on the row) scrolls the chat to that prompt, Esc closes without moving. Ctrl+R instead puts an old prompt back into the input |
-| Park a half-written draft | Alt+S (press again to restore) |
+| Park a half-written draft | Ctrl+S (press again to restore) |
 | Edit a draft in Neovim | Ctrl+E, or `/nvim` |
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
 | See what a still-running tool is doing | Its `⚙` line shows the command as soon as the model has finished writing it (a long `bash` no longer reads as `bash …` for minutes); double-click the line to open the whole command while it runs. The elapsed time is on the idle rule |
@@ -133,7 +133,7 @@ are sent in order when the turn ends. They show in a **Queued** panel right abov
 one line each with a `↳ Steer` button: click Steer and that prompt joins the running turn at its
 next step instead of waiting for the turn to end (when nothing runs, it is sent at once). `✎` beside it takes that prompt out of the queue and
 back into the input box — text and image chips — to change and send it; what you were typing goes
-to the Alt+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
+to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
 the prompt from the queue and sends nothing. Click the
 panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button merges
 one into the running turn. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
@@ -715,7 +715,7 @@ when it ends. `/help` prints a short list inside the TUI.
 
 | Command | What it does |
 | --- | --- |
-| `/multiline` | Toggle whether Enter sends or adds a newline (Ctrl+S always sends) |
+| `/multiline` | Toggle whether Enter sends or adds a newline (Alt+S always sends) |
 | `/vim [on\|off]` | Vim-style editing in the input box |
 | `/nvim` | Write a draft in external Neovim. Ctrl+E opens the current draft |
 | `/editor` | Edit the draft in `$VISUAL` / `$EDITOR` |

@@ -16,6 +16,10 @@ pub enum Action {
     PromptNext,
     FoldTurn,
     FoldRun,
+    /// park the draft in the stash (press again to bring it back): Ctrl+S
+    Stash,
+    /// send the box as it is, in Vim mode too; while a turn runs it queues: Alt+S
+    Send,
 }
 
 impl Action {
@@ -34,6 +38,8 @@ impl Action {
             Action::PromptNext => "promptNext",
             Action::FoldTurn => "foldTurn",
             Action::FoldRun => "foldRun",
+            Action::Stash => "stash",
+            Action::Send => "send",
         }
     }
 }
@@ -108,7 +114,7 @@ impl Binding {
 }
 
 pub struct Keymap {
-    bindings: [(Action, Binding); 13],
+    bindings: [(Action, Binding); 15],
 }
 
 impl Keymap {
@@ -166,6 +172,8 @@ impl Keymap {
                 ),
                 (Action::FoldTurn, alt('f')),
                 (Action::FoldRun, alt('g')),
+                (Action::Stash, ctrl('s')),
+                (Action::Send, alt('s')),
             ],
         };
         let names = [
@@ -182,6 +190,8 @@ impl Keymap {
             "promptNext",
             "foldTurn",
             "foldRun",
+            "stash",
+            "send",
         ];
         if let Some(object) = config.and_then(Value::as_object) {
             for (slot, name) in keys.bindings.iter_mut().zip(names) {
@@ -227,6 +237,19 @@ mod tests {
         let rebound = Keymap::from_json(Some(&json!({ "newline": "ctrl+j" })));
         assert!(rebound.matches(Action::Newline, shift_enter));
         assert!(!rebound.matches(Action::Newline, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    }
+
+    #[test]
+    fn ctrl_s_stashes_and_alt_s_sends_unless_rebound() {
+        let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let alt_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+        let keys = Keymap::from_json(None);
+        assert!(keys.matches(Action::Stash, ctrl_s) && !keys.matches(Action::Stash, alt_s));
+        assert!(keys.matches(Action::Send, alt_s) && !keys.matches(Action::Send, ctrl_s));
+        // the old arrangement is one config line away
+        let old = Keymap::from_json(Some(&json!({ "send": "ctrl+s", "stash": "alt+s" })));
+        assert!(old.matches(Action::Send, ctrl_s) && old.matches(Action::Stash, alt_s));
+        assert!(!old.matches(Action::Send, alt_s) && !old.matches(Action::Stash, ctrl_s));
     }
 
     #[test]

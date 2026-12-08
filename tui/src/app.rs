@@ -1419,8 +1419,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/multiline",
-        "Enter 换行/发送切换（ctrl+s 始终发送）",
-        "Enter inserts a newline / sends — toggle (ctrl+s always sends)",
+        "Enter 换行/发送切换（alt+s 始终发送）",
+        "Enter inserts a newline / sends — toggle (alt+s always sends)",
     ),
     ("/new", "开新会话", "Start a new session"),
     (
@@ -1558,8 +1558,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/redo", "前进一个回合（撤销 /undo）", "Step forward one turn (undoes /undo)"),
     (
         "/vim",
-        "切换 Vim 编辑 · ctrl+s 发送 · :wq/:wqa 发送",
-        "Toggle Vim editing · ctrl+s sends · :wq/:wqa send",
+        "切换 Vim 编辑 · alt+s 发送 · :wq/:wqa 发送",
+        "Toggle Vim editing · alt+s sends · :wq/:wqa send",
     ),
     (
         "/worktree [new|rm|merge <name>]",
@@ -4393,7 +4393,7 @@ impl App {
                 cursor: self.cursor,
                 pastes: std::mem::take(&mut self.pastes),
             });
-            self.push(t("草稿已暂存 · alt+s 恢复", "Draft stashed · alt+s brings it back"), Tone::Muted);
+            self.push(t("草稿已暂存 · ctrl+s 恢复", "Draft stashed · ctrl+s brings it back"), Tone::Muted);
         }
         self.local_queue.remove(idx);
         self.clear_input();
@@ -6013,7 +6013,7 @@ impl App {
         self.popup = None;
         if enabled {
             self.push(
-                t("Vim 已开启 · INSERT 输入 · Esc 转 NORMAL · Ctrl+S 发送 · Enter 换行", "Vim is on · INSERT to type · Esc for NORMAL · Ctrl+S sends · Enter for a newline"),
+                t("Vim 已开启 · INSERT 输入 · Esc 转 NORMAL · Alt+S 发送 · Enter 换行", "Vim is on · INSERT to type · Esc for NORMAL · Alt+S sends · Enter for a newline"),
                 Tone::Success,
             );
         } else if was_vim {
@@ -6173,7 +6173,7 @@ impl App {
             });
             self.cursor = 0;
             self.popup = None;
-            self.push(t("草稿已暂存 · alt+s 恢复", "Draft stashed · alt+s brings it back"), Tone::Muted);
+            self.push(t("草稿已暂存 · ctrl+s 恢复", "Draft stashed · ctrl+s brings it back"), Tone::Muted);
         } else if let Some(draft) = self.stashed_draft.take() {
             self.input = draft.input;
             self.cursor = draft.cursor;
@@ -6283,7 +6283,7 @@ impl App {
                     Tone::Muted,
                 );
                 self.push(
-                    t("  tab / ↑↓      补全 · ctrl+o 工具 · ctrl+s 发送 · esc 中断/清空/模式", "  tab / ↑↓      complete · ctrl+o tools · ctrl+s send · esc interrupt/clear/mode"),
+                    t("  tab / ↑↓      补全 · ctrl+o 工具 · alt+s 发送 · esc 中断/清空/模式", "  tab / ↑↓      complete · ctrl+o tools · alt+s send · esc interrupt/clear/mode"),
                     Tone::Muted,
                 );
             }
@@ -7427,7 +7427,7 @@ impl App {
                 self.multiline_enter = !self.multiline_enter;
                 self.push(
                     tr!(
-                        "Enter {} · ctrl+s 始终发送" | "Enter {} · ctrl+s always sends",
+                        "Enter {} · alt+s 始终发送" | "Enter {} · alt+s always sends",
                         if self.multiline_enter {
                             t("换行（多行模式）", "inserts a newline (multiline mode)")
                         } else {
@@ -9131,7 +9131,7 @@ impl App {
                     "wq" | "wqa" => true,
                     _ => {
                         self.push(
-                            tr!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 ctrl+s" | "Unsupported Vim command :{command} · use :wq, :wqa or ctrl+s"),
+                            tr!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 alt+s" | "Unsupported Vim command :{command} · use :wq, :wqa or alt+s"),
                             Tone::Error,
                         );
                         false
@@ -9472,15 +9472,13 @@ impl App {
             self.open_prompt_history();
             return;
         }
-        if k.modifiers.contains(KeyModifiers::ALT)
-            && k.code == KeyCode::Char('s')
-            && self.picker.is_none()
-            && self.popup.is_none()
-        {
+        // Ctrl+S parks the draft in the stash, Alt+S sends it (or queues it while a turn runs);
+        // both are `keys` actions (stash, send), so either can be moved
+        if self.keys.matches(Action::Stash, k) && self.picker.is_none() && self.popup.is_none() {
             self.toggle_draft_stash();
             return;
         }
-        if ctrl && k.code == KeyCode::Char('s') && self.picker.is_none() && self.popup.is_none() {
+        if self.keys.matches(Action::Send, k) && self.picker.is_none() && self.popup.is_none() {
             if self.busy && !self.input.is_empty() {
                 let (text, images) = self.take_submission();
                 let draft = self.take_history_draft();
@@ -11891,7 +11889,7 @@ impl App {
                                 self.input = text.chars().collect();
                                 self.cursor = self.input.len();
                                 self.push(
-                                    t("模板已填入（未发送）· 检查后 ctrl+s 发送", "Template filled in (not sent) · check it, then ctrl+s to send"),
+                                    t("模板已填入（未发送）· 检查后 alt+s 发送", "Template filled in (not sent) · check it, then alt+s to send"),
                                     Tone::Success,
                                 );
                             }
@@ -16596,7 +16594,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_s_submits_the_complete_draft_in_both_vim_modes() {
+    fn alt_s_submits_the_complete_draft_in_both_vim_modes() {
         for edit_mode in [EditMode::Insert, EditMode::Normal] {
             let mut app = App::new();
             let mut serve = Serve::mock();
@@ -16605,7 +16603,7 @@ mod tests {
             app.input = "one\ntwo".chars().collect();
             app.cursor = app.input.len();
             app.key(
-                crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
                 &mut serve,
             );
             assert_eq!(serve.sent.len(), 1);
@@ -16613,6 +16611,36 @@ mod tests {
             assert_eq!(sent["cmd"], "prompt");
             assert_eq!(sent["text"], "one\ntwo");
         }
+    }
+
+    /// Ctrl+S parks the draft (it does not send, even with a turn running); Alt+S sends,
+    /// and while a turn runs it queues, as Ctrl+S used to.
+    #[test]
+    fn ctrl_s_stashes_and_alt_s_sends_or_queues() {
+        let ctrl_s = || crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        let alt_s = || crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT);
+        // idle: Ctrl+S stashes, nothing goes out; Alt+S on the empty box does nothing
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.input = "half-written".chars().collect();
+        app.key(ctrl_s(), &mut serve);
+        assert!(app.input.is_empty());
+        assert!(app.stashed_draft.is_some());
+        assert!(serve.sent.is_empty(), "Ctrl+S no longer sends");
+        app.key(alt_s(), &mut serve);
+        assert!(serve.sent.is_empty(), "an empty box has nothing to send");
+        // busy with a draft: Ctrl+S still only stashes; Alt+S queues the box
+        app.busy = true;
+        app.input = "next question".chars().collect();
+        app.key(ctrl_s(), &mut serve);
+        assert!(app.local_queue.is_empty(), "Ctrl+S no longer queues");
+        assert!(app.input.is_empty(), "it stashes, busy or not");
+        app.key(ctrl_s(), &mut serve); // the stash comes back
+        assert_eq!(app.input.iter().collect::<String>(), "next question");
+        app.key(alt_s(), &mut serve);
+        assert_eq!(app.local_queue.len(), 1, "Alt+S queues while a turn runs");
+        assert_eq!(app.local_queue[0].text, "next question");
+        assert!(app.input.is_empty());
     }
 
     #[test]
@@ -16680,7 +16708,7 @@ mod tests {
         assert!(app.vim);
         assert_eq!(app.edit_mode, EditMode::Insert);
         assert!(app.lines.last().unwrap().text.contains("Vim 已开启"));
-        assert!(app.lines.last().unwrap().text.contains("Ctrl+S 发送"));
+        assert!(app.lines.last().unwrap().text.contains("Alt+S 发送"));
         app.edit_mode = EditMode::Normal;
         app.run_slash("/vim", &mut serve);
         assert!(!app.vim);
@@ -16845,7 +16873,7 @@ mod tests {
         let original_rendered = app.rendered_input().text;
 
         app.key(
-            crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
             &mut serve,
         );
         assert!(app.input.is_empty());
@@ -16853,7 +16881,7 @@ mod tests {
         assert!(app.stashed_draft.is_some());
 
         app.key(
-            crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT),
+            crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
             &mut serve,
         );
         assert_eq!(app.input, original);
