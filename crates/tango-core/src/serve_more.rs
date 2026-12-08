@@ -286,6 +286,12 @@ impl Serve {
         let Some(text) = text.filter(|_| !paused) else {
             return;
         };
+        // an interrupted turn does not auto-continue: the user stopped this round on purpose.
+        // The flag stays set until the worker finishes the job; checking it here skips the
+        // done-check request (ask() would return "aborted" at once anyway)
+        if self.abort.load(Ordering::SeqCst) {
+            return;
+        }
         if max > 0 && rounds >= max {
             self.goal.lock().unwrap().paused = true;
             self.persist_goal();

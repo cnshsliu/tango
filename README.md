@@ -325,9 +325,9 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   whether the goal is done; only an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
   like "NO，尚未完成" continues), anything else enqueues an auto-continuation that carries a
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
-  the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on), interrupt stops it,
+  the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
-  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt clears the goal, and that sticks too), and an external writer can set it while
+  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels

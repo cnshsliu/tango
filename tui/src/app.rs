@@ -9157,7 +9157,6 @@ impl App {
             // and even while a viewer (e.g. an in-flight /btw answer) has the keys
             if self.busy && self.keys.matches(Action::Interrupt, k) {
                 serve.notify(json!({ "cmd": "interrupt" }));
-                self.goal_text = None; // serve clears the goal; mirror it immediately
                 self.note_queue_kept();
                 self.note_interrupt_requested();
                 return;
@@ -9598,7 +9597,6 @@ impl App {
             || (self.keys.matches(Action::Interrupt, k) && self.input.is_empty());
         if self.busy && interrupt_key {
             serve.notify(json!({ "cmd": "interrupt" }));
-            self.goal_text = None;
             self.note_queue_kept();
             self.note_interrupt_requested();
             return;
@@ -11235,7 +11233,7 @@ impl App {
                             Tone::Muted,
                         ),
                         (Pending::Status, true) => {
-                            // badges follow the serve truth (goal cleared by interrupt etc.)
+                            // badges follow the serve truth (goal cleared by /goal off, done, set externally …)
                             self.goal_text = d["goal"].as_str().map(|g| g.to_string());
                             self.plan_mode = d["plan"].as_bool().unwrap_or(self.plan_mode);
                             if let Some(m) = d["mode"].as_str() {
@@ -21638,6 +21636,28 @@ mod tests {
             ]}}), &mut serve);
         assert!(app.picker.as_ref().unwrap().kind == PickerKind::Skills);
         assert!(app.picker.as_ref().unwrap().items.len() == 2);
+    }
+
+    /// /goal abc, then a prompt, then Ctrl+C mid-turn: the round stops, the ●goal badge stays
+    #[test]
+    fn ctrl_c_during_a_turn_keeps_the_goal_badge() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/goal abc", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"goal": "abc", "maxRounds": 20}}), &mut serve);
+        let badge = |app: &mut App| app.status_spans(200).iter().any(|s| s.content.contains("goal"));
+        assert!(badge(&mut app));
+        type_str(&mut app, &mut serve, "hello");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.busy);
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut serve);
+        let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(last["cmd"], "interrupt");
+        assert!(app.goal_text.is_some() && badge(&mut app), "the goal outlives the interrupt");
+        // the interrupted turn's end, and the status refresh after it, keep it too
+        app.frame(json!({"type": "result", "id": app.prompt_id, "ok": false, "error": "aborted"}), &mut serve);
+        assert!(badge(&mut app), "still there once the round has stopped");
     }
 
     #[test]

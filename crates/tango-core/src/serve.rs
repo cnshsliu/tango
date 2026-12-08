@@ -2482,7 +2482,8 @@ impl Serve {
             f.queued.clear();
             f.gen += 1;
         }
-        self.goal.lock().unwrap().text = None;
+        // the goal stays: an interrupt stops this round (and its auto-continuation), not the
+        // goal — /goal off is how a goal ends
         self.stop_loop();
         self.abort.store(true, Ordering::SeqCst);
     }

@@ -1,6 +1,6 @@
 //! End to end: a goal set in one serve is there in the next one that resumes the session —
 //! the text, the round cap and the paused state (/restart and quit-then-resume both reopen the
-//! session in a new serve). An interrupt clears the goal on purpose, and that sticks too.
+//! session in a new serve). An interrupt stops the round but keeps the goal; /goal off ends it.
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -91,6 +91,7 @@ fn fake_model() -> String {
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { break };
+            std::thread::spawn(move || {
             let mut req = Vec::new();
             let mut buf = [0u8; 65536];
             while let Ok(k) = s.read(&mut buf) {
@@ -108,9 +109,14 @@ fn fake_model() -> String {
                     break;
                 }
             }
+            // a prompt that says "slow" waits, so a test can interrupt it mid-turn
+            if String::from_utf8_lossy(&req).contains("slow") {
+                std::thread::sleep(Duration::from_secs(3));
+            }
             let chunk = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]});
             let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            });
         }
     });
     format!("http://{addr}/v1")
@@ -158,12 +164,30 @@ fn a_goal_is_still_there_after_a_restart_or_a_quit_and_resume() {
     let g = s.goal();
     assert_eq!((g["goal"].as_str(), g["paused"].as_bool()), (Some("ship the release"), Some(false)), "{g}");
 
-    // an interrupt stops the goal (README: "interrupt stops it"); a resume does not bring it back
+    // an interrupt (Ctrl+C / Esc) mid-turn stops the round, not the goal: it is still set, no
+    // auto-continuation starts, and a resume keeps it — /goal off is how a goal ends
+    s.next += 1;
+    let turn = s.next;
+    writeln!(s.stdin, "{}", json!({"id": turn, "cmd": "prompt", "text": "slow hello"})).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
     writeln!(s.stdin, "{}", json!({"cmd": "interrupt"})).unwrap();
-    assert!(s.goal()["goal"].is_null());
+    s.wait(|v| v["type"] == "result" && v["id"] == json!(turn), "the interrupted turn's end");
+    assert_eq!(s.goal()["goal"], "ship the release", "the goal outlives an interrupt");
+    // give a wrongly started auto-continuation time to show itself
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_secs(2) {
+        if let Ok(v) = s.rx.recv_timeout(Duration::from_millis(100)) {
+            let text = v["text"].as_str().unwrap_or("");
+            assert!(!text.contains("auto-continue"), "an interrupted round must not continue: {v}");
+        }
+    }
     s.shutdown();
     let mut s = start(&h, Some(&sid));
-    assert!(s.goal()["goal"].is_null(), "cleared before, cleared after");
+    assert_eq!(s.goal()["goal"], "ship the release", "and a resume after it");
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
+    s.shutdown();
+    let mut s = start(&h, Some(&sid));
+    assert!(s.goal()["goal"].is_null(), "/goal off ends it, across a resume too");
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }
