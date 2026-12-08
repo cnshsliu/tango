@@ -626,7 +626,10 @@ encodings; or change session files that already exist.
   removes it, `a` merges all, `c` clears, Esc/`q` closes. The dialog closes by itself once the
   queue is empty (merge all, clear, or the last item merged, removed or sent). `/todo` (your notes, pending ❓ choices and
   suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
-  **goes and does it** (the note's text is sent as the next prompt; the note stays on the list,
+  **goes and does it** (the note's text is sent as the next prompt, with a line asking the model to
+  end with `?done` once the work is finished — that line goes to the model only; the chat, the Queued
+  panel and the history after `/restart` or `/resume` show the note as written; during a turn it
+  queues like any prompt; the note stays on the list,
   marked ⚙, until the model's reply carries `?done` — completion is judged by the actual work, not
   by the Enter that sent it. A completed note (by `?done` or by `x`/[完成]) leaves the list and the
   saved file entirely; finished items are not archived struck-through. A `?todos` block from the model (one item per line) is rendered as a

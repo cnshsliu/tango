@@ -4145,11 +4145,13 @@ impl App {
                 // actually finished, not the Enter that sent it
                 if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone()) {
                     self.working_todo = Some(text.clone());
+                    // the ?done instruction rides to the model only: the chat, the queue and
+                    // the history redraw after /restart or /resume show the note as written
                     let prompt = tr!(
                         "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾单独一行输出 ?done，未完成不要输出。）" |
                         "{text}\n\n(To-do task: actually complete it; when it is done, end your reply with a line `?done` — do not emit it if it is not done.)"
                     );
-                    self.submit_text(serve, prompt, vec![]);
+                    self.commit_prompt(serve, &prompt, Some(text));
                 }
             }
             TodoAction::Drop(i) => {
@@ -22809,6 +22811,12 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert!(sent["text"].as_str().unwrap().starts_with("修复登录 bug"));
+        // the ?done instruction goes to the model only; the chat (and the history redraw,
+        // through `display`) shows the note as written
+        assert!(sent["text"].as_str().unwrap().contains("?done"), "the model is told how to finish");
+        assert_eq!(sent["display"], "修复登录 bug");
+        let row = app.lines.iter().rev().find(|l| l.tone == Tone::User).unwrap();
+        assert!(row.text.contains("修复登录 bug") && !row.text.contains("?done") && !row.text.contains("待办任务"), "{:?}", row.text);
         assert_eq!(app.todos.len(), 1, "the note stays while it is worked");
         assert_eq!(app.working_todo.as_deref(), Some("修复登录 bug"));
         // the model judges it finished (?done) → it leaves the list
@@ -25384,6 +25392,26 @@ mod tests {
         // a new prompt does not retire notes (only heuristic questions retire)
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         assert!(app.todos.iter().any(|t| matches!(t.kind, TodoKind::Note { .. })));
+    }
+
+    #[test]
+    fn a_todo_worked_during_a_turn_queues_under_its_own_words() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修复登录 bug", &mut serve);
+        app.busy = true;
+        let n = serve.sent.len();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert_eq!(serve.sent.len(), n, "a running turn is not overwritten");
+        let q = &app.local_queue[0];
+        assert_eq!(q.label.as_deref(), Some("修复登录 bug"), "the queue shows the note");
+        assert!(q.text.contains("?done"));
+        // the turn ends: the queued to-do goes out with the instruction, shown as the note
+        app.busy = false;
+        app.turn_over(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert!(sent["text"].as_str().unwrap().contains("?done"));
+        assert_eq!(sent["display"], "修复登录 bug");
     }
 
     #[test]
