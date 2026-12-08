@@ -14,6 +14,7 @@ struct Serve {
     rx: mpsc::Receiver<Value>,
     next: u64,
     session: String,
+    hello: Value,
 }
 
 fn start(home: &Path, resume: Option<&str>) -> Serve {
@@ -44,9 +45,10 @@ fn start(home: &Path, resume: Option<&str>) -> Serve {
             }
         }
     });
-    let mut s = Serve { child, stdin, rx, next: 0, session: String::new() };
+    let mut s = Serve { child, stdin, rx, next: 0, session: String::new(), hello: Value::Null };
     let hello = s.wait(|v| v["type"] == "hello", "hello");
     s.session = hello["sessionId"].as_str().unwrap().to_string();
+    s.hello = hello;
     s
 }
 
@@ -184,10 +186,13 @@ fn a_goal_is_still_there_after_a_restart_or_a_quit_and_resume() {
     s.shutdown();
     let mut s = start(&h, Some(&sid));
     assert_eq!(s.goal()["goal"], "ship the release", "and a resume after it");
+    // the hello frame names it, so the client shows the ●goal badge from the first frame
+    assert_eq!(s.hello["goal"], "ship the release", "hello carries the goal");
     s.cmd(json!({"cmd": "goal", "op": "off"}));
     s.shutdown();
     let mut s = start(&h, Some(&sid));
     assert!(s.goal()["goal"].is_null(), "/goal off ends it, across a resume too");
+    assert!(s.hello.get("goal").is_none(), "no goal, no field: {}", s.hello["goal"]);
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }

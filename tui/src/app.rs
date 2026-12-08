@@ -10549,6 +10549,8 @@ impl App {
                 self.serve_branch = v["branch"].as_str().unwrap_or("").to_string();
                 self.session_name = v["sessionName"].as_str().unwrap_or("").to_string();
                 self.session_alias = v["sessionAlias"].as_str().unwrap_or("").to_string();
+                // the session's goal as serve has it (a resumed session keeps its badge)
+                self.goal_text = v["goal"].as_str().filter(|g| !g.is_empty()).map(String::from);
                 self.user_bubble = v["bubble"].as_bool().unwrap_or(true);
                 self.bubble_fill = v["bubbleFill"].as_bool().unwrap_or(false);
                 self.animations = v["animations"].as_bool().unwrap_or(true);
@@ -21636,6 +21638,26 @@ mod tests {
             ]}}), &mut serve);
         assert!(app.picker.as_ref().unwrap().kind == PickerKind::Skills);
         assert!(app.picker.as_ref().unwrap().items.len() == 2);
+    }
+
+    /// `tango -c` / /resume / /restart: serve's hello names the session's goal, and the badge
+    /// shows from it — and a hello without one (a new session) takes the old badge away
+    #[test]
+    fn a_resumed_sessions_goal_shows_its_badge_from_the_hello() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let hello = |goal: Option<&str>| {
+            let mut h = json!({"type": "hello", "sessionId": "12345678-aaaa", "model": "mock/mock", "tools": []});
+            if let Some(g) = goal {
+                h["goal"] = json!(g);
+            }
+            h
+        };
+        app.frame(hello(Some("abc")), &mut serve);
+        assert_eq!(app.goal_text.as_deref(), Some("abc"));
+        assert!(app.status_spans(200).iter().any(|s| s.content.contains("●goal")));
+        app.frame(hello(None), &mut serve);
+        assert!(app.goal_text.is_none(), "another session without a goal: no badge");
     }
 
     /// /goal abc, then a prompt, then Ctrl+C mid-turn: the round stops, the ●goal badge stays

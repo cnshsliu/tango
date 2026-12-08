@@ -1608,6 +1608,10 @@ impl Serve {
         if let Some(a) = meta["alias"].as_str().filter(|a| !a.is_empty()) {
             o.insert("sessionAlias".into(), json!(a));
         }
+        // a goal carried over from before a restart/resume: the client shows its badge at once
+        if let Some(g) = self.goal.lock().unwrap().text.clone() {
+            o.insert("goal".into(), json!(g));
+        }
         o.insert(
             "tools".into(),
             Value::Array(

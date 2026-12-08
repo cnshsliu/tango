@@ -327,7 +327,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
-  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it), and an external writer can set it while
+  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
@@ -831,7 +831,7 @@ instead. A client switches sessions by respawning the child with
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
-sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; `snapshotAsk`, the config switch — the TUI asks once per launch whether to prune them unless it is false) → `stream`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — `goal`, the session's active goal, present only when one is set (a resumed session's ●goal badge shows from it), and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; `snapshotAsk`, the config switch — the TUI asks once per launch whether to prune them unless it is false) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
 window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
