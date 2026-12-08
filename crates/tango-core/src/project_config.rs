@@ -316,11 +316,14 @@ mod tests {
         let layer = json!({"permissions":{"allow":["a","b"]},"extraDirs":["rel"],"hooks":{"Stop":[{"command":"b"}],"PreToolUse":[{"command":"c"}]},"roles":{"sub":"s"},"model":"l"});
         let out = merge_layer(&base, &layer, Some("/proj"));
         assert_eq!(out["permissions"]["allow"], json!(["a", "b"]));
-        let joined = std::path::Path::new("/proj")
-            .join("rel")
-            .to_string_lossy()
-            .replace('\\', "/");
-        assert_eq!(out["extraDirs"], json!(["/x", joined]));
+        // a relative extra directory joins the project root with the host's separator
+        let dirs: Vec<String> = out["extraDirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap_or("").replace('\\', "/"))
+            .collect();
+        assert_eq!(json!(dirs), json!(["/x", "/proj/rel"]));
         assert_eq!(out["hooks"]["Stop"].as_array().unwrap().len(), 2);
         assert_eq!(out["roles"], json!({"main":"m","sub":"s"}));
         assert_eq!(out["model"], json!("l"));

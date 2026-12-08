@@ -70,7 +70,11 @@ impl Fixture {
             self.quoted("err.txt"),
         );
         if cfg!(windows) {
-            let mut cmd = format!("[IO.File]::WriteAllText({recv}, [Console]::In.ReadToEnd())");
+            // a Windows hook gets its payload as a file the environment names (hooks.rs
+            // hook_stdin), not on stdin
+            let mut cmd = format!(
+                "[IO.File]::WriteAllText({recv}, [IO.File]::ReadAllText($env:TANGO_HOOK_STDIN))"
+            );
             if !out.is_empty() {
                 cmd.push_str(&format!("; [Console]::Out.Write([IO.File]::ReadAllText({answer}))"));
             }
