@@ -467,6 +467,7 @@ mod tests {
         assert_eq!(j["continue"], false);
     }
     #[test]
+    #[cfg(unix)]
     fn exit2_blocks_and_context_collects() {
         let mut cfg = BTreeMap::new();
         cfg.insert(
@@ -476,6 +477,27 @@ mod tests {
                 {"command":"printf '%s' 'no rm' >&2; exit 2"}
             ])),
         );
+        let o = run_hooks(
+            &cfg,
+            "PreToolUse",
+            &json!({"tool_name":"bash"}),
+            ".",
+            Some("bash"),
+            None,
+            None,
+        );
+        assert_eq!(o.block.as_deref(), Some("no rm"));
+        assert_eq!(o.context, vec!["from hook"]);
+    }
+    /// The same two hooks written for PowerShell, the shell a hook runs under on Windows.
+    #[test]
+    #[cfg(windows)]
+    fn exit2_blocks_and_context_collects_on_windows() {
+        let mut cfg = BTreeMap::new();
+        cfg.insert("PreToolUse".to_string(), parse_hook_entries(&json!([
+            {"command":"$j = @{additionalContext = 'from hook'} | ConvertTo-Json -Compress; [Console]::Out.Write($j)"},
+            {"command":"[Console]::Error.Write('no rm'); exit 2"}
+        ])));
         let o = run_hooks(
             &cfg,
             "PreToolUse",

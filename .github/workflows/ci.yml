@@ -73,15 +73,8 @@ jobs:
           workspaces: tui
       - run: cargo test --release --locked
         working-directory: tui
-      # tui's run covers the TUI only, so the core's own tests are named here: the shell tools,
-      # the pipe readers, hooks and the agent loop. The core's other tests were never run on
-      # Windows before and 23 of them fail there for platform reasons (hook fixtures written in
-      # POSIX shell, path separators) — they are not hidden by this list, it is the list of what
-      # is known to hold on Windows; widen it as those are fixed.
-      - run: >-
-          cargo test --release --locked -p tango-core --lib --
-          tools:: shell:: agent:: git_snapshot::
-          hooks::tests::an_interrupt hooks::tests::a_hook_is_not hooks::tests::timeout
+      # tui's run covers the TUI only: the core's own tests are the core package's
+      - run: cargo test --release --locked -p tango-core
 
   build:
     name: package ${{ matrix.platform }}

@@ -5,7 +5,10 @@
 //! (veto, context, nothing). A child module of `host`: it builds the bus by struct literal,
 //! so `~/.tango/plugins` is never read and nothing else on the machine matters.
 //!
-//! Hook commands are plain `sh`, so these run wherever the core tests do. `hook-guard`
+//! A hook runs under `sh` on Unix and PowerShell on Windows, so the fixture writes each hook's
+//! answer (its stdout, its stderr, its exit code) to files and builds a command for the host's
+//! shell that reads stdin to a file and prints them: no shell syntax of its own to port.
+//! `hook-guard`
 //! counts an event as covered when a test here names it; README "Adding a hook event".
 //! Test names start with the event they cover, so they are not snake_case.
 #![allow(non_snake_case)]
@@ -50,16 +53,73 @@ impl Fixture {
             inbox: Arc::new(Mutex::new(Inbox::default())),
         }
     }
-    /// A hook command: keep the payload, then run `then` (e.g. `echo no >&2; exit 2`).
-    fn record(&self, then: &str) -> String {
-        format!(
-            "cat > '{}'; {then}",
-            self.dir.join("received.json").display()
-        )
+    fn quoted(&self, name: &str) -> String {
+        format!("'{}'", self.dir.join(name).display())
+    }
+    /// A hook command: keep the payload, then print `out` on stdout and `err` on stderr and
+    /// exit with `code` (0 keeps the turn going, 2 acts on the event).
+    fn record(&self, out: &str, err: &str, code: i32) -> String {
+        for (name, text) in [("answer.txt", out), ("err.txt", err)] {
+            if !text.is_empty() {
+                std::fs::write(self.dir.join(name), text).unwrap();
+            }
+        }
+        let (recv, answer, errs) = (
+            self.quoted("received.json"),
+            self.quoted("answer.txt"),
+            self.quoted("err.txt"),
+        );
+        if cfg!(windows) {
+            let mut cmd = format!("[IO.File]::WriteAllText({recv}, [Console]::In.ReadToEnd())");
+            if !out.is_empty() {
+                cmd.push_str(&format!("; [Console]::Out.Write([IO.File]::ReadAllText({answer}))"));
+            }
+            if !err.is_empty() {
+                cmd.push_str(&format!("; [Console]::Error.Write([IO.File]::ReadAllText({errs}))"));
+            }
+            if code != 0 {
+                cmd.push_str(&format!("; exit {code}"));
+            }
+            cmd
+        } else {
+            let mut cmd = format!("cat > {recv}");
+            if !out.is_empty() {
+                cmd.push_str(&format!("; cat {answer}"));
+            }
+            if !err.is_empty() {
+                cmd.push_str(&format!("; cat {errs} >&2"));
+            }
+            if code != 0 {
+                cmd.push_str(&format!("; exit {code}"));
+            }
+            cmd
+        }
+    }
+    /// A hook that answers `out` (a JSON object, usually) and exits 0.
+    fn say(&self, out: &str) -> String {
+        self.record(out, "", 0)
+    }
+    /// A hook that refuses with `reason` on stderr and exit 2.
+    fn refuse(&self, reason: &str) -> String {
+        self.record("", reason, 2)
     }
     /// A hook command that only counts its runs (for "fired once", "not fired").
     fn count(&self) -> String {
-        format!("printf x >> '{}'", self.dir.join("count").display())
+        let file = self.quoted("count");
+        if cfg!(windows) {
+            format!("[IO.File]::AppendAllText({file}, 'x')")
+        } else {
+            format!("printf x >> {file}")
+        }
+    }
+    /// A hook that writes the project directory it was given to `out`.
+    fn project_dir(&self, out: std::path::PathBuf) -> String {
+        let out = format!("'{}'", out.display());
+        if cfg!(windows) {
+            format!("[IO.File]::WriteAllText({out}, $env:TANGO_PROJECT_DIR)")
+        } else {
+            format!("printf '%s' \"$TANGO_PROJECT_DIR\" > {out}")
+        }
     }
     fn received(&self) -> Value {
         std::fs::read_to_string(self.dir.join("received.json"))
@@ -155,7 +215,7 @@ fn read_call() -> Value {
 #[test]
 fn PreToolUse_gets_the_call_and_exit_2_vetoes_it() {
     let f = Fixture::new("pretooluse");
-    let mut bus = f.bus(json!({"PreToolUse": [{"command": f.record("echo 'no rm' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"PreToolUse": [{"command": f.refuse("no rm")}]}));
     let mut p = json!({"call": read_call()});
     assert_eq!(
         bus.emit("before_tool", &mut p),
@@ -170,7 +230,7 @@ fn PreToolUse_gets_the_call_and_exit_2_vetoes_it() {
 #[test]
 fn PreToolUse_without_a_verto_adds_its_context_and_lets_the_call_through() {
     let f = Fixture::new("pretooluse-ctx");
-    let mut bus = f.bus(json!({"PreToolUse": [{"command": f.record("printf '{\"additionalContext\":\"from hook\"}'")}]}));
+    let mut bus = f.bus(json!({"PreToolUse": [{"command": f.say(r#"{"additionalContext":"from hook"}"#)}]}));
     let mut p = json!({"call": read_call()});
     assert_eq!(bus.emit("before_tool", &mut p), None);
     assert_eq!(f.context(), ["from hook"]);
@@ -187,7 +247,7 @@ fn PreToolUse_matcher_skips_other_tools() {
 #[test]
 fn PostToolUse_sees_the_result_and_its_words_join_the_tool_result() {
     let f = Fixture::new("posttooluse");
-    let mut bus = f.bus(json!({"PostToolUse": [{"command": f.record("printf '{\"decision\":\"block\",\"reason\":\"note\",\"additionalContext\":\"ctx\"}'")}]}));
+    let mut bus = f.bus(json!({"PostToolUse": [{"command": f.say(r#"{"decision":"block","reason":"note","additionalContext":"ctx"}"#)}]}));
     let mut p = json!({"call": read_call(), "result": {"content": [{"type": "text", "text": "file body"}], "isError": false}, "ms": 3});
     assert_eq!(
         bus.emit("after_tool", &mut p),
@@ -211,7 +271,7 @@ fn PostToolUse_sees_the_result_and_its_words_join_the_tool_result() {
 fn PostToolUseFailure_fires_only_for_a_failed_call() {
     let f = Fixture::new("posttoolusefailure");
     let mut bus =
-        f.bus(json!({"PostToolUseFailure": [{"command": f.record("echo 'fix it' >&2; exit 2")}]}));
+        f.bus(json!({"PostToolUseFailure": [{"command": f.refuse("fix it")}]}));
     let ok = json!({"call": read_call(), "result": {"content": [{"type": "text", "text": "fine"}], "isError": false}, "ms": 1});
     let mut p = ok.clone();
     bus.emit("after_tool", &mut p);
@@ -238,7 +298,7 @@ fn PostToolUseFailure_fires_only_for_a_failed_call() {
 fn UserPromptSubmit_exit_2_blocks_the_prompt() {
     let f = Fixture::new("userpromptsubmit");
     let mut bus =
-        f.bus(json!({"UserPromptSubmit": [{"command": f.record("echo 'not now' >&2; exit 2")}]}));
+        f.bus(json!({"UserPromptSubmit": [{"command": f.refuse("not now")}]}));
     let mut p = json!({"text": "delete everything"});
     assert_eq!(
         bus.emit("before_prompt", &mut p),
@@ -252,7 +312,7 @@ fn UserPromptSubmit_exit_2_blocks_the_prompt() {
 #[test]
 fn UserPromptSubmit_continue_false_blocks_with_its_stop_reason() {
     let f = Fixture::new("userpromptsubmit-stop");
-    let mut bus = f.bus(json!({"UserPromptSubmit": [{"command": f.record("printf '{\"continue\":false,\"stopReason\":\"halt\"}'")}]}));
+    let mut bus = f.bus(json!({"UserPromptSubmit": [{"command": f.say(r#"{"continue":false,"stopReason":"halt"}"#)}]}));
     assert_eq!(
         bus.emit("before_prompt", &mut json!({"text": "hi"})),
         Some(json!({"block": true, "reason": "halt"}))
@@ -262,7 +322,7 @@ fn UserPromptSubmit_continue_false_blocks_with_its_stop_reason() {
 #[test]
 fn UserPromptSubmit_context_is_kept_for_the_turn() {
     let f = Fixture::new("userpromptsubmit-ctx");
-    let mut bus = f.bus(json!({"UserPromptSubmit": [{"command": f.record("printf '{\"additionalContext\":\"remember x\"}'")}]}));
+    let mut bus = f.bus(json!({"UserPromptSubmit": [{"command": f.say(r#"{"additionalContext":"remember x"}"#)}]}));
     assert_eq!(bus.emit("before_prompt", &mut json!({"text": "hi"})), None);
     assert_eq!(f.context(), ["remember x"]);
 }
@@ -270,7 +330,7 @@ fn UserPromptSubmit_context_is_kept_for_the_turn() {
 #[test]
 fn Stop_decision_block_sends_the_model_back_with_the_reason() {
     let f = Fixture::new("stop");
-    let mut bus = f.bus(json!({"Stop": [{"command": f.record("printf '{\"decision\":\"block\",\"reason\":\"keep going\"}'")}]}));
+    let mut bus = f.bus(json!({"Stop": [{"command": f.say(r#"{"decision":"block","reason":"keep going"}"#)}]}));
     let mut p = json!({"message": {"role": "assistant", "content": [{"type": "text", "text": "all done"}]}, "continued": false});
     assert_eq!(
         bus.emit("before_stop", &mut p),
@@ -285,7 +345,7 @@ fn Stop_decision_block_sends_the_model_back_with_the_reason() {
 #[test]
 fn Stop_exit_2_blocks_and_continue_false_alone_does_not() {
     let f = Fixture::new("stop-exit2");
-    let mut bus = f.bus(json!({"Stop": [{"command": f.record("echo 'unfinished' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"Stop": [{"command": f.refuse("unfinished")}]}));
     assert_eq!(
         bus.emit(
             "before_stop",
@@ -295,7 +355,7 @@ fn Stop_exit_2_blocks_and_continue_false_alone_does_not() {
     );
     let f2 = Fixture::new("stop-continue");
     let mut bus =
-        f2.bus(json!({"Stop": [{"command": f2.record("printf '{\"continue\":false}'")}]}));
+        f2.bus(json!({"Stop": [{"command": f2.say(r#"{"continue":false}"#)}]}));
     assert_eq!(
         bus.emit(
             "before_stop",
@@ -309,7 +369,7 @@ fn Stop_exit_2_blocks_and_continue_false_alone_does_not() {
 #[test]
 fn StopFailure_reports_the_error_and_never_vetoes() {
     let f = Fixture::new("stopfailure");
-    let mut bus = f.bus(json!({"StopFailure": [{"command": f.record("echo 'no' >&2; printf '{\"additionalContext\":\"retry later\"}'")}]}));
+    let mut bus = f.bus(json!({"StopFailure": [{"command": f.record(r#"{"additionalContext":"retry later"}"#, "no", 0)}]}));
     assert_eq!(bus.emit("error", &mut json!({"error": "HTTP 500"})), None);
     let got = f.received();
     common_fields(&f, &got, "StopFailure");
@@ -323,7 +383,7 @@ fn StopFailure_reports_the_error_and_never_vetoes() {
 fn SessionStart_fires_once_with_the_source() {
     let f = Fixture::new("sessionstart");
     let mut bus =
-        f.bus(json!({"SessionStart": [{"command": format!("{}; {}", f.count(), f.record(":"))}]}));
+        f.bus(json!({"SessionStart": [{"command": format!("{}; {}", f.count(), f.record("", "", 0))}]}));
     bus.emit("before_prompt", &mut json!({"text": "one"}));
     bus.emit("before_prompt", &mut json!({"text": "two"}));
     assert_eq!(f.runs(), 1, "once per session, however many prompts follow");
@@ -335,7 +395,7 @@ fn SessionStart_fires_once_with_the_source() {
 #[test]
 fn SessionStart_says_resume_for_a_session_with_history() {
     let f = Fixture::new("sessionstart-resume");
-    let mut bus = f.bus(json!({"SessionStart": [{"command": f.record(":")}]}));
+    let mut bus = f.bus(json!({"SessionStart": [{"command": f.record("", "", 0)}]}));
     bus.resumed = true;
     bus.emit("before_prompt", &mut json!({"text": "one"}));
     assert_eq!(f.received()["source"], "resume");
@@ -344,7 +404,7 @@ fn SessionStart_says_resume_for_a_session_with_history() {
 #[test]
 fn SessionEnd_gets_the_reason_and_its_matcher_is_the_reason() {
     let f = Fixture::new("sessionend");
-    let mut bus = f.bus(json!({"SessionEnd": [{"matcher": "exit", "command": f.record("echo 'late' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"SessionEnd": [{"matcher": "exit", "command": f.refuse("late")}]}));
     assert_eq!(
         bus.emit("session_end", &mut json!({"reason": "exit"})),
         None,
@@ -364,7 +424,7 @@ fn SessionEnd_gets_the_reason_and_its_matcher_is_the_reason() {
 #[test]
 fn PreCompact_can_refuse_the_compaction() {
     let f = Fixture::new("precompact");
-    let mut bus = f.bus(json!({"PreCompact": [{"matcher": "manual", "command": f.record("echo 'not yet' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"PreCompact": [{"matcher": "manual", "command": f.refuse("not yet")}]}));
     assert_eq!(
         bus.emit("before_compact", &mut json!({"trigger": "manual"})),
         Some(json!({"block": true, "reason": "not yet"}))
@@ -383,7 +443,7 @@ fn PreCompact_can_refuse_the_compaction() {
 #[test]
 fn PostCompact_sees_the_summary() {
     let f = Fixture::new("postcompact");
-    let mut bus = f.bus(json!({"PostCompact": [{"command": f.record("echo 'ignored' >&2; exit 2; printf '{\"additionalContext\":\"c\"}'")}]}));
+    let mut bus = f.bus(json!({"PostCompact": [{"command": f.record(r#"{"additionalContext":"c"}"#, "ignored", 2)}]}));
     assert_eq!(
         bus.emit(
             "after_compact",
@@ -401,7 +461,7 @@ fn PostCompact_sees_the_summary() {
 #[test]
 fn InstructionsLoaded_lists_the_files() {
     let f = Fixture::new("instructionsloaded");
-    let mut bus = f.bus(json!({"InstructionsLoaded": [{"command": f.record("printf '{\"additionalContext\":\"style: terse\"}'")}]}));
+    let mut bus = f.bus(json!({"InstructionsLoaded": [{"command": f.say(r#"{"additionalContext":"style: terse"}"#)}]}));
     assert_eq!(
         bus.emit(
             "instructions_loaded",
@@ -419,7 +479,7 @@ fn InstructionsLoaded_lists_the_files() {
 #[test]
 fn CwdChanged_gets_both_directories() {
     let f = Fixture::new("cwdchanged");
-    let mut bus = f.bus(json!({"CwdChanged": [{"command": f.record("printf '{\"decision\":\"block\",\"reason\":\"ignored\",\"additionalContext\":\"new tree\"}'")}]}));
+    let mut bus = f.bus(json!({"CwdChanged": [{"command": f.say(r#"{"decision":"block","reason":"ignored","additionalContext":"new tree"}"#)}]}));
     assert_eq!(
         bus.emit(
             "cwd_changed",
@@ -440,7 +500,7 @@ fn CwdChanged_gets_both_directories() {
 #[test]
 fn Notification_carries_the_type_and_its_matcher_is_the_type() {
     let f = Fixture::new("notification");
-    let mut bus = f.bus(json!({"Notification": [{"matcher": "permission_prompt", "command": f.record("echo 'ignored' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"Notification": [{"matcher": "permission_prompt", "command": f.refuse("ignored")}]}));
     assert_eq!(
         bus.emit(
             "notification",
@@ -457,7 +517,7 @@ fn Notification_carries_the_type_and_its_matcher_is_the_type() {
 #[test]
 fn SubagentStart_can_refuse_the_sub_agent() {
     let f = Fixture::new("subagentstart");
-    let mut bus = f.bus(json!({"SubagentStart": [{"matcher": "subtask", "command": f.record("echo 'no sub-agents' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"SubagentStart": [{"matcher": "subtask", "command": f.refuse("no sub-agents")}]}));
     assert_eq!(
         bus.emit(
             "subagent_start",
@@ -474,7 +534,7 @@ fn SubagentStart_can_refuse_the_sub_agent() {
 #[test]
 fn SubagentStop_reports_how_the_sub_agent_ended() {
     let f = Fixture::new("subagentstop");
-    let mut bus = f.bus(json!({"SubagentStop": [{"matcher": "subtask", "command": f.record("echo 'ignored' >&2; exit 2")}]}));
+    let mut bus = f.bus(json!({"SubagentStop": [{"matcher": "subtask", "command": f.refuse("ignored")}]}));
     assert_eq!(bus.emit("subagent_stop", &mut json!({"agentType": "subtask", "description": "explore the repo", "taskId": "t1", "success": false, "status": "failed"})), None);
     let got = f.received();
     common_fields(&f, &got, "SubagentStop");
@@ -487,7 +547,7 @@ fn SubagentStop_reports_how_the_sub_agent_ended() {
 #[test]
 fn TaskCreated_continue_false_refuses_the_background_task() {
     let f = Fixture::new("taskcreated");
-    let mut bus = f.bus(json!({"TaskCreated": [{"matcher": "bg", "command": f.record("printf '{\"continue\":false,\"stopReason\":\"cap reached\"}'")}]}));
+    let mut bus = f.bus(json!({"TaskCreated": [{"matcher": "bg", "command": f.say(r#"{"continue":false,"stopReason":"cap reached"}"#)}]}));
     assert_eq!(
         bus.emit(
             "task_created",
@@ -504,7 +564,7 @@ fn TaskCreated_continue_false_refuses_the_background_task() {
 #[test]
 fn TaskCompleted_reports_the_finished_background_task() {
     let f = Fixture::new("taskcompleted");
-    let mut bus = f.bus(json!({"TaskCompleted": [{"matcher": "bg", "command": f.record("printf '{\"additionalContext\":\"bg done\"}'")}]}));
+    let mut bus = f.bus(json!({"TaskCompleted": [{"matcher": "bg", "command": f.say(r#"{"additionalContext":"bg done"}"#)}]}));
     assert_eq!(bus.emit("task_completed", &mut json!({"agentType": "bg", "description": "run the tests", "taskId": "b7", "success": true, "status": "done"})), None);
     let got = f.received();
     common_fields(&f, &got, "TaskCompleted");
@@ -543,13 +603,14 @@ fn every_hook_event_has_a_test_here_and_vice_versa() {
 fn hooks_run_with_the_project_directory_in_their_environment() {
     let f = Fixture::new("projectdir");
     let out = f.dir.join("projectdir.txt");
-    let mut bus = f.bus(json!({"CwdChanged": [{"command": f.record(&format!("printf '%s' \"$TANGO_PROJECT_DIR\" > '{}'", out.display()))}]}));
+    let mut bus = f.bus(json!({"CwdChanged": [{"command": f.project_dir(out.clone())}]}));
     bus.emit(
         "cwd_changed",
         &mut json!({"oldCwd": "/old", "newCwd": "/new"}),
     );
     assert_eq!(
         std::fs::read_to_string(&out).unwrap_or_default(),
-        "/project"
+        "/project",
+        "the bus hands its project directory to the hook as it was given"
     );
 }

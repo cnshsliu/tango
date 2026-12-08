@@ -246,7 +246,7 @@ fn bin_entry(mods: &str, name: &str) -> Option<String> {
     if let Ok(rd) = std::fs::read_dir(mods) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
-            let ft = e.file_type().ok()?;
+            let Ok(ft) = e.file_type() else { continue };
             if !(ft.is_dir() || ft.is_symlink()) || n.starts_with('.') {
                 continue;
             }
@@ -262,9 +262,18 @@ fn bin_entry(mods: &str, name: &str) -> Option<String> {
         }
     }
     for dir in candidates {
-        let pkg = std::fs::read_to_string(dir.join("package.json")).ok()?;
-        let pkg: Value = serde_json::from_str(&pkg).ok()?;
-        let bin = pkg.get("bin")?;
+        // a candidate that is not this package (no package.json, no bin, another name) is
+        // skipped: the next one may be it. Returning here ended the search at the first
+        // neighbor in node_modules, which is nearly always some other package.
+        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+            continue;
+        };
+        let Ok(pkg) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
+        let Some(bin) = pkg.get("bin") else {
+            continue;
+        };
         let rel = match bin {
             Value::String(s) => {
                 let pn = pkg.get("name").and_then(Value::as_str).unwrap_or("");
@@ -276,7 +285,8 @@ fn bin_entry(mods: &str, name: &str) -> Option<String> {
             }
             Value::Object(_) => bin.get(name).and_then(Value::as_str).map(|s| s.to_string()),
             _ => None,
-        }?;
+        };
+        let Some(rel) = rel else { continue };
         let entry = dir.join(rel);
         if entry.exists() {
             return Some(entry.to_string_lossy().into_owned());
@@ -986,12 +996,30 @@ mod tests {
             &["--stdio"]
         )
         .is_none());
-        std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
-        std::fs::write(
-            dir.join("node_modules/.bin/typescript-language-server"),
-            "#!/bin/sh\nexit 0\n",
-        )
-        .unwrap();
+        if cfg!(windows) {
+            // npm's layout without shims: the package directory with its package.json and the
+            // script the `bin` field names — behind two neighbors that are not the package
+            let mods = dir.join("node_modules");
+            std::fs::create_dir_all(mods.join("0-no-manifest")).unwrap();
+            std::fs::create_dir_all(mods.join("a-other")).unwrap();
+            std::fs::write(mods.join("a-other/package.json"), r#"{"name":"a-other"}"#).unwrap();
+            // scoped, so the first candidate (node_modules/<name>) is not a package at all
+            let pkg = mods.join("@scope/typescript-language-server");
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(
+                pkg.join("package.json"),
+                r#"{"name":"@scope/typescript-language-server","bin":"cli.js"}"#,
+            )
+            .unwrap();
+            std::fs::write(pkg.join("cli.js"), "").unwrap();
+        } else {
+            std::fs::create_dir_all(dir.join("node_modules/.bin")).unwrap();
+            std::fs::write(
+                dir.join("node_modules/.bin/typescript-language-server"),
+                "#!/bin/sh\nexit 0\n",
+            )
+            .unwrap();
+        }
         let got = npm_bin_command(
             &dir.to_string_lossy(),
             "typescript-language-server",

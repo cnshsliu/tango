@@ -105,10 +105,12 @@ mod tests {
     use super::*;
     #[test]
     fn resolve_like_node() {
-        assert_eq!(js_resolve("/a/b", "../c/./d/").to_string_lossy(), "/a/c/d");
-        assert_eq!(js_resolve("/a", "/x/../../y").to_string_lossy(), "/y");
-        assert_eq!(js_resolve("/a/b", "").to_string_lossy(), "/a/b");
-        assert_eq!(js_resolve("/a/b", ".").to_string_lossy(), "/a/b");
+        // a PathBuf speaks the host's separator; the expectations are written with slashes
+        let slashes = |p: std::path::PathBuf| p.to_string_lossy().replace('\\', "/");
+        assert_eq!(slashes(js_resolve("/a/b", "../c/./d/")), "/a/c/d");
+        assert_eq!(slashes(js_resolve("/a", "/x/../../y")), "/y");
+        assert_eq!(slashes(js_resolve("/a/b", "")), "/a/b");
+        assert_eq!(slashes(js_resolve("/a/b", ".")), "/a/b");
         assert_eq!(len16("😀a"), 3);
         assert_eq!(slice16("a😀b", 1, 3), "😀");
     }
