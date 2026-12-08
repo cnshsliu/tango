@@ -717,19 +717,42 @@ mod tests {
         let abort = Arc::new(AtomicBool::new(false));
         let in_child = abort.clone();
         let cwd = d.to_string_lossy().into_owned();
+        // each round starts a child that would live 5 s on its own, records its pid, and waits
         let handle = std::thread::spawn(move || {
             bash_tool_abortable(
                 &cwd,
-                "(for i in $(seq 1 100); do echo \"$i\" >> beats; sleep 0.1; done) & echo $! > watcher.pid; wait",
+                "(for i in $(seq 1 100); do echo \"$i\" >> beats; sleep 5 & echo $! > child.pid; wait $!; done) & echo $! > watcher.pid; wait",
                 60.0,
                 Some(&in_child),
             )
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !d.join("beats").exists() && std::time::Instant::now() < deadline {
+        // a live process id from a file; None until it is there and parses
+        let pid_of = |name: &str| -> Option<i32> {
+            std::fs::read_to_string(d.join(name))
+                .ok()?
+                .trim()
+                .parse::<i32>()
+                .ok()
+                .filter(|p| *p > 1)
+        };
+        let alive = |pid: i32| unsafe { libc::kill(pid, 0) } == 0;
+        // the loop is running and its current child is the 5 s sleep
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let (watcher, child) = loop {
+            match (pid_of("watcher.pid"), pid_of("child.pid")) {
+                (Some(w), Some(c)) if alive(w) && alive(c) => break (w, c),
+                _ => {}
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watcher and its child never started"
+            );
             std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(d.join("beats").exists(), "the watcher did not start");
+        };
+        assert!(
+            std::fs::read_to_string(d.join("beats")).unwrap().trim() == "1",
+            "still in the first round: the child recorded is the one running"
+        );
         abort.store(true, Ordering::Relaxed);
         let started = std::time::Instant::now();
         let r = handle.join().unwrap();
@@ -738,23 +761,23 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("[interrupted]"));
+        // the outer loop and the child it is running are both dead well before the 5 s sleep
+        // would have ended by itself
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        while (alive(watcher) || alive(child)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!alive(watcher), "the background watcher {watcher} is still alive");
+        assert!(
+            !alive(child),
+            "the loop's current child {child} is still alive: the interrupt killed only the outer loop"
+        );
         let stopped = std::fs::read_to_string(d.join("beats")).unwrap();
         std::thread::sleep(Duration::from_millis(350));
-        let later = std::fs::read_to_string(d.join("beats")).unwrap();
         assert_eq!(
-            later, stopped,
+            std::fs::read_to_string(d.join("beats")).unwrap(),
+            stopped,
             "the outer for is still running after Ctrl+C"
-        );
-        assert!(
-            !d.join("watcher.pid").exists() || {
-                let pid = std::fs::read_to_string(d.join("watcher.pid"))
-                    .unwrap()
-                    .trim()
-                    .parse::<i32>()
-                    .unwrap();
-                (unsafe { libc::kill(pid, 0) }) != 0
-            },
-            "the background watcher process is still alive"
         );
         let _ = std::fs::remove_dir_all(&d);
     }
