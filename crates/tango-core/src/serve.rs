@@ -969,7 +969,9 @@ impl Serve {
     }
 
     fn models(&self, cmd: &Value) {
-        let gateways = crate::gateways::refresh_catalogs(now_ms());
+        // the cache only: a stale catalog is refetched in the background, so a picker that
+        // opens while a source is slow or offline is never held up by it
+        let gateways = crate::gateways::catalogs_now(now_ms());
         let all: Vec<Value> = crate::config::load_models()
             .into_iter()
             .filter(|m| !crate::remote_presets::is_gateway_absent(m))

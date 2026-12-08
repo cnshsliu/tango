@@ -539,6 +539,51 @@ mod tests {
         assert!(kept[2].get("cost").is_none(), "an image/video model carries no token prices");
     }
 
+    /// A session list over an hour old is still answered at once; the refetch runs behind.
+    #[test]
+    fn a_stale_session_list_is_used_at_once_and_refetched_behind() {
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-grok-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".grok")).unwrap();
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let names = ["HOME", "TANGO_HOME", "HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"];
+        let saved: Vec<_> = names.iter().map(|k| (*k, std::env::var_os(k))).collect();
+        // a proxy that takes the connection and never answers: the fetch can only time out
+        let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", hang.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in hang.incoming() {
+                held.extend(s.ok());
+            }
+        });
+        std::env::set_var("HOME", &dir);
+        std::env::set_var("TANGO_HOME", &dir);
+        for k in ["HTTPS_PROXY", "https_proxy"] {
+            std::env::set_var(k, &proxy);
+        }
+        for k in ["NO_PROXY", "no_proxy"] {
+            std::env::remove_var(k);
+        }
+        let entry = json!({key(): {"key": "k", "expires_at": "2999-01-01T00:00:00Z"}});
+        std::fs::write(auth_file(), entry.to_string()).unwrap();
+        let stale = json!({"at": 0, "ids": ["grok-4.7"], "models": [{"id": "grok-4.7", "cost": {"input": 2.0, "output": 6.0}}]});
+        std::fs::write(models_cache(), stale.to_string()).unwrap();
+        let t = std::time::Instant::now();
+        let c = session_cache_at(now_ms(), std::time::Duration::from_secs(5)).unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "waited {:?}", t.elapsed());
+        assert_eq!(c["ids"], json!(["grok-4.7"]), "the stale copy, at once");
+        assert!(REFRESHING.load(std::sync::atomic::Ordering::SeqCst), "a refetch runs behind");
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A login is enough: every chat model the session lists becomes an `xai/<model>` spec.
     #[test]
     fn the_session_list_becomes_model_specs() {
@@ -621,17 +666,41 @@ fn models_from_api(data: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// The cached list, fetched when missing or older than an hour. A cache from before the
-/// list was kept per model (ids only) is refreshed once.
+/// The cached list. Under an hour old it is used as is; older, it is still used at once while
+/// one background thread fetches a new copy (nothing waits on the network). Only with no
+/// usable copy at all — a first login, or a cache from before the list was kept per model —
+/// does the caller wait for the fetch.
 fn session_cache_at(now: i64, timeout: std::time::Duration) -> Option<Value> {
     read_entry()?;
-    let path = models_cache();
-    let cached: Option<Value> = std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok());
-    if let Some(c) = &cached {
-        if now - c["at"].as_i64().unwrap_or(0) < 3_600_000 && c["ids"].is_array() && c["models"].is_array() {
-            return Some(c.clone());
+    let cached: Option<Value> = std::fs::read_to_string(models_cache()).ok().and_then(|t| serde_json::from_str(&t).ok());
+    match cached {
+        Some(c) if c["ids"].is_array() && c["models"].is_array() => {
+            if now - c["at"].as_i64().unwrap_or(0) >= 3_600_000 {
+                refresh_in_background(now, timeout);
+            }
+            Some(c)
         }
+        stale => fetch_session_models(now, timeout).or(stale),
     }
+}
+
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// One refresh at a time: a burst of callers on a stale cache starts a single fetch.
+fn refresh_in_background(now: i64, timeout: std::time::Duration) {
+    use std::sync::atomic::Ordering;
+    if REFRESHING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = fetch_session_models(now, timeout);
+        REFRESHING.store(false, Ordering::SeqCst);
+    });
+}
+
+/// `GET api.x.ai/v1/models` now; the result is written to the cache. None when it fails.
+fn fetch_session_models(now: i64, timeout: std::time::Duration) -> Option<Value> {
+    let path = models_cache();
     let fetched = access_token().ok().and_then(|key| {
         let agent = crate::net::agent_for("https://api.x.ai/v1/models", timeout, timeout).build();
         let res = agent.get("https://api.x.ai/v1/models").set("Authorization", &format!("Bearer {key}")).call().ok()?;
@@ -647,12 +716,10 @@ fn session_cache_at(now: i64, timeout: std::time::Duration) -> Option<Value> {
         }
         Some(json!({"at": now, "ids": ids, "models": models}))
     });
-    if let Some(fresh) = fetched {
-        let _ = std::fs::create_dir_all(path.parent().unwrap());
-        let _ = std::fs::write(&path, fresh.to_string());
-        return Some(fresh);
-    }
-    cached
+    let fresh = fetched?;
+    let _ = std::fs::create_dir_all(path.parent().unwrap());
+    let _ = std::fs::write(&path, fresh.to_string());
+    Some(fresh)
 }
 
 /// The chat models of a kept list as specs. `apiKey` names `XAI_API_KEY`: with none set,

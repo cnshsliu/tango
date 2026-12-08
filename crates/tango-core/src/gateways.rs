@@ -257,7 +257,27 @@ fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
 const FETCH_MS: u64 = 3000;
 
 /// Ask each keyed source for /models (cache-first); a failure keeps the last good catalog.
+/// Blocks until every source answered or timed out: for the one-shot `tango --models`.
 pub fn refresh_catalogs(now: u64) -> Vec<Value> {
+    catalog_statuses(now, true)
+}
+
+static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The sources' state from the cache alone, no network; a stale or missing catalog is fetched
+/// on a background thread (one at a time) and lands in the cache for the next caller.
+pub fn catalogs_now(now: u64) -> Vec<Value> {
+    use std::sync::atomic::Ordering;
+    if !REFRESHING.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(move || {
+            catalog_statuses(now, true);
+            REFRESHING.store(false, Ordering::SeqCst);
+        });
+    }
+    catalog_statuses(now, false)
+}
+
+fn catalog_statuses(now: u64, fetch: bool) -> Vec<Value> {
     let cache = std::sync::Arc::new(std::sync::Mutex::new(read_catalog_cache()));
     let handles: Vec<_> = gateways()
         .into_iter()
@@ -269,7 +289,7 @@ pub fn refresh_catalogs(now: u64) -> Vec<Value> {
                 let c = cache.lock().unwrap().get(g.id).cloned();
                 let fresh = c.as_ref().and_then(|c| crate::liveness::parse_iso_ms(c["fetchedAt"].as_str().unwrap_or(""))).map(|t| (now as f64 - t) < TTL_MS as f64).unwrap_or(false);
                 let mut error = c.as_ref().and_then(|c| c["error"].as_str()).map(String::from);
-                if let (Some(key), false) = (&key, fresh) {
+                if let (Some(key), false, true) = (&key, fresh, fetch) {
                     match fetch_ids(g.base_url, key) {
                         Ok(ids) => {
                             cache.lock().unwrap()[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids });
@@ -296,6 +316,9 @@ pub fn refresh_catalogs(now: u64) -> Vec<Value> {
         })
         .collect();
     let statuses: Vec<Value> = handles.into_iter().filter_map(|h| h.join().ok()).collect();
+    if !fetch {
+        return statuses; // read only: the background fetch owns the file
+    }
     let cache = cache.lock().unwrap().clone();
     let _ = std::fs::create_dir_all(tango_dir());
     let mut buf = Vec::new();
@@ -464,6 +487,65 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A stale catalog and a source that never answers: the cache-only read returns at once
+    /// with the old ids, and the background fetch it starts writes the next ones.
+    #[test]
+    fn catalogs_now_answers_from_the_cache_while_a_slow_source_refreshes_behind() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("tango-gw-rs-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let saved: Vec<_> = ["TANGO_HOME", "TANGO_GATEWAYS_JSON", "TANGO_TEST_GW_KEY"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        // answers each request after 1.5s: slow, but inside the fetch timeout
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { break };
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf);
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let body = r#"{"data":[{"id":"new-model"}]}"#;
+                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        std::env::set_var("TANGO_HOME", &dir);
+        std::env::set_var("TANGO_TEST_GW_KEY", "k");
+        std::env::set_var(
+            "TANGO_GATEWAYS_JSON",
+            json!([{"id": "slow", "label": "Slow", "baseUrl": format!("http://{addr}/v1"), "keyEnv": "TANGO_TEST_GW_KEY"}]).to_string(),
+        );
+        std::fs::write(
+            cache_file(),
+            r#"{"slow":{"fetchedAt":"2020-01-01T00:00:00.000Z","ids":["old-model"]}}"#,
+        )
+        .unwrap();
+        let t = std::time::Instant::now();
+        let st = catalogs_now(1_800_000_000_000);
+        assert!(t.elapsed() < std::time::Duration::from_millis(500), "waited {:?}", t.elapsed());
+        assert_eq!(st[0]["count"], 1, "the cached catalog: {st:?}");
+        let ids = |v: Value| v["slow"]["ids"].clone();
+        assert_eq!(ids(read_catalog_cache()), json!(["old-model"]), "nothing fetched yet");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ids(read_catalog_cache()) != json!(["new-model"]) {
+            assert!(std::time::Instant::now() < deadline, "the background fetch never landed");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
