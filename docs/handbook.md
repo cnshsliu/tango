@@ -131,10 +131,13 @@ terminals without 24-bit color; once idle, or with `/animations off`, it is a fl
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
 are sent in order when the turn ends. They show in a **Queued** panel right above the input box,
 one line each with a `↳ Steer` button: click Steer and that prompt joins the running turn at its
-next step instead of waiting for the turn to end (when nothing runs, it is sent at once). Click the
+next step instead of waiting for the turn to end (when nothing runs, it is sent at once). `✎` beside it takes that prompt out of the queue and
+back into the input box — text and image chips — to change and send it; what you were typing goes
+to the Alt+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
+the prompt from the queue and sends nothing. Click the
 panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button merges
 one into the running turn. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
-picks a row, Enter merges it, `d` deletes it, `a` merges all, `c` clears, Esc closes. Once the
+picks a row, Enter merges it, `e` edits it, `d` deletes it, `a` merges all, `c` clears, Esc closes. Once the
 queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the text joins the
 running turn, and the model sees it on its next request. Ctrl+C (or Esc) stops the current
 reply and keeps the queue.
@@ -695,7 +698,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/cost` | This session's cost and message count |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |
-| `/queue` | Manage queued prompts: `rm <n>`, `all` (merge all into the running turn), `clear`. `auto append` makes Enter during a turn join the running turn like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
+| `/queue` | Manage queued prompts: `rm <n>`, `all` (merge all into the running turn), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn join the running turn like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
 | `/interrupt` | Stop the current turn (same as Ctrl+C) |
 | `/mcp [add <名字>]` | MCP servers and the tools they provide, each with its address or the reason it is down. `/mcp add context7` adds a well-known remote server (Context7, DeepWiki, GitHub, Sentry) to `~/.tango/config.json`; GitHub and Sentry also need a token in `GITHUB_PAT` / `SENTRY_ACCESS_TOKEN`. `/restart` connects it |
 | `/plugins` | Installed local plugins |

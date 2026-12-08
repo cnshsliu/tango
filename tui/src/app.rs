@@ -1802,6 +1802,7 @@ fn find_existing_file_path(text: &str, click_idx: usize) -> Option<String> {
 enum QueueAction {
     Supplement(usize), // merge this queued item into the RUNNING turn
     Remove(usize),     // drop this queued item
+    Edit(usize),       // the item goes back to the input box
     SupplementAll,     // merge every queued item into the running turn
     ClearAll,          // drop every queued item
 }
@@ -2638,6 +2639,9 @@ pub struct App {
     queue_area: Rect,
     queue_header_area: Rect,
     queue_steer_buttons: Vec<(Rect, usize)>,
+    /// the same rows' Cancel (leaves the queue) and Edit (back to the input box) buttons
+    queue_cancel_buttons: Vec<(Rect, usize)>,
+    queue_edit_buttons: Vec<(Rect, usize)>,
     queue_collapsed: bool,
     /// the model's pending ?choice — an option panel above the input box
     choices: Option<Choices>,
@@ -2949,6 +2953,8 @@ impl App {
             queue_area: Rect::default(),
             queue_header_area: Rect::default(),
             queue_steer_buttons: Vec::new(),
+            queue_cancel_buttons: Vec::new(),
+            queue_edit_buttons: Vec::new(),
             queue_collapsed: false,
             plan_mode: false,
             goal_text: None,
@@ -4285,6 +4291,7 @@ impl App {
                     self.push(tr!("已移除排队 #{}：{head}" | "Removed queued #{}: {head}", i + 1), Tone::Muted);
                 }
             }
+            QueueAction::Edit(i) => self.edit_queued(i),
             QueueAction::SupplementAll => self.queue_supplement_all(serve),
             QueueAction::ClearAll => {
                 let n = self.local_queue.len();
@@ -4300,8 +4307,8 @@ impl App {
         }
     }
 
-    /// /queue dialog keys: ↑↓/j k pick a row, enter/m merges it, d/delete drops
-    /// it, a merges all, c clears, 1-9 jump to a row, esc/q close.
+    /// /queue dialog keys: ↑↓/j k pick a row, enter/m merges it, e edits it, d/delete
+    /// drops it, a merges all, c clears, 1-9 jump to a row, esc/q close.
     fn queue_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) {
         let n = self.local_queue.len();
         let sel = self.queue_sel.min(n.saturating_sub(1));
@@ -4326,6 +4333,7 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if n > 0 => {
                 self.queue_action(serve, QueueAction::Remove(sel))
             }
+            KeyCode::Char('e') if n > 0 => self.queue_action(serve, QueueAction::Edit(sel)),
             KeyCode::Char('a') if n > 0 => self.queue_action(serve, QueueAction::SupplementAll),
             KeyCode::Char('c') if n > 0 => self.queue_action(serve, QueueAction::ClearAll),
             _ => {}
@@ -4363,6 +4371,71 @@ impl App {
             self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
             self.submit_text(serve, q.text, q.images);
         }
+    }
+
+    /// Edit a queued prompt: it leaves the queue and its text and images are back in the
+    /// input box to be changed and sent. A half-written draft goes to the stash first (so
+    /// nothing typed is lost); when the stash is taken too, the edit waits instead.
+    fn edit_queued(&mut self, idx: usize) {
+        let Some(q) = self.local_queue.get(idx).cloned() else {
+            return;
+        };
+        if !self.input.is_empty() && self.stashed_draft.is_some() {
+            self.push(
+                t("输入框和暂存区都有内容 — 先发送或清空输入框，再编辑排队提示", "Both the input box and the stash hold text — send or clear the box before editing a queued prompt"),
+                Tone::Muted,
+            );
+            return;
+        }
+        if !self.input.is_empty() {
+            self.stashed_draft = Some(InputDraft {
+                input: std::mem::take(&mut self.input),
+                cursor: self.cursor,
+                pastes: std::mem::take(&mut self.pastes),
+            });
+            self.push(t("草稿已暂存 · alt+s 恢复", "Draft stashed · alt+s brings it back"), Tone::Muted);
+        }
+        self.local_queue.remove(idx);
+        self.clear_input();
+        // the queued text carries an [Image #N] marker per image (the chip's own text):
+        // each marker becomes its path again, in order, and the path becomes its chip
+        let mut text: String = q.text.clone();
+        for (n, path) in q.images.iter().enumerate() {
+            let markers = [
+                format!("[图片 #{}]", n + 1),
+                format!("[Image #{}]", n + 1),
+            ];
+            for m in markers {
+                if let Some(i) = text.find(&m) {
+                    text.replace_range(i..i + m.len(), path);
+                    break;
+                }
+            }
+        }
+        self.input = text.chars().collect();
+        self.cursor = self.input.len();
+        for path in &q.images {
+            let chars: Vec<char> = path.chars().collect();
+            let mut from = 0;
+            while let Some(at) = (from..self.input.len().saturating_sub(chars.len()) + 1)
+                .find(|&i| self.input[i..i + chars.len()] == chars[..])
+            {
+                // the first occurrence that is not a chip yet (a path may repeat)
+                if self.pastes.iter().any(|p| p.start == at) {
+                    from = at + 1;
+                    continue;
+                }
+                self.insert_image_paste_at(path.clone(), at);
+                break;
+            }
+        }
+        self.cursor = self.input.len();
+        self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
+        let head: String = q.text.lines().next().unwrap_or("").chars().take(40).collect();
+        self.push(
+            tr!("✎ 排队 #{} 已取回输入框：{head} · 改完再发送" | "✎ Queued #{} is back in the input box: {head} · edit, then send", idx + 1),
+            Tone::Muted,
+        );
     }
 
     /// Height of the Queued panel as a layout row: 0 with nothing queued; its title row
@@ -8069,6 +8142,27 @@ impl App {
                         .copied()
                     {
                         self.steer_queued(serve, idx);
+                        return false;
+                    }
+                    // ✕ takes the prompt out of the queue; ✎ puts it back in the input box
+                    let cancel_hit = self
+                        .queue_cancel_buttons
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(pos))
+                        .map(|(_, i)| *i);
+                    if let Some(idx) = cancel_hit {
+                        self.queue_action(serve, QueueAction::Remove(idx));
+                        return false;
+                    }
+                    let edit_hit = self
+                        .queue_edit_buttons
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(pos))
+                        .map(|(_, i)| *i);
+                    if let Some(idx) = edit_hit {
+                        self.edit_queued(idx);
                         return false;
                     }
                     if self.queue_header_area.contains(pos) {
@@ -13821,7 +13915,7 @@ impl App {
             let inner = dialog_frame(&mut self.hint_buttons, f,
                 pop,
                 t("提示队列", "Prompt queue"),
-                t("↑↓ 选择 · enter 并入 · d 删 · a 全部并入 · c 清空 · 点击按钮 · esc 关闭", "↑↓ select · enter add to the turn · d delete · a add all · c clear · click a button · esc close"),
+                t("↑↓ 选择 · enter 并入 · e 改 · d 删 · a 全部并入 · c 清空 · 点击按钮 · esc 关闭", "↑↓ select · enter add to the turn · e edit · d delete · a add all · c clear · click a button · esc close"),
                 self.theme,
             );
             let sel = self.queue_sel.min(n.saturating_sub(1));
@@ -13851,7 +13945,7 @@ impl App {
                 let text_area = Rect {
                     x: inner.x,
                     y,
-                    width: inner.width.saturating_sub(24),
+                    width: inner.width.saturating_sub(31),
                     height: 1,
                 };
                 let (marker, row_style) = if i == sel {
@@ -13863,8 +13957,16 @@ impl App {
                     Paragraph::new(format!("{marker}{}. {head}", i + 1)).style(row_style),
                     text_area,
                 );
-                // [并入] [删] buttons at the right edge
+                // [改] [并入] [删] buttons at the right edge
                 let by = y;
+                let b0 = Rect {
+                    x: inner.x + inner.width.saturating_sub(23),
+                    y: by,
+                    width: 7,
+                    height: 1,
+                };
+                f.render_widget(Paragraph::new(t(" [改] ", " [Edit] ")).style(btn_style), b0);
+                self.queue_buttons.push((b0, QueueAction::Edit(i)));
                 let bx1 = inner.x + inner.width.saturating_sub(16);
                 let b1 = Rect {
                     x: bx1,
@@ -14290,6 +14392,8 @@ impl App {
         // and a Steer button each (grok's queue). Steer hands the prompt to the running turn
         // at its next step instead of waiting for the turn to end; the title collapses it.
         self.queue_steer_buttons.clear();
+        self.queue_cancel_buttons.clear();
+        self.queue_edit_buttons.clear();
         self.queue_header_area = Rect::default();
         if queue_h > 0 && !self.local_queue.is_empty() {
             let n = self.local_queue.len();
@@ -14311,7 +14415,10 @@ impl App {
                 let steer = if self.ascii { "> Steer" } else { "↳ Steer" };
                 let icon = if self.ascii { "> " } else { "⤷ " };
                 let steer_w = display_width(steer) as u16;
-                let text_w = inner.width.saturating_sub(steer_w + 3);
+                // ✎ puts the prompt back in the input box; ✕ takes it out of the queue
+                let (edit, cancel) = if self.ascii { (" e ", " x ") } else { (" ✎ ", " ✕ ") };
+                let (edit_w, cancel_w) = (3u16, 3u16);
+                let text_w = inner.width.saturating_sub(steer_w + edit_w + cancel_w + 3);
                 for (i, q) in self.local_queue.iter().take(inner.height as usize).enumerate() {
                     let y = inner.y + i as u16;
                     let shown = q.label.clone().unwrap_or_else(|| q.text.clone());
@@ -14339,6 +14446,28 @@ impl App {
                         button,
                     );
                     self.queue_steer_buttons.push((button, i));
+                    let edit_button = Rect {
+                        x: button.x.saturating_sub(edit_w),
+                        y,
+                        width: edit_w,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled(edit, self.theme.style(Tone::Muted))),
+                        edit_button,
+                    );
+                    self.queue_edit_buttons.push((edit_button, i));
+                    let cancel_button = Rect {
+                        x: edit_button.x.saturating_sub(cancel_w),
+                        y,
+                        width: cancel_w,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(Span::styled(cancel, self.theme.style(Tone::Muted))),
+                        cancel_button,
+                    );
+                    self.queue_cancel_buttons.push((cancel_button, i));
                 }
             }
         }
@@ -27323,5 +27452,87 @@ mod tests {
             assert!(text.contains("⚙ bash ls -la") && text.contains("⚙ read_file x"), "{text}");
             assert!(!text.contains("🔧"), "the transcript has rows, not summaries: {text}");
         });
+    }
+
+    /// Cancel and Edit sit next to Steer on every queued prompt; the /queue dialog edits too.
+    #[test]
+    fn queued_prompts_can_be_cancelled_and_edited() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let click = |app: &mut App, serve: &mut Serve, x: u16, y: u16| {
+            app.handle(
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
+                    column: x,
+                    row: y,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                serve,
+            );
+        };
+        let input_text = |app: &App| app.input.iter().collect::<String>();
+
+        app.local_queue = vec![
+            QueuedPrompt::text_only("第一问"),
+            QueuedPrompt::text_only("第二问"),
+            QueuedPrompt::text_only("第三问"),
+        ];
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_steer_buttons.len(), 3);
+        assert_eq!(app.queue_cancel_buttons.len(), 3, "one Cancel per prompt");
+        assert_eq!(app.queue_edit_buttons.len(), 3, "one Edit per prompt");
+
+        // Cancel on the second: it leaves the queue, nothing is sent
+        let (cancel1, _) = app.queue_cancel_buttons[1];
+        click(&mut app, &mut serve, cancel1.x + 1, cancel1.y);
+        assert_eq!(
+            app.local_queue,
+            vec![QueuedPrompt::text_only("第一问"), QueuedPrompt::text_only("第三问")]
+        );
+        assert!(serve.sent.is_empty(), "cancel removes; it sends nothing");
+        assert!(app.lines.iter().any(|l| l.text.contains("已移除排队 #2")));
+
+        // Edit on the new first: its text returns to the input box; the half-written draft
+        // is stashed, not lost
+        app.input = "写到一半".chars().collect();
+        app.cursor = app.input.len();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (edit0, _) = app.queue_edit_buttons[0];
+        click(&mut app, &mut serve, edit0.x + 1, edit0.y);
+        assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第三问")]);
+        assert_eq!(input_text(&app), "第一问");
+        let stashed: String = app.stashed_draft.as_ref().unwrap().input.iter().collect();
+        assert_eq!(stashed, "写到一半", "the draft went to the stash");
+        assert!(serve.sent.is_empty(), "edit does not send");
+        assert!(app.lines.iter().any(|l| l.text.contains("排队 #1") && l.text.contains("输入框")));
+
+        // the box is emptied (the edited prompt was sent or cleared): the dialog's e edits
+        // the selected row
+        app.input.clear();
+        app.cursor = 0;
+        app.run_slash("/queue", &mut serve);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert!(
+            app.queue_buttons.iter().any(|(_, a)| *a == QueueAction::Edit(0)),
+            "an Edit button per row"
+        );
+        app.handle(
+            Event::Key(crossterm::event::KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)),
+            &mut serve,
+        );
+        assert!(app.local_queue.is_empty());
+        assert!(!app.queue_dialog, "the dialog closes once the queue is empty");
+        assert_eq!(input_text(&app), "第三问");
+
+        // nothing is lost when both the box and the stash hold text: the edit is refused
+        app.local_queue = vec![QueuedPrompt::text_only("第四问")];
+        app.input = "还在写".chars().collect();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (edit0, _) = app.queue_edit_buttons[0];
+        click(&mut app, &mut serve, edit0.x + 1, edit0.y);
+        assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第四问")], "stays queued");
+        assert_eq!(input_text(&app), "还在写");
     }
 }

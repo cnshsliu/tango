@@ -615,8 +615,12 @@ encodings; or change session files that already exist.
   ends; so do `/commit-push` and `/commit-pr`); the queue shows as a **Queued** panel fixed above the input (grok's queue), one line per
   prompt with a `↳ Steer` button each — Steer hands that prompt to the running turn at its next
   step instead of waiting for the turn to end (with no turn running it goes out at once), and the
-  title row collapses the list to one line; `/queue` opens a clickable dialog (per-item [并入当前]/[删], footer [全部并入]/[清空]);
-  it also works from the keyboard: ↑↓/`j` `k` or `1`–`9` select a row, Enter/`m` merges it, `d`/Delete
+  title row collapses the list to one line; `✎` (Edit) takes that prompt out of the queue and back
+  into the input box, text and image chips, to be changed and sent (a half-written draft goes to
+  the Alt+S stash first; with both the box and the stash full the edit waits and says so), and `✕`
+  (Cancel) drops it from the queue, sending nothing (ASCII mode: `e` and `x`). `/queue` opens a
+  clickable dialog (per-item [改]/[并入当前]/[删], footer [全部并入]/[清空]);
+  it also works from the keyboard: ↑↓/`j` `k` or `1`–`9` select a row, Enter/`m` merges it, `e` edits it, `d`/Delete
   removes it, `a` merges all, `c` clears, Esc/`q` closes. The dialog closes by itself once the
   queue is empty (merge all, clear, or the last item merged, removed or sent). `/todo` (your notes, pending ❓ choices and
   suggestions) works the same way: ↑↓/`j` `k`/`1`–`9` pick a row, Enter acts on it — on a note it
