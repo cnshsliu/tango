@@ -203,19 +203,18 @@ impl Serve {
         if ["off", "pause", "resume"].contains(&sub.as_str()) {
             {
                 let mut g = self.goal.lock().unwrap();
-                if sub == "off" {
-                    g.text = None;
+                match sub.as_str() {
+                    "off" => g.text = None,
+                    "pause" => g.paused = true,
+                    _ => {
+                        g.paused = false;
+                        g.rounds = 0;
+                    }
                 }
             }
+            // written after the change: a pause must survive /restart and resume
             self.persist_goal();
-            let mut g = self.goal.lock().unwrap();
-            if sub == "resume" {
-                g.paused = false;
-                g.rounds = 0;
-            }
-            if sub == "pause" {
-                g.paused = true;
-            }
+            let g = self.goal.lock().unwrap();
             return self.ok(
                 cmd,
                 json!({"goal": g.text, "paused": g.paused, "maxRounds": g.max_rounds}),

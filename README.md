@@ -327,7 +327,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
   the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on), interrupt stops it,
   ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
-  (`{text,maxRounds,paused}`): it survives a resume restart, and an external writer can set it while
+  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt clears the goal, and that sticks too), and an external writer can set it while
   the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
 - `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
 - `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
