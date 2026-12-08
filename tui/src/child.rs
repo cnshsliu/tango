@@ -180,19 +180,20 @@ mod tests {
         unsafe { std::env::set_var("TANGO_BIN", &script) };
         let (tx, rx) = std::sync::mpsc::channel();
         let mut serve = Serve::spawn(tx, 3, None, None, None).unwrap();
-        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        match &first {
-            Event::Server(epoch, v) => {
-                assert_eq!(*epoch, 3);
-                assert_eq!(v["type"], "hello", "{v}");
-                assert_eq!(v["argv"], "serve", "the subcommand is the client's to add");
+        // stdout and stderr are read on two threads: the log line may beat the hello
+        let (mut hello, mut log) = (None, None);
+        while hello.is_none() || log.is_none() {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Server(epoch, v) => hello = Some((epoch, v)),
+                Event::Stderr(l) => log = Some(l),
+                _ => panic!("unexpected event"),
             }
-            other => panic!("unexpected event"),
         }
-        assert!(matches!(
-            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-            Event::Stderr(l) if l == "a log"
-        ));
+        let (epoch, v) = hello.unwrap();
+        assert_eq!(epoch, 3);
+        assert_eq!(v["type"], "hello", "{v}");
+        assert_eq!(v["argv"], "serve", "the subcommand is the client's to add");
+        assert_eq!(log.as_deref(), Some("a log"));
         // commands are numbered from the epoch, and the child reads them
         let id = serve.command("status", vec![]);
         assert_eq!(id, 3_000_001);
