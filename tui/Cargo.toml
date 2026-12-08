@@ -11,6 +11,8 @@ unicode-width = "0.2.3"
 # the native core: the CLI (one-shot, task, doctor, serve) runs in this process, and the
 # session's serve child is this same binary with `serve`
 tango-core = { path = "../crates/tango-core" }
+# the client side of serve (spawn, framing): the same crate the ACP adapter and a desktop face use
+tango-client = { path = "../crates/tango-client" }
 
 # the terminal background probe reads the tty's fd directly: a POSIX thing
 [target.'cfg(unix)'.dependencies]

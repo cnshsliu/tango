@@ -36,7 +36,7 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked -p tango-core
+      - run: cargo test --locked -p tango-core -p tango-client
       # the repo guards (docs coverage, hook-event tests) are Rust too: no Node anywhere
       - run: cargo build --locked -p tango-guard
       - run: target/debug/tango-guard docs-check
@@ -74,7 +74,7 @@ jobs:
       - run: cargo test --release --locked
         working-directory: tui
       # tui's run covers the TUI only: the core's own tests are the core package's
-      - run: cargo test --release --locked -p tango-core
+      - run: cargo test --release --locked -p tango-core -p tango-client
 
   build:
     name: package ${{ matrix.platform }}

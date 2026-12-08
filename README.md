@@ -1470,6 +1470,9 @@ crates/tango-core/src/        the core: a Rust library (tango-core), no UI
   serve.rs, serve_*.rs   tango serve: JSONL protocol for external UIs (the TUI seam)
   cli.rs          one-shot / task / doctor / serve / login entry
   bin/tango-serve.rs   `serve` as a stand-alone binary
+crates/tango-client/src/     the client side of serve (the tango-client crate): start the process,
+                             number its commands, take its lines — what the TUI, `tango acp` and a
+                             desktop face share; it knows the transport, not what the frames mean
 tui/src/                     the TUI (a Rust binary that embeds the core): app.rs is the screens,
                              launch.rs the entry, keys.rs the key actions, lang.rs the two languages
 crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard

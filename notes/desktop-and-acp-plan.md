@@ -128,8 +128,8 @@ ACP（Agent Client Protocol，Zed 发起，goose、Gemini CLI、JetBrains 等支
 
 - `tango acp`：一个薄适配进程。上线是 ACP 的 JSON-RPC，下线用 `tango-client` 拉起并驱动一个 `tango serve`。
 - 一条 ACP 连接对应一个 Tango 会话（最简单，也够用）；`session/load` 用 Tango 的会话 id 恢复。
-- 协议类型优先用社区 Rust crate `agent-client-protocol`（schema 由官方定义生成）；若其版本落后于需要的字段，
-  则改为手写 serde 类型并用官方 schema 的样例做黄金测试。二选一在动工第一天定。
+- 协议类型用社区 Rust crate `agent-client-protocol`（schema 由官方定义生成）；它同时是测试里的参考客户端。
+  若其版本落后于需要的字段，则改为手写 serde 类型，并保留同一个 crate 做一致性对照。
 
 ### 5.3 映射表
 
@@ -150,11 +150,21 @@ ACP（Agent Client Protocol，Zed 发起，goose、Gemini CLI、JetBrains 等支
 | `available_commands_update` / `current_mode_update` + `session/set_mode` | 斜杠命令清单 / `set_plan` | 模式：默认、计划 |
 | 扩展 `_meta.tango.*` | `predict`、`task_progress`、`retry`、`diagnostics`、`?choice` / `?todos` | ACP 明确允许用 `_meta` 放扩展；不认识 `_meta` 的客户端照常工作 |
 
-### 5.4 验证
+### 5.4 验证：全自动，不靠人工在编辑器里点
 
-- **黄金测试**：录下一段真实 serve 帧，断言适配器输出的 JSON-RPC 序列逐字节稳定；反向同理。
-- **协议往返测试**：以一个最简 ACP 客户端的身份跑完 初始化 → 新建 → 提问 → 工具 → 权限 → 取消 → 载入。
-- **互通验证**：在 Zed 里把外部 agent 指向 `tango acp`，手工过一遍上面的流程。
+四层，全部进 CI，任何一层红了都不能合并：
+
+1. **映射黄金测试**（单元）：录制一段真实的 serve 帧，断言适配器输出的 JSON-RPC 逐字节稳定；
+   反向（ACP 请求 → serve 命令）同理。新增映射必须先加一对样例。
+2. **schema 一致性**：适配器发出的每一条消息，都再用官方 `agent-client-protocol` crate 的类型
+   反序列化一遍。发得出去但官方类型读不回来的，就是不合规范。
+3. **协议往返**（端到端，真实进程）：测试扮演客户端，拉起真实的 `tango acp` 二进制，
+   后面接真实 `tango serve` 和本地假模型，跑完 初始化 → 新建 → 提问 → 流式 → 工具 →
+   权限往返 → 中断（必须在 1.5 s 内返回 `cancelled`）→ 载入恢复。中断的时延也在这里断言。
+4. **参考实现对照**：客户端一侧不用测试里手写的解析，而是用官方 crate 的客户端类型来发和收；
+   适配器因此始终对着「真实客户端会怎么讲」在测，而不是对着自己想象中的协议。
+
+真实编辑器（Zed 等）的手工冒烟不再作为验收条件，只作为可选的补充。
 
 ### 5.5 工作量
 

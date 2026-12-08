@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
-use std::io::{BufRead, BufReader, Write};
-use std::process::{Child, Command, Stdio};
+use std::time::Duration;
+#[cfg(test)] // the mock's stand-in child
+use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 
@@ -21,9 +22,13 @@ pub enum Event {
 }
 
 /// Owns the `tango serve` child process: JSONL out, frames in.
+///
+/// The process, its reader threads and the line framing are `tango_client::Child` (shared with
+/// the other faces of serve); this adds what is the TUI's own: the event lane with the child's
+/// epoch on every frame, and per-epoch request numbering.
 pub struct Serve {
-    child: Child,
-    stdin: std::process::ChildStdin,
+    /// None only once the child has been taken by a session switch; it is always Some here
+    child: Option<tango_client::Child>,
     next_id: u64,
     pub epoch: u64,
     #[cfg(test)]
@@ -40,74 +45,52 @@ impl Serve {
         mode: Option<&str>,
         model: Option<&str>,
     ) -> std::io::Result<Self> {
-        // TANGO_BIN can hold args too (a quoted path with spaces is split by split_bin).
-        let bin = std::env::var("TANGO_BIN").unwrap_or_else(|_| "tango".into());
-        let parts = split_bin(&bin);
-        let mut cmd = Command::new(parts.first().map(String::as_str).unwrap_or("tango"));
-        for a in parts.iter().skip(1) {
-            cmd.arg(a);
-        }
-        cmd.arg("serve")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(id) = resume {
-            cmd.env("TANGO_RESUME", id);
-        } else if mode.is_some() {
-            cmd.env_remove("TANGO_RESUME"); // respawn for /new: a fresh session
-        }
-        if let Some(m) = mode {
-            // respawns keep the live permission mode; the model pin is only carried into /new —
-            // a resumed session brings back its own model (or the saved default)
-            cmd.env("TANGO_MODE", m);
-            match model {
-                Some(id) => cmd.env("TANGO_MODEL", id),
-                None => cmd.env_remove("TANGO_MODEL"),
-            };
-        }
-        let mut child = cmd.spawn()?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr = child.stderr.take().unwrap();
-
-        thread::spawn({
-            let tx = tx.clone();
-            move || {
-                let mut r = BufReader::new(stdout);
-                let mut line = String::new();
-                while r.read_line(&mut line).unwrap_or(0) > 0 {
-                    if let Ok(v) = serde_json::from_str::<Value>(line.trim())
-                        && tx.send(Event::Server(epoch, v)).is_err()
-                    {
-                        return; // main loop gone
+        let (lines, rx) = std::sync::mpsc::channel::<tango_client::Line>();
+        let child = tango_client::Child::spawn(
+            &tango_client::Spec {
+                bin: None,
+                resume,
+                mode,
+                model,
+                cwd: None,
+            },
+            lines,
+        )?;
+        // the frames cross onto the TUI's lane with the epoch stamped: a killed serve's late
+        // output is filtered out before it reaches the app
+        thread::spawn(move || {
+            while let Ok(line) = rx.recv() {
+                let event = match line {
+                    tango_client::Line::Out(l) => match serde_json::from_str::<Value>(&l) {
+                        Ok(v) => Some(Event::Server(epoch, v)),
+                        Err(_) => None,
+                    },
+                    tango_client::Line::Err(l) => Some(Event::Stderr(l)),
+                    tango_client::Line::Gone => Some(Event::Gone(epoch)),
+                };
+                match event {
+                    Some(e) => {
+                        if tx.send(e).is_err() {
+                            return; // main loop gone
+                        }
                     }
-                    line.clear();
-                }
-                let _ = tx.send(Event::Gone(epoch));
-            }
-        });
-        thread::spawn({
-            let tx = tx.clone();
-            move || {
-                let mut r = BufReader::new(stderr);
-                let mut line = String::new();
-                while r.read_line(&mut line).unwrap_or(0) > 0 {
-                    let l = line.trim_end().to_string();
-                    if !l.is_empty() && tx.send(Event::Stderr(l)).is_err() {
-                        return;
-                    }
-                    line.clear();
+                    // a line of stdout that is not JSON: stdout is protocol-only, drop it
+                    None => {}
                 }
             }
         });
         Ok(Self {
-            child,
-            stdin,
+            child: Some(child),
             next_id: epoch * 1_000_000,
             epoch,
             #[cfg(test)]
             sent: Vec::new(),
         })
+    }
+
+    #[cfg(test)] // the test checks that the child is reaped
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map(|c| c.pid()).unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -119,15 +102,11 @@ impl Serve {
         let mut command = Command::new("cmd");
         #[cfg(windows)]
         command.args(["/c", "pause"]);
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
+        command.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let child = tango_client::Child::start(command, tx).unwrap();
         Self {
-            stdin: child.stdin.take().unwrap(),
-            child,
+            child: Some(child),
             next_id: 0,
             epoch: 0,
             sent: Vec::new(),
@@ -156,8 +135,9 @@ impl Serve {
     fn write_line(&mut self, line: &str) {
         #[cfg(test)]
         self.sent.push(line.to_string());
-        let _ = writeln!(self.stdin, "{line}");
-        let _ = self.stdin.flush();
+        if let Some(c) = self.child.as_mut() {
+            c.send_line(line);
+        }
     }
 }
 
@@ -167,71 +147,75 @@ impl Serve {
     pub fn shutdown(&mut self, reason: &str) {
         self.write_line(&json!({ "cmd": "shutdown", "reason": reason }).to_string());
         #[cfg(not(test))]
-        {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
-            while std::time::Instant::now() < deadline {
-                if matches!(self.child.try_wait(), Ok(Some(_))) {
-                    return;
-                }
-                thread::sleep(std::time::Duration::from_millis(20));
-            }
+        if let Some(c) = self.child.as_mut() {
+            c.shutdown_after(Duration::from_millis(3000));
         }
     }
-}
-
-impl Drop for Serve {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        // reap it: an unreaped child stays a zombie until the TUI exits, and the next serve's
-        // lock check (`process.kill(pid, 0)`) treats a zombie as a live concurrent session
-        let _ = self.child.wait();
-    }
-}
-
-/// Split a `TANGO_BIN` value into program and arguments. A part may be double-quoted: a
-/// Windows install lives under `C:\Program Files`, or in a user directory with a space in its
-/// name, and the launcher quotes such paths when it writes the variable.
-fn split_bin(bin: &str) -> Vec<String> {
-    let mut parts = Vec::new();
-    let mut cur = String::new();
-    let mut quoted = false;
-    for c in bin.chars() {
-        match c {
-            '"' => quoted = !quoted,
-            c if c.is_whitespace() && !quoted => {
-                if !cur.is_empty() {
-                    parts.push(std::mem::take(&mut cur));
-                }
-            }
-            c => cur.push(c),
-        }
-    }
-    if !cur.is_empty() {
-        parts.push(cur);
-    }
-    parts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The real path, with a stand-in binary: frames come back as Server events, stderr as
+    /// Stderr, and what the TUI writes reaches the child's stdin.
+    #[cfg(unix)]
     #[test]
-    fn tango_bin_parts_may_be_quoted() {
-        assert_eq!(split_bin("node /opt/t/bin/tango.js"), ["node", "/opt/t/bin/tango.js"]);
-        assert_eq!(split_bin("tango"), ["tango"]);
-        assert_eq!(split_bin("  "), Vec::<String>::new());
-        assert_eq!(
-            split_bin(r#""C:\Program Files\nodejs\node.exe" "C:\Users\L Wang\tango\bin\tango.js""#),
-            [r"C:\Program Files\nodejs\node.exe", r"C:\Users\L Wang\tango\bin\tango.js"]
-        );
+    fn a_spawned_serves_frames_reach_the_event_lane() {
+        static ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV.lock().unwrap();
+        let d = std::env::temp_dir().join(format!("tango-serve-lane-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let script = d.join("fake-tango");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\nprintf '{\"type\":\"hello\",\"argv\":\"%s\"}\\n' \"$*\"\necho a log >&2\nread line\necho \"$line\"\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let saved = std::env::var_os("TANGO_BIN");
+        // no other test spawns a serve, and the guard above keeps the variable ours
+        unsafe { std::env::set_var("TANGO_BIN", &script) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut serve = Serve::spawn(tx, 3, None, None, None).unwrap();
+        let first = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match &first {
+            Event::Server(epoch, v) => {
+                assert_eq!(*epoch, 3);
+                assert_eq!(v["type"], "hello", "{v}");
+                assert_eq!(v["argv"], "serve", "the subcommand is the client's to add");
+            }
+            other => panic!("unexpected event"),
+        }
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Event::Stderr(l) if l == "a log"
+        ));
+        // commands are numbered from the epoch, and the child reads them
+        let id = serve.command("status", vec![]);
+        assert_eq!(id, 3_000_001);
+        let echo = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        match &echo {
+            Event::Server(_, v) => assert_eq!(v["cmd"], "status", "{v}"),
+            other => panic!("unexpected event"),
+        }
+        drop(serve);
+        unsafe {
+            match saved {
+                Some(v) => std::env::set_var("TANGO_BIN", v),
+                None => std::env::remove_var("TANGO_BIN"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[cfg(unix)] // `kill -0` is how it looks for the zombie
     #[test]
     fn dropping_serve_reaps_the_child() {
         let serve = Serve::mock();
-        let pid = serve.child.id().to_string();
+        let pid = serve.pid().to_string();
         drop(serve);
         // `kill -0` succeeds on a zombie; it must fail once the child is reaped
         let alive = Command::new("kill")
