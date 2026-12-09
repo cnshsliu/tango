@@ -337,14 +337,24 @@ mod tests {
         let mut cmd = Command::new("/bin/sh");
         cmd.args(["-c", "echo one; echo log >&2; read x; echo \"got $x\""]);
         let mut child = Child::start(cmd, tx).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Line::Out("one".into()));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Line::Err("log".into()));
+        // stdout and stderr are two pipes read on two threads: no order between them
+        let mut first = vec![
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        ];
+        first.sort_by_key(|l| matches!(l, Line::Err(_)));
+        assert_eq!(first, vec![Line::Out("one".into()), Line::Err("log".into())]);
         child.notify(&json!({"cmd": "x"}));
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(5)).unwrap(),
             Line::Out("got {\"cmd\":\"x\"}".into())
         );
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), Line::Gone);
+        // Gone is stdout closing; the process may need a moment more to be reapable
+        let t = std::time::Instant::now();
+        while !child.exited() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(child.exited(), "the child left on its own");
     }
 
