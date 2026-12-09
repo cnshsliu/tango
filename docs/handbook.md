@@ -130,8 +130,11 @@ terminals without 24-bit color; once idle, or with `/animations off`, it is a fl
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
 are sent in order when the turn ends. They show in a **Queued** panel right above the input box,
-one line each with a `↳ Steer` button: click Steer and that prompt joins the running turn at its
-next step instead of waiting for the turn to end (when nothing runs, it is sent at once). `✎` beside it takes that prompt out of the queue and
+one line each with a `↳ Steer` button: click Steer and the running turn stops at once; its prompt
+runs again with the queued prompt appended as `（补充）…`, as one new prompt. What the stopped attempt
+had written leaves the chat and the conversation, and the prompt's bubble shows the combined text
+(when nothing runs, the queued prompt is sent at once). File edits the stopped attempt already made
+stay; `/undo` rewinds them if you want them gone. `✎` beside it takes that prompt out of the queue and
 back into the input box — text and image chips — to change and send it; what you were typing goes
 to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
 the prompt from the queue and sends nothing. Click the

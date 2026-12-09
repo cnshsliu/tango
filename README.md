@@ -617,8 +617,12 @@ encodings; or change session files that already exist.
 
 - **Prompt queue** (while a turn runs): Enter enqueues locally (sent in order when the turn
   ends; so do `/commit-push` and `/commit-pr`); the queue shows as a **Queued** panel fixed above the input (grok's queue), one line per
-  prompt with a `↳ Steer` button each — Steer hands that prompt to the running turn at its next
-  step instead of waiting for the turn to end (with no turn running it goes out at once), and the
+  prompt with a `↳ Steer` button each — Steer stops the running turn at once and runs its prompt
+  again with that queued prompt appended (`<prompt>\n\n（补充）<queued>`, images too) as one new
+  prompt: the stopped attempt leaves the conversation and the chat, and the bubble shows the
+  combined prompt (with no turn running it goes out at once as its own prompt). Steer applies to
+  your own prompts; an auto-started turn (goal, loop, autorun) takes it as a prompt of its own. The
+  stopped attempt's file edits stay (rewind with `/undo` if needed), and the
   title row collapses the list to one line; `✎` (Edit) takes that prompt out of the queue and back
   into the input box, text and image chips, to be changed and sent (a half-written draft goes to
   the Ctrl+S stash first; with both the box and the stash full the edit waits and says so), and `✕`
@@ -861,6 +865,7 @@ way. A refusal that ends the stream instead (`finish_reason: sensitive/content_f
 turn with `stopReason: "content_filter"` and the same reply data.
 
 Other frames: `notice` (a chat-line message such as a skipped config file or goal status),
+`steered` (`text`, `display` when the prompt had one: a steer stopped the running prompt, which starts over as this combined prompt — the client replaces the prompt's bubble and drops the stopped attempt's output),
 `retry` (`attempt`, `max`, `reason`, `delayMs`, `text`: a model request failed before any output —
 including an `error` event or a stall inside an HTTP 200 stream — and is retried after `delayMs`;
 the TUI prints `text` as a muted line),
@@ -891,7 +896,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | worktrees | `worktree_create` (`name`, `base`), `worktree_list`, `worktree_merge` (`name`), `worktree_remove` (`name`, `force`) |
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
-| during a turn | `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
+| during a turn | `steer` (`text`, `images`: stops the running user prompt at once and runs it again with this after it, as one prompt answered under the original prompt's id; → `steered`: false when no user prompt is running, so the client sends the words as their own prompt), `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
 | login | `login` (`provider` `grok`; empty = status → `{provider,loggedIn,email,expired}` or an error when not logged in; with `grok` it runs the PKCE flow beside the queue, reports by `notice`, answers `{provider,loggedIn:true,email}`, plus `model` — and `effortDropped` when the session's effort does not fit — when it switched the session to the login's flagship `xai/…` model because it was on no `xai/…` model; the config default is not rewritten), `logout` (`provider`) — the session is `~/.grok/auth.json`, the one the Grok CLI reads; xAI model specs without their own key use it |
 | someday | `someday` (`text`: empty lists `{items:[{n,id,createdAt,cwd,text}]}`, other text appends to `~/.tango/someday.json` and answers `added` + `items`, `rm <n>` removes that line of the list) — kept for reference only: never in the context, never shown to the model |
 | sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |

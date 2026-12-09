@@ -601,6 +601,8 @@ enum Pending {
     Remember,
     Skills,
     Goal,
+    /// Steer on a queued prompt: serve stops the running prompt and reruns it with these words
+    Steer,
     /// /goal <text>: a new goal — once serve confirms it, the work on it starts at once
     GoalSet,
     Loop,
@@ -2631,6 +2633,9 @@ pub struct App {
     current_prompt: Option<String>,
     /// prompts entered while a turn runs: sent locally in order when it finishes
     local_queue: Vec<QueuedPrompt>,
+    /// queued prompts handed to the running turn by Steer, until serve answers (request id →
+    /// the prompt: put back in the queue if there was no turn left to steer)
+    steering: std::collections::HashMap<u64, QueuedPrompt>,
     /// slash commands serve runs only once the running turn is over (WAITS_FOR_TURN), typed
     /// while it ran: sent in the order typed when it ends
     deferred: Vec<String>,
@@ -2903,6 +2908,7 @@ impl App {
             chat_last_click: None,
             current_prompt: None,
             local_queue: Vec::new(),
+            steering: std::collections::HashMap::new(),
             deferred: Vec::new(),
             queue_dialog: false,
             queue_sel: 0,
@@ -4375,7 +4381,14 @@ impl App {
     /// would have sent them (steering wakes the session either way).
     fn steer_queued(&mut self, serve: &mut Serve, idx: usize) {
         if self.busy {
-            self.queue_supplement_one(serve, idx);
+            // the running prompt stops and runs again with these words after it
+            if let Some(q) = self.local_queue.get(idx).cloned() {
+                self.local_queue.remove(idx);
+                self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
+                let id = serve.command("steer", prompt_extras(q.text.clone(), q.images.clone()));
+                self.pending.push((id, Pending::Steer));
+                self.steering.insert(id, q);
+            }
             return;
         }
         if let Some(q) = self.local_queue.get(idx).cloned() {
@@ -10725,6 +10738,27 @@ impl App {
                     );
                 }
             }
+            "steered" => {
+                // the running prompt was stopped and starts over with the steered words: its
+                // bubble shows the combined prompt, and what the stopped attempt printed goes
+                self.thinking.clear();
+                self.stream.clear();
+                self.running_tools.clear();
+                self.tool_args.clear();
+                if let Some(u) = self.lines.iter().rposition(|l| l.prompt_state == Some(PromptState::Running)) {
+                    self.lines.truncate(u + 1);
+                    let text = v["display"].as_str().or(v["text"].as_str()).unwrap_or("").to_string();
+                    let state = self.lines[u].prompt_state;
+                    self.lines.pop();
+                    self.push_user(&text);
+                    if let Some(line) = self.lines.last_mut() {
+                        line.prompt_state = state;
+                    }
+                }
+                self.turn_started = Some(std::time::Instant::now());
+                self.turn_chars = 0;
+                self.turn_begun();
+            }
             "predict" => {
                 // the choices panel carries them, whatever their number (see `show_predictions`)
                 if self.permission.is_some() || self.picker.is_some() || self.viewer.is_some() {
@@ -12294,6 +12328,19 @@ impl App {
                                 self.push(t("暂无技能 · /save-as-skill 从会话蒸馏", "No skills yet · /save-as-skill distils one from this session"), Tone::Muted);
                             } else {
                                 self.picker = Some(Picker::new(PickerKind::Skills, items));
+                            }
+                        }
+                        (Pending::Steer, ok) => {
+                            let q = self.steering.remove(&id);
+                            match (ok && d["steered"] == json!(true), q) {
+                                (true, Some(q)) => {
+                                    let head: String = q.label.clone().unwrap_or(q.text.clone()).lines().next().unwrap_or("").chars().take(40).collect();
+                                    self.push(tr!("↳ 已并入当前提问，正在重新处理：{head}" | "↳ Steered into the running prompt, which starts over with it: {head}"), Tone::Success);
+                                }
+                                // no turn to steer after all: the words go out as their own prompt
+                                (false, Some(q)) if !self.busy => self.submit_prompt_display(serve, q.text, q.label, q.images),
+                                (false, Some(q)) => self.local_queue.insert(0, q),
+                                (_, None) => {}
                             }
                         }
                         (k @ (Pending::Goal | Pending::GoalSet), true) => match d["goal"].as_str() {
@@ -19735,7 +19782,7 @@ mod tests {
     }
 
     #[test]
-    fn steer_hands_a_queued_prompt_to_the_running_turn_or_sends_it_when_idle() {
+    fn steer_stops_the_running_prompt_and_reruns_it_with_the_queued_words_or_sends_them_when_idle() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -19743,13 +19790,39 @@ mod tests {
         app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        // click Steer on the second prompt: it leaves the queue and rides the running turn
+        // the running prompt, with what its stopped attempt printed so far
+        app.push_user("写发布说明");
+        app.lines.last_mut().unwrap().prompt_state = Some(PromptState::Running);
+        app.push("旧的半截回答", Tone::Text);
+        // click Steer on the second prompt: it leaves the queue and goes to serve as a steer
         let (rect, _) = app.queue_steer_buttons[1];
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("请部署")]);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("supplement"), Some("部署完后测试")));
-        assert!(app.lines.iter().any(|l| l.text.contains("已并入当前回合：部署完后测试")));
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("部署完后测试")));
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": true}}), &mut serve);
+        assert!(app.lines.iter().any(|l| l.text.contains("正在重新处理：部署完后测试")));
+        // serve stopped the turn and reruns the prompt with the steer after it: the bubble shows
+        // the combined prompt, and the stopped attempt's output is gone
+        app.frame(json!({"type": "steered", "text": "写发布说明\n\n（补充）部署完后测试"}), &mut serve);
+        let u = app.lines.iter().rposition(|l| l.tone == Tone::User).unwrap();
+        assert!(app.lines[u].text.contains("写发布说明") && app.lines[u].text.contains("（补充）部署完后测试"), "{:?}", app.lines[u].text);
+        assert_eq!(app.lines[u].prompt_state, Some(PromptState::Running));
+        assert!(!app.lines.iter().any(|l| l.text.contains("旧的半截回答")), "the stopped attempt's output left");
+        assert!(app.busy, "the same turn goes on");
+        // a steer that found no turn (it ended just then) goes out as a prompt of its own
+        app.local_queue.push(QueuedPrompt::text_only("晚到的"));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (rect, _) = app.queue_steer_buttons[1];
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        let late: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(late["cmd"], "steer");
+        app.busy = false;
+        app.frame(json!({"type": "result", "id": late["id"], "ok": true, "data": {"steered": false}}), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("晚到的")));
+        app.frame(json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}), &mut serve);
+        app.local_queue = vec![QueuedPrompt::text_only("请部署")];
         // idle: Steer sends the prompt now — steering wakes the session either way
         app.busy = false;
         terminal.draw(|f| app.draw(f)).unwrap();

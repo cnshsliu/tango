@@ -42,6 +42,10 @@ struct Flow {
     running_text: Option<String>,
     queued: Vec<(String, u64)>,
     gen: u64,
+    /// a user prompt is running and can still take a steer (closed under this lock at its end)
+    steer_open: bool,
+    /// steered messages (text, image paths) waiting for the running prompt to stop and rerun
+    steer: Vec<(String, Vec<String>)>,
 }
 
 #[derive(Default)]
@@ -1835,11 +1839,53 @@ impl Serve {
             .filter(|d| !d.is_empty())
             .map(String::from);
         let out = self.out.clone();
-        let r = agent.prompt(&text, images, display.as_deref(), &mut |ev: &Value| {
-            if ev["type"] != "done" {
-                out.send(json!({"type": "stream", "event": ev}));
+        let (mut text, mut images, mut display) = (text, images, display);
+        let gen0 = self.flow.lock().unwrap().gen;
+        if !auto {
+            self.flow.lock().unwrap().steer_open = true;
+        }
+        let r = loop {
+            let before = self.st().entry_count();
+            let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
+                if ev["type"] != "done" {
+                    out.send(json!({"type": "stream", "event": ev}));
+                }
+            });
+            // Steer: the turn was stopped for it. Drop that turn from the conversation and run
+            // the prompt again with the steered words after it, as one prompt, same id.
+            let steers = {
+                let mut f = self.flow.lock().unwrap();
+                // an interrupt since the turn started (flow.gen moved) wins over a steer
+                let s = if f.gen == gen0 { std::mem::take(&mut f.steer) } else { Vec::new() };
+                if s.is_empty() {
+                    f.steer_open = false;
+                    f.steer.clear();
+                }
+                s
+            };
+            if steers.is_empty() {
+                break r;
             }
-        });
+            let _ = self.st().rewind_to(before.saturating_sub(1));
+            for (t, paths) in steers {
+                let t = crate::jsstr::trim(&t).to_string();
+                if !t.is_empty() {
+                    text = format!("{text}\n\n（补充）{t}");
+                    display = display.map(|d| format!("{d}\n（补充）{t}"));
+                }
+                match crate::misc::load_images(&paths, &cwd) {
+                    Ok(i) => images.extend(i),
+                    Err(e) => self.notice(e),
+                }
+            }
+            self.deny_pending();
+            self.abort.store(false, Ordering::SeqCst);
+            let mut f = json!({"type": "steered", "text": text});
+            if let Some(d) = &display {
+                f["display"] = json!(d);
+            }
+            out.send(f);
+        };
         match &r {
             // auto-started turns (goal, loop, autorun) are not answered by the user: no prediction
             Ok(m) => {
@@ -2532,6 +2578,32 @@ impl Serve {
             "interrupt" => {
                 self.interrupt();
                 self.persist_goal();
+            }
+            "steer" => {
+                // Steer: the running prompt stops now and runs again with these words after it
+                let text = cmd["text"].as_str().unwrap_or("").to_string();
+                let paths: Vec<String> = cmd["images"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
+                    return self.fail(&cmd, "steer: empty text");
+                }
+                let taken = {
+                    let mut f = self.flow.lock().unwrap();
+                    if f.steer_open {
+                        f.steer.push((text, paths));
+                    }
+                    f.steer_open
+                };
+                if !taken {
+                    // nothing to steer (the turn just ended, or it is not a user prompt):
+                    // the client sends the words as a prompt of their own
+                    return self.ok(&cmd, json!({"steered": false}));
+                }
+                self.deny_pending();
+                self.abort.store(true, Ordering::SeqCst);
+                self.ok(&cmd, json!({"steered": true}));
             }
             "editlast" => {
                 // one-key "edit my last prompt": interrupt the running turn (wait for the abort to
