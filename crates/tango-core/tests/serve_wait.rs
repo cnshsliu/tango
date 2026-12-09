@@ -127,7 +127,7 @@ fn fake_model(hits: Arc<AtomicUsize>) -> String {
                 }
                 let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
                 let delta = if first {
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "timeout": 30}).to_string()}}]})
+                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "timeout": 2400}).to_string()}}]})
                 } else {
                     json!({"content": "done"})
                 };
@@ -172,6 +172,29 @@ fn a_sleeping_turn_is_told_where_the_wait_belongs() {
         .unwrap_or_else(|| panic!("the guard spoke: {items:?}"));
     assert!(note["text"].as_str().unwrap().contains("background"), "{note}");
     assert_eq!(hits.load(Ordering::SeqCst), 2, "the turn still finished normally");
+    s.shutdown();
+}
+
+/// A single call that would outlive the budget — the CI wait, `timeout: 2400` — is killed at
+/// the budget and the output tells the model so. Before this, the loop's look at the clock
+/// only ever happened between calls, so one call could hold the turn for as long as it asked.
+#[test]
+fn a_tool_is_killed_at_the_turn_s_deadline() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home("deadline", json!({"sleepSeconds": 0, "minutes": 0, "repeats": 0, "turnMinutes": 0.02}), hits.clone());
+    let mut s = start(&h);
+    let t0 = std::time::Instant::now();
+    let r = s.prompt("wait for CI");
+    let took = t0.elapsed();
+    assert_eq!(r["ok"], true, "{r}");
+    // 0.02 min = 1.2 s; the tool asked for `sleep 2` with a 30 s timeout: the deadline, not
+    // the timeout, ended it, and the turn ended with it (one model round trip)
+    assert!(took < Duration::from_secs(4), "the deadline cut the call: {took:?}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the model was not asked again");
+    let items = s.cmd(json!({"cmd": "history"}))["data"]["items"].clone();
+    let text = serde_json::to_string(&items).unwrap();
+    assert!(text.contains("time budget ran out"), "the tool says why it was killed: {text}");
+    assert!(text.contains("stops here"), "and the turn ends with the guard's note: {text}");
     s.shutdown();
 }
 

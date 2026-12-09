@@ -145,6 +145,9 @@ pub trait ToolExec: Send {
     fn has(&self, name: &str) -> bool;
     fn schemas(&self) -> Vec<Value>;
     fn writes(&self, name: &str, input: &Value) -> bool;
+    /// `deadline`: when set, a long-running tool (foreground bash) is killed there, whatever
+    /// its own timeout — the turn's time budget (`waitGuard.turnMinutes`), so a turn cannot
+    /// spend its last minutes inside one call.
     fn execute(
         &mut self,
         name: &str,
@@ -152,6 +155,7 @@ pub trait ToolExec: Send {
         cwd: &str,
         session_id: &str,
         abort: &Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Value, String>;
 }
 /// The event bus: returns a veto ({block, reason}) when a listener blocks the event. Listeners
@@ -626,9 +630,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let t0 = std::time::Instant::now();
         let sid = self.st().id.clone();
         let abort = self.abort.clone();
+        let deadline = self.wait_guard.as_ref().and_then(|g| g.deadline());
         let mut result = match self
             .tools
-            .execute(&name, &call["input"], &self.cwd(), &sid, &abort)
+            .execute(&name, &call["input"], &self.cwd(), &sid, &abort, deadline)
         {
             Ok(r) => r,
             Err(e) => {
@@ -1082,6 +1087,7 @@ mod tests {
             _cwd: &str,
             _s: &str,
             abort: &Arc<AtomicBool>,
+            _deadline: Option<std::time::Instant>,
         ) -> Result<Value, String> {
             if self.0 {
                 abort.store(true, Ordering::Relaxed);

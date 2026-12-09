@@ -78,7 +78,7 @@
         },
         "timeout": {
           "type": "number",
-          "description": "Seconds (default 120; ignored when background)"
+          "description": "Seconds (default 120, at most 600; ignored when background). A wait longer than that — a CI run, a build — is not a foreground call: run it as background: true and read process_logs, or end the turn and let the user come back."
         },
         "background": {
           "type": "boolean",

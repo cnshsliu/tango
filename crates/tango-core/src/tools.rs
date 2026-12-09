@@ -389,6 +389,20 @@ pub fn bash_tool_abortable(
     timeout_secs: f64,
     abort: Option<&Arc<AtomicBool>>,
 ) -> Value {
+    bash_tool_until(cwd, command, timeout_secs, abort, None)
+}
+
+/// Foreground bash with a deadline from outside: the turn's time budget (`waitGuard`).
+/// `deadline` is an `Instant` the call must not run past, whatever `timeout` it asked for;
+/// the command is killed there and the output says so, so the model knows the turn is ending
+/// and why — and does not start another hour-long call.
+pub fn bash_tool_until(
+    cwd: &str,
+    command: &str,
+    timeout_secs: f64,
+    abort: Option<&Arc<AtomicBool>>,
+    deadline: Option<std::time::Instant>,
+) -> Value {
     let inv = shell_invocation(command, false, false);
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
@@ -523,6 +537,7 @@ pub fn bash_tool_abortable(
     let start = std::time::Instant::now();
     let mut killed = false;
     let mut interrupted = false;
+    let mut budget_out = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
@@ -530,6 +545,13 @@ pub fn bash_tool_abortable(
                 // an interrupt (Ctrl+C) reaches a running command: kill the group at once
                 if abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
                     interrupted = true;
+                    kill_process_tree(child.id());
+                    let _ = child.wait();
+                    break None;
+                }
+                // the turn's time budget ran out while this ran: same kill, its own line
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    budget_out = true;
                     kill_process_tree(child.id());
                     let _ = child.wait();
                     break None;
@@ -567,6 +589,9 @@ pub fn bash_tool_abortable(
     let mut body = out.lock().unwrap().clone();
     if killed {
         body += &format!("\n[killed after {timeout_secs}s]");
+    }
+    if budget_out {
+        body += "\n[killed: the turn's time budget ran out (waitGuard.turnMinutes) — the turn ends here; run long waits as background: true]";
     }
     if interrupted {}
     let body = truncate(body.trim_end(), MAX_OUTPUT);
@@ -650,6 +675,28 @@ mod tests {
             .ends_with("[exit 3]"));
         let _ = std::fs::remove_dir_all(&d);
     }
+    /// A deadline from outside ends the call whatever timeout it asked for, and says why.
+    #[test]
+    #[cfg(unix)]
+    fn a_deadline_ends_the_call_and_says_why() {
+        let d = tmp("bash-deadline");
+        let t0 = std::time::Instant::now();
+        let r = bash_tool_until(
+            &d.to_string_lossy(),
+            "echo before; sleep 30",
+            600.0,
+            None,
+            Some(std::time::Instant::now() + Duration::from_millis(600)),
+        );
+        let took = t0.elapsed();
+        assert!(took < Duration::from_secs(5), "the deadline cut it short: {took:?}");
+        let text = r["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("before"), "{text}");
+        assert!(text.contains("time budget ran out"), "{text}");
+        assert!(text.contains("background: true"), "and where a long wait belongs: {text}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     #[cfg(unix)]
     fn bash_background_child_does_not_hold_the_result_open() {

@@ -16,7 +16,7 @@
 //! not waiting — and every limit can be set from `config.json` (`waitGuard`).
 
 use serde_json::Value;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// When a turn counts as waiting, and when it has run too long.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -112,6 +112,14 @@ impl WaitGuard {
         self.streak = 0;
         self.repeat_said = false;
         self.next_mark = self.limits.minutes;
+    }
+
+    /// When this turn's time budget runs out, if it has one: a tool that outlives it is killed
+    /// there (the loop's own look at the clock only ever happens between calls, so a single
+    /// long call would otherwise hold the turn for as long as it liked). None without a budget.
+    pub fn deadline(&self) -> Option<Instant> {
+        let minutes = self.limits.turn_minutes;
+        (minutes > 0.0).then(|| self.start + Duration::from_secs_f64(minutes * 60.0))
     }
 
     /// Before a tool call runs: count what it is about to wait for.
@@ -408,6 +416,19 @@ mod tests {
         g.start_at(t0);
         assert_eq!(g.at(t0 + Duration::from_secs(70 * 60)).notes.len(), 1);
         assert!(g.at(t0 + Duration::from_secs(71 * 60)).notes.is_empty());
+    }
+
+    #[test]
+    fn the_deadline_is_the_budget_from_the_turn_s_start() {
+        let mut g = WaitGuard::new(Limits { sleep_seconds: 0.0, minutes: 0.0, repeats: 0, turn_minutes: 30.0 });
+        let t0 = Instant::now();
+        g.start_at(t0);
+        assert_eq!(g.deadline(), Some(t0 + Duration::from_secs(30 * 60)));
+        g.start_at(t0 + Duration::from_secs(10));
+        assert_eq!(g.deadline(), Some(t0 + Duration::from_secs(10 + 30 * 60)), "a new turn, a new deadline");
+        let mut off = WaitGuard::new(Limits { sleep_seconds: 0.0, minutes: 0.0, repeats: 0, turn_minutes: 0.0 });
+        off.start_at(t0);
+        assert_eq!(off.deadline(), None, "no budget, no deadline");
     }
 
     #[test]

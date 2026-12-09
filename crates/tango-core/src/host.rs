@@ -267,13 +267,14 @@ impl ToolExec for Toolset {
         cwd: &str,
         session_id: &str,
         abort: &Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
     ) -> Result<Value, String> {
         if name == "task" {
             if let Some(run) = &self.task {
                 return Ok(run_task(run, &self.sub_agents, input, abort));
             }
         }
-        if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort)) {
+        if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort), deadline) {
             return Ok(r);
         }
         let hit = self

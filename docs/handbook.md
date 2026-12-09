@@ -299,7 +299,10 @@ that the edit caused still come from the project checker, in the tool output the
 The `bash` tool runs PowerShell on Windows and a login bash everywhere else; its description tells
 the model which one it is writing for. Either way, stopping a command stops everything it started.
 
-A normal `bash` call waits for the command and is killed after 120 seconds. For `npm run dev`,
+A normal `bash` call waits for the command and is killed after 120 seconds — or after the
+`timeout` the model asks for, up to 10 minutes whatever that is. A longer wait than that is
+not a foreground call: it belongs in the background, in a scheduled task, or in a turn that
+ends and says what it is waiting on. For `npm run dev`,
 `cargo watch` or anything else that keeps running, ask the model to start it in the background
 ("start the dev server in the background"). It calls `bash` with `background: true` and gets an
 id like `p1` straight away, so the turn goes on. Later it reads the output with `process_logs`,
@@ -317,7 +320,10 @@ in the conversation, as a `[wait guard]` line the model reads at its next step:
 - **the same call in a row** — three identical tool calls in a row ("check the CI run again") earn
   the same note: a repeated probe is waiting in disguise.
 - **the clock** — after 15 minutes the turn is reminded; at 30 minutes it is stopped and told so.
-  Everything done is saved, and "continue" carries on from there. A turn that only waits is time
+  Everything done is saved, and "continue" carries on from there. The stop reaches into a
+  running command: a `bash` call that is still going at the budget is killed there, and its
+  output says so — a single long call (a CI wait with `timeout: 2400`) cannot hold the turn
+  past its budget. A turn that only waits is time
   you cannot see or use, and the model cannot see the clock — tango can.
 
 All of it is `waitGuard` in `~/.tango/config.json`: `false` turns it off, and

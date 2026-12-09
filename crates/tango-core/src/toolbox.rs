@@ -57,6 +57,17 @@ fn bash_background(cwd: &str, command: &str) -> Value {
     json!({"content":[{"type":"text","text":format!("started {}{head}", crate::processes::describe(&p))}],"isError": p.done && p.exit_code != Some(0)})
 }
 
+/// The longest a foreground `bash` call may run, whatever `timeout` it asked for. Ten minutes
+/// is past any test suite or build a turn should sit through, and short of a wait that is
+/// really a job (which belongs in `background: true` or a scheduled task).
+pub const BASH_TIMEOUT_CAP: f64 = 600.0;
+
+/// The timeout a foreground bash call runs with: what the model asked (default 120 s), cut to
+/// the cap. A missing, zero, negative or non-finite value is the default.
+pub fn bash_timeout(asked: Option<f64>) -> f64 {
+    BASH_TIMEOUT_CAP.min(asked.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(120.0))
+}
+
 /// Run built-in tool `name`. None: not a built-in. `abort` lets an interrupt kill a running
 /// foreground bash (the flag the agent's `execute` receives).
 pub fn execute(
@@ -65,6 +76,7 @@ pub fn execute(
     cwd: &str,
     session_id: &str,
     abort: Option<&Arc<AtomicBool>>,
+    deadline: Option<std::time::Instant>,
 ) -> Option<Value> {
     let s = |k: &str| i[k].as_str().unwrap_or("").to_string();
     let n = |k: &str, d: u64| {
@@ -77,11 +89,15 @@ pub fn execute(
         "write" => tools::write_tool(cwd, &s("path"), &s("content")),
         "edit" => tools::edit_tool(cwd, &s("path"), &s("old"), &s("new")),
         "bash" if i["background"] == json!(true) => bash_background(cwd, &s("command")),
-        "bash" => tools::bash_tool_abortable(
+        "bash" => tools::bash_tool_until(
             cwd,
             &s("command"),
-            i["timeout"].as_f64().unwrap_or(120.0),
+            // the model picks the timeout, within a ceiling: a foreground call that waits on
+            // a CI run or a build for an hour is what `background: true` is for, and the cap
+            // is what keeps one call from holding a turn for as long as the model asks
+            bash_timeout(i["timeout"].as_f64()),
             abort,
+            deadline,
         ),
         "grep" => tools::grep_tool(
             cwd,
@@ -142,4 +158,25 @@ pub fn execute(
         "lsp" => crate::lsp::lsp_tool(cwd, i),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The model's `timeout` is honoured up to a ceiling, not past it: a 40-minute foreground
+    /// call "waiting for CI" is what holds a turn, and the ceiling is what ends it.
+    #[test]
+    fn the_timeout_is_cut_at_the_cap() {
+        assert_eq!(BASH_TIMEOUT_CAP, 600.0);
+        assert_eq!(bash_timeout(Some(2400.0)), 600.0, "an hour asked for is ten minutes got");
+        assert_eq!(bash_timeout(Some(600.0)), 600.0);
+        assert_eq!(bash_timeout(Some(120.0)), 120.0);
+        assert_eq!(bash_timeout(Some(5.0)), 5.0);
+        assert_eq!(bash_timeout(None), 120.0, "the default");
+        assert_eq!(bash_timeout(Some(0.0)), 120.0, "zero is not a timeout");
+        assert_eq!(bash_timeout(Some(-3.0)), 120.0);
+        assert_eq!(bash_timeout(Some(f64::NAN)), 120.0);
+        assert_eq!(bash_timeout(Some(f64::INFINITY)), 120.0);
+    }
 }
