@@ -5,6 +5,9 @@
 //! for itself (the wall clock) and does not always choose to respect (a poll that has become the
 //! plan). The model here asks for one `sleep 2` and then answers; nothing is mocked but the
 //! endpoint.
+//!
+//! Unix only: the tool waits with `sleep`, and the bash tool is PowerShell on Windows.
+#![cfg(unix)]
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};

@@ -13,6 +13,20 @@ use std::time::Duration;
 
 /// An Anthropic-compatible endpoint. Every request body is kept, so the test can read what the
 /// model was sent; the answer is one streamed text block.
+
+/// `env_clear()` keeps a test's child from picking up the developer's settings, but Windows
+/// needs a few of its own back: without `SystemRoot` the serve child cannot even open a socket
+/// (WSAEPROVIDERFAILEDINIT, os error 10106), and without its `PATH` PowerShell cannot start.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn platform_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    for key in ["SystemRoot", "PATH", "TEMP", "USERPROFILE"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+}
+
 fn fake_anthropic(bodies: Arc<Mutex<Vec<Value>>>) -> String {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -103,8 +117,8 @@ fn a_history_the_api_would_reject_is_repaired_before_it_is_sent() {
     std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
     write_broken_session(&home);
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tango-serve"))
-        .arg("--cwd")
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tango-serve"));
+    cmd.arg("--cwd")
         .arg(&home)
         .args(["-m", "mock/mock", "-r", SESSION])
         .env_clear()
@@ -116,9 +130,9 @@ fn a_history_the_api_would_reject_is_repaired_before_it_is_sent() {
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    platform_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel::<Value>();

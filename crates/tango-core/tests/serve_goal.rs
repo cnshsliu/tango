@@ -19,6 +19,20 @@ struct Serve {
     hello: Value,
 }
 
+
+/// `env_clear()` keeps a test's child from picking up the developer's settings, but Windows
+/// needs a few of its own back: without `SystemRoot` the serve child cannot even open a socket
+/// (WSAEPROVIDERFAILEDINIT, os error 10106), and without its `PATH` PowerShell cannot start.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn platform_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    for key in ["SystemRoot", "PATH", "TEMP", "USERPROFILE"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+}
+
 fn start(home: &Path, resume: Option<&str>) -> Serve {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tango-serve"));
     cmd.arg("--cwd")
@@ -39,6 +53,7 @@ fn start(home: &Path, resume: Option<&str>) -> Serve {
     if let Some(id) = resume {
         cmd.env("TANGO_RESUME", id);
     }
+    platform_env(&mut cmd);
     let mut child = cmd.spawn().unwrap();
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
