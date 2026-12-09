@@ -1573,6 +1573,7 @@ is made; a changed file is read again, so fixing a key there takes effect on the
 | `autoRunPerHour` | caps auto-starts per hour (default 6) | edit |
 | `autocompact` | compact when context passes this share of the window (default `0.75`); `off` disables | `/autocompact` |
 | `maxTurns` | model round-trips per prompt before tango stops the loop (1-500, default 64); `--max-tool-rounds` overrides it for one run | edit |
+| `waitGuard` | the wait guard on a turn: `false` turns it off, or `{ "sleepSeconds": 30, "minutes": 15, "repeats": 3, "turnMinutes": 30 }`. A turn that asks for 30s of foreground `sleep`, repeats the same tool call 3 times in a row, or runs 15 minutes gets a `[wait guard]` note in the conversation; at `turnMinutes` the turn is stopped and told so (0 switches one limit off; background `bash` is never counted; see "Turns that wait") | edit |
 | `gatewayHidden` | extra gateway models kept out of `/model` and `tango --models`: a list of case-insensitive substrings or bare model names, added to the built-in image/speech/embedding/video patterns (see "Gateway sources") | edit |
 | `gatewayShown` | gateway models the built-in patterns hide that you want listed after all: a list of case-insensitive substrings or bare model names; it wins over `gatewayHidden` and the built-in patterns | edit |
 | `redactSecrets` | `false` turns off secret redaction in tool output (default on; see "Secrets in tool output") | edit |

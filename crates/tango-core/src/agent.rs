@@ -249,6 +249,9 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     pub live: Shared<Live>,
     pub max_turns: u32,
     pub retries: Option<f64>,
+    /// The wait guard: notes a turn that is waiting, stops one that has run too long
+    /// (`crate::waitguard`). `None` turns it off.
+    pub wait_guard: Option<crate::waitguard::WaitGuard>,
     pub inbox: Shared<Inbox>,
     pub abort: Arc<AtomicBool>,
     instructions_key: Option<String>,
@@ -282,6 +285,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             })),
             max_turns: 64,
             retries: None,
+            wait_guard: Some(crate::waitguard::WaitGuard::new(crate::waitguard::Limits::default())),
             inbox: Arc::new(Mutex::new(Inbox::default())),
             abort: Arc::new(AtomicBool::new(false)),
             instructions_key: None,
@@ -522,6 +526,32 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         msg
     }
 
+    /// A note the wait guard wants the model to read: a user message, like the Stop hook's
+    /// continue, so the next request carries it and the transcript shows what happened.
+    fn append_wait_note(&mut self, text: &str) {
+        let _ = self.st().append_message(
+            json!({"role":"user","content":[{"type":"text","text":text}]}),
+            None,
+        );
+    }
+
+    /// A look at the clock between round trips: notes go into the conversation, `Some` ends the
+    /// turn. The note is written by the caller so it can be the turn's last message.
+    fn check_wait_clock(&mut self) -> Option<String> {
+        let tick = self.wait_guard.as_mut()?.at(std::time::Instant::now());
+        for note in &tick.notes {
+            self.append_wait_note(note);
+        }
+        tick.stop
+    }
+
+    fn wait_stopped(&mut self, note: &str) -> Value {
+        let msg = json!({"role":"assistant","content":[{"type":"text","text":note}],"stopReason":"stop"});
+        let _ = self.st().append_message(msg.clone(), None);
+        self.emit("message", json!({"message": msg.clone()}));
+        msg
+    }
+
     fn content_filtered(
         &mut self,
         prompt_at: usize,
@@ -671,12 +701,18 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
+        if let Some(g) = self.wait_guard.as_mut() {
+            g.start();
+        }
         for _turn in 0..self.max_turns {
             self.announce_instructions();
             self.flush_supplements();
             self.compact_if_needed();
             if let Some(reason) = self.take_hook_stop() {
                 return Ok(self.hook_stopped(&reason));
+            }
+            if let Some(note) = self.check_wait_clock() {
+                return Ok(self.wait_stopped(&note));
             }
             let req = self.request();
             let model = self.model();
@@ -723,6 +759,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 continue;
             }
             let mut results: Vec<Value> = Vec::new();
+            let mut wait_notes: Vec<String> = Vec::new();
             for call in &calls {
                 // an interrupt ends the turn now: the calls behind the interrupted one never run
                 if self.aborted() {
@@ -734,11 +771,22 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     }));
                     continue;
                 }
+                if let Some(g) = self.wait_guard.as_mut() {
+                    wait_notes.extend(g.before_call(
+                        call["name"].as_str().unwrap_or(""),
+                        &call["input"],
+                    ));
+                }
                 results.push(self.run_tool(call));
             }
             let _ = self
                 .st()
                 .append_message(json!({"role":"user","content":results}), None);
+            // after the results, never between them: the tool protocol wants the results to
+            // follow the assistant message that asked for them
+            for note in wait_notes {
+                self.append_wait_note(&note);
+            }
             if self.aborted() {
                 return Ok(json!({"role":"assistant","content":[],"stopReason":"aborted"}));
             }
@@ -1095,6 +1143,97 @@ mod tests {
         let e = a.prompt("loop", vec![], None, &mut |_| {}).unwrap_err();
         assert!(e.message().contains("上限 3"));
     }
+    fn wait_guard(sleep: f64, repeats: u32) -> crate::waitguard::WaitGuard {
+        crate::waitguard::WaitGuard::new(crate::waitguard::Limits {
+            sleep_seconds: sleep,
+            minutes: 0.0,
+            repeats,
+            turn_minutes: 0.0,
+        })
+    }
+
+    fn said(a: &Agent<ScriptModel, EchoTools, Bus, NoCtx>, needle: &str) -> bool {
+        a.store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .any(|m| text_of(m).contains(needle))
+    }
+
+    #[test]
+    fn wait_guard_notes_a_sleeping_turn() {
+        let model = ScriptModel(vec![
+            done(
+                json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"sleep 300"}}]),
+                "tool_use",
+            ),
+            done(json!([{"type":"text","text":"done"}]), "stop"),
+        ]);
+        let mut a = agent(model, EchoTools(false), Bus(None));
+        a.wait_guard = Some(wait_guard(30.0, 0));
+        a.prompt("watch the queue", vec![], None, &mut |_| {}).unwrap();
+        let msgs = a.store.lock().unwrap().messages();
+        let note = msgs
+            .iter()
+            .position(|m| text_of(m).contains("[wait guard]"))
+            .expect("the guard spoke");
+        let results = msgs
+            .iter()
+            .position(|m| m["content"][0]["type"] == "tool_result")
+            .expect("the tool ran");
+        assert!(results < note, "the note follows the tool results, never splits them");
+        assert!(text_of(&msgs[note]).contains("background"), "{}", text_of(&msgs[note]));
+    }
+
+    #[test]
+    fn wait_guard_notes_a_poll_loop() {
+        let call = |id: &str| {
+            done(
+                json!([{"type":"tool_call","id":id,"name":"bash","input":{"command":"gh run view 1"}}]),
+                "tool_use",
+            )
+        };
+        let model = ScriptModel(vec![call("c1"), call("c2"), call("c3"),
+            done(json!([{"type":"text","text":"still queued"}]), "stop")]);
+        let mut a = agent(model, EchoTools(false), Bus(None));
+        a.wait_guard = Some(wait_guard(0.0, 3));
+        a.prompt("watch it", vec![], None, &mut |_| {}).unwrap();
+        assert!(said(&a, "3 times in a row"), "the third poll is named");
+    }
+
+    #[test]
+    fn wait_guard_stops_a_turn_over_budget() {
+        let model = ScriptModel(vec![done(json!([{"type":"text","text":"never asked"}]), "stop")]);
+        let mut a = agent(model, EchoTools(false), Bus(None));
+        // a budget so small the first look at the clock is already past it
+        a.wait_guard = Some(crate::waitguard::WaitGuard::new(crate::waitguard::Limits {
+            sleep_seconds: 0.0,
+            minutes: 0.0,
+            repeats: 0,
+            turn_minutes: 1e-9,
+        }));
+        let m = a.prompt("x", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(m["stopReason"], "stop");
+        assert!(text_of(&m).contains("stops here"), "{}", text_of(&m));
+        assert!(text_of(&m).contains("continue"));
+    }
+
+    #[test]
+    fn wait_guard_off_is_silent() {
+        let model = ScriptModel(vec![
+            done(
+                json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"sleep 300"}}]),
+                "tool_use",
+            ),
+            done(json!([{"type":"text","text":"done"}]), "stop"),
+        ]);
+        let mut a = agent(model, EchoTools(false), Bus(None));
+        a.wait_guard = None;
+        a.prompt("x", vec![], None, &mut |_| {}).unwrap();
+        assert!(!said(&a, "[wait guard]"));
+    }
+
     #[test]
     fn stop_hook_continue_capped() {
         let msgs = ["one", "two", "three"]

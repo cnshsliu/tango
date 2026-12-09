@@ -54,6 +54,7 @@ pub mod toolbox;
 pub mod tools;
 pub mod transport;
 pub mod types;
+pub mod waitguard;
 pub mod webfetch;
 pub mod websearch;
 pub mod worktrees;

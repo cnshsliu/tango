@@ -304,6 +304,25 @@ id like `p1` straight away, so the turn goes on. Later it reads the output with 
 stops it with `process_stop` and lists everything with `process_list`. Up to 8 can run at once,
 and all of them are killed when tango exits, so nothing keeps running after you quit.
 
+### Turns that wait
+
+A turn should not sit still. Tango watches every turn for the three shapes of waiting and says so
+in the conversation, as a `[wait guard]` line the model reads at its next step:
+
+- **`sleep` in the foreground** — after 30s of `sleep` asked for in `bash` calls, the turn is told
+  to report where things stand, or to put the wait in the background (`background: true`) or in a
+  scheduled task instead.
+- **the same call in a row** — three identical tool calls in a row ("check the CI run again") earn
+  the same note: a repeated probe is waiting in disguise.
+- **the clock** — after 15 minutes the turn is reminded; at 30 minutes it is stopped and told so.
+  Everything done is saved, and "continue" carries on from there. A turn that only waits is time
+  you cannot see or use, and the model cannot see the clock — tango can.
+
+All of it is `waitGuard` in `~/.tango/config.json`: `false` turns it off, and
+`{ "sleepSeconds": 30, "minutes": 15, "repeats": 3, "turnMinutes": 30 }` is the default (a `0`
+switches one limit off). Background commands are never counted — a `sleep` there is not holding
+the turn.
+
 ### Behind a proxy
 
 Set `http_proxy`, `https_proxy` and `no_proxy` as you would for curl, and tango's model requests go

@@ -1,0 +1,190 @@
+//! End to end: the wait guard, through a real serve and a real `bash`.
+//!
+//! A turn that spends its time in `sleep` gets a `[wait guard]` note in its conversation, and a
+//! turn past its budget is stopped with a note that says so — the two things a model cannot see
+//! for itself (the wall clock) and does not always choose to respect (a poll that has become the
+//! plan). The model here asks for one `sleep 2` and then answers; nothing is mocked but the
+//! endpoint.
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::Duration;
+
+struct Serve {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    next: u64,
+    session: String,
+}
+
+fn start(home: &Path) -> Serve {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tango-serve"))
+        .arg("--cwd")
+        .arg(home)
+        .args(["-m", "mock/mock"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("TANGO_HOME", home)
+        .env("TANGO_MODE", "auto")
+        // the test may itself run inside a tango session: its exports are not this child's
+        .env_remove("TANGO_RESUME")
+        .env_remove("TANGO_MODEL")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let mut s = Serve { child, stdin, rx, next: 0, session: String::new() };
+    let hello = s.wait(|v| v["type"] == "hello", "hello");
+    s.session = hello["sessionId"].as_str().unwrap().to_string();
+    s
+}
+
+impl Serve {
+    fn wait(&self, mut is: impl FnMut(&Value) -> bool, what: &str) -> Value {
+        loop {
+            let v = self
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            if is(&v) {
+                return v;
+            }
+        }
+    }
+
+    fn cmd(&mut self, mut c: Value) -> Value {
+        self.next += 1;
+        let id = self.next;
+        c["id"] = json!(id);
+        writeln!(self.stdin, "{c}").unwrap();
+        self.wait(|v| v["type"] == "result" && v["id"] == json!(id), "a result")
+    }
+
+    /// The turn's own end: a result whose id is the prompt's.
+    fn prompt(&mut self, text: &str) -> Value {
+        self.next += 1;
+        let id = self.next;
+        writeln!(self.stdin, "{}", json!({"id": id, "cmd": "prompt", "text": text})).unwrap();
+        self.wait(|v| v["type"] == "result" && v["id"] == json!(id), "the prompt's result")
+    }
+
+    fn shutdown(mut self) {
+        let _ = writeln!(self.stdin, "{}", json!({"cmd": "shutdown", "reason": "exit"}));
+        let _ = self.child.wait();
+    }
+}
+
+/// An OpenAI-compatible endpoint: the first request asks for `sleep 2` in bash, every request
+/// after that answers "done". `hits` counts the model round trips.
+fn fake_model(hits: Arc<AtomicUsize>) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { break };
+            let hits = hits.clone();
+            std::thread::spawn(move || {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 65536];
+                while let Ok(k) = s.read(&mut buf) {
+                    if k == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..k]);
+                    let text = String::from_utf8_lossy(&req).into_owned();
+                    let whole = text.contains("\r\n\r\n") && {
+                        let len = text
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            .and_then(|l| l.split(':').nth(1).unwrap_or("").trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        req.len() - text.find("\r\n\r\n").unwrap() - 4 >= len
+                    };
+                    if whole {
+                        break;
+                    }
+                }
+                let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
+                let delta = if first {
+                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "timeout": 30}).to_string()}}]})
+                } else {
+                    json!({"content": "done"})
+                };
+                let chunk = json!({"choices": [{"delta": delta, "finish_reason": if first { "tool_calls" } else { "stop" }}]});
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    format!("http://{addr}/v1")
+}
+
+fn home(tag: &str, guard: Value, hits: Arc<AtomicUsize>) -> PathBuf {
+    let h = std::env::temp_dir().join(format!("tango-wait-e2e-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&h);
+    std::fs::create_dir_all(&h).unwrap();
+    let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
+        "baseUrl": fake_model(hits), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+    std::fs::write(h.join("models.json"), model.to_string()).unwrap();
+    let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
+        "language": "en", "mcpServers": {}, "hooks": {}, "waitGuard": guard});
+    std::fs::write(h.join("config.json"), cfg.to_string()).unwrap();
+    h
+}
+
+#[test]
+fn a_sleeping_turn_is_told_where_the_wait_belongs() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home("note", json!({"sleepSeconds": 1, "minutes": 0, "repeats": 0, "turnMinutes": 0}), hits.clone());
+    let mut s = start(&h);
+    let r = s.prompt("wait for it");
+    assert_eq!(r["ok"], true, "{r}");
+    let items = s.cmd(json!({"cmd": "history"}))["data"]["items"].clone();
+    let items = items.as_array().unwrap();
+    let note = items
+        .iter()
+        .find(|i| i["text"].as_str().is_some_and(|t| t.contains("[wait guard]")))
+        .unwrap_or_else(|| panic!("the guard spoke: {items:?}"));
+    assert!(note["text"].as_str().unwrap().contains("background"), "{note}");
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "the turn still finished normally");
+    s.shutdown();
+}
+
+#[test]
+fn a_turn_past_its_budget_stops_and_says_so() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    // 0.02 minutes = 1.2 s: the 2 s `sleep` alone is past it
+    let h = home("stop", json!({"sleepSeconds": 0, "minutes": 0, "repeats": 0, "turnMinutes": 0.02}), hits.clone());
+    let mut s = start(&h);
+    let r = s.prompt("wait for it");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["stopReason"], "stop", "{r}");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "the model was not asked again");
+    let items = s.cmd(json!({"cmd": "history"}))["data"]["items"].clone();
+    let text = serde_json::to_string(&items).unwrap();
+    assert!(text.contains("stops here"), "the turn's last word explains it: {items}");
+    assert!(text.contains("continue"));
+    s.shutdown();
+}

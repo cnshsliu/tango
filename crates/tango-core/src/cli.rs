@@ -430,6 +430,7 @@ fn make_agent(
     if let Some(r) = config["retries"].as_f64() {
         agent.retries = Some(r.floor().clamp(0.0, 10.0));
     }
+    agent.wait_guard = crate::waitguard::WaitGuard::from_config(&config);
     agent
 }
 
