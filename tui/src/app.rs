@@ -8774,7 +8774,7 @@ impl App {
                         self.cd_to(&item.id, serve);
                     }
                 }
-                PickerKind::Command => self.run_slash(&item.id, serve),                PickerKind::Command => self.run_slash(&item.id, serve),
+                PickerKind::Command => self.run_slash(&item.id, serve),
                 PickerKind::Theme => self.run_slash(&format!("/theme {}", item.id), serve),
                 PickerKind::Language => self.run_slash(&format!("/language {}", item.id), serve),
                 PickerKind::Trust => self.run_slash(&format!("/trust {}", item.id), serve),
@@ -10422,8 +10422,9 @@ impl App {
         self.restore_draft(draft);
     }
 
-    /// A frame as raw JSON: tests and a replayed log hand frames over that way; the protocol's
-    /// own model (`tango-client`) reads them, so the real seam and this one cannot drift.
+    /// A frame as raw JSON, for tests: the protocol's own model (`tango-client`) reads it, so
+    /// a test frame and a real one take exactly the same path.
+    #[cfg(test)]
     fn frame(&mut self, v: Value, serve: &mut Serve) {
         self.dispatch(v.into(), serve);
     }
