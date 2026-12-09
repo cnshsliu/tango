@@ -216,6 +216,12 @@ fn start(replies: Vec<Value>, mode: &str) -> Fixture {
         .unwrap(),
     )
     .unwrap();
+    // The window tells serve what to open; the shell it was launched from may carry the
+    // exports of a tango pane (`TANGO_RESUME`, `TANGO_MODEL` — this suite is often run from
+    // one), and serve reads those as its own. Scrub them so the fixture is the whole input.
+    for key in ["TANGO_RESUME", "TANGO_MODEL"] {
+        std::env::remove_var(key);
+    }
     std::env::set_var("TANGO_HOME", &home);
     std::env::set_var("HOME", &home);
     std::env::set_var("TANGO_BIN", serve_bin());
