@@ -455,6 +455,26 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
+        self.stream_model_with(req, on_event, true)
+    }
+
+    /// The same, for a request the user did not ask for (the next-message prediction, session
+    /// warming): its retries are not news and must not appear in the conversation as if the turn
+    /// had failed.
+    pub(crate) fn stream_model_quiet(
+        &mut self,
+        req: &Value,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        self.stream_model_with(req, on_event, false)
+    }
+
+    fn stream_model_with(
+        &mut self,
+        req: &Value,
+        on_event: &mut dyn FnMut(&Value),
+        announce: bool,
+    ) -> Result<Value, ModelError> {
         let retries = self
             .model()
             .get("retries")
@@ -466,13 +486,14 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
         let abort = self.abort.clone();
         let model = self.model();
-        let mut retry_events: Vec<Value> = Vec::new();
         let r = {
             let events = &mut self.events;
             let mut on_retry = |info: Value| {
-                let mut p = info.clone();
+                if !announce {
+                    return;
+                }
+                let mut p = info;
                 events.emit("retry", &mut p);
-                retry_events.push(info);
             };
             self.model_stream
                 .stream(&model, &req, &abort, on_event, &mut on_retry)
@@ -803,13 +824,33 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         text: &str,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
+        self.ask_with(text, on_event, true)
+    }
+
+    /// The same for a question the user never asked (session warming, the goal's done-check):
+    /// its retries would be news from nowhere.
+    pub fn ask_quiet(&mut self, text: &str) -> Result<Value, ModelError> {
+        self.ask_with(text, &mut |_| {}, false)
+    }
+
+    fn ask_with(
+        &mut self,
+        text: &str,
+        on_event: &mut dyn FnMut(&Value),
+        announce: bool,
+    ) -> Result<Value, ModelError> {
         let mut messages = self.st().messages();
         messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
         let mut req = json!({"system": self.ctx.system_prompt(&self.cwd()), "messages": messages, "tools": []});
         if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
-        match self.stream_model(&req, on_event) {
+        let streamed = if announce {
+            self.stream_model(&req, on_event)
+        } else {
+            self.stream_model_quiet(&req, on_event)
+        };
+        match streamed {
             Ok(message) => {
                 let usage = if message["usage"].is_object() {
                     message["usage"].clone()
@@ -1061,6 +1102,31 @@ mod tests {
             None
         }
     }
+    /// A sink that remembers which events passed, for questions about what the UI was told.
+    #[derive(Clone, Default)]
+    struct Names(Arc<Mutex<Vec<String>>>);
+    impl EventSink for Names {
+        fn emit(&mut self, n: &str, _p: &mut Value) -> Option<Value> {
+            self.0.lock().unwrap().push(n.to_string());
+            None
+        }
+    }
+    /// Answers at once, but first asks for one retry: the shape of a request that hits a
+    /// transient failure.
+    struct RetryModel;
+    impl ModelStream for RetryModel {
+        fn stream(
+            &mut self,
+            _s: &Value,
+            _req: &Value,
+            _a: &Arc<AtomicBool>,
+            _e: &mut dyn FnMut(&Value),
+            r: &mut dyn FnMut(Value),
+        ) -> Result<Value, ModelError> {
+            r(json!({"attempt": 1, "max": 10, "reason": "HTTP 503", "delayMs": 1}));
+            Ok(done(json!([{"type":"text","text":"ok"}]), "stop"))
+        }
+    }
     struct NoCtx;
     impl ContextSource for NoCtx {
         fn system_prompt(&self, _c: &str) -> String {
@@ -1217,6 +1283,31 @@ mod tests {
         assert_eq!(m["stopReason"], "stop");
         assert!(text_of(&m).contains("stops here"), "{}", text_of(&m));
         assert!(text_of(&m).contains("continue"));
+    }
+
+    /// A prediction or a keep-alive is not the user's turn: when it retries, nothing is said.
+    /// A turn's own request still says so — a retry line is how a slow or failing provider is
+    /// explained.
+    #[test]
+    fn a_background_request_never_says_it_retried() {
+        let seen = Names::default();
+        let names = seen.clone();
+        let count = |n: &str| names.0.lock().unwrap().iter().filter(|e| *e == n).count();
+        let mut a = Agent::new(
+            store(),
+            RetryModel,
+            EchoTools(false),
+            seen,
+            NoCtx,
+            json!({"id":"m/x","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.ask_quiet("predict my next line").unwrap();
+        assert_eq!(count("retry"), 0, "a background request's retries stay out of the way");
+        a.ask("what is this?", &mut |_| {}).unwrap();
+        assert_eq!(count("retry"), 1, "a question the user asked shows its retry");
+        a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(count("retry"), 2);
     }
 
     #[test]

@@ -46,7 +46,7 @@ impl Serve {
             .filter(|n| *n >= 1.0)
             .unwrap_or(f64::INFINITY)
             .min(300.0) as u64);
-        let Ok(msg) = agent.stream_model(&req, &mut |_| {}) else {
+        let Ok(msg) = agent.stream_model_quiet(&req, &mut |_| {}) else {
             return;
         };
         if msg["stopReason"] != "stop" {

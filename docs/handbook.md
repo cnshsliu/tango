@@ -346,9 +346,25 @@ fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` an
 re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
 because tango would have to throw away the text it already showed.
 
+Work you did not ask for is quiet about all of this: the next-message prediction, session
+warming and a goal's done-check retry on their own without a retry line in the conversation —
+they are not your turn, and their failures are not news.
+
+One connection serves one endpoint for the life of the process: the connection (and its TLS
+handshake) is kept and reused, so a provider is not being reconnected on every request — that
+alone is what a busy gateway or a proxy tends to punish. A pooled connection the server has
+closed meanwhile is not a failure you see: the request goes out again at once, on a new
+connection, without a retry line and without spending a retry. Only an answer that never comes
+on a fresh connection counts, and then the retry line names it (a connection that died
+mid-handshake reads `unexpected end of file` or `peer closed connection without sending TLS
+close_notify`).
+
 The same covers a gateway that answers HTTP 200 and then fails before its first event: an
 `error` event (apikey.fan sends `upstream_error`, Anthropic `overloaded_error`, OpenRouter a
-`code: 429`) or a stream that stays silent for 3 minutes. The retry line names the reason, e.g.
+`code: 429`), a body that ends before its first event (`the connection closed mid-answer` — the
+request is sent again, since nothing was shown), or a stream that stays silent for 3 minutes.
+The retries are **one budget for the whole request**: the headers and the body draw on the same
+count, so the line counts `1/10`, `2/10`, … rather than starting over. The retry line names the reason, e.g.
 `⟳ 请求失败（upstream_error: Upstream request failed），1 秒后第 1/10 次重试…`. An `error`
 event tango cannot classify gets at most 3 retries; one that says the request, key, model or
 balance is wrong (an `invalid_request_error`, a 4xx code, "insufficient balance") is not retried.

@@ -24,7 +24,12 @@ fn read_lines<R: std::io::Read + Send + 'static>(
         loop {
             let mut raw = Vec::new();
             let next = match reader.read_until(b'\n', &mut raw) {
-                Ok(0) => Ok(Vec::new()),
+                // EOF: say so once and stop. Reading on would spin on `Ok(0)` at full speed
+                // until the receiver is dropped.
+                Ok(0) => {
+                    let _ = tx.send(Ok(Vec::new()));
+                    break;
+                }
                 Ok(_) => Ok(raw),
                 Err(e) => Err(e),
             };
@@ -99,6 +104,33 @@ fn sleep_abortable(ms: u64, abort: &AtomicBool) -> Result<(), StreamFail> {
         return Err(StreamFail::aborted());
     }
     Ok(())
+}
+
+/// The `io::ErrorKind` underneath a transport failure, when there is one.
+fn io_kind(e: &ureq::Transport) -> Option<std::io::ErrorKind> {
+    use std::error::Error;
+    let mut src: Option<&(dyn Error + 'static)> = e.source();
+    while let Some(s) = src {
+        if let Some(io) = s.downcast_ref::<std::io::Error>() {
+            return Some(io.kind());
+        }
+        src = s.source();
+    }
+    None
+}
+
+/// Did the socket die on us (a connection that was already gone), rather than the endpoint
+/// refusing or timing out? That is the signature of a reused connection the server has closed.
+fn socket_died(e: &ureq::Transport) -> bool {
+    matches!(
+        io_kind(e),
+        Some(
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::BrokenPipe
+        )
+    )
 }
 
 /// Node-style error code for a transport failure (what describeNetError keys on).
@@ -176,15 +208,20 @@ fn fail(spec: &Value, url: &str, status: u16, body: &str, retried: u64) -> Strea
 }
 
 /// POST JSON; retries network errors and RETRY_STATUS with backoff. Returns the 200 response.
+///
+/// `attempt` is the caller's count of the retries this request has already spent: the body can
+/// fail after the headers arrived, and that retry is made by [`stream`] — one request, one
+/// budget, and "第 k/max 次重试" that counts up across both stages instead of restarting.
 pub fn post_json(
     spec: &Value,
     url: &str,
     headers: &[(&str, String)],
     body: &Value,
     r: &Request,
+    max: u64,
+    attempt: &mut u64,
     on_retry: &mut dyn FnMut(Value),
 ) -> Result<ureq::Response, StreamFail> {
-    let max = crate::modelutil::retry_count(spec, r.retries);
     let parsed = url::Url::parse(url).map_err(|e| {
         StreamFail::plain(format!(
             "{}: invalid URL {url}: {e}",
@@ -195,19 +232,24 @@ pub fn post_json(
         Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
         None => parsed.host_str().unwrap_or("").to_string(),
     };
-    let agent = crate::net::agent_for(
+    let agent = crate::net::shared_agent(
         url,
         Duration::from_secs(30),
         Duration::from_millis(STREAM_IDLE_MS),
-    )
-    .build();
+    );
     let payload = serde_json::to_string(body).unwrap_or_default();
-    let mut attempt: u64 = 0;
+    // A pooled connection the server has since closed fails before one byte of the answer:
+    // that is not a request that failed, it is a request that was never answered. Send it once
+    // more on a connection of its own — no wait, no retry line, no budget — and let only a
+    // second failure count.
+    let mut pooled: Option<ureq::Agent> = Some(agent.clone());
     loop {
         if r.abort.load(Ordering::Relaxed) {
             return Err(StreamFail::aborted());
         }
-        let mut q = agent
+        let mut q = pooled
+            .as_ref()
+            .unwrap_or(&agent)
             .post(url)
             .set("content-type", "application/json")
             .set("user-agent", TANGO_UA);
@@ -241,31 +283,37 @@ pub fn post_json(
         let (reason, wait_hint) = match sent {
             Ok(res) => return Ok(res),
             Err(ureq::Error::Status(code, res)) => {
-                if !RETRY_STATUS.contains(&code) || attempt >= max {
+                if !RETRY_STATUS.contains(&code) || *attempt >= max {
                     let text = res.into_string().unwrap_or_default();
-                    return Err(fail(spec, url, code, &text, attempt));
+                    return Err(fail(spec, url, code, &text, *attempt));
                 }
                 let ra = crate::modelutil::retry_after_ms(res.header("retry-after"), now_ms());
                 (format!("HTTP {code}"), ra)
             }
             Err(ureq::Error::Transport(t)) => {
+                if pooled.take().is_some() && socket_died(&t) {
+                    // the first try's socket was already gone: again, at once. A failed
+                    // connection never goes back into the pool, so this one is new. A refusal
+                    // or a timeout is a real answer and takes the ordinary path.
+                    continue;
+                }
                 let (msg, code) = net_code(&t);
                 let reason = crate::modelutil::describe_net_error(&msg, code);
-                if attempt >= max {
+                if *attempt >= max {
                     return Err(StreamFail::plain(format!(
                         "{}: cannot reach {host}: {reason}{}",
                         spec["id"].as_str().unwrap_or("?"),
-                        gave_up(attempt)
+                        gave_up(*attempt)
                     )));
                 }
                 (reason, None)
             }
         };
         let wait =
-            wait_hint.unwrap_or_else(|| (RETRY_BASE_MS << attempt.min(20)).min(RETRY_MAX_MS));
-        on_retry(json!({"attempt": attempt + 1, "max": max, "reason": reason, "delayMs": wait}));
+            wait_hint.unwrap_or_else(|| (RETRY_BASE_MS << (*attempt).min(20)).min(RETRY_MAX_MS));
+        on_retry(json!({"attempt": *attempt + 1, "max": max, "reason": reason, "delayMs": wait}));
         sleep_abortable(wait, &r.abort)?;
-        attempt += 1;
+        *attempt += 1;
     }
 }
 
@@ -311,6 +359,7 @@ fn stream_once(
     on_event: &mut dyn FnMut(&Value),
     on_retry: &mut dyn FnMut(Value),
     started: &mut bool,
+    attempt: &mut u64,
 ) -> Result<Value, StreamFail> {
     let spec = r.spec;
     let base = spec["baseUrl"]
@@ -340,7 +389,8 @@ fn stream_once(
             Fold::OpenAi(crate::openai::Folder::new(spec)),
         )
     };
-    let res = post_json(spec, &url, &headers, &body, r, on_retry)?;
+    let max = crate::modelutil::retry_count(spec, r.retries);
+    let res = post_json(spec, &url, &headers, &body, r, max, attempt, on_retry)?;
     let lines = read_lines(BufReader::new(res.into_reader()));
     let mut handle = |line: &str, fold: &mut Fold, started: &mut bool| -> Result<(), StreamFail> {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -403,12 +453,18 @@ fn stream_once(
                 );
                 let reason = if timed_out {
                     format!("stream stalled: no data for {}s", STREAM_IDLE_MS / 1000)
+                } else if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    || e.to_string().to_ascii_lowercase().contains("chunk")
+                {
+                    // the connection died mid-body: ureq's wording for this ("Error while
+                    // decoding chunks") says nothing about what a person should do
+                    "the connection closed mid-answer".to_string()
                 } else {
                     e.to_string()
                 };
-                if !timed_out {
-                    return Err(StreamFail::plain(reason));
-                }
+                // before the first event nothing has been shown, so the request can simply be
+                // sent again — that is what `started` is for, and `stream` checks it. After
+                // one, the text is already on screen and a retry would repeat it.
                 return Err(StreamFail {
                     message: reason.clone(),
                     retry: "yes",
@@ -432,7 +488,7 @@ pub fn stream(
     let mut attempt: u64 = 0;
     loop {
         let mut started = false;
-        match stream_once(r, on_event, on_retry, &mut started) {
+        match stream_once(r, on_event, on_retry, &mut started, &mut attempt) {
             Ok(m) => return Ok(m),
             Err(mut e) => {
                 if started
@@ -468,6 +524,167 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+
+    /// A gateway with a script: what the n-th *connection* does (`Close`, `Cut`, `Answer`), and
+    /// how many connections it accepted in all. A connection it answers on stays open for the
+    /// next request, as a keep-alive server's would.
+    #[derive(Clone, Copy, Debug)]
+    enum Script {
+        Close,  // hang up before the status line
+        Cut,    // 200 and chunked headers, then nothing: the body dies before its first event
+        Answer, // a complete answer
+    }
+
+    fn gateway(script: Vec<Script>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { break };
+                let n = count.fetch_add(1, Ordering::SeqCst);
+                let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+                loop {
+                    if !read_request(&mut s) {
+                        break;
+                    }
+                    match script.get(n).copied().unwrap_or(Script::Answer) {
+                        Script::Close => break,
+                        Script::Cut => {
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            );
+                            let _ = s.flush();
+                            break;
+                        }
+                        Script::Answer => {
+                            let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.flush();
+                        }
+                    }
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), accepted)
+    }
+
+    /// One request off `s` (headers and body); false at EOF or a timeout.
+    fn read_request<R: Read>(s: &mut R) -> bool {
+        let mut buf = [0u8; 65536];
+        let mut seen = Vec::new();
+        loop {
+            let k = match s.read(&mut buf) {
+                Ok(0) | Err(_) => return false,
+                Ok(k) => k,
+            };
+            seen.extend_from_slice(&buf[..k]);
+            let t = String::from_utf8_lossy(&seen).into_owned();
+            if let Some(h) = t.find("\r\n\r\n") {
+                let len = t[..h]
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if seen.len() - h - 4 >= len {
+                    return true;
+                }
+            }
+        }
+    }
+
+    fn call(base: &str, retries: f64) -> (Result<Value, StreamFail>, Vec<Value>, usize) {
+        let spec = json!({"id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k", "retries": retries});
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let abort = Arc::new(AtomicBool::new(false));
+        let r = Request { spec: &spec, req: &req, retries: None, abort };
+        let mut events = 0usize;
+        let mut retries_seen = Vec::new();
+        let out = stream(&r, &mut |_| events += 1, &mut |v| retries_seen.push(v));
+        (out, retries_seen, events)
+    }
+
+    /// A `ureq::Agent` owns the connection pool, so an agent per request means a TCP handshake
+    /// (and a TLS one, in the field) per request — the doorway a busy gateway closes on you.
+    /// Two requests to one endpoint ride one connection.
+    #[test]
+    fn two_requests_ride_one_connection() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Answer, Script::Answer]);
+        let (a, _, _) = call(&base, 0.0);
+        let (b, _, _) = call(&base, 0.0);
+        assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "the second request reused the first socket");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// A body that dies before its first event has shown nothing, so the request is simply sent
+    /// again — the documented contract, which a cut body used to break with a flat refusal.
+    #[test]
+    fn a_body_cut_before_its_first_event_is_retried() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, _) = gateway(vec![Script::Cut, Script::Answer]);
+        let (out, retries, _) = call(&base, 3.0);
+        let m = out.expect("the second attempt answered");
+        assert_eq!(m["content"][0]["text"], "ok");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert_eq!(retries[0]["reason"], "the connection closed mid-answer");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// A connection that died before answering was never used to send anything the provider
+    /// saw: the request goes out again at once, and a user with `retries: 0` still gets an
+    /// answer without a retry line for what was not a failure of theirs.
+    #[test]
+    fn a_request_that_got_no_answer_is_sent_again_at_once() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Close, Script::Answer]);
+        let (out, retries, _) = call(&base, 0.0);
+        assert!(out.is_ok(), "{out:?}");
+        assert!(retries.is_empty(), "no budget spent, nothing said: {retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// One request, one budget: the headers and the body draw on the same count, so the line the
+    /// user reads counts 1, 2, 3 — not 1, 2 and then 1, 2 again for the same request.
+    #[test]
+    fn the_retry_count_spans_the_headers_and_the_body() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, _) = gateway(vec![Script::Close, Script::Close, Script::Cut, Script::Answer]);
+        let (out, retries, _) = call(&base, 3.0);
+        assert!(out.is_ok(), "{out:?}");
+        let attempts: Vec<u64> = retries.iter().map(|r| r["attempt"].as_u64().unwrap()).collect();
+        assert_eq!(attempts, vec![1, 2], "the body's retry continues the count: {retries:?}");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// The budget is the whole request's: a body that keeps dying cannot spend it twice over.
+    #[test]
+    fn a_cut_body_cannot_spend_the_budget_twice() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Cut; 20]);
+        let (out, retries, _) = call(&base, 2.0);
+        assert!(matches!(&out, Err(e) if e.message.contains("gave up after 2 retries")), "{out:?}");
+        assert_eq!(retries.len(), 2, "{retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 3, "one attempt plus its two retries");
+        std::env::remove_var("NO_PROXY");
+    }
 
     /// A model that takes the request and sends nothing back (the TUI's `connecting · ↓0`): an
     /// interrupt must end the wait for the response headers too, not only a stream under way.

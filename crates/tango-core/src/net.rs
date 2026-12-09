@@ -74,6 +74,43 @@ pub fn proxy_for_url(url: &str) -> Option<String> {
     Some(p)
 }
 
+/// One agent per (proxy, timeouts), kept for the life of the process.
+///
+/// A `ureq::Agent` owns its connection pool, so an agent built per request means a fresh TCP
+/// connection and TLS handshake for every request — and every handshake is a chance for a
+/// gateway or a proxy to drop the connection ("unexpected end of file" mid-handshake, which is
+/// what a busy endpoint does to a client that reconnects 50 times an hour instead of once).
+/// Keyed by what an agent is configured with, so changing `https_proxy` at run time takes
+/// effect: the next request builds a new agent for the new key.
+pub fn shared_agent(url: &str, connect: Duration, read: Duration) -> ureq::Agent {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static POOL: OnceLock<Mutex<HashMap<String, ureq::Agent>>> = OnceLock::new();
+    let proxy = proxy_for_url(url);
+    let key = format!(
+        "{}|{}|{}",
+        proxy.as_deref().unwrap_or(""),
+        connect.as_millis(),
+        read.as_millis()
+    );
+    let mut pool = POOL
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pool.entry(key)
+        .or_insert_with(|| {
+            let mut b = ureq::AgentBuilder::new()
+                .timeout_connect(connect)
+                .timeout_read(read)
+                .redirects(5);
+            if let Some(p) = proxy.and_then(|p| ureq::Proxy::new(p).ok()) {
+                b = b.proxy(p);
+            }
+            b.build()
+        })
+        .clone()
+}
+
 /// An agent for one request to `url`: proxy per env, the given timeouts, up to 5 redirects.
 pub fn agent_for(url: &str, connect: Duration, read: Duration) -> ureq::AgentBuilder {
     let mut b = ureq::AgentBuilder::new()

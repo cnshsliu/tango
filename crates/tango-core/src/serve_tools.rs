@@ -464,7 +464,7 @@ impl Serve {
     /// One keep-alive on the worker: ask() rides the full context with no tools and writes
     /// nothing to the session; the response is discarded.
     pub(super) fn warm(&self, agent: &mut A) {
-        let r = agent.ask(WARM_TEXT, &mut |_| {});
+        let r = agent.ask_quiet(WARM_TEXT);
         static NULL: Value = Value::Null;
         let u = r.as_ref().map(|m| &m["usage"]).unwrap_or(&NULL);
         let (input, read) = (

@@ -298,10 +298,9 @@ impl Serve {
             self.notice(self.ui(&format!("目标连续 {max} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）"), &format!("Goal not met after {max} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)")));
             return;
         }
-        let Ok(check) = agent.ask(
-            &format!("目标是否已达成？目标：{text}\n只回答 YES 或 NO。"),
-            &mut |_| {},
-        ) else {
+        let Ok(check) = agent.ask_quiet(&format!(
+            "目标是否已达成？目标：{text}\n只回答 YES 或 NO。"
+        )) else {
             return;
         };
         let ans: String = check["content"]
