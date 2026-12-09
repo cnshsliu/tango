@@ -264,7 +264,10 @@ pub fn sleep_seconds(command: &str) -> f64 {
 /// `check-runs`, `actions/jobs`. A bare `gh run view` after the fact is a lookup, not a wait,
 /// unless it is repeated in a loop or followed by a sleep; `gh run watch` waits on its own.
 pub fn is_outside_poll(command: &str) -> bool {
-    let c = command.to_ascii_lowercase();
+    // only the shell's own words count: a heredoc body (a script written into a file) and
+    // quoted text are data, not commands — `cat > test.rs <<'EOF' … "gh run watch 1" … EOF`
+    // writes a string, it does not wait on a run
+    let c = strip_heredocs(command);
     let probe = c.contains("gh run ")
         || c.contains("gh pr checks")
         || c.contains("gh pr view")
@@ -275,13 +278,77 @@ pub fn is_outside_poll(command: &str) -> bool {
     if !probe {
         return false;
     }
-    // `gh run watch` and `--watch` wait by themselves; otherwise the wait is a loop or a sleep
-    c.contains("run watch")
+    let waits = c.contains("run watch")
         || c.contains("--watch")
         || c.contains("while ")
         || c.contains("until ")
         || c.contains("do ")
-        || c.contains("sleep ")
+        || c.contains("sleep ");
+    if !waits {
+        return false;
+    }
+    // the wait must be in the shell, not in a quoted string inside it: look at the words
+    // outside quotes, segment by segment
+    let mut shell = String::new();
+    for seg in segments(&c) {
+        shell.push_str(&bare_words(&seg).join(" "));
+        shell.push('\n');
+    }
+    let sh = shell.to_ascii_lowercase();
+    sh.contains("run watch")
+        || sh.contains("--watch")
+        || sh.starts_with("while ")
+        || sh.contains("\nwhile ")
+        || sh.starts_with("until ")
+        || sh.contains("\nuntil ")
+        || sh.contains(" do ")
+        || sh.ends_with(" do")
+        || sh.contains("\ndo ")
+        || sh.contains(" sleep ")
+        || sh.starts_with("sleep ")
+        || sh.contains("\nsleep ")
+        || sh.contains("; sleep")
+        || sh.contains("&& sleep")
+}
+
+/// The command with every heredoc body (`<<TAG … TAG`, `<<-TAG`, `<<'TAG'`) removed.
+fn strip_heredocs(command: &str) -> String {
+    let mut out = String::new();
+    let mut lines = command.lines().peekable();
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        out.push('\n');
+        if let Some(tag) = heredoc_tag(line) {
+            // the body runs until a line that is exactly the tag
+            for body in lines.by_ref() {
+                if body.trim() == tag {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The tag of a heredoc started on this line, if any: `<<EOF`, `<<-EOF`, `<<'EOF'`, `<<"EOF"`.
+fn heredoc_tag(line: &str) -> Option<String> {
+    let mut rest = line;
+    while let Some(i) = rest.find("<<") {
+        let after = &rest[i + 2..];
+        let after = after.strip_prefix('-').unwrap_or(after);
+        let mut chars = after.chars();
+        let quote = chars.next()?;
+        let tag: String = if quote == '\'' || quote == '"' {
+            chars.take_while(|c| *c != quote).collect()
+        } else {
+            chars.take_while(|c| c.is_alphanumeric() || *c == '_').collect()
+        };
+        if !tag.is_empty() {
+            return Some(tag);
+        }
+        rest = after;
+    }
+    None
 }
 
 /// A duration argument: `30`, `0.5`, `5s`, `2m`, `1h`, `1d`, `infinity`.
@@ -341,6 +408,47 @@ fn segments(command: &str) -> Vec<String> {
         }
     }
     out.push(cur);
+    out
+}
+
+/// The words of `segment` that stand outside quotes: quoted text is data (an argument, a
+/// string in a script), not a command, and is dropped whole.
+fn bare_words(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            '\\' => {
+                cur.push(c);
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
     out
 }
 
@@ -452,6 +560,13 @@ mod tests {
         assert!(is_outside_poll("gh run watch 48379421550 -R cnshsliu/tango"));
         assert!(is_outside_poll("gh run list --watch"));
         assert!(is_outside_poll("until gh pr checks 7 2>/dev/null | grep -q pass; do sleep 10; done"));
+        assert!(is_outside_poll("cd x; for i in 1 2 3; do gh pr view 2 >/dev/null; sleep 5; done"));
+        // data, not a command: a heredoc body and quoted text do not count
+        assert!(!is_outside_poll("cat > test.rs <<'EOF'\nlet c = \"gh run watch 1\"; sleep 30;\nEOF\ncargo test"), "a heredoc is a file being written");
+        assert!(!is_outside_poll("echo \"gh run watch 1; sleep 30\" > notes.txt"));
+        assert!(!is_outside_poll("python3 - <<'PY'\ns=\"for i in $(seq 3); do gh api actions/runs/1; sleep 20; done\"\nprint(s)\nPY"));
+        // a heredoc elsewhere does not hide a real wait after it
+        assert!(is_outside_poll("cat > x.sh <<'EOF'\nfoo\nEOF\ngh run watch 5"));
         // a lookup: one call, in and out — not a wait
         assert!(!is_outside_poll("gh run list --limit 3"));
         assert!(!is_outside_poll("gh run view 48373972638 --log-failed | tail -20"));

@@ -23,6 +23,10 @@ usage:
   tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
   tango task rm <name>   remove a task
   tango task run [--loop]  run due tasks once, or keep running as a daemon
+  tango bg [results]     what became of background processes (bash background: true) in this
+                          directory — [--cwd <dir>] another one, --all every directory,
+                          --format json the lines as they are stored; the next prompt is
+                          told these too
   tango serve            JSONL protocol on stdin/stdout for external UIs (TUI, web)
   tango acp              Agent Client Protocol (ACP v1) on stdin/stdout: Zed and other editors
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
@@ -89,6 +93,10 @@ pub struct Args {
     pub restart: Option<Vec<String>>,
     /// `--except <session>` with restart: leave that one alone (e.g. the one you are in)
     pub except: Option<String>,
+    /// `tango bg [results] [--all] [--format json]`: what became of background processes
+    pub bg: bool,
+    /// with bg: every directory, not only the current one
+    pub all: bool,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -113,6 +121,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         match v {
             "-y" | "--yes" => a.yes = true,
             "--readonly" => a.readonly = true,
+            "--all" => a.all = true,
             "--format" => {
                 let f = next;
                 if f != Some("json") && f != Some("text") {
@@ -187,6 +196,17 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         Some(&"login") => a.login = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"logout") => a.logout = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"restart") => a.restart = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
+        Some(&"bg") => {
+            a.bg = true;
+            // `bg results` is the long form; anything else after `bg` is not understood
+            let tail: Vec<&str> = rest[1..].iter().copied().collect();
+            if !tail.is_empty() && tail != ["results"] {
+                return Err(format!(
+                    "bg: expected `tango bg [results] [--all] [--format json]`, got {}",
+                    tail.join(" ")
+                ));
+            }
+        }
         Some(_) => a.input = Some(rest.join(" ")),
         None => {}
     }
@@ -856,6 +876,96 @@ fn run_task(
 /// `tango restart [session…] [--except <session>]`: every named running session restarts
 /// itself (none named: all of them), each once its current turn, if any, has ended. A session
 /// matches by id prefix. Returns the exit code.
+/// `tango bg [results]`: the background-process results on disk — for the current (or
+/// `--cwd`) directory, or every directory with `--all`. What the next prompt is told, readable
+/// from outside the session: after a restart, from another session, from a script.
+fn bg_main(args: &Args) -> Result<i32, String> {
+    use std::io::Write;
+    let root = crate::paths::tango_dir();
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    if args.all {
+        // one line per directory that has results, then its lines
+        let dir = root.join("bg-results");
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(&dir)
+            .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+            .unwrap_or_default();
+        files.sort();
+        let mut any = false;
+        for f in files {
+            let lines: Vec<Value> = std::fs::read_to_string(&f)
+                .ok()
+                .map(|s| s.lines().filter_map(|l| serde_json::from_str(l).ok()).collect())
+                .unwrap_or_default();
+            if lines.is_empty() {
+                continue;
+            }
+            any = true;
+            let json = args.format.as_deref() == Some("json");
+            if !json {
+                let cwd = lines.last().and_then(|l| l["cwd"].as_str()).unwrap_or("?");
+                writeln!(out, "{} {}", dim("=="), cwd).ok();
+            }
+            for l in lines {
+                write!(out, "{}", bg_line(&l, args)).ok();
+            }
+        }
+        if !any {
+            writeln!(out, "no background results yet").ok();
+        }
+        return Ok(0);
+    }
+    let cwd = args
+        .cwd
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or(std::env::current_dir().map_err(|e| e.to_string())?);
+    let cwd = cwd.canonicalize().unwrap_or(cwd);
+    let lines = crate::bgresults::read(&cwd.to_string_lossy());
+    if lines.is_empty() {
+        writeln!(out, "no background results for {}", cwd.display()).ok();
+        return Ok(0);
+    }
+    for l in lines {
+        write!(out, "{}", bg_line(&l, args)).ok();
+    }
+    Ok(0)
+}
+
+/// One stored line as a person reads it — or as it is stored, with --json.
+fn bg_line(l: &Value, args: &Args) -> String {
+    if args.format.as_deref() == Some("json") {
+        return format!("{l}\n");
+    }
+    use crate::session::iso_of;
+    let ended = l["endedAt"].as_u64().unwrap_or(0);
+    let how = if let Some(sig) = l["signal"].as_str() {
+        format!("killed ({sig})")
+    } else {
+        format!(
+            "exit {}",
+            l["exit"].as_i64().map(|c| c.to_string()).unwrap_or_else(|| "null".into())
+        )
+    };
+    let secs = ended.saturating_sub(l["startedAt"].as_u64().unwrap_or(0)) / 1000;
+    let mut s = format!(
+        "{} {} pid {} · {} · ran {}s · {}\n",
+        dim(&iso_of(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_millis(ended))),
+        l["id"].as_str().unwrap_or("?"),
+        l["pid"].as_u64().unwrap_or(0),
+        how,
+        secs,
+        l["command"].as_str().unwrap_or("")
+    );
+    let o = l["output"].as_str().unwrap_or("").trim();
+    if !o.is_empty() {
+        for line in o.lines() {
+            s.push_str(&format!("{}  {}\n", dim("│"), line));
+        }
+    }
+    s
+}
+
 fn restart_main(args: &Args, wanted: &[String]) -> Result<i32, String> {
     use std::io::Write;
     let live: Vec<String> = crate::session_lock::live_session_locks()
@@ -1278,6 +1388,9 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     if let Some(sessions) = &args.restart {
         return restart_main(&args, sessions);
     }
+    if args.bg {
+        return bg_main(&args);
+    }
     if args.version {
         print(VERSION);
         return Ok(0);
@@ -1427,7 +1540,50 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args;
+    use super::{bg_line, parse_args};
+    use serde_json::json;
+
+    /// `tango bg` and its forms reach the CLI, not a prompt; `--format json` is the existing
+    /// flag (there is no `--json`).
+    #[test]
+    fn bg_args_parse_for_the_cli() {
+        for argv in [vec!["bg"], vec!["bg", "results"]] {
+            let a = parse_args(&argv.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+            assert!(a.bg && !a.all && a.input.is_none(), "{argv:?}");
+        }
+        let a = parse_args(&["bg".into(), "--all".into(), "--cwd".into(), "/x".into(), "--format".into(), "json".into()]).unwrap();
+        assert!(a.bg && a.all && a.cwd.as_deref() == Some("/x"));
+        assert_eq!(a.format.as_deref(), Some("json"));
+        let e = parse_args(&["bg".into(), "foo".into()]).unwrap_err();
+        assert!(e.contains("expected `tango bg [results]"), "{e}");
+        let e = parse_args(&["bg".into(), "--json".into()]).unwrap_err();
+        assert!(e.contains("--json") || e.contains("unknown"), "no --json flag: {e}");
+        // the word on its own is still a prompt
+        let a = parse_args(&["bgresult".into()]).unwrap();
+        assert!(!a.bg && a.input.is_some());
+    }
+
+    /// The line as a person reads it carries what the next prompt is told: how it ended, how
+    /// long it ran, the command, and the tail.
+    #[test]
+    fn a_bg_line_reads_like_the_announcement() {
+        let l = json!({"id": "p3", "pid": 777, "command": "gh run watch 1", "exit": 1, "signal": null,
+            "startedAt": 1_000u64, "endedAt": 61_000u64, "output": "a\nb"});
+        let s = bg_line(&l, &parse_args(&["bg".into()]).unwrap());
+        assert!(s.contains("p3 pid 777"), "{s}");
+        assert!(s.contains("exit 1"), "{s}");
+        assert!(s.contains("ran 60s"), "{s}");
+        assert!(s.contains("gh run watch 1"), "{s}");
+        assert!(s.contains("  b\n"), "the tail, indented: {s}");
+        let j = bg_line(&l, &parse_args(&["bg".into(), "--format".into(), "json".into()]).unwrap());
+        let back: serde_json::Value = serde_json::from_str(j.trim()).unwrap();
+        assert_eq!(back["command"], "gh run watch 1", "as stored: {j}");
+        let killed = json!({"id": "p1", "pid": 1, "command": "x", "exit": null, "signal": "SIGTERM",
+            "startedAt": 0u64, "endedAt": 5u64, "output": ""});
+        let s = bg_line(&killed, &parse_args(&["bg".into()]).unwrap());
+        assert!(s.contains("killed (SIGTERM)"), "{s}");
+        assert!(!s.contains("│"), "no output, no tail: {s}");
+    }
 
     /// `tango restart` and its arguments reach the CLI, not the TUI or a prompt.
     #[test]
