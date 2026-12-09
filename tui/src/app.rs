@@ -2669,6 +2669,12 @@ pub struct App {
     folded_turns: std::collections::HashSet<usize>,
     /// tool runs opened back to their rows (level 3), keyed by the run's first line
     open_runs: std::collections::HashSet<usize>,
+    /// the turn the user is watching (its user line): its runs stay open until the next
+    /// prompt — a fold while it works would shorten the block above the input, and
+    /// everything above it would jump down
+    open_turn: Option<usize>,
+    /// runs of `open_turn` the user folded by hand, which fold like any other run
+    closed_runs: std::collections::HashSet<usize>,
     /// chars received this turn (text + thinking deltas) — the ↓ readout
     turn_chars: u64,
     /// when the running turn last produced anything (a delta or a tool
@@ -2901,6 +2907,8 @@ impl App {
             turn_secs: std::collections::HashMap::new(),
             folded_turns: std::collections::HashSet::new(),
             open_runs: std::collections::HashSet::new(),
+            open_turn: None,
+            closed_runs: std::collections::HashSet::new(),
             turn_chars: 0,
             last_output: None,
             last_kind: None,
@@ -3057,6 +3065,8 @@ impl App {
         self.turn_secs.clear();
         self.folded_turns.clear();
         self.open_runs.clear();
+        self.open_turn = None;
+        self.closed_runs.clear();
         self.stream.clear();
         self.thinking.clear();
         self.pending.clear();
@@ -3232,10 +3242,7 @@ impl App {
                         return;
                     }
                     Some(FoldRow::Run) => {
-                        let first = l.source_index;
-                        if !self.open_runs.insert(first) {
-                            self.open_runs.remove(&first);
-                        }
+                        self.toggle_run(l.source_index);
                         return;
                     }
                     None => {}
@@ -6230,6 +6237,8 @@ impl App {
                 self.turn_secs.clear();
                 self.folded_turns.clear();
                 self.open_runs.clear();
+                self.open_turn = None;
+                self.closed_runs.clear();
             }
             "/focus" => {
                 self.focus = !self.focus;
@@ -12344,6 +12353,9 @@ impl App {
                                 self.push(t("worktree 已删除", "worktree removed"), Tone::Muted);
                             } else if let Some(p) = d["path"].as_str() {
                                 self.push(tr!("worktree 已创建 → {p}" | "worktree created → {p}"), Tone::Success);
+                                // a fresh worktree is where the work happens: move the
+                                // session into it (the footer follows via /cd)
+                                self.cd_to(p, serve);
                             }
                         }
                         (Pending::Bg, true) => {
@@ -12932,7 +12944,7 @@ impl App {
         // the summary row leads the run either way: `✓` over folded rows, `⌄` over open ones
         if foldable >= 2 {
             plan.push(Slot::Summary(seg[0], seg[foldable - 1]));
-            if !self.open_runs.contains(&seg[0]) {
+            if !self.run_open(seg[0], turn) {
                 seg.drain(..foldable);
             }
             plan.extend(seg.drain(..).map(Slot::Line));
@@ -12940,6 +12952,22 @@ impl App {
             // a lone call with nothing else to fold keeps its own row
             plan.extend(seg.drain(..).map(Slot::Line));
         }
+    }
+
+    /// Whether a run shows its rows: the turn the user is watching keeps them open (a
+    /// fold while it works would shorten the block above the input and everything above it
+    /// would jump down), unless they folded it by hand; every other run follows `open_runs`.
+    fn run_open(&self, first: usize, turn: Option<usize>) -> bool {
+        match turn {
+            Some(u) if self.open_turn == Some(u) => !self.closed_runs.contains(&first),
+            _ => self.open_runs.contains(&first),
+        }
+    }
+
+    /// The turn a source line belongs to: the newest user line at or before it.
+    fn turn_of(&self, i: usize) -> Option<usize> {
+        let end = (i + 1).min(self.lines.len());
+        self.lines[..end].iter().rposition(|l| l.tone == Tone::User)
     }
 
     /// A turn whose length is known — running now, or timed when it ended — gets a
@@ -13070,7 +13098,7 @@ impl App {
                 }
             }
         };
-        let mark = if self.open_runs.contains(&first) {
+        let mark = if self.run_open(first, self.turn_of(first)) {
             "⌄"
         } else if failed {
             "✗"
@@ -13116,10 +13144,18 @@ impl App {
             .rev()
             .find_map(|s| if let Slot::Summary(first, _) = s { Some(first) } else { None });
         let target = newest_folded.max(self.open_runs.iter().copied().max());
-        if let Some(first) = target
-            && !self.open_runs.insert(first)
-        {
-            self.open_runs.remove(&first);
+        if let Some(first) = target {
+            self.toggle_run(first);
+        }
+    }
+
+    /// Fold or open one run by hand: the watched turn's runs are open unless closed, so
+    /// they toggle `closed_runs`; every other run toggles `open_runs`.
+    fn toggle_run(&mut self, first: usize) {
+        let watched = self.open_turn.is_some() && self.open_turn == self.turn_of(first);
+        let set = if watched { &mut self.closed_runs } else { &mut self.open_runs };
+        if !set.insert(first) {
+            set.remove(&first);
         }
     }
 
@@ -15348,6 +15384,9 @@ impl App {
         self.last_output = None;
         self.last_kind = None;
         self.last_retry = None;
+        // the turn the user is about to watch: its rows only grow until the next prompt
+        self.open_turn = self.last_prompt();
+        self.closed_runs.clear();
     }
 
     /// Something reached tango from the model: remember what kind, for the work text's phase.
@@ -21822,6 +21861,32 @@ mod tests {
     }
 
     #[test]
+    fn creating_a_worktree_moves_the_session_into_it() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/worktree new exp2", &mut serve);
+        let created: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(created["cmd"], "worktree_create");
+        let path = "/Users/lucas/.tango/worktrees/exp2";
+        app.frame(
+            json!({"type": "result", "id": created["id"], "ok": true,
+                "data": {"name": "exp2", "path": path, "branch": "tango/exp2", "createdAt": "t"}}),
+            &mut serve,
+        );
+        // the session follows the new worktree, not the directory it was created from
+        let cd: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(cd["cmd"], "cd");
+        assert_eq!(cd["dir"], path);
+        app.frame(
+            json!({"type": "result", "id": cd["id"], "ok": true, "data": {"cwd": path, "branch": "tango/exp2"}}),
+            &mut serve,
+        );
+        assert_eq!(app.serve_cwd.as_deref(), Some(std::path::Path::new(path)));
+        assert_eq!(app.serve_branch, "tango/exp2");
+        assert!(app.lines.iter().any(|l| l.text.contains("worktree 已创建") || l.text.contains("worktree created")));
+    }
+
+    #[test]
     fn bg_tasks_stop_wire_up() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -27544,6 +27609,63 @@ mod tests {
             assert_eq!(shown[3], "Opening it now.", "the reply's text stays");
             assert_eq!(shown[4], "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓");
             assert!(!shown.iter().any(|t| t.starts_with("⚙")), "the run's rows are folded");
+        });
+    }
+
+    #[test]
+    fn the_watched_turn_keeps_its_run_rows_open_until_the_next_prompt() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        with_lang(crate::lang::Lang::En, || {
+            app.user_bubble = false;
+            let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            app.input = "q".chars().collect();
+            app.key(enter, &mut serve);
+            assert_eq!(app.open_turn, app.last_prompt(), "the new prompt is the watched turn");
+            // the block above the input only grows: a fold under the reader's eyes would
+            // shorten it, and everything above it would jump down
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut t = Terminal::new(TestBackend::new(80, 30)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let mut last = app.chat_rows.len();
+            for (id, name, input) in [
+                ("a", "read_file", json!({"path": "x"})),
+                ("b", "bash", json!({"command": "ls"})),
+                ("c", "read_file", json!({"path": "y"})),
+                ("d", "bash", json!({"command": "pwd"})),
+            ] {
+                tool_done(&mut app, &mut serve, id, name, input, true);
+                t.draw(|f| app.draw(f)).unwrap();
+                let now = app.chat_rows.len();
+                assert!(now >= last, "the block only grows {last} → {now}: {:?}", texts(&app));
+                last = now;
+            }
+            // the same holds while the answer streams in under the run
+            for delta in ["A line of prose that wraps at eighty ", "columns and keeps going."] {
+                app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":delta}}).into()), &mut serve);
+                t.draw(|f| app.draw(f)).unwrap();
+                let now = app.chat_rows.len();
+                assert!(now >= last, "the block only grows {last} → {now}");
+                last = now;
+            }
+            let shown = texts(&app);
+            assert!(shown.iter().any(|t| t.starts_with("⚙ read_file")), "the run stays open: {shown:?}");
+            // the summary row is there beside them, so the run is still one click away
+            let summary = shown.iter().position(|t| t.starts_with("🔧")).expect("summary row");
+            assert!(shown[summary].ends_with('⌄'), "{:?}", shown[summary]);
+            // alt+g on the watched run folds it by hand, and opens it again
+            let alt = |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+            app.key(alt('g'), &mut serve);
+            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙ ")), "{:?}", texts(&app));
+            app.key(alt('g'), &mut serve);
+            assert!(texts(&app).iter().any(|t| t.starts_with("⚙ ")), "{:?}", texts(&app));
+            // the next prompt folds the turn the user has moved on from
+            turn_ends(&mut app, &mut serve, 35);
+            app.input = "q2".chars().collect();
+            app.key(enter, &mut serve);
+            let shown = texts(&app);
+            assert!(!shown.iter().any(|t| t.starts_with("⚙ ")), "the finished turn folds: {shown:?}");
+            assert!(shown.iter().any(|t| t.starts_with("🔧")), "{shown:?}");
         });
     }
 

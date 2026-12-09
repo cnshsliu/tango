@@ -114,7 +114,9 @@ that fails stays one line too, in the warning color, ending `· 出错 · 双击
 (or Ctrl+O) to read the error output.
 
 A turn's reply sits under a muted `Worked for 35s ⌄` line with a rule under it (`Working 12s` while
-the turn runs; a turn restored from an old session has no length to show and no such line). The tool
+the turn runs; a turn restored from an old session has no length to show and no such line). The turn
+you are watching keeps its rows open — a fold under your eyes would shorten the block above the input and
+everything above it would jump down — until your next prompt starts a new turn. The tool
 calls of the turn fold into one summary line, `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓`
 (or `⌄` once it is open): it counts the other tools, the web searches and the bash commands, and shows
 `✗` when a call in the run failed. The thinking between those calls folds with them; the call still
@@ -399,7 +401,7 @@ unless you `/add_dir` it.
 | Command | Effect |
 | --- | --- |
 | `/worktree` | List managed worktrees with their uncommitted-change counts |
-| `/worktree new <name>` | Create one (names: letters, digits, `.`, `_`, `-`, up to 40 chars) |
+| `/worktree new <name>` | Create one (names: letters, digits, `.`, `_`, `-`, up to 40 chars) and move the session into it |
 | `/worktree merge <name>` | `git merge` its branch into your current branch |
 | `/worktree rm <name>` | Remove it. Refused while it has uncommitted changes, or while a live session is working in it — the error names that session; `/cd` it to another directory (or close it) first |
 
@@ -416,7 +418,8 @@ entry (and `/worktree` then shows none).
 Merging requires a clean main workspace, so commit or stash first. If the merge conflicts,
 tango runs `git merge --abort` and your workspace is left as it was.
 
-To work in a worktree yourself, `/cd ~/.tango/worktrees/<name>` moves the session there.
+`/worktree new <name>` moves the session into the worktree it just created (the footer shows its
+path and `tango/<name>`), so the very next command runs there; `/cd` takes you back.
 
 ### Time travel
 

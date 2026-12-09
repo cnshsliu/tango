@@ -279,6 +279,7 @@ match fuzzily everywhere (`-m` too): case-insensitive subsequence — `sonnet` f
   trigger the "writes outside cwd" prompt, whatever the session's cwd. Dirty worktrees refuse removal;
   `/worktree merge <name>` merges back into the main workspace (which must be clean). A bare
   subcommand (`/worktree new`) prints its usage; `/worktree` alone lists (or picks) worktrees.
+  Creating one moves the session into it (`cd`, so the footer and the next commands follow).
   `/worktree rm <name>` removes one. It is refused while the worktree has uncommitted changes and
   while a live session is working in it — the error names that session; `/cd` it to another
   directory (or close it) first. Never delete the directory a session works in by hand either:
@@ -596,7 +597,10 @@ encodings; or change session files that already exist.
   in the run failed), counting the other tools, the web searches and the bash commands (a summary that is
   the chat's last line gets an empty row under it until text follows); the thinking
   between those calls folds with them, the call still running and the thinking after the last call keep
-  their rows, and a lone call stays a row. Double-click the `Worked for` line (Alt+F) and the whole reply
+  their rows, and a lone call stays a row. The turn you are watching keeps its run rows open (a fold
+  under your eyes would shorten the block above the input, and everything above it would jump down);
+  it folds when your next prompt starts a new turn, and Alt+G folds that run by hand meanwhile.
+  Double-click the `Worked for` line (Alt+F) and the whole reply
   folds to that one line, `Worked for 35s ›`; double-click the summary (Alt+G, the newest run) and the
   run's rows open under it. The answer text is never folded below the summary level, `/focus` hides the
   summary as it hides tool rows, and Ctrl+T's transcript always has every row.
