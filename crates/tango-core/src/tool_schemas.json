@@ -69,7 +69,7 @@
   },
   {
     "name": "bash",
-    "description": "Run a shell command in cwd and return stdout+stderr (bash, a login shell); write the command for that shell. Use for ls, grep, find, git, tests, etc. Long output is truncated. Set background: true for dev servers, watchers and other long-running commands: it returns a process id at once (read output with process_logs, end it with process_stop, see all with process_list; at most 8 run at a time).",
+    "description": "Run a shell command in cwd and return stdout+stderr (bash, a login shell); write the command for that shell. Use for ls, grep, find, git, tests, etc. Long output is truncated. Do not change files with it — no Python/sed patch scripts doing exact-string replacement: use edit (or write), which takes the anchor as it is and says when it is not unique. Set background: true for dev servers, watchers and other long-running commands: it returns a process id at once (read output with process_logs, end it with process_stop, see all with process_list; at most 8 run at a time).",
     "input": {
       "type": "object",
       "properties": {

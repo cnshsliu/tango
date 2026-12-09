@@ -61,6 +61,9 @@ pub struct WaitGuard {
     streak: u32,
     repeat_said: bool,
     poll_said: bool,
+    /// The test/build family that has been failing in a row, and how many times: a loop
+    /// that reruns the slowest layer without changing the method
+    failing: Option<(String, u32)>,
     next_mark: f64,
 }
 
@@ -75,6 +78,7 @@ impl WaitGuard {
             streak: 0,
             repeat_said: false,
             poll_said: false,
+            failing: None,
             next_mark: limits.minutes,
         }
     }
@@ -115,6 +119,7 @@ impl WaitGuard {
         self.streak = 0;
         self.repeat_said = false;
         self.poll_said = false;
+        self.failing = None;
         self.next_mark = self.limits.minutes;
     }
 
@@ -191,6 +196,54 @@ impl WaitGuard {
         notes
     }
 
+    /// A tool call has returned. `failed`: it ended in an error (a non-zero exit for bash).
+    /// Counts the test/build family it belongs to when it fails, clears on success; at
+    /// [`FAIL_STREAK`] failures in a row the model is told to stop and change method — the
+    /// same test rerun after an unchanged guess is the shape of a turn that spends half an
+    /// hour in the slowest layer. Then again every [`FAIL_REMIND`], because the note rides on a
+    /// tool result and one reading is not guaranteed.
+    pub fn after_call(&mut self, name: &str, input: &Value, failed: bool) -> Vec<String> {
+        if name != "bash" {
+            return Vec::new();
+        }
+        // not a test or a build: it does not count either way
+        let Some(family) = family(input["command"].as_str().unwrap_or("")) else {
+            return Vec::new();
+        };
+        if !failed {
+            self.failing = None;
+            return Vec::new();
+        }
+        let n = match self.failing.as_mut() {
+            Some((f, n)) if f == &family => {
+                *n += 1;
+                *n
+            }
+            Some((f, n)) => {
+                // another family: the streak starts over — a different command is a different
+                // guess, not the same one again
+                *f = family.clone();
+                *n = 1;
+                1
+            }
+            None => {
+                self.failing = Some((family.clone(), 1));
+                1
+            }
+        };
+        if n == FAIL_STREAK || (n > FAIL_STREAK && (n - FAIL_STREAK) % FAIL_REMIND == 0) {
+            return vec![format!(
+                "[wait guard] `{family}` has failed {n} times in a row. Rerunning the same test \
+                 after an unchanged guess is not debugging: stop and change method — (1) shrink \
+                 to the smallest reproduction (one test, one request, one file), (2) write the \
+                 hypotheses down and rule them out one at a time, each with the cheapest check, \
+                 (3) check the observation itself: does the test/log/probe you are reading \
+                 actually run, and would it show a success too? Only then run the full suite."
+            )];
+        }
+        Vec::new()
+    }
+
     /// A look at the wall clock, taken between model round trips.
     pub fn at(&mut self, now: Instant) -> Tick {
         let mins = now.duration_since(self.start).as_secs_f64() / 60.0;
@@ -256,6 +309,67 @@ pub fn sleep_seconds(command: &str) -> f64 {
         }
     }
     total
+}
+
+/// Failures of one test/build family in a row before the model is told to change method.
+pub const FAIL_STREAK: u32 = 4;
+/// And again every this many, after that.
+pub const FAIL_REMIND: u32 = 2;
+
+/// The test or build family a shell command belongs to: `cargo test`, `go test`, `npm test`
+/// / `npm run test`, `node test/…`, `pytest` / `python -m pytest`, `vitest`, `jest`,
+/// `make test`, and the builds (`cargo build`, `go build`, `npm run build`). Keyed on the
+/// command's own words (a heredoc body and quoted text are data), so a loop that reruns
+/// "the same test" with a changed path or flag is still the same family. None when the
+/// command is neither: a failing `ls` is not a debugging loop.
+pub fn family(command: &str) -> Option<String> {
+    let c = strip_heredocs(command).to_ascii_lowercase();
+    // the first segment that names a runner: `cd x && cargo test` is the test, not the cd
+    let mut found = None;
+    for seg in segments(&c) {
+        let w = words(&seg);
+    let w: Vec<&str> = w.iter().map(String::as_str).collect();
+    let at = |i: usize| w.get(i).copied();
+    // the runner may be reached through `cd x;` (first segment is the cd), env assignments,
+    // `time`, `NO_PROXY=… cargo test`
+    let mut i = 0;
+    while i < w.len()
+        && (w[i].contains('=') || matches!(w[i], "time" | "env" | "nohup" | "timeout"))
+    {
+        if w[i] == "env" || w[i] == "timeout" || w[i] == "nohup" {
+            // `env VAR=x cmd`, `timeout 60 cmd`: skip the assignments/number that follow
+            i += 1;
+            while i < w.len() && (w[i].contains('=') || w[i].chars().all(|c| c.is_ascii_digit())) {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+        let fam = match (at(i), at(i + 1), at(i + 2)) {
+        (Some("cargo"), Some("test" | "bench" | "check" | "clippy"), _) => Some("cargo test"),
+        (Some("cargo"), Some("build"), _) => Some("cargo build"),
+        (Some("go"), Some("test"), _) => Some("go test"),
+        (Some("go"), Some("build" | "vet"), _) => Some("go build"),
+        (Some("npm"), Some("test"), _) => Some("npm test"),
+        (Some("npm"), Some("run"), Some("test" | "test:" | "build" | "build:")) => Some("npm test"),
+        (Some("npm"), Some("run"), Some(t)) if t.starts_with("test:") => Some("npm test"),
+        (Some("pnpm" | "yarn" | "bun"), Some("test"), _) => Some("npm test"),
+        (Some("pnpm" | "yarn" | "bun"), Some("run"), Some("test")) => Some("npm test"),
+        (Some("node"), Some(t), _) if t.starts_with("test/") || t.starts_with("tests/") || t.ends_with(".test.") || t.ends_with("_test.") => Some("node test"),
+        (Some("pytest"), _, _) => Some("pytest"),
+        (Some("python" | "python3" | "py"), Some("-m"), Some("pytest")) => Some("pytest"),
+        (Some("vitest" | "jest" | "mocha"), _, _) => Some("js test"),
+        (Some("make"), Some("test" | "check" | "build"), _) => Some("make test"),
+            (Some("npx"), Some("vitest" | "jest"), _) => Some("js test"),
+            _ => None,
+        };
+        if let Some(f) = fam {
+            found = Some(f.to_string());
+            break;
+        }
+    }
+    found
 }
 
 /// Does a shell command wait on something outside the turn? A probe of a CI run or a PR's
@@ -583,6 +697,94 @@ mod tests {
         assert!(notes[0].contains("not a precondition"), "{}", notes[0]);
         assert!(notes[0].contains("push, then"), "{}", notes[0]);
         assert!(g.before_call("bash", &call).is_empty(), "said once");
+    }
+
+    #[test]
+    fn families_are_recognised_by_their_runner() {
+        for (cmd, fam) in [
+            ("cargo test -p tango-core --lib", "cargo test"),
+            ("cd tui && cargo test --locked", "cargo test"),
+            ("NO_PROXY=x cargo test", "cargo test"),
+            ("timeout 300 cargo test -p x", "cargo test"),
+            ("cargo build --release", "cargo build"),
+            ("go test ./server/... -count=1", "go test"),
+            ("go build -tags postgres ./...", "go build"),
+            ("cd chat; go vet ./...", "go build"),
+            ("npm test", "npm test"),
+            ("npm run test:e2e", "npm test"),
+            ("pnpm test", "npm test"),
+            ("bun run test", "npm test"),
+            ("node test/e2e-ai.mjs", "node test"),
+            ("node tests/foo.test.mjs", "node test"),
+            ("npx vitest run", "js test"),
+            ("pytest -k foo", "pytest"),
+            ("python3 -m pytest tests/", "pytest"),
+            ("make test", "make test"),
+            ("make build", "make test"),
+        ] {
+            assert_eq!(family(cmd).as_deref(), Some(fam), "{cmd}");
+        }
+        for cmd in [
+            "ls", "cat foo.rs", "git push", "echo hi",
+            "cargo doc",
+            "go fmt ./...", "npm install", "node -e 'console.log(1)'",
+            "python3 patch.py", "make deploy",
+        ] {
+            assert!(family(cmd).is_none(), "{cmd} is neither a test nor a build");
+        }
+        // data is not a command: a heredoc body naming a test is a file being written
+        assert!(family("cat > x.sh <<'EOF'\ncargo test\nEOF\necho done").is_none());
+    }
+
+    #[test]
+    fn a_failing_family_is_told_to_change_method() {
+        let mut g = guard(0.0, 0);
+        let call = serde_json::json!({"command": "cargo test -p tango-core --test serve_goal"});
+        for n in 1..FAIL_STREAK {
+            assert!(g.after_call("bash", &call, true).is_empty(), "the {n}th failure is still a guess");
+        }
+        let notes = g.after_call("bash", &call, true);
+        assert_eq!(notes.len(), 1, "the {}th is a loop", FAIL_STREAK);
+        assert!(notes[0].starts_with("[wait guard] `cargo test` has failed 4 times"), "{}", notes[0]);
+        assert!(notes[0].contains("smallest reproduction"), "{}", notes[0]);
+        assert!(notes[0].contains("hypotheses"), "{}", notes[0]);
+        assert!(notes[0].contains("observation itself"), "{}", notes[0]);
+        // the same family with a changed flag is still the same loop; reminded, not every time
+        let other = serde_json::json!({"command": "cargo test --lib waitguard"});
+        assert!(g.after_call("bash", &other, true).is_empty());
+        let notes = g.after_call("bash", &other, true);
+        assert_eq!(notes.len(), 1, "reminded at 6");
+        assert!(notes[0].contains("6 times"));
+        // a success clears it
+        g.after_call("bash", &other, false);
+        for _ in 1..FAIL_STREAK {
+            assert!(g.after_call("bash", &call, true).is_empty());
+        }
+        assert_eq!(g.after_call("bash", &call, true).len(), 1);
+    }
+
+    #[test]
+    fn only_the_failing_family_counts_and_other_calls_do_not_reset_it() {
+        let mut g = guard(0.0, 0);
+        let test = serde_json::json!({"command": "go test ./..."});
+        let read = serde_json::json!({"path": "x.go"});
+        for n in 1..FAIL_STREAK {
+            g.after_call("bash", &test, true);
+            // reads in between are not the loop and do not break it
+            g.after_call("read", &read, false);
+            g.after_call("bash", &serde_json::json!({"command": "sed -n 1,5p x.go"}), false);
+            let _ = n;
+        }
+        assert_eq!(g.after_call("bash", &test, true).len(), 1);
+        // another family starts its own streak
+        let build = serde_json::json!({"command": "cargo build"});
+        assert!(g.after_call("bash", &build, true).is_empty(), "the streak is the family's");
+        // a failed non-family command (a typo) is not a debugging loop
+        let mut g2 = guard(0.0, 0);
+        let ls = serde_json::json!({"command": "ls nowhere"});
+        for _ in 0..10 {
+            assert!(g2.after_call("bash", &ls, true).is_empty());
+        }
     }
 
     #[test]

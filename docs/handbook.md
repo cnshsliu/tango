@@ -334,6 +334,14 @@ in the conversation, as a `[wait guard]` line the model reads at its next step:
   scheduled task instead.
 - **the same call in a row** — three identical tool calls in a row ("check the CI run again") earn
   the same note: a repeated probe is waiting in disguise.
+- **the same test failing in a row** — a test or build family (`cargo test`, `go test`,
+  `npm test`, `node test/…`, `pytest`, `vitest`/`jest`, `make test`, and the builds; matched on
+  the runner, so a changed flag or path is still the same family) that fails four times in a
+  row is told, **on the fourth failing result itself**, to stop and change method: shrink to
+  the smallest reproduction, write the hypotheses down and rule them out one at a time, and
+  check that the probe being read would show a success too. A success clears the count; reads
+  and other calls in between do not; a failing `ls` is not a loop. The reminder repeats every
+  two further failures.
 - **the clock** — after 15 minutes the turn is reminded; at 30 minutes it is stopped and told so.
   Everything done is saved, and "continue" carries on from there. The stop reaches into a
   running command: a `bash` call that is still going at the budget is killed there, and its

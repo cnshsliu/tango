@@ -672,6 +672,16 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(e) = result.get("isError").filter(|v| !v.is_null()) {
             out["isError"] = e.clone();
         }
+        // the wait guard's look at what came back: a test family failing in a row is told to
+        // change method — in this result, where the model reads it next
+        let failed = out.get("isError").is_some_and(|v| v == &json!(true));
+        if let Some(g) = self.wait_guard.as_mut() {
+            for note in g.after_call(&name, &call["input"], failed) {
+                if let Some(c) = out["content"].as_array_mut() {
+                    c.push(json!({"type":"text","text":note}));
+                }
+            }
+        }
         out
     }
 }
@@ -1401,6 +1411,73 @@ mod tests {
             1,
             "said once"
         );
+    }
+
+    /// A test family failing in a row: the note rides on the failing tool result itself,
+    /// where the model reads it next — not in the next round trip.
+    #[test]
+    fn wait_guard_tells_a_failing_test_loop_to_change_method() {
+        /// Fails every call, without aborting (EchoTools(true) sets the abort flag)
+        struct Fails;
+        impl ToolExec for Fails {
+            fn has(&self, name: &str) -> bool {
+                name == "bash"
+            }
+            fn schemas(&self) -> Vec<Value> {
+                vec![json!({"name":"bash"})]
+            }
+            fn writes(&self, _n: &str, _i: &Value) -> bool {
+                true
+            }
+            fn execute(
+                &mut self,
+                _n: &str,
+                _i: &Value,
+                _c: &str,
+                _s: &str,
+                _a: &Arc<AtomicBool>,
+                _d: Option<std::time::Instant>,
+            ) -> Result<Value, String> {
+                Ok(json!({"content":[{"type":"text","text":"test result: FAILED"}],"isError":true}))
+            }
+        }
+        let call = |i: &str| {
+            done(
+                json!([{"type":"tool_call","id":i,"name":"bash","input":{"command":"cargo test -p x"}}]),
+                "tool_use",
+            )
+        };
+        let script: Vec<Value> = (1..=5)
+            .map(|i| call(&format!("c{i}")))
+            .chain(std::iter::once(done(json!([{"type":"text","text":"stopped"}]), "stop")))
+            .collect();
+        let mut a = Agent::new(
+            store(),
+            ScriptModel(script),
+            Fails,
+            Bus(None),
+            NoCtx,
+            json!({"id":"m/x","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.wait_guard = Some(wait_guard(0.0, 0));
+        a.prompt("fix the test", vec![], None, &mut |_| {}).unwrap();
+        let msgs = a.store.lock().unwrap().messages();
+        let needle = "has failed 4 times in a row";
+        let hits: Vec<usize> = msgs
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| serde_json::to_string(m).unwrap().contains(needle))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "said on the fourth result, once: {hits:?}");
+        let at = hits[0];
+        assert!(
+            msgs[at]["content"].as_array().is_some_and(|c| c.iter().any(|b| b["type"] == "tool_result")),
+            "the note rides on the tool result: {}",
+            msgs[at]
+        );
+        assert!(msgs[at + 1..].iter().any(|m| text_of(m) == "stopped"), "and the turn went on");
     }
 
     #[test]
