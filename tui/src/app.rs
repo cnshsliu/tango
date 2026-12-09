@@ -741,7 +741,6 @@ impl Picker {
                 | PickerKind::Command
                 | PickerKind::History
                 | PickerKind::Cwd
-                | PickerKind::Worktree
         )
     }
 
@@ -5676,37 +5675,6 @@ impl App {
         Some(pop)
     }
 
-    /// A worktree path as a key for "is the session here": `~` expanded, no trailing slash.
-    fn worktree_key(path: &str) -> String {
-        let mut p = match path.strip_prefix("~/") {
-            Some(rest) => home_dir().map(|h| format!("{h}/{rest}")).unwrap_or_else(|| path.to_string()),
-            None => path.to_string(),
-        };
-        while p.len() > 1 && p.ends_with('/') {
-            p.pop();
-        }
-        p
-    }
-
-    /// An ISO timestamp as `3h`, `2d`, `刚刚`/`just now` — how long ago a worktree was made.
-    fn ago_text(iso: &str) -> String {
-        let Some(secs) = tango_core::liveness::parse_iso_ms(iso).map(|ms| (ms / 1000.0) as u64) else {
-            return String::new();
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let d = now.saturating_sub(secs);
-        match d {
-            0..=59 => t("刚刚", "just now").to_string(),
-            60..=3599 => tr!("{} 分钟前" | "{}m ago", d / 60),
-            3600..=86399 => tr!("{} 小时前" | "{}h ago", d / 3600),
-            86400..=604_799 => tr!("{} 天前" | "{}d ago", d / 86400),
-            _ => iso.get(..10).unwrap_or(iso).to_string(),
-        }
-    }
-
     /// candidates for the argument of `cmd`, filtered by the typed prefix `arg`:
     /// prefix matches first, then in-order subsequence ("glm54" → zhipu-plan/glm-5.4)
     fn arg_popup(&self, cmd: &str, arg: &str) -> Option<Popup> {
@@ -8913,8 +8881,13 @@ impl App {
                     );
                 }
                 PickerKind::Worktree => {
-                    // Enter is "go there": the session moves into the worktree
-                    self.cd_to(&item.note, serve);
+                    self.push(
+                        tr!(
+                            "/worktree merge {} 合并 · /worktree rm {} 删除" | "/worktree merge {} merges it · /worktree rm {} removes it",
+                            item.id, item.id
+                        ),
+                        Tone::Muted,
+                    );
                 }
                 PickerKind::Permissions => {
                     // selecting a rule shows how to remove it; no accidental action
@@ -9758,28 +9731,6 @@ impl App {
                             serve.command("session_preview", vec![("session", Value::String(id))]);
                         self.pending.push((rid, Pending::SessionPreview));
                     }
-                    return;
-                }
-                // the worktree manager: m merges the highlighted one, d removes it, n makes
-                // a new one (the command is prefilled: the name is yours to type)
-                KeyCode::Char('m') | KeyCode::Char('d') | KeyCode::Char('n')
-                    if !ctrl
-                        && self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Worktree) =>
-                {
-                    let (kind, id) = self
-                        .picker
-                        .as_ref()
-                        .and_then(|p| p.selected_item().map(|i| (k.code, i.id.clone())))
-                        .unwrap_or((k.code, String::new()));
-                    if k.code == KeyCode::Char('n') {
-                        self.picker = None;
-                        self.input = "/worktree new ".chars().collect();
-                        self.cursor = self.input.len();
-                        return;
-                    }
-                    self.picker = None;
-                    let sub = if kind == KeyCode::Char('m') { "merge" } else { "rm" };
-                    self.run_slash(&format!("/worktree {sub} {id}"), serve);
                     return;
                 }
                 // grok's model picker: ←→ step the reasoning level of the highlighted model
@@ -12528,33 +12479,20 @@ impl App {
                         }
                         (Pending::Worktree, true) => {
                             if let Some(list) = d["worktrees"].as_array() {
-                                let here = self.serve_cwd.as_ref().map(|c| Self::worktree_key(&c.to_string_lossy()));
                                 let items: Vec<PickItem> = list
                                     .iter()
                                     .filter_map(|w| {
-                                        let path = w["path"].as_str().unwrap_or("");
-                                        let dirty = w["dirty"].as_i64().unwrap_or(-1);
-                                        let state = if dirty > 0 {
-                                            tr!("未提交 {dirty}" | "{dirty} uncommitted")
-                                        } else if dirty == 0 {
-                                            t("干净", "clean").to_string()
-                                        } else {
-                                            // -1: git could not say (the checkout is gone)
-                                            t("未知", "unknown").to_string()
-                                        };
                                         Some(PickItem {
                                             group: String::new(),
-                                            // two columns the renderer splits apart: name, then the rest
-                                            label: format!(
-                                                "{}\u{1}{}\u{1}{}\u{1}{}",
+                                            label: tr!(
+                                                "{} · {} · 脏文件 {}" | "{} · {} · dirty files {}",
                                                 w["name"].as_str()?,
                                                 w["branch"].as_str().unwrap_or("?"),
-                                                state,
-                                                Self::ago_text(w["createdAt"].as_str().unwrap_or(""))
+                                                w["dirty"].as_i64().unwrap_or(-1)
                                             ),
-                                            note: path.to_string(),
-                                            warn: dirty > 0,
-                                            current: here.as_deref() == Some(Self::worktree_key(path)).as_deref(),
+                                            note: w["path"].as_str().unwrap_or("").to_string(),
+                                            warn: false,
+                                            current: false,
                                             id: w["name"].as_str()?.to_string(),
                                         })
                                     })
@@ -14935,7 +14873,7 @@ impl App {
                 }
                 display.push(PickRow::Item(i));
             }
-            let two_line = Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree;
+            let two_line = Picker::session_scoped(p.kind);
             let per = if two_line { 2usize } else { 1 };
             let line_count = display
                 .iter()
@@ -14992,7 +14930,7 @@ impl App {
                 PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
                 PickerKind::Permissions => t("允许规则 · /permissions rm <rule> 移除", "Allow rules · /permissions rm <rule> removes one"),
                 PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
-                PickerKind::Worktree => t("worktree · 回车进入", "Worktrees · Enter moves the session into one"),
+                PickerKind::Worktree => t("worktree · /worktree merge <名> 合并 · rm 删除", "worktrees · /worktree merge <name> merges · rm removes"),
                 PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
                 PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
                 PickerKind::Command => t("命令面板", "Command palette"),
@@ -15007,8 +14945,6 @@ impl App {
                 t("输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消", "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel")
             } else if p.kind == PickerKind::Model {
                 t("输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消", "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel")
-            } else if p.kind == PickerKind::Worktree {
-                t("enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭", "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close")
             } else if p.filterable() {
                 t("输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消", "Type to filter · ↑↓/wheel select · enter confirm · esc cancel")
             } else {
@@ -15070,45 +15006,14 @@ impl App {
                                     if *i == p.sel { "▸" } else { " " }
                                 )
                             };
-                            // a dirty worktree is not a "warn row": its state column says so
-                            let row_warn = it.warn && p.kind != PickerKind::Worktree;
-                            let style = if row_warn {
+                            let style = if it.warn {
                                 self.theme.style(Tone::Muted)
                             } else if *i == p.sel {
                                 self.theme.style(Tone::Selected)
                             } else {
                                 self.theme.style(Tone::Text)
                             };
-                            if p.kind == PickerKind::Worktree {
-                                // columns, not a sentence: name (padded to the widest), branch,
-                                // state, age; the path on a muted row beneath
-                                let f: Vec<&str> = it.label.split('\u{1}').collect();
-                                let name = f.first().copied().unwrap_or("");
-                                let (branch, state, age) = (f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""));
-                                let name_w = filtered
-                                    .iter()
-                                    .filter_map(|o| o.label.split('\u{1}').next())
-                                    .map(display_width)
-                                    .max()
-                                    .unwrap_or(0)
-                                    .max(display_width(name));
-                                let pad = " ".repeat(name_w.saturating_sub(display_width(name)));
-                                let muted = self.theme.style(Tone::Muted);
-                                let state_style = if it.warn { self.theme.style(Tone::Warning) } else { muted };
-                                vec![
-                                    Line::from(vec![
-                                        Span::styled(format!(" {marks} "), style),
-                                        Span::styled(format!("{name}{pad}"), style),
-                                        Span::styled(format!("  {branch}"), muted),
-                                        Span::styled(format!("  {state}"), state_style),
-                                        Span::styled(format!("  {age}"), muted),
-                                    ]),
-                                    Line::from(Span::styled(
-                                        format!("      {}{}", it.note, if it.current { t("  · 你在这里", "  · you are here") } else { "" }),
-                                        muted,
-                                    )),
-                                ]
-                            } else if two_line {
+                            if two_line {
                                 // Claude Code style: title row + muted meta row beneath
                                 let note: String = it
                                     .note
@@ -22251,136 +22156,6 @@ mod tests {
         assert_eq!(app.serve_cwd.as_deref(), Some(std::path::Path::new(path)));
         assert_eq!(app.serve_branch, "tango/exp2");
         assert!(app.lines.iter().any(|l| l.text.contains("worktree 已创建") || l.text.contains("worktree created")));
-    }
-
-    #[test]
-    fn the_worktree_dialog_lists_columns_and_acts_on_the_highlighted_one() {
-        use ratatui::{Terminal, backend::TestBackend};
-        let mut app = App::new();
-        let mut serve = Serve::mock();
-        with_lang(crate::lang::Lang::En, || {
-            app.serve_cwd = Some(std::path::PathBuf::from("/Users/lucas/.tango/worktrees/on.cc/"));
-            app.run_slash("/worktree", &mut serve);
-            let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-            let fresh = chrono_like_now();
-            app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"worktrees": [
-                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 2, "createdAt": "2026-12-01T15:52:21.668Z"},
-                {"name": "on.cc", "path": "/Users/lucas/.tango/worktrees/on.cc", "branch": "tango/on.cc", "dirty": 0, "createdAt": fresh},
-                {"name": "gone", "path": "/w/gone", "branch": "tango/gone", "dirty": -1, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}}), &mut serve);
-            let p = app.picker.as_ref().expect("the dialog");
-            assert_eq!(p.kind, PickerKind::Worktree);
-            assert!(p.filterable(), "type to filter");
-            // the session's own worktree is the current row, selected
-            assert_eq!(p.sel, 1);
-            assert!(p.items[1].current && !p.items[0].current, "current is by path, trailing slash or not");
-            assert!(p.items[0].warn, "uncommitted changes mark the row");
-            assert!(!p.items[2].warn, "unknown is not a warning");
-
-            // the screen: columns on one row, the path and "you are here" beneath
-            let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
-            t.draw(|f| app.draw(f)).unwrap();
-            let rows: Vec<String> = (0..40)
-                .map(|y| (0..120).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>())
-                .collect();
-            let on = rows.iter().position(|r| r.contains("tango/on.cc") && r.contains("clean")).expect("on.cc's row");
-            assert!(rows[on].contains("on.cc ") && !rows[on].contains("you are here"), "the path row says it: {:?}", rows[on]);
-            assert!(rows[on + 1].contains("worktrees/on.cc") && rows[on + 1].contains("you are here"), "{:?}", rows[on + 1]);
-            let exp = rows.iter().position(|r| r.contains("tango/exp1")).unwrap();
-            assert!(rows[exp].contains("2 uncommitted"), "{:?}", rows[exp]);
-            let gone = rows.iter().position(|r| r.contains("tango/gone")).unwrap();
-            assert!(rows[gone].contains("unknown"), "{:?}", rows[gone]);
-            // the hint names the keys, and they are clickable buttons
-            let hint = rows.iter().find(|r| r.contains("m merge")).expect("the hint");
-            assert!(hint.contains("enter go there") && hint.contains("d remove") && hint.contains("n new"), "{hint}");
-            let keys: Vec<char> = app.hint_buttons.iter().filter_map(|(_, k)| match k.code { KeyCode::Char(c) => Some(c), _ => None }).collect();
-            for c in ['m', 'd', 'n'] {
-                assert!(keys.contains(&c), "{c} is a button: {keys:?}");
-            }
-            assert!(rows.iter().any(|r| r.contains("Search:")), "a filter line");
-
-            // Esc closes it; m merges the highlighted one: the command is sent, the dialog closes
-            let esc = crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            app.key(esc, &mut serve);
-            assert!(app.picker.is_none());
-            let list = |app: &mut App, serve: &mut Serve, rows: &str| {
-                app.run_slash("/worktree", serve);
-                let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-                let data: Value = serde_json::from_str(rows).unwrap();
-                app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": data}), serve);
-            };
-            list(&mut app, &mut serve, r#"{"worktrees": [
-                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 2, "createdAt": "2026-12-01T15:52:21.668Z"},
-                {"name": "on.cc", "path": "/Users/lucas/.tango/worktrees/on.cc", "branch": "tango/on.cc", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}"#);
-            let m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
-            app.key(m, &mut serve);
-            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_merge"), Some("on.cc")), "the current row was selected");
-            assert!(app.picker.is_none());
-
-            // reopened: d removes the row the pointer is on, after ↓ that is the next one
-            app.run_slash("/worktree", &mut serve);
-            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"worktrees": [
-                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"},
-                {"name": "on.cc", "path": "/Users/lucas/.tango/worktrees/on.cc", "branch": "tango/on.cc", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}}), &mut serve);
-            let d = crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
-            app.key(d, &mut serve);
-            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_remove"), Some("on.cc")));
-
-            // n: the dialog closes and `/worktree new ` sits in the input for the name
-            app.run_slash("/worktree", &mut serve);
-            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"worktrees": [
-                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}}), &mut serve);
-            let n = crossterm::event::KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
-            app.key(n, &mut serve);
-            assert!(app.picker.is_none());
-            assert_eq!(app.input.iter().collect::<String>(), "/worktree new ");
-            // a letter that is not a key filters: `x` narrows to exp1
-            app.run_slash("/worktree", &mut serve);
-            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"worktrees": [
-                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"},
-                {"name": "other", "path": "/w/other", "branch": "tango/other", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}}), &mut serve);
-            let x = crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
-            app.key(x, &mut serve);
-            assert_eq!(app.picker.as_ref().unwrap().query, "x");
-            assert_eq!(app.picker.as_ref().unwrap().filtered_items().len(), 1);
-            // Enter goes there
-            let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-            app.key(enter, &mut serve);
-            let cd: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((cd["cmd"].as_str(), cd["dir"].as_str()), (Some("cd"), Some("/w/exp1")));
-            app.frame(json!({"type": "result", "id": cd["id"], "ok": true, "data": {"cwd": "/w/exp1", "branch": "tango/exp1"}}), &mut serve);
-            assert_eq!(app.serve_cwd.as_deref(), Some(std::path::Path::new("/w/exp1")));
-        });
-    }
-
-    /// an ISO timestamp a second ago, the shape serve writes
-    fn chrono_like_now() -> String {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-        let (days, t) = (now / 86400, now % 86400);
-        let (y, mo, dd) = civil_from_days(days as i64);
-        format!("{y:04}-{mo:02}-{dd:02}T{:02}:{:02}:{:02}Z", t / 3600, t / 60 % 60, t % 60)
-    }
-
-    fn civil_from_days(z: i64) -> (i64, u32, u32) {
-        let z = z + 719468;
-        let era = if z >= 0 { z } else { z - 146096 } / 146097;
-        let doe = z - era * 146097;
-        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-        let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-        (if m <= 2 { y + 1 } else { y }, m, d)
     }
 
     #[test]
