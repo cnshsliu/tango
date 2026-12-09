@@ -6,6 +6,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 struct Serve {
@@ -86,13 +88,16 @@ impl Serve {
 
 /// An OpenAI-compatible endpoint that ends every turn with "ok". The test makes one turn so the
 /// session holds content: an empty session is removed on exit and cannot be resumed.
-fn fake_model() -> String {
+/// The goal's done-check ("目标是否已达成？") is answered NO, so a finished turn auto-continues,
+/// and `hits` counts the requests: the test can tell a continuation from silence.
+fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { break };
+            let hits = hits.clone();
             std::thread::spawn(move || {
             let mut req = Vec::new();
             let mut buf = [0u8; 65536];
@@ -111,11 +116,17 @@ fn fake_model() -> String {
                     break;
                 }
             }
+            hits.fetch_add(1, Ordering::SeqCst);
+            let body = String::from_utf8_lossy(&req).into_owned();
+            // which request this is: the last user message decides (the history holds older ones)
+            let last_user = body.rsplit("\"role\":\"user\"").next().unwrap_or("").to_string();
             // a prompt that says "slow" waits, so a test can interrupt it mid-turn
-            if String::from_utf8_lossy(&req).contains("slow") {
+            if last_user.contains("slow") {
                 std::thread::sleep(Duration::from_secs(3));
             }
-            let chunk = json!({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]});
+            // the goal's done-check: not yet — so a finished turn continues on its own
+            let answer = if last_user.contains("目标是否已达成") { "NO" } else { "ok" };
+            let chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
             let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             });
@@ -125,11 +136,16 @@ fn fake_model() -> String {
 }
 
 fn home() -> PathBuf {
-    let h = std::env::temp_dir().join(format!("tango-goal-e2e-{}", std::process::id()));
+    home_counting("restart", Arc::new(AtomicUsize::new(0)))
+}
+
+/// A tango home of its own per test (tests run in parallel), its model requests counted in `hits`.
+fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
+    let h = std::env::temp_dir().join(format!("tango-goal-e2e-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&h);
     std::fs::create_dir_all(&h).unwrap();
     let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
-        "baseUrl": fake_model(), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+        "baseUrl": fake_model_counting(hits), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
     std::fs::write(h.join("models.json"), model.to_string()).unwrap();
     let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
         "language": "en", "mcpServers": {}, "hooks": {}});
@@ -175,14 +191,7 @@ fn a_goal_is_still_there_after_a_restart_or_a_quit_and_resume() {
     writeln!(s.stdin, "{}", json!({"cmd": "interrupt"})).unwrap();
     s.wait(|v| v["type"] == "result" && v["id"] == json!(turn), "the interrupted turn's end");
     assert_eq!(s.goal()["goal"], "ship the release", "the goal outlives an interrupt");
-    // give a wrongly started auto-continuation time to show itself
-    let t = std::time::Instant::now();
-    while t.elapsed() < Duration::from_secs(2) {
-        if let Ok(v) = s.rx.recv_timeout(Duration::from_millis(100)) {
-            let text = v["text"].as_str().unwrap_or("");
-            assert!(!text.contains("auto-continue"), "an interrupted round must not continue: {v}");
-        }
-    }
+    s.cmd(json!({"cmd": "goal", "op": "pause"})); // no continuation while this serve closes
     s.shutdown();
     let mut s = start(&h, Some(&sid));
     assert_eq!(s.goal()["goal"], "ship the release", "and a resume after it");
@@ -193,6 +202,59 @@ fn a_goal_is_still_there_after_a_restart_or_a_quit_and_resume() {
     let mut s = start(&h, Some(&sid));
     assert!(s.goal()["goal"].is_null(), "/goal off ends it, across a resume too");
     assert!(s.hello.get("goal").is_none(), "no goal, no field: {}", s.hello["goal"]);
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Collect frames for `ms`: what serve did on its own after a turn ended.
+fn drain(s: &Serve, ms: u64) -> Vec<Value> {
+    let mut out = Vec::new();
+    let t = std::time::Instant::now();
+    while t.elapsed() < Duration::from_millis(ms) {
+        if let Ok(v) = s.rx.recv_timeout(Duration::from_millis(50)) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// A turn that ends on its own auto-continues toward an unmet goal; one ended by an interrupt
+/// does not — no done-check request, no continuation prompt — and the goal is still set.
+/// The first half is the control: it proves the fake model and the request count can see a
+/// continuation, so the second half's silence means something.
+#[test]
+fn an_interrupted_turn_does_not_auto_continue_but_a_finished_one_does() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home_counting("continue", hits.clone());
+    let mut s = start(&h, None);
+    s.cmd(json!({"cmd": "goal", "text": "ship the release"}));
+
+    // control: a turn that finishes → the done-check says NO → an auto-continuation turn runs
+    let before = hits.load(Ordering::SeqCst);
+    let r = s.cmd(json!({"cmd": "prompt", "text": "hello"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let after = drain(&s, 1500);
+    let said = after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue"));
+    assert!(said, "a finished turn announces its continuation: {after:?}");
+    // the turn, its done-check, the continuation (and that one's own done-check …)
+    assert!(hits.load(Ordering::SeqCst) - before >= 3, "turn + done-check + continuation: {}", hits.load(Ordering::SeqCst) - before);
+    s.cmd(json!({"cmd": "goal", "op": "pause"}));
+    let _ = drain(&s, 800); // let a continuation already under way end
+    s.cmd(json!({"cmd": "goal", "op": "resume"}));
+
+    // the case under test: Ctrl+C mid-turn → the round stops, and nothing follows it
+    s.next += 1;
+    let turn = s.next;
+    writeln!(s.stdin, "{}", json!({"id": turn, "cmd": "prompt", "text": "slow hello"})).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = hits.load(Ordering::SeqCst);
+    writeln!(s.stdin, "{}", json!({"cmd": "interrupt"})).unwrap();
+    s.wait(|v| v["type"] == "result" && v["id"] == json!(turn), "the interrupted turn's end");
+    let after = drain(&s, 1500);
+    assert_eq!(hits.load(Ordering::SeqCst), before, "no request after the interrupt (no done-check, no continuation)");
+    assert!(!after.iter().any(|v| v["type"] == "notice" && v["text"].as_str().unwrap_or("").contains("auto-continue")), "{after:?}");
+    assert_eq!(s.goal()["goal"], "ship the release", "the goal is still set");
+    s.cmd(json!({"cmd": "goal", "op": "off"}));
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }
