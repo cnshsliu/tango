@@ -401,7 +401,9 @@ history. The request builder repairs it each time (`ensure_pairs` in `anthropic.
 per message with roles alternating, a result with no call dropped, and a call with no result
 answered by an error result that says the turn was interrupted before the tool ran. A turn still
 open is left alone — its real result is coming. Includes thinking, tools, interrupts against a
-slow upstream, and a quit; tests are in the same file.
+slow upstream, and a quit; unit tests are in `anthropic.rs`, and
+`crates/tango-core/tests/serve_history.rs` resumes a session written broken on purpose and
+checks the request that reaches the endpoint (an `anthropic-messages` one) is one the API takes.
 
 ## Hooks
 
