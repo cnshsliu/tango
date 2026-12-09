@@ -159,7 +159,11 @@ push to main and every pull request — the Rust tests (`cargo test -p tango-cor
 in `tui/`), the docs coverage and hook guards — and then packages the six targets (`darwin-arm64`, `darwin-x64`, `linux-x64`,
 `linux-arm64`, `windows-x64`, `windows-arm64`; the Windows ones as zips), each smoke-tested by
 running its own `tango --version` and `tango doctor`. The `check` job runs on ubuntu-24.04 and
-a `check-windows` job repeats the TUI tests on windows-2025; the build waits for both.
+a `check-windows` job repeats the TUI tests on windows-2025; the build waits for both. A
+`desktop` job tests the window's backend against the real serve and its page under Node, and
+`bundle Tango.app` builds the macOS app bundle — on tags and on a manual run, not on every
+push: it needs a macOS arm64 hosted runner, and that queue can outlast GitHub's 15-minute
+acquisition cap, failing the run without a step; `gh workflow run ci` builds it any time.
 The packages are kept as workflow artifacts for two weeks, named `dev.<commit>`. A release is
 a decision, not a push: tag `vX.Y.Z` and the same packages become a GitHub Release with
 `SHA256SUMS` and generated notes — what `install.sh` downloads. The version lives in two
