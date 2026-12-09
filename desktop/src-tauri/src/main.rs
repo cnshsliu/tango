@@ -58,7 +58,29 @@ fn save_image(data: String, mime: String) -> Result<String, String> {
 /// not a blank window.
 #[tauri::command]
 fn ui_error(message: String) {
-    eprintln!("tango desktop ui: {message}");
+    diag(&format!("ui: {message}"));
+}
+
+/// One line to stderr and to `~/Library/Logs/tango-desktop.log`: launched from Finder an app
+/// has no terminal, and a window that stays dead with nothing written down is undebuggable.
+fn diag(line: &str) {
+    eprintln!("tango desktop: {line}");
+    use std::io::Write;
+    if let Some(home) = std::env::var_os("HOME") {
+        let dir = std::path::Path::new(&home).join("Library/Logs");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("tango-desktop.log"))
+        {
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let _ = writeln!(f, "{secs} {line}");
+        }
+    }
 }
 
 /// Where serve lives: `TANGO_BIN`, else the sidecar that sits next to this executable in a
@@ -82,13 +104,25 @@ fn sidecar() -> Option<std::path::PathBuf> {
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
-            if std::env::var_os("TANGO_BIN").is_none() {
-                if let Some(sidecar) = sidecar() {
-                    // set before any child can start: `Backend` reads TANGO_BIN when it spawns
-                    // serve
-                    unsafe { std::env::set_var("TANGO_BIN", sidecar) };
+            let exe = std::env::current_exe().map(|e| e.display().to_string()).unwrap_or_default();
+            // In a bundle the window runs the binary it ships, whatever the launching shell
+            // had set: a `TANGO_BIN` or a `TANGO_RESUME` reaching the app from the tango
+            // terminal it was `open`ed from pointed it at another binary and another session
+            // (one another serve holds), and the window came up dead. `TANGO_BIN` is for the
+            // unbundled `cargo run`, where there is no sidecar to prefer.
+            if let Some(sidecar) = sidecar() {
+                unsafe { std::env::set_var("TANGO_BIN", sidecar) };
+                // the serve's own inputs belong to the session it opens, not to the shell
+                for key in ["TANGO_RESUME", "TANGO_MODEL", "TANGO_PICK_SESSION", "TANGO_TUI", "TANGO_LAUNCH_NOTICE"] {
+                    unsafe { std::env::remove_var(key) };
                 }
             }
+            diag(&format!(
+                "started: exe={exe} bin={} cwd={} sidecar={}",
+                tango_client::default_bin().display(),
+                std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default(),
+                sidecar().is_some()
+            ));
             // launched from Finder the working directory is `/`; a session rooted there would
             // see no project at all
             let at_root = std::env::current_dir()

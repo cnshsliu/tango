@@ -1033,7 +1033,13 @@ first — `build.rs` copies it to `binaries/tango-<target triple>`, where Tauri'
 The icons come from `scripts/desktop-icons.py`, which rasterises every PNG itself (no image
 library) and assembles the `.icns` and `.ico` containers, so the set is reproducible byte for byte.
 Inside the bundle the window runs its own `Contents/MacOS/tango` — never whatever `tango` is on
-`PATH` — and `TANGO_BIN` overrides both; opened from Finder (working directory `/`) it starts the
+`PATH`. In a bundle that is not a choice: the sidecar wins over a `TANGO_BIN` set in the
+environment, and the serve's own inputs (`TANGO_RESUME`, `TANGO_MODEL`, …) are not inherited
+from the launching shell — `open Tango.app` from a tango terminal must not point the window at
+another binary or at a session another serve holds. `TANGO_BIN` is for the unbundled
+`cargo run`, where there is no sidecar. Startup facts (exe, bin, cwd, whether a sidecar was
+found) go to `~/Library/Logs/tango-desktop.log` as well as stderr, since a Finder launch has no
+terminal. Opened from Finder (working directory `/`) it starts the
 session in `$HOME`.
 
 Nothing else is needed to build it: the frontend is plain ES modules in `desktop/ui` with no

@@ -673,7 +673,8 @@ from a checkout:
 cd desktop/src-tauri && cargo run
 ```
 
-It starts `tango serve` itself (`TANGO_BIN` picks which binary, else `tango` on `PATH`), so the
+It starts `tango serve` itself — in `Tango.app` the `tango` bundled beside it, whatever the
+environment says; with `cargo run`, `TANGO_BIN` picks the binary, else `tango` on `PATH` — so the
 first launch needs a working `tango` install. The window is a client, not a separate agent: the
 session it opens is a normal session — it appears in `/sessions` and `tango --sessions`, and it
 can be reopened in either face.
