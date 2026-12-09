@@ -4624,6 +4624,17 @@ impl App {
         }
     }
 
+    /// A retry line is the newest thing shown: the next attempt replaces it in place, so a
+    /// run of retries stays one line. Output between two retries means the older line is
+    /// history (the turn's own text after it) and it stays.
+    fn push_retry(&mut self, text: String) {
+        let retry = |l: &ChatLine| l.tone == Tone::Muted && l.text.starts_with("⟳ ");
+        if self.lines.last().is_some_and(retry) {
+            self.lines.pop();
+        }
+        self.push(text, Tone::Muted);
+    }
+
     fn push_tool(&mut self, text: impl Into<String>, tone: Tone, output: Option<String>) {
         self.lines.push(ChatLine {
             text: text.into(),
@@ -12552,7 +12563,9 @@ impl App {
                     }
                 }
             }
-            // a model request failed before any output; serve retries it with backoff
+            // a model request failed before any output; serve retries it with backoff. One
+            // line on screen: the newest attempt replaces the previous one, so a run of
+            // retries reads "第 5/10 次重试" instead of a stack of five lines.
             ServeFrame::Retry(rt) => {
                 self.last_retry = Some((
                     std::time::Instant::now(),
@@ -12567,7 +12580,7 @@ impl App {
                         rt.reason.as_deref().unwrap_or("?")
                     )
                 });
-                self.push(text, Tone::Muted);
+                self.push_retry(text);
             }
             ServeFrame::Error(e) => {
                 let msg = e.message.unwrap_or_else(|| "?".into());
@@ -22493,8 +22506,33 @@ mod tests {
             &mut serve,
         );
         app.frame(json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("第 1/3 次重试")));
-        assert!(app.lines.iter().any(|l| l.text.contains("retry 2/3: HTTP 503")));
+        // one line, the newest attempt: the previous one is replaced, not stacked
+        let retries: Vec<&str> = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.starts_with("⟳ "))
+            .collect();
+        assert_eq!(retries, ["⟳ retry 2/3: HTTP 503"]);
+        assert_eq!(app.lines.len(), 1, "the first attempt's line is gone");
+    }
+
+    #[test]
+    fn a_retry_after_output_keeps_the_earlier_retry_line() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(json!({"type": "retry", "attempt": 1, "max": 3, "reason": "HTTP 503"}), &mut serve);
+        // the request got through and streamed text before failing again: that text is
+        // conversation, so the retry above it is history, not a line to overwrite
+        app.push("partial answer", Tone::Text);
+        app.frame(json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}), &mut serve);
+        let retries: Vec<&str> = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.starts_with("⟳ "))
+            .collect();
+        assert_eq!(retries, ["⟳ retry 1/3: HTTP 503", "⟳ retry 2/3: HTTP 503"]);
     }
 
     #[test]

@@ -316,8 +316,9 @@ shows how the proxy is being handled in the line `proxy`.
 
 A request that fails before the model sends anything (connection reset, DNS failure, timeout, rate
 limit 429, gateway 502/503/504) is retried automatically. The chat shows
-`⟳ 请求失败（connection reset [ECONNRESET]），1 秒后第 1/10 次重试…` before each try, waiting 1s,
-2s, 4s, 8s, then 15s each. Press Esc to stop waiting. After the last retry the error is shown as
+`⟳ 请求失败（connection reset [ECONNRESET]），1 秒后第 1/10 次重试…` while it waits 1s,
+2s, 4s, 8s, then 15s each — one line, which the next attempt replaces, so only the newest attempt
+stays on screen. Press Esc to stop waiting. After the last retry the error is shown as
 before, with "gave up after 10 retries". Set the count with `"retries": 5` in `~/.tango/config.json` (0-10,
 default 10; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
 fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` and send again: the file is
