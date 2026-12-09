@@ -5937,10 +5937,8 @@ impl App {
         let Some((cmd, arg)) = text.split_once(' ') else {
             return false;
         };
-        if cmd == "/cd" {
-            return self.popup.is_some();
-        }
-        if matches!(cmd, "/share" | "/handoff") {
+        // these take the highlighted row as the whole argument
+        if matches!(cmd, "/cd" | "/share" | "/handoff" | "/model") {
             return self.popup.is_some();
         }
         if cmd == "/worktree" {
@@ -9872,9 +9870,10 @@ impl App {
                     self.run_popup_row(serve);
                     return;
                 }
-                // Enter runs the highlighted level/mode, typed in full or not: "/effort h" ⏎ sets
-                // high (what was typed, "h", is no level). /model, /send and /resume keep running
-                // what is typed (serve fuzzy-matches /model itself; a message follows /send's id)
+                // Enter runs the highlighted level/mode/model, typed in full or not: "/effort h" ⏎
+                // sets high (what was typed, "h", is no level); "/model son" ⏎ switches to the
+                // highlighted row's whole id, not to what serve makes of "son" on its own. /send
+                // and /resume keep running what is typed (a message follows /send's id).
                 KeyCode::Enter if p.kind == PopKind::Arg && arg_runs => {
                     self.run_arg_row(serve);
                     return;
@@ -22475,6 +22474,57 @@ mod tests {
             "/mo",
             "the partial word stays to be edited"
         );
+    }
+
+    /// "/model son" ⏎ with a row highlighted: that row's whole id is the model — Enter is not
+    /// "run what is typed" (serve would open the picker over "son"), it is "pick this one".
+    #[test]
+    fn enter_on_a_model_row_switches_to_the_highlighted_model() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let key = |app: &mut App, serve: &mut Serve, c: KeyCode| app.key(c.into(), serve);
+        app.arg_models = vec![
+            "tknet/claude-sonnet-5-5".to_string(),
+            "hub/sonnet-4-6".to_string(),
+            "apikeyfan-max/claude-opus-5-5".to_string(),
+        ];
+        app.input = "/model son".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        let p = app.popup.as_ref().unwrap();
+        assert!(p.kind == PopKind::Arg);
+        assert_eq!(p.items.len(), 2, "{:?}", p.items);
+        key(&mut app, &mut serve, KeyCode::Down);
+        assert_eq!(app.popup.as_ref().unwrap().sel, 1);
+        key(&mut app, &mut serve, KeyCode::Enter);
+        assert!(app.popup.is_none() && app.input.is_empty());
+        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
+        assert!(sent.contains("hub/sonnet-4-6"), "the highlighted row, whole: {sent}");
+        assert!(!sent.contains("\"son\""), "not the partial word: {sent}");
+
+        // the first row, without moving: Enter picks it too
+        app.input = "/model son".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        key(&mut app, &mut serve, KeyCode::Enter);
+        let sent = serve.sent.iter().filter(|l| l.contains("set_model")).last().unwrap();
+        assert!(sent.contains("tknet/claude-sonnet-5-5"), "{sent}");
+
+        // Tab is unchanged: it completes the word and nothing runs
+        app.input = "/model son".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        let before = serve.sent.len();
+        key(&mut app, &mut serve, KeyCode::Tab);
+        assert_eq!(app.input.iter().collect::<String>(), "/model tknet/claude-sonnet-5-5");
+        assert_eq!(serve.sent.len(), before, "Tab completes, it does not run");
+
+        // an exact id as typed: one candidate, nothing to choose, the menu is closed
+        app.clear_input();
+        app.input = "/model hub/sonnet-4-6".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        assert!(app.popup.is_none(), "exactly one candidate: the menu is closed");
     }
 
     #[test]

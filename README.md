@@ -1270,7 +1270,11 @@ saved, and a restart is `off` again.
 The `/` completion list runs its highlighted row on Enter — `/mo` ⏎ runs `/model`, the first match; ↑↓ picks
 another row first, Tab completes the word — and when the command takes an argument menu
 (`/effort`, `/mode`, `/model`, `/send`, `/resume`), opens that menu at once, so the next Tab cycles
-the argument — and a click on a row runs it. With the menu closed (Esc), Tab on `/effort `, `/model gl`
+the argument — and a click on a row runs it. In an argument menu, Enter runs the highlighted row
+once the argument is started or a row was moved to: `/effort h` ⏎ sets high, and `/model son` ⏎
+with the menu open switches to the highlighted model's whole id (the first match unless ↑↓ moved;
+serve's own fuzzy match of the typed text is not what runs) — `/send` and `/resume` still run
+what is typed. With the menu closed (Esc), Tab on `/effort `, `/model gl`
 and the like opens it again. Shift+Tab steps through the modes
 (ask → plan → confirm → readonly). Ctrl+P opens a filterable command palette; model/session pickers use the same filtering and mouse
 routing. `/history` — or the 🕘 at the left end of the status bar (`H` in ASCII mode) — lists this
