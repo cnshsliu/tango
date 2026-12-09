@@ -428,7 +428,10 @@ terminal still sitting in the deleted directory starts tango without a working d
 then runs in the home directory for that launch and says so.
 
 A subcommand without a name (`/worktree new`) prints its usage line instead of falling back to
-the list. Registrations can go stale if a worktree is deleted outside tango — `rm` cleans the
+the list. Tab completes the family: `/worktree` + Tab lists the subcommands (↑↓ to pick, Tab
+inserts); `/worktree rm ` or `/worktree merge ` + Tab then lists the managed worktrees with their
+branch and state, Tab cycles the names, typing narrows them, and Enter on a row completes the
+name and runs the command. `/worktree new` takes a fresh name, so Tab offers nothing there. Registrations can go stale if a worktree is deleted outside tango — `rm` cleans the
 entry (and `/worktree` then shows none).
 
 Merging requires a clean main workspace, so commit or stash first. If the merge conflicts,

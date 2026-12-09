@@ -280,6 +280,10 @@ match fuzzily everywhere (`-m` too): case-insensitive subsequence — `sonnet` f
   `/worktree merge <name>` merges back into the main workspace (which must be clean). A bare
   subcommand (`/worktree new`) prints its usage; `/worktree` alone lists (or picks) worktrees.
   Creating one moves the session into it (`cd`, so the footer and the next commands follow).
+  Tab completes it in two steps: `/worktree` + Tab lists the subcommands (↑↓, Tab inserts one);
+  then `/worktree rm|merge` + Tab lists the managed worktrees (`branch · clean / N uncommitted`),
+  Tab cycles the names in place, typing narrows them, Enter on a row completes the name and runs
+  the command. `new` takes a fresh name, so it offers none.
   `/worktree rm <name>` removes one. It is refused while the worktree has uncommitted changes and
   while a live session is working in it — the error names that session; `/cd` it to another
   directory (or close it) first. Never delete the directory a session works in by hand either:

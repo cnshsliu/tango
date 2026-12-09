@@ -596,6 +596,8 @@ enum Pending {
     /// quiet fetches for argument completion: never print, never open a picker
     ArgModels,
     ArgSessions,
+    /// `/worktree …` + Tab: the managed worktrees' names
+    ArgWorktrees,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -854,6 +856,9 @@ struct Popup {
     inserts: Vec<String>,
     /// Arg only: a Tab already inserted items[sel]; the next Tab moves on (menu-complete)
     cycling: bool,
+    /// Arg only: where the inserted text starts, in chars from the input's start (0:
+    /// after the command's first space, the common `/cmd <arg>`)
+    arg_start: usize,
     /// History only: the chat line each item is (what Enter jumps to)
     lines: Vec<usize>,
 }
@@ -2486,6 +2491,10 @@ pub struct App {
     arg_models: Vec<String>,
     /// (id, label, current)
     arg_sessions: Vec<(String, String, bool)>,
+    /// managed worktrees (name, branch, dirty count) for `/worktree` completion
+    arg_worktrees: Vec<(String, String, i64)>,
+    /// the list was read this session (an empty list is a real answer, not "not yet")
+    arg_worktrees_fetched: bool,
     mouse: bool,
     pub mouse_capture: Option<bool>,
     keys: Keymap,
@@ -2810,6 +2819,8 @@ impl App {
             sel_send: None,
             arg_models: Vec::new(),
             arg_sessions: Vec::new(),
+            arg_worktrees: Vec::new(),
+            arg_worktrees_fetched: false,
             mouse: true,
             mouse_capture: None,
             keys: Keymap::from_json(None),
@@ -3904,6 +3915,7 @@ impl App {
             kind: PopKind::History,
             inserts: Vec::new(),
             cycling: false,
+            arg_start: 0,
             lines,
         });
     }
@@ -5511,6 +5523,7 @@ impl App {
                     kind: PopKind::Slash,
                     inserts: Vec::new(),
                     cycling: false,
+                    arg_start: 0,
                     lines: Vec::new(),
                 });
             }
@@ -5520,6 +5533,14 @@ impl App {
         // A space ends the argument for every command except /model, whose words
         // each filter the id ("zhi" and "glm" and "5.4" → zhipu-plan/glm-5.4).
         if self.pastes.is_empty() && self.cursor == self.input.len() {
+            // `/worktree rm <partial>`: typing after the subcommand narrows the names menu
+            if self.arg_worktrees_fetched
+                && text.starts_with("/worktree ")
+                && let Some(pop) = self.worktree_name_popup(&text)
+            {
+                self.popup = Some(pop);
+                return;
+            }
             if let Some((cmd, arg)) = text.split_once(' ')
                 && (cmd == "/model" || !arg.contains(char::is_whitespace))
                 && let Some(pop) = self.arg_popup(cmd, arg)
@@ -5557,6 +5578,7 @@ impl App {
                     kind: PopKind::File,
                     inserts: Vec::new(),
                     cycling: false,
+                    arg_start: 0,
                     lines: Vec::new(),
                 });
             }
@@ -5585,6 +5607,72 @@ impl App {
         }
         let id = serve.command("models", vec![]);
         self.pending.push((id, Pending::ArgModels));
+    }
+
+    /// `/worktree <sub> <name…>`: the subcommand and the partial name after it, when the
+    /// name is one word.
+    fn worktree_words(text: &str) -> Option<(&str, &str)> {
+        let rest = text.strip_prefix("/worktree ")?;
+        let (sub, name) = rest.split_once(' ').unwrap_or((rest, ""));
+        if !matches!(sub, "new" | "rm" | "remove" | "merge") || name.contains(char::is_whitespace) {
+            return None;
+        }
+        Some((sub, name))
+    }
+
+    /// True while the open menu is `/worktree`'s list of subcommands.
+    fn worktree_sub_menu(&self) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.kind == PopKind::Arg && p.items.first().is_some_and(|i| i == "new"))
+    }
+
+    /// `/worktree` + Tab: the subcommands. `/worktree <sub>` + Tab: the managed
+    /// worktrees' names for `rm`/`remove`/`merge` (the list is fetched quietly once a
+    /// session, and the menu opens when it arrives); `new` takes a fresh name, so no menu.
+    /// Returns false when nothing applies (no `/worktree` prefix, or a third word).
+    fn worktree_popup(&mut self, serve: &mut Serve) -> bool {
+        let text: String = self.input.iter().collect();
+        let Some(rest) = text.trim_end().strip_prefix("/worktree") else {
+            return false;
+        };
+        if rest.trim().is_empty() {
+            // the bare command: its subcommands, inserted after the space that follows
+            let Some(mut pop) = self.arg_popup("/worktree", "") else {
+                return false;
+            };
+            pop.arg_start = text.chars().count();
+            self.popup = Some(pop);
+            return true;
+        }
+        if !self.arg_worktrees_fetched && !self.pending.iter().any(|(_, k)| matches!(k, Pending::ArgWorktrees)) {
+            let id = serve.command("worktree_list", vec![]);
+            self.pending.push((id, Pending::ArgWorktrees));
+        }
+        let Some(pop) = self.worktree_name_popup(&text) else {
+            self.popup = None;
+            return true;
+        };
+        self.popup = Some(pop);
+        true
+    }
+
+    /// The names menu for `/worktree <rm|remove|merge> <partial>`: the worktrees whose
+    /// name starts like the typed word (inserts replace that word only). None for `new`
+    /// (a fresh name), a third word, or nothing to offer.
+    fn worktree_name_popup(&self, text: &str) -> Option<Popup> {
+        let (sub, name) = Self::worktree_words(text)?;
+        if sub == "new" {
+            return None;
+        }
+        let mut pop = self.arg_popup("/worktree-name", name)?;
+        // cycling replaces the name only: it starts after `/worktree <sub>`
+        pop.arg_start = format!("/worktree {sub}").chars().count();
+        for ins in &mut pop.inserts {
+            *ins = format!(" {ins}");
+        }
+        if let Some(at) = pop.inserts.iter().position(|ins| ins.trim_end() == name) {
+            pop.sel = at;
+        }
+        Some(pop)
     }
 
     /// candidates for the argument of `cmd`, filtered by the typed prefix `arg`:
@@ -5640,6 +5728,34 @@ impl App {
                 }
                 all
             }
+            "/worktree" => [
+                ("new", t("新建 <名字> · 建好后会话进入该 worktree", "new <name> · the session moves into it")),
+                ("merge", t("合并 <名字> · 并回当前分支", "merge <name> · merge its branch into the current one")),
+                ("rm", t("删除 <名字>", "remove <name>")),
+                ("remove", t("删除 <名字>", "remove <name>")),
+            ]
+            .iter()
+            .map(|(c, d)| (c.to_string(), d.to_string(), format!(" {c} ")))
+            .collect(),
+            "/worktree-name" => self
+                .arg_worktrees
+                .iter()
+                .map(|(name, branch, dirty)| {
+                    let state = if *dirty > 0 {
+                        tr!("未提交 {dirty}" | "{dirty} uncommitted")
+                    } else if *dirty == 0 {
+                        t("干净", "clean").to_string()
+                    } else {
+                        String::new()
+                    };
+                    let note = match (branch.is_empty(), state.is_empty()) {
+                        (false, false) => format!("{branch} · {state}"),
+                        (false, true) => branch.clone(),
+                        _ => state,
+                    };
+                    (name.clone(), note, name.clone())
+                })
+                .collect(),
             "/send" | "/resume" => self
                 .arg_sessions
                 .iter()
@@ -5676,8 +5792,9 @@ impl App {
                 .filter(|(s, d, _)| subseq(&s.to_lowercase()) || subseq(&d.to_lowercase()))
                 .collect();
         }
-        // nothing to offer, or the argument is already exactly the only candidate
-        if hits.is_empty() || (hits.len() == 1 && hits[0].2.trim_end() == arg) {
+        // nothing to offer, or the argument is already exactly the only candidate (a
+        // worktree's name still gets its menu: Tab then completes the typed prefix)
+        if hits.is_empty() || (cmd != "/worktree-name" && hits.len() == 1 && hits[0].2.trim_end() == arg) {
             return None;
         }
         Some(Popup {
@@ -5687,6 +5804,7 @@ impl App {
             kind: PopKind::Arg,
             inserts: hits.iter().map(|h| h.2.clone()).collect(),
             cycling: false,
+            arg_start: 0,
             lines: Vec::new(),
         })
     }
@@ -5707,7 +5825,11 @@ impl App {
         let ins: Vec<char> = p.inserts[p.sel].chars().collect();
         let single = n == 1;
         let text: String = self.input.iter().collect();
-        let start = text.split_once(' ').map_or(0, |(c, _)| c.chars().count() + 1);
+        let start = if p.arg_start > 0 {
+            p.arg_start
+        } else {
+            text.split_once(' ').map_or(0, |(c, _)| c.chars().count() + 1)
+        };
         let end = self.input.len();
         self.replace_input_range(start, end, &ins);
         self.cursor = self.input.len();
@@ -5821,6 +5943,11 @@ impl App {
         if matches!(cmd, "/share" | "/handoff") {
             return self.popup.is_some();
         }
+        if cmd == "/worktree" {
+            // the names menu: Enter on a row completes the name and runs the command (the
+            // subcommand menu is one-shot: Enter there runs what is typed, as usual)
+            return self.popup.is_some() && !self.worktree_sub_menu();
+        }
         if !matches!(cmd, "/effort" | "/mode") {
             return false;
         }
@@ -5864,6 +5991,7 @@ impl App {
                         kind: PopKind::Arg,
                         inserts: rows.iter().map(|(f, _)| format!("{session} {f} ")).collect(),
                         cycling: false,
+                        arg_start: 0,
                         lines: Vec::new(),
                     });
                     return;
@@ -9694,6 +9822,20 @@ impl App {
             }
             return;
         }
+        // `/worktree` completes in two steps (`worktree_popup`): the subcommands, then the
+        // worktrees' names. While an argument menu is open its own Tab inserts/cycles the
+        // row (like /mode's); the step from the subcommand menu to the names is taken when
+        // a subcommand is in the input and that menu was closed by its insert.
+        if k.code == KeyCode::Tab
+            && !ctrl
+            && self.pastes.is_empty()
+            && self.cursor == self.input.len()
+            && self.popup.as_ref().is_none_or(|p| p.kind != PopKind::Arg)
+            && self.input.iter().collect::<String>().trim_start().starts_with("/worktree")
+        {
+            self.worktree_popup(serve);
+            return;
+        }
         // popup grabs navigation keys while it is open
         // /effort and /mode: Enter picks the highlighted row rather than running what is typed
         let arg_runs = self.popup.as_ref().is_some_and(|p| p.kind == PopKind::Arg) && self.arg_row_runs();
@@ -9711,6 +9853,13 @@ impl App {
                 }
                 KeyCode::Tab | KeyCode::Right if p.kind == PopKind::Arg => {
                     self.cycle_arg(1);
+                    // `/worktree`'s subcommand menu is one-shot: once a subcommand is in
+                    // the input it closes, and the next Tab completes the name
+                    if self.worktree_sub_menu()
+                        && self.input.iter().collect::<String>().trim_end().split_whitespace().count() >= 2
+                    {
+                        self.popup = None;
+                    }
                     return;
                 }
                 KeyCode::BackTab if p.kind == PopKind::Arg => {
@@ -10874,6 +11023,25 @@ impl App {
                                 self.arg_models = Self::model_ids(d);
                                 // the list arrived while "/model …" is still being typed
                                 self.refresh_popup();
+                            }
+                        }
+                        (Pending::ArgWorktrees, ok) => {
+                            // a quiet fetch: the names fill in, then the menu if still due
+                            self.arg_worktrees.clear();
+                            if ok && let Some(list) = d["worktrees"].as_array() {
+                                for w in list {
+                                    if let Some(name) = w["name"].as_str() {
+                                        self.arg_worktrees.push((
+                                            name.to_string(),
+                                            w["branch"].as_str().unwrap_or("").to_string(),
+                                            w["dirty"].as_i64().unwrap_or(-1),
+                                        ));
+                                    }
+                                }
+                            }
+                            self.arg_worktrees_fetched = true;
+                            if self.popup.is_none() && !self.picker.is_some() {
+                                self.worktree_popup(serve);
                             }
                         }
                         (Pending::ArgSessions, ok) => {
@@ -21890,6 +22058,79 @@ mod tests {
             .lines
             .last()
             .is_some_and(|l| l.text.contains("用法：/worktree merge")));
+    }
+
+    #[test]
+    fn worktree_completes_its_subcommands_and_then_the_names_by_tab() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let tab = crossterm::event::KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+        let down = crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let input = |app: &App| app.input.iter().collect::<String>();
+        with_lang(crate::lang::Lang::En, || {
+            // `/worktree` + Tab: the subcommands, as a menu (never the list dialog, as /cd does)
+            app.input = "/worktree".chars().collect();
+            app.cursor = app.input.len();
+            app.key(tab, &mut serve);
+            let pop = app.popup.as_ref().expect("the subcommand menu");
+            assert_eq!(pop.items, ["new", "merge", "rm", "remove"]);
+            assert!(app.picker.is_none());
+            // ↓ picks `merge`; Tab inserts it after the command
+            app.key(down, &mut serve);
+            app.key(tab, &mut serve);
+            assert_eq!(input(&app), "/worktree merge ");
+            // Tab again: the names — the list is read quietly (no picker), the menu opens on it
+            app.key(tab, &mut serve);
+            let list: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!(list["cmd"], "worktree_list");
+            assert!(app.picker.is_none() && app.popup.is_none(), "nothing until the list is in");
+            app.frame(json!({"type": "result", "id": list["id"], "ok": true, "data": {"worktrees": [
+                {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 2, "createdAt": "t"},
+                {"name": "fix-login", "path": "/w/fix-login", "branch": "tango/fix-login", "dirty": 0, "createdAt": "t"}
+            ]}}), &mut serve);
+            let pop = app.popup.as_ref().expect("the names, once the list is in");
+            assert_eq!(pop.items, ["exp1", "fix-login"]);
+            assert_eq!(pop.descs, ["tango/exp1 · 2 uncommitted", "tango/fix-login · clean"]);
+            // Tab cycles the names in place: the subcommand in front stays
+            app.key(tab, &mut serve);
+            assert_eq!(input(&app), "/worktree merge exp1");
+            app.key(tab, &mut serve);
+            assert_eq!(input(&app), "/worktree merge fix-login");
+            // Enter on the row runs the command
+            app.key(enter, &mut serve);
+            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_merge"), Some("fix-login")));
+            // `new` takes a fresh name: Tab offers nothing and fetches nothing more
+            let before = serve.sent.len();
+            app.input = "/worktree new ".chars().collect();
+            app.cursor = app.input.len();
+            app.key(tab, &mut serve);
+            assert!(app.popup.is_none());
+            assert_eq!(serve.sent.len(), before);
+            // a prefix narrows the names; Enter on the one row runs rm
+            app.input = "/worktree rm exp".chars().collect();
+            app.cursor = app.input.len();
+            app.key(tab, &mut serve);
+            assert_eq!(app.popup.as_ref().unwrap().items, ["exp1"]);
+            let before = serve.sent.len();
+            app.key(enter, &mut serve);
+            let sent: Value = serde_json::from_str(&serve.sent[before]).unwrap();
+            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_remove"), Some("exp1")));
+            // typing after the subcommand narrows the names as it goes (the list is cached)
+            app.input = "/worktree rm e".chars().collect();
+            app.cursor = app.input.len();
+            app.key(crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut serve);
+            assert_eq!(input(&app), "/worktree rm ex");
+            assert_eq!(app.popup.as_ref().expect("narrowed while typing").items, ["exp1"]);
+            // nothing managed: no menu rather than an empty one
+            let mut empty = App::new();
+            empty.arg_worktrees_fetched = true;
+            empty.input = "/worktree rm ".chars().collect();
+            empty.cursor = empty.input.len();
+            empty.key(tab, &mut serve);
+            assert!(empty.popup.is_none());
+        });
     }
 
     #[test]
