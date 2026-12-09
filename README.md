@@ -649,11 +649,15 @@ encodings; or change session files that already exist.
   (`/todo <text>`) and opens the list on it; notes sit above the model's items, open ones first, and are saved
   per working directory in `~/.tango/todos.json`, so they survive `/restart` and `/new` and `/cd` switches to
   the new directory's notes. `/queue` also accepts `rm <n>`/`all`/`clear`;
-  `/queue auto append` makes busy-Enter supplement the running turn instead of queueing (Alt+Enter
+  `/queue auto append` makes busy-Enter steer the running turn instead of queueing (Alt+Enter
   semantics), `/queue auto off` restores queueing, bare `/queue auto` prints the current mode; the
-  switch lives in the TUI process (not persisted, kept across serve respawns until you quit); **Ctrl+C interrupts only the current reply and keeps the queue**; **Alt+Enter appends the typed
-  text to the RUNNING turn** ("forgot to mention…") — it rides the same turn's next model
-  request as a `（补充）…` user message. The status bar pins the active ask (▶) and each
+  switch lives in the TUI process (not persisted, kept across serve respawns until you quit); **Ctrl+C interrupts only the current reply and keeps the queue**; **Alt+Enter steers the RUNNING turn
+  with the typed text** ("forgot to mention…") — the turn stops at once and its prompt runs again
+  with `（补充）…` appended, exactly as Steer does. The same holds for the `/queue` dialog's
+  [并入当前] / [全部并入] (`a`; all of the queue goes in one steer, in order, so the turn restarts
+  once) and `/queue all`. When there is no user prompt to steer (it just ended, or an auto-started
+  goal/loop/autorun turn runs) the words go back to the front of the queue, and out at once if
+  nothing runs. The status bar pins the active ask (▶) and each
   finished turn leaves a `✓ 本轮：…` recap line: the answer's whole first line, never cut (long ones wrap).
 - `/autocompact [N%|0.N|off]` shows or sets the auto-compaction threshold (default 75% of the
   window); persisted in config.
@@ -896,7 +900,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | worktrees | `worktree_create` (`name`, `base`), `worktree_list`, `worktree_merge` (`name`), `worktree_remove` (`name`, `force`) |
 | goals | `goal` (`op`, `text`; → `goal`, `paused`, `maxRounds`), `loop` (`prompt`, `everySec`, or `off`) |
 | review | `review` (reviews the working-tree diff), `security_review` (`paths`) |
-| during a turn | `steer` (`text`, `images`: stops the running user prompt at once and runs it again with this after it, as one prompt answered under the original prompt's id; → `steered`: false when no user prompt is running, so the client sends the words as their own prompt), `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
+| during a turn | `steer` (`text`, `images`: stops the running user prompt at once and runs it again with this after it, as one prompt answered under the original prompt's id; → `steered`: false when no user prompt is running, so the client sends the words as their own prompt), `supplement` (`text`, `images`: adds to the running turn; the model sees it at its next step — kept for other clients, the TUI steers instead), `editlast` (`entryIndex` optional: interrupt, rewind to before that prompt, → its original text for re-editing) |
 | login | `login` (`provider` `grok`; empty = status → `{provider,loggedIn,email,expired}` or an error when not logged in; with `grok` it runs the PKCE flow beside the queue, reports by `notice`, answers `{provider,loggedIn:true,email}`, plus `model` — and `effortDropped` when the session's effort does not fit — when it switched the session to the login's flagship `xai/…` model because it was on no `xai/…` model; the config default is not rewritten), `logout` (`provider`) — the session is `~/.grok/auth.json`, the one the Grok CLI reads; xAI model specs without their own key use it |
 | someday | `someday` (`text`: empty lists `{items:[{n,id,createdAt,cwd,text}]}`, other text appends to `~/.tango/someday.json` and answers `added` + `items`, `rm <n>` removes that line of the list) — kept for reference only: never in the context, never shown to the model |
 | sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
@@ -1027,7 +1031,7 @@ existing `.png/.jpg/.jpeg/.gif/.webp` file and turns it into a compact `[图片 
 long path. The chip is atomic (Backspace/Delete removes it whole), survives Ctrl+S draft stashing, and
 is **mouse-clickable** — double-clicking it, in the input box or in the chat transcript, opens the image in the system viewer (macOS `open` / Linux `xdg-open`). On submit the image rides the next prompt as a
 base64 upload (`images` field → `ImageBlock` → vendor `image_url`/`image` content), with the chip text
-`[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-supplemented
+`[图片 #N]` left in the message so the model knows where it sits; queued and Alt+Enter-steered
 prompts carry their images too. Resumed history replays images as double-clickable `[图片 <path>]` chips.
 Models flagged `vision: true` (the Claude presets, and any model whose name starts with `claude-`,
 `gemini-`, `grok-4.7`, `gpt-` or `qwen4-max`) accept

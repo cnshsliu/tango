@@ -138,11 +138,12 @@ stay; `/undo` rewinds them if you want them gone. `✎` beside it takes that pro
 back into the input box — text and image chips — to change and send it; what you were typing goes
 to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
 the prompt from the queue and sends nothing. Click the
-panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button merges
-one into the running turn. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
-picks a row, Enter merges it, `e` edits it, `d` deletes it, `a` merges all, `c` clears, Esc closes. Once the
-queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the text joins the
-running turn, and the model sees it on its next request. Ctrl+C (or Esc) stops the current
+panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button steers
+the running turn with one — the same as Steer: the turn stops and its prompt starts over with it. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
+picks a row, Enter merges it, `e` edits it, `d` deletes it, `a` merges all (in one steer, so the turn restarts once), `c` clears, Esc closes. Once the
+queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the running turn
+stops and starts over with your text appended. If no prompt of yours is running (it just ended, or an
+automatic goal or loop turn runs), the words wait at the front of the queue instead. Ctrl+C (or Esc) stops the current
 reply and keeps the queue.
 
 If you'd rather have every Enter during a turn join it, run `/queue auto append`. From then on

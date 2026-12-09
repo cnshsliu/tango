@@ -2635,7 +2635,7 @@ pub struct App {
     local_queue: Vec<QueuedPrompt>,
     /// queued prompts handed to the running turn by Steer, until serve answers (request id →
     /// the prompt: put back in the queue if there was no turn left to steer)
-    steering: std::collections::HashMap<u64, QueuedPrompt>,
+    steering: std::collections::HashMap<u64, Vec<QueuedPrompt>>,
     /// slash commands serve runs only once the running turn is over (WAITS_FOR_TURN), typed
     /// while it ran: sent in the order typed when it ends
     deferred: Vec<String>,
@@ -4281,19 +4281,7 @@ impl App {
         }
         if let Some(q) = self.local_queue.get(idx).cloned() {
             self.local_queue.remove(idx);
-            let head: String = q
-                .text
-                .lines()
-                .next()
-                .unwrap_or("")
-                .chars()
-                .take(40)
-                .collect();
-            serve.command("supplement", prompt_extras(q.text, q.images));
-            self.push(
-                tr!("➕ 排队 #{} 已并入当前回合：{head}" | "➕ Queued #{} added to the current turn: {head}", idx + 1),
-                Tone::Success,
-            );
+            self.steer_prompt(serve, q);
         }
     }
 
@@ -4370,10 +4358,13 @@ impl App {
         if n == 0 {
             return;
         }
-        for q in std::mem::take(&mut self.local_queue) {
-            serve.command("supplement", prompt_extras(q.text, q.images));
-        }
-        self.push(tr!("➕ 已把 {n} 条排队全部并入当前回合" | "➕ Added all {n} queued prompts to the current turn"), Tone::Success);
+        // one steer carrying them all, in order: the turn restarts once, not n times
+        let all = std::mem::take(&mut self.local_queue);
+        let text = all.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let images = all.iter().flat_map(|q| q.images.clone()).collect();
+        let id = serve.command("steer", prompt_extras(text, images));
+        self.pending.push((id, Pending::Steer));
+        self.steering.insert(id, all);
     }
 
     /// grok's Steer on a queued prompt: the running turn takes the words at its next step
@@ -4381,13 +4372,10 @@ impl App {
     /// would have sent them (steering wakes the session either way).
     fn steer_queued(&mut self, serve: &mut Serve, idx: usize) {
         if self.busy {
-            // the running prompt stops and runs again with these words after it
             if let Some(q) = self.local_queue.get(idx).cloned() {
                 self.local_queue.remove(idx);
                 self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
-                let id = serve.command("steer", prompt_extras(q.text.clone(), q.images.clone()));
-                self.pending.push((id, Pending::Steer));
-                self.steering.insert(id, q);
+                self.steer_prompt(serve, q);
             }
             return;
         }
@@ -4396,6 +4384,17 @@ impl App {
             self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
             self.submit_text(serve, q.text, q.images);
         }
+    }
+
+    /// Steer a prompt into the running turn: serve stops it at once and runs its prompt again
+    /// with these words after it. Every "add to the running turn" path goes through here (Steer,
+    /// the /queue dialog's merge, /queue auto append, Alt+Enter), so none can miss a turn that is
+    /// already writing its final answer. When serve finds no prompt to steer, the words go out
+    /// (or queue) as their own prompt.
+    fn steer_prompt(&mut self, serve: &mut Serve, q: QueuedPrompt) {
+        let id = serve.command("steer", prompt_extras(q.text.clone(), q.images.clone()));
+        self.pending.push((id, Pending::Steer));
+        self.steering.insert(id, vec![q]);
     }
 
     /// Edit a queued prompt: it leaves the queue and its text and images are back in the
@@ -6557,7 +6556,7 @@ impl App {
                         "append" => {
                             self.queue_auto_append = true;
                             self.push(
-                                t("queue auto append 已开启：忙碌时回车直接并入当前回合", "queue auto append is on: Enter while busy adds straight to the current turn"),
+                                t("queue auto append 已开启：忙碌时回车会让当前回合停下，带着这句重新处理", "queue auto append is on: Enter while busy stops the current turn and starts its prompt over with your words"),
                                 Tone::Success,
                             );
                         }
@@ -9904,14 +9903,9 @@ impl App {
             && k.code == KeyCode::Enter
             && k.modifiers.contains(KeyModifiers::ALT)
         {
-            let text: String = self.input.iter().collect();
+            let (text, images) = self.take_submission();
             self.clear_input();
-            let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
-            serve.command("supplement", vec![("text", Value::String(text))]);
-            self.push(
-                tr!("➕ 已并入当前回合（下一轮请求可见）：{head}" | "➕ Added to the current turn (visible to the next request): {head}"),
-                Tone::Success,
-            );
+            self.steer_prompt(serve, QueuedPrompt { text, images, label: None });
             return;
         }
         if self.keys.matches(Action::Newline, k) {
@@ -9955,14 +9949,9 @@ impl App {
             }
             KeyCode::Enter if !self.input.is_empty() && self.queue_auto_append => {
                 // /queue auto append: ride the running turn instead of queueing
-                let text: String = self.input.iter().collect();
+                let (text, images) = self.take_submission();
                 self.clear_input();
-                serve.command("supplement", vec![("text", Value::String(text.clone()))]);
-                let head: String = text.lines().next().unwrap_or("").chars().take(40).collect();
-                self.push(
-                    tr!("➕ auto append 已并入当前回合：{head}" | "➕ auto append added it to the current turn: {head}"),
-                    Tone::Success,
-                );
+                self.steer_prompt(serve, QueuedPrompt { text, images, label: None });
             }
             KeyCode::Enter if !self.input.is_empty() => {
                 // actually queue it: sent in order when the running turn finishes;
@@ -12331,16 +12320,24 @@ impl App {
                             }
                         }
                         (Pending::Steer, ok) => {
-                            let q = self.steering.remove(&id);
-                            match (ok && d["steered"] == json!(true), q) {
-                                (true, Some(q)) => {
-                                    let head: String = q.label.clone().unwrap_or(q.text.clone()).lines().next().unwrap_or("").chars().take(40).collect();
-                                    self.push(tr!("↳ 已并入当前提问，正在重新处理：{head}" | "↳ Steered into the running prompt, which starts over with it: {head}"), Tone::Success);
+                            let qs = self.steering.remove(&id).unwrap_or_default();
+                            if qs.is_empty() {
+                            } else if ok && d["steered"] == json!(true) {
+                                let head: String = match qs.as_slice() {
+                                    [q] => q.label.clone().unwrap_or(q.text.clone()).lines().next().unwrap_or("").chars().take(40).collect(),
+                                    many => tr!("{} 条排队" | "{} queued prompts", many.len()),
+                                };
+                                self.push(tr!("↳ 已并入当前提问，正在重新处理：{head}" | "↳ Steered into the running prompt, which starts over with it: {head}"), Tone::Success);
+                            } else {
+                                // no prompt to steer after all (it just ended, or it was an
+                                // auto-started turn): the words wait in the queue, first in line,
+                                // and go out at once when nothing runs
+                                for (i, q) in qs.into_iter().enumerate() {
+                                    self.local_queue.insert(i, q);
                                 }
-                                // no turn to steer after all: the words go out as their own prompt
-                                (false, Some(q)) if !self.busy => self.submit_prompt_display(serve, q.text, q.label, q.images),
-                                (false, Some(q)) => self.local_queue.insert(0, q),
-                                (_, None) => {}
+                                if !self.busy {
+                                    self.turn_over(serve);
+                                }
                             }
                         }
                         (k @ (Pending::Goal | Pending::GoalSet), true) => match d["goal"].as_str() {
@@ -19636,7 +19633,7 @@ mod tests {
         );
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第三问")]);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!(sent["cmd"], "supplement");
+        assert_eq!(sent["cmd"], "steer", "the merge stops the turn and reruns it with the words");
         assert_eq!(sent["text"], "第二问");
         {
             use ratatui::{Terminal, backend::TestBackend};
@@ -19663,7 +19660,7 @@ mod tests {
         assert!(app.local_queue.is_empty());
         assert!(!app.queue_dialog, "an empty queue closes the dialog");
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!(sent2["text"], "第三问");
+        assert_eq!((sent2["cmd"].as_str(), sent2["text"].as_str()), (Some("steer"), Some("第三问")));
         // queue more and reopen
         app.local_queue = vec![QueuedPrompt::text_only("x")];
         app.run_slash("/queue", &mut serve);
@@ -19858,7 +19855,7 @@ mod tests {
         key(&mut app, &mut serve, KeyCode::Char('3'));
         key(&mut app, &mut serve, KeyCode::Enter);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("supplement"), Some("四")));
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("四")));
         assert_eq!(app.queue_sel, 1, "selection clamps after the last row leaves");
         key(&mut app, &mut serve, KeyCode::Up);
         key(&mut app, &mut serve, KeyCode::Up);
@@ -22781,7 +22778,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_auto_append_diverts_busy_enter_to_supplement() {
+    fn queue_auto_append_diverts_busy_enter_to_a_steer() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         // default: busy enter queues
@@ -22814,7 +22811,7 @@ mod tests {
             &mut serve,
         );
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "supplement");
+        assert_eq!(sent["cmd"], "steer", "auto append steers: the turn restarts with it");
         assert_eq!(sent["text"], "并入当前回合");
         assert!(app.local_queue.len() == 1, "nothing new queued");
         assert!(app.input.is_empty());
@@ -23121,8 +23118,40 @@ mod tests {
         assert_eq!(app.todos.len(), 1, "the ask is not answered by explaining");
     }
 
+    /// Every "add to the running turn" path is a steer: merge-all sends one steer with the whole
+    /// queue in order (the turn restarts once), and when serve finds no prompt to steer, the
+    /// words go back to the front of the queue — and out at once when nothing runs
     #[test]
-    fn alt_enter_supplements_a_running_turn_before_newline_eats_it() {
+    fn merging_the_queue_is_one_steer_and_a_refused_steer_puts_the_prompts_back() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.local_queue = ["一", "二", "三"].map(QueuedPrompt::text_only).to_vec();
+        app.queue_action(&mut serve, QueueAction::SupplementAll);
+        assert_eq!(serve.sent.len(), 1, "one steer, not three");
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("一\n\n二\n\n三")));
+        assert!(app.local_queue.is_empty());
+        // the turn was an auto-started one: serve refuses, the three wait again, first in line
+        app.local_queue = vec![QueuedPrompt::text_only("四")];
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": false}}), &mut serve);
+        assert_eq!(app.local_queue, ["一", "二", "三", "四"].map(QueuedPrompt::text_only).to_vec());
+        assert_eq!(serve.sent.len(), 1, "a turn still runs: nothing is sent over it");
+        // Alt+Enter steers too; when the turn has just ended the words go out as a prompt
+        app.local_queue.clear();
+        app.input = "补一句".chars().collect();
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &mut serve);
+        let steer: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(steer["cmd"], "steer");
+        app.busy = false;
+        app.frame(json!({"type": "result", "id": steer["id"], "ok": true, "data": {"steered": false}}), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("补一句")));
+        assert!(app.local_queue.is_empty() && app.busy);
+    }
+
+    #[test]
+    fn alt_enter_steers_a_running_turn_before_newline_eats_it() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
@@ -23137,8 +23166,8 @@ mod tests {
         );
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap_or(json!(null));
         assert_eq!(
-            sent["cmd"], "supplement",
-            "alt+enter while busy must supplement, not newline (default Newline binding is alt+enter)"
+            sent["cmd"], "steer",
+            "alt+enter while busy must steer, not newline (default Newline binding is alt+enter)"
         );
         assert!(app.input.is_empty());
         // idle alt+enter stays a newline (the rebindable Action::Newline default)
