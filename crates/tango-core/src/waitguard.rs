@@ -6,9 +6,10 @@
 //! model keeps saying "checking again" — while the turn sits in `sleep` for half an hour and the
 //! person who asked is watching a spinner. The model cannot see the wall clock; the harness can.
 //!
-//! Three things are counted per turn, each with a note that names the wait and the way out:
-//! foreground `sleep` (cumulative seconds asked for in `bash`), the same tool call repeated in a
-//! row (a poll loop), and plain wall-clock time. The wall clock also has a stop: past
+//! Four things are counted per turn, each with a note that names the wait and the way out:
+//! foreground `sleep` (cumulative seconds asked for in `bash`), a command that polls something
+//! outside the turn (a CI run, a PR's checks — a loop around a probe and a `sleep`), the same
+//! tool call repeated in a row, and plain wall-clock time. The wall clock also has a stop: past
 //! `turnMinutes` the loop ends the turn and says so, because "the user decides" beats "the agent
 //! decided to keep waiting".
 //!
@@ -59,6 +60,7 @@ pub struct WaitGuard {
     last: Option<String>,
     streak: u32,
     repeat_said: bool,
+    poll_said: bool,
     next_mark: f64,
 }
 
@@ -72,6 +74,7 @@ impl WaitGuard {
             last: None,
             streak: 0,
             repeat_said: false,
+            poll_said: false,
             next_mark: limits.minutes,
         }
     }
@@ -111,6 +114,7 @@ impl WaitGuard {
         self.last = None;
         self.streak = 0;
         self.repeat_said = false;
+        self.poll_said = false;
         self.next_mark = self.limits.minutes;
     }
 
@@ -125,10 +129,33 @@ impl WaitGuard {
     /// Before a tool call runs: count what it is about to wait for.
     pub fn before_call(&mut self, name: &str, input: &Value) -> Vec<String> {
         let mut notes = Vec::new();
-        if name == "bash" && input["background"] != Value::Bool(true) {
+        let foreground = name == "bash" && input["background"] != Value::Bool(true);
+        // A command that waits for something outside the turn: a CI run, a PR's checks. One
+        // call, so the repeat detector never sees it, and a loop's `sleep 30` is counted once
+        // by the sleep detector — yet this is the shape that held turns for 45 minutes
+        // ("for i in $(seq 1 26); do gh api …/actions/runs…; sleep 30; done", `timeout: 2400`).
+        let outside_poll = foreground
+            && self.limits.sleep_seconds > 0.0
+            && !self.poll_said
+            && is_outside_poll(input["command"].as_str().unwrap_or(""));
+        if outside_poll {
+            self.poll_said = true;
+            notes.push(
+                "[wait guard] This command waits for something outside the turn (a CI run, a \
+                 merge, a check). Its result is not a precondition of the next step: push, then \
+                 end the turn or move on — look the result up once, in a later turn, when it is \
+                 in. Waiting for it here only holds the turn (a push to main is not gated on CI; \
+                 a PR merge or a release is, and that wait belongs to whoever merges, in their \
+                 own turn)."
+                    .to_string(),
+            );
+        }
+        if foreground {
             self.slept += sleep_seconds(input["command"].as_str().unwrap_or(""));
+            // the count still accrues, but a CI wait has been named already: no second note
             if self.limits.sleep_seconds > 0.0
                 && !self.slept_said
+                && !self.poll_said
                 && self.slept >= self.limits.sleep_seconds
             {
                 self.slept_said = true;
@@ -229,6 +256,32 @@ pub fn sleep_seconds(command: &str) -> f64 {
         }
     }
     total
+}
+
+/// Does a shell command wait on something outside the turn? A probe of a CI run or a PR's
+/// checks, in a loop or followed by a `sleep` — the shape of "wait for CI" as a model writes
+/// it. The probe: `gh run …`, `gh pr checks`, `gh pr view`, `gh pr merge`, `actions/runs`,
+/// `check-runs`, `actions/jobs`. A bare `gh run view` after the fact is a lookup, not a wait,
+/// unless it is repeated in a loop or followed by a sleep; `gh run watch` waits on its own.
+pub fn is_outside_poll(command: &str) -> bool {
+    let c = command.to_ascii_lowercase();
+    let probe = c.contains("gh run ")
+        || c.contains("gh pr checks")
+        || c.contains("gh pr view")
+        || c.contains("gh pr merge")
+        || c.contains("actions/runs")
+        || c.contains("check-runs")
+        || c.contains("actions/jobs");
+    if !probe {
+        return false;
+    }
+    // `gh run watch` and `--watch` wait by themselves; otherwise the wait is a loop or a sleep
+    c.contains("run watch")
+        || c.contains("--watch")
+        || c.contains("while ")
+        || c.contains("until ")
+        || c.contains("do ")
+        || c.contains("sleep ")
 }
 
 /// A duration argument: `30`, `0.5`, `5s`, `2m`, `1h`, `1d`, `infinity`.
@@ -389,6 +442,32 @@ mod tests {
         g.before_call("bash", &serde_json::json!({"command": "ls"}));
         g.before_call("bash", &call);
         assert!(g.before_call("bash", &call).is_empty(), "streak of 2 is not a poll loop");
+    }
+
+    #[test]
+    fn a_ci_wait_is_recognised_and_a_lookup_is_not() {
+        // the real shapes from the session log
+        assert!(is_outside_poll("cd chat; for i in $(seq 1 26); do out=$(timeout 60 gh api \"repos/x/actions/runs?branch=main\" --jq '.workflow_runs[0].status'); echo $out; [ \"$out\" = completed ] && break; sleep 30; done"));
+        assert!(is_outside_poll("cd web; id=$(gh api repos/x/actions/runs --jq '.workflow_runs[0].id'); sleep 20; for i in $(seq 1 27); do gh api repos/x/actions/jobs/$id; sleep 20; done"));
+        assert!(is_outside_poll("gh run watch 48379421550 -R cnshsliu/tango"));
+        assert!(is_outside_poll("gh run list --watch"));
+        assert!(is_outside_poll("until gh pr checks 7 2>/dev/null | grep -q pass; do sleep 10; done"));
+        // a lookup: one call, in and out — not a wait
+        assert!(!is_outside_poll("gh run list --limit 3"));
+        assert!(!is_outside_poll("gh run view 48373972638 --log-failed | tail -20"));
+        assert!(!is_outside_poll("gh pr view 2 --json commits"));
+        assert!(!is_outside_poll("cargo test -p tango-core"));
+    }
+
+    #[test]
+    fn a_ci_wait_is_told_once_and_first() {
+        let mut g = guard(30.0, 3);
+        let call = serde_json::json!({"command": "for i in $(seq 1 20); do gh api repos/x/actions/runs/1; sleep 30; done", "timeout": 900});
+        let notes = g.before_call("bash", &call);
+        assert_eq!(notes.len(), 1, "on the first call, before the wait happens: {notes:?}");
+        assert!(notes[0].contains("not a precondition"), "{}", notes[0]);
+        assert!(notes[0].contains("push, then"), "{}", notes[0]);
+        assert!(g.before_call("bash", &call).is_empty(), "said once");
     }
 
     #[test]

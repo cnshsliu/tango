@@ -311,9 +311,16 @@ and all of them are killed when tango exits, so nothing keeps running after you 
 
 ### Turns that wait
 
-A turn should not sit still. Tango watches every turn for the three shapes of waiting and says so
+A turn should not sit still. Tango watches every turn for the shapes of waiting and says so
 in the conversation, as a `[wait guard]` line the model reads at its next step:
 
+- **waiting for CI** — a command that polls something outside the turn (a loop around `gh api
+  …/actions/runs…` or `gh pr checks` and a `sleep`, or `gh run watch`) is told on its *first*
+  call that the result is not a precondition of the next step: push, then move on or end the
+  turn, and look the result up once later. A bare `gh run view` after the fact is a lookup, not
+  a wait. This is deliberate: on a push-to-main workflow the checks ran locally before the push
+  and CI is an asynchronous signal, so waiting for it holds a turn for information the next step
+  does not need. (The working rules carry the same line, so the model avoids it by design.)
 - **`sleep` in the foreground** — after 30s of `sleep` asked for in `bash` calls, the turn is told
   to report where things stand, or to put the wait in the background (`background: true`) or in a
   scheduled task instead.
