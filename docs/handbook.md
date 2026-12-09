@@ -437,7 +437,7 @@ unless you `/add_dir` it.
 
 | Command | Effect |
 | --- | --- |
-| `/worktree` | List managed worktrees with their uncommitted-change counts |
+| `/worktree` | The worktree dialog: one row per worktree — name, branch, `clean` / `N uncommitted` / `unknown`, age, and its path beneath (`✓` and `you are here` on the one the session is in). `enter` moves the session into the highlighted one, `m` merges it, `d` removes it, `n` prefills `/worktree new ` for the name; type to filter by name or branch. Every key in the hint row is clickable |
 | `/worktree new <name>` | Create one (names: letters, digits, `.`, `_`, `-`, up to 40 chars) and move the session into it |
 | `/worktree merge <name>` | `git merge` its branch into your current branch |
 | `/worktree rm <name>` | Remove it. Refused while it has uncommitted changes, or while a live session is working in it — the error names that session; `/cd` it to another directory (or close it) first |
@@ -808,7 +808,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/subagent <task>` (`/subtask`) | Run a small task in a new worktree. Its summary is written back into this session |
 | `/tasks` | List background tasks with status and session id |
 | `/stop <id or name>` | Kill a running background task |
-| `/worktree` | List managed worktrees |
+| `/worktree` | The worktree dialog: enter goes there, `m` merge, `d` remove, `n` new, type to filter |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |
 | `/cd <dir>` | Move the session's working directory. Tools and snapshots follow. Bare `/cd` (or `/cd` + Tab) lists directories you have used and lets you type a `/path` or `~/path`. Typing `/cd <partial path>` + Tab completes the path shell-style and shows a selection list of matching directories (remembered ones first, then filesystem dirs); Tab cycles, Enter switches to the highlighted one. A turn does not start when that directory is gone; the same picker opens |
 | `/pwd` | Show the working directory |

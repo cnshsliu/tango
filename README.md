@@ -278,7 +278,10 @@ match fuzzily everywhere (`-m` too): case-insensitive subsequence — `sonnet` f
   the isolation unit for anything that writes in parallel. Writes under `~/.tango/worktrees/` never
   trigger the "writes outside cwd" prompt, whatever the session's cwd. Dirty worktrees refuse removal;
   `/worktree merge <name>` merges back into the main workspace (which must be clean). A bare
-  subcommand (`/worktree new`) prints its usage; `/worktree` alone lists (or picks) worktrees.
+  subcommand (`/worktree new`) prints its usage; `/worktree` alone opens the worktree dialog: a row
+  per worktree (name, branch, `clean` / `N uncommitted` / `unknown`, age; its path beneath, `you are
+  here` on the session's own), filter as you type; `enter` moves the session into the highlighted one
+  (`cd`), `m` merges it, `d` removes it, `n` prefills `/worktree new ` — each a clickable key in the hint.
   Creating one moves the session into it (`cd`, so the footer and the next commands follow).
   Tab completes it in two steps: `/worktree` + Tab lists the subcommands (↑↓, Tab inserts one);
   then `/worktree rm|merge` + Tab lists the managed worktrees (`branch · clean / N uncommitted`),
