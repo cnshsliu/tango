@@ -14,6 +14,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
 // the serve protocol's frames; `ratatui::Frame` is the drawn one
 use tango_client::frame::Frame as ServeFrame;
+// the chat's marker grammar (?choice / ?todos / ?suggest / ?done), shared with the other faces
+use tango_core::markers;
 use std::cmp::min;
 use std::fs;
 use std::path::Path;
@@ -194,29 +196,9 @@ const BRIEF_CHARS: usize = 160;
 /// The call part of a ⚙ line, fitted into `avail` columns: the first line, cut
 /// with `…` when it is too wide, plus `（共 N 行）` when the call has more lines.
 fn fit_call(call: &str, avail: usize) -> String {
-    use unicode_width::UnicodeWidthChar;
     let n = call.lines().count();
-    let first = call.lines().next().unwrap_or("").trim_end();
     let more = if n > 1 { tr!("（共 {n} 行）" | " ({n} lines)") } else { String::new() };
-    if n <= 1 && display_width(first) <= avail {
-        return first.to_string();
-    }
-    // on a very narrow screen the command may shrink to just "…": one row still wins
-    let room = avail.saturating_sub(1 + display_width(&more));
-    let mut out = String::new();
-    let mut w = 0;
-    for c in first.chars() {
-        let cw = c.width().unwrap_or(0);
-        if w + cw > room {
-            break;
-        }
-        out.push(c);
-        w += cw;
-    }
-    if out.len() < first.len() || n > 1 {
-        out.push('…');
-    }
-    out + &more
+    tango_core::tool_brief::fit_call(call, avail, &more)
 }
 
 /// Collapsed thinking shows this many lines / chars before the expand hint.
@@ -257,27 +239,6 @@ fn asciify(s: &str) -> String {
             c => c,
         })
         .collect()
-}
-
-/// Where a protocol marker is a *directive* rather than prose mentioning it.
-/// Two rules kill the mis-parsed fragments: a marker inside inline backticks is code, not a
-/// directive; and the block markers (?choice / ?todos / ?done) stand alone on their line —
-/// anything after them on the same line means the model was talking *about* the marker.
-/// ?suggest keeps its inline form (the suggestion text follows it on the same line).
-fn directive_pos(line: &str, marker: &str, block: bool) -> Option<usize> {
-    let mut in_code = false;
-    let mut pos = 0usize;
-    while let Some(at) = line[pos..].find(marker) {
-        let at = pos + at;
-        // backtick span state up to this occurrence
-        in_code = line[..at].chars().filter(|&c| c == '`').count() % 2 == 1;
-        let rest = line[at + marker.len()..].trim();
-        if !in_code && (!block || rest.is_empty()) {
-            return Some(at);
-        }
-        pos = at + marker.len();
-    }
-    None
 }
 
 /// What a thinking line shows: short blocks in full; long ones as a preview with the
@@ -3695,7 +3656,9 @@ impl App {
     fn show_predictions(&mut self, options: Vec<String>) {
         let mut kept: Vec<String> = Vec::new();
         for o in options {
-            if !Self::option_says_something(&o) || kept.iter().any(|k| Self::option_key(k) == Self::option_key(&o)) {
+            if !markers::option_says_something(&o)
+                || kept.iter().any(|k| markers::option_key(k) == markers::option_key(&o))
+            {
                 continue;
             }
             kept.push(o);
@@ -3709,7 +3672,10 @@ impl App {
                 if c.options.len() >= 9 {
                     break;
                 }
-                if !c.options.iter().any(|opt| norm(&opt.label) == norm(&o) || Self::option_key(&opt.label) == Self::option_key(&o)) {
+                if !c.options.iter().any(|opt| {
+                    norm(&opt.label) == norm(&o)
+                        || markers::option_key(&opt.label) == markers::option_key(&o)
+                }) {
                     c.options.push(ChoiceOption { label: o, note: None, act: None });
                 }
             }
@@ -4964,10 +4930,7 @@ impl App {
     /// A tool result that only says the user's interrupt killed it — shown as a
     /// warning, not an error (`[exit null]` is what older sessions recorded).
     fn interrupted_output(output: Option<&str>) -> bool {
-        output.is_some_and(|o| {
-            let last = o.trim_end().lines().last().unwrap_or("");
-            last == "[interrupted]" || last == "[exit null]"
-        })
+        tango_core::tool_brief::interrupted(output)
     }
 
     fn string_array(v: &Value) -> Vec<String> {
@@ -4977,33 +4940,12 @@ impl App {
     }
 
     fn call_summary(input: &Value) -> String {
-        let m = input.as_object();
-        // task sub-agents: `explore · find the auth middleware` (+ ` · 后台`)
-        if let Some(desc) = m.and_then(|o| o.get("description")).and_then(|v| v.as_str())
-            && m.is_some_and(|o| o.contains_key("prompt"))
-        {
-            let agent = input["agent"].as_str().unwrap_or("explore");
-            let bg = if input["background"].as_bool() == Some(true) { t(" · 后台", " · background") } else { "" };
-            return format!("{agent} · {}{bg}", desc.chars().take(200).collect::<String>());
+        let summary = tango_core::tool_brief::call_summary(input);
+        if summary.background {
+            format!("{}{}", summary.text, t(" · 后台", " · background"))
+        } else {
+            summary.text
         }
-        // lsp: `definition · src/x.ts:12 add`
-        if let (Some(op), Some(path)) = (input["op"].as_str(), input["path"].as_str()) {
-            let mut out = format!("{op} · {path}");
-            if let Some(line) = input["line"].as_u64() {
-                out.push_str(&format!(":{line}"));
-            }
-            if let Some(sym) = input["symbol"].as_str().or_else(|| input["query"].as_str()) {
-                out.push_str(&format!(" {sym}"));
-            }
-            return out;
-        }
-        let detail = ["command", "path", "url", "query", "pattern"]
-            .iter()
-            .find_map(|k| m.and_then(|o| o.get(*k)).and_then(|v| v.as_str()))
-            .map(String::from)
-            .unwrap_or_else(|| input.to_string());
-        let d: String = detail.chars().take(4000).collect();
-        d
     }
 
     /// Lightweight markdown commit: fences become indented gray blocks (markers stripped),
@@ -5247,7 +5189,7 @@ impl App {
                 continue;
             }
             // the ?choice marker opens the block wherever it sits in the line
-            if !in_choice && let Some(pos) = directive_pos(line, "?choice", true) {
+            if !in_choice && let Some(pos) = markers::directive_pos(line, "?choice", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     last_text = before.chars().take(60).collect();
@@ -5260,41 +5202,50 @@ impl App {
             // an open ?choice block eats options, "| " preview lines and indented
             // annotations for the option above
             if in_choice {
-                if let Some(rest) = Self::option_label(line) {
-                    skipped_option = !Self::option_says_something(rest)
-                        || choice_options.iter().any(|o| Self::option_key(&o.label) == Self::option_key(rest));
-                    if !skipped_option {
+                let labels: Vec<&str> = choice_options.iter().map(|o| o.label.as_str()).collect();
+                match markers::choice_step(line, skipped_option, &labels) {
+                    markers::Step::Option(rest) => {
+                        skipped_option = false;
                         choice_options.push(ChoiceOption {
                             label: rest.to_string(),
                             note: None, act: None });
+                        i += 1;
+                        continue;
                     }
-                    i += 1;
-                    continue;
+                    // the model's noise between the real options, or a repeat: dropped
+                    markers::Step::Skip => {
+                        skipped_option = true;
+                        i += 1;
+                        continue;
+                    }
+                    markers::Step::Preview(rest) => {
+                        choice_preview.push(rest.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    markers::Step::Note(note) => {
+                        if let Some(last) = choice_options.last_mut() {
+                            last.note = Some(note.to_string());
+                        }
+                        i += 1;
+                        continue;
+                    }
+                    markers::Step::Await => {
+                        // marker seen but no options yet — keep scanning
+                        i += 1;
+                        continue;
+                    }
+                    // first non-option line closes the block; fall through to render it
+                    markers::Step::Close => {
+                        in_choice = false;
+                        skipped_option = false;
+                    }
                 }
-                if let Some(rest) = line.strip_prefix("| ") {
-                    choice_preview.push(rest.to_string());
-                    i += 1;
-                    continue;
-                }
-                let indented = !skipped_option && (line.starts_with("   ") || line.starts_with('\t'));
-                if indented && let Some(last) = choice_options.last_mut() {
-                    last.note = Some(line.trim().to_string());
-                    i += 1;
-                    continue;
-                }
-                if choice_options.is_empty() {
-                    // marker seen but no options yet — keep scanning
-                    i += 1;
-                    continue;
-                }
-                // first non-option line closes the block; fall through to render it
-                in_choice = false;
-                skipped_option = false;
             }
             // side suggestion: strip the marker (wherever it sits in the line), keep the
             // text in context, park it in todo
             // ?done: the model judged the worked to-do actually finished — remove it now
-            if let Some(pos) = directive_pos(line, "?done", true) {
+            if let Some(pos) = markers::directive_pos(line, "?done", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     self.push(before.to_string(), Tone::Text);
@@ -5303,7 +5254,7 @@ impl App {
                 i += 1;
                 continue;
             }
-            if let Some(pos) = directive_pos(line, "?todos", true) {
+            if let Some(pos) = markers::directive_pos(line, "?todos", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
                     self.push(before.to_string(), Tone::Text);
@@ -5315,35 +5266,8 @@ impl App {
                 if !first.is_empty() {
                     items.push(first.to_string());
                 }
-                let mut j = i + 1;
-                while j < lines.len() {
-                    let l = lines[j].trim();
-                    if l.is_empty()
-                        || directive_pos(l, "?choice", true).is_some()
-                        || directive_pos(l, "?suggest", false).is_some()
-                        || directive_pos(l, "?todos", true).is_some()
-                        || directive_pos(l, "?done", true).is_some()
-                    {
-                        break;
-                    }
-                    let mut text = l.to_string();
-                    if let Some(r) = text.strip_prefix("- ").or_else(|| text.strip_prefix("* ")) {
-                        text = r.to_string();
-                    } else {
-                        let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if !digits.is_empty() {
-                            let rest = &text[digits.len()..];
-                            if rest.starts_with(". ") || rest.starts_with(") ") {
-                                text = rest[2..].to_string();
-                            }
-                        }
-                    }
-                    let text = text.trim();
-                    if !text.is_empty() {
-                        items.push(text.to_string());
-                    }
-                    j += 1;
-                }
+                let (more, j) = markers::todos_items(&lines, i);
+                items.extend(more.into_iter().map(String::from));
                 if !items.is_empty() {
                     let n = items.len();
                     self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
@@ -5372,7 +5296,7 @@ impl App {
                 i = j;
                 continue;
             }
-            if let Some(pos) = directive_pos(line, "?suggest", false) {
+            if let Some(pos) = markers::directive_pos(line, "?suggest", false) {
                 let before = line[..pos].trim_end();
                 let rest = line[pos + "?suggest".len()..].trim();
                 if !before.is_empty() {
@@ -5457,35 +5381,6 @@ impl App {
                 });
             }
         }
-    }
-
-    /// "1. text" / "1、text" / "1) text" → Some("text")
-    fn option_label(line: &str) -> Option<&str> {
-        let t = line.trim_start();
-        let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
-        if digits == 0 {
-            return None;
-        }
-        let after = &t[digits..];
-        after
-            .strip_prefix(". ")
-            .or_else(|| after.strip_prefix("、"))
-            .or_else(|| after.strip_prefix(") "))
-            .map(str::trim)
-            .filter(|rest| !rest.is_empty())
-    }
-
-    /// Does this option label give the user anything to choose? A label with no letter in it
-    /// — a bare number, punctuation, an arrow — is noise the model left between the real
-    /// options (`4. 1`, `5. 2`), not a choice.
-    fn option_says_something(label: &str) -> bool {
-        label.chars().any(|c| c.is_alphabetic())
-    }
-
-    /// What makes two option labels the same choice: letters only, case and whitespace and
-    /// emphasis ignored, so `**现在就改**` repeats `现在就改`.
-    fn option_key(label: &str) -> String {
-        label.chars().filter(|c| !c.is_whitespace() && *c != '*' && *c != '`').flat_map(|c| c.to_lowercase()).collect()
     }
 
     /// Re-flow a markdown table into fixed-width terminal columns (CJK-aware padding).
@@ -23456,12 +23351,12 @@ mod tests {
 
     #[test]
     fn an_option_key_ignores_case_space_and_emphasis() {
-        assert!(App::option_says_something("现在就改"));
-        assert!(App::option_says_something("30 分钟"));
-        assert!(!App::option_says_something("1"));
-        assert!(!App::option_says_something("-->"));
-        assert_eq!(App::option_key("**Now** do it"), App::option_key("now doit"));
-        assert_ne!(App::option_key("改 origin"), App::option_key("改 upstream"));
+        assert!(markers::option_says_something("现在就改"));
+        assert!(markers::option_says_something("30 分钟"));
+        assert!(!markers::option_says_something("1"));
+        assert!(!markers::option_says_something("-->"));
+        assert_eq!(markers::option_key("**Now** do it"), markers::option_key("now doit"));
+        assert_ne!(markers::option_key("改 origin"), markers::option_key("改 upstream"));
     }
 
     #[test]
