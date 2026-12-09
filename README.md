@@ -622,7 +622,11 @@ encodings; or change session files that already exist.
   prompt: the stopped attempt leaves the conversation and the chat, and the bubble shows the
   combined prompt (with no turn running it goes out at once as its own prompt). Steer applies to
   your own prompts; an auto-started turn (goal, loop, autorun) takes it as a prompt of its own. The
-  stopped attempt's file edits stay (rewind with `/undo` if needed), and the
+  stopped attempt's changes to the workspace stay — no automatic undo, since an added message is
+  usually additive — and the rerun's prompt ends with a `[Steer note]` naming the files its
+  write/edit calls touched and any other writing tool it ran (bash, MCP …), so the model can check
+  them and undo only what the added text rules out (the note goes to the model only; `/undo` still
+  rewinds by hand), and the
   title row collapses the list to one line; `✎` (Edit) takes that prompt out of the queue and back
   into the input box, text and image chips, to be changed and sent (a half-written draft goes to
   the Ctrl+S stash first; with both the box and the stash full the edit waits and says so), and `✕`

@@ -533,6 +533,68 @@ fn editlast_prompt(entry: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// What the stopped attempts of a steered prompt did to the workspace: the files their
+/// write/edit calls touched, and whether some other tool that can write (bash, a writing
+/// sub-agent, MCP …) ran. Only calls that got a result count.
+#[derive(Default)]
+struct AttemptChanges {
+    files: Vec<String>,
+    other: Vec<String>,
+}
+
+impl AttemptChanges {
+    fn add(&mut self, entries: &[Value]) {
+        let answered: std::collections::HashSet<String> = entries
+            .iter()
+            .filter(|e| e["kind"] == "message")
+            .flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default())
+            .filter(|b| b["type"] == "tool_result" && b["isError"] != json!(true))
+            .filter_map(|b| b["toolCallId"].as_str().map(String::from))
+            .collect();
+        for e in entries.iter().filter(|e| e["kind"] == "message" && e["message"]["role"] == "assistant") {
+            for c in e["message"]["content"].as_array().into_iter().flatten() {
+                if c["type"] != "tool_call" || !answered.contains(c["id"].as_str().unwrap_or("")) {
+                    continue;
+                }
+                let name = c["name"].as_str().unwrap_or("");
+                match (name, c["input"]["path"].as_str()) {
+                    ("write" | "edit" | "office_write", Some(p)) => push_once(&mut self.files, p),
+                    _ if crate::toolbox::writes_workspace(name, &c["input"], &|_| None) => {
+                        let what = match name {
+                            "bash" => c["input"]["command"].as_str().map(|s| format!("bash: {}", crate::jsstr::take16(s, 80))).unwrap_or_else(|| "bash".into()),
+                            n => n.to_string(),
+                        };
+                        push_once(&mut self.other, &what);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The line the rerun's prompt ends with, or None when the stopped attempts changed nothing.
+    fn note(&self) -> Option<String> {
+        if self.files.is_empty() && self.other.is_empty() {
+            return None;
+        }
+        let mut n = String::from("[Steer note] This prompt was already being worked on when the user added the text above; that attempt was stopped and removed from this conversation, but its changes to the workspace were kept, not undone.");
+        if !self.files.is_empty() {
+            n.push_str(&format!(" Files it wrote or edited: {}.", self.files.join(", ")));
+        }
+        if !self.other.is_empty() {
+            n.push_str(&format!(" It also ran: {}.", self.other.join("; ")));
+        }
+        n.push_str(" Check their current state before changing them again. Keep what still fits the request with the added text, and undo only what the added text rules out.");
+        Some(n)
+    }
+}
+
+fn push_once(v: &mut Vec<String>, s: &str) {
+    if !v.iter().any(|x| x == s) {
+        v.push(s.to_string());
+    }
+}
+
 struct Turn {
     entry_index: usize,
     end: usize,
@@ -1840,13 +1902,21 @@ impl Serve {
             .map(String::from);
         let out = self.out.clone();
         let (mut text, mut images, mut display) = (text, images, display);
+        // what goes to the model: the prompt, plus a note after a steer (not in the chat bubble)
+        let mut done = AttemptChanges::default();
         let gen0 = self.flow.lock().unwrap().gen;
         if !auto {
             self.flow.lock().unwrap().steer_open = true;
         }
         let r = loop {
             let before = self.st().entry_count();
-            let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
+            let sent = match done.note() {
+                Some(n) => format!("{text}\n\n{n}"),
+                None => text.clone(),
+            };
+            // a steered rerun shows as the combined prompt (the note stays out of the bubble)
+            let shown = display.clone().or_else(|| (sent != text).then(|| text.clone()));
+            let r = agent.prompt(&sent, images.clone(), shown.as_deref(), &mut |ev: &Value| {
                 if ev["type"] != "done" {
                     out.send(json!({"type": "stream", "event": ev}));
                 }
@@ -1865,6 +1935,13 @@ impl Serve {
             };
             if steers.is_empty() {
                 break r;
+            }
+            // what the stopped attempt already did to the workspace stays (no automatic undo):
+            // the rerun is told, and the model judges from the steer whether to keep or undo it
+            {
+                let st = self.st();
+                let all = st.entries();
+                done.add(&all[before.min(all.len())..]);
             }
             let _ = self.st().rewind_to(before.saturating_sub(1));
             for (t, paths) in steers {

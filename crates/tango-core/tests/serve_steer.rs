@@ -35,10 +35,20 @@ fn fake_model(bodies: Arc<Mutex<Vec<Value>>>) -> String {
                     }
                 };
                 let last_user = body["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).map(|m| m["content"].to_string()).unwrap_or_default();
+                let has_result = body.to_string().contains("tool_call_id");
                 bodies.lock().unwrap().push(body);
-                let slow = last_user.contains("slow") && !last_user.contains("补充");
+                let steered = last_user.contains("补充");
+                let slow = last_user.contains("slow") && !steered;
                 // headers at once, then the answer: a slow one streams a piece every 200ms for 4s
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                // "slow edit": the first answer writes a file (a tool call), the follow-up is slow
+                let first_of_edit = last_user.contains("slow edit") && !steered && !has_result;
+                if first_of_edit {
+                    let args = json!({"path": "draft.md", "content": "first draft\n"}).to_string();
+                    let call = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "w1", "function": {"name": "write", "arguments": args}}]}, "finish_reason": "tool_calls"}]});
+                    let _ = write!(s, "data: {call}\n\ndata: [DONE]\n\n");
+                    return;
+                }
                 if slow {
                     for _ in 0..20 {
                         let piece = json!({"choices": [{"delta": {"content": "old answer "}}]});
@@ -118,6 +128,71 @@ fn steer_stops_the_running_prompt_and_reruns_it_with_the_message_after_it() {
     let r = wait(&|v| v["type"] == "result" && v["id"] == 3, "the late steer");
     assert_eq!(r["data"]["steered"], false, "{r}");
     writeln!(stdin, "{}", json!({"id": 4, "cmd": "shutdown"})).unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_steered_rerun_is_told_which_files_the_stopped_attempt_changed() {
+    let home = std::env::temp_dir().join(format!("tango-steer-e2e-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
+        "baseUrl": fake_model(bodies.clone()), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+    std::fs::write(home.join("models.json"), model.to_string()).unwrap();
+    let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
+        "checkpoint": "off", "language": "en", "mcpServers": {}, "hooks": {}});
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tango-serve"))
+        .arg("--cwd").arg(&home).args(["-m", "mock/mock"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin").env("HOME", &home).env("TANGO_HOME", &home)
+        .env("TANGO_MODE", "auto").env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let wait = |is: &dyn Fn(&Value) -> bool, what: &str| loop {
+        let v = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        if is(&v) {
+            return v;
+        }
+    };
+    wait(&|v| v["type"] == "hello", "hello");
+    writeln!(stdin, "{}", json!({"id": 1, "cmd": "prompt", "text": "slow edit: draft the notes"})).unwrap();
+    // the write ran (its result is in) and the slow follow-up is streaming
+    wait(&|v| v["type"] == "tool_result", "the write's result");
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(std::fs::read_to_string(home.join("draft.md")).unwrap(), "first draft\n");
+    writeln!(stdin, "{}", json!({"id": 2, "cmd": "steer", "text": "also add a summary"})).unwrap();
+    let steered = wait(&|v| v["type"] == "steered", "the steered frame");
+    assert_eq!(steered["text"], "slow edit: draft the notes\n\n（补充）also add a summary", "the bubble has no note");
+    let done = wait(&|v| v["type"] == "result" && v["id"] == 1, "the prompt's result");
+    assert_eq!(done["ok"], true, "{done}");
+    // the file stays as the stopped attempt left it: no automatic undo
+    assert_eq!(std::fs::read_to_string(home.join("draft.md")).unwrap(), "first draft\n");
+    // the rerun's one user message carries the prompt, the steer, and the note naming the file
+    let last = bodies.lock().unwrap().last().cloned().unwrap();
+    let users: Vec<String> = last["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "user").map(|m| m["content"].to_string()).collect();
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert!(users[0].contains("also add a summary"), "{users:?}");
+    assert!(users[0].contains("[Steer note]") && users[0].contains("draft.md") && users[0].contains("not undone"), "{users:?}");
+    // the chat history after /resume shows the combined prompt, not the note
+    writeln!(stdin, "{}", json!({"id": 9, "cmd": "history"})).unwrap();
+    let h = wait(&|v| v["type"] == "result" && v["id"] == 9, "history");
+    let user = h["data"]["items"].as_array().unwrap().iter().rev().find(|i| i["kind"] == "user").unwrap().clone();
+    assert_eq!(user["display"], "slow edit: draft the notes\n\n（补充）also add a summary", "{user}");
+    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }

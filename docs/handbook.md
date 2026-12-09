@@ -134,7 +134,9 @@ one line each with a `↳ Steer` button: click Steer and the running turn stops 
 runs again with the queued prompt appended as `（补充）…`, as one new prompt. What the stopped attempt
 had written leaves the chat and the conversation, and the prompt's bubble shows the combined text
 (when nothing runs, the queued prompt is sent at once). File edits the stopped attempt already made
-stay; `/undo` rewinds them if you want them gone. `✎` beside it takes that prompt out of the queue and
+stay: tango tells the model which files that attempt changed (a note only the model sees), and the
+model decides from your added message whether to keep building on them or undo some — usually an
+added message adds to the work, so nothing needs undoing. `/undo` still rewinds by hand. `✎` beside it takes that prompt out of the queue and
 back into the input box — text and image chips — to change and send it; what you were typing goes
 to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
 the prompt from the queue and sends nothing. Click the
