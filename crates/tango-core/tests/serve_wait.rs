@@ -125,13 +125,18 @@ fn fake_model(hits: Arc<AtomicUsize>) -> String {
                         break;
                     }
                 }
-                let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
-                let delta = if first {
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "timeout": 2400}).to_string()}}]})
+                let body_text = String::from_utf8_lossy(&req).into_owned();
+                let (delta, finish) = if body_text.contains("start it") && !body_text.contains("started p") {
+                    // the first request of the "start it" prompt: launch a background process
+                    (json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "background": true}).to_string()}}]}), "tool_calls")
+                } else if body_text.contains("start it") {
+                    (json!({"content": "started"}), "stop")
+                } else if hits.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 2", "timeout": 2400}).to_string()}}]}), "tool_calls")
                 } else {
-                    json!({"content": "done"})
+                    (json!({"content": "done"}), "stop")
                 };
-                let chunk = json!({"choices": [{"delta": delta, "finish_reason": if first { "tool_calls" } else { "stop" }}]});
+                let chunk = json!({"choices": [{"delta": delta, "finish_reason": finish}]});
                 let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
                 let _ = write!(
                     s,
@@ -195,6 +200,37 @@ fn a_tool_is_killed_at_the_turn_s_deadline() {
     let text = serde_json::to_string(&items).unwrap();
     assert!(text.contains("time budget ran out"), "the tool says why it was killed: {text}");
     assert!(text.contains("stops here"), "and the turn ends with the guard's note: {text}");
+    s.shutdown();
+}
+
+/// The loop closed the other way: a background process is started, the turn ends at once,
+/// the process ends on its own — and the *next* prompt is told what became of it, before the
+/// user's message, without the model asking.
+#[test]
+fn a_background_process_result_is_told_at_the_next_prompt() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = home("bgresult", json!({"sleepSeconds": 0, "minutes": 0, "repeats": 0, "turnMinutes": 0}), hits.clone());
+    let mut s = start(&h);
+    let r = s.prompt("start it");
+    assert_eq!(r["ok"], true, "{r}");
+    // the turn returned at once (the 2 s grace is part of the background call), the process
+    // is still going: wait for it to end on its own
+    std::thread::sleep(Duration::from_millis(2500));
+    let r = s.prompt("what became of it?");
+    assert_eq!(r["ok"], true, "{r}");
+    let items = s.cmd(json!({"cmd": "history"}))["data"]["items"].clone();
+    let text = serde_json::to_string(&items).unwrap();
+    let note_at = text.find("[background results]").expect("the result was said");
+    let ask_at = text.find("what became of it?").expect("the user's message");
+    assert!(note_at < ask_at, "said before the question: {text}");
+    assert!(text.contains("sleep 2"), "names the process: {text}");
+    assert!(text.contains("exit 0"), "and how it ended: {text}");
+    // the result was written where a later serve would read it too (under the serve's
+    // TANGO_HOME, keyed by the directory the process ran in)
+    let cwd = h.to_string_lossy().into_owned();
+    let file = tango_core::bgresults::file_under(&h, &cwd);
+    let text = std::fs::read_to_string(&file).unwrap_or_default();
+    assert!(text.contains("sleep 2") && text.contains("\"exit\":0"), "{file:?}: {text}");
     s.shutdown();
 }
 

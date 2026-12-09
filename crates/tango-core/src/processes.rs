@@ -227,6 +227,17 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
                 }
             }
             pr.exit_code = status.and_then(|s| s.code());
+            // written down for the next prompt in this directory (crate::bgresults)
+            crate::bgresults::record(
+                &pr.cwd,
+                &pr.id,
+                pr.pid,
+                &pr.command,
+                pr.exit_code,
+                pr.signal.as_deref(),
+                pr.started_at,
+                &pr.output,
+            );
         }
     });
     Ok(id)

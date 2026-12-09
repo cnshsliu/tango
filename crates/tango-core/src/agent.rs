@@ -169,6 +169,12 @@ pub trait ContextSource: Send {
     fn system_prompt(&self, cwd: &str) -> String;
     fn agents_files(&self, cwd: &str) -> Vec<String>;
     fn redact(&self, content: Value) -> Value;
+    /// Background processes that ended in `cwd` since `since_ms` (the last prompt here), as
+    /// the message the next prompt is told. None: nothing ended. The live one reads
+    /// `crate::bgresults`; the turn's last prompt time is [`ContextSource::mark_prompt`]'s.
+    fn background_results(&self, _cwd: &str, _since_ms: u64) -> Option<String> {
+        None
+    }
 }
 
 /// The real context: build_context + AGENTS.md + known secrets.
@@ -176,6 +182,9 @@ pub struct LiveContext;
 impl ContextSource for LiveContext {
     fn system_prompt(&self, cwd: &str) -> String {
         crate::context::build_context(cwd, None).system_prompt
+    }
+    fn background_results(&self, cwd: &str, since_ms: u64) -> Option<String> {
+        crate::bgresults::announce(cwd, since_ms)
     }
     fn agents_files(&self, cwd: &str) -> Vec<String> {
         crate::context::find_agents_files(cwd)
@@ -261,6 +270,9 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     instructions_key: Option<String>,
     prompted: bool,
     ended: bool,
+    /// When the last prompt was told about background results (ms); results that ended
+    /// after this are news, ones before were already said.
+    bg_told_at: u64,
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
@@ -295,6 +307,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             instructions_key: None,
             prompted: false,
             ended: false,
+            // now: results from before this serve started are not news (process_list has them)
+            bg_told_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
         }
     }
 
@@ -679,6 +696,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 "prompt blocked by hook: {}",
                 v["reason"].as_str().unwrap_or("")
             )));
+        }
+        // background processes that ended since the last prompt here: said now, before the
+        // user's message, so the model reads the result with the request and has nothing to
+        // poll for. Its own user message, like a [hook context] note.
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if let Some(note) = self.ctx.background_results(&cwd, self.bg_told_at) {
+            self.append_wait_note(&note);
+            self.bg_told_at = now_ms;
         }
         let mut content = vec![json!({"type":"text","text":text})];
         content.extend(images);
@@ -1145,6 +1173,26 @@ mod tests {
             c
         }
     }
+    /// A context with background results of its own: what the live one reads from
+    /// `bgresults`, in the order a test hands them over.
+    struct BgCtx(Arc<Mutex<Vec<(u64, Option<String>)>>>);
+    impl ContextSource for BgCtx {
+        fn system_prompt(&self, _c: &str) -> String {
+            String::new()
+        }
+        fn agents_files(&self, _c: &str) -> Vec<String> {
+            vec![]
+        }
+        fn redact(&self, c: Value) -> Value {
+            c
+        }
+        fn background_results(&self, _c: &str, since: u64) -> Option<String> {
+            let mut q = self.0.lock().unwrap();
+            let at = q.iter().position(|(t, _)| *t > since)?;
+            let (t, note) = q.remove(at);
+            note.map(|n| (t, n)).map(|(_, n)| n)
+        }
+    }
     fn store() -> Shared<SessionStore> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
@@ -1314,6 +1362,45 @@ mod tests {
         assert_eq!(count("retry"), 1, "a question the user asked shows its retry");
         a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(count("retry"), 2);
+    }
+
+    /// A background process that ended is told at the next prompt, before the user's message,
+    /// once — so the model never has to poll for it.
+    #[test]
+    fn a_background_result_is_announced_at_the_next_prompt_once() {
+        let pending = Arc::new(Mutex::new(vec![] as Vec<(u64, Option<String>)>));
+        let mut a = Agent::new(
+            store(),
+            ScriptModel(vec![]),
+            EchoTools(false),
+            Bus(None),
+            BgCtx(pending.clone()),
+            json!({"id":"m/x","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.bg_told_at = 100;
+        // one ended at 150 (news, after the last prompt at 100), one at 50 (already said)
+        *pending.lock().unwrap() = vec![(150, Some("[background results] p1 pid 1 · exit 0 · gh run watch 9".into()))];
+        a.prompt("what did CI say?", vec![], None, &mut |_| {}).unwrap();
+        let msgs = a.store.lock().unwrap().messages();
+        let note_at = msgs
+            .iter()
+            .position(|m| text_of(m).starts_with("[background results]"))
+            .expect("the result was said");
+        let ask_at = msgs
+            .iter()
+            .position(|m| text_of(m) == "what did CI say?")
+            .expect("the user's message");
+        assert!(note_at < ask_at, "before the user's message");
+        assert!(a.bg_told_at >= 150, "the prompt remembers what it told");
+        // nothing new: the next prompt is told nothing
+        a.prompt("and now?", vec![], None, &mut |_| {}).unwrap();
+        let msgs = a.store.lock().unwrap().messages();
+        assert_eq!(
+            msgs.iter().filter(|m| text_of(m).starts_with("[background results]")).count(),
+            1,
+            "said once"
+        );
     }
 
     #[test]

@@ -309,6 +309,14 @@ id like `p1` straight away, so the turn goes on. Later it reads the output with 
 stops it with `process_stop` and lists everything with `process_list`. Up to 8 can run at once,
 and all of them are killed when tango exits, so nothing keeps running after you quit.
 
+When a background process ends, what became of it is written down (`~/.tango/bg-results/`,
+keyed by the directory it ran in: the command, how it ended, its last 40 lines) and **the next
+prompt in that directory is told**, as a `[background results]` line before your message — so
+a CI watch started in the background needs no polling and no `process_logs` to be useful:
+push, start the watch, end the turn, and the answer is in the conversation next time. Results
+from before tango was started are not announced (they are not news); the file keeps the last
+200 per directory.
+
 ### Turns that wait
 
 A turn should not sit still. Tango watches every turn for the shapes of waiting and says so

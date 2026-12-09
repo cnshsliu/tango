@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod anthropic;
 pub mod bash_brief;
+pub mod bgresults;
 pub mod bgtask;
 pub mod cli;
 pub mod collab;

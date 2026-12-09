@@ -1465,7 +1465,12 @@ to write UTF-8 without a BOM).
 
 `bash` with `background: true` starts the command detached in its own process group and returns
 at once (after a 2 s grace period that catches commands failing right away) with an id such as
-`p1`, its pid and the first output lines. Use it for dev servers, watchers and other commands
+`p1`, its pid and the first output lines. When the process ends, a line is appended to
+`~/.tango/bg-results/<cwd-key>.jsonl` (id, pid, command, exit or signal, start and end, the
+last 40 lines; the last 200 per directory are kept) and the next prompt in that directory is
+told about it as a `[background results]` user message placed before the prompt's own — the
+result of a CI watch is in the conversation when the next turn starts, with nothing to poll
+(`crates/tango-core/src/bgresults.rs`). Use it for dev servers, watchers and other commands
 that would hit the 120 s foreground timeout. At most 8 run at a time; each keeps the last 200 000
 characters of combined stdout+stderr.
 
