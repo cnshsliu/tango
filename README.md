@@ -192,6 +192,8 @@ tango task list        scheduled tasks (also `tango task` alone)
 tango task add <name> <interval> <prompt...> [--mode auto|readonly]
 tango task rm <name>   delete a task
 tango task run [--loop]  run due tasks once, or keep running as a daemon
+tango bg [results]     what became of background processes in this directory (--cwd <dir>: another;
+                       --all: every directory; --format json: the stored lines) — see "Background processes"
 ```
 
 A session nothing was said in is not kept. It is not listed — not in `/sessions`, `tango --sessions`
@@ -220,6 +222,7 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 | `--max-tool-rounds <n>` | | cap model→tool rounds for this run (1-500); overrides `maxTurns` |
 | `--models` / `--sessions` | | list models with key status / list sessions |
 | `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
+| `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
 | `--help` / `--version` | `-h` / `-V` | usage / version |
 
 ### Restarting every running session
