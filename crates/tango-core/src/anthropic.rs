@@ -5,9 +5,152 @@ use crate::openai::{args_object, parse_args};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+/// Anthropic's own rule, which the stricter upstreams enforce: an assistant turn's `tool_use`
+/// blocks each need a `tool_result` in the user message right after it, and a `tool_result`
+/// must answer a `tool_use` in the message right before it. Roles alternate.
+///
+/// A turn stopped mid-call (an interrupt, a steer, a quit) leaves a `tool_use` with no answer;
+/// a rewind or a compaction can cut the other way and leave a `tool_result` whose call is gone.
+/// Either one fails every later request — `messages.N: tool_use ids were found without
+/// tool_result blocks`, `unexpected tool_use_id found in tool_result blocks` — and, on an
+/// upstream that verifies thinking blocks, the mismatched history shows up as an invalid
+/// signature instead. History already saved that way is repaired here, at the one place a
+/// request is built.
+/// A user message has to open with its `tool_result` blocks.
+fn has_results(m: &Value) -> bool {
+    m["content"]
+        .as_array()
+        .map(|c| c.iter().any(|b| b["type"] == "tool_result"))
+        .unwrap_or(false)
+}
+
+fn ensure_pairs(messages: &mut Vec<Value>) {
+    for _ in 0..4 {
+        let before = messages.clone();
+        pass(messages);
+        if *messages == before {
+            return; // stable: nothing left to repair
+        }
+    }
+}
+
+fn pass(messages: &mut Vec<Value>) {
+    // consecutive same-role messages (a tool_result turn and a typed line, two tool rounds
+    // split by a rewind) are one message to the API, which needs roles to alternate
+    let mut merged: Vec<Value> = Vec::new();
+    for m in messages.drain(..) {
+        let role = m["role"].as_str().unwrap_or("user").to_string();
+        let blocks = m["content"].as_array().cloned().unwrap_or_default();
+        match merged.last_mut() {
+            Some(last) if last["role"] == json!(role) => {
+                let into = last["content"].as_array_mut().unwrap();
+                if has_results(&json!({"content": blocks})) {
+                    // results open the message they join
+                    let mut v = blocks;
+                    v.append(into);
+                    *into = v;
+                } else {
+                    into.extend(blocks);
+                }
+            }
+            _ => merged.push(json!({"role": role, "content": blocks})),
+        }
+    }
+    // a tool_use with no answer gets one, so the model is told that call never ran; a
+    // tool_result whose tool_use a rewind removed has nothing to answer and goes
+    let mut i = 0;
+    while i < merged.len() {
+        let role = merged[i]["role"].as_str().unwrap_or("").to_string();
+        if role == "user" {
+            let prior: Vec<String> = if i == 0 {
+                Vec::new()
+            } else {
+                merged[i - 1]["content"]
+                    .as_array()
+                    .map(|c| {
+                        c.iter()
+                            .filter(|b| b["type"] == "tool_use")
+                            .filter_map(|b| b["id"].as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let kept: Vec<Value> = merged[i]["content"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|b| {
+                    b["type"] != "tool_result"
+                        || b["tool_use_id"].as_str().is_some_and(|id| prior.iter().any(|p| p == id))
+                })
+                .collect();
+            merged[i]["content"] = json!(kept);
+            i += 1;
+            continue;
+        }
+        if role != "assistant" {
+            i += 1;
+            continue;
+        }
+        let ids: Vec<String> = merged[i]["content"]
+            .as_array()
+            .map(|c| {
+                c.iter()
+                    .filter(|b| b["type"] == "tool_use")
+                    .filter_map(|b| b["id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if ids.is_empty() {
+            i += 1;
+            continue;
+        }
+        let answered: Vec<String> = merged
+            .get(i + 1)
+            .and_then(|n| n["content"].as_array())
+            .map(|c| {
+                c.iter()
+                    .filter(|b| b["type"] == "tool_result")
+                    .filter_map(|b| b["tool_use_id"].as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let stubs: Vec<Value> = ids
+            .iter()
+            .filter(|id| !answered.contains(id))
+            .map(|id| {
+                json!({"type": "tool_result", "tool_use_id": id, "is_error": true,
+                       "content": [{"type": "text", "text": "The turn was interrupted before this tool ran."}]})
+            })
+            .collect();
+        if stubs.is_empty() {
+            i += 1;
+            continue;
+        }
+        match merged.get(i + 1) {
+            Some(next) if next["role"] == "user" => {
+                let old = next["content"].as_array().cloned().unwrap_or_default();
+                let (mut first, rest): (Vec<Value>, Vec<Value>) =
+                    old.into_iter().partition(|b| b["type"] == "tool_result");
+                first.extend(stubs); // the answers that came, then the ones that never did
+                first.extend(rest);
+                merged[i + 1]["content"] = json!(first);
+            }
+            _ => merged.insert(i + 1, json!({"role": "user", "content": stubs})),
+        }
+        i += 1;
+    }
+    // a message left with no blocks at all (every block was dropped) is not a message
+    *messages = merged
+        .into_iter()
+        .filter(|m| m["content"].as_array().map(|c| !c.is_empty()).unwrap_or(false))
+        .collect();
+}
+
 /// Drop unsigned thinking on replay; map tango blocks to Anthropic content blocks.
 pub fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
-    messages
+    let mut out: Vec<Value> = messages
         .iter()
         .map(|m| {
             let content: Vec<Value> = m["content"]
@@ -37,7 +180,9 @@ pub fn to_anthropic_messages(messages: &[Value]) -> Vec<Value> {
                 .unwrap_or_default();
             json!({"role": m["role"], "content": content})
         })
-        .collect()
+        .collect();
+    ensure_pairs(&mut out);
+    out
 }
 
 /// input_tokens excludes cached tokens; a later event wins unless it carries no input counts
@@ -282,6 +427,97 @@ mod tests {
         let out = to_anthropic_messages(ms.as_array().unwrap());
         assert_eq!(out[0]["content"].as_array().unwrap().len(), 1);
     }
+    fn blocks(m: &Value) -> Vec<(String, String)> {
+        m["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| {
+                (
+                    b["type"].as_str().unwrap_or("").to_string(),
+                    b["id"].as_str().or(b["tool_use_id"].as_str()).unwrap_or("").to_string(),
+                )
+            })
+            .collect()
+    }
+
+    /// A turn stopped mid-call (interrupt, steer, quit) saves a tool_use with no result. Sent as
+    /// it is, every later request fails: `messages.N: tool_use ids were found without tool_result
+    /// blocks`. The repair answers it with an error result saying the tool never ran.
+    #[test]
+    fn a_tool_use_stopped_before_its_result_gets_one() {
+        let ms = json!([
+            {"role":"user","content":[{"type":"text","text":"list files"}]},
+            {"role":"assistant","content":[{"type":"tool_call","id":"t1","name":"bash","input":{"command":"ls"}}]},
+            {"role":"user","content":[{"type":"text","text":"say ok"}]}
+        ]);
+        let out = to_anthropic_messages(ms.as_array().unwrap());
+        assert_eq!(out.len(), 3, "no message added: the user turn after it takes the result");
+        assert_eq!(blocks(&out[2]), [("tool_result".into(), "t1".into()), ("text".into(), "".into())],
+            "the result opens the user message, before its text");
+        assert_eq!(out[2]["content"][0]["is_error"], json!(true));
+        assert!(out[2]["content"][0]["content"][0]["text"].as_str().unwrap().contains("interrupted"));
+    }
+
+    /// The same, with the stopped turn last: a user message is added to carry the result.
+    #[test]
+    fn a_trailing_tool_use_gets_a_user_message_of_its_own() {
+        let ms = json!([
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_call","id":"a","name":"read","input":{}},
+                                            {"type":"tool_call","id":"b","name":"read","input":{}}]}
+        ]);
+        let out = to_anthropic_messages(ms.as_array().unwrap());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2]["role"], "user");
+        assert_eq!(blocks(&out[2]), [("tool_result".into(), "a".into()), ("tool_result".into(), "b".into())]);
+    }
+
+    /// One round answered and another not: only the unanswered one gets a stub, and the
+    /// existing answer stays ahead of it.
+    #[test]
+    fn only_the_unanswered_tool_use_gets_a_stub() {
+        let ms = json!([
+            {"role":"assistant","content":[{"type":"tool_call","id":"a","name":"read","input":{}},
+                                            {"type":"tool_call","id":"b","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","toolCallId":"a","content":[]}]}
+        ]);
+        let out = to_anthropic_messages(ms.as_array().unwrap());
+        let got = blocks(&out[1]);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("tool_result".into(), "a".into()), "the real answer first");
+        assert_eq!(got[1], ("tool_result".into(), "b".into()));
+    }
+
+    /// The API needs alternating roles: a tool_result turn followed by a typed line is one
+    /// user message, and a message whose blocks were all dropped disappears.
+    #[test]
+    fn roles_alternate_and_an_empty_message_disappears() {
+        let ms = json!([
+            {"role":"user","content":[{"type":"text","text":"one"}]},
+            {"role":"user","content":[{"type":"text","text":"two"}]},
+            {"role":"assistant","content":[{"type":"thinking","text":"unsigned only"}]},
+            {"role":"user","content":[{"type":"text","text":"three"}]}
+        ]);
+        let out = to_anthropic_messages(ms.as_array().unwrap());
+        assert_eq!(out.len(), 1, "the empty assistant went; the user turns it separated merge");
+        assert_eq!(out[0]["role"], "user");
+        assert_eq!(out[0]["content"].as_array().unwrap().len(), 3, "one, two, three — in order");
+    }
+
+    #[test]
+    fn a_healthy_history_is_left_alone() {
+        let ms = json!([
+            {"role":"user","content":[{"type":"text","text":"go"}]},
+            {"role":"assistant","content":[{"type":"tool_call","id":"a","name":"read","input":{}}]},
+            {"role":"user","content":[{"type":"tool_result","toolCallId":"a","content":[]}]},
+            {"role":"assistant","content":[{"type":"text","text":"done"}]}
+        ]);
+        let out = to_anthropic_messages(ms.as_array().unwrap());
+        assert_eq!(out.len(), 4);
+        assert_eq!(blocks(&out[2]), [("tool_result".into(), "a".into())], "no stub added");
+    }
+
     #[test]
     fn fold_tool_args() {
         let body = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"read\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}";

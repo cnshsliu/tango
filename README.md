@@ -389,6 +389,20 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   session's context assembles); `/memory` views/edits it.
 - `hooks` in config.json — see [Hooks](#hooks).
 
+## Turn history the API will accept
+
+An assistant turn that stops mid-call — Ctrl+C, a steer, a quit — saves its `tool_use` blocks
+with no `tool_result`. A rewind or a compaction can cut the other way, leaving a `tool_result`
+whose call is gone. Either one makes every later request fail on the Anthropic route
+(`messages.N: tool_use ids were found without tool_result blocks`, or `unexpected tool_use_id
+found in tool_result blocks`, which on an upstream that verifies thinking blocks can surface as
+`Invalid `signature` in `thinking` block`), and the session looks broken rather than its
+history. The request builder repairs it each time (`ensure_pairs` in `anthropic.rs`): one role
+per message with roles alternating, a result with no call dropped, and a call with no result
+answered by an error result that says the turn was interrupted before the tool ran. A turn still
+open is left alone — its real result is coming. Includes thinking, tools, interrupts against a
+slow upstream, and a quit; tests are in the same file.
+
 ## Hooks
 
 Shell commands at 17 points of a session (the Claude Code / grok-cli event set), configured under
