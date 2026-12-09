@@ -1,6 +1,6 @@
 # Tango 多界面方案：保留 TUI，新增 Tauri 桌面端与 ACP
 
-> 状态：方案，未动代码。日期：2026-12-08。
+> 状态：阶段 0 已完成（2026-12-09，`acb64d3`、`ea9bc8b`）；阶段 A、B 未动代码。日期：2026-12-08。
 > ACP 部分依据当天读取的官方文档（初始化、提示回合两页）；传输层、权限请求与工具调用的字段，
 > 以及各客户端的现状，来自已有了解，动手前需按官方 schema 复核一次。
 
@@ -30,20 +30,24 @@
   协议帧处理、`?choice` / `?todos` / `?suggest` / `?done` 标记解析、工具行摘要都与终端渲染缠在一起。
 - 桌面端若直接另写一份，等于把这些逻辑用另一种语言再写一遍，并且以后每加一个功能要改两处。**这是本方案要避免的头号风险。**
 
-## 3. 阶段 0：抽出共用客户端（其余一切的前提）
+## 3. 阶段 0：抽出共用客户端（其余一切的前提）— 已完成 2026-12-09
 
 范围小、可完全验证，TUI 行为零变化。
 
-| 抽出的东西 | 现在的位置 | 去处 |
+| 抽出的东西 | 原来的位置 | 现在的位置 |
 |---|---|---|
-| 拉起 serve 子进程、请求 id、JSONL 读写线程、`TANGO_BIN` 解析 | `tui/src/child.rs` | `crates/tango-client` |
-| 协议帧的类型与解析（`hello`、`stream`、`tool_result`、`permission_request`、`result`…） | `tui/src/app.rs` 内散落 | `tango-client`：`frame::Frame` 枚举 + `from_json` |
-| 标记解析：`?choice` 面板、`?todos` 折叠、`?suggest`、`?done` | `tui/src/app.rs` | `tango-core`（纯函数，无 UI） |
-| 一条工具调用的展示摘要（命令首行、状态、耗时） | `tui/src/app.rs` | `tango-core`（已有的 `bash_brief` 附近） |
+| 拉起 serve 子进程、请求 id、JSONL 读写线程、`TANGO_BIN` 解析 | `tui/src/child.rs` | `crates/tango-client`（`Child`、`Client`、`Spec`） |
+| 协议帧的类型与解析（`hello`、`stream`、`tool_result`、`permission_request`、`result`…） | `tui/src/app.rs` 内散落 | `tango-client`：`frame::Frame` 枚举 + `Frame::from_json` |
+| 标记解析：`?choice` 面板、`?todos` 折叠、`?suggest`、`?done` | `tui/src/app.rs` | `tango-core`：`markers`（`directive_pos`、`choice_step`、`todos_items`、`option_*`） |
+| 一条工具调用的展示摘要（命令首行、状态、耗时） | `tui/src/app.rs` | `tango-core`：`tool_brief`（`call_summary`、`interrupted`、`fit_call`） |
 
-- 做法：逐块搬，TUI 改为调用，现有 401 项 TUI 测试 + 5 项端到端测试保持通过即为验收。
-- 不抽：所有 ratatui 绘制、按键处理、终端能力探测——它们就该留在 TUI。
-- 工作量：约 1–2 个工作日的 agent 会话；风险低。
+- 做法：逐块搬，TUI 改为调用，现有 TUI 测试 + 端到端测试保持通过即为验收。
+- 已验收：TUI 406 项测试、`tango-core`/`tango-client`/`tango-guard` 测试、`docs-check`、`hook-guard`
+  全绿；TUI 行为零变化。
+- 留下的：ratatui 绘制、按键处理、终端能力探测，以及 `?choice` 面板与 `?todos` 的**状态**
+  （何时开、点哪儿、画成什么）——`markers` 只给语法，`dispatch` 只给帧类型。
+- 边界：`Frame::Result.data` 和 `hello.tools`/`hello.keys` 保持 `serde_json::Value`——前者的形状属于
+  各条命令（不是协议的帧），后者属于别的层（键位、工具清单）。`Unknown` 保留整帧原始 JSON。
 
 ## 4. 阶段 A：Tauri 桌面端
 
