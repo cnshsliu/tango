@@ -212,7 +212,14 @@ const THINK_ICON: &str = "🤖";
 const INPUT_X: u16 = 2;
 /// Width the ?choices dialog grows to on a wide terminal (it wraps the question, the option
 /// labels and its hint inside it, so nothing is cut)
+/// every dialog's width: 90% of the terminal, with a margin of at least 4 columns on a
+/// side — a wide screen has the room, and a dialog that leaves most of it empty reads
+/// as a cramped box in the middle
 const CHOICE_DIALOG_W: u16 = 100;
+fn dialog_width(term_w: u16) -> u16 {
+    let margin = (term_w / 12).clamp(2, 12);
+    (term_w.saturating_sub(margin * 2)).max(CHOICE_DIALOG_W.min(term_w)).min(term_w)
+}
 /// ASCII mode's thinking icon.
 const THINK_ICON_ASCII: &str = "*";
 
@@ -12781,7 +12788,7 @@ impl App {
     /// The choices panel's width: a fixed column at the left edge (never centered), as
     /// wide as the terminal allows; rows wrap at its inner width, nothing is cut.
     fn choice_panel_width(width: u16) -> u16 {
-        CHOICE_DIALOG_W.min(width).max(3)
+        dialog_width(width).max(3)
     }
 
     /// Height of the choices panel as a layout row: 0 when hidden. The question
@@ -13909,7 +13916,7 @@ impl App {
         if self.queue_dialog {
             let n = self.local_queue.len();
             let h = (n.min(10) as u16) + 3 + HINT_ROWS; // rows + rule + footer buttons + borders
-            let w = 72u16.min(area.width);
+            let w = dialog_width(area.width);
             let pop = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
                 y: (area.height.saturating_sub(h)) / 2,
@@ -14019,7 +14026,7 @@ impl App {
         if self.problems_dialog {
             let rows = self.problem_rows();
             let h = (rows.len().min(16) as u16 + 3 + HINT_ROWS).min(area.height);
-            let w = 100u16.min(area.width);
+            let w = dialog_width(area.width);
             let pop = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
                 y: (area.height.saturating_sub(h)) / 2,
@@ -14075,7 +14082,7 @@ impl App {
         if self.todo_dialog {
             let n = self.todos.len();
             let h = (n.min(12) as u16) + 3 + HINT_ROWS; // rows + borders + padding
-            let w = 76u16.min(area.width);
+            let w = dialog_width(area.width);
             let pop = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
                 y: (area.height.saturating_sub(h)) / 2,
@@ -14193,7 +14200,7 @@ impl App {
 
         // the prompt menu: a small centered dialog anchored to a user bubble
         if self.prompt_menu.is_some() {
-            let w = 44u16.min(area.width);
+            let w = dialog_width(area.width);
             let h = 6 + HINT_ROWS;
             let pop = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
@@ -14712,7 +14719,7 @@ impl App {
             let query_rows = usize::from(p.filterable());
             let mut shown = if two_line { 14 / per } else { 14 };
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
-            let w = (area.width.min(72)).max(44).min(area.width);
+            let w = dialog_width(area.width);
             let pop = if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
                 // a dropdown anchored to the label that opens it (the input info row),
                 // growing upward: left edge at the label, bottom edge just above it,
@@ -14912,7 +14919,7 @@ impl App {
 
         // permission modal
         if let Some(p) = &self.permission {
-            let w = (area.width.min(76)).max(40).min(area.width);
+            let w = dialog_width(area.width);
             let wrap_w = (w as usize).saturating_sub(2);
             self.perm_wrap_w = wrap_w;
             // everything wraps to the frame: a long path in the reason reads whole instead
@@ -14986,7 +14993,7 @@ impl App {
 
         // the full-access (auto) acknowledgement dialog
         if let Some(ack) = self.full_access {
-            let w = area.width.min(64).max(40);
+            let w = dialog_width(area.width);
             let h = (12 + HINT_ROWS).min(area.height);
             let popup = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
@@ -15068,8 +15075,8 @@ impl App {
         }
 
         if let Some(viewer) = self.viewer.as_mut() {
-            let w = (area.width * 8 / 10).max(20).min(area.width);
-            let h = (area.height * 8 / 10).max(8).min(area.height);
+            let w = dialog_width(area.width);
+            let h = (area.height.saturating_sub(4)).max(8).min(area.height);
             let pop = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
                 y: (area.height.saturating_sub(h)) / 2,
@@ -21815,6 +21822,31 @@ mod tests {
         app.run_slash("/loop off", &mut serve);
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent2["off"], true);
+    }
+
+    #[test]
+    fn dialogs_take_the_terminal_width_with_a_small_margin() {
+        // a wide screen is used: at least 100 columns where there is room, and never more
+        // than the terminal less a margin; a narrow one gets everything it has
+        assert_eq!(dialog_width(200), 176);
+        assert_eq!(dialog_width(400), 376, "the margin stops growing");
+        assert_eq!(dialog_width(120), 100);
+        assert_eq!(dialog_width(90), 90, "under 100+margin: the whole terminal");
+        assert_eq!(dialog_width(60), 60);
+        assert_eq!(dialog_width(40), 40);
+        // and the picker really is that wide
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/worktree", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(json!({"type": "result", "id": sent["id"], "ok": true,
+            "data": {"worktrees": [{"name": "exp1", "path": "/w/x", "branch": "tango/exp1", "dirty": 2, "createdAt": "t"}]}}), &mut serve);
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(200, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let pop = app.picker_area;
+        assert!(pop.width >= 100, "picker {} columns wide on a 200-column terminal", pop.width);
+        assert_eq!(pop.x, (200 - pop.width) / 2, "centered");
     }
 
     #[test]

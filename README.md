@@ -1089,7 +1089,9 @@ durations, a centered permission modal (y/n/a/g), and an input block. Every dial
 rows, one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does
 what pressing the key does; words that aren't keys (`输入`, `滚轮`) stay plain. A hint wider than the
 frame takes more rows — it breaks between its options, or inside an option too long for one row — so
-nothing is cut off; the permission modal lists its answers one per row (`y 允许` / `n 拒绝` /
+nothing is cut off. Every dialog is wide: the terminal's width less a margin of one-twelfth per side
+(2–12 columns), so a 200-column terminal gets a 176-column dialog, one under ~100 columns gets the whole
+width — never a small box in the middle of an empty screen; the permission modal lists its answers one per row (`y 允许` / `n 拒绝` /
 `a …` / `g …` / `c 复制命令`) and wraps its reason and command preview to the frame, so a long path
 reads whole. The input block has a tinted background (its own
 shade in the light theme) with a left bar colored by risk — plan orange, auto red, readonly gray,
@@ -1156,8 +1158,11 @@ item to Neovim. Closing the viewer restores the original chat position. All over
 rounded complete borders, a themed surface and title background, bottom key hints, and content
 confined to the inner rectangle. A modal dialog (a permission
 prompt, the full-access prompt, a picker, the viewer, `/queue`, `/todo`, `/problems`, the message menu) stands
-on a scrim: the rest of the screen is dimmed behind it — near-black `#0b0c10` under a `#23272f`
-surface in the dark theme, gray `#dfe1e4` under `#fbfbf9` in the light one — so it stands out
+centered and as wide as the terminal less a one-twelfth margin per side (2–12 columns; a terminal
+under ~100 columns gives the whole width) — every dialog goes through `dialog_width`, so none is a
+small box in the middle of an empty screen — on a scrim: the rest of the screen is dimmed behind it —
+near-black `#0b0c10` under a `#23272f` surface in the dark theme, gray `#dfe1e4` under `#fbfbf9` in
+the light one — so it stands out
 whatever the terminal's own background is. The completion list and the `?choice` panel are not
 modals and dim nothing. Focus is viewer → permission → picker → completion → chat; modal
 scrolling never leaks into the chat, pickers support wheel/click, and Esc closes the focused layer.
