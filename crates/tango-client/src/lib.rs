@@ -12,6 +12,8 @@
 //! // rx yields Line::Out(json) / Line::Err(text), then Line::Gone when the child exits
 //! ```
 use serde_json::{Map, Value, json};
+
+pub mod frame;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child as Process, Command, Stdio};

@@ -12,6 +12,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Paragraph, Wrap};
 use serde_json::{Value, json};
+// the serve protocol's frames; `ratatui::Frame` is the drawn one
+use tango_client::frame::Frame as ServeFrame;
 use std::cmp::min;
 use std::fs;
 use std::path::Path;
@@ -8622,9 +8624,9 @@ impl App {
             }
             Event::Key(k) if k.kind == KeyEventKind::Release => {}
             Event::Key(k) => self.key(k, serve),
-            Event::Server(_, v) => {
+            Event::Server(_, f) => {
                 // a (re)attached child: redraw the session's past turns before anything new
-                if v["type"] == "hello" {
+                if f.kind() == "hello" {
                     let id = serve.command("history", vec![]);
                     self.pending.push((id, Pending::History));
                     let id = serve.command("models", vec![]);
@@ -8632,7 +8634,7 @@ impl App {
                     let id = serve.command("sessions", vec![]);
                     self.pending.push((id, Pending::ArgSessions));
                 }
-                self.frame(v, serve)
+                self.dispatch(f, serve)
             }
         }
         false
@@ -10525,64 +10527,71 @@ impl App {
         self.restore_draft(draft);
     }
 
+    /// A frame as raw JSON: tests and a replayed log hand frames over that way; the protocol's
+    /// own model (`tango-client`) reads them, so the real seam and this one cannot drift.
     fn frame(&mut self, v: Value, serve: &mut Serve) {
+        self.dispatch(v.into(), serve);
+    }
+
+    /// A parsed serve frame. The types are `tango-client`'s — the same model the ACP adapter and
+    /// a desktop face read — so a field's name and meaning are settled in one place.
+    fn dispatch(&mut self, frame: ServeFrame, serve: &mut Serve) {
         // not `t`: that is the interface-language function
-        let frame_type = v.get("type").and_then(Value::as_str).unwrap_or("");
-        match frame_type {
-            "hello" => {
-                self.keys = Keymap::from_json(v.get("keys"));
+        match frame {
+            ServeFrame::Hello(h) => {
+                self.keys = Keymap::from_json(Some(&h.keys));
                 if self.vim_override.is_none() {
                     // /vim's process-wide choice wins over the persisted config on respawns
-                    self.set_vim(v["editor"].as_str() == Some("vim"));
+                    self.set_vim(h.editor.as_deref() == Some("vim"));
                 }
-                self.nvim_preference = v["nvimViewer"].as_str().unwrap_or("ask").into();
+                self.nvim_preference = h.nvim_viewer.unwrap_or_else(|| "ask".into());
                 self.theme = Theme::resolve(
-                    v["theme"].as_str(),
+                    h.theme.as_deref(),
                     std::env::var("COLORFGBG").ok().as_deref(),
                     crate::termbg::detected(),
                 );
-                self.mouse = v["mouse"].as_bool().unwrap_or(true);
+                self.mouse = h.mouse.unwrap_or(true);
                 // what this session holds; a prompt sent since counts too, from this serve only
-                self.session_holds_content = v["holdsContent"].as_bool().unwrap_or(true);
+                self.session_holds_content = h.holds_content.unwrap_or(true);
                 self.prompt_sent = false;
                 // the interface language: the setting, unless --language pinned this run
                 if !self.language_pinned
                     && let Some(language) =
-                        v["language"].as_str().and_then(crate::lang::parse_language)
+                        h.language.as_deref().and_then(crate::lang::parse_language)
                 {
                     self.language = language;
                     crate::lang::set(language.resolve());
                 }
-                self.statusline = v["statusline"].as_str().map(|t| t.to_string());
+                self.statusline = h.statusline.map(|t| t.to_string());
                 self.mouse_capture = Some(self.mouse);
-                self.model = v["model"].as_str().unwrap_or("?").into();
-                self.effort = v["effort"].as_str().unwrap_or("off").into();
+                self.model = h.model.unwrap_or_else(|| "?".into());
+                self.effort = h.effort.unwrap_or_else(|| "off".into());
                 self.remember_effort();
-                self.efforts = Self::string_array(&v["efforts"]);
-                self.mode = v["mode"].as_str().unwrap_or("?").into();
-                self.serve_cwd = v["cwd"].as_str().map(Into::into);
+                self.efforts = h.efforts;
+                self.mode = h.mode.unwrap_or_else(|| "?".into());
+                self.serve_cwd = h.cwd.map(Into::into);
                 self.load_notes();
-                self.session = short_session(v["sessionId"].as_str().unwrap_or("?")).to_string();
-                self.session_full = v["sessionId"].as_str().unwrap_or("").to_string();
-                self.serve_branch = v["branch"].as_str().unwrap_or("").to_string();
-                self.session_name = v["sessionName"].as_str().unwrap_or("").to_string();
-                self.session_alias = v["sessionAlias"].as_str().unwrap_or("").to_string();
+                self.session = short_session(h.session_id.as_deref().unwrap_or("?")).to_string();
+                self.session_full = h.session_id.clone().unwrap_or_default();
+                self.serve_branch = h.branch.unwrap_or_default();
+                self.session_name = h.session_name.unwrap_or_default();
+                self.session_alias = h.session_alias.unwrap_or_default();
                 // the session's goal as serve has it (a resumed session keeps its badge)
-                self.goal_text = v["goal"].as_str().filter(|g| !g.is_empty()).map(String::from);
-                self.user_bubble = v["bubble"].as_bool().unwrap_or(true);
-                self.bubble_fill = v["bubbleFill"].as_bool().unwrap_or(false);
-                self.animations = v["animations"].as_bool().unwrap_or(true);
-                self.ascii = v["ascii"].as_bool().unwrap_or(false);
+                self.goal_text = h.goal;
+                self.user_bubble = h.bubble.unwrap_or(true);
+                self.bubble_fill = h.bubble_fill.unwrap_or(false);
+                self.animations = h.animations.unwrap_or(true);
+                self.ascii = h.ascii.unwrap_or(false);
                 crate::clipboard::set_mode(
-                    v["clipboard"]
-                        .as_str()
+                    h.clipboard
+                        .as_deref()
                         .and_then(crate::clipboard::Mode::parse)
                         .unwrap_or(crate::clipboard::Mode::Auto),
                 );
-                self.cost = v["totalCostUsd"].as_f64().unwrap_or(0.0);
-                self.context_tokens = v["contextTokens"].as_u64().unwrap_or(0);
-                self.context_window = v["contextWindow"].as_u64().unwrap_or(0);
-                let n = v["tools"].as_array().map_or(0, |a| a.len());
+                self.cost = h.total_cost_usd.unwrap_or(0.0);
+                self.context_tokens = h.context_tokens.unwrap_or(0);
+                self.context_window = h.context_window.unwrap_or(0);
+                let n = h.tools.as_array().map_or(0, |a| a.len());
                 self.push(
                     tr!("tango serve · 会话 {} · {n} 个工具 · /help · esc/ctrl+c 中断 · /exit 退出" | "tango serve · session {} · {n} tools · /help · esc/ctrl+c interrupt · /exit quits", self.session),
                     Tone::Muted,
@@ -10596,11 +10605,11 @@ impl App {
                 // "snapshotAsk": false in config.json turns the question off
                 if !self.snapshot_asked {
                     self.snapshot_asked = true;
-                    let stale = &v["staleSnapshots"];
+                    let stale = &h.stale_snapshots;
                     let sessions = stale["sessions"].as_u64().unwrap_or(0);
                     // `tango -r` opens the session picker next: that one wins; /snapshot remains
                     if sessions > 0
-                        && v["snapshotAsk"].as_bool().unwrap_or(true)
+                        && h.snapshot_ask.unwrap_or(true)
                         && !self.start_picker
                         && self.picker.is_none()
                     {
@@ -10620,10 +10629,10 @@ impl App {
                 // the idle rule's commit/push labels start from the real state
                 self.refresh_git_state(serve);
             }
-            "stream" => {
-                let ev = &v["event"];
-                let d = ev["delta"].as_str().unwrap_or("");
-                match ev["type"].as_str() {
+            ServeFrame::Stream(s) => {
+                let ev = s.event;
+                let d = ev.delta.as_deref().unwrap_or("");
+                match ev.kind.as_deref() {
                     Some("text") => {
                         self.stream.push_str(d);
                         self.turn_chars += d.chars().count() as u64;
@@ -10635,10 +10644,10 @@ impl App {
                         self.output_arrived("thinking");
                     }
                     Some("tool_call_start") => {
-                        let id = ev["id"].as_str().unwrap_or_default().to_string();
+                        let id = ev.id.unwrap_or_default();
                         self.running_tools.insert(id.clone());
                         self.push(
-                            format!("⚙ {} …", ev["name"].as_str().unwrap_or("?")),
+                            format!("⚙ {} …", ev.name.as_deref().unwrap_or("?")),
                             Tone::Muted,
                         );
                         if let Some(line) = self.lines.last_mut() {
@@ -10650,8 +10659,8 @@ impl App {
                     // and they are what the running line shows, so a long-running command can
                     // be read (and double-clicked open) before it finishes
                     Some("tool_call_delta") => {
-                        let id = ev["id"].as_str().unwrap_or_default().to_string();
-                        let piece = ev["delta"].as_str().unwrap_or_default();
+                        let id = ev.id.unwrap_or_default();
+                        let piece = ev.delta.as_deref().unwrap_or_default();
                         if !id.is_empty() && !piece.is_empty() {
                             let args = self.tool_args.entry(id.clone()).or_default();
                             args.push_str(piece);
@@ -10679,48 +10688,39 @@ impl App {
                     _ => {}
                 }
             }
-            "message" => self.commit_stream(),
+            ServeFrame::Message => self.commit_stream(),
             // a running `task` sub-agent took a step: its live line shows the latest one
             // (`⚙ task explore · 第3步 grep 英智`); the result line replaces it when it ends
-            "task_progress" => {
+            ServeFrame::TaskProgress(tp) => {
                 self.last_output = Some(std::time::Instant::now());
-                let id = v["callId"].as_str().unwrap_or_default();
-                let detail: String = v["detail"].as_str().unwrap_or("").chars().take(80).collect();
+                let id = tp.call_id.unwrap_or_default();
+                let detail: String = tp.detail.unwrap_or_default().chars().take(80).collect();
                 let text = tr!(
                     "⚙ task {} · 第{}步 {} {}" | "⚙ task {} · step {} {} {}",
-                    v["agent"].as_str().unwrap_or("?"),
-                    v["step"].as_u64().unwrap_or(0),
-                    v["tool"].as_str().unwrap_or("?"),
+                    tp.agent.as_deref().unwrap_or("?"),
+                    tp.step.unwrap_or(0),
+                    tp.tool.as_deref().unwrap_or("?"),
                     detail
                 );
                 if let Some(line) = self
                     .lines
                     .iter_mut()
                     .rev()
-                    .find(|l| !id.is_empty() && l.tool_id.as_deref() == Some(id))
+                    .find(|l| !id.is_empty() && l.tool_id.as_deref() == Some(id.as_str()))
                 {
                     line.text = text.trim_end().to_string();
                 }
             }
             // chat-line notices from serve (warnings, goal/subtask status) — never part of a stream
             // serve found trust-gated keys in an undecided project: ask once
-            "trust_request" => {
-                let strs = |k: &str| -> Vec<String> {
-                    v[k].as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                let root = v["root"].as_str().unwrap_or("?").to_string();
+            ServeFrame::TrustRequest(tr) => {
+                let root = tr.root.unwrap_or_else(|| "?".into());
                 // trust matters more than the launch-time snapshot question: that one steps aside
                 if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::SnapshotPrune) {
                     self.picker = None;
                 }
                 if self.picker.is_none() {
-                    self.ask_trust(&root, &strs("keys"), &strs("files"));
+                    self.ask_trust(&root, &tr.keys, &tr.files);
                 } else {
                     self.push(
                         tr!("项目 {root} 的配置待信任 · /trust 处理" | "The config of {root} is waiting to be trusted · /trust"),
@@ -10728,7 +10728,7 @@ impl App {
                     );
                 }
             }
-            "steered" => {
+            ServeFrame::Steered(st) => {
                 // the running prompt was stopped and starts over with the steered words: its
                 // bubble shows the combined prompt, and what the stopped attempt printed goes
                 self.thinking.clear();
@@ -10737,7 +10737,7 @@ impl App {
                 self.tool_args.clear();
                 if let Some(u) = self.lines.iter().rposition(|l| l.prompt_state == Some(PromptState::Running)) {
                     self.lines.truncate(u + 1);
-                    let text = v["display"].as_str().or(v["text"].as_str()).unwrap_or("").to_string();
+                    let text = st.display.or(st.text).unwrap_or_default();
                     let state = self.lines[u].prompt_state;
                     self.lines.pop();
                     self.push_user(&text);
@@ -10749,16 +10749,15 @@ impl App {
                 self.turn_chars = 0;
                 self.turn_begun();
             }
-            "predict" => {
+            ServeFrame::Predict(p) => {
                 // the choices panel carries them, whatever their number (see `show_predictions`)
                 if self.permission.is_some() || self.picker.is_some() || self.viewer.is_some() {
                     return;
                 }
-                let options: Vec<String> = v["options"].as_array().map(|a| a.iter().filter_map(|o| o.as_str().map(|o| o.replace('\n', " ").to_string())).filter(|o| !o.is_empty()).collect()).unwrap_or_default();
-                self.show_predictions(options);
+                self.show_predictions(p.options);
             }
-            "notice" => {
-                if let Some(text) = v["text"].as_str() {
+            ServeFrame::Notice(n) => {
+                if let Some(text) = n.text {
                     let from = self.lines.len();
                     let tone = if text.starts_with("⑂ subagent ") { Tone::Subagent } else { Tone::Muted };
                     self.push(text, tone);
@@ -10768,22 +10767,22 @@ impl App {
                     self.jump_to_bottom();
                 }
             }
-            "tool_result" => {
+            ServeFrame::ToolResult(tr) => {
                 self.last_output = Some(std::time::Instant::now());
-                let id = v["call"]["id"].as_str().unwrap_or_default().to_string();
+                let id = tr.call.id.unwrap_or_default();
                 if !id.is_empty() {
                     self.tool_args.remove(&id);
                     self.running_tools.remove(&id);
                 }
-                let name = v["call"]["name"].as_str().unwrap_or("?");
-                let (summary, call) = Self::call_brief(&v["call"]["input"]);
-                let ms = v["ms"].as_u64().unwrap_or(0);
-                let ok = !v["isError"].as_bool().unwrap_or(false);
-                let interrupted = !ok && Self::interrupted_output(v["output"].as_str());
+                let name = tr.call.name.as_deref().unwrap_or("?");
+                let (summary, call) = Self::call_brief(&tr.call.input);
+                let ms = tr.ms.unwrap_or(0);
+                let ok = !tr.is_error;
+                let interrupted = !ok && Self::interrupted_output(tr.output.as_deref());
                 // a failed call is one warning-colored line like an interrupted one: the
                 // output stays behind double-click / ctrl+o instead of a red block
                 let style = if ok { Tone::Muted } else { Tone::Warning };
-                let full = v["output"].as_str().map(|s| {
+                let full = tr.output.as_deref().map(|s| {
                     let mut out = String::new();
                     for line in s.lines().take(200) {
                         out.push_str(line);
@@ -10824,50 +10823,48 @@ impl App {
                     }
                 }
             }
-            "permission_request" => {
-                let name = v["call"]["name"].as_str().unwrap_or("?").to_string();
-                let detail = Self::call_summary(&v["call"]["input"]);
-                let reason = v["reason"].as_str().unwrap_or("").to_string();
+            ServeFrame::PermissionRequest(pr) => {
+                let name = pr.call.name.unwrap_or_else(|| "?".into());
+                let detail = Self::call_summary(&pr.call.input);
+                let reason = pr.reason.unwrap_or_default();
                 self.push(format!("? {name}: {reason}"), Tone::Warning);
                 self.permission = Some(Permission {
-                    request: v["request"].as_u64().unwrap_or(0),
+                    request: pr.request.unwrap_or(0),
                     name,
                     detail,
                     reason,
-                    brief: v["brief"].as_str().unwrap_or("").to_string(),
-                    rules: Self::string_array(&v["rules"]),
+                    brief: pr.brief.unwrap_or_default(),
+                    rules: pr.rules,
                 });
                 self.perm_scroll = 0;
                 self.ime_for_dialog(); // y/n/a need a roman keyboard through a CJK IME
             }
-            "turn_end" => {
+            ServeFrame::TurnEnd(te) => {
                 self.running_tools.clear();
                 self.tool_args.clear();
                 self.turn_finished();
-                if let Some(c) = v["totalCostUsd"].as_f64() {
+                if let Some(c) = te.total_cost_usd {
                     self.cost = c;
                 }
-                self.context_tokens = v["contextTokens"]
-                    .as_u64()
-                    .or_else(|| v["usage"]["input"].as_u64())
+                self.context_tokens = te
+                    .context_tokens
+                    .or(te.usage_input)
                     .unwrap_or(self.context_tokens);
-                self.context_window = v["contextWindow"].as_u64().unwrap_or(self.context_window);
+                self.context_window = te.context_window.unwrap_or(self.context_window);
             }
-            "btw_stream" => {
+            ServeFrame::BtwStream(bs) => {
                 let btw_title = self.btw_title.clone();
-                if self.btw_id == v["id"].as_u64()
-                    && v["event"]["type"].as_str() == Some("text")
+                if self.btw_id == bs.id
+                    && bs.event.kind.as_deref() == Some("text")
                     && let Some(viewer) = self.viewer.as_mut()
                     && btw_title.as_deref() == Some(viewer.title.as_str())
                 {
-                    viewer
-                        .text
-                        .push_str(v["event"]["delta"].as_str().unwrap_or(""));
+                    viewer.text.push_str(bs.event.delta.as_deref().unwrap_or(""));
                 }
             }
-            "result" => {
-                let id = v["id"].as_u64().unwrap_or(0);
-                let ok = v["ok"].as_bool().unwrap_or(false);
+            ServeFrame::Result(r) => {
+                let id = r.id.unwrap_or(0);
+                let ok = r.ok;
                 if id == self.prompt_id {
                     self.busy = false;
                     self.turn_finished();
@@ -10908,8 +10905,8 @@ impl App {
                     self.refresh_popup();
                     // a content-policy refusal: serve dropped the prompt from the context and
                     // sent it back — preload it for rephrasing (never over typed text)
-                    if v["data"]["blocked"].as_bool() == Some(true) {
-                        let text = v["data"]["text"].as_str().unwrap_or("").to_string();
+                    if r.data["blocked"].as_bool() == Some(true) {
+                        let text = r.data["text"].as_str().unwrap_or("").to_string();
                         if !text.is_empty() && self.input.is_empty() {
                             self.input = text.chars().collect();
                             self.cursor = self.input.len();
@@ -10921,14 +10918,14 @@ impl App {
                     }
                     if !ok {
                         // the same failure usually arrived a moment ago as an `error` frame
-                        let msg = format!("error: {}", v["error"].as_str().unwrap_or("?"));
+                        let msg = format!("error: {}", r.error.as_deref().unwrap_or("?"));
                         if self.lines.last().map(|l| l.text.as_str()) != Some(msg.as_str()) {
                             // the refusal's own explanation already says what happened
-                            let blocked = v["data"]["blocked"].as_bool() == Some(true);
+                            let blocked = r.data["blocked"].as_bool() == Some(true);
                             if !blocked {
                                 self.push(msg, Tone::Error);
                             } else {
-                                self.push(v["error"].as_str().unwrap_or("?").to_string(), Tone::Error);
+                                self.push(r.error.as_deref().unwrap_or("?").to_string(), Tone::Error);
                             }
                         }
                     }
@@ -10936,7 +10933,7 @@ impl App {
                 }
                 if let Some(pos) = self.pending.iter().position(|(pid, _)| *pid == id) {
                     let kind = self.pending.remove(pos).1;
-                    let d = &v["data"];
+                    let d = &r.data;
                     if ok {
                         self.context_tokens =
                             d["contextTokens"].as_u64().unwrap_or(self.context_tokens);
@@ -11712,7 +11709,7 @@ impl App {
                         }
                         (Pending::Login, ok) => {
                             if !ok {
-                                self.push(format!("登录：{}", v["error"].as_str().unwrap_or("failed")), Tone::Warning);
+                                self.push(format!("登录：{}", r.error.as_deref().unwrap_or("failed")), Tone::Warning);
                             } else if d["loggedIn"] == Value::Bool(false) {
                                 self.push(t("已退出登录", "Logged out"), Tone::Success);
                             } else {
@@ -12097,9 +12094,9 @@ impl App {
                         }
                         (Pending::GitState, _) => {
                             // {inside, dirty, ahead, branch, sig}: what the idle rule's labels show
-                            self.git_dirty = v["data"]["dirty"].as_bool() == Some(true);
-                            self.git_ahead = v["data"]["ahead"].as_u64().is_some_and(|n| n > 0);
-                            self.git_sig = v["data"]["sig"].as_str().map(str::to_string);
+                            self.git_dirty = r.data["dirty"].as_bool() == Some(true);
+                            self.git_ahead = r.data["ahead"].as_u64().is_some_and(|n| n > 0);
+                            self.git_sig = r.data["sig"].as_str().map(str::to_string);
                             // the refresh that ends a commit-family turn: a tree identical to
                             // the turn's start means nothing of this work was committed — retire
                             // the commit label until the tree changes (the dirt left over is
@@ -12117,7 +12114,7 @@ impl App {
                                 let message = d["message"].as_str().unwrap_or("");
                                 self.push(tr!("✓ 已提交 {short}：{message}" | "✓ committed {short}: {message}"), Tone::Success);
                             } else {
-                                self.push(format!("commit: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                                self.push(format!("commit: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
                             }
                             self.refresh_git_state(serve);
                         }
@@ -12125,7 +12122,7 @@ impl App {
                             if ok {
                                 self.push(t("✓ 已推送到远端", "✓ pushed to the remote"), Tone::Success);
                             } else {
-                                self.push(format!("push: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                                self.push(format!("push: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
                             }
                             self.refresh_git_state(serve);
                         }
@@ -12146,7 +12143,7 @@ impl App {
                                 };
                                 self.push_tool(summary, tone, Some(output));
                             } else {
-                                self.push(format!("shell: {}", v["error"].as_str().unwrap_or("?")), Tone::Error);
+                                self.push(format!("shell: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
                             }
                         }
                         (Pending::Pwd, true) => {
@@ -12608,7 +12605,7 @@ impl App {
                         | (Pending::HandoffCancel, false)
                         | (Pending::Autorun, false) => {
                             self.push(
-                                format!("{}", v["error"].as_str().unwrap_or("?")),
+                                format!("{}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
                             );
                         }
@@ -12617,7 +12614,7 @@ impl App {
                             self.btw_title = None;
                             self.busy = false;
                             self.push(
-                                tr!("摘要出错：{}" | "recap error: {}", v["error"].as_str().unwrap_or("?")),
+                                tr!("摘要出错：{}" | "recap error: {}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
                             );
                         }
@@ -12634,20 +12631,20 @@ impl App {
                                 self.viewer = None; // close the empty side-question dialog
                             }
                             self.push(
-                                tr!("临时提问出错：{}" | "btw error: {}", v["error"].as_str().unwrap_or("?")),
+                                tr!("临时提问出错：{}" | "btw error: {}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
                             );
                         }
                         (Pending::ResumeResolve, false) => self.push(
                             tr!(
                                 "resume: {} · 当前会话不变" | "resume: {} · the current session stays",
-                                v["error"].as_str().unwrap_or("?")
+                                r.error.as_deref().unwrap_or("?")
                             ),
                             Tone::Error,
                         ),
                         (pending, false) => {
                             self.push(
-                                format!("error: {}", v["error"].as_str().unwrap_or("?")),
+                                format!("error: {}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
                             );
                             // Shift+Tab moved the badge before serve answered: put it back
@@ -12660,35 +12657,36 @@ impl App {
                 }
             }
             // a model request failed before any output; serve retries it with backoff
-            "retry" => {
+            ServeFrame::Retry(rt) => {
                 self.last_retry = Some((
                     std::time::Instant::now(),
-                    v["attempt"].as_u64().unwrap_or(0),
-                    v["max"].as_u64().unwrap_or(0),
+                    rt.attempt.unwrap_or(0),
+                    rt.max.unwrap_or(0),
                 ));
-                let text = v["text"].as_str().map(String::from).unwrap_or_else(|| {
+                let text = rt.text.unwrap_or_else(|| {
                     format!(
                         "⟳ retry {}/{}: {}",
-                        v["attempt"].as_u64().unwrap_or(0),
-                        v["max"].as_u64().unwrap_or(0),
-                        v["reason"].as_str().unwrap_or("?")
+                        rt.attempt.unwrap_or(0),
+                        rt.max.unwrap_or(0),
+                        rt.reason.as_deref().unwrap_or("?")
                     )
                 });
                 self.push(text, Tone::Muted);
             }
-            "error" => {
-                let msg = v["message"].as_str().unwrap_or("?").to_string();
-                if v["fatal"].as_bool() == Some(true) && msg != "?" {
+            ServeFrame::Error(e) => {
+                let msg = e.message.unwrap_or_else(|| "?".into());
+                if e.fatal == Some(true) && msg != "?" {
                     self.fatal_exit = Some(msg.clone());
                 }
                 self.push(format!("error: {msg}"), Tone::Error);
             }
             // a language server's view of a file tango edited (lsp-diagnostics.ts): the
             // newest list replaces the file's old one; an empty list drops the file
-            "diagnostics" => {
-                let file = v["file"].as_str().unwrap_or("").trim();
+            ServeFrame::Diagnostics(dg) => {
+                let file = dg.file.as_deref().unwrap_or("").trim();
                 if !file.is_empty() {
-                    let mut items: Vec<Problem> = v["problems"]
+                    let mut items: Vec<Problem> = dg
+                        .problems
                         .as_array()
                         .map(|a| a.iter().filter_map(Problem::from_json).collect())
                         .unwrap_or_default();
@@ -12706,25 +12704,17 @@ impl App {
                         .min(self.problem_count().saturating_sub(1));
                 }
             }
-            "cwd_missing" => {
-                let cwd = v["cwd"].as_str().unwrap_or("");
+            ServeFrame::CwdMissing(cm) => {
+                let cwd = cm.cwd.as_deref().unwrap_or("");
                 let msg = tr!(
                     "error: 工作目录不存在：{cwd}。请选择用过的目录，或输入 /路径（也可 /cd <目录>）。" | "error: the working directory does not exist: {cwd}. Pick one you used before, or type /path (/cd <dir> works too)."
                 );
                 if self.lines.last().map(|l| l.text.as_str()) != Some(msg.as_str()) {
                     self.push(msg, Tone::Error);
                 }
-                let dirs = v["dirs"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|x| x.as_str().map(str::to_string))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                self.open_cwd_picker(&dirs);
+                self.open_cwd_picker(&cm.dirs);
             }
-            _ => {}
+            ServeFrame::Unknown { .. } => {}
         }
     }
 
@@ -17547,7 +17537,7 @@ mod tests {
         let mut serve = Serve::mock();
         let message = "unknown model \"zhipu-plan/glm-5.4\". Run `tango --models` to list what is available.";
         app.handle(
-            Event::Server(0, json!({"type": "error", "fatal": true, "message": message})),
+            Event::Server(0, json!({"type": "error", "fatal": true, "message": message}).into()),
             &mut serve,
         );
         assert!(app.handle(Event::Gone(0), &mut serve));
@@ -18959,7 +18949,7 @@ mod tests {
         app.handle(
             Event::Server(
                 0,
-                serde_json::json!({"type":"tool_result","call":{"id":"t9","name":"bash","input":{"command":long}},"ms":7,"isError":true,"output":"/a\n[interrupted]"}),
+                serde_json::json!({"type":"tool_result","call":{"id":"t9","name":"bash","input":{"command":long}},"ms":7,"isError":true,"output":"/a\n[interrupted]"}).into(),
             ),
             &mut serve,
         );
@@ -18984,7 +18974,7 @@ mod tests {
         app.handle(
             Event::Server(
                 0,
-                serde_json::json!({"type":"tool_result","call":{"id":"t8","name":"bash","input":{"command":long_one}},"ms":3,"isError":false,"output":"y"}),
+                serde_json::json!({"type":"tool_result","call":{"id":"t8","name":"bash","input":{"command":long_one}},"ms":3,"isError":false,"output":"y"}).into(),
             ),
             &mut serve,
         );
@@ -19010,7 +19000,7 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
-        let ev = |v: Value| Event::Server(0, v);
+        let ev = |v: Value| Event::Server(0, v.into());
         app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}})), &mut serve);
         assert_eq!(app.lines.last().unwrap().text, "⚙ bash …", "nothing to show yet");
         // the arguments stream in pieces: a partial JSON is kept whole for the viewer only
@@ -19044,7 +19034,7 @@ mod tests {
         app.handle(
             Event::Server(
                 0,
-                serde_json::json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}}),
+                serde_json::json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}}).into(),
             ),
             &mut serve,
         );
@@ -19065,7 +19055,7 @@ mod tests {
         app.handle(
             Event::Server(
                 0,
-                serde_json::json!({"type":"tool_result","call":{"id":"t1","name":"bash","input":{"command":"ls"}},"ms":5,"isError":false,"output":"x"}),
+                serde_json::json!({"type":"tool_result","call":{"id":"t1","name":"bash","input":{"command":"ls"}},"ms":5,"isError":false,"output":"x"}).into(),
             ),
             &mut serve,
         );
@@ -27492,7 +27482,7 @@ mod tests {
         app.handle(
             Event::Server(
                 0,
-                json!({"type":"tool_result","call":{"id":id,"name":name,"input":input},"ms":5,"isError":!ok,"output":"out"}),
+                json!({"type":"tool_result","call":{"id":id,"name":name,"input":input},"ms":5,"isError":!ok,"output":"out"}).into(),
             ),
             serve,
         );
@@ -27502,7 +27492,7 @@ mod tests {
     fn turn_ends(app: &mut App, serve: &mut Serve, secs: u64) {
         app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(secs));
         app.busy = true;
-        app.handle(Event::Server(0, json!({"type":"turn_end"})), serve);
+        app.handle(Event::Server(0, json!({"type":"turn_end"}).into()), serve);
         app.busy = false;
         app.turn_started = None;
     }
@@ -27519,10 +27509,10 @@ mod tests {
             app.user_bubble = false;
             app.push_user("look up the dashboard");
             app.handle(
-                Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":"Opening it now."}})),
+                Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":"Opening it now."}}).into()),
                 &mut serve,
             );
-            app.handle(Event::Server(0, json!({"type":"message"})), &mut serve);
+            app.handle(Event::Server(0, json!({"type":"message"}).into()), &mut serve);
             tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
             tool_done(&mut app, &mut serve, "b", "web_search", json!({"query":"dash"}), true);
             tool_done(&mut app, &mut serve, "c", "bash", json!({"command":"ls"}), true);
@@ -27606,14 +27596,14 @@ mod tests {
             app.busy = true;
             app.turn_started = Some(std::time::Instant::now());
             app.handle(
-                Event::Server(0, json!({"type":"stream","event":{"type":"tool_call_start","id":"b","name":"bash"}})),
+                Event::Server(0, json!({"type":"stream","event":{"type":"tool_call_start","id":"b","name":"bash"}}).into()),
                 &mut serve,
             );
             let shown = texts(&app);
             assert!(shown.iter().any(|t| t.starts_with("⚙ read_file")) && shown.iter().any(|t| t.starts_with("⚙ bash …")), "{shown:?}");
             // thinking that arrives while the call runs stays a row too
-            app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"thinking","delta":"while it runs"}})), &mut serve);
-            app.handle(Event::Server(0, json!({"type":"message"})), &mut serve);
+            app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"thinking","delta":"while it runs"}}).into()), &mut serve);
+            app.handle(Event::Server(0, json!({"type":"message"}).into()), &mut serve);
             let shown = texts(&app);
             assert!(shown.iter().any(|t| t.contains("while it runs")), "{shown:?}");
             // the result lands: two finished calls fold, the thinking after the last one stays

@@ -9,7 +9,7 @@ use std::thread;
 /// Server/Gone carry the child epoch so frames from a killed serve (after a session
 /// switch) can be filtered out before they reach the app.
 pub enum Event {
-    Server(u64, Value),
+    Server(u64, tango_client::frame::Frame),
     Stderr(String),
     Key(crossterm::event::KeyEvent),
     Mouse(crossterm::event::MouseEvent),
@@ -62,7 +62,7 @@ impl Serve {
             while let Ok(line) = rx.recv() {
                 let event = match line {
                     tango_client::Line::Out(l) => match serde_json::from_str::<Value>(&l) {
-                        Ok(v) => Some(Event::Server(epoch, v)),
+                        Ok(v) => Some(Event::Server(epoch, v.into())),
                         Err(_) => None,
                     },
                     tango_client::Line::Err(l) => Some(Event::Stderr(l)),
@@ -156,6 +156,7 @@ impl Serve {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tango_client::frame::Frame;
 
     /// The real path, with a stand-in binary: frames come back as Server events, stderr as
     /// Stderr, and what the TUI writes reaches the child's stdin.
@@ -170,7 +171,7 @@ mod tests {
         let script = d.join("fake-tango");
         std::fs::write(
             &script,
-            "#!/bin/sh\nprintf '{\"type\":\"hello\",\"argv\":\"%s\"}\\n' \"$*\"\necho a log >&2\nread line\necho \"$line\"\n",
+            "#!/bin/sh\nprintf '{\"type\":\"hello\",\"sessionId\":\"%s\"}\\n' \"$*\"\necho a log >&2\nread line\necho \"$line\"\n",
         )
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -189,19 +190,17 @@ mod tests {
                 _ => panic!("unexpected event"),
             }
         }
-        let (epoch, v) = hello.unwrap();
+        let (epoch, f) = hello.unwrap();
         assert_eq!(epoch, 3);
-        assert_eq!(v["type"], "hello", "{v}");
-        assert_eq!(v["argv"], "serve", "the subcommand is the client's to add");
+        let Frame::Hello(h) = f else { panic!("{f:?}") };
+        assert_eq!(h.session_id.as_deref(), Some("serve"), "the subcommand is the client's to add");
         assert_eq!(log.as_deref(), Some("a log"));
         // commands are numbered from the epoch, and the child reads them
         let id = serve.command("status", vec![]);
         assert_eq!(id, 3_000_001);
         let echo = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        match &echo {
-            Event::Server(_, v) => assert_eq!(v["cmd"], "status", "{v}"),
-            other => panic!("unexpected event"),
-        }
+        let Event::Server(_, Frame::Unknown { raw, .. }) = &echo else { panic!("unexpected event") };
+        assert_eq!(raw["cmd"], "status", "{raw}");
         drop(serve);
         unsafe {
             match saved {
