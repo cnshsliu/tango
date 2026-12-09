@@ -317,6 +317,9 @@ fn clip_to_width(s: &str, width: usize) -> String {
     out
 }
 
+/// the permission modal's command preview: rows shown before it scrolls
+const PERM_PREVIEW_ROWS: usize = 8;
+
 /// how long a first Ctrl+C on an empty input waits for the second one
 const EXIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 /// shown on the input rule while the second Ctrl+C would exit
@@ -8214,7 +8217,7 @@ impl App {
                             if let Some(p) = self.permission.as_ref() {
                                 let total =
                                     wrap_chat_rows(&[p.detail.clone()], self.perm_wrap_w).len();
-                                let max_scroll = total.saturating_sub(8);
+                                let max_scroll = total.saturating_sub(PERM_PREVIEW_ROWS);
                                 self.perm_scroll =
                                     self.perm_scroll.saturating_sub(1).min(max_scroll);
                             }
@@ -8223,7 +8226,7 @@ impl App {
                             if let Some(p) = self.permission.as_ref() {
                                 let total =
                                     wrap_chat_rows(&[p.detail.clone()], self.perm_wrap_w).len();
-                                let max_scroll = total.saturating_sub(8);
+                                let max_scroll = total.saturating_sub(PERM_PREVIEW_ROWS);
                                 self.perm_scroll = (self.perm_scroll + 1).min(max_scroll);
                             }
                         }
@@ -9193,14 +9196,14 @@ impl App {
                 KeyCode::Up => {
                     if let Some(p) = self.permission.as_ref() {
                         let total = wrap_chat_rows(&[p.detail.clone()], self.perm_wrap_w).len();
-                        let max_scroll = total.saturating_sub(8);
+                        let max_scroll = total.saturating_sub(PERM_PREVIEW_ROWS);
                         self.perm_scroll = self.perm_scroll.saturating_sub(1).min(max_scroll);
                     }
                 }
                 KeyCode::Down => {
                     if let Some(p) = self.permission.as_ref() {
                         let total = wrap_chat_rows(&[p.detail.clone()], self.perm_wrap_w).len();
-                        let max_scroll = total.saturating_sub(8);
+                        let max_scroll = total.saturating_sub(PERM_PREVIEW_ROWS);
                         self.perm_scroll = (self.perm_scroll + 1).min(max_scroll);
                     }
                 }
@@ -14874,12 +14877,47 @@ impl App {
         // permission modal
         if let Some(p) = &self.permission {
             let w = (area.width.min(76)).max(40).min(area.width);
-            // the full command wraps; the window shows at most 8 rows and scrolls
             let wrap_w = (w as usize).saturating_sub(2);
             self.perm_wrap_w = wrap_w;
+            // everything wraps to the frame: a long path in the reason reads whole instead
+            // of being cut at the border, and the command preview shows a window that scrolls
+            let brief_rows = if p.brief.is_empty() {
+                Vec::new()
+            } else {
+                wrap_chat_rows(&[p.brief.clone()], wrap_w)
+            };
+            let reason_rows = wrap_chat_rows(&[p.reason.clone()], wrap_w);
             let cmd_rows = wrap_chat_rows(&[p.detail.clone()], wrap_w);
-            let max_rows = 8.min(area.height.saturating_sub(6 + HINT_ROWS) as usize);
             let total = cmd_rows.len();
+            // what "a" remembers, up front: for a multi-command line every command word, so
+            // a risky tail does not ask again next time (and the user sees how broad that is
+            // before pressing it). One option per row: the keys read as a list.
+            let mut hint = t("y 允许\nn 拒绝", "y allow\nn deny").to_string();
+            match Self::always_hint(&p) {
+                Some(what) => hint.push_str(&tr!("\na 始终允许（记住 {what}）" | "\na always allow (remember {what})")),
+                None => hint.push_str(t("\na 始终允许", "\na always allow")),
+            }
+            hint.push_str(t("\ng 全局始终允许", "\ng always allow, all projects"));
+            hint.push_str(t("\nc 复制命令", "\nc copy the command"));
+            // the frame and the wrapped text leave this much for the preview; the scroll note
+            // is a hint row like the others, out of the same budget
+            let avail = area.height as usize;
+            let fixed = 2 + brief_rows.len() + reason_rows.len() + 1;
+            let mut hint_block = crate::dialog::hint_block_rows(&hint, wrap_w as u16) as usize;
+            let mut max_rows = PERM_PREVIEW_ROWS.min(avail.saturating_sub(fixed + hint_block)).max(1);
+            if total > max_rows {
+                hint = tr!(
+                    "↑↓/滚轮 滚动（{}/{} 行）\n{}" | "↑↓/wheel scroll ({}/{} lines)\n{}",
+                    self.perm_scroll + 1,
+                    total,
+                    hint
+                );
+                let grown = crate::dialog::hint_block_rows(&hint, wrap_w as u16) as usize;
+                if grown > hint_block {
+                    hint_block = grown;
+                    max_rows = PERM_PREVIEW_ROWS.min(avail.saturating_sub(fixed + hint_block)).max(1);
+                }
+            }
             let max_scroll = total.saturating_sub(max_rows);
             self.perm_scroll = self.perm_scroll.min(max_scroll);
             let shown = cmd_rows
@@ -14888,8 +14926,7 @@ impl App {
                 .take(max_rows)
                 .map(|r| Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Muted))))
                 .collect::<Vec<_>>();
-            let brief_rows = usize::from(!p.brief.is_empty());
-            let h = (3 + brief_rows + shown.len() + usize::from(total > max_rows)) as u16 + HINT_ROWS;
+            let h = (fixed + shown.len() + hint_block) as u16;
             let h = h.max(5 + HINT_ROWS).min(area.height);
             let popup = Rect {
                 x: (area.width.saturating_sub(w)) / 2,
@@ -14897,37 +14934,15 @@ impl App {
                 width: w,
                 height: h,
             };
-            // what "a" remembers, up front: for a multi-command line every command
-            // word, so a risky tail does not ask again next time (and the user sees
-            // how broad that is before pressing it)
-            let mut hint = t("y 允许 · n 拒绝", "y allow · n deny").to_string();
-            match Self::always_hint(&p) {
-                Some(what) => hint.push_str(&tr!(" · a 始终允许（记住 {what}）" | " · a always allow (remember {what})")),
-                None => hint.push_str(t(" · a 始终允许", " · a always allow")),
-            }
-            hint.push_str(t(" · g 全局始终允许", " · g always allow, all projects"));
-            hint.push_str(t(" · c 复制命令", " · c copy the command"));
-            if total > max_rows {
-                hint = tr!(
-                    "↑↓/滚轮 滚动（{}/{} 行） · {}" | "↑↓/wheel scroll ({}/{} lines) · {}",
-                    self.perm_scroll + 1,
-                    total,
-                    hint
-                );
-            }
             self.modal_rect = Some(popup);
             let inner = dialog_frame(&mut self.hint_buttons, f, popup, &p.name, &hint, self.theme);
             let mut body = Vec::new();
-            if !p.brief.is_empty() {
-                body.push(Line::from(Span::styled(
-                    p.brief.clone(),
-                    self.theme.style(Tone::Selected),
-                )));
+            for r in &brief_rows {
+                body.push(Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Selected))));
             }
-            body.push(Line::from(Span::styled(
-                p.reason.clone(),
-                self.theme.style(Tone::Warning),
-            )));
+            for r in &reason_rows {
+                body.push(Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Warning))));
+            }
             body.push(Line::from(""));
             body.extend(shown);
             f.render_widget(Paragraph::new(body), inner);
@@ -22743,6 +22758,37 @@ mod tests {
             screen(&mut terminal).contains("第39行"),
             "scrolling reveals the tail"
         );
+    }
+
+    #[test]
+    fn permission_reason_wraps_and_each_option_gets_its_own_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let path = "/Users/lucas/.tango/skills/doc-pdf/scripts/render.py";
+        app.permission = Some(Permission {
+            request: 1,
+            name: "write".into(),
+            detail: format!("write {path}"),
+            reason: format!("writes outside the working directory: {path}"),
+            brief: String::new(),
+            rules: vec![format!("write:{path}")],
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let rows: Vec<String> = (0..30)
+            .map(|y| (0..80).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .collect();
+        let screen = rows.join("\n");
+        // the reason's tail — the end of a path wider than the frame — is drawn, not cut
+        assert!(screen.contains("render.py"), "the reason wraps: {screen}");
+        // and each answer is on a row of its own (the key tokens are the same in any language)
+        let row_of = |key: char| {
+            rows.iter()
+                .position(|r| r.contains(&format!(" {key} ")))
+                .unwrap_or_else(|| panic!("{key} not drawn:\n{}", rows.join("|\n")))
+        };
+        let (y, n, a, g, c) = (row_of('y'), row_of('n'), row_of('a'), row_of('g'), row_of('c'));
+        assert!(y < n && n < a && a < g && g < c, "one option per row: {y} {n} {a} {g} {c}");
     }
 
     #[test]

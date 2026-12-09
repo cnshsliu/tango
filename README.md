@@ -1081,9 +1081,13 @@ ask as a lead-in ending in `": "` (关于…，Tango 在等你选择: …) in th
 you write is sent — and the ask is settled: it leaves `/todo` and never takes the panel again (a `?suggest`
 answered in free text likewise). Tab still preloads that lead-in in the input box for a longer edit; Esc clears the
 typed words first, then hides the panel. Also: mouse wheel scrolling, streaming answers, thinking lines, tool status lines with
-durations, a centered permission modal (y/n/a/g), and an input block. Every dialog's key hint is its last row inside the frame,
-one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does
-what pressing the key does; words that aren't keys (`输入`, `滚轮`) stay plain. The input block has a tinted background (its own
+durations, a centered permission modal (y/n/a/g), and an input block. Every dialog's key hint sits in the frame's last
+rows, one blank row below the content and above the bottom border, and it is clickable: each key in it (`y 允许`, `esc 关闭`, `enter 确认`, `↑`/`↓`, `ctrl+e` …) is a button that does
+what pressing the key does; words that aren't keys (`输入`, `滚轮`) stay plain. A hint wider than the
+frame takes more rows — it breaks between its options, or inside an option too long for one row — so
+nothing is cut off; the permission modal lists its answers one per row (`y 允许` / `n 拒绝` /
+`a …` / `g …` / `c 复制命令`) and wraps its reason and command preview to the frame, so a long path
+reads whole. The input block has a tinted background (its own
 shade in the light theme) with a left bar colored by risk — plan orange, auto red, readonly gray,
 ask blue (plan wins) — and the draft. The draft starts right under the rule, with no blank padding
 rows around it and no info row: the mode and model live on the footer instead.

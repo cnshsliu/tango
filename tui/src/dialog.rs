@@ -11,7 +11,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub struct DialogPalette {
     pub surface: Color,
@@ -90,9 +90,9 @@ pub fn render_dialog_buttons(
         return (inner, Vec::new());
     }
     // the hint is the last rows inside the frame, a blank row above them; the bottom border
-    // stays a plain line. A hint wider than the frame breaks between its ` · ` segments and
-    // takes a row more — nothing is cut. Too short for all that, the hint takes the bottom
-    // inner rows alone, from its first row.
+    // stays a plain line. A hint wider than the frame takes rows: it breaks between its
+    // ` · ` segments, at a newline, and inside a segment too long for one row — nothing is
+    // cut off. Too short for all that, the hint keeps its first rows.
     let rows = hint_rows(hint, inner.width) as u16;
     let reserved = (1 + rows).min(inner.height);
     let block = Rect::new(inner.x, inner.y + inner.height - reserved, inner.width, reserved);
@@ -101,31 +101,133 @@ pub fn render_dialog_buttons(
     let key_style = Style::new().fg(palette.title_fg).bg(palette.title_bg);
     let blank = u16::from(block.height > rows);
     let hint_area = Rect::new(block.x, block.y + blank, block.width, block.height - blank);
-    let (lines, buttons) = hint_layout(hint, hint_area, plain, key_style);
-    for (i, spans) in lines.into_iter().enumerate() {
-        f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(hint_area.x, hint_area.y + i as u16, hint_area.width, 1));
-    }
+    let buttons = draw_hint(f, hint, hint_area, plain, key_style);
     (inner, buttons)
 }
 
-/// The hint's segments with the columns their ` · ` separator takes (0 before the first).
-fn hint_segments(hint: &str) -> Vec<(u16, &str)> {
-    segments(hint).into_iter().enumerate().map(|(i, seg)| (if i > 0 { 3 } else { 0 }, seg)).collect()
+/// A run of a hint's row: the text, the key it stands for when it is a key token (and so
+/// is drawn as one), and the columns its button also covers after the key — its label.
+struct Piece {
+    text: String,
+    key: Option<KeyEvent>,
+    extra: u16,
 }
 
-/// Rows a hint needs at `width` columns: its ` · ` segments never split, one that does not
-/// fit starts the next row.
+/// Rows a hint needs at `width` columns — one row per line of `hint_lines`.
 pub fn hint_rows(hint: &str, width: u16) -> usize {
-    let (mut rows, mut x) = (1usize, 0u16);
-    for (sep, seg) in hint_segments(hint) {
-        let need = 1 + sep + UnicodeWidthStr::width(seg) as u16;
-        if x + need > width && x > 0 {
-            rows += 1;
-            x = 0;
+    hint_lines(hint, width).len()
+}
+
+/// The hint laid out as rows at `width` columns. Each row starts with a space; a segment
+/// that does not fit breaks to the next row, and one wider than a whole row is word-wrapped
+/// (a word wider than the row hard-split), so long text — a remembered path, say — reads
+/// whole instead of being cut at the border.
+fn hint_lines(hint: &str, width: u16) -> Vec<Vec<Piece>> {
+    // one column of margin on the right: a row that fills the frame reads as if cut
+    let w = width.max(2) as usize - 1;
+    let space = || Piece { text: " ".into(), key: None, extra: 0 };
+    let mut rows: Vec<Vec<Piece>> = vec![vec![space()]];
+    let mut x = 1usize;
+    for (hard, seg) in segments(hint) {
+        let mut sep = if hard { 0 } else { 3 };
+        let seg_w = UnicodeWidthStr::width(seg);
+        // not on this row: a newline, or no room after the ` · ` separator
+        if (hard || x + sep + seg_w > w) && x > 1 {
+            rows.push(vec![space()]);
+            x = 1;
+            sep = 0;
         }
-        x += need;
+        if x == 1 {
+            sep = 0;
+        }
+        if sep > 0 {
+            rows.last_mut().unwrap().push(Piece { text: " · ".into(), key: None, extra: 0 });
+            x += sep;
+        }
+        let (head, rest) = match seg.split_once(' ') {
+            Some((h, r)) => (h, Some(r)),
+            None => (seg, None),
+        };
+        let alts = alternatives(head);
+        let keys: Vec<Option<KeyEvent>> = alts.iter().map(|(_, a)| parse_key(a)).collect();
+        // key and label when the segment has one; else the whole text plain (it may wrap)
+        let pieces: Vec<(String, Option<KeyEvent>, u16)> = if keys.iter().all(Option::is_none) {
+            vec![(seg.to_string(), None, 0)]
+        } else {
+            let mut out = Vec::new();
+            for ((alt_sep, alt), key) in alts.iter().zip(&keys) {
+                if !alt_sep.is_empty() {
+                    out.push((alt_sep.to_string(), None, 0));
+                }
+                // a single key's button also covers its label (clipped to the row below)
+                let label = match rest {
+                    Some(r) if alts.len() == 1 => 1 + UnicodeWidthStr::width(r) as u16,
+                    _ => 0,
+                };
+                out.push((alt.to_string(), *key, label));
+            }
+            if let Some(r) = rest {
+                out.push((format!(" {r}"), None, 0));
+            }
+            out
+        };
+        // place the pieces; the segment fits this row whole unless it was wider than a
+        // row, and then a run that does not fit continues on the next row
+        for (text, key, extra) in pieces {
+            let mut first = true;
+            let mut left = text.as_str();
+            while !left.is_empty() {
+                // a key token starts a row rather than ending one; its label just fills
+                // whatever the row still holds
+                if x >= w || (first && key.is_some() && x > 1 && UnicodeWidthStr::width(left) > w - x) {
+                    rows.push(vec![space()]);
+                    x = 1;
+                }
+                let take = fit_width(left, w - x).max(left.chars().next().map_or(0, char::len_utf8));
+                let (head, tail) = left.split_at(take);
+                rows.last_mut().unwrap().push(Piece {
+                    text: head.to_string(),
+                    key: if first { key } else { None },
+                    extra: if first { extra } else { 0 },
+                });
+                x += UnicodeWidthStr::width(head);
+                left = tail;
+                first = false;
+                // the chunk ended at a break: the rest starts the next row
+                if !left.is_empty() {
+                    rows.push(vec![space()]);
+                    x = 1;
+                }
+            }
+        }
     }
     rows
+}
+
+/// Bytes of `s` that fit in `width` columns, breaking at the last space or path separator
+/// that fits (it stays on this row) — a word wider than the whole row is cut at the column.
+fn fit_width(s: &str, width: usize) -> usize {
+    let (mut w, mut cut, mut brk) = (0usize, 0usize, None);
+    for (i, c) in s.char_indices() {
+        let cw = UnicodeWidthChar::width(c).unwrap_or(0);
+        if w + cw > width {
+            break;
+        }
+        w += cw;
+        cut = i + c.len_utf8();
+        // a path reads better broken after its separators than mid-name
+        if c == ' ' || c == '/' {
+            brk = Some(cut);
+        }
+    }
+    if cut == s.len() {
+        return cut;
+    }
+    // that break only when it leaves something on both rows
+    match brk {
+        Some(at) if at > 1 && at < s.len() => at,
+        _ => cut,
+    }
 }
 
 /// Rows a dialog's hint takes inside the frame at that inner width: a blank row, then the
@@ -208,102 +310,56 @@ fn alternatives(token: &str) -> Vec<(&'static str, &str)> {
     out
 }
 
-/// Split a hint on ` · `, except inside （…）/(…): "a 始终允许（记住 git · npm）" stays one.
-fn segments(hint: &str) -> Vec<&str> {
+/// Split a hint into its segments on ` · ` (except inside （…）/(…) — "a 始终允许（记住
+/// git · npm）" stays one) and at a newline, which forces the next segment onto a row of its
+/// own. The bool is that forced break.
+fn segments(hint: &str) -> Vec<(bool, &str)> {
     let mut out = Vec::new();
-    let (mut depth, mut start) = (0i32, 0);
+    let (mut depth, mut start, mut hard) = (0i32, 0, false);
     for (i, c) in hint.char_indices() {
         match c {
             '（' | '(' => depth += 1,
             '）' | ')' => depth -= 1,
+            '\n' => {
+                out.push((hard, &hint[start..i]));
+                start = i + 1;
+                hard = true;
+            }
             '·' if depth == 0 && hint[..i].ends_with(' ') && hint[i + 2..].starts_with(' ') => {
-                out.push(&hint[start..i - 1]);
+                out.push((hard, &hint[start..i - 1]));
                 start = i + '·'.len_utf8() + 1;
+                hard = false;
             }
             _ => {}
         }
     }
-    out.push(&hint[start..]);
+    out.push((hard, &hint[start..]));
     out
 }
 
-/// Lay the hint out over the rows of `area`: spans per row plus a button per key
-/// alternative. Segments are split on ` · `; each segment's first word is its key token; a
-/// segment never splits — one that does not fit starts the next row, and rows the area
-/// does not have are not laid out (a dialog too short for its hint keeps its first rows).
-fn hint_layout(
-    hint: &str,
-    area: Rect,
-    plain: Style,
-    key_style: Style,
-) -> (Vec<Vec<Span<'static>>>, Vec<HintButton>) {
-    let mut lines: Vec<Vec<Span<'static>>> = Vec::new();
+/// Draw the hint's rows over `area` (rows the area does not have are not drawn), returning
+/// each key's button: where it was drawn and what it presses.
+fn draw_hint(f: &mut Frame, hint: &str, area: Rect, plain: Style, key_style: Style) -> Vec<HintButton> {
     let mut buttons = Vec::new();
-    let end = area.x + area.width;
-    let mut spans: Vec<Span<'static>> = Vec::new();
-    let (mut x, mut y) = (area.x, area.y);
-    let push = |spans: &mut Vec<Span<'static>>, text: String, style: Style, x: &mut u16| {
-        let w = UnicodeWidthStr::width(text.as_str()) as u16;
-        spans.push(Span::styled(text, style));
-        let at = *x;
-        *x = x.saturating_add(w);
-        (at, w)
-    };
-    for (i, (sep, seg)) in hint_segments(hint).into_iter().enumerate() {
-        let need = 1 + sep + UnicodeWidthStr::width(seg) as u16;
-        // a segment that does not fit starts a new row (the first stays: nothing precedes it)
-        if x + need > end && x > area.x {
-            spans.push(Span::styled(" ", plain));
-            lines.push(std::mem::take(&mut spans));
-            y += 1;
-            x = area.x;
-            if y >= area.bottom() {
-                return (lines, buttons);
-            }
-        }
-        if x == area.x {
-            spans.push(Span::styled(" ", plain));
-            x += 1;
-        }
-        if sep > 0 {
-            push(&mut spans, " · ".into(), plain, &mut x);
-        }
-        let (head, rest) = match seg.split_once(' ') {
-            Some((h, r)) => (h, Some(r)),
-            None => (seg, None),
-        };
-        let alts = alternatives(head);
-        let keys: Vec<Option<KeyEvent>> = alts.iter().map(|(_, a)| parse_key(a)).collect();
-        if keys.iter().all(Option::is_none) {
-            push(&mut spans, seg.to_string(), plain, &mut x);
-            continue;
-        }
-        for ((sep, alt), key) in alts.iter().zip(&keys) {
-            if !sep.is_empty() {
-                push(&mut spans, sep.to_string(), plain, &mut x);
-            }
-            let style = if key.is_some() { key_style } else { plain };
-            let (at, w) = push(&mut spans, alt.to_string(), style, &mut x);
-            if let Some(k) = key {
-                // a single key's button also covers its label
-                let label_w = match rest {
-                    Some(r) if alts.len() == 1 => 1 + UnicodeWidthStr::width(r) as u16,
-                    _ => 0,
-                };
-                if at < end {
-                    let width = (w + label_w).min(end - at);
-                    buttons.push((Rect::new(at, y, width, 1), *k));
+    for (i, pieces) in hint_lines(hint, area.width).into_iter().take(area.height as usize).enumerate() {
+        let y = area.y + i as u16;
+        let mut spans = Vec::new();
+        let mut x = area.x;
+        for p in pieces {
+            let w = UnicodeWidthStr::width(p.text.as_str()) as u16;
+            if let Some(k) = p.key {
+                let room = (area.x + area.width).saturating_sub(x);
+                let width = (w + p.extra).min(room);
+                if width > 0 {
+                    buttons.push((Rect::new(x, y, width, 1), k));
                 }
             }
+            spans.push(Span::styled(p.text, if p.key.is_some() { key_style } else { plain }));
+            x = x.saturating_add(w);
         }
-        if let Some(r) = rest {
-            push(&mut spans, format!(" {r}"), plain, &mut x);
-        }
-        let _ = i;
+        f.render_widget(Paragraph::new(Line::from(spans)), Rect::new(area.x, y, area.width, 1));
     }
-    spans.push(Span::styled(" ", plain));
-    lines.push(spans);
-    (lines, buttons)
+    buttons
 }
 
 /// A modal dialog's backdrop: everything outside `keep` goes to the scrim color, its text to
@@ -362,24 +418,26 @@ mod tests {
         );
     }
 
+    fn rows_text(rows: &[Vec<Piece>]) -> Vec<String> {
+        rows.iter().map(|r| r.iter().map(|p| p.text.as_str()).collect::<String>()).collect()
+    }
+
+    fn draw(hint: &str, area: Rect) -> Vec<HintButton> {
+        let mut terminal = Terminal::new(TestBackend::new(area.right(), area.bottom())).unwrap();
+        let mut buttons = Vec::new();
+        let s = Style::new();
+        terminal.draw(|f| buttons = draw_hint(f, hint, area, s, s)).unwrap();
+        buttons
+    }
+
     #[test]
     fn hint_keys_become_buttons() {
-        let row = Rect::new(10, 5, 120, 1);
-        let s = Style::new();
-        let (lines, buttons) = hint_layout(
-            "↑↓/滚轮 滚动 · y 允许 · tab/enter 选择 · 输入 过滤 · ctrl+e 用 nvim 打开 · esc 关闭",
-            row,
-            s,
-            s,
-        );
+        let hint = "↑↓/滚轮 滚动 · y 允许 · tab/enter 选择 · 输入 过滤 · ctrl+e 用 nvim 打开 · esc 关闭";
+        let lines = hint_lines(hint, 120);
         assert_eq!(lines.len(), 1, "fits one row at 120 columns");
-        let spans = &lines[0];
-        let text: String = spans.iter().map(|sp| sp.content.as_ref()).collect();
-        assert_eq!(
-            text,
-            " ↑↓/滚轮 滚动 · y 允许 · tab/enter 选择 · 输入 过滤 · ctrl+e 用 nvim 打开 · esc 关闭 "
-        );
-        let keys: Vec<KeyEvent> = buttons.iter().map(|(_, k)| *k).collect();
+        let text = rows_text(&lines).remove(0);
+        assert_eq!(text, format!(" {hint}"), "one row, one leading space");
+        let keys: Vec<KeyEvent> = lines[0].iter().filter_map(|p| p.key).collect();
         let k = |c| KeyEvent::new(c, KeyModifiers::NONE);
         assert_eq!(
             keys,
@@ -395,45 +453,78 @@ mod tests {
             "输入 / 滚轮 are not keys"
         );
         // "y 允许" is one button covering key and label, at its drawn column
+        let buttons = draw(hint, Rect::new(10, 5, 120, 1));
         let col = |needle: &str| 10 + UnicodeWidthStr::width(&text[..text.find(needle).unwrap()]) as u16;
-        let (y_rect, _) = buttons[2];
-        assert_eq!((y_rect.x, y_rect.width), (col("y 允许"), 6), "允许 is two wide chars");
-        assert_eq!(buttons[6].0.x, col("esc 关闭"));
+        assert_eq!((buttons[2].0.x, buttons[2].0.width), (col("y 允许"), 6), "允许 is two wide chars");
+        assert_eq!(buttons[5].0.x, col("ctrl+e 用 nvim 打开"));
         assert!(buttons.iter().all(|(r, _)| r.y == 5));
     }
 
     #[test]
     fn a_wide_hint_breaks_between_segments_instead_of_being_cut() {
-        let s = Style::new();
         let hint = "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide";
         assert_eq!(hint_rows(hint, 98), 1, "the choices dialog's hint fits a wide frame");
         assert_eq!(hint_rows(hint, 70), 2, "on a narrow frame it takes two rows");
         assert_eq!(hint_block_rows(hint, 70), 3, "plus the blank row above it");
-        let area = Rect::new(10, 5, 70, 2);
-        let (lines, buttons) = hint_layout(hint, area, s, s);
-        assert_eq!(lines.len(), 2);
-        let row = |i: usize| lines[i].iter().map(|sp| sp.content.as_ref()).collect::<String>();
-        assert!(row(0).contains("enter confirm") && !row(0).contains("esc"), "{:?}", row(0));
-        assert!(row(1).contains("esc hide"), "the tail is on the second row: {:?}", row(1));
-        // the keys of the second row are buttons on that row
-        let esc = buttons.iter().find(|(_, k)| k.code == KeyCode::Esc).unwrap();
-        assert_eq!(esc.0.y, 6);
+        let lines = hint_lines(hint, 70);
+        let rows = rows_text(&lines);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].contains("enter confirm") && !rows[0].contains("esc hide"), "{:?}", rows[0]);
+        assert!(rows[1].contains("esc hide"), "the tail is on the second row: {:?}", rows[1]);
+        // the row the break made carries no separator: it starts with its own option
+        assert!(rows[1].trim_start().starts_with("last line"), "{:?}", rows[1]);
         // every row's width fits the area
-        for line in &lines {
-            let w: usize = line.iter().map(|sp| UnicodeWidthStr::width(sp.content.as_ref())).sum();
+        for row in &rows {
+            let w = UnicodeWidthStr::width(row.as_str());
             assert!(w <= 70, "row {w} columns wide");
         }
+        // the keys of the second row are buttons on that row
+        let buttons = draw(hint, Rect::new(10, 5, 70, 2));
+        let esc = buttons.iter().find(|(_, k)| k.code == KeyCode::Esc).unwrap();
+        assert_eq!(esc.0.y, 6);
         // a frame one row short keeps the hint's first row only
-        let (lines, _) = hint_layout(hint, Rect::new(10, 5, 70, 1), s, s);
-        assert_eq!(lines.len(), 1);
+        let buttons = draw(hint, Rect::new(10, 5, 70, 1));
+        assert!(buttons.iter().all(|(r, _)| r.y == 5));
+    }
+
+    #[test]
+    fn a_segment_wider_than_a_row_wraps_instead_of_being_cut() {
+        let hint = "y allow · a always allow (remember /Users/lucas/.tango/doc-pdf/scripts · rm) · esc close";
+        let lines = hint_lines(hint, 40);
+        let rows = rows_text(&lines);
+        assert!(rows.len() > 2, "a 74-column segment takes three rows at 40: {rows:?}");
+        for row in &rows {
+            assert!(UnicodeWidthStr::width(row.as_str()) <= 40, "row {row:?}");
+        }
+        // nothing is lost or drawn twice: the rows read back as the hint
+        let squash = |s: &str| s.replace(" · ", "").split_whitespace().collect::<String>();
+        assert_eq!(squash(&rows.join(" ")), squash(hint));
+        // the key keeps its button on the first row of the wrapped segment
+        let a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE);
+        assert!(lines.iter().flatten().any(|p| p.key == Some(a)), "the a key survives the wrap");
+    }
+
+    #[test]
+    fn a_newline_in_the_hint_puts_that_option_on_its_own_row() {
+        let hint = "y allow\nn deny\na always allow\ng always allow, all projects\nc copy the command";
+        let lines = hint_lines(hint, 100);
+        assert_eq!(lines.len(), 5, "one row per option");
+        let rows = rows_text(&lines);
+        assert!(rows[0].trim().starts_with("y allow"), "{:?}", rows[0]);
+        assert!(rows[1].trim().starts_with("n deny"), "{:?}", rows[1]);
+        assert!(rows[4].trim().starts_with("c copy"), "{:?}", rows[4]);
+        assert!(rows.iter().all(|r| !r.contains('·')), "no separator on a single-option row");
+        let n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(lines[1].iter().any(|p| p.key == Some(n)));
     }
 
     #[test]
     fn a_parenthesized_dot_stays_in_its_segment() {
         assert_eq!(
             segments("y 允许 · a 始终允许（记住 git · npm） · esc 关闭"),
-            vec!["y 允许", "a 始终允许（记住 git · npm）", "esc 关闭"]
+            vec![(false, "y 允许"), (false, "a 始终允许（记住 git · npm）"), (false, "esc 关闭")]
         );
+        assert_eq!(segments("y 允许\nn 拒绝"), vec![(false, "y 允许"), (true, "n 拒绝")]);
     }
 
     #[test]
