@@ -197,13 +197,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@v1
         with:
           toolchain: stable
+      # both workspaces in one step: rust-cache saves once per job; each targets its own
+      # `target/` under the workspace root
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tui
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop/src-tauri
-          key: bundle
+          workspaces: |
+            tui
+            desktop/src-tauri
       # no certificate on the runner: the script falls back to an ad-hoc signature and says so
       - run: desktop/package-macos.sh
       - name: smoke test the bundle
@@ -213,8 +213,8 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/tango" --version
-          # no window server on the runner: start the backend on a copied-out page check only
-          TANGO_HOME="$(mktemp -d)" "$app/Contents/MacOS/tango" doctor | head -n 2
+          # the binary works from inside the bundle, on a fresh TANGO_HOME with no config yet
+          TANGO_HOME="$(mktemp -d)" "$app/Contents/MacOS/tango" doctor >/dev/null
       - uses: actions/upload-artifact@v7
         with:
           name: Tango-desktop-macos
