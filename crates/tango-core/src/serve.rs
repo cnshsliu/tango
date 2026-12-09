@@ -309,6 +309,41 @@ mod tests {
         assert_eq!(super::editlast_prompt(&serde_json::json!({"kind": "rewind", "to": 2})), "", "not a message");
     }
 
+    /// The note a steered rerun carries: what the stopped attempt changed, in the
+    /// interface language — the chat bubble never shows it.
+    #[test]
+    fn the_steer_note_names_the_changes_in_the_interface_language() {
+        let call = |id: &str, name: &str, input: serde_json::Value| {
+            serde_json::json!({"kind": "message", "message": {"role": "assistant", "content": [
+                {"type": "tool_call", "id": id, "name": name, "input": input}]}})
+        };
+        let result = |id: &str| {
+            serde_json::json!({"kind": "message", "message": {"role": "user", "content": [
+                {"type": "tool_result", "toolCallId": id, "content": []}]}})
+        };
+        let entries = vec![
+            call("c1", "write", serde_json::json!({"path": "draft.md"})),
+            result("c1"),
+            call("c2", "edit", serde_json::json!({"path": "notes.md"})),
+            result("c2"),
+            call("c3", "bash", serde_json::json!({"command": "cargo test"})),
+            result("c3"),
+            call("c4", "write", serde_json::json!({"path": "never.md"})), // no result: it never ran
+        ];
+        let mut d = super::AttemptChanges::default();
+        d.add(&entries);
+        assert_eq!(d.files, ["draft.md", "notes.md"], "write and edit, each once, answered only");
+        assert_eq!(d.other.len(), 1, "the bash that ran");
+        let en = d.note(false).unwrap();
+        assert!(en.starts_with("[Steer note]") && en.contains("draft.md, notes.md") && en.contains("bash: cargo test"), "{en}");
+        let zh = d.note(true).unwrap();
+        assert!(zh.starts_with("[补充说明]") && zh.contains("draft.md、notes.md") && zh.contains("bash: cargo test"), "{zh}");
+        // nothing changed: no note at all
+        let mut none = super::AttemptChanges::default();
+        none.add(&[call("c9", "read", serde_json::json!({"path": "a"}))]);
+        assert!(none.note(false).is_none());
+    }
+
     #[test]
     fn sha1_known() {
         assert_eq!(
@@ -573,18 +608,34 @@ impl AttemptChanges {
     }
 
     /// The line the rerun's prompt ends with, or None when the stopped attempts changed nothing.
-    fn note(&self) -> Option<String> {
+    fn note(&self, zh: bool) -> Option<String> {
         if self.files.is_empty() && self.other.is_empty() {
             return None;
         }
-        let mut n = String::from("[Steer note] This prompt was already being worked on when the user added the text above; that attempt was stopped and removed from this conversation, but its changes to the workspace were kept, not undone.");
+        let mut n = String::from(if zh {
+            "[补充说明] 用户补上上面那句时，这个提问已经在处理中。那次尝试被中止，已从对话中移除，但它对工作区的改动保留着，没有撤销。"
+        } else {
+            "[Steer note] This prompt was already being worked on when the user added the text above; that attempt was stopped and removed from this conversation, but its changes to the workspace were kept, not undone."
+        });
         if !self.files.is_empty() {
-            n.push_str(&format!(" Files it wrote or edited: {}.", self.files.join(", ")));
+            n.push_str(&if zh {
+                format!("它写入或修改过的文件：{}。", self.files.join("、"))
+            } else {
+                format!(" Files it wrote or edited: {}.", self.files.join(", "))
+            });
         }
         if !self.other.is_empty() {
-            n.push_str(&format!(" It also ran: {}.", self.other.join("; ")));
+            n.push_str(&if zh {
+                format!("它还执行过：{}。", self.other.join("；"))
+            } else {
+                format!(" It also ran: {}.", self.other.join("; "))
+            });
         }
-        n.push_str(" Check their current state before changing them again. Keep what still fits the request with the added text, and undo only what the added text rules out.");
+        n.push_str(if zh {
+            "再次改动前先看看它们现在的内容。与补充后的要求仍然相符的保留，只有补充内容排除掉的才撤销。"
+        } else {
+            " Check their current state before changing them again. Keep what still fits the request with the added text, and undo only what the added text rules out."
+        });
         Some(n)
     }
 }
@@ -1910,7 +1961,7 @@ impl Serve {
         }
         let r = loop {
             let before = self.st().entry_count();
-            let sent = match done.note() {
+            let sent = match done.note(self.ui("zh", "en") == "zh") {
                 Some(n) => format!("{text}\n\n{n}"),
                 None => text.clone(),
             };
@@ -1947,8 +1998,10 @@ impl Serve {
             for (t, paths) in steers {
                 let t = crate::jsstr::trim(&t).to_string();
                 if !t.is_empty() {
-                    text = format!("{text}\n\n（补充）{t}");
-                    display = display.map(|d| format!("{d}\n（补充）{t}"));
+                    // the marker follows the interface language, in the chat and to the model
+                    let tag = self.ui("（补充）", "(supplement)");
+                    text = format!("{text}\n\n{tag} {t}");
+                    display = display.map(|d| format!("{d}\n{tag} {t}"));
                 }
                 match crate::misc::load_images(&paths, &cwd) {
                     Ok(i) => images.extend(i),

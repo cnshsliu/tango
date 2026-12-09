@@ -29,6 +29,9 @@ fn start(home: &Path, resume: Option<&str>) -> Serve {
         .env("HOME", home)
         .env("TANGO_HOME", home)
         .env("TANGO_MODE", "auto")
+        // the caller may itself be a tango session: its own TANGO_RESUME would be read as this
+        // child's, and no session by that name exists in the test's home
+        .env_remove("TANGO_RESUME")
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -37,6 +37,7 @@ pub mod processes;
 pub mod project_config;
 pub mod reasoning;
 pub mod redact;
+pub mod restart;
 pub mod registry;
 pub mod remote_presets;
 pub mod scheduler;

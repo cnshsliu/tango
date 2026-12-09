@@ -37,7 +37,7 @@ fn fake_model(bodies: Arc<Mutex<Vec<Value>>>) -> String {
                 let last_user = body["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).map(|m| m["content"].to_string()).unwrap_or_default();
                 let has_result = body.to_string().contains("tool_call_id");
                 bodies.lock().unwrap().push(body);
-                let steered = last_user.contains("补充");
+                let steered = last_user.contains("supplement");
                 let slow = last_user.contains("slow") && !steered;
                 // headers at once, then the answer: a slow one streams a piece every 200ms for 4s
                 let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
@@ -111,7 +111,7 @@ fn steer_stops_the_running_prompt_and_reruns_it_with_the_message_after_it() {
     assert_eq!(r["data"]["steered"], true, "{r}");
     let steered = wait(&|v| v["type"] == "steered", "the steered frame");
     assert!(t.elapsed() < Duration::from_secs(2), "the running turn stopped at once: {:?}", t.elapsed());
-    assert_eq!(steered["text"], "slow: write the report\n\n（补充）in English please");
+    assert_eq!(steered["text"], "slow: write the report\n\n(supplement) in English please", "the marker follows the interface language (en)");
     let done = wait(&|v| v["type"] == "result" && v["id"] == 1, "the prompt's own result");
     assert_eq!(done["ok"], true, "{done}");
     assert_eq!(done["data"]["stopReason"], "stop", "it finished, not aborted: {done}");
@@ -175,7 +175,7 @@ fn a_steered_rerun_is_told_which_files_the_stopped_attempt_changed() {
     assert_eq!(std::fs::read_to_string(home.join("draft.md")).unwrap(), "first draft\n");
     writeln!(stdin, "{}", json!({"id": 2, "cmd": "steer", "text": "also add a summary"})).unwrap();
     let steered = wait(&|v| v["type"] == "steered", "the steered frame");
-    assert_eq!(steered["text"], "slow edit: draft the notes\n\n（补充）also add a summary", "the bubble has no note");
+    assert_eq!(steered["text"], "slow edit: draft the notes\n\n(supplement) also add a summary", "the bubble has no note");
     let done = wait(&|v| v["type"] == "result" && v["id"] == 1, "the prompt's result");
     assert_eq!(done["ok"], true, "{done}");
     // the file stays as the stopped attempt left it: no automatic undo
@@ -191,7 +191,7 @@ fn a_steered_rerun_is_told_which_files_the_stopped_attempt_changed() {
     writeln!(stdin, "{}", json!({"id": 9, "cmd": "history"})).unwrap();
     let h = wait(&|v| v["type"] == "result" && v["id"] == 9, "history");
     let user = h["data"]["items"].as_array().unwrap().iter().rev().find(|i| i["kind"] == "user").unwrap().clone();
-    assert_eq!(user["display"], "slow edit: draft the notes\n\n（补充）also add a summary", "{user}");
+    assert_eq!(user["display"], "slow edit: draft the notes\n\n(supplement) also add a summary", "{user}");
     writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);

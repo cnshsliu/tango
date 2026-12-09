@@ -214,7 +214,22 @@ session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` che
 | `--format json\|text` | | one-shot output: JSON lines (see "Headless JSON") or text (default) |
 | `--max-tool-rounds <n>` | | cap model→tool rounds for this run (1-500); overrides `maxTurns` |
 | `--models` / `--sessions` | | list models with key status / list sessions |
+| `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
 | `--help` / `--version` | `-h` / `-V` | usage / version |
+
+### Restarting every running session
+
+`tango restart` asks the tango sessions running now to restart themselves on the binary in `PATH`
+— the same thing as typing `/restart` in each window, from one terminal, a script or another
+session. No session named: all of them; names narrow it to those (an id, prefix, or the id's last
+`-` part); `--except <id>` leaves one alone, typically the one you are typing in. A request is a
+file under `~/.tango/restart/`; each TUI looks for its own on its idle tick, and restarts only
+when **no turn is running**, so work in progress is never cut off — a busy session restarts the
+moment it finishes. One ask restarts a session once. A request expires after 5 minutes, so
+resuming a session hours later does not restart it, and a session that has already quit is left
+alone. It only reaches a session started with this feature: an older TUI cannot be told this way
+(type `/restart` in it). Sessions are matched against the ones tango knows are running
+(`~/.tango/locks`).
 
 ### Headless JSON
 
@@ -1400,7 +1415,11 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 
 `apiKey` is either an environment variable name or the key itself. A value made only of uppercase
 letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
-used as the literal key. Nothing is inferred. `tango --models` shows which variable each preset reads.
+used as the literal key — unless it is **neither**: too short, or holding characters no key uses,
+to fail every request the session makes and leave the model looking broken. `tango` then refuses the
+whole `models.json` by name (`"<model id>": apiKey "…" is neither an environment-variable name nor
+a key — write the variable it holds, e.g. "APIKEY_FAN_API_KEY"`), the way it names a file that is
+not valid JSON. Nothing is inferred. `tango --models` shows which variable each preset reads.
 The variable is looked up in the environment first and then in `~/.tango/env`, each time a request
 is made; a changed file is read again, so fixing a key there takes effect on the next turn.
 

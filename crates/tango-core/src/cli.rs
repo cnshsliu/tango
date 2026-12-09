@@ -28,6 +28,9 @@ usage:
   tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
                           no argument shows who is logged in
   tango logout [grok]     forget that login
+  tango restart [id…]     ask running sessions to restart themselves on the current binary
+                          (none named: all; --except <id> leaves one alone) — each restarts
+                          once its running turn ends, and keeps its session
 options:
   --cwd <dir>            work in <dir> (default: current directory)
   --language <lang>      TUI text in zh or en, for this run; auto (default) reads LC_ALL,
@@ -81,6 +84,10 @@ pub struct Args {
     /// `tango login [provider]` / `tango logout [provider]` (provider: grok)
     pub login: Option<Vec<String>>,
     pub logout: Option<Vec<String>>,
+    /// `tango restart [session…]`: ask running sessions to restart themselves (none named: all)
+    pub restart: Option<Vec<String>>,
+    /// `--except <session>` with restart: leave that one alone (e.g. the one you are in)
+    pub except: Option<String>,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -148,6 +155,10 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 a.model = next.map(String::from);
                 i += 1;
             }
+            "--except" => {
+                a.except = next.map(String::from);
+                i += 1;
+            }
             "--cwd" => {
                 a.cwd = next.map(String::from);
                 i += 1;
@@ -174,6 +185,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
         Some(&"doctor") => a.doctor = true,
         Some(&"login") => a.login = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"logout") => a.logout = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
+        Some(&"restart") => a.restart = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(_) => a.input = Some(rest.join(" ")),
         None => {}
     }
@@ -839,6 +851,79 @@ fn run_task(
     })
 }
 
+/// `tango restart [session…] [--except <session>]`: every named running session restarts
+/// itself (none named: all of them), each once its current turn, if any, has ended. A session
+/// matches by id prefix. Returns the exit code.
+fn restart_main(args: &Args, wanted: &[String]) -> Result<i32, String> {
+    use std::io::Write;
+    let live: Vec<String> = crate::session_lock::live_session_locks()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut out = std::io::stdout();
+    if live.is_empty() {
+        writeln!(out, "no running tango session").ok();
+        return Ok(1);
+    }
+    // --except: leave one alone (the session you are typing in, typically)
+    let mut skip: Vec<String> = Vec::new();
+    if let Some(x) = &args.except {
+        let hit = resolve_session(&live, x)?;
+        skip.push(hit);
+    }
+    let targets: Vec<String> = if wanted.is_empty() {
+        live.iter().filter(|id| !skip.contains(id)).cloned().collect()
+    } else {
+        let mut v = Vec::new();
+        for w in wanted {
+            let hit = resolve_session(&live, w)?;
+            if !v.contains(&hit) {
+                v.push(hit);
+            }
+        }
+        v.retain(|id| !skip.contains(id));
+        v
+    };
+    if targets.is_empty() {
+        return Err("restart: nothing left to restart after --except".into());
+    }
+    crate::restart::request(&targets).map_err(|e| format!("restart: {e}"))?;
+    writeln!(
+        out,
+        "restart requested for {} session(s); each restarts itself when its turn, if one runs, ends:",
+        targets.len()
+    )
+    .ok();
+    for id in &targets {
+        writeln!(out, "  {}", crate::session::short_id(id)).ok();
+    }
+    Ok(0)
+}
+
+/// A session by id, its last '-' part or a prefix — the way `/resume` takes one.
+fn resolve_session(live: &[String], want: &str) -> Result<String, String> {
+    let q = want.to_lowercase();
+    let hits: Vec<&String> = live
+        .iter()
+        .filter(|id| {
+            let l = id.to_lowercase();
+            l == q || crate::session::short_id(id).to_lowercase() == q || l.starts_with(&q)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok((*one).clone()),
+        [] => Err(format!(
+            "restart: no running session matches \"{want}\" ({})",
+            live.iter().map(|i| crate::session::short_id(i)).collect::<Vec<_>>().join(", ")
+        )),
+        many => Err(format!(
+            "restart: \"{want}\" matches {} sessions: {}",
+            many.len(),
+            many.iter().map(|i| crate::session::short_id(i)).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
 /// `tango task list | add | rm | run [--loop]`.
 fn task_main(
     args: &Args,
@@ -1188,6 +1273,9 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     if let Some(task) = &args.task {
         return task_main(&args, task, &perm, &abort);
     }
+    if let Some(sessions) = &args.restart {
+        return restart_main(&args, sessions);
+    }
     if args.version {
         print(VERSION);
         return Ok(0);
@@ -1333,4 +1421,23 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
     crate::grok_auth::logout()?;
     print(&dim("grok: logged out"));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_args;
+
+    /// `tango restart` and its arguments reach the CLI, not the TUI or a prompt.
+    #[test]
+    fn restart_args_parse_for_the_cli() {
+        let a = parse_args(&["restart".into()]).unwrap();
+        assert_eq!(a.restart, Some(vec![]), "none named: every running session");
+        let a = parse_args(&["restart".into(), "abc".into(), "--except".into(), "def".into()]).unwrap();
+        assert_eq!(a.restart, Some(vec!["abc".into()]));
+        assert_eq!(a.except.as_deref(), Some("def"));
+        assert!(a.input.is_none(), "not a prompt");
+        // the words after a plain argument still form a prompt
+        let a = parse_args(&["explain".into(), "this".into()]).unwrap();
+        assert!(a.restart.is_none() && a.input.is_some());
+    }
 }

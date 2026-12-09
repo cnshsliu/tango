@@ -49,6 +49,23 @@ pub fn save_config(cfg: &Value) -> std::io::Result<()> {
 
 const ENV_NAME: &str = r"^[A-Z_][A-Z0-9_]*$";
 
+/// Whether a value reads like a label rather than a credential: a model id with words after it
+/// (`apikeyfan-max/claude-opus-5-5 apiKey`), a note, a placeholder. Such a value is sent as the
+/// key and fails every request, so it is refused by name. A key tango cannot recognize is still
+/// accepted — keys vary, and only the provider knows what one looks like — so the test is for
+/// words, not for length: a value holding a space, or a word that is not a key's own alphabet.
+fn reads_like_a_label(k: &str) -> bool {
+    k.chars().any(|c| c.is_whitespace())
+        || k
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+            .any(|w| {
+                !w.is_empty()
+                    && w.len() > 8
+                    && w.chars().all(|c| c.is_ascii_alphabetic())
+                    && w.to_lowercase() == "apikey"
+            })
+}
+
 pub fn key_env_name(spec: &Value) -> Option<String> {
     let k = spec["apiKey"].as_str()?;
     regex::Regex::new(ENV_NAME)
@@ -174,6 +191,22 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
             Err(e) => return Err(format!("{}: invalid JSON — {e}", path.to_string_lossy())),
         },
     };
+    // a key that cannot be an environment-variable name and is not a key either is a typo that
+    // would otherwise go out as the credential: name the model and the field instead
+    for m in &user {
+        let (id, k) = (m["id"].as_str().unwrap_or("?"), m["apiKey"].as_str().unwrap_or(""));
+        if k.is_empty()
+            || key_env_name(&serde_json::json!({"apiKey": k})).is_some()
+            || !reads_like_a_label(k)
+        {
+            continue;
+        }
+        return Err(format!(
+            "{}: apiKey \"{k}\" is neither an environment-variable name nor a key — \
+             write the variable it holds, e.g. \"APIKEY_FAN_API_KEY\" ({})",
+            id, path.to_string_lossy()
+        ));
+    }
     let base = crate::remote_presets::merge_presets(&builtin, &user);
     let user_ids: std::collections::HashSet<String> = user
         .iter()
@@ -381,6 +414,18 @@ pub fn pick_model_with_catalogs(
 mod tests {
     use super::*;
     use serde_json::json;
+    /// A typo in a key would be sent as the credential: every request would fail with the
+    /// provider's "invalid key", and the model would look broken rather than misconfigured.
+    #[test]
+    fn a_key_that_is_neither_a_variable_nor_a_key_is_refused_by_name() {
+        assert!(reads_like_a_label("apikeyfan-max/claude-opus-5-5 apiKey"), "a model id with a word after it");
+        assert!(reads_like_a_label("my key"), "a value with a space in it");
+        assert!(!reads_like_a_label("sk-338f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"), "a real key");
+        assert!(!reads_like_a_label("k"), "a short placeholder is a key");
+        assert!(!reads_like_a_label("APIKEY_FAN_API_KEY"), "an env-var name");
+        assert!(!reads_like_a_label("ghp_abcDEF123"), "an opaque key");
+    }
+
     #[test]
     fn live_catalog_replaces_presets_and_keeps_their_price() {
         let base = vec![

@@ -990,7 +990,8 @@ const WAITS_FOR_TURN: &[&str] = &[
 /// The prompt a new /goal sends at once (the model sees it; the chat shows `Go: <goal>`):
 /// start now, in autopilot, toward the goal just set — the context says what it is about
 fn goal_kickoff(goal: &str) -> String {
-    format!(
+    tr!(
+        "目标：{goal}\n现在就从当前进度开始推进它。全程 autopilot：不要停下来询问或等待确认，一直做到目标达成；完成后明确说明。用用户使用的语言回复。" |
         "Goal set: {goal}\nStart working toward it now, from where this conversation stands. Work in autopilot: do not stop to ask or wait for confirmation; keep going until the goal is met, then say clearly that it is done. Reply in the language the user writes in."
     )
 }
@@ -8101,7 +8102,7 @@ impl App {
             }
             Event::Stderr(l) => self.push(format!("! {l}"), Tone::Muted),
             // 1s heartbeat: nothing to handle, the main loop just redraws
-            Event::Tick => {}
+            Event::Tick => self.poll_restart_request(),
             Event::Resized(_, _) => self.last_visual_total = 0,
             Event::Paste(s) => {
                 if self.permission.is_none()
@@ -15835,6 +15836,21 @@ impl App {
     /// resumed: serve deletes its file when it closes, so the fresh TUI would hunt for one that
     /// is gone and die with "no session matches". It opens a new session instead (same model,
     /// same mode); one that holds anything is resumed as before.
+    /// `tango restart` from outside (another terminal, a script): a request named for this
+    /// session restarts it the way `/restart` does — once no turn runs, so work in progress is
+    /// never cut off. A viewer or a half-open dialog waits for the next tick.
+    fn poll_restart_request(&mut self) {
+        if self.restart.is_some() || self.quit || self.busy || self.viewer.is_some() || self.session_full.is_empty() {
+            return;
+        }
+        if !tango_core::restart::requested(&self.session_full) {
+            return;
+        }
+        tango_core::restart::clear(&self.session_full);
+        self.push(t("↻ 收到重启请求 · 正在重载（会话保留）", "↻ restart requested · reloading (the session is kept)"), Tone::Muted);
+        self.request_restart();
+    }
+
     fn request_restart(&mut self) {
         self.restart = Some(RestartRequest {
             resume: (self.session_holds_content || self.prompt_sent).then(|| self.session_full.clone()),
