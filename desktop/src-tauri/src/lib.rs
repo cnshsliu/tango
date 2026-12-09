@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tango_client::frame::Frame;
 use tango_client::{Child, Line, Spec};
 use serde_json::{json, Value};
 

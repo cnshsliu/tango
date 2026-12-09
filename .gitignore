@@ -4,6 +4,8 @@ dist
 *.log
 tui/target/
 desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/dist/
 # tauri-build writes these from capabilities/ at compile time
 desktop/src-tauri/gen/
 .DS_Store

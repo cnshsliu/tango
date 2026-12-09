@@ -71,8 +71,11 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # the end-to-end test drives the real serve binary from the repository's target/
+      # the end-to-end test drives the real serve binary from the repository's target/; the
+      # desktop crate's build script takes tui/target/debug/tango-tui as its sidecar
       - run: cargo build --locked -p tango-core --bins
+      - run: cargo build --locked
+        working-directory: tui
       - run: cargo test --locked
         working-directory: desktop/src-tauri
       - run: node --test ui/tests/view.test.mjs
@@ -180,6 +183,42 @@ jobs:
           path: |
             out/*.tar.gz
             out/*.zip
+          retention-days: 14
+
+  # The macOS app bundle: the window, the tango binary it ships as its sidecar, and the icon.
+  # The build is the release one, so the artifact is what a user would run.
+  desktop-bundle:
+    name: bundle Tango.app
+    needs: [desktop]
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tui
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+          key: bundle
+      # no certificate on the runner: the script falls back to an ad-hoc signature and says so
+      - run: desktop/package-macos.sh
+      - name: smoke test the bundle
+        run: |
+          set -euo pipefail
+          app=desktop/dist/Tango.app
+          plutil -lint "$app/Contents/Info.plist"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/tango" --version
+          # no window server on the runner: start the backend on a copied-out page check only
+          TANGO_HOME="$(mktemp -d)" "$app/Contents/MacOS/tango" doctor | head -n 2
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Tango-desktop-macos
+          path: desktop/dist/*.zip
           retention-days: 14
 
   release:

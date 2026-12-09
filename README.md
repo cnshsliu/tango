@@ -1004,6 +1004,20 @@ window can hold (a conversation, panels, dialogs).
 cd desktop/src-tauri && cargo run    # TANGO_BIN picks the serve binary, else `tango` on PATH
 ```
 
+`desktop/package-macos.sh` makes the app a user can double-click: `cargo build --release` in `tui/`
+(the `tango` binary) and in `desktop/src-tauri`, then a `desktop/dist/Tango.app` whose
+`Contents/MacOS/tango` is that binary as the window's sidecar, with `Info.plist` from
+`desktop/packaging/Info.plist`, the icon, and a zip beside it. It signs with a Developer ID when
+the keychain has one and ad-hoc otherwise (an ad-hoc build runs on the machine that made it and is
+what CI produces; notarization is the distributor's step and is not done here). The sidecar is
+also why a plain `cargo build` in `desktop/src-tauri` needs `tui/target/debug/tango-tui` to exist
+first — `build.rs` copies it to `binaries/tango-<target triple>`, where Tauri's bundler looks.
+The icons come from `scripts/desktop-icons.py`, which rasterises every PNG itself (no image
+library) and assembles the `.icns` and `.ico` containers, so the set is reproducible byte for byte.
+Inside the bundle the window runs its own `Contents/MacOS/tango` — never whatever `tango` is on
+`PATH` — and `TANGO_BIN` overrides both; opened from Finder (working directory `/`) it starts the
+session in `$HOME`.
+
 Nothing else is needed to build it: the frontend is plain ES modules in `desktop/ui` with no
 bundler, no framework and no npm install, and `tauri.conf.json` points `frontendDist` at that
 directory, so `cargo build` alone produces a runnable app. (The plan called for TypeScript + a
@@ -1034,9 +1048,8 @@ queued prompts and steer, image attachments (paste or pick), the model and effor
 permission-mode picker, and the `?choice` / `?todos` / `?suggest` panels.
 
 Not in the window yet: time travel (`timeline` / `rewind`), forking, hooks and the project-trust
-prompt, `/goal` and `/loop` controls, system notifications, and packaged installers
-(`bundle.active` is false: `cargo run` and `cargo build` work, `tauri build` and signing are the
-next step). The window has no terminal and no Vim mode.
+prompt, `/goal` and `/loop` controls, system notifications, and installers beyond the macOS `.app`
+(no `.dmg`, no Windows/Linux bundles yet). The window has no terminal and no Vim mode.
 
 ## TUI
 

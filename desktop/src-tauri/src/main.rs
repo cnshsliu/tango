@@ -61,15 +61,44 @@ fn ui_error(message: String) {
     eprintln!("tango desktop ui: {message}");
 }
 
-/// Where serve lives: `TANGO_BIN` when a packaged app points at its sidecar, else `tango` on PATH.
+/// Where serve lives: `TANGO_BIN`, else the sidecar that sits next to this executable in a
+/// bundle, else `tango` on PATH.
 #[tauri::command]
 fn tango_bin() -> String {
     tango_client::default_bin().to_string_lossy().into_owned()
 }
 
+/// The packaged app's own `tango`, when there is one next to the executable
+/// (`Tango.app/Contents/MacOS/tango`): the bundle runs its session on the binary it ships,
+/// never on whatever `tango` happens to be in the user's PATH.
+fn sidecar() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let name = if cfg!(windows) { "tango.exe" } else { "tango" };
+    let path = dir.join(name);
+    path.is_file().then_some(path)
+}
+
 fn main() {
     tauri::Builder::default()
         .setup(|app| {
+            if std::env::var_os("TANGO_BIN").is_none() {
+                if let Some(sidecar) = sidecar() {
+                    // set before any child can start: `Backend` reads TANGO_BIN when it spawns
+                    // serve
+                    unsafe { std::env::set_var("TANGO_BIN", sidecar) };
+                }
+            }
+            // launched from Finder the working directory is `/`; a session rooted there would
+            // see no project at all
+            let at_root = std::env::current_dir()
+                .map(|d| d == std::path::Path::new("/"))
+                .unwrap_or(false);
+            if at_root {
+                if let Some(home) = std::env::var_os("HOME") {
+                    let _ = std::env::set_current_dir(home);
+                }
+            }
             let backend = Backend::new(Arc::new(Window(app.handle().clone())));
             app.manage(backend);
             Ok(())

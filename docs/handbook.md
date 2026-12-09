@@ -622,8 +622,15 @@ What the window does:
   `?suggest` too; `?done` ticks the one being worked off.
 
 Not there yet: rewind and the timeline, forking a session, project-trust prompts, `/goal` and
-`/loop` controls, system notifications, and a packaged installer — build it with `cargo run` for
-now.
+`/loop` controls, and system notifications.
+
+To get something you can double-click, run `desktop/package-macos.sh` on a macOS checkout. It
+builds the release binaries, puts the window in `Tango.app` with `tango` beside it as its sidecar
+(so the app runs the session on the binary it ships, not on one in `PATH`), adds the icon and
+signs the bundle — with a Developer ID from the keychain if there is one, ad-hoc otherwise — and
+leaves `Tango.app` and a zip in `desktop/dist/`. An ad-hoc build opens on the machine that built
+it; on another Mac Gatekeeper asks first (right-click → Open). Notarization needs an Apple ID and
+is left to whoever distributes the build.
 
 ## Terminal fonts and fallback
 

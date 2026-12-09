@@ -25,10 +25,25 @@
     "withGlobalTauri": true
   },
   "bundle": {
-    "active": false,
-    "targets": "all",
+    "active": true,
+    "targets": [
+      "app"
+    ],
     "icon": [
-      "icons/icon.png"
-    ]
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "externalBin": [
+      "binaries/tango"
+    ],
+    "macOS": {
+      "minimumSystemVersion": "11.0"
+    },
+    "category": "DeveloperTool",
+    "shortDescription": "Tango, in a window",
+    "longDescription": "The same tango session as the terminal: a window over the serve protocol."
   }
 }
