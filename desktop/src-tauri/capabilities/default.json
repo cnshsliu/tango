@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The window: its own commands, and no shell or filesystem plugin (serve does that work).",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

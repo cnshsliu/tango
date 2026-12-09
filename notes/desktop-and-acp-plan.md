@@ -1,6 +1,6 @@
 # Tango 多界面方案：保留 TUI，新增 Tauri 桌面端与 ACP
 
-> 状态：阶段 0 与阶段 B（ACP）已完成（2026-12-09）；阶段 A（桌面端）未动代码。日期：2026-12-08。
+> 状态：阶段 0、阶段 B（ACP）与阶段 A 的 MVP（Tauri 窗口）已完成（2026-12-09）。日期：2026-12-08。
 > ACP 部分依据当天读取的官方文档（初始化、提示回合两页）；传输层、权限请求与工具调用的字段，
 > 以及各客户端的现状，来自已有了解，动手前需按官方 schema 复核一次。
 
@@ -117,6 +117,26 @@ desktop/
 ### 4.7 工作量
 
 阶段 0 之后，MVP 约 8–12 个工作日的 agent 会话（前端是大头，估计 5–8k 行 TypeScript）。
+
+### 4.8 落地（2026-12-09，MVP 已完成）
+
+- 位置：`desktop/`（`src-tauri` 是独立 workspace、独立 target，与 `tui/` 同理）。
+- **与 4.2/4.4 的差异**：前端不做构建——没有 TypeScript、没有 Preact/Solid、没有 Vite，只有
+  `desktop/ui` 里的原生 ES 模块和一份 CSS，`frontendDist` 直接指向它。理由：打包链上少一层
+  Node（`cargo build` 一个命令就是可运行的应用），改一行样式不用等构建；而这一层确实只需要
+  「帧 → DOM」。为了以后换框架不返工，`ui/view.js` 是纯视图模型（无 DOM，`node --test` 覆盖），
+  `ui/markdown.js` 先转义再格式化（模型的输出当不可信输入）。
+- **分工按 4.2 落实**：`?choice` / `?todos` / `?suggest` / `?done` 由 `tango_core::markers` 读，
+  工具行摘要由 `tango_core::tool_brief` 给，两者都经 Tauri 命令（`markers`、`brief`）交给页面；
+  页面只决定「落在会话的哪里」。
+- **可测性按 4.6 落实**：`Backend` 接受 `Emit` 而不是 `AppHandle`，所以没有窗口也能跑——
+  `tests/desktop.rs` 用真 serve + 假模型跑「打开 → 提问 → 工具 → 权限 → 回答 → 中断」（1.5 s 内）
+  和会话切换（`_epoch` 标记，旧子进程的迟到帧被丢弃）。前端 `?` 上述两个纯模块有 13 项 node 测试。
+- 前端命令面仍是 serve 的 JSON 行（`prompt`、`permission`、`interrupt`、`history`、`sessions`、
+  `models`、`permissions_add`、`set_model`、`set_mode`、`steer`），前端自己编号，协议没有新增。
+- 未做：时间线与回退、分叉、hook 与信任提示、`/goal` `/loop`、系统通知、`bundle.active`
+  仍为 false（`cargo run` / `cargo build` 可用，`tauri build`、签名、公证与 sidecar 打包是下一步），
+  以及 4.5 里那条「帧名三处一致」的 guard 检查（现在靠 `tests/schema.rs` 与 TUI 测试各自盯一侧）。
 
 ## 5. 阶段 B：ACP 适配器（`tango acp`）
 

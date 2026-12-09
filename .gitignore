@@ -3,6 +3,9 @@ dist
 .env
 *.log
 tui/target/
+desktop/src-tauri/target/
+# tauri-build writes these from capabilities/ at compile time
+desktop/src-tauri/gen/
 .DS_Store
 
 # cargo workspace artifacts (the Rust port)

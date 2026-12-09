@@ -993,6 +993,51 @@ What is not mapped yet: `?choice` / `?todos` / `?suggest` stay in the assistant'
 (no panel), and steering a running turn has no ACP method — a prompt sent while one runs waits
 for it. One session per connection: a second `session/new` replaces the child.
 
+## Desktop app (Tauri)
+
+`desktop/` is the same session in a window: Tauri 2, the system WebView, and `tango serve` started
+as a child exactly as the TUI starts it. It is a second client of the serve protocol, not a second
+agent — a feature that lands in serve lands in the window, and the window holds only what a
+window can hold (a conversation, panels, dialogs).
+
+```sh
+cd desktop/src-tauri && cargo run    # TANGO_BIN picks the serve binary, else `tango` on PATH
+```
+
+Nothing else is needed to build it: the frontend is plain ES modules in `desktop/ui` with no
+bundler, no framework and no npm install, and `tauri.conf.json` points `frontendDist` at that
+directory, so `cargo build` alone produces a runnable app. (The plan called for TypeScript + a
+lightweight framework + Vite; a bundler would have put Node between `cargo build` and the app and
+a build step between changing a line of CSS and seeing it, for a UI that is a thousand lines of
+DOM code. The frame→view model is still separated — `ui/view.js`, tested by `node --test` — so a
+framework can come later without touching Rust.)
+
+What decides, in Rust, for both faces:
+
+| question | answered by |
+| --- | --- |
+| what a `?choice` / `?todos` / `?suggest` / `?done` message asks | `tango_desktop::markers`, using `tango_core::markers` — the same grammar the TUI and `tango acp` read |
+| what a tool call says on its line | `tango_desktop::brief`, using `tango_core::tool_brief` |
+| the session, the frames, the interrupt, the permission answer | `tango_desktop::Backend` — `tango_client::Child`, one child, `_epoch` on every frame so a replaced child's late output is dropped |
+
+`Backend` takes an `Emit` sink instead of a Tauri `AppHandle`, so all of it runs without a window:
+`desktop/src-tauri/tests/desktop.rs` drives the real `tango serve` and a local fake model through
+open → prompt → tool → permission → answer → interrupt (under 1.5 s, the TUI's budget), and a
+session switch. The window sends its commands as the JSON lines serve already documents
+(`prompt`, `permission`, `interrupt`, `history`, `sessions`, `models`, …): the frontend owns its
+request ids, so nothing is added to the protocol.
+
+The window covers the MVP scope: sessions (list, new, switch), the conversation with streamed
+markdown, collapsible thinking and tool lines (a call's command, its output, its duration),
+permission asks with allow / reject / "always" (the same rules the TUI's `a` saves), interrupt,
+queued prompts and steer, image attachments (paste or pick), the model and effort picker, the
+permission-mode picker, and the `?choice` / `?todos` / `?suggest` panels.
+
+Not in the window yet: time travel (`timeline` / `rewind`), forking, hooks and the project-trust
+prompt, `/goal` and `/loop` controls, system notifications, and packaged installers
+(`bundle.active` is false: `cargo run` and `cargo build` work, `tauri build` and signing are the
+next step). The window has no terminal and no Vim mode.
+
 ## TUI
 
 `tui/` holds the Rust client (ratatui + crossterm): `cargo build --release` in `tui/`, then run
@@ -1582,7 +1627,10 @@ tui/src/                     the TUI (a Rust binary that embeds the core): app.r
                              launch.rs the entry, keys.rs the key actions, lang.rs the two languages
 crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
                              binary, run as tango hooks and by CI
-shared/                      tables the core reads at compile time (the built-in model list)
+crates/tango-client/         the client side of serve (spawn, framing) — TUI, ACP and desktop share it
+crates/tango-acp/            `tango acp`: the Agent Client Protocol face
+desktop/src-tauri/           the Tauri window: Backend over the same serve child (own workspace)
+desktop/ui/                  the window's page: ES modules, no bundler, no framework
 ```
 
 Design rules (keep them):

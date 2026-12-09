@@ -590,6 +590,41 @@ answer as text), steering a prompt that is already running (the new prompt waits
 without an ACP equivalent — it is sent as a `_tango/event` notification, which editors that do
 not know it simply ignore.
 
+## The desktop window
+
+`desktop/` builds a macOS/Windows/Linux window over the same session the terminal shows. Run it
+from a checkout:
+
+```sh
+cd desktop/src-tauri && cargo run
+```
+
+It starts `tango serve` itself (`TANGO_BIN` picks which binary, else `tango` on `PATH`), so the
+first launch needs a working `tango` install. The window is a client, not a separate agent: the
+session it opens is a normal session — it appears in `/sessions` and `tango --sessions`, and it
+can be reopened in either face.
+
+What the window does:
+
+- **Sessions** — the left rail lists them; `＋` starts a new one in the same directory, a row
+  reopens one (the transcript redraws first).
+- **The conversation** — streamed answers rendered as markdown, thinking collapsible, a gear line
+  per tool call that opens to its command and output. A failed call says so.
+- **Permission asks** — a dialog with allow, reject, and "always" (which saves the same rules the
+  TUI's `a` saves, then allows this one).
+- **Interrupt** — the ■ button stops the running turn at once, like Ctrl+C in the terminal.
+- **Composing** — Enter sends, Shift+Enter makes a new line; while a turn runs, Enter queues the
+  text (the queue badge sends one early — that is a steer, the window's Alt+Enter); Alt+Enter
+  steers at once. Images can be pasted or picked with `@`.
+- **Model, effort and mode** — the model chip opens the picker (type to filter; effort travels
+  with the choice), the mode chip offers Default / Ask / Auto / Read-only.
+- **Questions** — a `?choice` block becomes buttons, `?todos` items land in the rail's to-do list,
+  `?suggest` too; `?done` ticks the one being worked off.
+
+Not there yet: rewind and the timeline, forking a session, project-trust prompts, `/goal` and
+`/loop` controls, system notifications, and a packaged installer — build it with `cargo run` for
+now.
+
 ## Terminal fonts and fallback
 
 Tango is a terminal UI: it writes characters and colours, and **the terminal's font draws every

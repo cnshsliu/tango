@@ -1,0 +1,29 @@
+[package]
+name = "tango-desktop"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "The Tauri shell of tango: a window over the same `tango serve` the TUI drives"
+
+# its own target/ and its own packaging: like tui/, not a workspace member
+[workspace]
+
+[lib]
+name = "tango_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "tango-desktop"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# the same client the TUI and the ACP adapter use: spawn serve, framing, commands
+tango-client = { path = "../../crates/tango-client" }
+# the chat's marker grammar and a tool call's one-line summary — decided in Rust, drawn in the UI
+tango-core = { path = "../../crates/tango-core" }

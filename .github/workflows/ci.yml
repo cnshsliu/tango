@@ -53,6 +53,31 @@ jobs:
       - run: cargo test --release --locked
         working-directory: tui
 
+  # The desktop shell: its backend is tested against the real serve (no window), and the page's
+  # pure pieces under Node. macOS only for now — a Windows/Linux desktop job joins when the
+  # bundled installers do.
+  desktop:
+    name: desktop shell
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # the end-to-end test drives the real serve binary from the repository's target/
+      - run: cargo build --locked -p tango-core --bins
+      - run: cargo test --locked
+        working-directory: desktop/src-tauri
+      - run: node --test ui/tests/view.test.mjs
+        working-directory: desktop
+
   # The same Rust tests on Windows.
   check-windows:
     name: check and test (windows)
@@ -82,7 +107,7 @@ jobs:
 
   build:
     name: package ${{ matrix.platform }}
-    needs: [check, check-windows]
+    needs: [check, check-windows, desktop]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

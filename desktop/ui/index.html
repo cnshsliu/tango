@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Tango</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside id="rail">
+        <header class="rail-head">
+          <span class="wordmark">tango</span>
+          <button id="new-session" class="ghost" title="新会话 / New session">＋</button>
+        </header>
+        <div id="session-list" class="session-list"></div>
+        <div class="rail-foot">
+          <div id="todos-head" class="section-head">
+            <span>待办 · To-dos</span><span id="todos-count" class="dim"></span>
+          </div>
+          <div id="todos" class="todos"></div>
+        </div>
+      </aside>
+
+      <main id="main">
+        <header id="topbar">
+          <div id="session-name" class="session-name">—</div>
+          <div id="status" class="status"></div>
+          <button id="interrupt" class="danger hidden" title="中断 / Interrupt">■ 停止</button>
+        </header>
+        <section id="chat" aria-live="polite"></section>
+        <section id="choices" class="choices hidden"></section>
+        <section id="composer">
+          <div id="attachments" class="attachments"></div>
+          <textarea id="input" rows="1" placeholder="问点什么… / Ask something… (Enter 发送 · Shift+Enter 换行)"></textarea>
+          <div class="composer-foot">
+            <label class="attach" title="附图 / Attach an image">
+              @<input id="file" type="file" accept="image/*" multiple hidden />
+            </label>
+            <button id="model" class="ghost" title="模型 / Model">model</button>
+            <button id="queue-btn" class="ghost hidden">排队 · Queue <span id="queue-n">0</span></button>
+            <span id="mode" class="dim"></span>
+            <span class="spacer"></span>
+            <button id="send" class="primary">发送</button>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <dialog id="permission" class="dialog">
+      <form method="dialog">
+        <h2 id="perm-title">权限 · Permission</h2>
+        <p id="perm-reason" class="dim"></p>
+        <pre id="perm-call" class="call"></pre>
+        <p id="perm-rules" class="dim small"></p>
+        <div class="dialog-actions">
+          <button value="always" id="perm-always" class="ghost">本会话不再问 · Always</button>
+          <button value="reject" id="perm-reject" class="ghost">拒绝 · Reject</button>
+          <button value="allow" id="perm-allow" class="primary" autofocus>允许 · Allow</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="picker" class="dialog">
+      <form method="dialog">
+        <h2 id="picker-title">模型 · Model</h2>
+        <input id="picker-filter" placeholder="筛选… / filter" autocomplete="off" />
+        <div id="picker-list" class="picker-list"></div>
+      </form>
+    </dialog>
+
+    <div id="toast" class="toast hidden"></div>
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
