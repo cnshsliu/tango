@@ -4625,8 +4625,10 @@ impl App {
     }
 
     /// A retry line is the newest thing shown: the next attempt replaces it in place, so a
-    /// run of retries stays one line. Output between two retries means the older line is
-    /// history (the turn's own text after it) and it stays.
+    /// run of retries stays one line — a timeout or a stalled stream (`connection timed out`,
+    /// `stream stalled: no data for 180s`) is a retry like any other and reads the same way.
+    /// Output between two retries means the older line is history (the turn's own text after
+    /// it) and it stays.
     fn push_retry(&mut self, text: String) {
         let retry = |l: &ChatLine| l.tone == Tone::Muted && l.text.starts_with("⟳ ");
         if self.lines.last().is_some_and(retry) {
@@ -22515,6 +22517,32 @@ mod tests {
             .collect();
         assert_eq!(retries, ["⟳ retry 2/3: HTTP 503"]);
         assert_eq!(app.lines.len(), 1, "the first attempt's line is gone");
+    }
+
+    #[test]
+    fn a_stalled_stream_retry_replaces_the_timeout_line_too() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // the exact line serve builds for a stream that goes quiet (transport.rs): a timeout
+        // is a retry like any other, so a run of them is one line, the newest attempt
+        let reason = "stream stalled: no data for 180s";
+        for attempt in 1..=3u64 {
+            let text = tango_core::modelutil::retry_text(attempt, 10, reason, 1000.0);
+            app.frame(
+                json!({"type": "retry", "attempt": attempt, "max": 10, "reason": reason,
+                    "delayMs": 1000, "text": text}),
+                &mut serve,
+            );
+        }
+        let retries: Vec<&str> = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.starts_with("⟳ "))
+            .collect();
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert!(retries[0].contains("第 3/10 次重试"), "{}", retries[0]);
+        assert!(retries[0].contains(reason), "{}", retries[0]);
     }
 
     #[test]
