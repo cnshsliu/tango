@@ -214,7 +214,31 @@ pub fn post_json(
         for (k, v) in headers {
             q = q.set(k, v);
         }
-        let (reason, wait_hint) = match q.send_string(&payload) {
+        // send on a helper thread: until the response's first line arrives, send_string blocks
+        // in ureq's read (up to the read timeout, 3 min) where no interrupt can reach it. The
+        // wait gives way to an interrupt the way the stream does; an abandoned request ends on
+        // its own at the timeout, and nothing waits for it.
+        let (tx, rx) = mpsc::channel();
+        let body = payload.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(q.send_string(&body));
+        });
+        let sent = loop {
+            match rx.recv_timeout(LINE_TICK) {
+                Ok(res) => break res,
+                Err(mpsc::RecvTimeoutError::Timeout) if r.abort.load(Ordering::Relaxed) => {
+                    return Err(StreamFail::aborted());
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(StreamFail::plain(format!(
+                        "{}: the request thread ended without an answer",
+                        spec["id"].as_str().unwrap_or("?")
+                    )));
+                }
+            }
+        };
+        let (reason, wait_hint) = match sent {
             Ok(res) => return Ok(res),
             Err(ureq::Error::Status(code, res)) => {
                 if !RETRY_STATUS.contains(&code) || attempt >= max {
@@ -444,6 +468,58 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    /// A model that takes the request and sends nothing back (the TUI's `connecting · ↓0`): an
+    /// interrupt must end the wait for the response headers too, not only a stream under way.
+    #[test]
+    fn an_interrupt_ends_the_wait_for_a_response_that_never_starts() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let saved = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        // reads the whole request, then never answers: ureq waits for the status line
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { break };
+                let mut buf = [0u8; 65536];
+                let mut seen = Vec::new();
+                while let Ok(k) = s.read(&mut buf) {
+                    if k == 0 {
+                        break;
+                    }
+                    seen.extend_from_slice(&buf[..k]);
+                    let t = String::from_utf8_lossy(&seen).into_owned();
+                    if let Some(h) = t.find("\r\n\r\n") {
+                        let len = t[..h].lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+                        if seen.len() - h - 4 >= len {
+                            break;
+                        }
+                    }
+                }
+                held.push(s);
+            }
+        });
+        let abort = Arc::new(AtomicBool::new(false));
+        let timer = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            timer.store(true, Ordering::Relaxed);
+        });
+        let spec = json!({"id": "t/m", "api": "openai-completions", "baseUrl": format!("http://{addr}/v1"), "apiKey": "k", "retries": 0});
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let r = Request { spec: &spec, req: &req, retries: Some(0.0), abort: abort.clone() };
+        let t0 = std::time::Instant::now();
+        let out = stream(&r, &mut |_| {}, &mut |_| {});
+        let elapsed = t0.elapsed();
+        match saved {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        assert!(matches!(&out, Err(e) if e.aborted), "{out:?}");
+        assert!(elapsed < Duration::from_secs(2), "the interrupt waited {elapsed:?} for headers");
+    }
 
     /// A model that keeps one SSE line going a byte at a time: no newline arrives for seconds.
     #[test]

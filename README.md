@@ -403,7 +403,9 @@ in the background (`cmd &`) does not wait for it: its output is drained for 100 
 exits and the turn moves on.
 The model's stream obeys the same rule: an interrupt is honored within 100 ms even while the
 model is in the middle of a line it has not ended (a slow provider cannot hold a Ctrl+C by
-never sending a newline); the socket's own read is left to finish on its own.
+never sending a newline), and so is the wait before the response starts — a provider that took
+the request and has not sent its status line yet (the TUI's `connecting · ↓0`) cannot hold one
+either; the socket's own read is left to finish on its own (at its 3-minute read timeout).
 
 | Event | When | Fields (match field first) |
 | --- | --- | --- |
