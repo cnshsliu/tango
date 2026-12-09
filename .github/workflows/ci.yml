@@ -187,9 +187,14 @@ jobs:
 
   # The macOS app bundle: the window, the tango binary it ships as its sidecar, and the icon.
   # The build is the release one, so the artifact is what a user would run.
+  #
+  # On tags and on a manual run, not on every push: the job needs a macOS arm64 hosted runner,
+  # and that pool starves often enough that GitHub gives up after 15 minutes in the queue and
+  # fails the run without running a step. `gh workflow run ci` builds it any time.
   desktop-bundle:
     name: bundle Tango.app
     needs: [desktop]
+    if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: macos-15
     timeout-minutes: 40
     steps:
