@@ -24,6 +24,7 @@ usage:
   tango task rm <name>   remove a task
   tango task run [--loop]  run due tasks once, or keep running as a daemon
   tango serve            JSONL protocol on stdin/stdout for external UIs (TUI, web)
+  tango acp              Agent Client Protocol (ACP v1) on stdin/stdout: Zed and other editors
   tango doctor           the /doctor checks in the shell (git, keys, proxy, servers); no session
   tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
                           no argument shows who is logged in

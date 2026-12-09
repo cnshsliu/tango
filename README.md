@@ -183,6 +183,7 @@ tango login [grok]      log in to a provider in the browser (grok: a PKCE sessio
 tango logout [grok]     forget that login
 tango tui              start the TUI in this process (an interactive launch does the same; `TANGO_TUI=<path>` picks another binary)
 tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
+tango acp              Agent Client Protocol (ACP v1) on stdin/stdout — Zed and other editors (see "ACP (editors)")
 tango task list        scheduled tasks (also `tango task` alone)
 tango task add <name> <interval> <prompt...> [--mode auto|readonly]
 tango task rm <name>   delete a task
@@ -944,6 +945,53 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | memory and skills | `memory` (→ `text`, `path`), `remember` (`text`), `skills` (→ `skills`), `preset_save` / `preset_get` (`name`, `text`), `preset_list` (→ `presets`), `init` (`force`; writes AGENTS.md) |
 | models and agents | `agents_show` (→ `roles`, `driver`, `subAgents`: name, readonly, model, description), `agents_set` (`role`, `model`) |
 | usage and diagnostics | `usage` / `stats` (requests and cost by model and session), `insights` (→ `path` of an HTML report), `doctor` (→ `checks`), `snapshot` (`action` `size` | `prune`, `arg` for prune: `7d` / `<N>d` / `all` / a session id; size → `sessions` with `bytes` / `files` / `idleMs` / `cwd` / `topic`, prune → `removed`, `kept`, `freedBytes`; the live session is kept unless named), `debug_zip` (→ `path`), `mcp_list` (→ `servers` with `target` / `error`, `catalog`), `mcp_add` (`name`; → `added`, `auth`), `plugins_list` (→ `plugins`) |
+
+## ACP (editors)
+
+`tango acp` speaks the [Agent Client Protocol](https://agentclientprotocol.com/) (v1) over
+stdin/stdout, so an editor that supports ACP can use Tango as its agent without installing any of
+Tango's own interfaces. The adapter is a thin process between two protocols it does not change:
+ACP JSON-RPC on the client side, and the same `tango serve` (above) on the other. One ACP
+connection is one Tango session; `session/load` and `session/resume` open one by id.
+
+```json
+// Zed: ~/.config/zed/settings.json
+{
+  "agent_servers": {
+    "tango": { "command": "tango", "args": ["acp"] }
+  }
+}
+```
+
+The adapter reads the protocol's own types; the shipped binary has no dependency on a protocol
+crate, and the suite reads every line it emits back with the official schema
+(`crates/tango-acp/tests/schema.rs`), so the wire cannot drift from the spec.
+
+| ACP | what happens |
+| --- | --- |
+| `initialize` | protocol v1; advertises `loadSession`, `session/list`, `session/resume`, image prompts; no `fs/` or `terminal/` client capabilities — Tango uses its own tools |
+| `session/new` (`cwd`) | starts a serve child in that cwd; answers with its session id and the modes |
+| `session/load` / `session/resume` | starts serve with `TANGO_RESUME=<id>`; `load` replays the transcript as `user_message_chunk` / `agent_message_chunk` / `tool_call`+`tool_call_update` **before** it answers |
+| `session/prompt` | text, `@path` links, embedded text and images (written to a temp file and sent as any attachment); `/compact` is the adapter's own command and is advertised in `available_commands_update` |
+| `session/update` | text deltas → `agent_message_chunk` (one message id per turn), thinking → `agent_thought_chunk`; a tool call → `tool_call` then `tool_call_update` as its arguments parse and when it ends (`kind` from the tool name: bash → `execute`, write/edit → `edit`, grep/find → `search`, …); `turn_end` → `usage_update` (`used`, `size`, `cost`) |
+| `session/request_permission` | serve's `permission_request` becomes this request; the answer becomes the `permission` command. `_meta.tango` carries serve's `reason`, `brief` and the rules `always` would save |
+| `session/cancel` | `interrupt`; the turn answers `stopReason: "cancelled"` (a pending permission is answered `cancelled` too) |
+| `session/set_mode` | offers `default` (`confirm`), `auto`, `readonly` and `plan`; answers with `current_mode_update` |
+| `session/list` | the sessions Tango knows, newest state, as `sessionId` / `cwd` / `title` / `updatedAt` |
+
+Stop reasons: `stop` → `end_turn`, an interrupt → `cancelled`, a content-policy refusal →
+`refusal`, Tango's tool-round fuse (`maxTurns`) → `max_turn_requests`; any other failure is a
+JSON-RPC error with serve's message.
+
+Frames the protocol has no home for — `retry`, `predict`, `diagnostics`, `task_progress`,
+`cwd_missing`, `steered`, `trust_request`, and a `notice` when the client did not advertise
+`session.notices` — go out as one custom notification, `_tango/event` (`sessionId`, `event`, and
+`frame` with the serve frame as it came). A client that ignores unknown methods loses nothing it
+was already showing; ACP allows custom methods with a leading `_`.
+
+What is not mapped yet: `?choice` / `?todos` / `?suggest` stay in the assistant's text as written
+(no panel), and steering a running turn has no ACP method — a prompt sent while one runs waits
+for it. One session per connection: a second `session/new` replaces the child.
 
 ## TUI
 

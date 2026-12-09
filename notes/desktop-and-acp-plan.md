@@ -1,6 +1,6 @@
 # Tango 多界面方案：保留 TUI，新增 Tauri 桌面端与 ACP
 
-> 状态：阶段 0 已完成（2026-12-09，`acb64d3`、`ea9bc8b`）；阶段 A、B 未动代码。日期：2026-12-08。
+> 状态：阶段 0 与阶段 B（ACP）已完成（2026-12-09）；阶段 A（桌面端）未动代码。日期：2026-12-08。
 > ACP 部分依据当天读取的官方文档（初始化、提示回合两页）；传输层、权限请求与工具调用的字段，
 > 以及各客户端的现状，来自已有了解，动手前需按官方 schema 复核一次。
 
@@ -173,6 +173,22 @@ ACP（Agent Client Protocol，Zed 发起，goose、Gemini CLI、JetBrains 等支
 ### 5.5 工作量
 
 约 2–3 个工作日的 agent 会话（依赖阶段 0 的 `tango-client`）。
+
+### 5.6 落地（2026-12-09，已完成）
+
+- 位置：`crates/tango-acp`（lib + `tango-acp` 测试用二进制）。`tango acp` 在 `tui/src/main.rs` 的
+  `entry()` 最前面分流，直接跑库里的 `serve_stdio()`，不碰终端；打包的 `tango` 因此自带这张脸，
+  安装包不加文件。
+- 协议类型手写（`src/wire.rs`），字段逐个对照 `agent-client-protocol-schema` 1.23.1；
+  该 crate **只作为 dev-dependency**，把适配器写出的每一行读回来（`tests/schema.rs`）。
+  没引入官方 SDK：它是 async 连接驱动（tokio/futures），而这里只有两个同步通道。
+- 映射在 `Adapter`（纯状态机，返回 `Intent`），IO 外壳只做「读客户端 / 驱动 serve / 写回」，
+  所以映射能逐字节测（24 项单元测试 + 2 项 schema 一致性）。
+- 端到端（`tests/e2e.rs`，真 `tango serve` + 假模型）：初始化 → 新建 → 提问 → 流式 → 工具 →
+  权限往返 → 结束 → 载入回放；取消在 1500 ms 内返回 `cancelled`；stdin EOF 干净退出。
+- 与 5.3 的差异：`session/request_permission` 只给「允许一次 / 拒绝」（`_meta.tango` 里仍列出
+  `always` 会存下的规则）；`_meta` 扩展统一成一条自定义通知 `_tango/event`（ACP 允许 `_` 开头），
+  而不是塞进各自的字段；`?choice` / `?todos` 暂不进面板，按原文留在回答里。
 
 ## 6. 建议的顺序
 

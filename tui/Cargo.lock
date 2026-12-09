@@ -1680,6 +1680,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tango-acp"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tango-client",
+ "tango-core",
+]
+
+[[package]]
 name = "tango-client"
 version = "0.2.0"
 dependencies = [
@@ -1710,6 +1720,7 @@ dependencies = [
  "libc",
  "ratatui",
  "serde_json",
+ "tango-acp",
  "tango-client",
  "tango-core",
  "unicode-width",

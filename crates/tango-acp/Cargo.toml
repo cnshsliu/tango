@@ -1,0 +1,20 @@
+[package]
+name = "tango-acp"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+description = "The Agent Client Protocol face of tango: `tango acp` speaks ACP to an editor and drives `tango serve`"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+# start the serve child and read its frames through the same client the TUI uses
+tango-client = { path = "../tango-client" }
+# the session store (`session/list`) and the tool-call summary a tool_call's title is
+tango-core = { path = "../tango-core" }
+
+[dev-dependencies]
+# the protocol's own types: every line this crate emits is read back by the official schema, so
+# "it went out" and "it is ACP" cannot drift apart. Test-only — the shipped binary depends on
+# none of it.
+agent-client-protocol-schema = { version = "=1.23.1", default-features = false }

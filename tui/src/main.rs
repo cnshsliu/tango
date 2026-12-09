@@ -148,6 +148,11 @@ enum Exit {
 fn entry() {
     use std::io::IsTerminal;
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // `tango acp`: the Agent Client Protocol face. It owns stdin/stdout as the only transport
+    // (no terminal, no alternate screen), so it leaves before launch or the TUI is touched.
+    if raw.first().is_some_and(|a| a == "acp") {
+        std::process::exit(tango_acp::serve_stdio());
+    }
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let utf8: Option<Vec<String>> = raw.iter().map(|a| a.to_str().map(String::from)).collect();
     match utf8.clone().and_then(|args| launch::parse(&args, tty)) {

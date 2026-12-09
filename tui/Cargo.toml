@@ -13,6 +13,8 @@ unicode-width = "0.2.3"
 tango-core = { path = "../crates/tango-core" }
 # the client side of serve (spawn, framing): the same crate the ACP adapter and a desktop face use
 tango-client = { path = "../crates/tango-client" }
+# `tango acp`: the Agent Client Protocol face, for Zed and other editors
+tango-acp = { path = "../crates/tango-acp" }
 
 # the terminal background probe reads the tty's fd directly: a POSIX thing
 [target.'cfg(unix)'.dependencies]

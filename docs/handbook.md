@@ -550,6 +550,45 @@ Until you say yes they stay off; everything else in the file applies right away.
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
 
+## Using Tango inside an editor (ACP)
+
+Zed and other editors that speak the [Agent Client Protocol](https://agentclientprotocol.com/)
+can drive Tango as their agent: the editor keeps its own UI, Tango keeps its own tools,
+permissions and model. Nothing of the terminal UI is involved.
+
+Point the editor at `tango acp` — in Zed:
+
+```json
+// ~/.config/zed/settings.json
+{ "agent_servers": { "tango": { "command": "tango", "args": ["acp"] } } }
+```
+
+Then pick Tango in the editor's agent panel. A session opened there is a normal Tango session:
+`/sessions`, `-c` and `/resume` in the terminal see it, and `session/load` in the editor reopens a
+session you started anywhere.
+
+What carries over, and where:
+
+- **Prompts** — plain text, `@file` links the editor inserts, images. `/compact` works as a
+  command; other slash commands are Tango's terminal UI and are not offered in the editor.
+- **Tools** — every call shows as a running tool, with the command or path as its title, a link
+  to the file it touches, and its output when it ends. `bash` shows as a command, writes as edits.
+- **Permission asks** — Tango's dialog becomes the editor's own: allow once, or reject. The
+  reason and the one-line summary are attached (in `_meta.tango`), and "always allow" rules are
+  listed there too, but the editor's answer is allow/reject only — add a lasting rule in the
+  terminal or in `permissions` in `config.json`.
+- **Modes** — the editor's mode picker offers Default (ask before each tool), Auto, Read-only and
+  Plan; picking one changes the running session's mode.
+- **Thinking** — shown as the editor's thought stream; **usage and cost** update when each round
+  ends.
+- **Cancelling** — the editor's stop interrupts the turn; it comes back as cancelled, not as an
+  error.
+
+Not carried over yet: the `?choice` question panel (`?choice` / `?todos` markers appear in the
+answer as text), steering a prompt that is already running (the new prompt waits), and anything
+without an ACP equivalent — it is sent as a `_tango/event` notification, which editors that do
+not know it simply ignore.
+
 ## Terminal fonts and fallback
 
 Tango is a terminal UI: it writes characters and colours, and **the terminal's font draws every
