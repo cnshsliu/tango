@@ -2070,6 +2070,17 @@ const THINK_WAVE_256: [Color; 8] = [
 ];
 const THINK_FRAME_MS: u128 = 120;
 
+/// The work dot's shapes, one breath: an outline, a dot inside, a fuller one, filled, and back
+/// through the same shapes. Shape only — the rule line picks the colour, so a stalled turn
+/// breathes grey and the band's tone shows through either way. A dot whose colour changed would
+/// be saying something else (a warning, a state); this one only says "still here".
+const DOT_BREATH: [char; 6] = ['○', '⊙', '◉', '●', '◉', '⊙'];
+/// The same breath in ASCII mode, where the circle glyphs may not be in the font.
+const DOT_ASCII: [char; 6] = ['.', ':', '*', 'O', '*', ':'];
+/// Think frames per shape — two of the 120 ms frames, so a breath is about 1.4 s; a shape a
+/// good bit slower than the band, because the dot is read out of the corner of the eye.
+const DOT_SHAPE_FRAMES: u128 = 2;
+
 /// The thinking wave this terminal can show: 24-bit, or the 256-color cube.
 fn think_wave() -> &'static [Color; 8] {
     if supports_truecolor() { &THINK_WAVE } else { &THINK_WAVE_256 }
@@ -14816,7 +14827,7 @@ impl App {
             Vec::new()
         };
         let rule_row = Self::rule_line(
-            &self.work_text(),
+            &self.timed_work_text(),
             rule_right,
             area.width as usize,
             self.theme.style(Tone::Muted),
@@ -15638,7 +15649,8 @@ impl App {
         self.exit_armed.is_some_and(|t| t.elapsed() < EXIT_WINDOW)
     }
 
-    /// "● 12s · ↓14.0k" (a steady dot) while a turn runs, "idle" otherwise.
+    /// "● 12s · ↓14.0k" while a turn runs, "idle" otherwise. The dot here is always `●`; the
+    /// drawing swaps in the breath's shape for the frame (`timed_work_text`).
     /// Lives on the input rule's
     /// left end (and in a custom statusline's {work}); the default status bar no longer carries it.
     /// A foreground tool call is in flight: a ⚙ line still carries its tool id (the result
@@ -15663,6 +15675,23 @@ impl App {
         let now = std::time::Instant::now();
         self.last_output = Some(now);
         self.last_kind = Some((kind, now));
+    }
+
+    /// The work text with its leading dot shaped for the frame — the breath above. Tests and
+    /// anything semantic keep `●`; only the drawing is shaped, so nothing that reads the text
+    /// (a statusline template, a test, a log) sees a moving glyph. Off when animations are off,
+    /// and untouched when the line has no dot (idle, the exit hint).
+    fn timed_work_text(&self) -> String {
+        let work = self.work_text();
+        if !self.busy || !self.animations {
+            return work;
+        }
+        let Some(rest) = work.strip_prefix('●') else {
+            return work;
+        };
+        let set = if self.ascii { &DOT_ASCII } else { &DOT_BREATH };
+        let i = ((self.think_frame / DOT_SHAPE_FRAMES) % set.len() as u128) as usize;
+        format!("{}{rest}", set[i])
     }
 
     fn work_text(&self) -> String {
@@ -15821,15 +15850,17 @@ impl App {
         };
         let mut spans = vec![Span::styled("─ ", dash)];
         let stalled = band == Band::Stalled;
-        let rest = match work.strip_prefix('●') {
+        // the dot is whichever shape the caller shaped it into (the breath), or a plain ●
+        let rest = match work.strip_prefix(|c: char| DOT_BREATH.contains(&c) || DOT_ASCII.contains(&c)) {
             Some(rest) => {
-                // steady while working; greys out with the rest on a stall
+                let glyph = work.chars().next().unwrap_or('●');
+                // steady colour while working; greys out with the rest on a stall
                 let dot = if stalled {
                     dash
                 } else {
                     live.add_modifier(ratatui::style::Modifier::BOLD)
                 };
-                spans.push(Span::styled("●", dot));
+                spans.push(Span::styled(glyph.to_string(), dot));
                 rest.to_string()
             }
             None => work.clone(),
@@ -27246,6 +27277,65 @@ mod tests {
         app.last_output = Some(std::time::Instant::now());
         term.draw(|f| app.draw(f)).unwrap();
         assert_eq!(count(&term), 0, "streaming again is cyan, never violet");
+    }
+
+    /// The dot breathes through its shapes by frame — outline, a dot, a fuller one, filled, and
+    /// back — and only the shape changes: the drawing styles it, so the colour is whatever the
+    /// band is.
+    #[test]
+    fn the_work_dot_breathes_through_its_shapes() {
+        let mut app = App::new();
+        app.busy = true;
+        app.animations = true;
+        app.turn_started = Some(std::time::Instant::now());
+        let shape = |app: &mut App, frame: u128| {
+            app.think_frame = frame;
+            app.timed_work_text().chars().next().unwrap()
+        };
+        // two think frames a shape: ○ ⊙ ◉ ● ◉ ⊙ and round again
+        let got: Vec<char> = (0..13).map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES)).collect();
+        assert_eq!(
+            got,
+            vec!['○', '⊙', '◉', '●', '◉', '⊙', '○', '⊙', '◉', '●', '◉', '⊙', '○'],
+            "{got:?}"
+        );
+        // the rest of the line is untouched: only the first char may differ from the work text
+        app.think_frame = 3 * DOT_SHAPE_FRAMES;
+        let t = app.timed_work_text();
+        let plain = app.work_text();
+        assert!(t.starts_with('●'), "{t}");
+        assert_eq!(&t[3..], &plain[3..], "only the dot moves: {t} vs {plain}");
+        // a steady ● when animations are off, or when the line has no dot at all
+        app.animations = false;
+        assert_eq!(shape(&mut app, 3 * DOT_SHAPE_FRAMES), '●');
+        app.animations = true;
+        app.busy = false;
+        assert_eq!(app.timed_work_text(), App::idle_text());
+        // and the ASCII breath for a font without the circles
+        app.busy = true;
+        app.ascii = true;
+        let got: Vec<char> = (0..6).map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES)).collect();
+        assert_eq!(got, vec!['.', ':', '*', 'O', '*', ':'], "{got:?}");
+    }
+
+    /// Whatever shape the work text carries, the rule draws that shape — it is the caller's
+    /// breath, not a fixed glyph — and the width arithmetic counts it as one cell.
+    #[test]
+    fn the_rule_draws_the_dot_shape_it_is_given() {
+        let plain = ratatui::style::Style::default();
+        let flatten = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        for dot in ['○', '⊙', '◉', '●'] {
+            let work = format!("{dot} running bash · 12s · ↓1.2k");
+            let l = App::rule_line(&work, vec![], 60, plain, plain, Some((5, Band::Tool)));
+            let t = flatten(&l);
+            assert!(t.contains(dot), "{dot} lost: {t}");
+            assert_eq!(display_width(&t), 60);
+        }
     }
 
     #[test]

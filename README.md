@@ -1158,7 +1158,10 @@ model outputs while a tool runs, the band is cyan: the model's output outranks t
 process never counts as a tool in flight — it returned when it started.
 Terminals without 24-bit color get the same band (and the thinking bar's wave) in xterm 256 colors. `/animations off` (saved as
 `"animations": false` in config) keeps the text and drops the motion: steady dot, no band, static
-thinking bar and splash.
+thinking bar and splash. The dot at the left of the work text breathes while a turn runs — an
+outline circle, a dot inside it, a fuller one, filled, and back through the same shapes, about
+1.4 s a breath — and only the *shape* changes: the rule line colours it, so a stalled turn's dot
+breathes grey with everything else. ASCII mode (or a font without the circles) uses `. : * O`.
 An empty session shows a splash: the centered `tango` wordmark in block letters (cyan gradient with
 a twinkle), a dancer and a hint line. The first message drops the dancer and hint but keeps the
 wordmark as the first line of the chat, pinned to the top with blank rows under it, so a screenshot
