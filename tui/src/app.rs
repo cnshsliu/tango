@@ -12994,21 +12994,23 @@ impl App {
 
     // ---------- rendering ----------
 
-    /// Input box rows: the work rule, the tinted block (text rows, then the
-    /// mode · model info row). No blank padding rows: the draft sits right under the rule.
+    /// Input box rows: the work rule, the text rows, the bottom border. No blank padding
+    /// rows: the draft sits right under the rule, the border right under the draft.
     fn input_height(&self, width: u16) -> u16 {
         // the choices panel shows the draft on its own-answer line: the box keeps only its
-        // rule and info row then, so a long answer never grows it under the panel
+        // rule then, so a long answer never grows it under the panel
         if self.own_answer_focused() {
             return 1;
         }
         let text = self.input_layout(Self::input_text_w(width)).lines.len().min(8) as u16;
-        text + 1
+        text + 2
     }
 
-    /// Width the draft wraps at: the block's left bar + gap take INPUT_X columns.
+    /// Width the draft wraps at: the left bar and its gap take INPUT_X columns, and the right
+    /// border keeps one column for itself plus one of air before it, so the text never
+    /// touches the frame.
     fn input_text_w(width: u16) -> u16 {
-        width.saturating_sub(INPUT_X).max(1)
+        width.saturating_sub(INPUT_X + 2).max(1)
     }
 
     /// First screen row of the draft text (right under the rule).
@@ -13016,9 +13018,9 @@ impl App {
         self.input_area.y + 1
     }
 
-    /// Draft rows visible in the block.
+    /// Draft rows visible: the block minus the bottom border row.
     fn input_visible(&self) -> usize {
-        self.input_area.height.saturating_sub(1).max(1) as usize
+        self.input_area.height.saturating_sub(2).max(1) as usize
     }
 
     fn chat_height(&self, area: Rect, input_h: u16) -> usize {
@@ -14861,7 +14863,9 @@ impl App {
                 height: 1,
             },
         );
-        // the tinted block under the rule: mode bar | pad, draft, pad, info row
+        // the box under the rule: text rows between two accent spines, the tint only inside
+        // them, and a real bottom border — the frame cells stay on the terminal's own
+        // background, the tint fills the interior alone
         let block = Rect {
             x: 0,
             y: input_a.y + 1,
@@ -14869,34 +14873,42 @@ impl App {
             height: input_a.height.saturating_sub(1),
         };
         let accent = self.mode_color();
-        f.render_widget(
-            Paragraph::new("").style(Style::default().bg(self.theme.input_bg())),
-            block,
-        );
-        let bar: Vec<Line> = (0..block.height)
-            .map(|_| Line::from(Span::styled("▌", Style::default().fg(accent))))
-            .collect();
-        f.render_widget(
-            Paragraph::new(bar),
-            Rect { width: 1, ..block },
-        );
-        // the box's bottom corners, over the tint. The left one carries the accent: it is
-        // the mode bar's cell, so the spine keeps its colour to the corner however tall the
-        // block is (a one-row box has no other bar to show the mode with). The input text is
-        // drawn after and wins the bottom-right cell if a full-width line reaches it.
+        let text_rows = block.height.saturating_sub(1); // the last block row is the border
         if block.height > 0 && block.width > 0 {
-            let bottom = block.y + block.height - 1;
             let tint = self.theme.input_bg();
+            // interior only: from past the left spine to before the right one, text rows only
             f.render_widget(
-                Paragraph::new(Span::styled("╰", Style::default().fg(accent).bg(tint))),
-                Rect { x: 0, y: bottom, width: 1, height: 1 },
+                Paragraph::new("").style(Style::default().bg(tint)),
+                Rect {
+                    x: 1,
+                    width: block.width.saturating_sub(2),
+                    height: text_rows,
+                    ..block
+                },
             );
-            if block.width >= 2 {
-                f.render_widget(
-                    Paragraph::new(Span::styled("╯", self.theme.style(Tone::Muted).bg(tint))),
-                    Rect { x: block.width - 1, y: bottom, width: 1, height: 1 },
-                );
+            // the spines: the mode colour up both sides, on the plain background
+            if text_rows > 0 {
+                let spines: Vec<Line> = (0..text_rows)
+                    .map(|_| Line::from(Span::styled("▌", Style::default().fg(accent))))
+                    .collect();
+                f.render_widget(Paragraph::new(spines), Rect { width: 1, height: text_rows, ..block });
+                if block.width >= 2 {
+                    let right: Vec<Line> = (0..text_rows)
+                        .map(|_| Line::from(Span::styled("▐", Style::default().fg(accent))))
+                        .collect();
+                    f.render_widget(
+                        Paragraph::new(right),
+                        Rect { x: block.width - 1, width: 1, height: text_rows, ..block },
+                    );
+                }
             }
+            // the bottom border: a real line, corners and dashes in the muted frame colour
+            let w = block.width as usize;
+            let border = format!("╰{}╯", "─".repeat(w.saturating_sub(2)));
+            f.render_widget(
+                Paragraph::new(Span::styled(border, self.theme.style(Tone::Muted))),
+                Rect { y: block.y + text_rows, height: 1, ..block },
+            );
         }
         let text_w = Self::input_text_w(area.width);
         let layout = self.input_layout(text_w);
@@ -16888,17 +16900,20 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(14, 10)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
 
-        // rule + 2 text rows; no pad/footer on a 10-row terminal
-        assert_eq!(app.input_height(14), 3);
-        assert_eq!(app.input_area.y, 6);
+        // rule + 3 text rows + the border; no pad/footer on a 10-row terminal
+        assert_eq!(app.input_height(14), 5);
+        assert_eq!(app.input_area.y, 4);
         assert_eq!(
             terminal.backend_mut().get_cursor_position().unwrap(),
-            Position::new(INPUT_X + 11, 8)
+            Position::new(INPUT_X + 3, 7)
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..14).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        assert_eq!(row(7), "▌ one two thre");
-        assert_eq!(row(8), "╰ e four five╯");
+        // the text stops a column before the right spine, which carries the accent
+        assert_eq!(row(5), "▌ one two th ▐");
+        assert_eq!(row(6), "▌ ree four f ▐");
+        assert_eq!(row(7), "▌ ive        ▐");
+        assert_eq!(row(8), "╰────────────╯");
     }
 
     #[test]
@@ -16941,12 +16956,14 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(
             terminal.backend_mut().get_cursor_position().unwrap(),
-            Position::new(INPUT_X + 7, 12)
+            Position::new(INPUT_X + 7, 11)
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        assert!(row(5).starts_with("▌ line-3"));
-        assert!(row(12).starts_with("╰ line-10"), "{}", row(12));
+        assert!(row(4).starts_with("▌ line-3"));
+        assert!(row(11).starts_with("▌ line-10"));
+        // the bottom border is a real line under the text
+        assert!(row(12).starts_with('╰') && row(12).ends_with('╯'), "{}", row(12));
     }
 
     #[test]
@@ -17329,7 +17346,7 @@ mod tests {
         };
         // scrolling up shows the pill row, shrinking the chat by one row
         assert!(
-            row(&terminal, 0).starts_with("line-07"),
+            row(&terminal, 0).starts_with("line-08"),
             "unexpected first row: {:?}",
             row(&terminal, 0)
         );
@@ -17338,7 +17355,7 @@ mod tests {
         app.push("line-21", Tone::Text);
         app.push("line-22", Tone::Text);
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert!(row(&terminal, 0).starts_with("line-07"));
+        assert!(row(&terminal, 0).starts_with("line-08"));
         // fresh backend: TestBackend's cell diff mangles wide chars when a label grows in place
         let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -21434,21 +21451,24 @@ mod tests {
 
         let mut tall = Terminal::new(TestBackend::new(80, 40)).unwrap();
         tall.draw(|f| app.draw(f)).unwrap();
-        // rule + 1 text row — the mode/model moved to the footer, no info row
-        assert_eq!(app.input_area.height, 2);
+        // rule + 1 text row + the bottom border — the mode/model live in the footer
+        assert_eq!(app.input_area.height, 3);
         let top = app.input_area.y;
         assert_eq!(app.input_text_top(), top + 1);
-        let footer = text(&tall, top + 2);
+        let footer = text(&tall, top + 3);
         assert!(footer.starts_with("/work/x:tango/x"), "footer: {footer}");
         assert!(footer.contains("auto") && footer.contains("claude-opus-5-5"), "footer buttons: {footer}");
         let b = tall.backend().buffer();
+        // the spine carries the mode colour on the terminal's own background — the tint is
+        // interior only, never the frame's
         assert_eq!(b[(0, top + 1)].fg, app.theme.mode_color("auto", false));
+        assert_ne!(b[(0, top + 1)].bg, app.theme.input_bg(), "no tint on the border");
         assert_eq!(b[(40, top + 1)].bg, app.theme.input_bg());
 
         let mut short = Terminal::new(TestBackend::new(80, 20)).unwrap();
         short.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.input_area.height, 2, "same block on short terminals");
-        assert_eq!(app.input_area.y + 2 + 1, 20, "no footer under 24 rows");
+        assert_eq!(app.input_area.height, 3, "same block on short terminals");
+        assert_eq!(app.input_area.y + 3 + 1, 20, "no footer under 24 rows");
     }
 
     #[test]
@@ -24723,7 +24743,7 @@ mod tests {
         assert!(!app.own_answer_focused(), "the second esc steps the panel aside");
         let screen = rows(&mut terminal, &mut app);
         assert!(screen.iter().all(|r| !r.contains("✎其他")), "the line is gone with the panel: {screen:?}");
-        assert_eq!(app.input_area.height, 2, "the box holds a draft row again");
+        assert_eq!(app.input_area.height, 3, "the box holds a draft row and the border again");
     }
 
     #[test]
@@ -27136,15 +27156,19 @@ mod tests {
         assert!(row.ends_with('╮'), "top-right: {row}");
         let bottom = y + app.input_area.height - 1;
         let brow: String = (0..50).map(|x| b[(x, bottom)].symbol()).collect();
-        assert!(brow.starts_with('╰'), "bottom-left: {brow}");
-        assert!(brow.ends_with('╯'), "bottom-right: {brow}");
-        // the bottom-left corner keeps the accent: it is the mode bar rounding the corner, and
-        // a one-row block has no other bar to carry the mode colour
-        assert_eq!(b[(0, bottom)].fg, app.mode_color(), "accent corner: {brow}");
-        // and a mid-block row still shows the bar itself
-        if app.input_area.height > 2 {
-            assert_eq!(b[(0, y + 1)].symbol(), "▌");
-        }
+        assert!(brow.starts_with('╰') && brow.ends_with('╯'), "bottom border: {brow}");
+        assert!(
+            brow.chars().skip(1).take(48).all(|c| c == '─'),
+            "a real bottom line, not an open edge: {brow}"
+        );
+        // the spines carry the mode colour on the terminal's own background — the tint is
+        // interior only, and the text keeps a column of air before the right spine
+        assert_eq!(b[(0, y + 1)].symbol(), "▌");
+        assert_eq!(b[(0, y + 1)].fg, app.mode_color());
+        assert_ne!(b[(0, y + 1)].bg, app.theme.input_bg(), "no tint on the border");
+        assert_eq!(b[(49, y + 1)].symbol(), "▐");
+        assert_eq!(b[(49, y + 1)].fg, app.mode_color());
+        assert_eq!(b[(25, y + 1)].bg, app.theme.input_bg(), "the interior stays tinted");
         // idle keeps the corners too (the box is still a box when nothing runs)
         let mut app = App::new();
         let mut t = Terminal::new(TestBackend::new(50, 14)).unwrap();
