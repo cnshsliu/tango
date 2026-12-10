@@ -1886,6 +1886,10 @@ impl Serve {
                 }
                 sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
             }
+            "reviewing" => {
+                let text = crate::agent::reviewing_notice(sv.ui("zh", "en") == "zh");
+                sv.out.send(json!({"type": "notice", "text": text}));
+            }
             "compacting" => {
                 let trigger = p["trigger"].as_str().unwrap_or("");
                 if trigger == "auto" || trigger == "overflow" {

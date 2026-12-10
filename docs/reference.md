@@ -312,7 +312,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   a failed decision or no `roles.plan` model, executes on the session model directly. The
   yes/no decision stays on the session model and does not walk a group. The plan call does,
   when `roles.plan` is a group or a list. After
-  that execution changes files, the harness runs the `reviewer` sub-agent on the diff. A report
+  that execution changes files, the harness runs the `reviewer` sub-agent on the diff. The screen says `正在复查中` (`Reviewing` in English) when that review starts. A report
   of a real problem is one fix pass on the session model; `没有实质问题` ends the turn.
   `/review` and sub-agents do not enter this path. `/plan` stays the manual gate.
 - `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI

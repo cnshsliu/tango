@@ -61,6 +61,16 @@ pub(crate) fn flow_wants_plan(text: &str) -> bool {
     false
 }
 
+/// The one line the screen shows when a flow review starts. The reviewer itself may think
+/// for a long time with nothing else on screen.
+pub(crate) fn reviewing_notice(zh: bool) -> &'static str {
+    if zh {
+        "正在复查中"
+    } else {
+        "Reviewing"
+    }
+}
+
 /// A reviewer report that asks for nothing. The task tool prefixes a session line, so the
 /// marker is any short line, not necessarily the first.
 pub(crate) fn flow_review_clean(text: &str) -> bool {
@@ -1432,6 +1442,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if diff.trim().is_empty() {
             return false;
         }
+        self.emit("reviewing", json!({}));
         let result = self.run_tool(&json!({
             "id": "flow-review",
             "name": "task",
@@ -2195,6 +2206,8 @@ mod tests {
         assert!(flow_wants_plan("Plan: Yes."));
         assert!(!flow_wants_plan("plan: no"));
         assert!(!flow_wants_plan("yes, I will plan the files"));
+        assert_eq!(reviewing_notice(true), "正在复查中");
+        assert_eq!(reviewing_notice(false), "Reviewing");
         assert!(flow_review_clean("[reviewer · session ab]\n没有实质问题"));
         assert!(!flow_review_clean("[reviewer · session ab]\nfoo.rs:12 resets the page wrong"));
     }
@@ -2284,6 +2297,33 @@ mod tests {
         assert!(joined.contains("[flow] Implement"), "{joined}");
         assert!(joined.contains("[flow review]"), "{joined}");
         assert!(joined.contains("drops the empty page"), "{joined}");
+    }
+
+    #[test]
+    fn flow_tells_the_ui_it_is_reviewing_before_the_reviewer_runs() {
+        let names = Names::default();
+        let saw = Arc::new(Mutex::new(false));
+        let mut a = Agent::new(
+            store(),
+            ScriptModel(vec![
+                done(json!([{"type":"text","text":"plan: no"}]), "stop"),
+                done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"edit"}}]), "tool_use"),
+                done(json!([{"type":"text","text":"implemented"}]), "stop"),
+            ]),
+            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone() },
+            names.clone(),
+            NoCtx,
+            json!({"id":"m/session","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.flow_once = true;
+        a.flow_diff = Some("diff -- foo.rs\n+bug".into());
+        let m = a.prompt("fix the typo", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "implemented");
+        assert!(*saw.lock().unwrap());
+        let ev = names.0.lock().unwrap().clone();
+        let at = ev.iter().position(|n| n == "reviewing").expect("the screen is told");
+        assert!(ev[at + 1..].contains(&"before_tool".into()), "the line comes before the reviewer runs: {ev:?}");
     }
 
     #[test]

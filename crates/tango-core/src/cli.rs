@@ -690,6 +690,7 @@ impl JsonRun {
             }
             "retry" => self.emit(json!({"type": "retry", "step": self.step, "attempt": p["attempt"], "max": p["max"], "reason": p["reason"], "delayMs": p["delayMs"]})),
             "omit_images" => self.emit(json!({"type": "notice", "text": crate::modelutil::text_only_notice(cli_lang_zh())})),
+            "reviewing" => self.emit(json!({"type": "notice", "text": crate::agent::reviewing_notice(cli_lang_zh())})),
             "turn_end" => {
                 let u = &p["usage"];
                 self.total[0] += u["input"].as_u64().unwrap_or(0);
@@ -766,6 +767,9 @@ fn stderr_lines(o: &Open, red_style: bool) {
 /// The one-shot's one-line tool printer (TTY only) and retry notes on stderr, after the gate.
 fn cli_listeners() -> Vec<Listener> {
     let before: Listener = Box::new(|name: &str, p: &mut Value| {
+        if name == "reviewing" && tty_out() {
+            out_write(&format!("{}\n", dim(crate::agent::reviewing_notice(cli_lang_zh()))));
+        }
         if name == "before_tool" && tty_out() {
             let call = &p["call"];
             out_write(&format!(
