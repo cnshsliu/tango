@@ -545,7 +545,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// includes the system prompt and the tool schemas, so messages added after that reply
     /// (tool results) are added to it. With no report, the local estimate of those same
     /// parts is the fill. A report from before the latest compaction describes the context
-    /// that was summarized away, so it is not one: only reports after it count.
+    /// that was summarized away, so it is not one: only reports after it count. A report
+    /// taken before an elide describes a context the repeats have since left: only reports
+    /// after the last elide count.
     fn context_fill(&self) -> u64 {
         let (reported, since, messages_only) = {
             let visible = self.st().visible_entries();
@@ -554,10 +556,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 .rposition(|e| e["kind"] == "compaction")
                 .map(|i| i as i64)
                 .unwrap_or(-1);
+            let elide_at = visible
+                .iter()
+                .rposition(|e| e["kind"] == "elide")
+                .map(|i| i as i64)
+                .unwrap_or(-1);
             let mut since = 0u64;
             let mut reported = 0u64;
             for (idx, e) in visible.iter().enumerate().rev() {
-                if idx as i64 <= compaction_at {
+                if idx as i64 <= compaction_at.max(elide_at) {
                     break;
                 }
                 if let Some(m) = SessionStore::as_message(e) {
@@ -902,9 +909,13 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     fn read_marks(&self) -> Vec<crate::spin::Mark> {
         let st = self.st();
         let idxs = st.visible_indices();
+        // the spans in one pass: `elided` per index rebuilds the list every time, which
+        // is O(n²) per tool round on a long session
+        let spans = st.elide_spans_public();
+        let elided = |abs: usize| spans.iter().any(|&(from, mark)| abs >= from && abs < mark);
         let mut marks = Vec::new();
         for abs in idxs {
-            if st.elided(abs) {
+            if elided(abs) {
                 continue;
             }
             let Some(m) = SessionStore::as_message(&st.entries()[abs]) else {
@@ -947,13 +958,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
         let chain = self.walk_chain();
         let cur = self.model()["id"].as_str().unwrap_or("").to_string();
-        let at = chain
-            .iter()
-            .position(|m| m["id"].as_str() == Some(cur.as_str()))
-            .unwrap_or(0);
+        // a model the person pinned with /model may sit outside the group: then the group's
+        // first model is next, not its second
+        let next = match chain.iter().position(|m| m["id"].as_str() == Some(cur.as_str())) {
+            Some(at) => chain.get(at + 1).cloned(),
+            None => chain.first().cloned(),
+        };
         let _ = self.st().elide(spin.drop_from, &spin.path, spin.count as u32);
         let file = spin.path.rsplit('/').next().unwrap_or(spin.path.as_str());
-        if at + 1 >= chain.len() {
+        let Some(next) = next.filter(|m| m["id"].as_str() != Some(cur.as_str())) else {
             self.append_wait_note(&format!(
                 "[model] {cur} repeated the same read of {} {} times. Those repeated calls were removed. Every other model in this group was already set aside, so this turn stopped. Do not read that same region again.",
                 spin.path, spin.count
@@ -962,8 +975,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 "{cur} got stuck rereading {file} and the other models in this group were already skipped, so this turn stopped. The repeated reads were left out of the next request. Continue, or /model to pick another model."
             );
             return Some(self.wait_stopped(&shown));
-        }
-        let next = chain[at + 1].clone();
+        };
         let next_id = next["id"].as_str().unwrap_or("").to_string();
         self.remember_skip(&cur);
         self.lv().model = next;
@@ -2543,6 +2555,67 @@ mod tests {
         assert!(names.lock().unwrap().iter().any(|n| n == "model_switch"));
         assert_eq!(text_of(&a.prompt("continue", vec![], None, &mut |_| {}).unwrap()), "next");
         assert_eq!(a.model_stream.ids.last().unwrap(), "m/b", "the next prompt stays off the stuck model");
+    }
+
+    #[test]
+    fn five_different_greps_in_one_message_are_searching_not_a_spin() {
+        let grep = |n: &str, sym: &str| -> Result<Value, ModelError> {
+            Ok(done(
+                json!([{
+                    "type": "tool_call",
+                    "id": n,
+                    "name": "bash",
+                    "input": {"command": format!("grep -rn \"{sym}\" crates/")}
+                }]),
+                "tool_use",
+            ))
+        };
+        let mut a = rec_agent(
+            vec![
+                grep("g1", "sym1"),
+                grep("g2", "sym2"),
+                grep("g3", "sym3"),
+                grep("g4", "sym4"),
+                grep("g5", "sym5"),
+                Ok(done(json!([{"type":"text","text":"searched"}]), "stop")),
+            ],
+            vec![json!({"id": "m/a"}), json!({"id": "m/b"})],
+        );
+        let m = a.prompt("find the symbols", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "searched");
+        assert_eq!(a.model_stream.ids.len(), 6, "all five calls ride one message");
+        assert_eq!(a.model_stream.ids, ["m/a"; 6], "no model is skipped");
+        assert!(a.skipped_ids().is_empty());
+        let sent = a.model_stream.reqs.last().unwrap();
+        for sym in ["sym1", "sym2", "sym3", "sym4", "sym5"] {
+            assert!(sent.contains(sym), "{sym} survives: {sent}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_model_outside_the_group_moves_to_the_group_s_first_model() {
+        let mut a = rec_agent(
+            vec![],
+            vec![json!({"id": "m/a"}), json!({"id": "m/b"})],
+        );
+        a.lv().model = json!({"id": "m/pinned"});
+        {
+            // five reads of one region, each reply reporting a context near full
+            let mut st = a.store.lock().unwrap();
+            for n in ["c1", "c2", "c3", "c4", "c5"] {
+                st.append_message(json!({"role":"assistant","stopReason":"tool_use","usage":{"input":8000,"output":1},
+                    "content":[{"type":"tool_call","id":n,"name":"bash","input":{"command":"sed -n 373,376p tinode-db/main.go"}}]}), None).unwrap();
+            }
+        }
+        // a new prompt would settle on the group's first model, so a pinned model outside
+        // the group is only seen mid-turn: drive the switch directly
+        assert_eq!(a.context_fill(), 8000, "the newest report is the fill");
+        assert!(a.relieve_spin().is_none());
+        assert_eq!(a.model()["id"], "m/a", "the group's first, not its second");
+        assert_eq!(a.skipped_ids(), ["m/pinned"]);
+        // the reports describe a context the repeats have left: they no longer count
+        let after = a.context_fill();
+        assert!(after > 0 && after < 1000, "only the switch note is left to send: {after}");
     }
 
     #[test]

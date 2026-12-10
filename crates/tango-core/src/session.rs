@@ -496,6 +496,12 @@ impl SessionStore {
             .any(|&(from, mark)| abs >= from && abs < mark)
     }
 
+    /// The elide spans in one pass, for callers that test many indices: `elided` per index
+    /// would rebuild the span list (and a full visible-indices scan) each time.
+    pub fn elide_spans_public(&self) -> Vec<(usize, usize)> {
+        self.elide_spans()
+    }
+
     /// Model context: everything after the latest compaction, its summary injected as a leading
     /// user message plus the compaction's verbatim `keep` tail (budgeted across earlier compactions).
     /// An `omit_images` entry drops image blocks from messages at or before it (a text-only model
@@ -951,6 +957,12 @@ mod tests {
         let sent = serde_json::to_string(&s.messages()).unwrap();
         assert!(sent.contains("one") && sent.contains("four"), "{sent}");
         assert!(!sent.contains("two"), "{sent}");
+        // the elide is a log entry like any other: a reopened session keeps it in force
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        let sent = serde_json::to_string(&re.messages()).unwrap();
+        assert!(sent.contains("one") && sent.contains("four"), "{sent}");
+        assert!(!sent.contains("two") && !sent.contains("three"), "{sent}");
+        assert!(serde_json::to_string(&re.visible_entries()).unwrap().contains("three"));
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

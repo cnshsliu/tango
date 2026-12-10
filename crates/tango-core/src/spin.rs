@@ -32,7 +32,8 @@ pub enum Mark {
 /// What to drop, and what to tell the next model.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spin {
-    /// Absolute index of the first assistant message to leave out (the second read).
+    /// Absolute index of the first assistant message to leave out (the one after the first
+    /// message of the run). A message with several reads keeps its whole first message.
     pub drop_from: usize,
     pub count: usize,
     pub path: String,
@@ -66,10 +67,13 @@ pub fn trailing(marks: &[Mark]) -> Option<Spin> {
     if run.len() < SPIN_READS {
         return None;
     }
-    // `run` is newest first. Keep the oldest read; drop from the one after it.
-    let second = run[run.len() - 2];
+    // `run` is newest first. The first message of the run stays whole: drop from the
+    // message after it, not from the second read (two parallel reads in one message
+    // share its abs).
+    let oldest = run[run.len() - 1].abs;
+    let second = run[run.len() - 2].abs;
     Some(Spin {
-        drop_from: second.abs,
+        drop_from: if second == oldest { second + 1 } else { second },
         count: run.len(),
         path: anchor.path.clone(),
     })
@@ -97,7 +101,9 @@ pub fn mark_call(abs: usize, name: &str, input: &Value) -> Mark {
         }
         "grep" => {
             let path = norm_path(input["path"].as_str().unwrap_or("."));
-            if path.is_empty() {
+            if path.is_empty() || is_dir_path(&path) {
+                // a search of a whole directory (the default `.`, or a dir): searching for
+                // different symbols one after another is work, not a stuck reread
                 return Mark::Stop;
             }
             Mark::Read(Region {
@@ -119,11 +125,31 @@ fn bash_mark(abs: usize, command: &str) -> Mark {
     let Some(path) = last_path(&command) else {
         return Mark::Stop;
     };
+    // a grep/rg of a directory or the whole tree searches, it does not reread one region
+    let searching = tokens(&command)
+        .iter()
+        .any(|t| t == "grep" || t == "rg" || t.ends_with("/grep") || t.ends_with("/rg"));
+    if searching && is_dir_path(path.as_str()) {
+        return Mark::Stop;
+    }
     Mark::Read(Region {
         abs,
         path,
         range: line_range(&command),
     })
+}
+
+/// A path that names a directory rather than one file: a trailing slash, or a last segment
+/// without an extension (`crates/`, `tinode-db`, `.`). Deliberately cheap — the filesystem
+/// is not consulted; a name without a dot counts as a directory.
+fn is_dir_path(p: &str) -> bool {
+    if p.ends_with('/') || p == "." || p == ".." {
+        return true;
+    }
+    match p.rsplit_once('/') {
+        Some((_, last)) => !last.contains('.'),
+        None => !p.contains('.'),
+    }
 }
 
 fn same_region(a: (u32, u32), b: (u32, u32)) -> bool {
@@ -249,6 +275,35 @@ mod tests {
         assert_eq!(s.path, "tinode-db/main.go");
         assert_eq!(s.drop_from, 12, "the first read of that region stays");
         assert!(s.count >= SPIN_READS);
+    }
+
+    #[test]
+    fn different_searches_of_one_directory_are_not_a_spin() {
+        let dir: Vec<Mark> = (0..5)
+            .map(|i| mark_call(i, "grep", &json!({"path": "crates/tango-core/src", "pattern": format!("sym{i}")})))
+            .collect();
+        assert!(trailing(&dir).is_none());
+        let shell: Vec<Mark> = (0..5).map(|i| bash(i, &format!("grep -rn \"sym{i}\" crates/"))).collect();
+        assert!(trailing(&shell).is_none());
+        // a bare grep tool call (no path at all) defaults to the whole directory
+        let bare: Vec<Mark> = (0..5)
+            .map(|i| mark_call(i, "grep", &json!({"pattern": format!("sym{i}")})))
+            .collect();
+        assert!(trailing(&bare).is_none());
+        // but five greps of one single file still count
+        let one_file: Vec<Mark> = (0..5)
+            .map(|i| bash(i, &format!("grep -n \"sym{i}\" main.go")))
+            .collect();
+        assert!(trailing(&one_file).is_some());
+    }
+
+    #[test]
+    fn parallel_reads_in_one_message_keep_the_first_message_whole() {
+        let marks = vec![
+            read_at(5, "a.go", 373, 4), read_at(5, "a.go", 373, 6),
+            read_at(6, "a.go", 373, 8), read_at(7, "a.go", 373, 4), read_at(8, "a.go", 373, 5),
+        ];
+        assert_eq!(trailing(&marks).unwrap().drop_from, 6);
     }
 
     #[test]
