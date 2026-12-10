@@ -9,7 +9,7 @@
 //! answer (its stdout, its stderr, its exit code) to files and builds a command for the host's
 //! shell that reads stdin to a file and prints them: no shell syntax of its own to port.
 //! `hook-guard`
-//! counts an event as covered when a test here names it; README "Adding a hook event".
+//! counts an event as covered when a test here names it; docs/reference.md "Adding a hook event".
 //! Test names start with the event they cover, so they are not snake_case.
 #![allow(non_snake_case)]
 

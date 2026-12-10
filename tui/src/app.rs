@@ -934,8 +934,8 @@ struct InputLayout {
 
 /// /help, Tab-completion and the Ctrl+P palette. One entry per command word (aliases too).
 /// Adding, renaming or removing a run_slash arm? Update this table, the reference section of
-/// docs/handbook.md and README's command list; `slash_commands_stay_in_sync_with_help_and_docs`
-/// fails until they agree.
+/// docs/handbook.md and docs/reference.md's command list;
+/// `slash_commands_stay_in_sync_with_help_and_docs` fails until they agree.
 /// how long a toast stays up
 const TOAST_MS: u128 = 2000;
 
@@ -951,7 +951,7 @@ fn slash_pairs() -> Vec<(&'static str, &'static str)> {
 }
 
 /// Slash commands serve keeps for after the running turn (they ask the model about the context,
-/// or splice into it). Keep in step with serve's IMMEDIATE set (README "Serve protocol"): a
+/// or splice into it). Keep in step with serve's IMMEDIATE set (docs/reference.md, "Serve protocol"): a
 /// command that is not served mid-turn and not listed here waits in silence, which is the bug
 /// this list exists to prevent.
 const WAITS_FOR_TURN: &[&str] = &[
@@ -20704,9 +20704,9 @@ mod tests {
             fmt(&stale)
         );
 
-        // 3. README's command list: may be a subset, but must not name removed commands
-        let readme = include_str!("../../README.md");
-        let list = readme
+        // 3. reference's command list: may be a subset, but must not name removed commands
+        let reference = include_str!("../../docs/reference.md");
+        let list = reference
             .split("TUI commands:")
             .nth(1)
             .unwrap()
@@ -20716,7 +20716,7 @@ mod tests {
         let stale: BTreeSet<_> = slash_words(list).difference(&handled).cloned().collect();
         assert!(
             stale.is_empty(),
-            "remove from README.md command list: {}",
+            "remove from docs/reference.md command list: {}",
             fmt(&stale)
         );
     }

@@ -201,26 +201,26 @@ pub fn inventory(root: &Path) -> Vec<Kind> {
     let all = core.clone() + &tui_rust;
     let events: Vec<String> = re(r"HOOK_EVENTS: &\[&str\] = &\[([^\]]*)\]").captures_iter(&hooks).flat_map(|c| grab(&c[1], &re(r#""([A-Za-z]+)""#))).collect();
     vec![
-        Kind { kind: "tool", doc: "README.md", section: None, names: uniq(schemas.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()) },
+        Kind { kind: "tool", doc: "docs/reference.md", section: None, names: uniq(schemas.iter().filter_map(|t| t["name"].as_str().map(String::from)).collect()) },
         // tango's own flags, as the two arg parsers quote them
-        Kind { kind: "cli flag", doc: "README.md", section: Some("CLI"), names: names(vec![(&cli, r"'(--[a-z][a-z-]*)'"), (&cli, r#""(--[a-z][a-z-]*)""#), (&launch, r#""(--[a-z][a-z-]*)""#)]) },
+        Kind { kind: "cli flag", doc: "docs/reference.md", section: Some("CLI"), names: names(vec![(&cli, r"'(--[a-z][a-z-]*)'"), (&cli, r#""(--[a-z][a-z-]*)""#), (&launch, r#""(--[a-z][a-z-]*)""#)]) },
         // `"task"`-style first arguments the CLI and the launcher take
-        Kind { kind: "cli subcommand", doc: "README.md", section: Some("CLI"), names: names(vec![(&cli, r#"Some\(&"([a-z-]+)"\) => a\."#), (&launch, r#"Some\(&"([a-z-]+)"\) =>"#)]) },
+        Kind { kind: "cli subcommand", doc: "docs/reference.md", section: Some("CLI"), names: names(vec![(&cli, r#"Some\(&"([a-z-]+)"\) => a\."#), (&launch, r#"Some\(&"([a-z-]+)"\) =>"#)]) },
         // keys read from ~/.tango/config.json (`cfg["key"]` in the core)
-        Kind { kind: "config key", doc: "README.md", section: Some("Config"), names: names(vec![(&core, r#"(?:\A|[^0-9A-Za-z_])cfg\["([a-zA-Z]+)"\]"#)]) },
-        Kind { kind: "serve command", doc: "README.md", section: Some("Serve protocol (the UI seam)"), names: serve_commands(root) },
-        Kind { kind: "serve frame", doc: "README.md", section: Some("Serve protocol (the UI seam)"), names: serve_frames(root) },
-        Kind { kind: "env var", doc: "README.md", section: None, names: names(vec![(&all, r#"env::(?:var|var_os)\("([A-Z][A-Z0-9_]+)""#)]).into_iter().filter(|n| !exempt_env(n)).collect() },
-        Kind { kind: "hook event", doc: "README.md", section: Some("Hooks"), names: uniq(events) },
-        Kind { kind: "key action", doc: "README.md", section: None, names: names(vec![(&read(root, "tui/src/keys.rs"), r#"Action::[A-Za-z]+ => "([a-zA-Z]+)""#)]) },
+        Kind { kind: "config key", doc: "docs/reference.md", section: Some("Config"), names: names(vec![(&core, r#"(?:\A|[^0-9A-Za-z_])cfg\["([a-zA-Z]+)"\]"#)]) },
+        Kind { kind: "serve command", doc: "docs/reference.md", section: Some("Serve protocol (the UI seam)"), names: serve_commands(root) },
+        Kind { kind: "serve frame", doc: "docs/reference.md", section: Some("Serve protocol (the UI seam)"), names: serve_frames(root) },
+        Kind { kind: "env var", doc: "docs/reference.md", section: None, names: names(vec![(&all, r#"env::(?:var|var_os)\("([A-Z][A-Z0-9_]+)""#)]).into_iter().filter(|n| !exempt_env(n)).collect() },
+        Kind { kind: "hook event", doc: "docs/reference.md", section: Some("Hooks"), names: uniq(events) },
+        Kind { kind: "key action", doc: "docs/reference.md", section: None, names: names(vec![(&read(root, "tui/src/keys.rs"), r#"Action::[A-Za-z]+ => "([a-zA-Z]+)""#)]) },
     ]
 }
 
-/// Config keys the README's table names that the Rust source never mentions: documentation of
+/// Config keys the reference's table names that the Rust source never mentions: documentation of
 /// something gone.
 pub fn stale_config_keys(root: &Path) -> Vec<String> {
     let src = rust_dir(root, CORE) + &rust_dir(root, "tui/src");
-    grab(section(&read(root, "README.md"), Some("Config")), &re(r"(?m)^\| `([a-zA-Z]+)` \|")).into_iter().filter(|k| !src.contains(&format!("\"{k}\""))).collect()
+    grab(section(&read(root, "docs/reference.md"), Some("Config")), &re(r"(?m)^\| `([a-zA-Z]+)` \|")).into_iter().filter(|k| !src.contains(&format!("\"{k}\""))).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,7 +252,7 @@ pub fn gaps(root: &Path) -> Vec<Gap> {
         }
     }
     for name in stale_config_keys(root) {
-        out.push(Gap { kind: "stale config key".to_string(), name, where_: "README.md \"## Config\"".to_string() });
+        out.push(Gap { kind: "stale config key".to_string(), name, where_: "docs/reference.md \"## Config\"".to_string() });
     }
     out
 }
@@ -321,17 +321,17 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(f, s).unwrap();
         };
-        w("README.md", "# t\n## CLI\n`--yes`\n\n## Tools\n`bash`\n\n## Config\n| `model` | default |\n| `gone` | old |\n");
+        w("docs/reference.md", "# t\n## CLI\n`--yes`\n\n## Tools\n`bash`\n\n## Config\n| `model` | default |\n| `gone` | old |\n");
         w(&format!("{CORE}/tool_schemas.json"), r#"[{"name":"bash"},{"name":"lsp"}]"#);
         w(&format!("{CORE}/cli.rs"), "let f = \"--yes\"; let g = \"--no\";");
         w(&format!("{CORE}/other.rs"), "let m = cfg[\"model\"]; env::var(\"TANGO_X\");");
         assert_eq!(
             gaps(&root),
             vec![
-                Gap { kind: "tool".into(), name: "lsp".into(), where_: "README.md".into() },
-                Gap { kind: "cli flag".into(), name: "--no".into(), where_: "README.md \"## CLI\"".into() },
-                Gap { kind: "env var".into(), name: "TANGO_X".into(), where_: "README.md".into() },
-                Gap { kind: "stale config key".into(), name: "gone".into(), where_: "README.md \"## Config\"".into() },
+                Gap { kind: "tool".into(), name: "lsp".into(), where_: "docs/reference.md".into() },
+                Gap { kind: "cli flag".into(), name: "--no".into(), where_: "docs/reference.md \"## CLI\"".into() },
+                Gap { kind: "env var".into(), name: "TANGO_X".into(), where_: "docs/reference.md".into() },
+                Gap { kind: "stale config key".into(), name: "gone".into(), where_: "docs/reference.md \"## Config\"".into() },
             ]
         );
         let _ = std::fs::remove_dir_all(&root);
@@ -384,7 +384,7 @@ match x { Some(&"doctor") => d(), Some(&"task") => t(), _ => {} }"#);
         w("tui/src/keys.rs", r#"Action::Save => "save", Action::Quit => "quit",
 #[test] fn t() { Action::Fake => "fake"; }"#);
         w("tui/src/sub/deep.rs", r#"env::var("TANGO_DEEP");"#);
-        w("README.md", "# t
+        w("docs/reference.md", "# t
 
 ## CLI
 `tango --yes`
@@ -408,23 +408,23 @@ Tools: `bash` `lsp`. Env: `TANGO_OS`. Keys: `save`.
 ");
         let line = |k: &str, n: &str, w: &str| format!("{k:<18} {n:<22} → {w}");
         let expected: Vec<String> = [
-            ("tool", "read", "README.md"),
-            ("cli flag", "--cwd", "README.md \"## CLI\""),
-            ("cli flag", "--no", "README.md \"## CLI\""),
-            ("cli subcommand", "doctor", "README.md \"## CLI\""),
-            ("cli subcommand", "serve", "README.md \"## CLI\""),
-            ("config key", "zzz", "README.md \"## Config\""),
-            ("serve command", "init", "README.md \"## Serve protocol (the UI seam)\""),
-            ("serve command", "logout", "README.md \"## Serve protocol (the UI seam)\""),
-            ("serve command", "save", "README.md \"## Serve protocol (the UI seam)\""),
-            ("serve frame", "result", "README.md \"## Serve protocol (the UI seam)\""),
-            ("env var", "TANGO_AFTER", "README.md"),
-            ("env var", "TANGO_DEEP", "README.md"),
-            ("hook event", "PostToolUse", "README.md \"## Hooks\""),
-            ("hook event", "Stop", "README.md \"## Hooks\""),
-            ("key action", "fake", "README.md"),
-            ("key action", "quit", "README.md"),
-            ("stale config key", "gone", "README.md \"## Config\""),
+            ("tool", "read", "docs/reference.md"),
+            ("cli flag", "--cwd", "docs/reference.md \"## CLI\""),
+            ("cli flag", "--no", "docs/reference.md \"## CLI\""),
+            ("cli subcommand", "doctor", "docs/reference.md \"## CLI\""),
+            ("cli subcommand", "serve", "docs/reference.md \"## CLI\""),
+            ("config key", "zzz", "docs/reference.md \"## Config\""),
+            ("serve command", "init", "docs/reference.md \"## Serve protocol (the UI seam)\""),
+            ("serve command", "logout", "docs/reference.md \"## Serve protocol (the UI seam)\""),
+            ("serve command", "save", "docs/reference.md \"## Serve protocol (the UI seam)\""),
+            ("serve frame", "result", "docs/reference.md \"## Serve protocol (the UI seam)\""),
+            ("env var", "TANGO_AFTER", "docs/reference.md"),
+            ("env var", "TANGO_DEEP", "docs/reference.md"),
+            ("hook event", "PostToolUse", "docs/reference.md \"## Hooks\""),
+            ("hook event", "Stop", "docs/reference.md \"## Hooks\""),
+            ("key action", "fake", "docs/reference.md"),
+            ("key action", "quit", "docs/reference.md"),
+            ("stale config key", "gone", "docs/reference.md \"## Config\""),
         ]
         .iter()
         .map(|(k, n, w)| line(k, n, w))

@@ -25,7 +25,7 @@
 
 ## 2. 现状（方案的出发点）
 
-- `tango-core` 不依赖终端；`tango serve` 是 JSONL 协议，TUI 只是它的一个客户端（README「Serve protocol」）。
+- `tango-core` 不依赖终端；`tango serve` 是 JSONL 协议，TUI 只是它的一个客户端（docs/reference.md「Serve protocol」）。
 - 但客户端逻辑目前**只在 TUI 里**，且 TUI 是一个约 3.1 万行的单文件应用（`tui/src/app.rs` 约 2.7 万行），
   协议帧处理、`?choice` / `?todos` / `?suggest` / `?done` 标记解析、工具行摘要都与终端渲染缠在一起。
 - 桌面端若直接另写一份，等于把这些逻辑用另一种语言再写一遍，并且以后每加一个功能要改两处。**这是本方案要避免的头号风险。**
@@ -103,7 +103,7 @@ desktop/
 
 | 风险 | 对策 |
 |---|---|
-| **两套界面功能漂移**：新功能只进了一边 | serve 新增命令/帧时，README 协议表与桌面端的帧登记表必须同时更新；给 `tango-guard` 加一条检查（帧名在三处一致），提交时拦截 |
+| **两套界面功能漂移**：新功能只进了一边 | serve 新增命令/帧时，docs/reference.md 协议表与桌面端的帧登记表必须同时更新；给 `tango-guard` 加一条检查（帧名在三处一致），提交时拦截 |
 | WebView 渲染差异（三种内核） | 只用成熟 CSS，不用实验特性；CI 在三个平台各出包并截图比对 |
 | macOS 签名与公证、Windows 安装器 | 打包沿用现有 CI 矩阵；签名走已有的 `macos-sign-notarize` 流程 |
 | 一次性重写太多 | 严格按 MVP 范围，第二批功能等 MVP 用起来之后再加 |

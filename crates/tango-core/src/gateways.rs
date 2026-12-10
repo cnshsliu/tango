@@ -108,7 +108,7 @@ pub fn no_key_help() -> String {
         m.push_str(&format!("  {:<9} {:<24} {}\n", g.label, g.site, g.key_env));
     }
     m.push_str(&format!(
-        "Set the variable in your system environment (export {}=..., e.g. in ~/.zshrc)\nor in tango's own env file (a line {}=... in {}).\nAny other service: add it yourself in ~/.tango/models.json (README, \"Model presets\").\nRun `tango --models` to see what is available.",
+        "Set the variable in your system environment (export {}=..., e.g. in ~/.zshrc)\nor in tango's own env file (a line {}=... in {}).\nAny other service: add it yourself in ~/.tango/models.json (docs/reference.md, \"Model presets\").\nRun `tango --models` to see what is available.",
         gateways()[0].key_env,
         gateways()[0].key_env,
         env_file.display()

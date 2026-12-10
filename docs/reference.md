@@ -1,0 +1,799 @@
+# tango reference
+
+The full reference: every CLI flag and subcommand, tool, config key, hook event, serve command and
+frame, environment variable and TUI key action tango has. The day-to-day guide is
+[docs/handbook.md](handbook.md); the front page — what tango is, how to install it — is the
+[README](../README.md).
+
+- [CLI](#cli)
+- [Status](#status)
+- [Model presets](#model-presets)
+- [Workflow modes](#workflow-modes)
+- [Turn history the API will accept](#turn-history-the-api-will-accept)
+- [Hooks](#hooks)
+- [Serve protocol (the UI seam)](#serve-protocol-the-ui-seam)
+- [Config](#config)
+- [Tools](#tools)
+- [Environment variables](#environment-variables)
+- [Observability](#observability)
+- [Search tools](#search-tools)
+- [Web tools](#web-tools)
+- [Sub-agents: the task tool](#sub-agents-the-task-tool)
+- [The shell behind the `bash` tool](#the-shell-behind-the-bash-tool)
+- [Background processes](#background-processes)
+- [Code navigation: the lsp tool](#code-navigation-the-lsp-tool)
+- [Past conversations](#past-conversations)
+- [Office files](#office-files)
+- [Lean by design (token plans)](#lean-by-design-token-plans)
+- [Permissions rules](#permissions-rules)
+- [Secrets in tool output](#secrets-in-tool-output)
+- [Permissions](#permissions)
+- [Time travel](#time-travel)
+- [Session warming](#session-warming)
+- [Scheduled tasks](#scheduled-tasks)
+- [Skills](#skills)
+- [Coding feedback loop](#coding-feedback-loop)
+- [ACP (editors)](#acp-editors)
+- [Desktop app (Tauri)](#desktop-app-tauri)
+- [Layout](#layout)
+- [Development](#development)
+
+## CLI
+
+```
+tango                  fullscreen TUI (the interactive interface)
+tango -c / -r <id>     TUI on the most recent / a given session
+tango -r               TUI with the session picker open: pick one and it resumes that session
+tango -m <model> -y    TUI options: model, auto mode (or --readonly)
+tango [prompt...]      run one prompt and exit (also when stdin is a pipe)
+tango --format json [prompt...]   same, but JSON lines on stdout for scripts and CI
+tango --models         list models   tango --sessions   list sessions   --cwd <dir>
+tango doctor           the /doctor checks in the shell (git, home, key, proxy, servers); no session
+tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
+                        no argument shows who is logged in
+tango logout [grok]     forget that login
+tango tui              start the TUI in this process (an interactive launch does the same; `TANGO_TUI=<path>` picks another binary)
+tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
+tango acp              Agent Client Protocol (ACP v1) on stdin/stdout — Zed and other editors
+tango task list        scheduled tasks (also `tango task` alone)
+tango task add <name> <interval> <prompt...> [--mode auto|readonly]
+tango task rm <name>   delete a task
+tango task run [--loop]  run due tasks once, or keep running as a daemon
+tango bg [results]     what became of background processes in this directory (--cwd <dir>: another;
+                       --all: every directory; --format json: the stored lines)
+tango restart [ids]    ask every running session to restart on the binary in PATH, each when its
+                       turn ends (--except <id> leaves one alone)
+```
+
+A session nothing was said in is not kept. It is not listed — not in `/sessions`, `tango --sessions`
+or `-c` —, its file is removed when the tango that opened it exits without a prompt in it, and the
+ones a killed start left behind are swept on the next start (files under 10 minutes old and sessions
+another live tango holds open stay). "Said in" includes a `/send` message or a handoff that reached
+it. An id you name yourself still resolves.
+
+`tango doctor` prints what `/doctor` shows in the TUI — git, whether the tango home is writable, the
+model's key (whether one resolves, never the key), the proxy handling, secret redaction, the
+language servers, with the install command for a missing one — then returns to the shell. It opens
+no session and exits 0 whatever the checks say: read the ✓ and ✗. `-m <id>` checks another model's
+key, `--cwd <dir>` another directory.
+
+| flag | short | meaning |
+| --- | --- | --- |
+| `--continue` | `-c` | continue the most recent session started in the current directory (one nothing was said in does not count; a session of another directory is never picked, however recent) |
+| `--resume [id]` | `-r` | continue a given session (id, id prefix, or the id's last `-` part, e.g. `0ad2040a8182`). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
+| `--model <id>` | `-m` | model for this run (fuzzy: `sonnet` finds `tknet/claude-sonnet-5-5`; a name with no `/` that is a `groups` entry selects the whole list) |
+| `--language <lang>` | | the TUI's own text in `zh` or `en` for this run, or `auto` (the first of `LC_ALL`, `LC_MESSAGES`, `LANG` that names a locale: `zh*` is Chinese, anything else English). Not saved — `/language` saves — and nothing to a one-shot prompt |
+| `--yes` | `-y` | auto mode: tools run without asking |
+| `--readonly` | | no writes, no bash |
+| `--cwd <dir>` | | working directory for the session |
+| `--format json\|text` | | one-shot output: JSON lines (see "Headless JSON") or text (default) |
+| `--max-tool-rounds <n>` | | cap model→tool rounds for this run (1-500); overrides `maxTurns` |
+| `--models` / `--sessions` | | list models with key status / list sessions |
+| `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
+| `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
+| `--help` / `--version` | `-h` / `-V` | usage / version |
+
+### Restarting every running session
+
+`tango restart` asks the tango sessions running now to restart themselves on the binary in `PATH`
+— the same thing as typing `/restart` in each window, from one terminal, a script or another
+session. No session named: all of them; names narrow it to those (an id, prefix, or the id's last
+`-` part); `--except <id>` leaves one alone, typically the one you are typing in. A request is a
+file under `~/.tango/restart/`; each TUI looks for its own on its idle tick, and restarts only when
+**no turn is running**, so work in progress is never cut off — a busy session restarts the moment
+it finishes. One ask restarts a session once. A request expires after 5 minutes, so resuming a
+session hours later does not restart it, and a session that has already quit is left alone. It only
+reaches a session started with this feature: an older TUI cannot be told this way (type `/restart`
+in it). Sessions are matched against the ones tango knows are running (`~/.tango/locks`); a stale
+lock whose pid the kernel recycled is not taken for a live one.
+
+### Running the task daemon at login (macOS)
+
+Scheduled tasks need a process to run them. On macOS, `scripts/com.tango.task.plist` installs
+`tango task run --loop` as a launchd service (starts at login, respawns on crash): copy it to
+`~/Library/LaunchAgents/`, `launchctl bootstrap gui/$(id -u) <path>`. launchd gets no shell
+environment, and the wrapper needs none: the daemon reads API keys from `~/.tango/env` itself and
+re-reads the file when it changes; logs go to `~/Library/Logs/tango-task.log`. Cron works too —
+`tango task run` runs due tasks once and exits.
+
+### Headless JSON
+
+`tango --format json` prints one JSON object per line on stdout — the event stream of the run:
+`start`, model `step`s, each tool `call` with its output and duration, `usage` and `cost`,
+`error`s — and the last line is always a `done` summary. A script filters with jq:
+
+```sh
+tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'
+```
+
+## Status
+
+Core loop is working: agent loop, JSONL sessions with compaction, Anthropic + OpenAI-compatible
+adapters, built-in tools (read / write / edit / bash / grep / find / ls / web_search / web_fetch /
+office_read / office_write / notify / diff / session_search / process_logs / process_stop / process_list / schedule_list / schedule_create / schedule_remove / lsp / task), a permission gate, AGENTS.md + skills context assembly,
+typed event bus, cost tracking with long-prompt price tiers, `/save-as-skill`, scheduled tasks
+(`tango task`) with Feishu webhook delivery, auto type diagnostics after edits, a JSONL
+serve protocol (`tango serve`), and a Rust TUI client (`tui/`) on top of it.
+
+Through the tknet.ai gateway, tool calling works end to end with `tknet/claude-sonnet-5-5` (the
+default), `tknet/claude-opus-5-5` and `tknet/claude-fable-5-1` (checked 2026-11-28: a one-shot run
+with a tool call through tango). The gateway no longer carries Qwen or DeepSeek, and that day every
+GPT and Haiku model on it answered 500 on all three routes, so none of them is a preset;
+`https://tknet.ai/api/v1/models` lists what it has. Costs are tknet list prices, which is what tknet bills (it has no per-account discounts; custom
+prices come from pricing groups, which tango doesn't see). If
+`http(s)_proxy` is set, tango routes its model, web and MCP requests through it (the HTTP client
+reads `http_proxy`, `https_proxy` and `no_proxy` with Node's matching rules; `all_proxy` is not
+read; `no_proxy` is honoured, so a local model goes direct). `/doctor`'s `proxy` row shows which of these is in effect, without the credentials of a proxy URL.
+
+## Model presets
+
+The static preset catalog shipped in the release is deliberately small: three price-checked Tknet
+recommendations. `tango --models` lists these together with gateway catalogs and your own entries.
+
+| Source | Built-in static presets | Key variable |
+| --- | --- | --- |
+| Tknet | `tknet/claude-sonnet-5-5` (the default), `tknet/claude-opus-5-5`, `tknet/claude-fable-5-1` | `TKNET_API_KEY` |
+
+**No other vendor ships as a static preset.** Add another OpenAI-compatible or Anthropic-compatible
+service yourself in `~/.tango/models.json`; tango does not scan environment-variable names to infer
+providers. TokenHub and Ruaara remain built-in **gateway sources**, not hardcoded model lists: once
+their keys are set, their live `/models` catalogs are merged into the picker as described below.
+
+The default model is the first available preset with a key, normally `tknet/claude-sonnet-5-5`.
+If the saved model is no longer in the catalog, tango still starts on another available model and
+says so: choose one with `/model`, or add a custom model in `~/.tango/models.json`. When none can
+be selected, that same message is the line tango prints as it exits.
+A user entry can override a built-in with the same id or add any new provider/model id.
+
+### Gateway sources: three, catalogs live
+
+Tango knows three gateway sources out of the box — separate services, separate keys:
+**Tknet** `tknet.ai/api/v1` (`TKNET_API_KEY`, source id `tknet`), **TokenHub** `hub.tknet.ai/v1`
+(`HUB_TKNET_API_KEY`, id `tkhub`) and **Ruaara** `hub.ruaara.com/v1` (`HUB_RUAARA_API_KEY`, id
+`ruaara`). Their model catalogs are **not** baked in: `/models`
+on each keyed source is asked in the background (cache-first, 10 min): the picker, and the model list the TUI asks for at
+start, are answered from the cache at once, and a stale or missing catalog is refetched behind them, so a slow
+or unreachable source never holds up startup or other commands. `tango --models` still waits for the fetch. Once that
+answer is cached, it is the list for that source; a built-in or remote preset with the same id
+only adds price, context and reasoning. `models.json` still overrides by id. A source
+without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
+good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
+0) and a 128k context default; described presets keep their checked prices. The built-in tknet
+presets above remain the offline, price-checked recommendation and the default.
+A source's `/models` carries no type field, so a model that is not a chat model is recognised by
+its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `flux`, `sdxl`,
+`stable-diffusion`, `sora`, `veo`, `kling`, `tts`, `whisper`, `speech`, `audio`, `embed`, `rerank`,
+`moderation`, `transcribe`, `video` (case-insensitive) is left out of `/model` and `tango --models`
+— e.g. TokenHub's `seedream-5-5`, `grok-imagine-image`, `gpt-image-2.6-*`. A source that lists the same id more than once (tknet: once per channel) gets one row per id. Entries in
+`models.json` are never filtered. `gatewayHidden` and `gatewayShown` in `config.json` override
+this (see the "`config.json` keys" table).
+Usage walkthrough (keys, picking, caching, overrides, FAQ): [gateways.md](gateways.md).
+
+If a required key is missing, model selection and `tango doctor` name the provider's site, the exact
+variable, and both ways to set it. For example, for Tknet either export it in your shell (and persist
+it in `~/.zshrc` if desired), or put it in tango's own env file. `tango --models` always refreshes
+the catalogs of the keyed sources first, and a start whose offline list has no keyed model (a fresh
+install holding only a TokenHub or Ruaara key) fetches them once before it selects a model:
+
+```sh
+export TKNET_API_KEY=...
+# or one line in ~/.tango/env — no `export` needed:
+# TKNET_API_KEY=...
+```
+
+TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and Ruaara uses
+`HUB_RUAARA_API_KEY` from [hub.ruaara.com](https://hub.ruaara.com). Tknet keys are created at
+[tknet.ai](https://tknet.ai). The env file is reread when it changes; exported values win over it.
+
+### Builtin models
+
+`shared/builtin-models.json` is the offline model table (prices and context), compiled into
+the binary. There is no remote model file: `https://tknet.ai/tango/presets.json` answers with
+the site's HTML, not a model list, and tango does not fetch it. When a gateway's `/models`
+cache exists, that cache is the list for that source; a built-in row with the same id only
+fills in price, context and reasoning. With no cache yet, this table is the list, so a start
+still has a default. Your `models.json` overrides by id.
+
+When a gateway key is set, the picker asks that source's own `/models` (cache-first). A
+successful cache replaces the built-in rows for that source; the built-in price and context
+stay on ids the cache still contains. A failed fetch hides nothing and keeps the previous
+list. `tango --models` marks a described model the gateway no longer lists as `网关上已没有`
+only when the answer was good. `TANGO_GATEWAYS_JSON` replaces the three built-in gateway
+sources with a JSON array of `{id,label,baseUrl,keyEnv,site}` (tests and private gateways).
+
+Costs follow each vendor's pricing page, including long-prompt tiers: when a request's prompt
+(input plus cache reads and writes) passes the threshold, the whole request is billed at the
+higher tier. The built-in tknet presets have no tiers (tknet bills its list price). In
+`models.json`, add a vendor's tiers as
+`"cost": { "input": 1, "output": 2, "tiers": [{ "above": 200000, "input": 2, "output": 4 }] }`.
+
+## Workflow modes
+
+### Worktrees, background, subagents, MCP, plugins
+
+- **/worktree** — managed git worktrees (`~/.tango/worktrees/<name>`, branch `tango/<name>`):
+  the isolation unit for anything that writes in parallel. Writes under `~/.tango/worktrees/` never
+  trigger the "writes outside cwd" prompt, whatever the session's cwd. Dirty worktrees refuse removal;
+  `/worktree merge <name>` merges back into the main workspace (which must be clean). A bare
+  subcommand (`/worktree new`) prints its usage; `/worktree` alone opens the worktree dialog: a row
+  per worktree (name, branch, `clean` / `N uncommitted` / `unknown`, age; its path beneath, `you are
+  here` on the session's own), filter as you type; `enter` moves the session into the highlighted one
+  (`cd`), `m` merges it, `d` removes it, `n` prefills `/worktree new ` — each a clickable key in the hint.
+  Creating one moves the session into it (`cd`, so the footer and the next commands follow).
+  Tab completes it in two steps: `/worktree` + Tab lists the subcommands (↑↓, Tab inserts one);
+  then `/worktree rm|merge` + Tab lists the managed worktrees (`branch · clean / N uncommitted`),
+  Tab cycles the names in place, typing narrows them, Enter on a row completes the name and runs
+  the command. `new` takes a fresh name, so it offers none.
+  `/worktree rm <name>` removes one. It is refused while the worktree has uncommitted changes and
+  while a live session is working in it — the error names that session; `/cd` it to another
+  directory (or close it) first. Never delete the directory a session works in by hand either:
+  a session that is open there is stuck until it `/cd`s to a directory that exists. A session
+  resumed after its directory is gone runs in the directory tango was started in instead, and
+  says so in a chat line (`/cd` picks another; until then the session keeps its recorded
+  directory, so the next resume says so again). A terminal still sitting in the deleted directory
+  starts tango without a working directory: the CLI moves to the home directory first and passes
+  the note to serve as `TANGO_LAUNCH_NOTICE`, shown as a notice frame after `hello`.
+- **/bg <prompt>** — a background prompt: fresh worktree + independent serve child; the task
+  runs to completion (detached), its session lands in the shared sessions dir (`/tasks` shows
+  status + session, `/stop` kills the process group). `/bg --long` uses the longContext role.
+- **/subagent <task>** — a subagent: a background task on the subagent role model whose final
+  summary is written back into THIS session (`⑂ subagent …`); main turns are never disturbed.
+  Its dispatch line and the `⑂ subagent … 完成：…` write-back are drawn in a violet tone (also after
+  `/resume`) so they stand apart from the main agent's replies.
+  The old name `/subtask` still works (the serve command is still `subtask`). The task registry
+  (`~/.tango/tasks-bg.json`) records the parent session (`parent`) and the write-back (`reported`), so
+  the summary shows within ~2s of the task ending, survives `/restart`, and is written once. Mid-turn
+  the notice (ending `· 本回合结束后写入会话`) and `SubagentStop` come at once; the summary enters the
+  session (what the model sees) only after the turn ends.
+- **/agents [role model]** — role-based routing: `driver` (live), `subagent` (/subagent, /bg and
+  the `task` tool), `longContext` (/bg --long), `plan` (plan mode switches to it and back when
+  plan ends, unless you picked another model meanwhile; not saved as the default). Defaults to the
+  current model. `/agents` also lists the `task` sub-agents.
+- **/mcp** — MCP servers from config `mcpServers: {name: {…}}`; tools bridge as
+  `mcp_<server>_<tool>` (collision-suffixed), treated as write-effect (permission rules apply).
+  Dead servers lazily reconnect on the next call (capped at 3 attempts); spawn failures and EPIPE
+  never take serve down. `/mcp` lists every server with its address and, when it is down, the last
+  error, then the catalog of well-known remote servers.
+
+  Two kinds of server:
+  - stdio: `{ "command", "args", "env" }` (newline-delimited JSON-RPC).
+  - remote: `{ "url", "headers", "transport" }`. `transport` is `http` (streamable HTTP,
+    MCP 2025-03-26: each message a POST; replies as JSON or an SSE body; `Mcp-Session-Id`
+    echoed), `sse` (the older HTTP+SSE: a GET stream, messages POSTed to the endpoint it
+    announces), or `auto` (the default: HTTP first, falling back to SSE when `initialize`
+    gets a 4xx). Header values may use `${VAR}` to read a token from the environment, so keys
+    stay out of config files. Servers connect in parallel, so one slow remote server doesn't
+    hold up startup; a request times out after 30 s (10 s for stdio).
+
+  `/mcp add <name>` puts a catalog server into `~/.tango/config.json`; `/restart` connects it.
+  The catalog: `context7` (library docs) and `deepwiki`
+  (questions about GitHub repos) work without a token; `github`
+  (`https://api.githubcopilot.com/mcp/`) and `sentry` (`https://mcp.sentry.dev/mcp`) need a
+  token in `GITHUB_PAT` / `SENTRY_ACCESS_TOKEN`. Servers that only offer OAuth are not listed
+  (tango has no OAuth flow).
+- **/plugins** — local plugins: `~/.tango/plugins/<name>/plugin.json` with
+  `{name, description, enabled?, hooks?}`; `hooks` takes the same keys as config hooks and
+  runs after them; `enabled: false` skips.
+
+Not doing (by design): concurrent writers in the main workspace (worktrees are the only
+isolation), MCP server→client capabilities (sampling/roots), plugin marketplaces.
+
+- `/plan` — research-only mode: every write-effect tool call is vetoed (even allow rules
+  can't widen it) and the model is instructed to produce an execution plan; `/plan` again to
+  execute. Shift+Tab in the TUI switches modes directly, no dialog, one step per press:
+  ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
+  at the next step. `auto` is never in the cycle (from auto the next press is plan); full
+  access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
+- `/flow [on|off]` — this session only (saved in the session log, restored on resume; not the
+  default for a new session). While it is on, a user prompt starts with one short call on the
+  session model and no tools. That call answers `plan: yes` or `plan: no`. `yes` (a design
+  choice, a change that crosses modules, or more than one way to do the work) switches to
+  `roles.plan` for one tool-free plan, appends it, and switches back. Anything else, including
+  a failed decision or no `roles.plan` model, executes on the session model directly. The
+  yes/no decision stays on the session model and does not walk a group. The plan call does,
+  when `roles.plan` is a group or a list. After
+  that execution changes files, the harness runs the `reviewer` sub-agent on the diff. A report
+  of a real problem is one fix pass on the session model; `没有实质问题` ends the turn.
+  `/review` and sub-agents do not enter this path. `/plan` stays the manual gate.
+- `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI
+  sends one prompt ("start now, don't stop to ask" — the chat shows `Go: <text>`), queued behind a running turn.
+  After each turn tango asks (tool-free)
+  whether the goal is done; only an explicit, non-negated YES/DONE/是/已达成 clears it (a negation
+  like "NO，尚未完成" continues), anything else enqueues an auto-continuation that carries a
+  "don't stop to ask" directive. Round cap `/goal max N` (0–50, default 20, 0 = unlimited); hitting
+  the cap pauses and keeps the goal (`/goal resume` or a new `max` carries on); an interrupt (Ctrl+C / Esc) stops the running round and its auto-continuation but keeps the goal and its badge (`/goal off` ends it),
+  ●goal badge while active. The goal also lives in `TANGO_HOME/goal/<session>.json`
+  (`{text,maxRounds,paused}`): text, cap and a `/goal pause` all survive `/restart` and a quit-then-resume (an interrupt keeps the goal; `/goal off` ends it; `tango -c`, `/resume` and `/restart` show the ●goal badge again at once), and an external writer can set it while
+  the session idles — the idle poll adopts the file within ~2s (same lane as /send mail).
+- `/loop 10m <prompt>` — interval-repeated prompt (floor 10s), `/loop off` or ctrl+c stops.
+- `/effort [level|off]` — how hard the model thinks before it answers, session-scoped. The levels
+  are the API's own and differ per model, so tango offers what the current one takes — `low | medium |
+  high | xhigh | max` on `tknet/claude-sonnet-5-5` (read from the model's name), nothing on a
+  switch-only model — and refuses the rest (`/effort xhigh` on a model without it answers with the list). Tab completes the
+  levels: completing `/effort` itself with Tab leaves `/effort ` with the level menu open, and each
+  further Tab is the next level (`low` → `high` → `max` → `off` → `low`), Shift+Tab the previous one;
+  after Esc, Tab on the same input opens the menu again, with what is typed highlighted. Enter runs the
+  highlighted row once the argument is started or a row was moved to (`/effort h` ⏎ sets high);
+  Enter right after completing the command is the bare command. Bare `/effort` shows the one in use
+  and the choices; `tango --models` lists them per model.
+  `off` sends nothing (the endpoint's default). Switching to a model without the level in use turns
+  it off and says so. Tab lists the current model's levels, and Enter runs the highlighted one,
+  typed in full or not (`/effort h` ⏎ sets high; `/mode re` ⏎ sets readonly). The model picker
+  (under TUI) sets a level together with the model. The lists come from models.dev, read provider by provider (the same model behind
+  another provider can take other levels) and checked against the live endpoints where a key was at
+  hand. A model described in `models.json` sets its own with `efforts: ["low", "high", "max"]` (empty:
+  nothing to choose); a model nobody has described is read from its name (`reasoning.ts`). How a level
+  is spelled differs as well: Chat Completions takes `reasoning_effort` (nested under `reasoning` on
+  OpenRouter; DeepSeek and GLM also get their `thinking` switch, Qwen `enable_thinking`), and the
+  Messages API takes `output_config.effort` with `thinking.type: adaptive` on Claude 4.6 and the Claude
+  5 models (they reject the older token budget), `enabled` on GLM and the rest, and only a
+  `budget_tokens` on Claude 3.7 and 4.0–4.5.
+- `/review [paths]` / `/security-review` — the working diff inlined into a instructed
+  correctness/security audit prompt.
+- `/commit-push-test` / `/test` — preset prompts: acceptance-test the changes just made (run the
+  covering tests/checks, re-read the diff, exercise the behaviour) then commit and push once they
+  pass; `/test` only runs and reports, never commits. Both are rows of the idle rule's actions button.
+- `/commit-push` / `/commit-pr` — preset prompts: the model looks at the diff and the log, commits
+  this piece of work and pushes the branch (`/commit-pr`: then opens a pull request with `gh pr
+  create` and returns its URL). They are prompts, not git plumbing: the model runs git with its
+  usual tools, so the permission mode still gates `git push` (ask mode shows it first). The prompt
+  tells it to stage by explicit path and leave unrelated files alone (other sessions may share the
+  checkout), never to commit secrets, to run the repository's quick check first and stop if the
+  changes break it, never to force-push, and to write the commit message (and the PR) in the
+  language and style of the repository's existing commits — English history, English message;
+  中文 history, 中文. `/commit-push` stays on the current branch; `/commit-pr` creates a
+  descriptively named branch first when the current one is the default branch, since a pull
+  request cannot come from there. Nothing to commit: it says so and stops.
+- `/remember <text>` appends one line to `~/.tango/AGENTS.md` (the global memory every
+  session's context assembles); `/memory` views/edits it.
+- `hooks` in config.json — see [Hooks](#hooks).
+
+## Turn history the API will accept
+
+The session log is trimmed for the API in two places, both reversible and both visible: compaction
+(`PreCompact` hook, `/compact`, `/autocompact`) replaces the old turns with a summary entry, and
+the summary carries the decisions and file states a running task needs. `/transcript` always shows
+the raw log, orphans and all; `/export` writes it out as Markdown or HTML; nothing is ever deleted
+from the session file — compaction only changes what is *sent*.
+
+## Hooks
+
+Lifecycle hooks run shell commands at points in the session: before a tool runs
+(`PreToolUse` — exit 2 refuses the call), after one ran (`PostToolUse`; `PostToolUseFailure` only
+for failed calls), when the user submits a prompt (`UserPromptSubmit`), at turn end (`Stop`;
+`StopFailure` when the turn died on an error), when a session starts (`SessionStart`) or ends
+(`SessionEnd`), before (`PreCompact` — exit 2 skips the compaction) and after (`PostCompact`) a
+compaction, when instructions load (`InstructionsLoaded`), when `/cd` changes the directory
+(`CwdChanged`), when tango notifies (`Notification`), and around sub-agents and background runs
+(`SubagentStart` / `SubagentStop` — exit 2 on the start events refuses the launch —
+`TaskCreated` / `TaskCompleted`).
+
+A hook is a command in `config.json` under the event's list, with an optional matcher (a tool name
+for the tool events), a timeout, and the session JSON on stdin:
+
+```json
+{ "hooks": { "PreToolUse": [ { "matcher": "bash", "command": "~/.tango/hooks/no-rm.sh" } ] } }
+```
+
+Instead of an exit code, a script can print JSON on stdout: `{"additionalContext": "…"}` hands the
+model extra text, `{"decision": "block", "reason": "…"}` works like exit 2, and
+`{"continue": false, "stopReason": "…"}` ends the turn. Hook payloads carry the event's fields
+(tool name, input, session id, cwd, …); the shapes are in `crates/tango-core/src/hooks.rs`, and
+`crates/tango-core/src/host_hook_tests.rs` has one test per event through the real bus — a new
+event needs one (see "Adding a hook event" below).
+
+## Serve protocol (the UI seam)
+
+`tango serve` speaks a typed JSONL protocol on stdin/stdout: one JSON frame per line. The TUI, the
+ACP face and the desktop window are all clients of it — a feature that lands in serve lands in
+every UI. A client respawns the serve child with `TANGO_RESUME=<id>` (and optionally `TANGO_MODE`,
+`TANGO_MODEL`); `TANGO_PICK_SESSION` (set by a bare `tango -r`) opens the session picker once serve
+says hello.
+
+Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `staleSnapshots`, …) →
+`stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
+`task_progress`) → `message` → `turn_end` (usage, context window/tokens, running cost) → `result`
+(per command). Side questions use request-id-tagged `btw_stream` frames and never enter session
+history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
+`trust_request`, `cwd_missing`.
+
+Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
+`set_model`, `set_mode`, `set_plan`, `set_effort`, `set_theme`, `set_mouse`, `set_clipboard`,
+`set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
+`set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
+`shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
+`takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
+`rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`,
+`security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
+`worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
+`plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
+`debug_zip`, `context`, `config_show`, `permissions_add`/`permissions_list`/`permissions_remove`,
+`import`, `init`, `memory`, `remember`, `skills`, `preset_save`/`preset_get`/`preset_list`,
+`someday`, `session_preview`, `session_rename`, `session_alias`, `session_resolve`, `trust_status`,
+`git_state`, `git_commit`, `git_push`, `hygiene`, `hygiene_set`, `hygiene_close_all`,
+`hygiene_snooze`, `timeline`, `editlast`, `status`, `version`, `on`, `off`, `true`, `false`.
+
+The per-frame field tables and the per-command result tables are long; the shapes are typed in the
+client (`crates/tango-client/src/frame.rs`), emitted in `crates/tango-core/src/serve*.rs`, and
+`--format json` one-shot runs and the TUI are working examples of both ends. Commands served
+mid-turn (immediately, without waiting for the running turn) are the ones a turn cannot answer:
+`interrupt`, `shutdown`, `status`, `queue`, the `set_*` family, `on`/`off` and `true`/`false`.
+
+### The TUI's key actions
+
+The named actions the TUI's keys resolve to (what `/keymap` shows and rebinds, and what the keymap
+config file names): `send` (send the box as it is, in Vim mode too; queues while a turn runs),
+`newline` (Shift+Enter), `editLast`, `expandTools`, `interrupt`, `clearInput`, `scrollUp`,
+`scrollDown`, `pageUp`, `pageDown`, `promptPrev`, `promptNext`, `foldTurn`, `foldRun` and
+`stash` (park the draft; press again to bring it back).
+
+### The command list
+
+The full command list the TUI offers (kept in step with `SLASH` in `tui/src/app.rs`, `/help` and
+the handbook's reference by a cargo test):
+
+TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
+`/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
+`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
+`/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
+`/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
+`/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
+`/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
+`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
+`/help`, `/exit`.
+
+## Config
+
+All user state lives in `~/.tango/` (override with `TANGO_HOME`):
+
+| file                     | purpose                                                                                                                                                  |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
+| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task daemon without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
+| `models.json`            | your own model specs; an id here replaces a preset or a live catalog entry. `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
+| `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
+| `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
+| `gateway-catalog.json`   | the last `/models` id list per gateway. When present, that list is what `/model` shows for the source |
+| `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok } }`), written by every run; `tango task list` reads it |
+| `AGENTS.md`              | global instructions appended to the system prompt. Project ones are read from cwd up to `/`; an `AGENTS.override.md` replaces the `AGENTS.md` of its own directory |
+| `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
+| `sessions/*.jsonl`       | append-only sessions, one line per entry                                                                                                                 |
+| `trusted.json`           | your trust decision per project (keyed by the main checkout), see below                                                                                  |
+
+`config.json` is created readable by its owner only (mode `600`), since it can hold
+`feishuWebhook`; a file that already exists keeps the mode its owner gave it.
+
+### `config.json` keys
+
+Every key the core reads, what it does and what sets it:
+
+| key | what it does | set by |
+| --- | --- | --- |
+| `model` | default model id | `/model <id>` |
+| `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one) | edit |
+| `roles` | models for `driver`, `subagent`, `longContext`, `plan` (an id, a group, or an array) | `/agents` |
+| `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |
+| `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |
+| `theme` | `dark`, `light` or `auto` (terminal background via OSC 11, then `COLORFGBG`) | `/theme` |
+| `language` | the TUI's own text: `zh`, `en`, or `auto` | `/language` |
+| `mouse` | mouse capture; `false` keeps native selection (default `true`) | `/mouse` |
+| `animations` | busy-rule, thinking and splash motion (default `true`) | `/animations` |
+| `clipboard` | copy path: `auto`, `osc52` or `native` | `/clipboard` |
+| `ascii` | draw emoji as ASCII for terminals without an emoji font | `/ascii` |
+| `bubbleFill` | tint the user bubble's background | `/bubble-fill` |
+| `bubble` | user messages as right-aligned bubbles (default `true`) | `/bubble` |
+| `hygieneDays` | days without use before a skill/MCP is flagged by `/hygiene` (default 14) | `/hygiene` |
+| `hygieneSnooze` | stop the idle context-hygiene reminder | `/hygiene` |
+| `disabledSkills` | skills kept out of the system prompt by `/hygiene` (reversible) | `/hygiene` |
+| `lspDiagnostics` | the problems badge in the status bar fed by language servers | `/config` |
+| `redactSecrets` | secret redaction in tool output (default on) | edit |
+| `checkpoint` | git checkpoints before writes (time travel) | edit |
+| `warming` | idle keep-alives that keep the provider's prompt cache warm | edit |
+| `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
+| `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
+| `autoRunMaxDepth`, `autoRunPerHour` | autorun limits | edit |
+| `subAgents` | named sub-agents for the `task` tool | edit |
+| `mcpServers` | MCP servers (trust-gated in project files) | edit, `/mcp add` |
+| `hooks` | lifecycle hooks (trust-gated in project files) | edit |
+| `permissions` | `{ "allow": [rules] }` (trust-gated in project files) | `/permissions add global` |
+| `extraDirs` | extra writable directories (trust-gated in project files) | `/add_dir` |
+| `gatewayHidden`, `gatewayShown` | force gateway model ids out of / back into the picker | edit |
+
+`apiKey` is either an environment variable name or the key itself. A value made only of uppercase
+letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
+used as the literal key — unless it is **neither**: too short, or holding characters no key uses, to
+fail every request the session makes and leave the model looking broken. `tango` then refuses the
+whole `models.json` by name. Nothing is inferred.
+The variable is looked up in the environment first and then in `~/.tango/env`, each time a request
+is made; a changed file is read again, so fixing a key there takes effect on the next turn.
+
+### Project config and trust
+
+A project can carry `.tango/config.json`. `permissions`, `hooks`, `mcpServers` and `extraDirs`
+from it are inert until you trust the project once (`/trust`); the decision is per main checkout
+in `~/.tango/trusted.json`. Single values merge nearest-layer-wins; `permissions.allow`,
+`extraDirs` and each hook event's list add up across layers; `mcpServers`, `roles`, `keys` and
+`groups` merge by name.
+
+## Tools
+
+The built-in tools, by name (their schemas are in `crates/tango-core/src/tool_schemas.json`; the
+handbook's workflows are where they show up day to day):
+
+`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `office_read`,
+`office_write`, `notify`, `diff`, `session_search`, `process_logs`, `process_stop`, `process_list`,
+`schedule_list`, `schedule_create`, `schedule_remove`, `lsp`.
+
+## Environment variables
+
+The ones tango reads (beyond the model keys above):
+
+| variable | what it does |
+| --- | --- |
+| `TANGO_HOME` | another tango home than `~/.tango` |
+| `TANGO_BIN` | the serve binary the TUI spawns (default: this binary with `serve`) |
+| `TANGO_TUI` | another TUI binary for an interactive launch |
+| `TANGO_RESUME`, `TANGO_MODE`, `TANGO_MODEL` | what a respawned serve opens (see "Serve protocol") |
+| `TANGO_PICK_SESSION` | set by a bare `tango -r`: the TUI opens the session picker |
+| `TANGO_LANGUAGE` | this run's interface language, set by `tango --language` |
+| `TANGO_GATEWAYS_JSON` | replace the three built-in gateway sources |
+| `TANGO_LAUNCH_NOTICE` | a notice the launcher hands the TUI |
+| `TANGO_KITTY_KEYS` | the Kitty keyboard protocol switch the terminal reports |
+| `TANGO_ENV_FROM_FILE` | names the variables tango itself took from `~/.tango/env` (the child runs trust the file, not a copy of it) |
+| `TKNET_API_KEY`, `HUB_TKNET_API_KEY`, `HUB_RUAARA_API_KEY` | the three gateway keys (see "Model presets") |
+| `TANGO_VERSION`, `TANGO_INSTALL_DIR`, `TANGO_RELEASES_URL`, `TANGO_NO_SHA`, `GITHUB_TOKEN` | the installers (README, "Install") |
+| `COLORFGBG`, `COLORTERM` | terminal background / colour capability detection (`/theme auto`, truecolor) |
+| `APPDATA`, `USERPROFILE`, `PATH`, `GOPATH` | Windows paths, the executable search, the Go toolchain (`lsp`) |
+| `EDITOR`, `VISUAL` | the external editor `/editor` opens |
+| `TMUX`, `TERM` | terminal identification (the TUI's own detection) |
+
+## Observability
+
+What the status bar shows and what the commands report: `ctx` is the input size of the last model
+request (fresh + cache read + cache write tokens; for Anthropic-style endpoints taken from
+`message_start` or, when a gateway sends zeros there, `message_delta`; an endpoint that reports no
+input count at all gets tango's own estimate of the history). The work text on the rule above the
+input says what the turn is doing — `connecting`, `thinking`, `responding`, `calling bash`,
+`running bash` (an MCP call reads `running github.create_issue`, a `task` reads
+`running sub-agent`), `waiting`, `silent 12s`, `waiting for you`, `retrying 2/10` — and follows
+`/language`. `/cost` is this session's spend, `/usage` (`/stats`) aggregates requests and cost by
+model and by session across sessions, `/insights` writes an offline HTML report, `/context` breaks
+the current context down by part, `/problems` lists language-server diagnostics, `/doctor`
+(`tango doctor` in the shell) checks the machine, `/debug-zip` collects a diagnostic bundle.
+
+## Search tools
+
+`grep` (ripgrep-backed: regex, file globs, context lines, case/word flags) and `find` (glob patterns
+like `src/**/*.ts`). Both search the working directory, honour `.gitignore`, and cap their output;
+for questions about *past* work there is `session_search` (see "Past conversations").
+
+## Web tools
+
+`web_search` (a search engine query, returning titles, URLs and snippets) and `web_fetch` (fetch a
+URL and return its readable text; a URL is refused when it resolves to a private address, and a
+redirect chain is re-checked at every hop). Pages are converted to markdown-like text; raw fetches
+(`raw: true`) skip the conversion.
+
+## Sub-agents: the task tool
+
+The `task` tool starts a sub-agent: it gets the prompt, works with a fresh context, and only its
+final report comes back — questions and reviews that would flood the main context. The built-in
+`reviewer` is read-only (no bash, no edits) by contract; `roles` in `config.json` puts sub-agents
+(`driver`, `subagent`, `longContext`, `plan`) and `/flow`'s plan call on models of their own, and
+`/agents` shows or switches them. A model group name works there too: the sub-agent fails over down
+the group like any other call.
+
+## The shell behind the `bash` tool
+
+`bash` runs one command per call under `sh` (Unix) or PowerShell (Windows), in the session's cwd,
+with a timeout (default 120s, raised up to 600s), the project env loaded (`.env` and friends) and
+the `~/.tango/env` values exported. Long-running commands can be backgrounded (`background: true`):
+`process_logs`, `process_stop` and `process_list` read and end them; the output a backgrounded run
+prints shows up in `process_logs` and in `tango bg`.
+
+## Background processes
+
+Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` lists background work and
+`/stop <id>` ends it. After the fact, `tango bg` in a shell prints what became of background
+processes in this directory (`--cwd <dir>` for another, `--all` for every directory,
+`--format json` for the stored lines).
+
+## Code navigation: the lsp tool
+
+`lsp` drives the language servers installed on the machine (TypeScript, Python, Rust, Go, C/C++ …)
+— definition, references, hover, symbols, implementation, incoming/outgoing calls — instead of
+guessing from text. The TUI's problems badge is fed by the same servers (`lspDiagnostics`).
+A missing server is named by `/doctor` with its install command.
+
+## Past conversations
+
+`session_search` searches every stored session (newest first) by regex or keywords and returns the
+matching session ids, dates, topics and snippets; reading the session file itself gives the full
+turn. It is how "did we discuss X last time" works, in Chinese and English both.
+
+## Office files
+
+`office_read` extracts text from PDF, Word (.docx/.doc/.rtf), Excel (.xlsx) and PowerPoint (.pptx)
+— headings become `#`, tables become markdown, sheets come as tab-separated rows; `office_write`
+creates .docx from markdown-ish text (headings, lists, tables) and .xlsx from tab-separated rows.
+
+## Lean by design (token plans)
+
+A turn's context is assembled to stay lean: AGENTS.md files are read upward from the cwd (one level
+per directory, `AGENTS.override.md` replacing), skills are names and descriptions until used, tool
+output is capped, and compaction summarises instead of truncating when the window fills. `/context`
+shows the current breakdown. The point: a token plan lasts, and a long session behaves like a fresh
+one.
+
+## Permissions rules
+
+`permissions` in `config.json` (global or trusted project) holds `allow` rules that skip the ask
+dialog for matching calls; `/permissions add global <rule>` appends one. A rule names a tool and a
+shape of its input (e.g. `bash(git status*)`); matching is prefix/glob on the command text. Rules
+cannot widen plan mode or readonly mode — those are vetoes, not asks.
+
+## Secrets in tool output
+
+`redactSecrets` (default on) rewrites shapes that look like API keys, tokens and connection strings
+in tool output before it enters the session log, so a session file is safe to share or search. The
+redaction happens on the way in; the original output goes to the model, the redacted one is what is
+stored and replayed.
+
+## Permissions
+
+The permission mode gates every tool call: `ask` (write-effect calls ask), `confirm` (asks with a
+one-line preview), `auto` (`-y` / `/mode auto`: tools run without asking), `readonly` (writes and
+bash refused). `/mode` switches, Shift+Tab cycles, `/permissions` shows and edits the allow rules.
+Handoff autorun (`/autorun`) has its own layer on top: `auto` lets a received handoff run without
+asks up to `autoRunMaxDepth` and `autoRunPerHour`.
+
+## Time travel
+
+Every write is checkpointed in git before it happens (`checkpoint` in config). `/rewind` lists the
+checkpoints and restores one (code and/or conversation), `/undo` and `/redo` step the conversation
+back and forward through abandoned futures, `/fork` continues a point as a new session, `/branch`
+cuts a git branch at it. The session log is append-only: nothing is lost by going back.
+
+## Session warming
+
+`warming` keeps idle sessions' provider prompt caches warm with tiny keep-alive requests, so the
+first prompt after a pause is as cheap as one mid-conversation. A warmed session answers fast and
+bills the cache-read price.
+
+## Scheduled tasks
+
+`tango task add 新闻摘要 2h 搜集今天的 AI 新闻，写成摘要发飞书 [--mode auto]` stores a task in
+`~/.tango/tasks.json`. `tango task run --loop` is the daemon: every minute it runs tasks whose
+interval has passed. When a task last ran is `~/.tango/task-runs.json`; a run that has something to
+show is also its own session (`task-<name>-<time>.jsonl`, visible in `--sessions`), and goes to the
+`feishuWebhook` in config as a card. A run whose whole final text is `…` had nothing to say: no
+card, no session, only the timestamp. Headless tasks can't answer prompts, so they default to
+`readonly` (reads, web, writes files); `--mode auto` also allows bash. The model manages the same
+list with `schedule_list`, `schedule_create` and `schedule_remove`. See "Running the task daemon at
+login (macOS)" above for the launchd wrapper.
+
+## Skills
+
+A skill is a `SKILL.md` with a description (when to use it) and instructions (how). Global:
+`~/.tango/skills/<name>/SKILL.md`; project: `<cwd>/.tango/skills/`. `/skills` lists them, `/skill
+<title>` loads one into the current conversation, `/save-as-skill` drafts one from what this
+session did, `/init [--force]` writes a project's AGENTS.md, `/hygiene` flags skills and MCP servers
+gone stale. In `ask` mode the model asks before installing a skill; `readonly` refuses the install.
+
+## Coding feedback loop
+
+After a `write` or `edit`, the diagnostics checker runs the project's own checker (tsc/pyright/ruff/
+go vet/cargo, whichever the project has) and returns the errors in the tool result, so the model
+fixes its own mistakes inside the same turn instead of ending a turn broken.
+
+## ACP (editors)
+
+`tango acp` speaks the Agent Client Protocol (ACP v1) on stdin/stdout: Zed and other editors drive
+a tango session in their own UI — prompts in, the editor's file system and terminal as the tools'
+backdrop, permission requests as the editor's own dialogs.
+
+## Desktop app (Tauri)
+
+`desktop/` is the same session in a window: Tauri 2, the system WebView, and `tango serve` started
+as a child exactly as the TUI starts it — a second client of the serve protocol, not a second
+agent. `desktop/package-macos.sh` makes a double-clickable `Tango.app` with the binary as its
+sidecar. The frontend is plain ES modules: no bundler, no framework, no npm install.
+
+## Layout
+
+```
+crates/tango-core/src/        the core: a Rust library (tango-core), no UI
+  agent.rs        the loop: model → tools → model, persist + emit each step
+  host.rs         assembly of a live agent: transport, tool set, event bus, hooks, checkpoints
+  session.rs      append-only JSONL store (byte-compatible with the sessions the TS version wrote)
+  context.rs      system prompt = base + AGENTS.md (upward + global) + skills + env
+  skills.rs       /save-as-skill drafts → SKILL.md
+  diagnostics.rs  after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
+  scheduler.rs    tango task: due-check, per-run sessions, Feishu webhook, daemon loop
+  remote_presets.rs  the signed living preset file: fetch, verify, cache, merge
+  gateways.rs     the three gateway sources and their live /models catalogs
+  config.rs       ~/.tango loading, key resolution, model picking
+  permissions.rs  ask / auto / readonly gate on before_tool, allow rules
+  hooks.rs        lifecycle hooks: matchers, the ordered runner, exit-2 blocking
+  anthropic.rs, openai.rs, net.rs   the model adapters and the HTTP client
+  tools.rs, toolbox.rs, tool_schemas.json   the built-in tools and their schemas
+  serve.rs, serve_*.rs   tango serve: JSONL protocol for external UIs (the TUI seam)
+  cli.rs          one-shot / task / doctor / serve / login entry
+  bin/tango-serve.rs   `serve` as a stand-alone binary
+crates/tango-client/src/     the client side of serve (the tango-client crate): start the process,
+                            number its commands, take its lines — what the TUI, `tango acp` and a
+                            desktop face share; it knows the transport, not what the frames mean
+tui/src/                     the TUI (a Rust binary that embeds the core): app.rs is the screens,
+                            launch.rs the entry, keys.rs the key actions, lang.rs the two languages
+crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
+                            binary, run as tango hooks and by CI
+crates/tango-acp/            `tango acp`: the Agent Client Protocol face
+desktop/src-tauri/           the Tauri window: Backend over the same serve child (own workspace)
+desktop/ui/                  the window's page: ES modules, no bundler, no framework
+```
+
+Design rules (keep them):
+
+1. The core stays UI-free; shells (TUI, serve, message bots) sit on top of the agent loop.
+2. New capability = a tool or an event handler, not a change to the loop.
+3. Adapters translate vendor formats; the rest of the core never speaks them.
+4. Rust is the only implementation. The TypeScript one was deleted on 2026-12-06; read it with
+   `git show ts-final:<path>` when a behaviour needs its original reasoning, and do not add TS.
+
+## Development
+
+```sh
+cargo test -p tango-core       # the core
+(cd tui && cargo test)        # the TUI
+cargo test -p tango-guard     # the repo guards themselves
+target/debug/tango-guard hook-guard --check   # hook coverage + the hook tests (see "Adding a hook event")
+target/debug/tango-guard docs-check           # docs coverage (see below)
+(cd tui && cargo build --release)             # the TUI binary: tui/target/release/tango-tui
+```
+
+Build the guards once with `cargo build -p tango-guard` (the commands below assume it). There is
+no Node and no npm in the repo: the guards are the `crates/tango-guard` crate. Among the TUI
+tests is the slash-command sync check: TUI handlers, `/help`, `docs/handbook.md` and the command
+list above must agree.
+
+### Docs coverage
+
+Docs are part of every feature: other agents may compare tango by reading these docs alone.
+`target/debug/tango-guard docs-check` reads the Rust source and lists every tool, CLI flag and subcommand,
+config key, serve command and frame, env var, hook event and TUI key action that the docs
+don't name (in backticks or a code block, in the section it belongs to), plus a config key this
+file's "Config" section names that the source never reads. The inventories are read off the source by
+pattern (`match name { … }` arms, `"type": "…"` frames, `cfg["key"]`), so they are only as
+exact as those patterns. Slash commands are checked by a cargo test against `SLASH`, the
+handbook reference and the command list above.
+
+### Adding a hook event
+
+1. Add the event name to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs`.
+2. Add a `#[test]` in `crates/tango-core/src` that names the event: a blocking (exit-2) case and a
+   payload case, through the real bus — `crates/tango-core/src/host_hook_tests.rs` has one per
+   event.
+3. Update this file's "Hooks" section.
+4. Run `cargo build -p tango-guard` then `target/debug/tango-guard hook-guard --check`. The
+   hook-guard hook blocks a commit on an event without a test and on failing hook tests; don't
+   work around it.

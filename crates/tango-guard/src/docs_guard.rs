@@ -128,7 +128,7 @@ pub fn stop_verdict(changed: &[String], gaps: &[(String, String, String)], stop_
         return None;
     }
     Some(format!(
-        "This turn changed code but no documentation:\n{}\nIf behaviour, commands, tools, flags, config keys or the serve protocol changed, update README.md (reference) and docs/handbook.md (user guide; slash commands also need SLASH in tui/src/app.rs). If nothing user-visible changed, say so in one line and finish.",
+        "This turn changed code but no documentation:\n{}\nIf behaviour, commands, tools, flags, config keys or the serve protocol changed, update docs/reference.md (reference) and docs/handbook.md (user guide; slash commands also need SLASH in tui/src/app.rs). If nothing user-visible changed, say so in one line and finish.",
         code.iter().take(15).map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
     ))
 }

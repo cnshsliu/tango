@@ -7,17 +7,18 @@
 - Hook events: adding one to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs` means adding a
   `#[test]` in `crates/tango-core/src` that names the event (a blocking exit-2 case and a payload
   case; `crates/tango-core/src/host_hook_tests.rs` has one per event, through the real bus),
-  updating README "Hooks", then running `target/debug/tango-guard hook-guard --check` (build it
+  updating docs/reference.md "Hooks", then running `target/debug/tango-guard hook-guard --check` (build it
   first with `cargo build -p tango-guard`). The hook-guard hook blocks on an
   event without a test and on failing hook tests; don't work around it.
 - Docs ship with the feature. Other agents compare tango by reading its docs, not its code, so
   every user-visible change updates them in the same turn:
-  - `README.md` is the reference: CLI flags and subcommands ("CLI"), tools, config keys (the
-    "`config.json` keys" table under "Config"), env vars, serve commands and frames ("Serve
+  - `README.md` is the front page: what tango is, install, the feature tour, the docs index.
+  - `docs/reference.md` is the reference: CLI flags and subcommands ("CLI"), tools, config keys
+    (the "`config.json` keys" table under "Config"), env vars, serve commands and frames ("Serve
     protocol"), hook events ("Hooks"), TUI key actions.
   - `docs/handbook.md` is the user guide: workflows, and every slash command in its
     "Slash-command reference". A new slash command also goes into `SLASH` in `tui/src/app.rs`
-    and README's "TUI commands" list (a cargo test checks all four agree).
+    and docs/reference.md's "TUI commands" list (a cargo test checks all agree).
   - `target/debug/tango-guard docs-check` lists anything in the Rust source that the docs don't
     name, CI runs it, and the docs-guard Stop hook sends you back when a turn
     changes code without touching docs or leaves coverage gaps. If nothing user-visible

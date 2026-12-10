@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 380 64" width="380" height="64" role="img" aria-label="tango">
+  <defs>
+    <linearGradient id="tg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8CEBFA"/>
+      <stop offset="1" stop-color="#237DB4"/>
+    </linearGradient>
+  </defs>
+  <!-- tango wordmark in 5x5 block letters (12px cells), the TUI splash font, cyan gradient -->
+  <g fill="url(#tg)" shape-rendering="crispEdges">
+    <!-- t : row0 full, stem rows1-4 -->
+    <g transform="translate(6,4)">
+      <rect x="0" y="0" width="60" height="12"/>
+      <rect x="24" y="12" width="12" height="48"/>
+    </g>
+    <!-- a -->
+    <g transform="translate(78,4)">
+      <rect x="12" y="0" width="36" height="12"/>
+      <rect x="0" y="12" width="12" height="12"/><rect x="48" y="12" width="12" height="12"/>
+      <rect x="0" y="24" width="60" height="12"/>
+      <rect x="0" y="36" width="12" height="24"/><rect x="48" y="36" width="12" height="24"/>
+    </g>
+    <!-- n -->
+    <g transform="translate(150,4)">
+      <rect x="0" y="0" width="12" height="60"/><rect x="48" y="0" width="12" height="60"/>
+      <rect x="12" y="12" width="12" height="12"/><rect x="36" y="12" width="12" height="12"/>
+    </g>
+    <!-- g -->
+    <g transform="translate(222,4)">
+      <rect x="12" y="0" width="48" height="12"/>
+      <rect x="0" y="12" width="12" height="12"/>
+      <rect x="0" y="24" width="12" height="12"/><rect x="24" y="24" width="36" height="12"/>
+      <rect x="48" y="36" width="12" height="12"/>
+      <rect x="12" y="48" width="48" height="12"/>
+    </g>
+    <!-- o -->
+    <g transform="translate(294,4)">
+      <rect x="12" y="0" width="36" height="12"/>
+      <rect x="0" y="12" width="12" height="36"/><rect x="48" y="12" width="12" height="36"/>
+      <rect x="12" y="48" width="36" height="12"/>
+    </g>
+  </g>
+</svg>

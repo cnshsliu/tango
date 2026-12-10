@@ -74,7 +74,7 @@ pub fn coverage_problem(missing: &[String]) -> Option<String> {
         return None;
     }
     Some(format!(
-        "hook events without a Rust test ({}): {}.\nAdd a #[test] in crates/tango-core/src that names the event (crates/tango-core/src/host_hook_tests.rs has one per event: the hook is fired through the bus and its payload and verdict are checked), update README \"Hooks\", then run: cargo run -q -p tango-guard -- hook-guard --check",
+        "hook events without a Rust test ({}): {}.\nAdd a #[test] in crates/tango-core/src that names the event (crates/tango-core/src/host_hook_tests.rs has one per event: the hook is fired through the bus and its payload and verdict are checked), update docs/reference.md \"Hooks\", then run: cargo run -q -p tango-guard -- hook-guard --check",
         missing.len(),
         missing.join(", ")
     ))

@@ -38,7 +38,7 @@
 
 ## 1. 兼容不变量（parity 的验收对象）
 
-1. **serve JSONL 协议**：命令集、帧集、字段名/语义、排队/中断/权限时序（README「Serve protocol」）。
+1. **serve JSONL 协议**：命令集、帧集、字段名/语义、排队/中断/权限时序（docs/reference.md「Serve protocol」）。
 2. **会话 JSONL**：entry kind/字段/顺序；compaction、rewind、handoff/mail/todo 语义；跨实现互读互写。
 3. **磁盘布局**：`~/.tango/`（sessions/locks/messages/handoffs/todos.json/usage.json/gateway-catalog.json/
    templates.json/env/models.json/config.json/snapshots/worktrees）；git checkpoints refs 命名。

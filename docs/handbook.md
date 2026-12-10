@@ -1,7 +1,7 @@
 # tango handbook
 
 How to use tango day to day. For installation, model presets, status and architecture, see
-the [README](../README.md).
+the [README](../README.md) and the [reference](reference.md).
 
 - [Get started](#get-started)
 - [Everyday workflows](#everyday-workflows)
@@ -19,7 +19,7 @@ the [README](../README.md).
    (macOS or Linux, a single binary with no Node; it links `tango` into `~/.local/bin`), or on Windows in
    PowerShell `irm https://raw.githubusercontent.com/cnshsliu/tango/main/install.ps1 | iex` (it puts
    `tango` into `%LOCALAPPDATA%\tango\bin` and the user PATH). Building from source and other
-   options are in the README's Quick start.
+   options are in the reference's CLI section.
 1. Set one API key. tango ships with three sources — **Tknet** (`TKNET_API_KEY`, create the key at
      <https://tknet.ai>), **TokenHub** (`HUB_TKNET_API_KEY`, <https://hub.tknet.ai>) and **Ruaara**
      (`HUB_RUAARA_API_KEY`, <https://hub.ruaara.com>). Set the variable either in your system
@@ -27,7 +27,7 @@ the [README](../README.md).
      (a `TKNET_API_KEY=...` line in `~/.tango/env`; `KEY=VALUE` lines, chmod 600). That file is read
      whenever a key is used and again whenever it changed, so an edited key needs no restart. With no
      key at all, tango prints this table (sites, variables, both places to set them). Any other
-     provider is your own entry in `~/.tango/models.json` (README, "Model presets").
+     provider is your own entry in `~/.tango/models.json` (docs/reference.md, "Model presets").
    `tango --models` shows every preset and which variable it reads.
    The shipped table is `shared/builtin-models.json`, compiled into the binary. Tango does not
    fetch a remote model file. Your own `models.json` always wins.
@@ -247,7 +247,7 @@ tool result shows the session id, so `/resume <id>` opens the full run. `/agents
 <model>` puts sub-agents on a cheaper model.
 
 Define your own in `config.json` with `subAgents`, for example a read-only reviewer with
-fixed rules. `/agents` lists them all. See README "Sub-agents: the task tool" for the fields.
+fixed rules. `/agents` lists them all. See docs/reference.md "Sub-agents: the task tool" for the fields.
 
 Pick `task` sub-agents for questions and reviews in the current checkout. Pick `/bg` or
 `/subagent` when the work should happen in a separate worktree while you keep going. `/tasks`
@@ -421,7 +421,7 @@ to read the result, add `--format json`: every stdout line is then a JSON event 
 step, each tool call with its output and duration, token usage and cost, errors) and the last line
 is always a `done` summary. `--max-tool-rounds N` caps how many model→tool rounds the run may take,
 so a stuck task fails fast instead of using the default 64. One-shot runs cannot answer permission
-asks, so risky calls are refused unless you add `-y`. The README's "Headless JSON" section lists
+asks, so risky calls are refused unless you add `-y`. The reference's "Headless JSON" section lists
 every event field.
 
 ### Recurring tasks
@@ -429,7 +429,7 @@ every event field.
 Ask in plain words: "每两小时检查一下 CI，有失败就发飞书". The model creates the task with
 `schedule_create` (you approve it in `ask` mode); `schedule_list` and `schedule_remove` show and
 delete them. These are the same tasks as `tango task list/add/rm`, kept in `~/.tango/tasks.json`.
-They only run while `tango task run --loop` (or the launchd agent from the README) is running, and
+They only run while `tango task run --loop` (or the launchd agent from docs/reference.md) is running, and
 they run without a TUI: `readonly` by default, `auto` only if you asked for it. Each run posts its
 final text to Feishu — unless the text is exactly `…`, which means nothing to report: no card, no
 session file, just the time it ran. Say so when you ask for a task that polls ("没事就只回复 …"),
@@ -598,12 +598,12 @@ skips the compaction) / `PostCompact`, `PostToolUseFailure` (only failed calls),
 (the turn died on an error), `InstructionsLoaded` (AGENTS.md read), `CwdChanged` (`/cd`),
 `Notification` (a permission prompt is waiting: good for a desktop ping), and `SubagentStart` /
 `SubagentStop` / `TaskCreated` / `TaskCompleted` around `/subagent` and `/bg` (exit 2 on the start
-events refuses the launch). README "Hooks" has the full table. Instead of an exit code, a
+events refuses the launch). docs/reference.md "Hooks" has the full table. Instead of an exit code, a
 script can print JSON on stdout: `{"additionalContext": "…"}` hands the model extra text,
 `{"decision": "block", "reason": "…"}` works like exit 2, and `{"continue": false, "stopReason": "…"}`
 ends the turn. For example, a `SessionStart` hook that prints
 `{"additionalContext": "this repo uses pnpm"}` saves you saying it every session.
-Details and payload fields: README, "Hooks".
+Details and payload fields: docs/reference.md, "Hooks".
 
 ### Project config
 
@@ -784,7 +784,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/history` | List the prompts you typed in this conversation, one per line, oldest at the top and the newest selected, in the popup where slash completion appears. ↑↓ (wheel, click) picks one, Enter scrolls the chat to that prompt and closes the list, Esc closes without moving. The 🕘 at the left end of the status bar opens it too (`H` in ASCII mode) |
 | `/copy [N]` | Copy the last (or Nth-last) assistant reply to the clipboard. A copy is confirmed by a toast in the chat's top-right corner that goes away after 2 seconds; it never adds a chat line |
 | `/recap` | One-line summary of the conversation. Not saved to the session. *Waits for the turn* |
-| `/restart` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn. A session you have not said anything in yet is not reopened — it no longer exists once serve closes — a new one opens instead, with the same model. The same thing from outside: `tango restart` asks every running session to do it, each when its turn ends (README, "Restarting every running session") |
+| `/restart` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn. A session you have not said anything in yet is not reopened — it no longer exists once serve closes — a new one opens instead, with the same model. The same thing from outside: `tango restart` asks every running session to do it, each when its turn ends (docs/reference.md, "Restarting every running session") |
 | `/exit` (`/quit`) | Leave tango |
 
 ### Time travel
