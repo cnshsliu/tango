@@ -1040,7 +1040,10 @@ another binary or at a session another serve holds. `TANGO_BIN` is for the unbun
 `cargo run`, where there is no sidecar. Startup facts (exe, bin, cwd, whether a sidecar was
 found) go to `~/Library/Logs/tango-desktop.log` as well as stderr, since a Finder launch has no
 terminal. Opened from Finder (working directory `/`) it starts the
-session in `$HOME`.
+session in `$HOME` — but there is no shell to take a project directory from, so the rail has
+`📁`: the system's folder dialog, and a session started there (the choice is remembered for the
+next window; `＋` starts one where the current session runs, and a session's row shows its
+directory).
 
 Nothing else is needed to build it: the frontend is plain ES modules in `desktop/ui` with no
 bundler, no framework and no npm install, and `tauri.conf.json` points `frontendDist` at that

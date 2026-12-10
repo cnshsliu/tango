@@ -681,8 +681,10 @@ can be reopened in either face.
 
 What the window does:
 
-- **Sessions** — the left rail lists them; `＋` starts a new one in the same directory, a row
-  reopens one (the transcript redraws first).
+- **Sessions** — the left rail lists them; `＋` starts a new one in the same directory, `📁`
+  opens the system's folder dialog and starts one there (remembered for the next window: from
+  Finder there is no working directory to inherit, and a session at `$HOME` is rarely the one
+  you meant), a row reopens one (the transcript redraws first).
 - **The conversation** — streamed answers rendered as markdown, thinking collapsible, a gear line
   per tool call that opens to its command and output. A failed call says so.
 - **Permission asks** — a dialog with allow, reject, and "always" (which saves the same rules the
