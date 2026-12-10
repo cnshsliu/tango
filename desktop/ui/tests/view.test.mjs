@@ -88,12 +88,12 @@ test('turn_end carries cost and context, notice and error become lines', () => {
   assert.equal(s.lastError, 'boom');
 });
 
-test('steering replaces the prompt bubble and drops the stopped attempt', () => {
+test('steering keeps the answer so far and adds the new sentence', () => {
   const s = new Session();
   s.promptSent(1, 'first');
   s.apply({ type: 'stream', event: { type: 'text', delta: 'half an answer' } });
-  s.apply({ type: 'steered', display: 'first and more', text: 'first and more' });
-  assert.equal(s.lines.at(-1).text, 'first and more');
+  s.apply({ type: 'steered', text: 'in English please' });
+  assert.deepEqual(s.lines.map((l) => l.text), ['first', 'half an answer', 'in English please']);
   assert.equal(s.stream.text, '');
 });
 

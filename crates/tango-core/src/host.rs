@@ -1217,7 +1217,7 @@ fn run_sub(
         ctx.project_dir.clone(),
         Some(def.readonly),
     );
-    bus.abort = Some(abort);
+    bus.abort = Some(abort.clone());
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
@@ -1243,6 +1243,10 @@ fn run_sub(
     );
     agent.live = live;
     agent.inbox = inbox;
+    // The same flag the parent uses. The bus already has it, so the next tool is refused,
+    // but the model call only watches Agent::abort. Without this, Ctrl+C during a review
+    // blocks the next tool and then waits out the thinking that is already in flight.
+    agent.abort = abort.clone();
     let r = agent.prompt(
         input["prompt"].as_str().unwrap_or(""),
         vec![],

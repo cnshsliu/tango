@@ -358,6 +358,26 @@ impl Fold {
     }
 }
 
+/// An abort keeps whatever the fold already has (text, thinking, a tool call). An empty
+/// fold is still an abort error, so a turn that produced nothing stays the old empty stop.
+fn take_aborted(fold: &Fold) -> Result<Value, StreamFail> {
+    let Ok(mut msg) = fold.finish() else {
+        return Err(StreamFail::aborted());
+    };
+    let kept = msg["content"].as_array().is_some_and(|c| {
+        c.iter().any(|b| match b["type"].as_str().unwrap_or("") {
+            "text" | "thinking" => !b["text"].as_str().unwrap_or("").is_empty(),
+            "tool_call" => true,
+            _ => false,
+        })
+    });
+    if !kept {
+        return Err(StreamFail::aborted());
+    }
+    msg["stopReason"] = json!("aborted");
+    Ok(msg)
+}
+
 /// One request: post, then fold the SSE body line by line. `started` flips at the first event.
 fn stream_once(
     r: &Request,
@@ -425,7 +445,7 @@ fn stream_once(
     };
     loop {
         if r.abort.load(Ordering::Relaxed) {
-            return Err(StreamFail::aborted());
+            return take_aborted(&fold);
         }
         // a tick at a time: a quiet socket yields Timeout, and the loop looks at the flag again
         let line = match lines.recv_timeout(LINE_TICK) {
@@ -451,7 +471,7 @@ fn stream_once(
             }
             Err(e) => {
                 if r.abort.load(Ordering::Relaxed) {
-                    return Err(StreamFail::aborted());
+                    return take_aborted(&fold);
                 }
                 let timed_out = matches!(
                     e.kind(),

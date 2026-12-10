@@ -138,23 +138,21 @@ terminals without 24-bit color; once idle, or with `/animations off`, it is a fl
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
 are sent in order when the turn ends. They show in a **Queued** panel right above the input box,
-one line each with a `↳ Steer` button: click Steer and the running turn stops at once; its prompt
-runs again with the queued prompt appended as `（补充）…`, as one new prompt. What the stopped attempt
-had written leaves the chat and the conversation, and the prompt's bubble shows the combined text
-(when nothing runs, the queued prompt is sent at once). File edits the stopped attempt already made
-stay: tango tells the model which files that attempt changed (a note only the model sees), and the
-model decides from your added message whether to keep building on them or undo some — usually an
-added message adds to the work, so nothing needs undoing. `/undo` still rewinds by hand. `✎` beside it takes that prompt out of the queue and
+one line each with a `↳ Steer` button: click Steer and the running model call stops at once.
+What the turn already wrote stays in the chat and in the conversation, including file edits.
+The queued sentence goes out on its own, as the next user message, and the model continues
+from that context (when nothing runs, the queued prompt is sent at once). `/undo` still rewinds
+by hand. `✎` beside it takes that prompt out of the queue and
 back into the input box — text and image chips — to change and send it; what you were typing goes
 to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
 the prompt from the queue and sends nothing. Click the
 panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button steers
-the running turn with one — the same as Steer: the turn stops and its prompt starts over with it. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
-picks a row, Enter merges it, `e` edits it, `d` deletes it, `a` merges all (in one steer, so the turn restarts once), `c` clears, Esc closes. Once the
-queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the running turn
-stops and starts over with your text appended. If no prompt of yours is running (it just ended, or an
+the running turn with one — the same as Steer: the model call stops and that sentence is handled next, with the work so far kept. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
+picks a row, Enter steers it, `e` edits it, `d` deletes it, `a` steers all (one next message, so the call stops once), `c` clears, Esc closes. Once the
+queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the running model call
+stops and your text is handled next. If no prompt of yours is running (it just ended, or an
 automatic goal or loop turn runs), the words wait at the front of the queue instead. Ctrl+C (or Esc) stops the current
-reply and keeps the queue. A steer sent after that interrupt, while the turn is still stopping, still restarts the prompt with the steered text. Interrupting again before that restart begins cancels a steer already accepted.
+reply and keeps the queue. A steer sent after that interrupt, while the turn is still stopping, still continues with the steered text. Interrupting again before that continuation begins cancels a steer already accepted.
 
 If you'd rather have every Enter during a turn join it, run `/queue auto append`. From then on
 Enter while busy works like Alt+Enter, and nothing queues. `/queue auto off` brings queueing
@@ -235,8 +233,9 @@ influence its behavior; permission checks still apply to whatever it then does.
 For investigation the model can delegate on its own with the `task` tool. You don't type a
 command; you see a tool line such as `⚙ task explore · find where tokens are refreshed`. While
 the sub-agent works, that line shows its latest step (`⚙ task explore · 第3步 grep 英智`). When
-it ends, the sub-agent's report goes back to the model, which carries on from there. If you
-interrupt the turn first, the model still gets what the sub-agent had found so far.
+it ends, the sub-agent's report goes back to the model, which carries on from there. Ctrl+C
+stops the sub-agent too, including a model call already in flight. The model still gets what
+the sub-agent had found so far.
 
 - `explore` is read-only. The model sends it to search the codebase, explain how something
   works, review a change or research the web, so that dozens of file reads never fill your
@@ -715,7 +714,8 @@ What the window does:
 - **Interrupt** — the ■ button stops the running turn at once, like Ctrl+C in the terminal.
 - **Composing** — Enter sends, Shift+Enter makes a new line; while a turn runs, Enter queues the
   text (the queue badge sends one early — that is a steer, the window's Alt+Enter); Alt+Enter
-  steers at once. Images can be pasted or picked with `@`.
+  steers at once: the model call stops and the new sentence continues the turn, and what it
+  already wrote stays. Images can be pasted or picked with `@`.
 - **Model, effort and mode** — the model chip opens the picker (type to filter; effort travels
   with the choice), the mode chip offers Default / Ask / Auto / Read-only.
 - **Questions** — a `?choice` block becomes buttons, `?todos` items land in the rail's to-do list,
@@ -827,7 +827,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/mode [confirm\|ask\|auto\|readonly]` | Show or set the permission mode. Bare: a picker with all modes (clicking the mode button on the footer opens it too, the current mode selected; click it again to close, or click the model button to swap to the model picker); switching to auto asks for the risk acknowledgement first |
 | `/auto` | Short for `/mode auto` (完全放行): opens the same risk acknowledgement. Its checkbox row and `启用` button are clickable |
 | `/plan` | Toggle plan mode: writes refused, the model produces a plan |
-| `/flow [on\|off]` | This session only. When a prompt needs a plan, the `plan` role writes one and the session model implements it; after files change, the `reviewer` sub-agent checks the diff and a real problem gets one fix pass. When that review starts the screen says `正在复查中` (`Reviewing` in English). Bare `/flow` shows on or off. Default off, kept for this session across resume |
+| `/flow [on\|off\|review]` | This session only. `/flow on` asks the session model whether a prompt needs a plan; when it does, the `plan` role writes one and the session model implements it. That does not review the diff. `/flow review` runs the `reviewer` sub-agent on the current diff (flow may be off). The screen says `正在复查中` (`Reviewing` in English) when that review starts, and a real problem gets one fix pass. Ctrl+C during the review stops it and does not start the fix pass. A clean report, an empty diff, or no `reviewer` sub-agent ends in one line and no fix. Bare `/flow` shows on or off. Default off, kept for this session across resume |
 | `/effort [档位\|off]` | Show or set how hard the model thinks. The level is remembered per model (config `efforts`) and restored on start, so `/restart` keeps it showing in the footer and in force. The levels are the model's own: `low high max` on GLM-5.4, `low medium high xhigh max` on Claude Opus 5.5, `none low medium high xhigh max` on GPT-6.1 Terra, none on a switch-only model. Tab lists what the current one takes; bare: the level in use and the choices. `off` sends nothing |
 | `/goal <text>` | Keep working toward a goal (autopilot). Setting it starts the work at once — one prompt goes out, shown as `Go: <text>` (`开始：<text>`), and waits behind a running turn; `/goal` alone, `off`, `pause`, `resume` and `max N` start nothing. After each turn tango asks tool-free whether it's done; only an explicit non-negated YES clears it, anything else auto-continues with a "don't stop to ask" directive |
 | `/goal off\|pause\|resume` · `/goal max N` | Clear, pause or resume the goal · set the round cap (0–50, default 20, **0 = unlimited**). Hitting the cap **pauses** (the goal is kept); an interrupt (Ctrl+C / Esc) stops the running round and does not auto-continue, but the goal and its ●goal badge stay; `resume` or a new `max` carries on with a fresh budget. Bare `/goal` shows status. The goal persists in `~/.tango/goal/<session>.json` (survives `/restart`, `tango -c` and quit-then-`/resume`, paused state included, and the ●goal badge is back as soon as the session opens; an external writer — e.g. the agent itself — can set it while the session idles and it is adopted within ~2s) |
@@ -891,7 +891,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/cost` | This session's cost and message count |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |
-| `/queue` | Manage queued prompts: `rm <n>`, `all` (merge all into the running turn), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn join the running turn like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
+| `/queue` | Manage queued prompts: `rm <n>`, `all` (steer all into the running turn as the next message; the work so far stays), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn stop the model call and continue with that sentence, like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
 | `/interrupt` | Stop the current turn (same as Ctrl+C) |
 | `/mcp [add <名字>]` | MCP servers and the tools they provide, each with its address or the reason it is down. `/mcp add context7` adds a well-known remote server (Context7, DeepWiki, GitHub, Sentry) to `~/.tango/config.json`; GitHub and Sentry also need a token in `GITHUB_PAT` / `SENTRY_ACCESS_TOKEN`. `/restart` connects it |
 | `/plugins` | Installed local plugins |

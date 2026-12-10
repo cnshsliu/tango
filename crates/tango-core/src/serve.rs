@@ -44,9 +44,10 @@ struct Flow {
     gen: u64,
     /// a user prompt is running and can still take a steer (closed under this lock at its end)
     steer_open: bool,
-    /// steered messages (text, image paths, flow.gen at post time) waiting to rerun the prompt.
+    /// steered messages (text, image paths, flow.gen at post time) waiting to continue the turn.
     /// An interrupt bumps `gen`, so a steer posted before it is dropped; one posted after it,
-    /// while this turn is still stopping, is kept.
+    /// while this turn is still stopping, is kept. The new sentence is its own user message.
+    /// The work already in the conversation stays.
     steer: Vec<(String, Vec<String>, u64)>,
 }
 
@@ -311,41 +312,6 @@ mod tests {
         assert_eq!(super::editlast_prompt(&serde_json::json!({"kind": "rewind", "to": 2})), "", "not a message");
     }
 
-    /// The note a steered rerun carries: what the stopped attempt changed, in the
-    /// interface language — the chat bubble never shows it.
-    #[test]
-    fn the_steer_note_names_the_changes_in_the_interface_language() {
-        let call = |id: &str, name: &str, input: serde_json::Value| {
-            serde_json::json!({"kind": "message", "message": {"role": "assistant", "content": [
-                {"type": "tool_call", "id": id, "name": name, "input": input}]}})
-        };
-        let result = |id: &str| {
-            serde_json::json!({"kind": "message", "message": {"role": "user", "content": [
-                {"type": "tool_result", "toolCallId": id, "content": []}]}})
-        };
-        let entries = vec![
-            call("c1", "write", serde_json::json!({"path": "draft.md"})),
-            result("c1"),
-            call("c2", "edit", serde_json::json!({"path": "notes.md"})),
-            result("c2"),
-            call("c3", "bash", serde_json::json!({"command": "cargo test"})),
-            result("c3"),
-            call("c4", "write", serde_json::json!({"path": "never.md"})), // no result: it never ran
-        ];
-        let mut d = super::AttemptChanges::default();
-        d.add(&entries);
-        assert_eq!(d.files, ["draft.md", "notes.md"], "write and edit, each once, answered only");
-        assert_eq!(d.other.len(), 1, "the bash that ran");
-        let en = d.note(false).unwrap();
-        assert!(en.starts_with("[Steer note]") && en.contains("draft.md, notes.md") && en.contains("bash: cargo test"), "{en}");
-        let zh = d.note(true).unwrap();
-        assert!(zh.starts_with("[补充说明]") && zh.contains("draft.md、notes.md") && zh.contains("bash: cargo test"), "{zh}");
-        // nothing changed: no note at all
-        let mut none = super::AttemptChanges::default();
-        none.add(&[call("c9", "read", serde_json::json!({"path": "a"}))]);
-        assert!(none.note(false).is_none());
-    }
-
     #[test]
     fn sha1_known() {
         assert_eq!(
@@ -586,84 +552,6 @@ fn editlast_prompt(entry: &Value) -> String {
                 .join("\n")
         })
         .unwrap_or_default()
-}
-
-/// What the stopped attempts of a steered prompt did to the workspace: the files their
-/// write/edit calls touched, and whether some other tool that can write (bash, a writing
-/// sub-agent, MCP …) ran. Only calls that got a result count.
-#[derive(Default)]
-struct AttemptChanges {
-    files: Vec<String>,
-    other: Vec<String>,
-}
-
-impl AttemptChanges {
-    fn add(&mut self, entries: &[Value]) {
-        let answered: std::collections::HashSet<String> = entries
-            .iter()
-            .filter(|e| e["kind"] == "message")
-            .flat_map(|e| e["message"]["content"].as_array().cloned().unwrap_or_default())
-            .filter(|b| b["type"] == "tool_result" && b["isError"] != json!(true))
-            .filter_map(|b| b["toolCallId"].as_str().map(String::from))
-            .collect();
-        for e in entries.iter().filter(|e| e["kind"] == "message" && e["message"]["role"] == "assistant") {
-            for c in e["message"]["content"].as_array().into_iter().flatten() {
-                if c["type"] != "tool_call" || !answered.contains(c["id"].as_str().unwrap_or("")) {
-                    continue;
-                }
-                let name = c["name"].as_str().unwrap_or("");
-                match (name, c["input"]["path"].as_str()) {
-                    ("write" | "edit" | "office_write", Some(p)) => push_once(&mut self.files, p),
-                    _ if crate::toolbox::writes_workspace(name, &c["input"], &|_| None) => {
-                        let what = match name {
-                            "bash" => c["input"]["command"].as_str().map(|s| format!("bash: {}", crate::jsstr::take16(s, 80))).unwrap_or_else(|| "bash".into()),
-                            n => n.to_string(),
-                        };
-                        push_once(&mut self.other, &what);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    /// The line the rerun's prompt ends with, or None when the stopped attempts changed nothing.
-    fn note(&self, zh: bool) -> Option<String> {
-        if self.files.is_empty() && self.other.is_empty() {
-            return None;
-        }
-        let mut n = String::from(if zh {
-            "[补充说明] 用户补上上面那句时，这个提问已经在处理中。那次尝试被中止，已从对话中移除，但它对工作区的改动保留着，没有撤销。"
-        } else {
-            "[Steer note] This prompt was already being worked on when the user added the text above; that attempt was stopped and removed from this conversation, but its changes to the workspace were kept, not undone."
-        });
-        if !self.files.is_empty() {
-            n.push_str(&if zh {
-                format!("它写入或修改过的文件：{}。", self.files.join("、"))
-            } else {
-                format!(" Files it wrote or edited: {}.", self.files.join(", "))
-            });
-        }
-        if !self.other.is_empty() {
-            n.push_str(&if zh {
-                format!("它还执行过：{}。", self.other.join("；"))
-            } else {
-                format!(" It also ran: {}.", self.other.join("; "))
-            });
-        }
-        n.push_str(if zh {
-            "再次改动前先看看它们现在的内容。与补充后的要求仍然相符的保留，只有补充内容排除掉的才撤销。"
-        } else {
-            " Check their current state before changing them again. Keep what still fits the request with the added text, and undo only what the added text rules out."
-        });
-        Some(n)
-    }
-}
-
-fn push_once(v: &mut Vec<String>, s: &str) {
-    if !v.iter().any(|x| x == s) {
-        v.push(s.to_string());
-    }
 }
 
 struct Turn {
@@ -2052,32 +1940,25 @@ impl Serve {
             .map(String::from);
         let out = self.out.clone();
         let (mut text, mut images, mut display) = (text, images, display);
-        // what goes to the model: the prompt, plus a note after a steer (not in the chat bubble)
-        let mut done = AttemptChanges::default();
+        // a continuation is the steered sentence alone, so /flow on does not plan it
+        let mut continued = false;
         if !auto {
             self.flow.lock().unwrap().steer_open = true;
         }
         let r = loop {
-            let before = self.st().entry_count();
-            let sent = match done.note(self.ui("zh", "en") == "zh") {
-                Some(n) => format!("{text}\n\n{n}"),
-                None => text.clone(),
-            };
-            // a steered rerun shows as the combined prompt (the note stays out of the bubble)
-            let shown = display.clone().or_else(|| (sent != text).then(|| text.clone()));
-            agent.flow_once = self.live.lock().unwrap().flow;
-            let r = agent.prompt(&sent, images.clone(), shown.as_deref(), &mut |ev: &Value| {
+            agent.flow_once = !continued && self.live.lock().unwrap().flow;
+            let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
                 if ev["type"] != "done" {
                     out.send(json!({"type": "stream", "event": ev}));
                 }
             });
-            // Steer: the turn was stopped for it. Drop that turn from the conversation and run
-            // the prompt again with the steered words after it, as one prompt, same id.
+            // Steer: the model call stopped for it. Keep the turn. The new sentence is the
+            // next user message, same result id. The model already has the work so far.
             let steers = {
                 let mut f = self.flow.lock().unwrap();
                 // Keep a steer only when it was posted at the generation still current. An
                 // interrupt bumps gen and cancels a steer already waiting; a steer posted
-                // after that interrupt, while this turn is still stopping, reruns the prompt.
+                // after that interrupt, while this turn is still stopping, continues the turn.
                 let gen = f.gen;
                 let s: Vec<(String, Vec<String>)> = std::mem::take(&mut f.steer)
                     .into_iter()
@@ -2092,34 +1973,28 @@ impl Serve {
             if steers.is_empty() {
                 break r;
             }
-            // what the stopped attempt already did to the workspace stays (no automatic undo):
-            // the rerun is told, and the model judges from the steer whether to keep or undo it
-            {
-                let st = self.st();
-                let all = st.entries();
-                done.add(&all[before.min(all.len())..]);
-            }
-            let _ = self.st().rewind_to(before.saturating_sub(1));
+            continued = true;
+            let mut next = String::new();
+            let mut next_images = Vec::new();
             for (t, paths) in steers {
                 let t = crate::jsstr::trim(&t).to_string();
                 if !t.is_empty() {
-                    // the marker follows the interface language, in the chat and to the model
-                    let tag = self.ui("（补充）", "(supplement)");
-                    text = format!("{text}\n\n{tag} {t}");
-                    display = display.map(|d| format!("{d}\n{tag} {t}"));
+                    if !next.is_empty() {
+                        next.push_str("\n\n");
+                    }
+                    next.push_str(&t);
                 }
                 match crate::misc::load_images(&paths, &cwd) {
-                    Ok(i) => images.extend(i),
+                    Ok(i) => next_images.extend(i),
                     Err(e) => self.notice(e),
                 }
             }
+            text = next;
+            images = next_images;
+            display = None;
             self.deny_pending();
             self.abort.store(false, Ordering::SeqCst);
-            let mut f = json!({"type": "steered", "text": text});
-            if let Some(d) = &display {
-                f["display"] = json!(d);
-            }
-            out.send(f);
+            out.send(json!({"type": "steered", "text": text}));
         };
         match &r {
             // auto-started turns (goal, loop, autorun) are not answered by the user: no prediction
@@ -2820,7 +2695,8 @@ impl Serve {
                 self.persist_goal();
             }
             "steer" => {
-                // Steer: the running prompt stops now and runs again with these words after it
+                // Steer: the running model call stops now. The turn stays, and these words
+                // are the next user message.
                 let text = cmd["text"].as_str().unwrap_or("").to_string();
                 let paths: Vec<String> = cmd["images"]
                     .as_array()

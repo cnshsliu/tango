@@ -71,6 +71,15 @@ pub(crate) fn reviewing_notice(zh: bool) -> &'static str {
     }
 }
 
+/// What `/flow review` found. `Fixed` carries the session model's one fix pass.
+pub(crate) enum FlowReviewEnd {
+    Clean,
+    NoDiff,
+    NoReviewer,
+    Stopped,
+    Fixed(Value),
+}
+
 /// A reviewer report that asks for nothing. The task tool prefixes a session line, so the
 /// marker is any short line, not necessarily the first.
 pub(crate) fn flow_review_clean(text: &str) -> bool {
@@ -313,8 +322,9 @@ pub struct Live {
     pub compact_at: f64,
     /// USD accumulated by prompt() calls in this process
     pub total_cost_usd: f64,
-    /// `/flow`: this session may plan, then execute, then review. The prompt that should
-    /// actually do it sets `Agent::flow_once` (a user prompt, not `/review` or a sub-agent).
+    /// `/flow on`: a user prompt may plan, then execute. Review is `/flow review`, not automatic.
+    /// The prompt that should plan sets `Agent::flow_once` (a user prompt, not `/review`,
+    /// `/flow review`, or a sub-agent).
     pub flow: bool,
     /// Models to try, in order. One entry means `/model` pinned that model.
     pub chain: Vec<Value>,
@@ -1182,8 +1192,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
-        let mut wrote = false;
-        let mut reviewed = false;
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
         }
@@ -1245,11 +1253,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 })
                 .unwrap_or_default();
             if calls.is_empty() {
-                if flow && wrote && !reviewed && !self.aborted() {
-                    reviewed = true;
-                    if self.flow_review() {
-                        continue;
-                    }
+                // a steer or Ctrl+C already ended this model call: keep the partial reply
+                // and do not ask a Stop hook to continue it
+                if self.aborted() || message["stopReason"] == "aborted" {
+                    return Ok(message);
                 }
                 let (keep, _) = self.emit(
                     "before_stop",
@@ -1284,15 +1291,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     ));
                 }
                 let result = self.run_tool(call);
-                let failed = result.get("isError") == Some(&json!(true));
-                if !failed
-                    && self.tools.writes(
-                        call["name"].as_str().unwrap_or(""),
-                        &call["input"],
-                    )
-                {
-                    wrote = true;
-                }
                 results.push(result);
             }
             let _ = self
@@ -1445,14 +1443,15 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         parts.join("\n")
     }
 
-    /// Run `reviewer` on the diff. Returns whether the session model gets one fix pass.
-    fn flow_review(&mut self) -> bool {
+    /// Run `reviewer` on the diff. `Fixed` means the report is in the session and one fix
+    /// pass should run. Anything else ends the review.
+    fn flow_review(&mut self) -> FlowReviewEnd {
         if !self.flow_can_review() {
-            return false;
+            return FlowReviewEnd::NoReviewer;
         }
         let diff = crate::jsstr::take16(&self.flow_diff_text(), 60_000);
         if diff.trim().is_empty() {
-            return false;
+            return FlowReviewEnd::NoDiff;
         }
         self.emit("reviewing", json!({}));
         let result = self.run_tool(&json!({
@@ -1464,18 +1463,56 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 "prompt": format!("Review this diff. Report only real problems: the file location, what triggers them, and a test to add. If there is nothing substantive, reply with exactly this line and nothing else: 没有实质问题\n\n<diff>\n{diff}\n</diff>")
             }
         }));
-        if result["isError"] == json!(true) {
-            return false;
+        // Ctrl+C during the review ends it. A report that came back anyway does not start
+        // the fix pass.
+        if self.aborted() || result["isError"] == json!(true) {
+            return FlowReviewEnd::Stopped;
         }
         let report = text_of(&json!({"content": result["content"].clone()}));
         if flow_review_clean(&report) {
-            return false;
+            return FlowReviewEnd::Clean;
         }
         let _ = self.st().append_message(
             json!({"role":"user","content":[{"type":"text","text":format!("[flow review] The reviewer reported:\n{report}\n\nFix the real problems. Then stop.")}]}),
             None,
         );
-        true
+        FlowReviewEnd::Fixed(Value::Null)
+    }
+
+    /// `/flow review`: the reviewer sub-agent on the current diff, then at most one fix pass.
+    /// A user prompt does not call this. Planning stays on `/flow on`.
+    pub(crate) fn flow_review_now(
+        &mut self,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<FlowReviewEnd, ModelError> {
+        self.settle_session();
+        let cwd = self.cwd();
+        if !std::path::Path::new(&cwd).exists() {
+            return Err(ModelError::Other(cwd_missing_message(&cwd)));
+        }
+        {
+            let mut ib = self.inbox.lock().unwrap();
+            ib.busy = true;
+            ib.hook_stop = None;
+        }
+        let end = match self.flow_review() {
+            FlowReviewEnd::Fixed(_) => {
+                let at = self.st().entry_count().saturating_sub(1);
+                match self.prompt_loop(at, false, on_event) {
+                    Ok(m) => Ok(FlowReviewEnd::Fixed(m)),
+                    Err(ModelError::Aborted) => Ok(FlowReviewEnd::Stopped),
+                    Err(_) if self.aborted() => Ok(FlowReviewEnd::Stopped),
+                    Err(e) => {
+                        self.emit("error", json!({"error": e.message()}));
+                        Err(e)
+                    }
+                }
+            }
+            other => Ok(other),
+        };
+        self.inbox.lock().unwrap().busy = false;
+        self.flush_supplements();
+        end
     }
 
     /// A side question with the current context, without tools or session writes.
@@ -2227,6 +2264,8 @@ mod tests {
     struct FlowTools {
         report: String,
         saw: Arc<Mutex<bool>>,
+        /// the review itself is interrupted: the tool sets the turn's abort flag
+        interrupt: bool,
     }
     impl ToolExec for FlowTools {
         fn has(&self, name: &str) -> bool {
@@ -2244,11 +2283,14 @@ mod tests {
             input: &Value,
             _: &str,
             _: &str,
-            _: &Arc<AtomicBool>,
+            abort: &Arc<AtomicBool>,
             _: Option<std::time::Instant>,
         ) -> Result<Value, String> {
             if name == "task" {
                 *self.saw.lock().unwrap() = true;
+                if self.interrupt {
+                    abort.store(true, Ordering::SeqCst);
+                }
                 return Ok(json!({"content":[{"type":"text","text":self.report}],"isError":false}));
             }
             Ok(json!({"content":[{"type":"text","text":format!("ran {}", input["command"].as_str().unwrap_or(""))}]}))
@@ -2278,7 +2320,7 @@ mod tests {
                 done(json!([{"type":"text","text":"plan: no"}]), "stop"),
                 done(json!([{"type":"text","text":"done directly"}]), "stop"),
             ],
-            FlowTools { report: "没有实质问题".into(), saw: Arc::new(Mutex::new(false)) },
+            FlowTools { report: "没有实质问题".into(), saw: Arc::new(Mutex::new(false)), interrupt: false },
         );
         let m = a.prompt("fix the typo", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(text_of(&m), "done directly");
@@ -2298,17 +2340,52 @@ mod tests {
                 done(json!([{"type":"text","text":"implemented"}]), "stop"),
                 done(json!([{"type":"text","text":"fixed"}]), "stop"),
             ],
-            FlowTools { report: "foo.rs:3 drops the empty page".into(), saw: saw.clone() },
+            FlowTools { report: "foo.rs:3 drops the empty page".into(), saw: saw.clone(), interrupt: false },
         );
         let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
-        assert_eq!(text_of(&m), "fixed");
-        assert!(*saw.lock().unwrap());
-        let msgs = a.store.lock().unwrap().messages();
-        let joined = serde_json::to_string(&msgs).unwrap();
+        assert_eq!(text_of(&m), "implemented");
+        assert!(!*saw.lock().unwrap(), "a prompt does not start the reviewer");
+        let joined = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
         assert!(joined.contains("change foo.rs"), "{joined}");
         assert!(joined.contains("[flow] Implement"), "{joined}");
+        assert!(!joined.contains("[flow review]"), "{joined}");
+        let end = a.flow_review_now(&mut |_| {}).unwrap();
+        let FlowReviewEnd::Fixed(fixed) = end else {
+            panic!("a real problem gets one fix pass");
+        };
+        assert_eq!(text_of(&fixed), "fixed");
+        assert!(*saw.lock().unwrap());
+        let joined = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
         assert!(joined.contains("[flow review]"), "{joined}");
         assert!(joined.contains("drops the empty page"), "{joined}");
+    }
+
+    #[test]
+    fn an_interrupt_during_the_review_does_not_start_the_fix_pass() {
+        let saw = Arc::new(Mutex::new(false));
+        let mut a = flow_agent(
+            vec![
+                done(json!([{"type":"text","text":"plan: yes"}]), "stop"),
+                done(json!([{"type":"text","text":"change foo.rs"}]), "stop"),
+                done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"edit"}}]), "tool_use"),
+                done(json!([{"type":"text","text":"implemented"}]), "stop"),
+                done(json!([{"type":"text","text":"should not run"}]), "stop"),
+            ],
+            FlowTools {
+                report: "foo.rs:3 drops the empty page".into(),
+                saw: saw.clone(),
+                interrupt: true,
+            },
+        );
+        let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "implemented");
+        assert!(!*saw.lock().unwrap(), "a prompt does not start the reviewer");
+        let end = a.flow_review_now(&mut |_| {}).unwrap();
+        assert!(matches!(end, FlowReviewEnd::Stopped));
+        assert!(*saw.lock().unwrap());
+        assert!(!serde_json::to_string(&a.store.lock().unwrap().messages())
+            .unwrap()
+            .contains("[flow review]"));
     }
 
     #[test]
@@ -2322,7 +2399,7 @@ mod tests {
                 done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"edit"}}]), "tool_use"),
                 done(json!([{"type":"text","text":"implemented"}]), "stop"),
             ]),
-            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone() },
+            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone(), interrupt: false },
             names.clone(),
             NoCtx,
             json!({"id":"m/session","cost":{"input":1,"output":2}}),
@@ -2332,6 +2409,14 @@ mod tests {
         a.flow_diff = Some("diff -- foo.rs\n+bug".into());
         let m = a.prompt("fix the typo", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(text_of(&m), "implemented");
+        assert!(!*saw.lock().unwrap());
+        assert!(
+            !names.0.lock().unwrap().iter().any(|n| n == "reviewing"),
+            "a prompt does not announce a review"
+        );
+        names.0.lock().unwrap().clear();
+        let end = a.flow_review_now(&mut |_| {}).unwrap();
+        assert!(matches!(end, FlowReviewEnd::Clean));
         assert!(*saw.lock().unwrap());
         let ev = names.0.lock().unwrap().clone();
         let at = ev.iter().position(|n| n == "reviewing").expect("the screen is told");
@@ -2349,14 +2434,17 @@ mod tests {
                 done(json!([{"type":"text","text":"implemented"}]), "stop"),
                 done(json!([{"type":"text","text":"should not run"}]), "stop"),
             ],
-            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone() },
+            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone(), interrupt: false },
         );
         let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(text_of(&m), "implemented");
+        assert!(!*saw.lock().unwrap(), "a prompt does not start the reviewer");
+        let end = a.flow_review_now(&mut |_| {}).unwrap();
+        assert!(matches!(end, FlowReviewEnd::Clean));
         assert!(*saw.lock().unwrap());
-        assert!(!serde_json::to_string(&a.store.lock().unwrap().messages())
-            .unwrap()
-            .contains("[flow review]"));
+        let joined = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
+        assert!(!joined.contains("[flow review]"), "{joined}");
+        assert!(!joined.contains("should not run"), "{joined}");
     }
 
     struct StepModel {

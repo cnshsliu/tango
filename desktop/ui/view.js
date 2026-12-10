@@ -137,10 +137,11 @@ export class Session {
         break;
       }
       case 'steered': {
-        // the running prompt was stopped and starts over with the steered words
+        // the new sentence continues the turn; what already streamed stays above it
+        if (this.stream.thinking) this.lines.push(line('thinking', { text: this.stream.thinking }));
+        if ((this.stream.text ?? '').trim()) this.lines.push(line('assistant', { text: this.stream.text }));
         this.stream = { text: '', thinking: '' };
-        const last = this.lines.map((l) => l.kind).lastIndexOf('user');
-        if (last >= 0) this.lines[last].text = frame.display ?? frame.text ?? '';
+        this.lines.push(line('user', { text: frame.display ?? frame.text ?? '' }));
         break;
       }
       case 'predict': {

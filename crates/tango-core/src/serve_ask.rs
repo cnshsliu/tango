@@ -53,9 +53,51 @@ impl Serve {
                 }
             }
             "review" | "security_review" => self.review(agent, cmd, name),
+            "flow_review" => self.flow_review_cmd(agent, cmd),
             _ => return false,
         }
         true
+    }
+
+    fn flow_review_cmd(&self, agent: &mut A, cmd: &Value) {
+        let cwd = self.cwd();
+        if !std::path::Path::new(&cwd).exists() {
+            return self.fail(cmd, crate::agent::cwd_missing_message(&cwd));
+        }
+        let out = self.out.clone();
+        match agent.flow_review_now(&mut |ev: &Value| {
+            if ev["type"] != "done" {
+                out.send(json!({"type": "stream", "event": ev}));
+            }
+        }) {
+            Ok(crate::agent::FlowReviewEnd::Fixed(m)) => self.ok(
+                cmd,
+                json!({"done": true, "flowReview": "fixed", "stopReason": m["stopReason"].as_str().unwrap_or("stop")}),
+            ),
+            Ok(crate::agent::FlowReviewEnd::Clean) => {
+                self.notice(self.ui("复查没有实质问题", "Review found nothing substantive"));
+                self.ok(cmd, json!({"done": true, "flowReview": "clean"}));
+            }
+            Ok(crate::agent::FlowReviewEnd::NoDiff) => {
+                self.notice(self.ui(
+                    "工作区干净 — 没有可审查的改动",
+                    "Working tree clean — nothing to review",
+                ));
+                self.ok(cmd, json!({"done": true, "flowReview": "empty"}));
+            }
+            Ok(crate::agent::FlowReviewEnd::NoReviewer) => {
+                self.notice(self.ui(
+                    "没有 reviewer 子代理，无法复查",
+                    "No reviewer sub-agent, so nothing was reviewed",
+                ));
+                self.ok(cmd, json!({"done": true, "flowReview": "none"}));
+            }
+            Ok(crate::agent::FlowReviewEnd::Stopped) => self.ok(
+                cmd,
+                json!({"done": true, "flowReview": "stopped", "stopReason": "aborted"}),
+            ),
+            Err(e) => self.fail(cmd, e.message()),
+        }
     }
 
     fn review(&self, agent: &mut A, cmd: &Value, name: &str) {

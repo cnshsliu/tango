@@ -304,17 +304,19 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
-- `/flow [on|off]` — this session only (saved in the session log, restored on resume; not the
+- `/flow [on|off|review]` — this session only (saved in the session log, restored on resume; not the
   default for a new session). While it is on, a user prompt starts with one short call on the
   session model and no tools. That call answers `plan: yes` or `plan: no`. `yes` (a design
   choice, a change that crosses modules, or more than one way to do the work) switches to
   `roles.plan` for one tool-free plan, appends it, and switches back. Anything else, including
   a failed decision or no `roles.plan` model, executes on the session model directly. The
   yes/no decision stays on the session model and does not walk a group. The plan call does,
-  when `roles.plan` is a group or a list. After
-  that execution changes files, the harness runs the `reviewer` sub-agent on the diff. The screen says `正在复查中` (`Reviewing` in English) when that review starts. A report
-  of a real problem is one fix pass on the session model; `没有实质问题` ends the turn.
-  `/review` and sub-agents do not enter this path. `/plan` stays the manual gate.
+  when `roles.plan` is a group or a list. The harness does not review that diff. `/flow review`
+  runs the `reviewer` sub-agent on the current diff whether or not flow is on. The screen says
+  `正在复查中` (`Reviewing` in English) when that review starts. Ctrl+C during the review stops it
+  and does not start the fix pass. A report of a real problem is one fix pass on the session
+  model; `没有实质问题`, an empty diff, or no `reviewer` sub-agent ends with one line and no fix.
+  `/review` is a separate audit by the session model. `/plan` stays the manual gate.
 - `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI
   sends one prompt ("start now, don't stop to ask" — the chat shows `Go: <text>`), queued behind a running turn.
   After each turn tango asks (tool-free)
@@ -427,7 +429,9 @@ Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `sta
 `task_progress`) → `message` → `turn_end` (usage, context window/tokens, running cost) → `result`
 (per command). Side questions use request-id-tagged `btw_stream` frames and never enter session
 history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
-`trust_request`, `cwd_missing`.
+`trust_request`, `cwd_missing`. A `steered` frame's `text` is the new sentence alone: the turn
+keeps the work already done, and that sentence is the next user message. `steer` stops the
+running model call so the sentence is handled now.
 
 Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `set_effort`, `set_theme`, `set_mouse`, `set_clipboard`,
@@ -435,7 +439,7 @@ Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `model
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
 `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
-`rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`,
+`rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
 `worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,

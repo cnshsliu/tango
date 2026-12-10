@@ -346,16 +346,19 @@ function onFrame(f) {
       renderChat();
       break;
     case 'message': {
-      // the assistant's reply is complete: Rust reads its markers, then it joins the chat
+      // the assistant's reply joins the chat now, so a steer that follows stays under it.
+      // Rust then reads its markers and the same line is updated.
       const text = view.stream.text;
       const thinking = view.stream.thinking;
       view.stream = { text: '', thinking: '' };
       if (thinking) view.lines.push({ kind: 'thinking', text: thinking });
       if (!text.trim()) break;
+      const row = { kind: 'assistant', text };
+      view.lines.push(row);
       invoke('markers', { text })
         .then((m) => {
           const c = commit(m);
-          view.lines.push({ kind: 'assistant', text: c.text });
+          row.text = c.text;
           if (c.choices) {
             view.choices = { question: lastQuestion(c.text), options: c.choices, preview: c.preview };
             view.todos.push({ text: lastQuestion(c.text) || 'choice', done: false, kind: 'choice', choices: c.choices });

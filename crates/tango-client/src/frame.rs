@@ -27,7 +27,7 @@ pub enum Frame {
     TaskProgress(TaskProgress),
     /// an undecided project has trust-gated config keys: ask once
     TrustRequest(TrustRequest),
-    /// the running prompt was stopped and reruns with the steered words appended
+    /// the model call stopped; `text` is the next user message and the turn keeps its work
     Steered(Steered),
     /// the model's guess at the user's next line (after a finished prompt turn)
     Predict(Predict),
@@ -276,7 +276,7 @@ impl TrustRequest {
     }
 }
 
-/// The steered prompt replacing the stopped one.
+/// The sentence a steer continues the turn with. `text` is that sentence alone.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Steered {
     /// what the user's bubble shows (falling back to `text`, the words alone)

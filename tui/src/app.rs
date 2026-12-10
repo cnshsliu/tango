@@ -527,7 +527,7 @@ enum Pending {
     HandoffList,
     HandoffCancel,
     Autorun,
-    /// /flow [on|off]: this session's plan-then-review switch
+    /// /flow [on|off]: this session's plan switch. Review is `/flow review`, a turn of its own.
     Flow,
     BubbleFill,
     Hygiene,
@@ -576,7 +576,7 @@ enum Pending {
     Remember,
     Skills,
     Goal,
-    /// Steer on a queued prompt: serve stops the running prompt and reruns it with these words
+    /// Steer on a queued prompt: serve stops the model call and continues with these words
     Steer,
     /// /goal <text>: a new goal — once serve confirms it, the work on it starts at once
     GoalSet,
@@ -960,6 +960,7 @@ const WAITS_FOR_TURN: &[&str] = &[
     "/recap",
     "/review",
     "/security-review",
+    "/flow",
     "/skill",
     "/save-as-skill",
     "/share",
@@ -985,6 +986,10 @@ fn waits_for_turn(head: &str, rest: &str) -> bool {
             None if !rest.is_empty() => waits_for_turn(&format!("/{rest}"), ""),
             None => false,
         };
+    }
+    // /flow on and /flow off are immediate. Only the reviewer waits for the running turn.
+    if head == "/flow" {
+        return rest.split_whitespace().next() == Some("review");
     }
     if !WAITS_FOR_TURN.contains(&head) {
         return false;
@@ -1365,9 +1370,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Plan mode on/off: no writes at all, an execution plan only",
     ),
     (
-        "/flow [on|off]",
-        "本会话：需要时先用 plan 角色写计划，改完文件后用 reviewer 复查",
-        "This session: plan with the plan role when needed, then reviewer after files change",
+        "/flow [on|off|review]",
+        "本会话：需要时先用 plan 角色写计划。复查只在 /flow review",
+        "This session: plan with the plan role when needed. Review only on /flow review",
     ),
     (
         "/permissions [add|rm <rule>]",
@@ -1799,17 +1804,17 @@ fn find_existing_file_path(text: &str, click_idx: usize) -> Option<String> {
 /// A clickable action in the /queue dialog.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum QueueAction {
-    Supplement(usize), // merge this queued item into the RUNNING turn
+    Supplement(usize), // hand this queued item to the running turn now
     Remove(usize),     // drop this queued item
     Edit(usize),       // the item goes back to the input box
-    SupplementAll,     // merge every queued item into the running turn
+    SupplementAll,     // hand every queued item to the running turn, as one next message
     ClearAll,          // drop every queued item
 }
 
 /// Shortcut tips rotated on the input rule while a turn runs (20s per tip).
 const TIPS: &[(&str, &str)] = &[
     ("ctrl+v 粘贴剪贴板图片，自动变成 [图片] chip", "ctrl+v pastes an image from the clipboard as an [image] chip"),
-    ("alt+enter 把补充文字并入当前进行中的回合", "alt+enter adds what you typed to the turn in progress"),
+    ("alt+enter 让进行中的回合立刻接着处理你刚打的这句", "alt+enter stops the model call and continues with what you typed"),
     ("忙碌时回车自动排队 · /queue 管理队列", "Enter while busy queues the prompt · /queue manages the queue"),
     (
         "/todo <内容> 记待办 · 不带内容打开列表（❓、?suggest、?todos 也收在这里）",
@@ -4388,7 +4393,7 @@ impl App {
         if n == 0 {
             return;
         }
-        // one steer carrying them all, in order: the turn restarts once, not n times
+        // one steer carrying them all, in order: one next message, not n stops
         let all = std::mem::take(&mut self.local_queue);
         let text = all.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n\n");
         let images = all.iter().flat_map(|q| q.images.clone()).collect();
@@ -4416,8 +4421,8 @@ impl App {
         }
     }
 
-    /// Steer a prompt into the running turn: serve stops it at once and runs its prompt again
-    /// with these words after it. Every "add to the running turn" path goes through here (Steer,
+    /// Steer a prompt into the running turn: serve stops the model call and continues with
+    /// these words as the next user message. Every such path goes through here (Steer,
     /// the /queue dialog's merge, /queue auto append, Alt+Enter), so none can miss a turn that is
     /// already writing its final answer. When serve finds no prompt to steer, the words go out
     /// (or queue) as their own prompt.
@@ -6685,7 +6690,7 @@ impl App {
                         "append" => {
                             self.queue_auto_append = true;
                             self.push(
-                                t("queue auto append 已开启：忙碌时回车会让当前回合停下，带着这句重新处理", "queue auto append is on: Enter while busy stops the current turn and starts its prompt over with your words"),
+                                t("queue auto append 已开启：忙碌时回车会停下当前模型调用，并立刻接着处理这句", "queue auto append is on: Enter while busy stops the model call and continues with your words"),
                                 Tone::Success,
                             );
                         }
@@ -7052,9 +7057,14 @@ impl App {
             }
             "/flow" => {
                 let want = rest.trim();
-                if !want.is_empty() && want != "on" && want != "off" {
+                if want == "review" {
+                    let id = serve.command("flow_review", vec![]);
+                    // the reviewer can think for minutes: same busy lifecycle as /review
+                    self.prompt_id = id;
+                    self.busy = true;
+                } else if !want.is_empty() && want != "on" && want != "off" {
                     self.push(
-                        t("用法：/flow [on|off]", "usage: /flow [on|off]"),
+                        t("用法：/flow [on|off|review]", "usage: /flow [on|off|review]"),
                         Tone::Muted,
                     );
                 } else {
@@ -10914,24 +10924,19 @@ impl App {
                 }
             }
             ServeFrame::Steered(st) => {
-                // the running prompt was stopped and starts over with the steered words: its
-                // bubble shows the combined prompt, and what the stopped attempt printed goes
-                self.thinking.clear();
-                self.stream.clear();
-                self.running_tools.clear();
-                self.tool_args.clear();
-                if let Some(u) = self.lines.iter().rposition(|l| l.prompt_state == Some(PromptState::Running)) {
-                    self.lines.truncate(u + 1);
-                    let text = st.display.or(st.text).unwrap_or_default();
-                    let state = self.lines[u].prompt_state;
-                    self.lines.pop();
-                    self.push_user(&text);
-                    if let Some(line) = self.lines.last_mut() {
-                        line.prompt_state = state;
+                // the new sentence continues the turn: what already streamed stays, and the
+                // sentence is its own user line under that work
+                self.commit_stream();
+                for line in &mut self.lines {
+                    if line.prompt_state == Some(PromptState::Running) {
+                        line.prompt_state = Some(PromptState::Completed);
                     }
                 }
-                self.turn_started = Some(std::time::Instant::now());
-                self.turn_chars = 0;
+                let text = st.display.or(st.text).unwrap_or_default();
+                self.push_user(&text);
+                if let Some(line) = self.lines.last_mut() {
+                    line.prompt_state = Some(PromptState::Running);
+                }
                 self.turn_begun();
             }
             ServeFrame::Predict(p) => {
@@ -11074,8 +11079,16 @@ impl App {
                     self.turn_over(serve);
                     // auto recap: the answer's whole first line, so a glance reconstructs
                     // what this long turn actually produced. Never cut: the chat wraps it,
-                    // and a cut mid-sentence ("…同事如果现在就看这份文档，可") reads as a bug
-                    if let Some(last) = self.assistant_replies.last() {
+                    // and a cut mid-sentence ("…同事如果现在就看这份文档，可") reads as a bug.
+                    // A /flow review that did not fix anything has no new answer; repeating
+                    // the previous turn's line would look like this review wrote it.
+                    let recap = r.data["flowReview"]
+                        .as_str()
+                        .map(|s| s == "fixed")
+                        .unwrap_or(true);
+                    if recap
+                        && let Some(last) = self.assistant_replies.last()
+                    {
                         let first = last.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                         let head = first.trim();
                         if !head.is_empty() {
@@ -11756,7 +11769,7 @@ impl App {
                             let on = d["on"].as_bool().unwrap_or(false);
                             self.push(
                                 if on {
-                                    t("flow 开：需要时先用 plan 角色写计划，改完文件后用 reviewer 复查", "flow on: plan with the plan role when needed, then reviewer after files change")
+                                    t("flow 开：需要时先用 plan 角色写计划。复查要另打 /flow review", "flow on: plan with the plan role when needed. Review is a separate /flow review")
                                 } else {
                                     t("flow 关", "flow off")
                                 },
@@ -12577,7 +12590,7 @@ impl App {
                                     [q] => q.label.clone().unwrap_or(q.text.clone()).lines().next().unwrap_or("").chars().take(40).collect(),
                                     many => tr!("{} 条排队" | "{} queued prompts", many.len()),
                                 };
-                                self.push(tr!("↳ 已并入当前提问，正在重新处理：{head}" | "↳ Steered into the running prompt, which starts over with it: {head}"), Tone::Success);
+                                self.push(tr!("↳ 已插进来，接着处理：{head}" | "↳ Steered in; continuing with it: {head}"), Tone::Success);
                             } else {
                                 // no prompt to steer after all (it just ended, or it was an
                                 // auto-started turn): the words wait in the queue, first in line,
@@ -20310,7 +20323,7 @@ mod tests {
     }
 
     #[test]
-    fn steer_stops_the_running_prompt_and_reruns_it_with_the_queued_words_or_sends_them_when_idle() {
+    fn steer_keeps_the_turn_and_continues_with_the_queued_words_or_sends_them_when_idle() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -20329,14 +20342,15 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("部署完后测试")));
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": true}}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("正在重新处理：部署完后测试")));
-        // serve stopped the turn and reruns the prompt with the steer after it: the bubble shows
-        // the combined prompt, and the stopped attempt's output is gone
-        app.frame(json!({"type": "steered", "text": "写发布说明\n\n（补充）部署完后测试"}), &mut serve);
-        let u = app.lines.iter().rposition(|l| l.tone == Tone::User).unwrap();
-        assert!(app.lines[u].text.contains("写发布说明") && app.lines[u].text.contains("（补充）部署完后测试"), "{:?}", app.lines[u].text);
-        assert_eq!(app.lines[u].prompt_state, Some(PromptState::Running));
-        assert!(!app.lines.iter().any(|l| l.text.contains("旧的半截回答")), "the stopped attempt's output left");
+        assert!(app.lines.iter().any(|l| l.text.contains("接着处理：部署完后测试")));
+        // the new sentence is its own line; the original bubble and what it already printed stay
+        app.frame(json!({"type": "steered", "text": "部署完后测试"}), &mut serve);
+        let users: Vec<_> = app.lines.iter().filter(|l| l.tone == Tone::User).collect();
+        assert_eq!(users.len(), 2, "{:?}", users.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(users[0].text.contains("写发布说明"), "{:?}", users[0].text);
+        assert!(users[1].text.contains("部署完后测试") && !users[1].text.contains("写发布说明"), "{:?}", users[1].text);
+        assert_eq!(users[1].prompt_state, Some(PromptState::Running));
+        assert!(app.lines.iter().any(|l| l.text.contains("旧的半截回答")), "the work so far stays");
         assert!(app.busy, "the same turn goes on");
         // a steer that found no turn (it ended just then) goes out as a prompt of its own
         app.local_queue.push(QueuedPrompt::text_only("晚到的"));
@@ -22198,6 +22212,31 @@ mod tests {
         );
         assert_eq!(app.effort, "max");
         assert!(app.lines.iter().any(|l| l.text == "推理力度：max · 可选 low · high · max · off"));
+    }
+
+    #[test]
+    fn flow_review_is_a_turn_and_the_switch_stays_immediate() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/flow on", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "flow");
+        assert_eq!(sent["on"], "on");
+        assert!(!app.busy);
+        app.busy = true;
+        app.run_slash("/flow off", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(sent["cmd"], "flow");
+        assert_eq!(sent["on"], "off");
+        app.run_slash("/flow review", &mut serve);
+        assert_eq!(serve.sent.len(), 2, "/flow review waits for the running turn");
+        assert_eq!(app.deferred, vec!["/flow review"]);
+        app.busy = false;
+        app.run_deferred(&mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
+        assert_eq!(sent["cmd"], "flow_review");
+        assert!(app.busy);
+        assert_eq!(app.prompt_id, sent["id"]);
     }
 
     #[test]
