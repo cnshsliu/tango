@@ -107,6 +107,15 @@ fn is_turn_start(m: &Value) -> bool {
             .unwrap_or(false)
 }
 
+/// A note the harness wrote (wait guard, a model switch, a hook). It is not a new
+/// question from the person, so the read-spin window keeps going across it only when
+/// the note itself is a wall — see [`Agent::read_marks`].
+fn harness_note(m: &Value) -> bool {
+    let t = text_of(m);
+    let t = t.trim_start();
+    t.starts_with('[') || t.starts_with('<')
+}
+
 pub fn kept_tail(messages: &[Value], budget: u64) -> usize {
     let mut used = 0u64;
     let mut keep = 0usize;
@@ -878,6 +887,87 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         );
     }
 
+    /// Reads since the person's latest prompt. A harness note, a write, or any other tool
+    /// is a wall the run of reads cannot cross.
+    fn read_marks(&self) -> Vec<crate::spin::Mark> {
+        let st = self.st();
+        let idxs = st.visible_indices();
+        let mut marks = Vec::new();
+        for abs in idxs {
+            if st.elided(abs) {
+                continue;
+            }
+            let Some(m) = SessionStore::as_message(&st.entries()[abs]) else {
+                continue;
+            };
+            if is_turn_start(&m) {
+                if harness_note(&m) {
+                    marks.push(crate::spin::Mark::Stop);
+                } else {
+                    marks.clear();
+                }
+                continue;
+            }
+            if m["role"] != "assistant" {
+                continue;
+            }
+            for b in m["content"].as_array().into_iter().flatten() {
+                if b["type"] == "tool_call" {
+                    marks.push(crate::spin::mark_call(
+                        abs,
+                        b["name"].as_str().unwrap_or(""),
+                        &b["input"],
+                    ));
+                }
+            }
+        }
+        marks
+    }
+
+    /// The model is rereading one file region. Drop the repeats from later requests and
+    /// continue this turn on the next model in the group. That model stays skipped for
+    /// the rest of the process, the same way a dead key does, so the next prompt does
+    /// not start on it again. A pinned model (a chain of one) is left alone. When the
+    /// group has no further model, the turn stops instead of repeating the loop.
+    /// `Some` ends the turn with that message.
+    fn relieve_spin(&mut self) -> Option<Value> {
+        let spin = crate::spin::trailing(&self.read_marks())?;
+        if self.lv().chain.len() <= 1 {
+            return None;
+        }
+        let chain = self.walk_chain();
+        let cur = self.model()["id"].as_str().unwrap_or("").to_string();
+        let at = chain
+            .iter()
+            .position(|m| m["id"].as_str() == Some(cur.as_str()))
+            .unwrap_or(0);
+        let _ = self.st().elide(spin.drop_from, &spin.path, spin.count as u32);
+        let file = spin.path.rsplit('/').next().unwrap_or(spin.path.as_str());
+        if at + 1 >= chain.len() {
+            self.append_wait_note(&format!(
+                "[model] {cur} repeated the same read of {} {} times. Those repeated calls were removed. Every other model in this group was already set aside, so this turn stopped. Do not read that same region again.",
+                spin.path, spin.count
+            ));
+            let shown = format!(
+                "{cur} got stuck rereading {file} and the other models in this group were already skipped, so this turn stopped. The repeated reads were left out of the next request. Continue, or /model to pick another model."
+            );
+            return Some(self.wait_stopped(&shown));
+        }
+        let next = chain[at + 1].clone();
+        let next_id = next["id"].as_str().unwrap_or("").to_string();
+        self.remember_skip(&cur);
+        self.lv().model = next;
+        self.emit(
+            "model_switch",
+            json!({"from": cur, "to": next_id, "why": format!("stuck rereading {file}")}),
+        );
+        self.append_wait_note(&format!(
+            "[model] {cur} repeated the same read of {} {} times, so those repeated calls were removed and this session switched to {next_id}. Continue from what is still in the transcript. Do not read that same region again.",
+            spin.path, spin.count
+        ));
+        None
+    }
+
     /// A look at the clock between round trips: notes go into the conversation, `Some` ends the
     /// turn. The note is written by the caller so it can be the turn's last message.
     fn check_wait_clock(&mut self) -> Option<String> {
@@ -1196,6 +1286,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             if let Some(reason) = self.take_hook_stop() {
                 return Ok(self.hook_stopped(&reason));
+            }
+            if let Some(done) = self.relieve_spin() {
+                return Ok(done);
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
@@ -2332,6 +2425,133 @@ mod tests {
         assert_eq!(a.model()["id"], "m/b");
         assert_eq!(text_of(&a.prompt("again", vec![], None, &mut |_| {}).unwrap()), "two");
         assert_eq!(a.model_stream.seen, ["m/a", "m/b", "m/a", "m/b"]);
+    }
+
+    struct Rec {
+        steps: Vec<Result<Value, ModelError>>,
+        ids: Vec<String>,
+        reqs: Vec<String>,
+    }
+    impl ModelStream for Rec {
+        fn stream(
+            &mut self,
+            spec: &Value,
+            req: &Value,
+            _: &Arc<AtomicBool>,
+            _: &mut dyn FnMut(&Value),
+            _: &mut dyn FnMut(Value),
+        ) -> Result<Value, ModelError> {
+            self.ids.push(spec["id"].as_str().unwrap_or("").to_string());
+            self.reqs
+                .push(serde_json::to_string(&req["messages"]).unwrap_or_default());
+            self.steps.remove(0)
+        }
+    }
+    fn sed_call(n: &str, range: &str) -> Result<Value, ModelError> {
+        Ok(done(
+            json!([{
+                "type": "tool_call",
+                "id": n,
+                "name": "bash",
+                "input": {"command": format!("sed -n {range}p tinode-db/main.go")}
+            }]),
+            "tool_use",
+        ))
+    }
+    fn rec_agent(
+        steps: Vec<Result<Value, ModelError>>,
+        chain: Vec<Value>,
+    ) -> Agent<Rec, EchoTools, Names, NoCtx> {
+        let mut a = Agent::new(
+            store(),
+            Rec { steps, ids: vec![], reqs: vec![] },
+            EchoTools(false),
+            Names(Arc::new(Mutex::new(vec![]))),
+            NoCtx,
+            chain[0].clone(),
+            ".",
+        );
+        a.live.lock().unwrap().chain = chain;
+        a
+    }
+
+    #[test]
+    fn a_reread_loop_skips_to_the_next_model_and_drops_the_repeats() {
+        let mut a = rec_agent(
+            vec![
+                sed_call("c1", "373,376"),
+                sed_call("c2", "373,378"),
+                sed_call("c3", "373,374"),
+                sed_call("c4", "373,380"),
+                sed_call("c5", "373,375"),
+                Ok(done(json!([{"type":"text","text":"fixed"}]), "stop")),
+                Ok(done(json!([{"type":"text","text":"next"}]), "stop")),
+            ],
+            vec![json!({"id": "m/a"}), json!({"id": "m/b"})],
+        );
+        let names = a.events.0.clone();
+        assert_eq!(text_of(&a.prompt("find it", vec![], None, &mut |_| {}).unwrap()), "fixed");
+        assert_eq!(a.model_stream.ids, ["m/a", "m/a", "m/a", "m/a", "m/a", "m/b"]);
+        assert_eq!(a.skipped_ids(), ["m/a"]);
+        assert_eq!(a.model()["id"], "m/b");
+        let sent = a.model_stream.reqs.last().unwrap();
+        assert!(sent.contains("373,376"), "the first read stays: {sent}");
+        assert!(!sent.contains("373,378"), "the repeat is not sent: {sent}");
+        assert!(sent.contains("switched to m/b"), "{sent}");
+        let raw = serde_json::to_string(&a.store.lock().unwrap().all_messages()).unwrap();
+        assert!(raw.contains("373,378"), "the log keeps the repeat");
+        assert!(names.lock().unwrap().iter().any(|n| n == "model_switch"));
+        assert_eq!(text_of(&a.prompt("continue", vec![], None, &mut |_| {}).unwrap()), "next");
+        assert_eq!(a.model_stream.ids.last().unwrap(), "m/b", "the next prompt stays off the stuck model");
+    }
+
+    #[test]
+    fn four_reads_or_a_pinned_model_do_not_switch() {
+        let mut few = rec_agent(
+            vec![
+                sed_call("c1", "373,376"),
+                sed_call("c2", "373,378"),
+                sed_call("c3", "373,374"),
+                sed_call("c4", "373,380"),
+                Ok(done(json!([{"type":"text","text":"done"}]), "stop")),
+            ],
+            vec![json!({"id": "m/a"}), json!({"id": "m/b"})],
+        );
+        assert_eq!(text_of(&few.prompt("look", vec![], None, &mut |_| {}).unwrap()), "done");
+        assert_eq!(few.model_stream.ids, ["m/a", "m/a", "m/a", "m/a", "m/a"]);
+        assert!(few.skipped_ids().is_empty());
+
+        let mut pinned = rec_agent(
+            vec![
+                sed_call("c1", "373,376"),
+                sed_call("c2", "373,378"),
+                sed_call("c3", "373,374"),
+                sed_call("c4", "373,380"),
+                sed_call("c5", "373,375"),
+                Ok(done(json!([{"type":"text","text":"stayed"}]), "stop")),
+            ],
+            vec![json!({"id": "m/a"})],
+        );
+        assert_eq!(text_of(&pinned.prompt("look", vec![], None, &mut |_| {}).unwrap()), "stayed");
+        assert_eq!(pinned.model_stream.ids, ["m/a", "m/a", "m/a", "m/a", "m/a", "m/a"]);
+        assert!(pinned.skipped_ids().is_empty());
+    }
+
+    #[test]
+    fn the_last_model_in_the_group_stops_the_turn_instead_of_looping() {
+        let mut spins = Vec::new();
+        for i in 1..=5 {
+            spins.push(sed_call(&format!("a{i}"), &format!("373,{}", 374 + i)));
+        }
+        for i in 1..=5 {
+            spins.push(sed_call(&format!("b{i}"), &format!("10,{}", 12 + i)));
+        }
+        let mut a = rec_agent(spins, vec![json!({"id": "m/a"}), json!({"id": "m/b"})]);
+        let m = a.prompt("find it", vec![], None, &mut |_| {}).unwrap();
+        assert!(text_of(&m).contains("stuck rereading"), "{}", text_of(&m));
+        assert_eq!(a.model_stream.ids.len(), 10, "no eleventh call on the same loop");
+        assert_eq!(a.skipped_ids(), ["m/a"]);
+        assert_eq!(a.model()["id"], "m/b");
     }
 
     #[test]

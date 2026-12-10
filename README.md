@@ -36,7 +36,9 @@ a permission dialog for every risky call, session picker, model picker, time tra
 **💬 Every model that speaks** — Anthropic and OpenAI-compatible APIs behind one interface, with
 three hosted gateways (Tknet, TokenHub, Ruaara) whose live model catalogs merge into the picker.
 Add any other service in `~/.tango/models.json`. Fuzzy model matching: `sonnet` finds
-`tknet/claude-sonnet-5-5`; a saved model that disappeared never bricks a start.
+`tknet/claude-sonnet-5-5`; a saved model that disappeared never bricks a start. On a model
+group (`fast`, `smart`), a model that rereads the same file region over and over is skipped
+and the next model in that group continues, without the repeated reads.
 
 **🧰 21 built-in tools** — `read` `write` `edit` `bash` `grep` `find` `ls` `lsp` `web_search`
 `web_fetch` `office_read` `office_write` `notify` `diff` `session_search`

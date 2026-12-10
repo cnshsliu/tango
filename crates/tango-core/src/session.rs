@@ -464,11 +464,47 @@ impl SessionStore {
         }
     }
 
+    /// Leave repeated reads out of later model requests. The lines stay in the log (`from` is
+    /// the absolute index of the first message to skip; everything from there up to this
+    /// entry is skipped). A later message is sent. Several elide entries all apply.
+    pub fn elide(&mut self, from: usize, path: &str, count: u32) -> std::io::Result<()> {
+        self.append(json!({
+            "kind": "elide",
+            "ts": self.now(),
+            "from": from,
+            "path": path,
+            "count": count
+        }))
+    }
+
+    fn elide_spans(&self) -> Vec<(usize, usize)> {
+        self.visible_indices()
+            .into_iter()
+            .filter_map(|idx| {
+                let e = &self.entries[idx];
+                (e["kind"] == "elide")
+                    .then(|| e["from"].as_u64().map(|from| (from as usize, idx)))
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// True when an `elide` entry has taken this log line out of model context.
+    pub fn elided(&self, abs: usize) -> bool {
+        self.elide_spans()
+            .iter()
+            .any(|&(from, mark)| abs >= from && abs < mark)
+    }
+
     /// Model context: everything after the latest compaction, its summary injected as a leading
     /// user message plus the compaction's verbatim `keep` tail (budgeted across earlier compactions).
     /// An `omit_images` entry drops image blocks from messages at or before it (a text-only model
-    /// rejected them). Messages appended after that entry keep their images.
+    /// rejected them). Messages appended after that entry keep their images. An `elide` entry
+    /// drops the messages it names from this projection; the log lines stay.
     pub fn messages(&self) -> Vec<Value> {
+        let idxs = self.visible_indices();
+        let hidden = self.elide_spans();
+        let is_hidden = |abs: usize| hidden.iter().any(|&(from, mark)| abs >= from && abs < mark);
         let visible = self.visible_entries();
         let cut = visible.iter().rposition(|e| e["kind"] == "omit_images");
         let start = visible
@@ -494,6 +530,10 @@ impl SessionStore {
                     i -= 1;
                     continue;
                 }
+                if is_hidden(idxs[i as usize]) {
+                    i -= 1;
+                    continue;
+                }
                 if let Some(m) = Self::as_message(prev) {
                     kept.insert(0, project_images(m, cut, i as usize));
                     want -= 1;
@@ -506,6 +546,9 @@ impl SessionStore {
             out.extend(kept);
         }
         for (idx, e) in visible.iter().enumerate().skip((start + 1).max(0) as usize) {
+            if is_hidden(idxs[idx]) {
+                continue;
+            }
             if let Some(m) = Self::as_message(e) {
                 out.push(project_images(m, cut, idx));
             }
@@ -877,6 +920,37 @@ mod tests {
         assert!(again.contains("(image omitted)"));
         assert!(!again.contains("\"data\":\"CC\""));
         assert_eq!(re.meta().unwrap()["cwd"], "/w");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn an_elide_drops_repeats_from_what_is_sent_and_keeps_them_in_the_log() {
+        let dir = tmp("elide");
+        let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
+        for text in ["one", "two", "three"] {
+            s.append_message(
+                json!({"role":"user","content":[{"type":"text","text":text}]}),
+                None,
+            )
+            .unwrap();
+        }
+        let from = s
+            .entries()
+            .iter()
+            .position(|e| e["message"]["content"][0]["text"] == "two")
+            .unwrap();
+        s.elide(from, "a.go", 2).unwrap();
+        let sent = serde_json::to_string(&s.messages()).unwrap();
+        assert!(sent.contains("one"), "{sent}");
+        assert!(!sent.contains("two") && !sent.contains("three"), "{sent}");
+        assert!(serde_json::to_string(&s.visible_entries()).unwrap().contains("two"));
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"four"}]}),
+            None,
+        )
+        .unwrap();
+        let sent = serde_json::to_string(&s.messages()).unwrap();
+        assert!(sent.contains("one") && sent.contains("four"), "{sent}");
+        assert!(!sent.contains("two"), "{sent}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

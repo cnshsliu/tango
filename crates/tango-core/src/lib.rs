@@ -49,6 +49,7 @@ pub mod session_lock;
 pub mod session_search;
 pub mod shell;
 pub mod skills;
+pub mod spin;
 pub mod task;
 pub mod tool_brief;
 pub mod toolbox;

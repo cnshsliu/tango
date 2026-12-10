@@ -384,6 +384,8 @@ again — a quota or validation 400 that merely mentions a token count is not tr
 turn ends when that second request is also rejected, or when compaction itself fails.
 `/transcript` always shows the raw log, orphans and all; `/export` writes it out as Markdown or
 HTML; nothing is ever deleted from the session file — compaction only changes what is *sent*.
+So does a stuck model: five reads of one file region stay in the log and are left out of later
+requests (`elide`), and the next model in the group continues the turn.
 
 ## Hooks
 
@@ -500,7 +502,7 @@ Every key the core reads, what it does and what sets it:
 | key | what it does | set by |
 | --- | --- | --- |
 | `model` | default model id | `/model <id>` |
-| `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one) | edit |
+| `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one). A model that rereads one file region five times is skipped for the process and the next member continues | edit |
 | `roles` | models for `driver`, `subagent`, `longContext`, `plan` (an id, a group, or an array) | `/agents` |
 | `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |
 | `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |
