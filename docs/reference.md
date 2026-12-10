@@ -372,9 +372,18 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
 
 The session log is trimmed for the API in two places, both reversible and both visible: compaction
 (`PreCompact` hook, `/compact`, `/autocompact`) replaces the old turns with a summary entry, and
-the summary carries the decisions and file states a running task needs. `/transcript` always shows
-the raw log, orphans and all; `/export` writes it out as Markdown or HTML; nothing is ever deleted
-from the session file — compaction only changes what is *sent*.
+the summary carries the decisions and file states a running task needs. Auto-compaction runs at
+the configured fraction of the model's `contextWindow` (default 75%, `/autocompact`). The fraction
+uses the larger of two numbers: the provider's last reported input-token count that came *after*
+the latest compaction plus the messages added since that reply (the report already includes the
+system prompt and the tool schemas), and a local estimate of the messages, the system prompt and
+the tool schemas. A report from before the latest compaction describes context that was summarized
+away, so it never counts. A rejection that says the prompt exceeds the context length
+(`maximum context`, `context length`, `prompt is too long`) compacts once and sends the request
+again — a quota or validation 400 that merely mentions a token count is not treated as one. The
+turn ends when that second request is also rejected, or when compaction itself fails.
+`/transcript` always shows the raw log, orphans and all; `/export` writes it out as Markdown or
+HTML; nothing is ever deleted from the session file — compaction only changes what is *sent*.
 
 ## Hooks
 
@@ -382,7 +391,8 @@ Lifecycle hooks run shell commands at points in the session: before a tool runs
 (`PreToolUse` — exit 2 refuses the call), after one ran (`PostToolUse`; `PostToolUseFailure` only
 for failed calls), when the user submits a prompt (`UserPromptSubmit`), at turn end (`Stop`;
 `StopFailure` when the turn died on an error), when a session starts (`SessionStart`) or ends
-(`SessionEnd`), before (`PreCompact` — exit 2 skips the compaction) and after (`PostCompact`) a
+(`SessionEnd`), before (`PreCompact` — exit 2 skips the compaction; its `trigger` field is
+`auto`, `overflow` or `manual`) and after (`PostCompact`) a
 compaction, when instructions load (`InstructionsLoaded`), when `/cd` changes the directory
 (`CwdChanged`), when tango notifies (`Notification`), and around sub-agents and background runs
 (`SubagentStart` / `SubagentStop` — exit 2 on the start events refuses the launch —
@@ -641,7 +651,8 @@ creates .docx from markdown-ish text (headings, lists, tables) and .xlsx from ta
 
 A turn's context is assembled to stay lean: AGENTS.md files are read upward from the cwd (one level
 per directory, `AGENTS.override.md` replacing), skills are names and descriptions until used, tool
-output is capped, and compaction summarises instead of truncating when the window fills. `/context`
+output is capped, and compaction summarises instead of truncating when the window fills. A
+context-length rejection compacts and retries the request. `/context`
 shows the current breakdown. The point: a token plan lasts, and a long session behaves like a fresh
 one.
 

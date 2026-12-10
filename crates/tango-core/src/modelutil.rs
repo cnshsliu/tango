@@ -281,6 +281,40 @@ pub fn switch_kind(message: &str) -> Switch {
     Switch::Next
 }
 
+/// A provider rejection of the prompt's length. A generic HTTP 400 is not one: those stop
+/// the turn. This one is recovered by compacting and sending the request again. The
+/// patterns name the prompt's length itself, not any 400 that mentions a token count:
+/// a quota error ("your usage exceeds this limit") or a validation error naming a
+/// parameter is not an overflow.
+pub fn context_overflow(message: &str) -> bool {
+    let t = message.to_lowercase();
+    let over = regex::Regex::new(
+        r"maximum context|context.?length|prompt is too long|reduce the length of the input|too many tokens|exceeds this limit.{0,120}(?:input|prompt|token)|(?:input|prompt).{0,80}exceeds this limit",
+    )
+    .unwrap();
+    over.is_match(&t)
+}
+
+/// The provider refused because a message carried something other than text (an image).
+/// Gateways say this in Chinese or English; a generic HTTP 400 is not one.
+pub fn text_only_input(message: &str) -> bool {
+    let t = message.to_lowercase();
+    let only = regex::Regex::new(
+        r"只开放文本|只能有\s*text|只能包含文本|只支持文本|仅支持文本|不支持图片|不支持图像|不支持\s*image|无法处理图片|only (?:accepts?|supports?|allows?) text|text[- ]only|can only (?:contain|have|include) text|only contain text|only have text|messages?.{0,80}only.{0,40}text|image(?:_url| input)? (?:is |are )?not supported|does not support images?|do not support images?|not support images?|unsupported image|vision (?:is )?not supported|expected [`']?text[`']? content",
+    )
+    .unwrap();
+    only.is_match(&t)
+}
+
+/// What the user is told when a picture was dropped so they can describe it and go on.
+pub fn text_only_notice(zh: bool) -> String {
+    if zh {
+        "▣ 当前模型只接受文字，图片已从后续请求里摘掉，这一轮没有继续。请用文字描述图片里的内容，再继续输入；若要让模型看图，请 /model 换一个支持图片的模型后重新粘贴。".into()
+    } else {
+        "▣ This model accepts text only, so the picture was left out of later requests and this turn stopped. Describe the picture in words and continue; to have a model see it, switch with /model to one that accepts images and paste it again.".into()
+    }
+}
+
 #[cfg(test)]
 mod switch_tests {
     use super::*;
@@ -304,5 +338,40 @@ mod switch_tests {
             switch_kind("m/a: HTTP 400 context length exceeded"),
             Switch::Stop
         );
+    }
+
+    #[test]
+    fn a_context_limit_is_an_overflow_and_a_plain_400_is_not() {
+        let reported = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"This model's maximum context length is 131072 tokens. However, your prompt contains 131623 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=131623)\"}}";
+        assert!(context_overflow(reported));
+        assert!(context_overflow("Prompt is too long"));
+        assert!(context_overflow("m/a: HTTP 400 context length exceeded"));
+        assert!(!context_overflow("m/a: HTTP 400 invalid request"));
+        assert!(!context_overflow("m/a: HTTP 400 unsupported parameter"));
+        // a quota or validation 400 that merely mentions a token count is not an overflow:
+        // compacting would not help, and the real error would be masked
+        assert!(!context_overflow(
+            "m/a: HTTP 400 rate limit: your usage exceeds this limit (1000 requests/day)"
+        ));
+        assert!(!context_overflow("m/a: HTTP 400 unsupported parameter input_tokens"));
+    }
+
+    #[test]
+    fn a_text_only_refusal_matches_chinese_and_english_and_a_plain_400_does_not() {
+        let zh = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"这个服务只开放文本输入，messages 里只能有 text 内容\",\"type\":\"invalid_request_error\",\"code\":400}}";
+        assert!(text_only_input(zh));
+        assert!(text_only_input("HTTP 400 only accepts text input"));
+        assert!(text_only_input(
+            "messages can only contain text content"
+        ));
+        assert!(text_only_input("image_url is not supported by this model"));
+        assert!(text_only_input("This model does not support images"));
+        assert!(text_only_input("vision is not supported"));
+        assert!(text_only_input("不支持图片输入"));
+        assert!(!text_only_input("m/a: HTTP 400 invalid request"));
+        assert!(!text_only_input(
+            "m/a: HTTP 400 context length exceeded"
+        ));
+        assert!(!text_only_input("m/a: HTTP 400 unsupported parameter"));
     }
 }

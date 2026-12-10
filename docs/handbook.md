@@ -64,7 +64,7 @@ git diff | tango "review this patch"
 | Add a newline | Alt+Enter while idle; Shift+Enter in terminals with the Kitty keyboard protocol (kitty, WezTerm, Ghostty, iTerm2 with CSI u); or switch Enter's meaning with `/multiline` |
 | Include a file | `@src/app.ts`, or a line range: `@src/app.ts#20-45`. A bare `@` lists the working directory at once (no letter of a name needed first), and narrows as you type; typing a bare name (`@handler`) also lists matching files from anywhere in the git repo, fuzzily (`@srvts` finds `src/serve.ts`); git-ignored files are left out |
 | Ask about a file by its path | Paste or drag the full path (`/Users/me/notes.md`, `~/x.md`, quoted or with `\ ` escapes), alone or followed by your question. It goes to the model as `文件：<path>` plus your text; a bare path asks the model to read and understand the file. It is never taken for a slash command; a path that doesn't exist says so |
-| Attach an image | Paste it; terminals paste a temp file path, which becomes a `[图片 #N]` chip; double-click the chip (input box or chat) to view it |
+| Attach an image | Paste it; terminals paste a temp file path, which becomes a `[图片 #N]` chip; double-click the chip (input box or chat) to view it. If the model answers that it only accepts text — the Chinese “只能有 text” or an English “only accepts text” / “does not support images” — tango drops the picture from later requests, says so, and waits. It does not keep going without the picture, and the turn stays open for you to describe what was in it (or `/model` to a vision model and paste it again) |
 | Expand a long paste | Multi-line / long pasted text collapses to a `[粘贴文本 #N +M lines]` chip. Rest the cursor on the chip (or hover it with the mouse) and a preview box opens above the input showing the first and last lines plus `… (N more lines)`; Enter or double-click expands it into the full text in place (editable), double-click again collapses it back; the full text is always what gets sent |
 | Run a command | Type `/` and Tab-complete (works while a turn runs too), or open the palette with Ctrl+P. Enter runs the highlighted match without completing it first: `/mo` ⏎ runs `/model`; ↑↓ picks another row first, Tab only completes the word |
 | Run a shell command | Start the line with `!`: `!git status` runs it in your local shell right away (no model turn, no permission prompt — you typed it yourself) and shows the output and exit code; multi-line output folds to its first line, double-click for the rest |
@@ -154,7 +154,7 @@ picks a row, Enter merges it, `e` edits it, `d` deletes it, `a` merges all (in o
 queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the running turn
 stops and starts over with your text appended. If no prompt of yours is running (it just ended, or an
 automatic goal or loop turn runs), the words wait at the front of the queue instead. Ctrl+C (or Esc) stops the current
-reply and keeps the queue.
+reply and keeps the queue. A steer sent after that interrupt, while the turn is still stopping, still restarts the prompt with the steered text. Interrupting again before that restart begins cancels a steer already accepted.
 
 If you'd rather have every Enter during a turn join it, run `/queue auto append`. From then on
 Enter while busy works like Alt+Enter, and nothing queues. `/queue auto off` brings queueing
@@ -188,8 +188,13 @@ are swept on the next start.
 | Export a transcript | `/export md` or `/export html` (written to `~/.tango/exports/`) |
 
 Long sessions fill the context window. The status bar shows usage and turns yellow at 60%
-and red at 80%. Tango compacts older history automatically at 75% (change it with
-`/autocompact`), or you can run `/compact` yourself. `/context` shows what takes up the space.
+and red at 80%. Tango compacts older history automatically at 75% of the model's context
+window (change it with `/autocompact`), or you can run `/compact` yourself. When the
+provider reported input tokens on the last reply, that count plus whatever was added after
+it (tool results, the next prompt) is the 75%. With no report, tango estimates the same
+parts: messages, the system prompt and the tool schemas. A provider rejection that says the
+prompt exceeds the context length compacts and sends that request again, and the turn
+continues. `/context` shows what takes up the space.
 Compaction keeps your most recent turns word for word (about 20 000 tokens' worth) and turns only
 the older part into a structured summary: goal, constraints, progress, key decisions, next steps
 and critical details such as paths and error messages. Compacting again updates that summary, so
@@ -408,6 +413,12 @@ balance is wrong (an `invalid_request_error`, a 4xx code, "insufficient balance"
 `finish_reason: sensitive/content_filter`（答了个寂寞）同样处理：回合一封说明结束，
 `stopReason` 为 `content_filter`。
 
+A model that only accepts text and rejects a picture (Chinese “只开放文本 / 只能有 text”, or
+English “only accepts text”, “does not support images”, “image_url is not supported”) is not a
+dead turn. tango takes the picture out of later requests, tells you, and stops so you can
+describe the picture and continue. It does not call the model again with the picture missing.
+The bytes stay in the session file; a picture you paste after that notice is sent.
+
 Some gateways change what you send. Measured on 2026-11-25: `slb.apikey.fan` (the
 `apikeyfan/claude-opus-5-5` model) turns every `<` and `>` in the request into `[` and `]`
 before the model sees it, whether sent raw or JSON-escaped; other endpoints keep them. On such a gateway the model can't read HTML, generics or shell redirects
@@ -594,7 +605,7 @@ Whatever the script prints to stderr is the reason the model sees. A `Stop` hook
 `"stop_hook_active": true` once it has already sent the model back, so it can let it finish. tango stops honoring it after 3 sends per prompt.
 
 More events cover the rest of a session: `SessionStart` / `SessionEnd`, `PreCompact` (exit 2
-skips the compaction) / `PostCompact`, `PostToolUseFailure` (only failed calls), `StopFailure`
+skips the compaction; `trigger` is `auto`, `overflow` or `manual`) / `PostCompact`, `PostToolUseFailure` (only failed calls), `StopFailure`
 (the turn died on an error), `InstructionsLoaded` (AGENTS.md read), `CwdChanged` (`/cd`),
 `Notification` (a permission prompt is waiting: good for a desktop ping), and `SubagentStart` /
 `SubagentStop` / `TaskCreated` / `TaskCompleted` around `/subagent` and `/bg` (exit 2 on the start

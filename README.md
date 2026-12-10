@@ -61,7 +61,8 @@ returns only its report; `/bg` and `/subagent` work in a separate worktree while
 `~/.tango/tasks.json`, run by `tango task run --loop` (or the launchd wrapper), reported to a
 Feishu/Lark webhook. `cron` works too.
 
-**🧠 Long sessions that stay sane** — automatic compaction that summarizes instead of truncating,
+**🧠 Long sessions that stay sane** — automatic compaction that summarizes instead of truncating
+and continues after a context-length rejection,
 `/context` to see what fills the window, idle keep-alives that hold the provider's prompt cache
 warm so a paused session is as cheap to resume as it was mid-flight.
 

@@ -595,6 +595,12 @@ pub fn print_sessions(sessions: &[Value]) {
     }
 }
 
+fn cli_lang_zh() -> bool {
+    let setting = std::env::var("TANGO_LANGUAGE").unwrap_or_default();
+    let setting = crate::serve::parse_language(&setting).unwrap_or("auto");
+    crate::serve::interface_language(setting) == "zh"
+}
+
 fn out_write(s: &str) {
     let stdout = std::io::stdout();
     let mut o = stdout.lock();
@@ -614,7 +620,17 @@ pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     });
     out_write("\n");
     let stop = match r {
-        Ok(m) => m["stopReason"].as_str().unwrap_or("stop").to_string(),
+        Ok(m) => {
+            let stop = m["stopReason"].as_str().unwrap_or("stop").to_string();
+            if stop == "omit_images" && !streamed {
+                out_write(&format!(
+                    "{}\n",
+                    crate::modelutil::text_only_notice(cli_lang_zh())
+                ));
+                streamed = true;
+            }
+            stop
+        }
         Err(e) => {
             agent.end("exit");
             return Err(e.message());
@@ -673,6 +689,7 @@ impl JsonRun {
                 self.emit(json!({"type": "tool_use", "step": self.step, "id": call["id"], "name": call["name"], "input": input, "output": output, "isError": p["result"]["isError"] == json!(true), "ms": crate::serve::jsnum(p["ms"].as_f64().unwrap_or(0.0))}));
             }
             "retry" => self.emit(json!({"type": "retry", "step": self.step, "attempt": p["attempt"], "max": p["max"], "reason": p["reason"], "delayMs": p["delayMs"]})),
+            "omit_images" => self.emit(json!({"type": "notice", "text": crate::modelutil::text_only_notice(cli_lang_zh())})),
             "turn_end" => {
                 let u = &p["usage"];
                 self.total[0] += u["input"].as_u64().unwrap_or(0);

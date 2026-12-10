@@ -44,8 +44,10 @@ struct Flow {
     gen: u64,
     /// a user prompt is running and can still take a steer (closed under this lock at its end)
     steer_open: bool,
-    /// steered messages (text, image paths) waiting for the running prompt to stop and rerun
-    steer: Vec<(String, Vec<String>)>,
+    /// steered messages (text, image paths, flow.gen at post time) waiting to rerun the prompt.
+    /// An interrupt bumps `gen`, so a steer posted before it is dropped; one posted after it,
+    /// while this turn is still stopping, is kept.
+    steer: Vec<(String, Vec<String>, u64)>,
 }
 
 #[derive(Default)]
@@ -1884,7 +1886,21 @@ impl Serve {
                 }
                 sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
             }
+            "compacting" => {
+                let trigger = p["trigger"].as_str().unwrap_or("");
+                if trigger == "auto" || trigger == "overflow" {
+                    let text = sv.ui(
+                        "上下文接近上限，正在压缩较早的对话，然后继续",
+                        "Context is near the limit; compacting earlier turns, then continuing",
+                    );
+                    sv.out.send(json!({"type": "notice", "text": text}));
+                }
+            }
             "error" => sv.out.send(json!({"type": "error", "message": p["error"]})),
+            "omit_images" => {
+                let text = crate::modelutil::text_only_notice(sv.ui("zh", "en") == "zh");
+                sv.out.send(json!({"type": "notice", "text": text}));
+            }
             "model_switch" => {
                 let from = p["from"].as_str().unwrap_or("?");
                 let to = p["to"].as_str().unwrap_or("?");
@@ -1990,7 +2006,11 @@ impl Serve {
                 let _ = tx.send(Job::Predict);
             }
         }
-        if self.goal.lock().unwrap().text.is_some() {
+        // a picture was dropped and the user still has to describe it: do not start the next
+        // goal round over that unfinished turn
+        if self.goal.lock().unwrap().text.is_some()
+            && self.last_stop.lock().unwrap().as_str() != "omit_images"
+        {
             self.maybe_continue_goal(agent);
         }
         self.pump_auto();
@@ -2019,7 +2039,7 @@ impl Serve {
         };
         if !images.is_empty() && self.model()["vision"] != json!(true) {
             let id = self.model()["id"].as_str().unwrap_or("").to_string();
-            self.notice(self.ui(&format!("▣ 当前模型 {id} 未标注视觉能力，图片仍会随消息发送；若接口报错，请 /model 切换支持图片的模型"), &format!("▣ The current model {id} is not marked vision-capable; images are still sent with the message. If the API errors, switch to a vision model with /model.")));
+            self.notice(self.ui(&format!("▣ 当前模型 {id} 未标注视觉能力，图片仍会发送。若接口拒绝图片，tango 会摘掉图片并请你用文字描述后继续"), &format!("▣ The current model {id} is not marked vision-capable; the image is still sent. If the API rejects it, tango drops the picture and asks you to describe it.")));
         }
         let display = cmd["display"]
             .as_str()
@@ -2030,7 +2050,6 @@ impl Serve {
         let (mut text, mut images, mut display) = (text, images, display);
         // what goes to the model: the prompt, plus a note after a steer (not in the chat bubble)
         let mut done = AttemptChanges::default();
-        let gen0 = self.flow.lock().unwrap().gen;
         if !auto {
             self.flow.lock().unwrap().steer_open = true;
         }
@@ -2052,11 +2071,17 @@ impl Serve {
             // the prompt again with the steered words after it, as one prompt, same id.
             let steers = {
                 let mut f = self.flow.lock().unwrap();
-                // an interrupt since the turn started (flow.gen moved) wins over a steer
-                let s = if f.gen == gen0 { std::mem::take(&mut f.steer) } else { Vec::new() };
+                // Keep a steer only when it was posted at the generation still current. An
+                // interrupt bumps gen and cancels a steer already waiting; a steer posted
+                // after that interrupt, while this turn is still stopping, reruns the prompt.
+                let gen = f.gen;
+                let s: Vec<(String, Vec<String>)> = std::mem::take(&mut f.steer)
+                    .into_iter()
+                    .filter(|(_, _, g)| *g == gen)
+                    .map(|(t, p, _)| (t, p))
+                    .collect();
                 if s.is_empty() {
                     f.steer_open = false;
-                    f.steer.clear();
                 }
                 s
             };
@@ -2803,7 +2828,8 @@ impl Serve {
                 let taken = {
                     let mut f = self.flow.lock().unwrap();
                     if f.steer_open {
-                        f.steer.push((text, paths));
+                        let gen = f.gen;
+                        f.steer.push((text, paths, gen));
                     }
                     f.steer_open
                 };

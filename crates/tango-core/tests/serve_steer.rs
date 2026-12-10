@@ -212,3 +212,124 @@ fn a_steered_rerun_is_told_which_files_the_stopped_attempt_changed() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// Ctrl+C bumps the turn's generation, then a steer can still arrive while the prompt is
+/// unwinding. That steer was accepted (`steered: true`) and then thrown away, so the words
+/// never reached the model. It must rerun the prompt.
+#[test]
+fn a_steer_after_an_interrupt_still_reruns_the_prompt() {
+    let home = std::env::temp_dir().join(format!("tango-steer-after-interrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
+        "baseUrl": fake_model(bodies.clone()), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+    std::fs::write(home.join("models.json"), model.to_string()).unwrap();
+    let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
+        "language": "en", "mcpServers": {}, "hooks": {}});
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tango-serve"));
+    cmd.arg("--cwd").arg(&home).args(["-m", "mock/mock"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin").env("HOME", &home).env("TANGO_HOME", &home)
+        .env("TANGO_MODE", "auto").env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    platform_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let wait = |is: &dyn Fn(&Value) -> bool, what: &str| loop {
+        let v = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        if is(&v) {
+            return v;
+        }
+    };
+    wait(&|v| v["type"] == "hello", "hello");
+    writeln!(stdin, "{}", json!({"id": 1, "cmd": "prompt", "text": "slow: write the report"})).unwrap();
+    wait(&|v| v["type"] == "stream", "the model has started");
+    writeln!(stdin, "{}", json!({"id": 8, "cmd": "interrupt"})).unwrap();
+    writeln!(stdin, "{}", json!({"id": 2, "cmd": "steer", "text": "in English please"})).unwrap();
+    let r = wait(&|v| v["type"] == "result" && v["id"] == 2, "the steer reply");
+    assert_eq!(r["data"]["steered"], true, "{r}");
+    let steered = wait(&|v| v["type"] == "steered", "the steered frame");
+    assert_eq!(steered["text"], "slow: write the report\n\n(supplement) in English please");
+    let done = wait(&|v| v["type"] == "result" && v["id"] == 1, "the prompt's own result");
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["data"]["stopReason"], "stop", "the steer ran, it did not die as aborted: {done}");
+    let last = bodies.lock().unwrap().last().cloned().unwrap();
+    let users: Vec<String> = last["messages"].as_array().unwrap().iter()
+        .filter(|m| m["role"] == "user").map(|m| m["content"].to_string()).collect();
+    assert!(users.iter().any(|u| u.contains("in English please")), "{users:?}");
+    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A steer already waiting is cancelled when an interrupt lands before the prompt restarts.
+#[test]
+fn an_interrupt_after_a_steer_cancels_that_steer() {
+    let home = std::env::temp_dir().join(format!("tango-steer-then-interrupt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
+        "baseUrl": fake_model(bodies.clone()), "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
+    std::fs::write(home.join("models.json"), model.to_string()).unwrap();
+    let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false, "snapshotAsk": false,
+        "language": "en", "mcpServers": {}, "hooks": {}});
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tango-serve"));
+    cmd.arg("--cwd").arg(&home).args(["-m", "mock/mock"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin").env("HOME", &home).env("TANGO_HOME", &home)
+        .env("TANGO_MODE", "auto").env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    platform_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let until = |is: &dyn Fn(&Value) -> bool, what: &str| {
+        let mut seen = Vec::new();
+        loop {
+            let v = rx.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            let hit = is(&v);
+            seen.push(v);
+            if hit {
+                return seen;
+            }
+        }
+    };
+    let hello = until(&|v| v["type"] == "hello", "hello");
+    assert!(hello.iter().any(|v| v["type"] == "hello"));
+    writeln!(stdin, "{}", json!({"id": 1, "cmd": "prompt", "text": "slow: write the report"})).unwrap();
+    let _ = until(&|v| v["type"] == "stream", "the model has started");
+    writeln!(stdin, "{}", json!({"id": 2, "cmd": "steer", "text": "in English please"})).unwrap();
+    writeln!(stdin, "{}", json!({"id": 8, "cmd": "interrupt"})).unwrap();
+    let seen = until(&|v| v["type"] == "result" && v["id"] == 1, "the prompt's own result");
+    let steer = seen.iter().find(|v| v["type"] == "result" && v["id"] == 2).expect("the steer reply");
+    assert_eq!(steer["data"]["steered"], true, "{steer}");
+    assert!(seen.iter().all(|v| v["type"] != "steered"), "the interrupt cancelled the steer: {seen:?}");
+    let done = seen.last().unwrap();
+    assert_eq!(done["data"]["stopReason"], "aborted", "{done}");
+    let sent = bodies.lock().unwrap().clone();
+    assert!(sent.iter().all(|b| !b.to_string().contains("in English please")), "the cancelled steer never reached the model: {sent:?}");
+    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}
