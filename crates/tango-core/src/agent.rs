@@ -521,6 +521,52 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     pub fn context_token_estimate(&self) -> u64 {
         self.st().messages().iter().map(message_tokens).sum()
     }
+
+    /// Tokens the next request occupies. The provider's last reported input count already
+    /// includes the system prompt and the tool schemas, so messages added after that reply
+    /// (tool results) are added to it. With no report, the local estimate of those same
+    /// parts is the fill. A report from before the latest compaction describes the context
+    /// that was summarized away, so it is not one: only reports after it count.
+    fn context_fill(&self) -> u64 {
+        let (reported, since, messages_only) = {
+            let visible = self.st().visible_entries();
+            let compaction_at = visible
+                .iter()
+                .rposition(|e| e["kind"] == "compaction")
+                .map(|i| i as i64)
+                .unwrap_or(-1);
+            let mut since = 0u64;
+            let mut reported = 0u64;
+            for (idx, e) in visible.iter().enumerate().rev() {
+                if idx as i64 <= compaction_at {
+                    break;
+                }
+                if let Some(m) = SessionStore::as_message(e) {
+                    let input = m["usage"]["input"].as_u64().unwrap_or(0);
+                    if m["role"] == "assistant" && input > 0 {
+                        reported = input;
+                        break;
+                    }
+                    since = since.saturating_add(message_tokens(&m));
+                }
+            }
+            let messages: Vec<Value> = self.st().messages();
+            let messages_only: u64 = messages.iter().map(message_tokens).sum();
+            (reported, since, messages_only)
+        };
+        let local = messages_only.saturating_add(self.prompt_overhead());
+        if reported == 0 {
+            local
+        } else {
+            local.max(reported.saturating_add(since))
+        }
+    }
+
+    fn prompt_overhead(&self) -> u64 {
+        let system = self.ctx.system_prompt(&self.cwd());
+        let tools = serde_json::to_string(&json!(self.tools.schemas())).unwrap_or_default();
+        ((len16(&system) + len16(&tools)) as f64 / 3.5).round() as u64
+    }
 }
 
 pub fn supplement(inbox: &Shared<Inbox>, text: &str, images: Vec<Value>) {
@@ -1045,7 +1091,21 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let req = self.request();
             let model = self.model();
             self.emit("before_request", json!({"req": req, "model": model}));
-            let message = self.stream_model(&req, on_event)?;
+            let message = match self.stream_model(&req, on_event) {
+                Ok(m) => m,
+                Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
+                    self.recover_overflow(e, on_event)?
+                }
+                // a text-only model rejected a picture: drop it from later requests and stop
+                // so the user can describe it. Do not ask the model to continue without it.
+                Err(e) if crate::modelutil::text_only_input(&e.message()) && !self.aborted() => {
+                    if let Some(done) = self.omit_images_and_wait() {
+                        return Ok(done);
+                    }
+                    return Err(e);
+                }
+                Err(e) => return Err(e),
+            };
             self.st()
                 .append_message(message.clone(), None)
                 .map_err(|e| ModelError::Other(e.to_string()))?;
@@ -1438,6 +1498,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if veto.map(|v| v["block"] == json!(true)).unwrap_or(false) {
             return Ok(false);
         }
+        // past the veto: the compaction really starts, so this is what the UI announces
+        self.emit("compacting", json!({"trigger": trigger}));
         let has_prev =
             messages[0]["role"] == "user" && text_of(&messages[0]).starts_with(SUMMARY_OPEN);
         let body: Vec<Value> = if has_prev {
@@ -1490,13 +1552,48 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         Ok(true)
     }
 
+    /// The provider said this request can only be text, and the transcript still has a picture.
+    /// Mark those pictures out of later requests and end the turn. `None` when there is no
+    /// picture to drop, so the error stays an error.
+    fn omit_images_and_wait(&mut self) -> Option<Value> {
+        let n = self.st().omit_images().ok()?;
+        if n == 0 {
+            return None;
+        }
+        self.emit("omit_images", json!({"count": n}));
+        Some(json!({"role":"assistant","content":[],"stopReason":"omit_images"}))
+    }
+
+    /// The prompt was already over the window. Compact once and send it again. A second
+    /// rejection, or a compaction that does not happen, ends the turn.
+    fn recover_overflow(
+        &mut self,
+        err: ModelError,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        match self.compact("overflow") {
+            Ok(true) => {
+                let req = self.request();
+                let model = self.model();
+                self.emit("before_request", json!({"req": req, "model": model}));
+                self.stream_model(&req, on_event)
+            }
+            Ok(false) => Err(err),
+            Err(ce) => Err(ModelError::Other(format!(
+                "{} · automatic compaction failed: {}",
+                err.message(),
+                ce.message()
+            ))),
+        }
+    }
+
     fn compact_if_needed(&mut self) {
         let compact_at = self.lv().compact_at;
         if compact_at <= 0.0 {
             return;
         }
         let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
-        if self.context_token_estimate() as f64 >= window * compact_at {
+        if self.context_fill() as f64 >= window * compact_at {
             let _ = self.compact("auto");
         }
     }
@@ -2161,6 +2258,55 @@ mod tests {
         assert_eq!(a.model()["id"], "m/b");
     }
 
+    const TEXT_ONLY_ZH: &str = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"这个服务只开放文本输入，messages 里只能有 text 内容\",\"type\":\"invalid_request_error\",\"code\":400}}";
+
+    #[test]
+    fn a_text_only_model_drops_the_picture_and_waits_for_the_user() {
+        for reported in [
+            TEXT_ONLY_ZH,
+            "m/a: HTTP 400 {\"error\":{\"message\":\"This model only accepts text input; messages can only contain text\"}}",
+        ] {
+            let mut a = chain_agent(vec![
+                Err(ModelError::Other(reported.into())),
+                Ok(done(json!([{"type":"text","text":"should not run"}]), "stop")),
+            ]);
+            let img = json!({"type":"image","mimeType":"image/png","data":"AA"});
+            let m = a
+                .prompt("continue", vec![img], None, &mut |_| {})
+                .unwrap();
+            assert_eq!(m["stopReason"], "omit_images");
+            assert_eq!(a.model_stream.seen, ["m/a"]);
+            let projected = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
+            assert!(projected.contains("continue"), "{projected}");
+            assert!(!projected.contains("\"image\""), "{projected}");
+            let stored = serde_json::to_string(&a.store.lock().unwrap().visible_entries()).unwrap();
+            assert!(stored.contains("\"data\":\"AA\""));
+        }
+    }
+
+    #[test]
+    fn a_text_only_phrase_without_a_picture_stays_an_error() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other(TEXT_ONLY_ZH.into())),
+            Ok(done(json!([{"type":"text","text":"nope"}]), "stop")),
+        ]);
+        let e = a.prompt("continue", vec![], None, &mut |_| {}).unwrap_err();
+        assert!(e.message().contains("只能有 text"), "{}", e.message());
+        assert_eq!(a.model_stream.seen, ["m/a"]);
+    }
+
+    #[test]
+    fn a_plain_400_with_a_picture_does_not_drop_it() {
+        let mut a = chain_agent(vec![Err(ModelError::Other(
+            "m/a: HTTP 400 invalid request".into(),
+        ))]);
+        let img = json!({"type":"image","mimeType":"image/png","data":"AA"});
+        let e = a.prompt("continue", vec![img], None, &mut |_| {}).unwrap_err();
+        assert!(e.message().contains("invalid request"), "{}", e.message());
+        let projected = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
+        assert!(projected.contains("\"image\""));
+    }
+
     #[test]
     fn an_invalid_request_does_not_try_the_next_model() {
         let mut a = chain_agent(vec![
@@ -2207,5 +2353,120 @@ mod tests {
         assert_eq!(kept_tail(&msgs, 0), 0);
         let tiny = kept_tail(&msgs, message_tokens(&msgs[2]) + message_tokens(&msgs[3]));
         assert_eq!(tiny, 2);
+    }
+
+    fn seed(a: &Agent<StepModel, EchoTools, Bus, NoCtx>, n: usize, usage: Option<u64>) {
+        let mut st = a.store.lock().unwrap();
+        for i in 0..n {
+            let mut m = json!({"role": if i % 2 == 0 { "user" } else { "assistant" }, "content":[{"type":"text","text": format!("turn {i}")}]});
+            if i % 2 == 1 {
+                if let Some(u) = usage {
+                    m["usage"] = json!({"input": u, "output": 1});
+                }
+            }
+            st.append_message(m, None).unwrap();
+        }
+    }
+
+    const OVERFLOW: &str = "ruaara/qwen4-35b-a3b: HTTP 400 {\"error\":{\"message\":\"This model's maximum context length is 131072 tokens. However, your prompt contains 131623 input tokens, which exceeds this limit even without any output tokens. Please reduce the length of the input prompt. (parameter=input_tokens, value=131623)\"}}";
+
+    #[test]
+    fn a_context_overflow_compacts_and_continues() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other(OVERFLOW.into())),
+            Ok(done(json!([{"type":"text","text":"## Goal\nkeep going"}]), "stop")),
+            Ok(done(json!([{"type":"text","text":"continued"}]), "stop")),
+        ]);
+        seed(&a, 3, None);
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "continued");
+        assert_eq!(a.model_stream.seen, ["m/a", "m/a", "m/a"]);
+        let msgs = a.store.lock().unwrap().messages();
+        assert!(text_of(&msgs[0]).starts_with(crate::session::SUMMARY_OPEN));
+    }
+
+    #[test]
+    fn a_second_overflow_after_compaction_stops() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other(OVERFLOW.into())),
+            Ok(done(json!([{"type":"text","text":"## Goal\nkeep going"}]), "stop")),
+            Err(ModelError::Other(OVERFLOW.into())),
+        ]);
+        seed(&a, 3, None);
+        let e = a.prompt("go", vec![], None, &mut |_| {}).unwrap_err();
+        assert!(e.message().contains("maximum context"), "{}", e.message());
+        assert!(!e.message().contains("automatic compaction failed"));
+        assert_eq!(a.model_stream.seen.len(), 3);
+    }
+
+    #[test]
+    fn a_failed_compaction_names_the_cause() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other(OVERFLOW.into())),
+            Err(ModelError::Other("m/a: HTTP 400 invalid request".into())),
+        ]);
+        seed(&a, 3, None);
+        let e = a.prompt("go", vec![], None, &mut |_| {}).unwrap_err();
+        assert!(e.message().contains("automatic compaction failed"), "{}", e.message());
+        assert!(e.message().contains("invalid request"), "{}", e.message());
+        assert_eq!(a.model_stream.seen.len(), 2);
+    }
+
+    #[test]
+    fn reported_usage_over_the_threshold_compacts_before_the_request() {
+        let mut a = chain_agent(vec![
+            Ok(done(json!([{"type":"text","text":"## Goal\nkeep going"}]), "stop")),
+            Ok(done(json!([{"type":"text","text":"continued"}]), "stop")),
+        ]);
+        a.live.lock().unwrap().chain[0]["contextWindow"] = json!(100);
+        seed(&a, 3, Some(80));
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "continued");
+        assert!(text_of(&a.store.lock().unwrap().messages()[0]).starts_with(crate::session::SUMMARY_OPEN));
+    }
+
+    #[test]
+    fn a_stale_report_in_the_kept_tail_does_not_keep_compacting() {
+        // The compaction keeps the recent turns verbatim, so their old usage reports stay in
+        // the projection. When the provider stops reporting (a gateway that ignores
+        // stream_options), the stale report must not hold the fill over the threshold and
+        // trigger a compaction on every single round.
+        let big = "x".repeat(6300); // ~1800 tokens a message
+        let mut a = chain_agent(vec![
+            Ok(done(json!([{"type":"text","text":"## Goal\nkeep going"}]), "stop")),
+            // the next replies carry no usage at all
+            Ok(json!({"role":"assistant","content":[{"type":"text","text":"continued"}],"stopReason":"stop"})),
+            Ok(json!({"role":"assistant","content":[{"type":"text","text":"second"}],"stopReason":"stop"})),
+        ]);
+        a.live.lock().unwrap().chain[0]["contextWindow"] = json!(10_000);
+        {
+            let mut st = a.store.lock().unwrap();
+            for i in 0..6 {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                // the two newest messages stay small so the kept tail can hold them; the
+                // older ones are big enough to push the local estimate over the threshold
+                let text = if i >= 4 { format!("small {i}") } else { format!("filler {i} {big}") };
+                let mut m = json!({"role": role, "content":[{"type":"text","text": text}]});
+                if role == "assistant" {
+                    m["usage"] = json!({"input": 8000, "output": 1});
+                }
+                st.append_message(m, None).unwrap();
+            }
+        }
+        // first prompt: the seeded report (8000) is over the 75% threshold, so it compacts
+        // (one summarize call) and then answers (one more)
+        a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        let compactions = |a: &Agent<StepModel, EchoTools, Bus, NoCtx>| {
+            a.store.lock().unwrap().visible_entries().iter()
+                .filter(|e| e["kind"] == "compaction").count()
+        };
+        assert_eq!(compactions(&a), 1);
+        assert_eq!(a.model_stream.seen.len(), 2);
+        // second prompt: no report survives on the kept tail, so the fill is the local
+        // estimate of what is left (small) — below the threshold, no compaction, and the
+        // stale 8000 must not be resurrected by a later report either
+        a.prompt("again", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(compactions(&a), 1);
+        assert_eq!(a.model_stream.seen.len(), 3);
     }
 }

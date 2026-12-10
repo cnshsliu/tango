@@ -10,6 +10,69 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SUMMARY_OPEN: &str = "<summary of earlier conversation>";
 
+fn image_blocks(message: &Value) -> usize {
+    let mut n = 0;
+    for b in message["content"].as_array().into_iter().flatten() {
+        if b["type"] == "image" {
+            n += 1;
+        }
+        if b["type"] == "tool_result" {
+            for c in b["content"].as_array().into_iter().flatten() {
+                if c["type"] == "image" {
+                    n += 1;
+                }
+            }
+        }
+    }
+    n
+}
+
+/// Drop image blocks when this message's log entry sits at or before an `omit_images` mark.
+fn project_images(message: Value, cut: Option<usize>, index: usize) -> Value {
+    match cut {
+        Some(c) if index <= c => strip_images(message),
+        _ => message,
+    }
+}
+
+fn strip_images(message: Value) -> Value {
+    let Some(blocks) = message.get("content").and_then(|c| c.as_array()) else {
+        return message;
+    };
+    let mut next = Vec::new();
+    for b in blocks {
+        if b["type"] == "image" {
+            continue;
+        }
+        if b["type"] == "tool_result" {
+            if let Some(inner) = b["content"].as_array() {
+                let kept: Vec<Value> = inner
+                    .iter()
+                    .filter(|c| c["type"] != "image")
+                    .cloned()
+                    .collect();
+                if kept.len() != inner.len() {
+                    let mut b = b.clone();
+                    b["content"] = json!(if kept.is_empty() {
+                        vec![json!({"type":"text","text":"(image omitted)"})]
+                    } else {
+                        kept
+                    });
+                    next.push(b);
+                    continue;
+                }
+            }
+        }
+        next.push(b.clone());
+    }
+    let mut message = message;
+    if next.is_empty() {
+        next.push(json!({"type":"text","text":"(image omitted)"}));
+    }
+    message["content"] = json!(next);
+    message
+}
+
 pub fn session_holds_content(kind: &str) -> bool {
     matches!(kind, "message" | "mail" | "handoff" | "compaction")
 }
@@ -382,7 +445,7 @@ impl SessionStore {
         None
     }
 
-    fn as_message(e: &Value) -> Option<Value> {
+    pub(crate) fn as_message(e: &Value) -> Option<Value> {
         match e["kind"].as_str()? {
             "message" => Some(e["message"].clone()),
             "handoff" if e["via"] == "copy" => Some(json!({
@@ -403,8 +466,11 @@ impl SessionStore {
 
     /// Model context: everything after the latest compaction, its summary injected as a leading
     /// user message plus the compaction's verbatim `keep` tail (budgeted across earlier compactions).
+    /// An `omit_images` entry drops image blocks from messages at or before it (a text-only model
+    /// rejected them). Messages appended after that entry keep their images.
     pub fn messages(&self) -> Vec<Value> {
         let visible = self.visible_entries();
+        let cut = visible.iter().rposition(|e| e["kind"] == "omit_images");
         let start = visible
             .iter()
             .rposition(|e| e["kind"] == "compaction")
@@ -429,7 +495,7 @@ impl SessionStore {
                     continue;
                 }
                 if let Some(m) = Self::as_message(prev) {
-                    kept.insert(0, m);
+                    kept.insert(0, project_images(m, cut, i as usize));
                     want -= 1;
                     if budget != i64::MAX {
                         budget -= 1;
@@ -439,12 +505,24 @@ impl SessionStore {
             }
             out.extend(kept);
         }
-        for e in visible.iter().skip((start + 1).max(0) as usize) {
+        for (idx, e) in visible.iter().enumerate().skip((start + 1).max(0) as usize) {
             if let Some(m) = Self::as_message(e) {
-                out.push(m);
+                out.push(project_images(m, cut, idx));
             }
         }
         out
+    }
+
+    /// Remember that image blocks currently in context must not be sent again. Returns how many
+    /// were dropped. A later message can still carry a new image. The stored lines keep the
+    /// bytes; only the model projection loses them.
+    pub fn omit_images(&mut self) -> std::io::Result<usize> {
+        let n: usize = self.messages().iter().map(image_blocks).sum();
+        if n == 0 {
+            return Ok(0);
+        }
+        self.append(json!({ "kind": "omit_images", "ts": self.now(), "count": n }))?;
+        Ok(n)
     }
 
     pub fn message_count(&self) -> usize {
@@ -773,6 +851,31 @@ mod tests {
         assert_eq!(msgs[1]["content"][0]["text"], "new");
         let re = SessionStore::open(&dir, &s.id).unwrap();
         assert_eq!(re.messages().len(), 2, "reopen sees the same projection");
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"look"},{"type":"image","mimeType":"image/png","data":"AA"},{"type":"tool_result","toolCallId":"c","content":[{"type":"text","text":"ok"},{"type":"image","mimeType":"image/png","data":"BB"}]}]}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.omit_images().unwrap(), 2);
+        let projected = serde_json::to_string(&s.messages()).unwrap();
+        assert!(!projected.contains("\"image\""), "{projected}");
+        assert!(projected.contains("look"));
+        assert!(projected.contains("ok"));
+        let stored = serde_json::to_string(&s.visible_entries()).unwrap();
+        assert!(stored.contains("\"data\":\"AA\""), "the file keeps the image");
+        s.append_message(
+            json!({"role":"user","content":[{"type":"image","mimeType":"image/png","data":"CC"}]}),
+            None,
+        )
+        .unwrap();
+        assert!(
+            serde_json::to_string(&s.messages()).unwrap().contains("\"data\":\"CC\""),
+            "a picture pasted after the mark is still sent"
+        );
+        assert_eq!(s.omit_images().unwrap(), 1);
+        let again = serde_json::to_string(&s.messages()).unwrap();
+        assert!(again.contains("(image omitted)"));
+        assert!(!again.contains("\"data\":\"CC\""));
         assert_eq!(re.meta().unwrap()["cwd"], "/w");
         let _ = std::fs::remove_dir_all(&dir);
     }
