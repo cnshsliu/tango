@@ -412,14 +412,18 @@ with no `tool_result`. A rewind or a compaction can cut the other way, leaving a
 whose call is gone. Either one makes every later request fail on the Anthropic route
 (`messages.N: tool_use ids were found without tool_result blocks`, or `unexpected tool_use_id
 found in tool_result blocks`, which on an upstream that verifies thinking blocks can surface as
-`Invalid `signature` in `thinking` block`), and the session looks broken rather than its
-history. The request builder repairs it each time (`ensure_pairs` in `anthropic.rs`): one role
-per message with roles alternating, a result with no call dropped, and a call with no result
-answered by an error result that says the turn was interrupted before the tool ran. A turn still
-open is left alone — its real result is coming. Includes thinking, tools, interrupts against a
-slow upstream, and a quit; unit tests are in `anthropic.rs`, and
-`crates/tango-core/tests/serve_history.rs` resumes a session written broken on purpose and
-checks the request that reaches the endpoint (an `anthropic-messages` one) is one the API takes.
+`Invalid `signature` in `thinking` block`) and on Chat Completions gateways, Kimi included
+(`an assistant message with 'tool_calls' must be followed by tool messages responding to each
+'tool_call_id'`). The session looks broken rather than its history. The request builder repairs
+it each time (`ensure_pairs` in `anthropic.rs`, `repair_tool_pairs` in `openai.rs`): one role
+per message with roles alternating, a result with no call dropped, a result that a user line
+separated from its call moved back to sit directly after that assistant message, and a call
+with no result answered by an error result that says the turn was interrupted before the tool
+ran. A turn still open is left alone — its real result is coming. Includes thinking, tools,
+interrupts against a slow upstream, and a quit; unit tests are in `anthropic.rs` and
+`openai.rs`, and `crates/tango-core/tests/serve_history.rs` resumes a session written broken
+on purpose and checks the request that reaches the endpoint (an `anthropic-messages` one) is
+one the API takes.
 
 ## Hooks
 
@@ -1137,7 +1141,8 @@ Anthropic-style endpoints taken from `message_start` or, when a gateway sends ze
 When an endpoint reports no input count at all, ctx shows tango's own estimate of the history instead of 0. Session ids are shown
 short everywhere (status bar, `/send`, handoff/takeover, mail notices, `/tasks`, `tango --sessions`): a uuid's
 last `-` part, e.g. `0ad2040a8182`, which every id-taking command accepts; clicking `sess …` copies the full id. The rule above the input
-carries the work state on its left end — `idle`, or behind a steady `●` what the turn is doing,
+carries the work state on its left end — `idle`, or behind a breathing dot (`○ ⊙ ◉ ●`, shape
+only) what the turn is doing,
 then the elapsed time and the received characters: `connecting` (nothing has come back yet),
 `thinking`, `responding`, `calling bash` (the model is writing a tool call), `running bash` (the tool
 is in flight and nothing is arriving; an MCP call reads `running github.create_issue`, a `task`
@@ -1162,6 +1167,9 @@ thinking bar and splash. The dot at the left of the work text breathes while a t
 outline circle, a dot inside it, a fuller one, filled, and back through the same shapes, about
 1.4 s a breath — and only the *shape* changes: the rule line colours it, so a stalled turn's dot
 breathes grey with everything else. ASCII mode (or a font without the circles) uses `. : * O`.
+The input box itself is rounded: the rule is its top edge (`╭─ … ─╮`) and the tinted block's
+last row its bottom one (`╰…╯`) — the bottom-left corner carries the mode accent, being the
+mode bar's cell rounding the corner, so even a one-row box keeps its colour.
 An empty session shows a splash: the centered `tango` wordmark in block letters (cyan gradient with
 a twinkle), a dancer and a hint line. The first message drops the dancer and hint but keeps the
 wordmark as the first line of the chat, pinned to the top with blank rows under it, so a screenshot

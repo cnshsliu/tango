@@ -14826,7 +14826,7 @@ impl App {
         } else {
             Vec::new()
         };
-        let rule_row = Self::rule_line(
+        let mut rule_row = Self::rule_line(
             &self.timed_work_text(),
             rule_right,
             area.width as usize,
@@ -14840,6 +14840,7 @@ impl App {
             }),
             anim,
         );
+        Self::round_corners(&mut rule_row, self.theme.style(Tone::Muted));
         // the git labels' rects: walk the spans the rule is made of
         let mut rule_x = 0u16;
         for sp in rule_row.spans.iter() {
@@ -14879,6 +14880,24 @@ impl App {
             Paragraph::new(bar),
             Rect { width: 1, ..block },
         );
+        // the box's bottom corners, over the tint. The left one carries the accent: it is
+        // the mode bar's cell, so the spine keeps its colour to the corner however tall the
+        // block is (a one-row box has no other bar to show the mode with). The input text is
+        // drawn after and wins the bottom-right cell if a full-width line reaches it.
+        if block.height > 0 && block.width > 0 {
+            let bottom = block.y + block.height - 1;
+            let tint = self.theme.input_bg();
+            f.render_widget(
+                Paragraph::new(Span::styled("╰", Style::default().fg(accent).bg(tint))),
+                Rect { x: 0, y: bottom, width: 1, height: 1 },
+            );
+            if block.width >= 2 {
+                f.render_widget(
+                    Paragraph::new(Span::styled("╯", self.theme.style(Tone::Muted).bg(tint))),
+                    Rect { x: block.width - 1, y: bottom, width: 1, height: 1 },
+                );
+            }
+        }
         let text_w = Self::input_text_w(area.width);
         let layout = self.input_layout(text_w);
         let visible = self.input_visible();
@@ -15807,6 +15826,33 @@ impl App {
             s.push_str(&format!(" +{}", tools.len() - 1));
         }
         s
+    }
+
+    /// The input box's rounded corners: the rule is the box's top edge and the block's last
+    /// row its bottom one, so the first and last cell of the line become ╭ / ╮ when they are
+    /// the `─` of the border (never content — the layout always leaves a dash at each end).
+    /// Widths are untouched, one glyph for one; the corners are frame-styled even when the
+    /// dash they replace belonged to a brighter run (a cyan ╮ would read as state).
+    fn round_corners(line: &mut Line<'static>, edge: Style) {
+        if let Some(first) = line.spans.first_mut() {
+            let mut chars = first.content.chars();
+            if chars.next() == Some('─') {
+                first.content = chars.collect::<String>().into();
+                line.spans.insert(0, Span::styled("╭", edge));
+            }
+        }
+        for i in (0..line.spans.len()).rev() {
+            if line.spans[i].content.is_empty() {
+                continue;
+            }
+            let mut chars: Vec<char> = line.spans[i].content.chars().collect();
+            if chars.last() == Some(&'─') {
+                chars.pop();
+                line.spans[i].content = chars.into_iter().collect::<String>().into();
+                line.spans.insert(i + 1, Span::styled("╮", edge));
+            }
+            break;
+        }
     }
 
     /// The input rule: work state on the left, a rotating tip on the right, dashes between.
@@ -16852,7 +16898,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let row = |y| (0..14).map(|x| buffer[(x, y)].symbol()).collect::<String>();
         assert_eq!(row(7), "▌ one two thre");
-        assert_eq!(row(8), "▌ e four five ");
+        assert_eq!(row(8), "╰ e four five╯");
     }
 
     #[test]
@@ -16900,7 +16946,7 @@ mod tests {
         let buffer = terminal.backend().buffer();
         let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
         assert!(row(5).starts_with("▌ line-3"));
-        assert!(row(12).starts_with("▌ line-10"));
+        assert!(row(12).starts_with("╰ line-10"), "{}", row(12));
     }
 
     #[test]
@@ -25046,7 +25092,7 @@ mod tests {
         let y = app.input_area.y;
         let row: String = (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect();
         assert!(row.contains('动') || row.contains("actions"), "rule row: {row}");
-        assert!(row.starts_with('─') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
+        assert!(row.starts_with('╭') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
         // one actions button plus the always-on 下一步
         assert!(row.contains('下') || row.contains("next"), "rule row: {row}");
         assert_eq!(app.rule_label_areas.len(), 2, "actions and next hit-testable");
@@ -27063,13 +27109,49 @@ mod tests {
         let b = terminal.backend().buffer();
         let row: String = (0..70).map(|x| b[(x, app.input_area.y)].symbol()).collect();
         assert!(
-            row.starts_with("─ ") && row.contains("45s") && row.contains("↓14.0k"),
+            row.starts_with("╭ ") && row.contains("45s") && row.contains("↓14.0k"),
             "{row}"
         );
         assert!(
-            row.ends_with('─') && row.contains("/queue"),
+            row.ends_with('╮') && row.contains("/queue"),
             "long-turn tip on the right: {row}"
         );
+    }
+
+    /// The input box wears rounded corners: the rule is its top edge, the block's last row its
+    /// bottom one. Widths are unchanged (one glyph for one), the corners are frame-coloured —
+    /// the bottom-left carries the accent, it being the mode bar's cell.
+    #[test]
+    fn the_input_box_wears_rounded_corners() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.busy = true;
+        app.turn_started = Some(std::time::Instant::now());
+        let mut t = Terminal::new(TestBackend::new(50, 14)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let b = t.backend().buffer();
+        let y = app.input_area.y;
+        let row: String = (0..50).map(|x| b[(x, y)].symbol()).collect();
+        assert!(row.starts_with('╭'), "top-left: {row}");
+        assert!(row.ends_with('╮'), "top-right: {row}");
+        let bottom = y + app.input_area.height - 1;
+        let brow: String = (0..50).map(|x| b[(x, bottom)].symbol()).collect();
+        assert!(brow.starts_with('╰'), "bottom-left: {brow}");
+        assert!(brow.ends_with('╯'), "bottom-right: {brow}");
+        // the bottom-left corner keeps the accent: it is the mode bar rounding the corner, and
+        // a one-row block has no other bar to carry the mode colour
+        assert_eq!(b[(0, bottom)].fg, app.mode_color(), "accent corner: {brow}");
+        // and a mid-block row still shows the bar itself
+        if app.input_area.height > 2 {
+            assert_eq!(b[(0, y + 1)].symbol(), "▌");
+        }
+        // idle keeps the corners too (the box is still a box when nothing runs)
+        let mut app = App::new();
+        let mut t = Terminal::new(TestBackend::new(50, 14)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let b = t.backend().buffer();
+        let row: String = (0..50).map(|x| b[(x, app.input_area.y)].symbol()).collect();
+        assert!(row.starts_with('╭') && row.ends_with('╮'), "idle: {row}");
     }
 
     #[test]
@@ -27116,7 +27198,9 @@ mod tests {
             t.draw(|f| app.draw(f)).unwrap();
             let b = t.backend().buffer();
             let mut cols = Vec::new();
-            for y in 0..24 {
+            // the chat rows only: the input box under them is a different frame with its own
+            // corners, and is allowed to edge the screen
+            for y in 0..app.input_area.y {
                 if let Some(x) = (0..w).rev().find(|&x| "│╮╯".contains(b[(x, y)].symbol())) {
                     cols.push(x);
                 }
@@ -27701,7 +27785,7 @@ mod tests {
                     r.iter()
                         .map(|c| c.symbol())
                         .collect::<String>()
-                        .starts_with("─ ● connecting")
+                        .starts_with("╭ ● connecting")
                 })
                 .expect("busy rule row");
             // no band: every dash after the text shares one style
