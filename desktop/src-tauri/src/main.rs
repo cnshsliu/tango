@@ -21,6 +21,34 @@ fn start(backend: State<Backend>, cwd: Option<String>, resume: Option<String>) -
     backend.start(StartArgs { cwd, resume })
 }
 
+/// A folder picked in the system's own dialog, to start a session in: from Finder the window
+/// has no shell to inherit a working directory from, and a session rooted at `$HOME` lists the
+/// home directory when the user meant their project. macOS gets the real dialog; elsewhere a
+/// path can still be passed to `start` directly (the picker is a mac convenience today).
+#[tauri::command]
+fn choose_folder() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose folder with prompt \"Open a folder in Tango\")",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None; // cancelled
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // the AppleScript form ends with a slash; a session cwd should not
+        return Some(path.trim_end_matches('/').to_string()).filter(|p| !p.is_empty());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 #[tauri::command]
 fn send(backend: State<Backend>, line: String) -> Result<(), String> {
     backend.send(&line)
@@ -137,7 +165,7 @@ fn main() {
             app.manage(backend);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin])
+        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin, choose_folder])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 // the session ends with the window: serve runs its SessionEnd hooks

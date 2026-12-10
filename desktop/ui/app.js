@@ -30,6 +30,7 @@ const el = {
   status: $('status'),
   sessionList: $('session-list'),
   newSession: $('new-session'),
+  openFolder: $('open-folder'),
   choices: $('choices'),
   todos: $('todos'),
   todosCount: $('todos-count'),
@@ -225,6 +226,19 @@ function renderSessions() {
     }),
   );
   if (!state.sessions.length) el.sessionList.append(node('div', 'dim small', 'No sessions yet.'));
+}
+
+/** The folder picker: a session started in the directory the user picks. */
+async function openFolder() {
+  try {
+    const dir = await invoke('choose_folder');
+    if (!dir) return; // cancelled
+    localStorage.setItem('tango.cwd', dir);
+    state.cwd = dir;
+    await newSession();
+  } catch (e) {
+    toast(String(e), 5000);
+  }
 }
 
 function shortId(id) {
@@ -538,7 +552,10 @@ async function newSession() {
     state.connected = false;
     state.sessionId = '';
     state.epoch = 0;
-    await invoke('start', { cwd: state.cwd || null, resume: null });
+    // a directory chosen in the picker is remembered: the next window opens there, not at
+    // `$HOME` (a Finder launch has no working directory of its own)
+    const remembered = localStorage.getItem('tango.cwd') || '';
+    await invoke('start', { cwd: state.cwd || remembered || null, resume: null });
     renderChat();
     renderTodos();
   } catch (e) {
@@ -681,6 +698,7 @@ el.interrupt.addEventListener('click', () => {
   send({ cmd: 'interrupt' });
 });
 el.newSession.addEventListener('click', newSession);
+el.openFolder.addEventListener('click', openFolder);
 el.model.addEventListener('click', showPicker);
 el.mode.addEventListener('click', showModes);
 el.queueBtn.addEventListener('click', () => {
