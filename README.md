@@ -1167,10 +1167,10 @@ thinking bar and splash. The dot at the left of the work text breathes while a t
 outline circle, a dot inside it, a fuller one, filled, and back through the same shapes, about
 1.4 s a breath — and only the *shape* changes: the rule line colours it, so a stalled turn's dot
 breathes grey with everything else. ASCII mode (or a font without the circles) uses `. : * O`.
-The input box itself is a rounded frame: the rule is its top edge (`╭─ … ─╮`), the mode
-colour runs up both sides as spines (`▌ … ▐`) on the terminal's own background, the tint fills
-the interior alone — never the frame — and the draft keeps a column of air before the right
-spine; a real border line closes the bottom (`╰─…─╯`).
+The input box itself is a rounded frame: the rule is its top edge (`╭─ … ─╮`), plain borders
+run down both sides (`│ … │`) on the terminal's own background, the tint fills the interior
+alone — never the frame — and the draft keeps a column of air before the right border; a real
+border line closes the bottom (`╰─…─╯`).
 An empty session shows a splash: the centered `tango` wordmark in block letters (cyan gradient with
 a twinkle), a dancer and a hint line. The first message drops the dancer and hint but keeps the
 wordmark as the first line of the chat, pinned to the top with blank rows under it, so a screenshot

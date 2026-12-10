@@ -14872,11 +14872,11 @@ impl App {
             width: area.width,
             height: input_a.height.saturating_sub(1),
         };
-        let accent = self.mode_color();
         let text_rows = block.height.saturating_sub(1); // the last block row is the border
         if block.height > 0 && block.width > 0 {
             let tint = self.theme.input_bg();
-            // interior only: from past the left spine to before the right one, text rows only
+            let frame = self.theme.style(Tone::Muted);
+            // interior only: from inside the left border to before the right one, text rows only
             f.render_widget(
                 Paragraph::new("").style(Style::default().bg(tint)),
                 Rect {
@@ -14886,18 +14886,15 @@ impl App {
                     ..block
                 },
             );
-            // the spines: the mode colour up both sides, on the plain background
+            // the side borders: plain frame, on the terminal's own background
             if text_rows > 0 {
-                let spines: Vec<Line> = (0..text_rows)
-                    .map(|_| Line::from(Span::styled("▌", Style::default().fg(accent))))
+                let borders: Vec<Line> = (0..text_rows)
+                    .map(|_| Line::from(Span::styled("│", frame)))
                     .collect();
-                f.render_widget(Paragraph::new(spines), Rect { width: 1, height: text_rows, ..block });
+                f.render_widget(Paragraph::new(borders.clone()), Rect { width: 1, height: text_rows, ..block });
                 if block.width >= 2 {
-                    let right: Vec<Line> = (0..text_rows)
-                        .map(|_| Line::from(Span::styled("▐", Style::default().fg(accent))))
-                        .collect();
                     f.render_widget(
-                        Paragraph::new(right),
+                        Paragraph::new(borders),
                         Rect { x: block.width - 1, width: 1, height: text_rows, ..block },
                     );
                 }
@@ -16909,10 +16906,10 @@ mod tests {
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..14).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        // the text stops a column before the right spine, which carries the accent
-        assert_eq!(row(5), "▌ one two th ▐");
-        assert_eq!(row(6), "▌ ree four f ▐");
-        assert_eq!(row(7), "▌ ive        ▐");
+        // the text stops a column before the right border
+        assert_eq!(row(5), "│ one two th │");
+        assert_eq!(row(6), "│ ree four f │");
+        assert_eq!(row(7), "│ ive        │");
         assert_eq!(row(8), "╰────────────╯");
     }
 
@@ -16960,8 +16957,8 @@ mod tests {
         );
         let buffer = terminal.backend().buffer();
         let row = |y| (0..20).map(|x| buffer[(x, y)].symbol()).collect::<String>();
-        assert!(row(4).starts_with("▌ line-3"));
-        assert!(row(11).starts_with("▌ line-10"));
+        assert!(row(4).starts_with("│ line-3"));
+        assert!(row(11).starts_with("│ line-10"));
         // the bottom border is a real line under the text
         assert!(row(12).starts_with('╰') && row(12).ends_with('╯'), "{}", row(12));
     }
@@ -21459,9 +21456,10 @@ mod tests {
         assert!(footer.starts_with("/work/x:tango/x"), "footer: {footer}");
         assert!(footer.contains("auto") && footer.contains("claude-opus-5-5"), "footer buttons: {footer}");
         let b = tall.backend().buffer();
-        // the spine carries the mode colour on the terminal's own background — the tint is
-        // interior only, never the frame's
-        assert_eq!(b[(0, top + 1)].fg, app.theme.mode_color("auto", false));
+        // the border is plain frame on the terminal's own background — the tint is interior
+        // only, never the frame's; the mode colour lives in the footer, not on the box
+        let frame_fg = b[(40, top + 2)].fg; // a dash of the bottom border
+        assert_eq!(b[(0, top + 1)].fg, frame_fg);
         assert_ne!(b[(0, top + 1)].bg, app.theme.input_bg(), "no tint on the border");
         assert_eq!(b[(40, top + 1)].bg, app.theme.input_bg());
 
@@ -27161,13 +27159,14 @@ mod tests {
             brow.chars().skip(1).take(48).all(|c| c == '─'),
             "a real bottom line, not an open edge: {brow}"
         );
-        // the spines carry the mode colour on the terminal's own background — the tint is
-        // interior only, and the text keeps a column of air before the right spine
-        assert_eq!(b[(0, y + 1)].symbol(), "▌");
-        assert_eq!(b[(0, y + 1)].fg, app.mode_color());
+        // plain frame borders on the terminal's own background — the tint is interior only,
+        // and the text keeps a column of air before the right border
+        let muted = b[(25, bottom)].fg; // a dash of the bottom border
+        assert_eq!(b[(0, y + 1)].symbol(), "│");
+        assert_eq!(b[(0, y + 1)].fg, muted);
         assert_ne!(b[(0, y + 1)].bg, app.theme.input_bg(), "no tint on the border");
-        assert_eq!(b[(49, y + 1)].symbol(), "▐");
-        assert_eq!(b[(49, y + 1)].fg, app.mode_color());
+        assert_eq!(b[(49, y + 1)].symbol(), "│");
+        assert_eq!(b[(49, y + 1)].fg, muted);
         assert_eq!(b[(25, y + 1)].bg, app.theme.input_bg(), "the interior stays tinted");
         // idle keeps the corners too (the box is still a box when nothing runs)
         let mut app = App::new();
