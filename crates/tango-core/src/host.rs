@@ -59,6 +59,8 @@ impl ModelStream for HttpModel {
         crate::transport::stream(&r, on_event, on_retry).map_err(|e| {
             if e.aborted {
                 ModelError::Aborted
+            } else if e.started {
+                ModelError::Started(e.message)
             } else if let Some(d) = e.blocked {
                 ModelError::Blocked {
                     spec_id: spec["id"].as_str().unwrap_or("?").to_string(),
@@ -1123,23 +1125,36 @@ fn run_sub(
     id: &str,
     background: bool,
 ) -> (String, bool, String, Value) {
-    let (pcwd, pmodel, psuffix) = {
+    let (pcwd, pmodel, psuffix, skipped) = {
         let l = ctx.live.lock().unwrap();
-        (l.cwd.clone(), l.model.clone(), l.system_suffix.clone())
+        (
+            l.cwd.clone(),
+            l.model.clone(),
+            l.system_suffix.clone(),
+            l.skipped.clone(),
+        )
     };
     let models = crate::config::load_models();
-    let roles = crate::project_config::resolve_config(&pcwd).0["roles"].clone();
-    let wanted = def
-        .model
-        .clone()
-        .or_else(|| roles["subagent"].as_str().map(String::from));
-    let model = wanted
-        .and_then(|w| {
-            models
-                .iter()
-                .find(|m| m["id"].as_str() == Some(&w))
-                .cloned()
+    let cfg = crate::project_config::resolve_config(&pcwd).0;
+    let groups = cfg["groups"].clone();
+    let raw = if let Some(m) = &def.model {
+        json!(m)
+    } else {
+        cfg["roles"]["subagent"].clone()
+    };
+    let chain = crate::config::model_chain(&raw, &models, &groups)
+        .unwrap_or_else(|_| vec![pmodel.clone()]);
+    let skipped_ids = skipped.lock().unwrap().clone();
+    let model = chain
+        .iter()
+        .find(|m| {
+            m["id"]
+                .as_str()
+                .map(|id| !skipped_ids.iter().any(|s| s == id))
+                .unwrap_or(false)
         })
+        .cloned()
+        .or_else(|| chain.first().cloned())
         .unwrap_or(pmodel);
     let desc = input["description"].as_str().unwrap_or("").to_string();
     let label = crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80);
@@ -1188,6 +1203,10 @@ fn run_sub(
         system_suffix: Some(sub_agent_prompt(def) + psuffix.as_deref().unwrap_or("")),
         compact_at: 0.75,
         total_cost_usd: 0.0,
+        flow: false,
+        chain,
+        group: None,
+        skipped,
     }));
     let mut bus = HostBus::new(
         &ctx.cfg,
@@ -1206,6 +1225,10 @@ fn run_sub(
             if ev == "before_tool" {
                 step += 1;
                 emit("task_progress", json!({"agent": name, "step": step, "tool": p["call"]["name"], "detail": call_gist(&p["call"]["input"])}));
+            } else if ev == "model_switch" {
+                let from = p["from"].as_str().unwrap_or("");
+                let to = p["to"].as_str().unwrap_or("");
+                emit("task_progress", json!({"agent": name, "step": step, "tool": "model", "detail": format!("{from} → {to}")}));
             }
         }));
     }

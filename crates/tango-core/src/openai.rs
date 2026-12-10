@@ -44,6 +44,78 @@ pub fn args_object(input: &Value) -> Value {
     }
 }
 
+fn tool_call_ids(m: &Value) -> Vec<String> {
+    m["tool_calls"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|c| c["id"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn interrupted_tool(id: &str) -> Value {
+    json!({
+        "role": "tool",
+        "tool_call_id": id,
+        "content": "The turn was interrupted before this tool ran."
+    })
+}
+
+/// Strict chat-completions gateways (Kimi) reject a request unless every id in an assistant
+/// `tool_calls` is answered by a `role:tool` message directly after that assistant message, and
+/// a `role:tool` message answers one of those ids. An interrupt, a steer, a quit, or a
+/// compaction can drop either side, or leave a user line between the call and its result
+/// (`tool_call_ids did not have response messages`).
+fn repair_tool_pairs(msgs: &mut Vec<Value>) {
+    let src = std::mem::take(msgs);
+    let mut i = 0;
+    while i < src.len() {
+        let ids = tool_call_ids(&src[i]);
+        if ids.is_empty() {
+            if src[i]["role"] != "tool" {
+                msgs.push(src[i].clone());
+            }
+            i += 1;
+            continue;
+        }
+        msgs.push(src[i].clone());
+        let mut end = i + 1;
+        while end < src.len() && tool_call_ids(&src[end]).is_empty() && src[end]["role"] != "assistant"
+        {
+            end += 1;
+        }
+        let mut found = vec![None; ids.len()];
+        let mut rest = Vec::new();
+        for (k, m) in src[i + 1..end].iter().enumerate() {
+            let at = i + 1 + k;
+            if m["role"] == "tool" {
+                if let Some(id) = m["tool_call_id"].as_str() {
+                    if let Some(slot) = ids.iter().position(|x| x == id) {
+                        if found[slot].is_none() {
+                            found[slot] = Some(at);
+                            continue;
+                        }
+                    }
+                }
+                continue;
+            }
+            rest.push(at);
+        }
+        for (slot, id) in ids.iter().enumerate() {
+            match found[slot] {
+                Some(at) => msgs.push(src[at].clone()),
+                None => msgs.push(interrupted_tool(id)),
+            }
+        }
+        for at in rest {
+            msgs.push(src[at].clone());
+        }
+        i = end;
+    }
+}
+
 pub fn to_openai_messages(system: &str, messages: &[Value], system_role: &str) -> Vec<Value> {
     let mut out = vec![json!({"role": system_role, "content": system})];
     for m in messages {
@@ -127,6 +199,7 @@ pub fn to_openai_messages(system: &str, messages: &[Value], system_role: &str) -
             out.push(Value::Object(msg));
         }
     }
+    repair_tool_pairs(&mut out);
     out
 }
 
@@ -415,25 +488,169 @@ mod tests {
     #[test]
     fn messages_flatten_tool_results_and_images() {
         let msgs = vec![
-            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"c1","content":[{"type":"text","text":"ok"}]},{"type":"text","text":"q"},{"type":"image","mimeType":"image/png","data":"AA"}]}),
             json!({"role":"assistant","content":[{"type":"thinking","text":"t"},{"type":"tool_call","id":"c1","name":"bash","input":{"command":"x"}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"c1","content":[{"type":"text","text":"ok"}]},{"type":"text","text":"q"},{"type":"image","mimeType":"image/png","data":"AA"}]}),
         ];
         let out = to_openai_messages("sys", &msgs, "system");
         assert_eq!(out[0]["role"], "system");
-        assert_eq!(out[1]["role"], "tool");
-        assert_eq!(
-            out[2]["content"][1]["image_url"]["url"],
-            "data:image/png;base64,AA"
-        );
-        assert_eq!(out[3]["reasoning_content"], "t");
+        assert_eq!(out[1]["reasoning_content"], "t");
         assert!(
-            out[3].get("content").is_none(),
+            out[1].get("content").is_none(),
             "content omitted when only calls"
         );
         assert_eq!(
-            out[3]["tool_calls"][0]["function"]["arguments"],
+            out[1]["tool_calls"][0]["function"]["arguments"],
             "{\"command\":\"x\"}"
         );
+        assert_eq!(out[2]["role"], "tool");
+        assert_eq!(out[2]["tool_call_id"], "c1");
+        assert_eq!(out[2]["content"], "ok");
+        assert_eq!(
+            out[3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AA"
+        );
+    }
+
+    fn roles_and_ids(out: &[Value]) -> Vec<(String, String)> {
+        out.iter()
+            .map(|m| {
+                let role = m["role"].as_str().unwrap_or("").to_string();
+                let id = m["tool_call_id"]
+                    .as_str()
+                    .or_else(|| m["tool_calls"][0]["id"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                (role, id)
+            })
+            .collect()
+    }
+
+    /// A turn stopped mid-call saves a tool_call with no result. Sent as it is, every later
+    /// request fails on Kimi: `tool_call_ids did not have response messages`.
+    #[test]
+    fn a_tool_call_stopped_before_its_result_gets_one() {
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"list files"}]}),
+            json!({"role":"assistant","content":[{"type":"tool_call","id":"bash:421","name":"bash","input":{"command":"ls"}}]}),
+            json!({"role":"user","content":[{"type":"text","text":"say ok"}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(
+            roles_and_ids(&out),
+            vec![
+                ("system".into(), "".into()),
+                ("user".into(), "".into()),
+                ("assistant".into(), "bash:421".into()),
+                ("tool".into(), "bash:421".into()),
+                ("user".into(), "".into()),
+            ]
+        );
+        assert_eq!(
+            out[3]["content"],
+            "The turn was interrupted before this tool ran."
+        );
+        assert_eq!(out[4]["content"][0]["text"], "say ok");
+    }
+
+    #[test]
+    fn a_trailing_tool_call_gets_a_tool_message_of_its_own() {
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"go"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"tool_call","id":"a","name":"read","input":{}},
+                {"type":"tool_call","id":"b","name":"read","input":{}}
+            ]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(
+            roles_and_ids(&out[1..]),
+            vec![
+                ("user".into(), "".into()),
+                ("assistant".into(), "a".into()),
+                ("tool".into(), "a".into()),
+                ("tool".into(), "b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_unanswered_tool_call_gets_a_stub() {
+        let msgs = vec![
+            json!({"role":"assistant","content":[
+                {"type":"tool_call","id":"a","name":"read","input":{}},
+                {"type":"tool_call","id":"b","name":"read","input":{}}
+            ]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"a","content":[{"type":"text","text":"file"}]}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(out[2]["content"], "file");
+        assert_eq!(out[3]["tool_call_id"], "b");
+        assert!(out[3]["content"].as_str().unwrap().contains("interrupted"));
+    }
+
+    /// A user line between the call and its result (a supplement, a background note) makes Kimi
+    /// treat the call as unanswered. The result moves back to sit directly after the call.
+    #[test]
+    fn a_result_separated_from_its_call_is_moved_back() {
+        let msgs = vec![
+            json!({"role":"assistant","content":[{"type":"tool_call","id":"bash:421","name":"bash","input":{"command":"git status"}}]}),
+            json!({"role":"user","content":[{"type":"text","text":"（补充）look again"}]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"bash:421","content":[{"type":"text","text":"clean"}]}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(
+            roles_and_ids(&out),
+            vec![
+                ("system".into(), "".into()),
+                ("assistant".into(), "bash:421".into()),
+                ("tool".into(), "bash:421".into()),
+                ("user".into(), "".into()),
+            ]
+        );
+        assert_eq!(out[2]["content"], "clean");
+        assert_eq!(out[3]["content"][0]["text"], "（补充）look again");
+    }
+
+    #[test]
+    fn an_orphan_tool_result_is_dropped() {
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"gone","content":[{"type":"text","text":"stale"}]}]}),
+            json!({"role":"user","content":[{"type":"text","text":"next"}]}),
+            json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(
+            roles_and_ids(&out),
+            vec![
+                ("system".into(), "".into()),
+                ("user".into(), "".into()),
+                ("assistant".into(), "".into()),
+            ]
+        );
+        assert!(!out.iter().any(|m| m.to_string().contains("gone")));
+    }
+
+    #[test]
+    fn a_healthy_tool_round_is_left_alone() {
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"go"}]}),
+            json!({"role":"assistant","content":[{"type":"tool_call","id":"a","name":"read","input":{}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"a","content":[{"type":"text","text":"body"}]}]}),
+            json!({"role":"assistant","content":[{"type":"text","text":"done"}]}),
+        ];
+        let out = to_openai_messages("sys", &msgs, "system");
+        assert_eq!(
+            roles_and_ids(&out),
+            vec![
+                ("system".into(), "".into()),
+                ("user".into(), "".into()),
+                ("assistant".into(), "a".into()),
+                ("tool".into(), "a".into()),
+                ("assistant".into(), "".into()),
+            ]
+        );
+        assert_eq!(out[3]["content"], "body");
+        assert!(!out.iter().any(|m| m.to_string().contains("interrupted")));
     }
     #[test]
     fn empty_assistant_turns_are_not_sent() {

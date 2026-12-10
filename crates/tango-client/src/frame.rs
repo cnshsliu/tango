@@ -124,6 +124,10 @@ pub struct Hello {
     /// (one without is deleted when serve closes)
     pub holds_content: Option<bool>,
     pub model: Option<String>,
+    /// the first id of the session's list; equal to `model` when one model is pinned
+    pub model_home: Option<String>,
+    /// the group name when the session walks a list
+    pub model_group: Option<String>,
     pub effort: Option<String>,
     /// the effort levels the model takes
     pub efforts: Vec<String>,
@@ -167,6 +171,8 @@ impl Hello {
             session_id: text(v, "sessionId"),
             holds_content: flag(v, "holdsContent"),
             model: text(v, "model"),
+            model_home: text(v, "modelHome"),
+            model_group: text(v, "modelGroup"),
             effort: text(v, "effort"),
             efforts: strings(v, "efforts"),
             mode: text(v, "mode"),
@@ -310,11 +316,16 @@ impl Predict {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Notice {
     pub text: Option<String>,
+    /// set when a failover moved the model that will answer
+    pub model: Option<String>,
 }
 
 impl Notice {
     fn read(v: &Value) -> Notice {
-        Notice { text: text(v, "text") }
+        Notice {
+            text: text(v, "text"),
+            model: text(v, "model"),
+        }
     }
 }
 
@@ -393,6 +404,8 @@ pub struct TurnEnd {
     /// the usage's input count, used when `contextTokens` is absent
     pub usage_input: Option<u64>,
     pub context_window: Option<u64>,
+    /// the id the next prompt starts on
+    pub model: Option<String>,
 }
 
 impl TurnEnd {
@@ -402,6 +415,7 @@ impl TurnEnd {
             context_tokens: num(v, "contextTokens"),
             usage_input: num(v.get("usage").unwrap_or(&Value::Null), "input"),
             context_window: num(v, "contextWindow"),
+            model: text(v, "model"),
         }
     }
 }
@@ -645,7 +659,13 @@ mod tests {
     #[test]
     fn a_value_converts_into_a_frame() {
         let f: Frame = json!({"type":"notice","text":"t"}).into();
-        assert_eq!(f, Frame::Notice(Notice { text: Some("t".into()) }));
+        assert_eq!(
+            f,
+            Frame::Notice(Notice {
+                text: Some("t".into()),
+                model: None
+            })
+        );
     }
 
     #[test]

@@ -244,3 +244,65 @@ fn http_date_ms(s: &str) -> Option<i64> {
     let days = crate::liveness::days_from_civil_pub(y, m, d);
     Some((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000)
 }
+
+/// What to do with a model once its own retries are finished.
+/// `Skip`: this process does not try it again (the account or the id is dead).
+/// `Next`: another model may answer this request; the next prompt starts at the front again.
+/// `Stop`: the request itself will fail everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Stop,
+    Next,
+    Skip,
+}
+
+/// Balance, a rejected key, and a missing model are `Skip`. A content refusal is `Next`.
+/// An invalid request or a context that does not fit is `Stop`. Anything else (network,
+/// 429, 5xx, an unclassified error) is `Next`.
+pub fn switch_kind(message: &str) -> Switch {
+    if content_block_detail(message).is_some() {
+        return Switch::Next;
+    }
+    let t = message.to_lowercase();
+    let skip = regex::Regex::new(
+        r"billing|insufficient|balance|quota|\bcredits?\b|payment|http 402|unauthori[sz]ed|authentication|forbidden|http 401|http 403|invalid api key|invalid key|unknown model|no such model|does not exist|model not found|http 404|deprecat",
+    )
+    .unwrap();
+    if skip.is_match(&t) {
+        return Switch::Skip;
+    }
+    let stop = regex::Regex::new(
+        r"invalid.?request|invalid.?prompt|context.?length|too long|too large|maximum context|max tokens|http 400|unsupported",
+    )
+    .unwrap();
+    if stop.is_match(&t) {
+        return Switch::Stop;
+    }
+    Switch::Next
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::*;
+
+    #[test]
+    fn failures_sort_into_stop_next_and_skip() {
+        assert_eq!(switch_kind("m/a: HTTP 402 insufficient balance"), Switch::Skip);
+        assert_eq!(switch_kind("m/a: HTTP 401 unauthorized"), Switch::Skip);
+        assert_eq!(switch_kind("m/a: unknown model \"m/a\""), Switch::Skip);
+        assert_eq!(
+            switch_kind("m/a: content policy refusal (内容审查)"),
+            Switch::Next
+        );
+        assert_eq!(
+            switch_kind("m/a: cannot reach api.example: timed out (gave up after 10 retries)"),
+            Switch::Next
+        );
+        assert_eq!(switch_kind("m/a: HTTP 503 upstream"), Switch::Next);
+        assert_eq!(switch_kind("m/a: HTTP 400 invalid request"), Switch::Stop);
+        assert_eq!(
+            switch_kind("m/a: HTTP 400 context length exceeded"),
+            Switch::Stop
+        );
+    }
+}

@@ -89,7 +89,7 @@ pub struct Serve {
     goal: Shared<Goal>,
     priced: Vec<Value>,
     bus: Shared<Option<crate::host::SharedBus>>,
-    model_before_plan: Shared<Option<(String, String)>>,
+    model_before_plan: Shared<Option<PlanHold>>,
     /// the configured (enabled) MCP servers, in config order: /mcp reads their live state
     mcp_names: Vec<String>,
     autorun: Shared<more::AutoRun>,
@@ -371,6 +371,14 @@ mod tests {
     }
 }
 
+/// What `/plan` puts back when it turns off, unless `/model` left the plan chain.
+pub(crate) struct PlanHold {
+    prev_id: String,
+    prev_chain: Vec<Value>,
+    prev_group: Option<String>,
+    plan_ids: Vec<String>,
+}
+
 pub struct Args {
     pub model: Option<String>,
     pub cwd: Option<String>,
@@ -388,6 +396,10 @@ pub(crate) struct Opened {
     pub(crate) sources: Vec<Value>,
     pub(crate) project: Option<Value>,
     pub(crate) model: Value,
+    /// Ordered specs for this session. One entry is a pin (`/model` or `-m id`).
+    pub(crate) chain: Vec<Value>,
+    /// Set when `chain` is a named group.
+    pub(crate) group: Option<String>,
     pub(crate) effort: Option<String>,
     /// A configured or resumed model is not in the catalog. The sentence to show; serve still starts.
     pub(crate) model_note: Option<String>,
@@ -445,7 +457,7 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     }
     let (config, sources, project) = crate::project_config::resolve_config(&cwd);
     let zh = ui_zh(&config);
-    let (model, model_note) =
+    let (model, chain, model_note) =
         match crate::config::pick_model_with_catalogs(&config, args.model.as_deref()) {
             Ok((models, picked)) => {
                 let stored = if args.model.is_none() && config["model"].is_null() {
@@ -453,7 +465,7 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
                 } else {
                     None
                 };
-                match stored {
+                let (model, note) = match stored {
                     Some(id) if models.iter().any(|m| m["id"].as_str() == Some(id.as_str())) => {
                         let model = models
                             .iter()
@@ -467,7 +479,9 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
                         Some(missing_model_text(&id, picked["id"].as_str(), zh)),
                     ),
                     None => (picked, None),
-                }
+                };
+                let chain = crate::config::session_chain(&config, &models, args.model.as_deref(), &model);
+                (model, chain, note)
             }
             Err(e) if model_not_found(&e) => {
                 let models = crate::config::try_load_models().unwrap_or_default();
@@ -479,6 +493,7 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
                 match fallback_model(&models) {
                     Some(model) => (
                         model.clone(),
+                        vec![model.clone()],
                         Some(missing_model_text(&missing, model["id"].as_str(), zh)),
                     ),
                     None => return Err(missing_model_text(&missing, None, zh)),
@@ -486,6 +501,7 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
             }
             Err(e) => return Err(e),
         };
+    let group = crate::config::session_group(&config, args.model.as_deref());
     let id = model["id"].as_str().unwrap_or("").to_string();
     let effort = config["efforts"][&id]
         .as_str()
@@ -499,6 +515,8 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
         sources,
         project,
         model,
+        chain,
+        group,
         effort,
         model_note,
     })
@@ -667,6 +685,22 @@ impl Serve {
     }
     fn notice(&self, text: String) {
         self.out.send(json!({"type": "notice", "text": text}));
+    }
+
+    /// The id the next prompt starts on: the first model this process has not given up on.
+    fn settle_model(&self) -> String {
+        let live = self.live.lock().unwrap();
+        let skipped = live.skipped.lock().unwrap().clone();
+        let pick = live.chain.iter().find_map(|m| {
+            let id = m["id"].as_str()?;
+            (!skipped.iter().any(|s| s == id)).then(|| id.to_string())
+        });
+        pick.or_else(|| {
+            live.chain
+                .first()
+                .and_then(|m| m["id"].as_str().map(str::to_string))
+        })
+        .unwrap_or_else(|| live.model["id"].as_str().unwrap_or("").to_string())
     }
     fn reply(&self, cmd: &Value, ok: bool, data: Option<Value>, error: Option<String>) {
         let Some(id) = cmd.get("id").filter(|v| !v.is_null()) else {
@@ -1102,9 +1136,22 @@ impl Serve {
             o["efforts"] = json!(crate::reasoning::efforts_for(&m));
             o
         }).collect();
+        // group names belong in the same list the TUI completes against: "/model fast"
+        // is the group, and must not lose to a model id that merely contains those letters
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let mut groups: Vec<&str> = cfg["groups"]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()))
+                    .map(|(k, _)| k.as_str())
+                    .collect()
+            })
+            .unwrap_or_default();
+        groups.sort_unstable();
         self.ok(
             cmd,
-            json!({"current": self.model()["id"], "gateways": gateways, "models": models}),
+            json!({"current": self.model()["id"], "gateways": gateways, "models": models, "groups": groups}),
         );
     }
 
@@ -1498,6 +1545,8 @@ pub fn run(mut args: Args) -> i32 {
         sources,
         project,
         model,
+        chain,
+        group,
         effort,
         model_note,
     } = opened;
@@ -1535,6 +1584,10 @@ pub fn run(mut args: Args) -> i32 {
         system_suffix: None,
         compact_at,
         total_cost_usd: 0.0,
+        flow: false,
+        chain,
+        group,
+        skipped: Arc::new(Mutex::new(Vec::new())),
     }));
     let inbox: Shared<Inbox> = Default::default();
     let abort = Arc::new(AtomicBool::new(false));
@@ -1657,13 +1710,21 @@ impl Serve {
             })
             .collect();
         let bytes: u64 = stale.iter().map(|s| s.bytes).sum();
-        let (model, effort, compact_at, cwd) = {
+        let (model, effort, compact_at, cwd, group, home) = {
             let l = self.live.lock().unwrap();
+            let home = l
+                .chain
+                .first()
+                .and_then(|m| m["id"].as_str())
+                .unwrap_or("")
+                .to_string();
             (
                 l.model.clone(),
                 l.effort.clone(),
                 l.compact_at,
                 l.cwd.clone(),
+                l.group.clone(),
+                home,
             )
         };
         let st = self.st();
@@ -1686,12 +1747,15 @@ impl Serve {
         let mut f = json!({
             "type": "hello", "protocol": PROTOCOL, "version": VERSION, "sessionId": me, "holdsContent": holds,
             "staleSnapshots": {"sessions": stale.len(), "bytes": bytes, "days": crate::git_snapshot::STALE_SESSION_MS / 86_400_000},
-            "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "cwd": cwd,
+            "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "modelHome": home, "cwd": cwd,
             "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
             "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
         });
         let o = f.as_object_mut().unwrap();
+        if let Some(g) = group {
+            o.insert("modelGroup".into(), json!(g));
+        }
         let opt = |k: &str| cfg.get(k).filter(|v| !v.is_null()).cloned();
         if let Some(v) = opt("theme") {
             o.insert("theme".into(), v);
@@ -1796,6 +1860,7 @@ impl Serve {
                     sv.token_estimate()
                 });
                 f["contextWindow"] = sv.window();
+                f["model"] = json!(sv.settle_model());
                 sv.out.send(f);
             }
             "after_tool" => {
@@ -1820,6 +1885,16 @@ impl Serve {
                 sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
             }
             "error" => sv.out.send(json!({"type": "error", "message": p["error"]})),
+            "model_switch" => {
+                let from = p["from"].as_str().unwrap_or("?");
+                let to = p["to"].as_str().unwrap_or("?");
+                let why = p["why"].as_str().unwrap_or("");
+                let text = sv.ui(
+                    &format!("↯ {from} 失败（{why}），改用 {to}"),
+                    &format!("↯ {from} failed ({why}), switching to {to}"),
+                );
+                sv.out.send(json!({"type": "notice", "text": text, "model": to}));
+            }
             "retry" => {
                 let text = crate::modelutil::retry_text(
                     p["attempt"].as_u64().unwrap_or(0),
@@ -1967,6 +2042,7 @@ impl Serve {
             };
             // a steered rerun shows as the combined prompt (the note stays out of the bubble)
             let shown = display.clone().or_else(|| (sent != text).then(|| text.clone()));
+            agent.flow_once = self.live.lock().unwrap().flow;
             let r = agent.prompt(&sent, images.clone(), shown.as_deref(), &mut |ev: &Value| {
                 if ev["type"] != "done" {
                     out.send(json!({"type": "stream", "event": ev}));
@@ -2248,6 +2324,7 @@ const IMMEDIATE: &[&str] = &[
     "set_nvim_viewer",
     "set_snapshot_ask",
     "autorun",
+    "flow",
     "set_bubble_fill",
     "hygiene",
     "hygiene_set",
@@ -2382,6 +2459,9 @@ fn run_serve(
         &cwd,
     );
     agent.live = sv.live.clone();
+    if sv.st().flow_on() {
+        sv.live.lock().unwrap().flow = true;
+    }
     agent.inbox = sv.inbox.clone();
     agent.abort = sv.abort.clone();
     let max_turns = args

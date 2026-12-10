@@ -93,7 +93,7 @@ pub fn merge_layer(base: &Value, layer: &Value, layer_root: Option<&str>) -> Val
                 }
                 out.insert("hooks".into(), Value::Object(merged));
             }
-            "mcpServers" | "keys" | "roles" => {
+            "mcpServers" | "keys" | "roles" | "groups" => {
                 let mut merged = base
                     .get(k)
                     .and_then(Value::as_object)

@@ -9,7 +9,7 @@ impl Serve {
                 let c = crate::project_config::resolve_config(&self.cwd()).0;
                 let custom = c["subAgents"].as_array().cloned().unwrap_or_default();
                 let subs: Vec<Value> = crate::task::all_sub_agents(&custom).into_iter().map(|d| json!({"name": d.name, "readonly": d.readonly, "model": d.model.unwrap_or_default(), "description": d.description.unwrap_or_default()})).collect();
-                self.ok(cmd, json!({"roles": if c["roles"].is_null() { json!({}) } else { c["roles"].clone() }, "driver": self.model()["id"], "subAgents": subs}));
+                self.ok(cmd, json!({"roles": if c["roles"].is_null() { json!({}) } else { c["roles"].clone() }, "groups": if c["groups"].is_null() { json!({}) } else { c["groups"].clone() }, "driver": self.model()["id"], "subAgents": subs}));
             }
             "agents_set" => {
                 let (role, model_id) = (arg(cmd, "role"), arg(cmd, "model"));
@@ -20,13 +20,16 @@ impl Serve {
                     );
                     return true;
                 }
-                let Some(found) = crate::config::load_models()
-                    .into_iter()
-                    .find(|m| m["id"] == model_id.as_str())
-                else {
-                    self.fail(cmd, format!("agents_set: unknown model \"{model_id}\""));
-                    return true;
+                let models = crate::config::load_models();
+                let groups = crate::project_config::resolve_config(&self.cwd()).0["groups"].clone();
+                let chain = match crate::config::model_chain(&json!(model_id), &models, &groups) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        self.fail(cmd, format!("agents_set: {e}"));
+                        return true;
+                    }
                 };
+                let found = chain[0].clone();
                 let mut roles = Value::Null;
                 let _ = crate::config::update_config(|m| {
                     let mut r = m
@@ -39,8 +42,20 @@ impl Serve {
                     m.insert("roles".into(), Value::Object(r));
                 });
                 if role == "driver" {
-                    self.live.lock().unwrap().model = found.clone();
-                    let _ = self.st().set_model(&model_id);
+                    {
+                        let skipped = {
+                            let mut live = self.live.lock().unwrap();
+                            live.model = found;
+                            live.chain = chain;
+                            live.group = crate::config::session_group(
+                                &json!({"groups": groups, "model": model_id}),
+                                Some(&model_id),
+                            );
+                            live.skipped.clone()
+                        };
+                        skipped.lock().unwrap().clear();
+                    }
+                    let _ = self.st().set_model(self.model()["id"].as_str().unwrap_or(""));
                 }
                 self.ok(cmd, json!({"roles": roles}));
             }
@@ -111,6 +126,25 @@ impl Serve {
             }
             "hygiene_set" => self.hygiene_set(cmd),
             "hygiene_close_all" => self.hygiene_close_all(cmd),
+            "flow" => {
+                let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
+                if !want.is_empty() {
+                    let on = match want.as_str() {
+                        "on" | "true" => true,
+                        "off" | "false" => false,
+                        _ => {
+                            self.fail(cmd, "flow: on or off");
+                            return true;
+                        }
+                    };
+                    self.live.lock().unwrap().flow = on;
+                    if let Err(e) = self.st().set_flow(on) {
+                        self.fail(cmd, e.to_string());
+                        return true;
+                    }
+                }
+                self.ok(cmd, json!({"on": self.live.lock().unwrap().flow}));
+            }
             "autorun" => {
                 let want = crate::jsstr::trim(&arg(cmd, "policy")).to_string();
                 let mut a = self.autorun.lock().unwrap();

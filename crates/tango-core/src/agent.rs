@@ -40,6 +40,48 @@ pub fn message_tokens(m: &Value) -> u64 {
     (chars as f64 / 3.5).round() as u64
 }
 
+/// The harness decision line. The first `plan:` line wins; anything else means no.
+pub(crate) fn flow_wants_plan(text: &str) -> bool {
+    for line in text.lines() {
+        let l = line
+            .trim()
+            .trim_start_matches(['*', '-', '#'])
+            .trim()
+            .trim_matches('`')
+            .to_lowercase();
+        if let Some(rest) = l.strip_prefix("plan:") {
+            let word = rest
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim_matches(|c: char| !c.is_ascii_alphabetic());
+            return word == "yes";
+        }
+    }
+    false
+}
+
+/// A reviewer report that asks for nothing. The task tool prefixes a session line, so the
+/// marker is any short line, not necessarily the first.
+pub(crate) fn flow_review_clean(text: &str) -> bool {
+    let body = text.trim();
+    if body.is_empty() {
+        return true;
+    }
+    body.lines().any(|l| {
+        let l = l.trim();
+        l == "没有实质问题"
+            || l.to_lowercase() == "no substantive issues"
+            || (l.contains("没有实质问题") && l.chars().count() < 40)
+    })
+}
+
+fn short_why(message: &str) -> String {
+    let line = message.lines().next().unwrap_or(message).trim();
+    let line = line.split_once(": ").map(|(_, rest)| rest).unwrap_or(line);
+    line.chars().take(80).collect()
+}
+
 fn text_of(m: &Value) -> String {
     m["content"]
         .as_array()
@@ -115,6 +157,8 @@ const HANDOFF_INSTRUCTION: &str = "Write a handoff brief for ANOTHER session tha
 pub enum ModelError {
     Aborted,
     Blocked { spec_id: String, detail: String },
+    /// Tokens were already shown. Do not send the request to another model.
+    Started(String),
     Other(String),
 }
 
@@ -125,7 +169,7 @@ impl ModelError {
             ModelError::Blocked { spec_id, detail } => {
                 format!("{spec_id}: content policy refusal ({detail})")
             }
-            ModelError::Other(m) => m.clone(),
+            ModelError::Started(m) | ModelError::Other(m) => m.clone(),
         }
     }
 }
@@ -250,6 +294,15 @@ pub struct Live {
     pub compact_at: f64,
     /// USD accumulated by prompt() calls in this process
     pub total_cost_usd: f64,
+    /// `/flow`: this session may plan, then execute, then review. The prompt that should
+    /// actually do it sets `Agent::flow_once` (a user prompt, not `/review` or a sub-agent).
+    pub flow: bool,
+    /// Models to try, in order. One entry means `/model` pinned that model.
+    pub chain: Vec<Value>,
+    /// The group name when `chain` is that group. Absent when one model is pinned.
+    pub group: Option<String>,
+    /// Model ids this process will not try again (balance, key, unknown id).
+    pub skipped: Shared<Vec<String>>,
 }
 
 pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
@@ -273,6 +326,17 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     /// When the last prompt was told about background results (ms); results that ended
     /// after this are news, ones before were already said.
     bg_told_at: u64,
+    /// Set by the host for one user prompt when `Live::flow` is on. Cleared at the start of
+    /// `prompt`, so a nested call (a review, a sub-agent) does not plan again.
+    pub flow_once: bool,
+    /// Tests substitute the plan model and the diff. Production leaves both empty and reads
+    /// `roles.plan` and the working tree.
+    #[cfg(test)]
+    flow_plan_model: Option<Value>,
+    #[cfg(test)]
+    flow_diff: Option<String>,
+    /// Set for one call (the flow plan) so its fallback list is not the session's.
+    chain_over: Option<Vec<Value>>,
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
@@ -292,12 +356,16 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             events,
             ctx,
             live: Arc::new(Mutex::new(Live {
+                chain: vec![model.clone()],
                 model,
                 cwd: cwd.to_string(),
                 effort: None,
                 system_suffix: None,
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
+                flow: false,
+                group: None,
+                skipped: Arc::new(Mutex::new(Vec::new())),
             })),
             max_turns: 64,
             retries: None,
@@ -312,6 +380,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
+            flow_once: false,
+            #[cfg(test)]
+            flow_plan_model: None,
+            #[cfg(test)]
+            flow_diff: None,
+            chain_over: None,
         }
     }
 
@@ -329,6 +403,20 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
     fn add_cost(&self, c: f64) {
         self.lv().total_cost_usd += c;
+    }
+
+    fn charge(&mut self, message: &Value) {
+        let usage = if message["usage"].is_object() {
+            message["usage"].clone()
+        } else {
+            json!({"input":0,"output":0})
+        };
+        let cost = cost_usd(&self.model(), &usage);
+        self.add_cost(cost);
+        self.emit(
+            "turn_end",
+            json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}),
+        );
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, SessionStore> {
@@ -476,18 +564,108 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, true)
+        self.stream_model_with(req, on_event, true, true)
     }
 
     /// The same, for a request the user did not ask for (the next-message prediction, session
-    /// warming): its retries are not news and must not appear in the conversation as if the turn
-    /// had failed.
+    /// warming, the flow yes/no decision): its retries are not news, and a failure does not
+    /// walk the model chain.
     pub(crate) fn stream_model_quiet(
         &mut self,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, false)
+        self.stream_model_with(req, on_event, false, false)
+    }
+
+    fn skip_list(&self) -> Shared<Vec<String>> {
+        self.lv().skipped.clone()
+    }
+
+    fn skipped_ids(&self) -> Vec<String> {
+        self.skip_list().lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn remember_skip(&self, id: &str) {
+        let skipped = self.skip_list();
+        let mut g = skipped.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.iter().any(|s| s == id) {
+            g.push(id.to_string());
+        }
+    }
+
+    fn request_chain(&self) -> Vec<Value> {
+        if let Some(c) = &self.chain_over {
+            if !c.is_empty() {
+                return c.clone();
+            }
+        }
+        let c = self.lv().chain.clone();
+        if c.is_empty() {
+            vec![self.model()]
+        } else {
+            c
+        }
+    }
+
+    /// The chain with session-skipped ids removed. When every id is skipped, the whole chain
+    /// is used so a prompt still has a model to try.
+    fn walk_chain(&self) -> Vec<Value> {
+        let chain = self.request_chain();
+        let skipped = self.skipped_ids();
+        let usable: Vec<Value> = chain
+            .iter()
+            .filter(|m| {
+                m["id"]
+                    .as_str()
+                    .map(|id| !skipped.iter().any(|s| s == id))
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if usable.is_empty() { chain } else { usable }
+    }
+
+    /// Each user prompt starts at the first model that this process has not given up on.
+    /// A fallback chosen mid-turn stays until this runs again.
+    fn settle_session(&mut self) {
+        if self.chain_over.is_some() {
+            return;
+        }
+        let chain = self.lv().chain.clone();
+        if chain.len() <= 1 {
+            return;
+        }
+        let skipped = self.skipped_ids();
+        let pick = chain
+            .iter()
+            .find(|m| {
+                m["id"]
+                    .as_str()
+                    .map(|id| !skipped.iter().any(|s| s == id))
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .or_else(|| chain.first().cloned());
+        if let Some(m) = pick {
+            self.lv().model = m;
+        }
+    }
+
+    fn with_tried(&self, e: ModelError, tried: &[String]) -> ModelError {
+        if tried.len() < 2 {
+            return e;
+        }
+        let tail = format!("\ntried: {}", tried.join(" → "));
+        match e {
+            ModelError::Blocked { spec_id, detail } => ModelError::Blocked {
+                spec_id,
+                detail: format!("{detail}{tail}"),
+            },
+            ModelError::Started(m) => ModelError::Started(format!("{m}{tail}")),
+            ModelError::Aborted => ModelError::Aborted,
+            ModelError::Other(m) => ModelError::Other(format!("{m}{tail}")),
+        }
     }
 
     fn stream_model_with(
@@ -495,31 +673,108 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
         announce: bool,
+        failover: bool,
     ) -> Result<Value, ModelError> {
-        let retries = self
-            .model()
-            .get("retries")
-            .and_then(Value::as_f64)
-            .or(self.retries);
-        let mut req = req.clone();
-        if let Some(r) = retries {
-            req["retries"] = json!(r);
-        }
-        let abort = self.abort.clone();
-        let model = self.model();
-        let r = {
-            let events = &mut self.events;
-            let mut on_retry = |info: Value| {
-                if !announce {
-                    return;
-                }
-                let mut p = info;
-                events.emit("retry", &mut p);
-            };
-            self.model_stream
-                .stream(&model, &req, &abort, on_event, &mut on_retry)
+        let chain = if failover {
+            self.walk_chain()
+        } else {
+            vec![self.model()]
         };
-        r
+        let mut at = {
+            let id = self.model()["id"].clone();
+            chain.iter().position(|m| m["id"] == id).unwrap_or(0)
+        };
+        let mut tried: Vec<String> = Vec::new();
+        let mut last: Option<ModelError> = None;
+        while at < chain.len() {
+            let spec = chain[at].clone();
+            let id = spec["id"].as_str().unwrap_or("?").to_string();
+            if !tried.is_empty() {
+                let why = last
+                    .as_ref()
+                    .map(|e| short_why(&e.message()))
+                    .unwrap_or_default();
+                let from = tried.last().cloned().unwrap_or_default();
+                self.emit("model_switch", json!({"from": from, "to": id, "why": why}));
+            }
+            tried.push(id.clone());
+            if failover {
+                self.lv().model = spec.clone();
+            }
+            let mut one = req.clone();
+            let retries = spec
+                .get("retries")
+                .and_then(Value::as_f64)
+                .or(self.retries);
+            if let Some(o) = one.as_object_mut() {
+                match retries {
+                    Some(r) => {
+                        o.insert("retries".into(), json!(r));
+                    }
+                    None => {
+                        o.remove("retries");
+                    }
+                }
+                if let Some(e) = o.get("effort").and_then(Value::as_str).map(str::to_string) {
+                    if !crate::reasoning::efforts_for(&spec).iter().any(|x| x == &e) {
+                        o.remove("effort");
+                    }
+                }
+            }
+            let abort = self.abort.clone();
+            let result = {
+                let events = &mut self.events;
+                let mut on_retry = |info: Value| {
+                    if !announce {
+                        return;
+                    }
+                    let mut p = info;
+                    events.emit("retry", &mut p);
+                };
+                self.model_stream
+                    .stream(&spec, &one, &abort, on_event, &mut on_retry)
+            };
+            match result {
+                Ok(m) if failover
+                    && m["stopReason"] == "content_filter"
+                    && at + 1 < chain.len() =>
+                {
+                    last = Some(ModelError::Blocked {
+                        spec_id: id,
+                        detail: "content_filter".into(),
+                    });
+                    at += 1;
+                }
+                Ok(m) => return Ok(m),
+                Err(ModelError::Aborted) => return Err(ModelError::Aborted),
+                Err(ModelError::Started(msg)) => return Err(ModelError::Other(msg)),
+                Err(e) if !failover || at + 1 >= chain.len() => {
+                    return Err(self.with_tried(e, &tried));
+                }
+                Err(e) => {
+                    let kind = match &e {
+                        ModelError::Blocked { .. } => crate::modelutil::Switch::Next,
+                        other => crate::modelutil::switch_kind(&other.message()),
+                    };
+                    match kind {
+                        crate::modelutil::Switch::Stop => return Err(e),
+                        crate::modelutil::Switch::Skip => {
+                            self.remember_skip(&id);
+                            last = Some(e);
+                            at += 1;
+                        }
+                        crate::modelutil::Switch::Next => {
+                            last = Some(e);
+                            at += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Err(self.with_tried(
+            last.unwrap_or_else(|| ModelError::Other("no model in the chain".into())),
+            &tried,
+        ))
     }
 
     fn announce_instructions(&mut self) {
@@ -695,6 +950,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         display: Option<&str>,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
+        let flow = self.flow_once;
+        self.flow_once = false;
+        self.settle_session();
         let cwd = self.cwd();
         if !std::path::Path::new(&cwd).exists() {
             return Err(ModelError::Other(cwd_missing_message(&cwd)));
@@ -736,7 +994,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             ib.busy = true;
             ib.hook_stop = None;
         }
-        let result = self.prompt_loop(prompt_at, on_event);
+        let result = self.prompt_loop(prompt_at, flow, on_event);
         let result = match result {
             Ok(m) => Ok(m),
             Err(e) => {
@@ -762,11 +1020,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     fn prompt_loop(
         &mut self,
         prompt_at: usize,
+        flow: bool,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
+        let mut wrote = false;
+        let mut reviewed = false;
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
+        }
+        if flow {
+            self.flow_plan(on_event)?;
         }
         for _turn in 0..self.max_turns {
             self.announce_instructions();
@@ -809,6 +1073,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 })
                 .unwrap_or_default();
             if calls.is_empty() {
+                if flow && wrote && !reviewed && !self.aborted() {
+                    reviewed = true;
+                    if self.flow_review() {
+                        continue;
+                    }
+                }
                 let (keep, _) = self.emit(
                     "before_stop",
                     json!({"message": message, "continued": continued > 0}),
@@ -841,7 +1111,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                         &call["input"],
                     ));
                 }
-                results.push(self.run_tool(call));
+                let result = self.run_tool(call);
+                let failed = result.get("isError") == Some(&json!(true));
+                if !failed
+                    && self.tools.writes(
+                        call["name"].as_str().unwrap_or(""),
+                        &call["input"],
+                    )
+                {
+                    wrote = true;
+                }
+                results.push(result);
             }
             let _ = self
                 .st()
@@ -859,6 +1139,167 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
+    }
+
+    /// One quiet call on the session model. A failure or any answer other than `plan: yes`
+    /// means the prompt is executed directly.
+    fn flow_decide(&mut self) -> Result<bool, ModelError> {
+        let mut req = self.request();
+        req["tools"] = json!([]);
+        req["maxTokens"] = json!(256);
+        if let Some(o) = req.as_object_mut() {
+            o.remove("effort");
+        }
+        let system = req["system"].as_str().unwrap_or("").to_string();
+        req["system"] = json!(format!(
+            "{system}\n\n# Flow decide\nDecide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
+        ));
+        match self.stream_model_quiet(&req, &mut |_| {}) {
+            Ok(m) => {
+                if self.aborted() || m["stopReason"] == "aborted" {
+                    return Err(ModelError::Aborted);
+                }
+                self.charge(&m);
+                Ok(flow_wants_plan(&text_of(&m)))
+            }
+            Err(ModelError::Aborted) => Err(ModelError::Aborted),
+            Err(_) if self.aborted() => Err(ModelError::Aborted),
+            Err(_) => Ok(false),
+        }
+    }
+
+    fn flow_plan_chain(&self) -> Vec<Value> {
+        #[cfg(test)]
+        if let Some(m) = &self.flow_plan_model {
+            if m["id"].as_str() != self.model()["id"].as_str() {
+                return vec![m.clone()];
+            }
+        }
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let models = crate::config::load_models();
+        let chain = crate::config::model_chain(&cfg["roles"]["plan"], &models, &cfg["groups"])
+            .unwrap_or_default();
+        let cur_model = self.model();
+        let cur = cur_model["id"].as_str();
+        if chain.is_empty() || (chain.len() == 1 && chain[0]["id"].as_str() == cur) {
+            Vec::new()
+        } else {
+            chain
+        }
+    }
+
+    fn flow_plan(&mut self, on_event: &mut dyn FnMut(&Value)) -> Result<(), ModelError> {
+        if !self.flow_decide()? {
+            return Ok(());
+        }
+        let chain = self.flow_plan_chain();
+        if chain.is_empty() {
+            return Ok(());
+        }
+        let prev_model = self.model();
+        let prev_suffix = self.lv().system_suffix.clone();
+        let prev_over = self.chain_over.clone();
+        self.chain_over = Some(chain.clone());
+        self.lv().model = chain[0].clone();
+        self.lv().system_suffix = Some(format!(
+            "{}\n\n# Flow plan\nPlanning only. Do not call tools and do not edit files. Write a short plan the implementing model can follow: the approach, the files to change, and how to check the result.",
+            prev_suffix.as_deref().unwrap_or("")
+        ));
+        let mut req = self.request();
+        req["tools"] = json!([]);
+        if let Some(o) = req.as_object_mut() {
+            o.remove("effort");
+        }
+        let streamed = self.stream_model(&req, on_event);
+        self.lv().model = prev_model;
+        self.lv().system_suffix = prev_suffix;
+        self.chain_over = prev_over;
+        let message = match streamed {
+            Ok(m) => m,
+            Err(ModelError::Aborted) => return Err(ModelError::Aborted),
+            Err(_) if self.aborted() => return Err(ModelError::Aborted),
+            Err(_) => return Ok(()),
+        };
+        if self.aborted() || message["stopReason"] == "aborted" {
+            return Err(ModelError::Aborted);
+        }
+        self.charge(&message);
+        if text_of(&message).trim().is_empty() {
+            return Ok(());
+        }
+        let _ = self.st().append_message(message.clone(), None);
+        self.emit("message", json!({"message": message}));
+        let _ = self.st().append_message(
+            json!({"role":"user","content":[{"type":"text","text":"[flow] Implement the plan above. If the code disagrees with the plan, follow the code and say which point you dropped. 按上面的计划实现。代码与计划不一致时以代码为准，并说明偏离了哪一条。"}]}),
+            None,
+        );
+        Ok(())
+    }
+
+    fn flow_can_review(&self) -> bool {
+        if !self.tools.has("task") {
+            return false;
+        }
+        #[cfg(test)]
+        if self.flow_diff.is_some() {
+            return true;
+        }
+        let custom = crate::project_config::resolve_config(&self.cwd()).0["subAgents"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        crate::task::all_sub_agents(&custom)
+            .iter()
+            .any(|d| d.name == "reviewer")
+    }
+
+    fn flow_diff_text(&self) -> String {
+        #[cfg(test)]
+        if let Some(d) = &self.flow_diff {
+            return d.clone();
+        }
+        let cwd = self.cwd();
+        let mut parts = Vec::new();
+        for staged in [true, false] {
+            let t = text_of(&crate::tools::diff_tool(&cwd, &[".".into()], staged));
+            if t.is_empty() || t.contains("not a git") || t.contains("(no diff") {
+                continue;
+            }
+            parts.push(t);
+        }
+        parts.join("\n")
+    }
+
+    /// Run `reviewer` on the diff. Returns whether the session model gets one fix pass.
+    fn flow_review(&mut self) -> bool {
+        if !self.flow_can_review() {
+            return false;
+        }
+        let diff = crate::jsstr::take16(&self.flow_diff_text(), 60_000);
+        if diff.trim().is_empty() {
+            return false;
+        }
+        let result = self.run_tool(&json!({
+            "id": "flow-review",
+            "name": "task",
+            "input": {
+                "agent": "reviewer",
+                "description": "review the diff",
+                "prompt": format!("Review this diff. Report only real problems: the file location, what triggers them, and a test to add. If there is nothing substantive, reply with exactly this line and nothing else: 没有实质问题\n\n<diff>\n{diff}\n</diff>")
+            }
+        }));
+        if result["isError"] == json!(true) {
+            return false;
+        }
+        let report = text_of(&json!({"content": result["content"].clone()}));
+        if flow_review_clean(&report) {
+            return false;
+        }
+        let _ = self.st().append_message(
+            json!({"role":"user","content":[{"type":"text","text":format!("[flow review] The reviewer reported:\n{report}\n\nFix the real problems. Then stop.")}]}),
+            None,
+        );
+        true
     }
 
     /// A side question with the current context, without tools or session writes.
@@ -1558,6 +1999,206 @@ mod tests {
             .iter()
             .any(|m| text_of(m) == "（补充）extra fact"));
     }
+    #[test]
+    fn flow_decision_lines() {
+        assert!(flow_wants_plan("plan: yes"));
+        assert!(flow_wants_plan("Plan: Yes."));
+        assert!(!flow_wants_plan("plan: no"));
+        assert!(!flow_wants_plan("yes, I will plan the files"));
+        assert!(flow_review_clean("[reviewer · session ab]\n没有实质问题"));
+        assert!(!flow_review_clean("[reviewer · session ab]\nfoo.rs:12 resets the page wrong"));
+    }
+
+    struct FlowTools {
+        report: String,
+        saw: Arc<Mutex<bool>>,
+    }
+    impl ToolExec for FlowTools {
+        fn has(&self, name: &str) -> bool {
+            name == "bash" || name == "task"
+        }
+        fn schemas(&self) -> Vec<Value> {
+            vec![json!({"name":"bash"})]
+        }
+        fn writes(&self, name: &str, _: &Value) -> bool {
+            name == "bash"
+        }
+        fn execute(
+            &mut self,
+            name: &str,
+            input: &Value,
+            _: &str,
+            _: &str,
+            _: &Arc<AtomicBool>,
+            _: Option<std::time::Instant>,
+        ) -> Result<Value, String> {
+            if name == "task" {
+                *self.saw.lock().unwrap() = true;
+                return Ok(json!({"content":[{"type":"text","text":self.report}],"isError":false}));
+            }
+            Ok(json!({"content":[{"type":"text","text":format!("ran {}", input["command"].as_str().unwrap_or(""))}]}))
+        }
+    }
+
+    fn flow_agent(replies: Vec<Value>, tools: FlowTools) -> Agent<ScriptModel, FlowTools, Bus, NoCtx> {
+        let mut a = Agent::new(
+            store(),
+            ScriptModel(replies),
+            tools,
+            Bus(None),
+            NoCtx,
+            json!({"id":"m/session","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.flow_once = true;
+        a.flow_plan_model = Some(json!({"id":"m/plan","cost":{"input":1,"output":2}}));
+        a.flow_diff = Some("diff -- foo.rs\n+bug".into());
+        a
+    }
+
+    #[test]
+    fn flow_skips_the_plan_model_when_the_decision_says_no() {
+        let mut a = flow_agent(
+            vec![
+                done(json!([{"type":"text","text":"plan: no"}]), "stop"),
+                done(json!([{"type":"text","text":"done directly"}]), "stop"),
+            ],
+            FlowTools { report: "没有实质问题".into(), saw: Arc::new(Mutex::new(false)) },
+        );
+        let m = a.prompt("fix the typo", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "done directly");
+        let joined = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
+        assert!(!joined.contains("[flow]"), "{joined}");
+        assert!(!joined.contains("m/plan"));
+    }
+
+    #[test]
+    fn flow_plans_then_executes_and_fixes_a_review() {
+        let saw = Arc::new(Mutex::new(false));
+        let mut a = flow_agent(
+            vec![
+                done(json!([{"type":"text","text":"plan: yes"}]), "stop"),
+                done(json!([{"type":"text","text":"change foo.rs"}]), "stop"),
+                done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"edit"}}]), "tool_use"),
+                done(json!([{"type":"text","text":"implemented"}]), "stop"),
+                done(json!([{"type":"text","text":"fixed"}]), "stop"),
+            ],
+            FlowTools { report: "foo.rs:3 drops the empty page".into(), saw: saw.clone() },
+        );
+        let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "fixed");
+        assert!(*saw.lock().unwrap());
+        let msgs = a.store.lock().unwrap().messages();
+        let joined = serde_json::to_string(&msgs).unwrap();
+        assert!(joined.contains("change foo.rs"), "{joined}");
+        assert!(joined.contains("[flow] Implement"), "{joined}");
+        assert!(joined.contains("[flow review]"), "{joined}");
+        assert!(joined.contains("drops the empty page"), "{joined}");
+    }
+
+    #[test]
+    fn flow_does_not_fix_a_clean_review() {
+        let saw = Arc::new(Mutex::new(false));
+        let mut a = flow_agent(
+            vec![
+                done(json!([{"type":"text","text":"plan: yes"}]), "stop"),
+                done(json!([{"type":"text","text":"change foo.rs"}]), "stop"),
+                done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"edit"}}]), "tool_use"),
+                done(json!([{"type":"text","text":"implemented"}]), "stop"),
+                done(json!([{"type":"text","text":"should not run"}]), "stop"),
+            ],
+            FlowTools { report: "[reviewer · session ab]\n没有实质问题".into(), saw: saw.clone() },
+        );
+        let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "implemented");
+        assert!(*saw.lock().unwrap());
+        assert!(!serde_json::to_string(&a.store.lock().unwrap().messages())
+            .unwrap()
+            .contains("[flow review]"));
+    }
+
+    struct StepModel {
+        steps: Vec<Result<Value, ModelError>>,
+        seen: Vec<String>,
+    }
+    impl ModelStream for StepModel {
+        fn stream(
+            &mut self,
+            spec: &Value,
+            _: &Value,
+            _: &Arc<AtomicBool>,
+            _: &mut dyn FnMut(&Value),
+            _: &mut dyn FnMut(Value),
+        ) -> Result<Value, ModelError> {
+            self.seen.push(spec["id"].as_str().unwrap_or("").to_string());
+            self.steps.remove(0)
+        }
+    }
+    fn chain_agent(steps: Vec<Result<Value, ModelError>>) -> Agent<StepModel, EchoTools, Bus, NoCtx> {
+        let mut a = Agent::new(
+            store(),
+            StepModel { steps, seen: vec![] },
+            EchoTools(false),
+            Bus(None),
+            NoCtx,
+            json!({"id": "m/a"}),
+            ".",
+        );
+        a.live.lock().unwrap().chain = vec![json!({"id": "m/a"}), json!({"id": "m/b"})];
+        a
+    }
+
+    #[test]
+    fn a_dead_balance_skips_to_the_next_model_for_the_process() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other("m/a: HTTP 402 insufficient balance".into())),
+            Ok(done(json!([{"type":"text","text":"from b"}]), "stop")),
+        ]);
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "from b");
+        assert_eq!(a.model_stream.seen, ["m/a", "m/b"]);
+        assert_eq!(a.skipped_ids(), ["m/a"]);
+        assert_eq!(a.model()["id"], "m/b");
+    }
+
+    #[test]
+    fn an_invalid_request_does_not_try_the_next_model() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other("m/a: HTTP 400 invalid request".into())),
+            Ok(done(json!([{"type":"text","text":"nope"}]), "stop")),
+        ]);
+        let e = a.prompt("go", vec![], None, &mut |_| {}).unwrap_err();
+        assert!(e.message().contains("invalid request"), "{}", e.message());
+        assert_eq!(a.model_stream.seen, ["m/a"]);
+        assert!(a.skipped_ids().is_empty());
+    }
+
+    #[test]
+    fn a_network_failure_tries_the_next_model_once_then_the_front_again() {
+        let mut a = chain_agent(vec![
+            Err(ModelError::Other("m/a: HTTP 503 upstream".into())),
+            Ok(done(json!([{"type":"text","text":"one"}]), "stop")),
+            Err(ModelError::Other("m/a: HTTP 503 upstream".into())),
+            Ok(done(json!([{"type":"text","text":"two"}]), "stop")),
+        ]);
+        assert_eq!(text_of(&a.prompt("go", vec![], None, &mut |_| {}).unwrap()), "one");
+        assert!(a.skipped_ids().is_empty());
+        assert_eq!(a.model()["id"], "m/b");
+        assert_eq!(text_of(&a.prompt("again", vec![], None, &mut |_| {}).unwrap()), "two");
+        assert_eq!(a.model_stream.seen, ["m/a", "m/b", "m/a", "m/b"]);
+    }
+
+    #[test]
+    fn a_content_filter_tries_the_next_model_without_skipping() {
+        let mut a = chain_agent(vec![
+            Ok(done(json!([{"type":"text","text":""}]), "content_filter")),
+            Ok(done(json!([{"type":"text","text":"ok"}]), "stop")),
+        ]);
+        assert_eq!(text_of(&a.prompt("go", vec![], None, &mut |_| {}).unwrap()), "ok");
+        assert!(a.skipped_ids().is_empty());
+        assert_eq!(a.model_stream.seen, ["m/a", "m/b"]);
+    }
+
     #[test]
     fn kept_tail_cuts_on_turn_start() {
         let t = |s: &str| json!({"role": if s.starts_with('u') { "user" } else { "assistant" }, "content":[{"type":"text","text":s.repeat(40)}]});

@@ -763,39 +763,75 @@ impl Serve {
                 let mut note: Option<String> = None;
                 let cur = self.model()["id"].as_str().unwrap_or("").to_string();
                 if on && !was {
-                    if let Some(pid) = self.effective().0["roles"]["plan"]
-                        .as_str()
-                        .filter(|p| !p.is_empty() && *p != cur)
-                    {
-                        match crate::config::load_models()
-                            .into_iter()
-                            .find(|m| m["id"] == pid)
-                        {
-                            Some(f) => {
-                                *self.model_before_plan.lock().unwrap() =
-                                    Some((cur.clone(), pid.to_string()));
-                                self.switch_model(&f);
+                    let plan_value = self.effective().0["roles"]["plan"].clone();
+                    if !plan_value.is_null() {
+                        let models = crate::config::load_models();
+                        let groups = self.effective().0["groups"].clone();
+                        match crate::config::model_chain(&plan_value, &models, &groups) {
+                            Ok(chain)
+                                if !(chain.len() == 1 && chain[0]["id"].as_str() == Some(cur.as_str())) =>
+                            {
+                                let prev_chain = self.live.lock().unwrap().chain.clone();
+                                let plan_ids: Vec<String> = chain
+                                    .iter()
+                                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                                    .collect();
+                                let prev_group = self.live.lock().unwrap().group.clone();
+                                *self.model_before_plan.lock().unwrap() = Some(PlanHold {
+                                    prev_id: cur.clone(),
+                                    prev_chain,
+                                    prev_group,
+                                    plan_ids,
+                                });
+                                {
+                                    let mut live = self.live.lock().unwrap();
+                                    live.model = chain[0].clone();
+                                    live.chain = chain;
+                                    live.group = plan_value.as_str().and_then(|s| {
+                                        crate::config::session_group(
+                                            &json!({"groups": groups, "model": s}),
+                                            Some(s),
+                                        )
+                                    });
+                                }
+                                let _ = self.st().set_model(self.model()["id"].as_str().unwrap_or(""));
                             }
-                            None => {
-                                note = Some(format!(
-                                    "roles.plan: unknown model \"{pid}\", staying on {cur}"
-                                ))
-                            }
+                            Ok(_) => {}
+                            Err(e) => note = Some(format!("roles.plan: {e}")),
                         }
                     }
                 } else if !on && was {
-                    if let Some((prev, plan)) = self.model_before_plan.lock().unwrap().take() {
-                        if cur == plan {
+                    if let Some(hold) = self.model_before_plan.lock().unwrap().take() {
+                        if hold.plan_ids.iter().any(|id| id == &cur) {
                             if let Some(f) = crate::config::load_models()
                                 .into_iter()
-                                .find(|m| m["id"] == prev.as_str())
+                                .find(|m| m["id"] == hold.prev_id.as_str())
                             {
-                                self.switch_model(&f);
+                                {
+                                    let mut live = self.live.lock().unwrap();
+                                    live.model = f;
+                                    live.chain = hold.prev_chain;
+                                    live.group = hold.prev_group;
+                                }
+                                let _ = self.st().set_model(&hold.prev_id);
                             }
                         }
                     }
                 }
                 let mut d = json!({"plan": on, "model": self.model()["id"], "contextWindow": self.window()});
+                {
+                    let live = self.live.lock().unwrap();
+                    let home = live
+                        .chain
+                        .first()
+                        .and_then(|m| m["id"].as_str())
+                        .unwrap_or("");
+                    d["modelHome"] = json!(home);
+                    d["modelGroup"] = match &live.group {
+                        Some(g) => json!(g),
+                        None => Value::Null,
+                    };
+                }
                 if let Some(n) = note {
                     d["warning"] = json!(n);
                 }
@@ -808,13 +844,28 @@ impl Serve {
     }
 
     fn set_model(&self, cmd: &Value) {
-        let model = match crate::config::pick_model(
-            &crate::config::load_models(),
-            &json!({}),
-            Some(&arg(cmd, "modelId")),
-        ) {
-            Ok(m) => m,
-            Err(e) => return self.fail(cmd, e),
+        let q = crate::jsstr::trim(&arg(cmd, "modelId")).to_string();
+        let models = crate::config::load_models();
+        let groups = self.effective().0["groups"].clone();
+        // A name with no slash that names a group keeps the whole list. An id, or a fuzzy
+        // query, pins that one model.
+        let grouped = if !q.is_empty() && !q.contains('/') {
+            crate::config::model_chain(&json!(q), &models, &groups).ok()
+        } else {
+            None
+        };
+        let is_group = grouped.is_some();
+        let (model, chain, saved_name) = if let Some(chain) = grouped {
+            let model = chain[0].clone();
+            (model, chain, q.clone())
+        } else {
+            let model = match crate::config::pick_model(&models, &json!({}), Some(&q)) {
+                Ok(m) => m,
+                Err(e) => return self.fail(cmd, e),
+            };
+            let id = model["id"].as_str().unwrap_or("").to_string();
+            let chain = vec![model.clone()];
+            (model, chain, id)
         };
         let id = model["id"].as_str().unwrap_or("").to_string();
         let efforts = crate::reasoning::efforts_for(&model);
@@ -847,6 +898,13 @@ impl Serve {
         };
         self.live.lock().unwrap().effort = use_effort.clone();
         self.switch_model(&model);
+        let skipped = {
+            let mut live = self.live.lock().unwrap();
+            live.chain = chain;
+            live.group = is_group.then(|| q.clone());
+            live.skipped.clone()
+        };
+        skipped.lock().unwrap().clear();
         let save = cmd["save"] != json!(false);
         if save {
             let mut map = cfg["efforts"].as_object().cloned().unwrap_or_default();
@@ -857,12 +915,14 @@ impl Serve {
                     map.insert(id.clone(), json!(w));
                 }
             }
-            let _ = crate::config::update_config(|m| {
-                m.insert("model".into(), json!(id));
+            let saved_name = saved_name.clone();
+            let _ = crate::config::update_config(move |m| {
+                m.insert("model".into(), json!(saved_name));
                 m.insert("efforts".into(), Value::Object(map));
             });
         }
-        let mut d = json!({"model": id});
+        let mut d = json!({"model": id, "modelHome": id.clone()});
+        d["modelGroup"] = if is_group { json!(q) } else { Value::Null };
         if let Some(w) = crate::config::key_problem(&model) {
             d["warning"] = json!(w);
         }

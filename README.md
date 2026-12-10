@@ -260,7 +260,7 @@ one-shot runs permission asks are refused, as in text mode, unless `--yes` is gi
 `tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'`.
 
 TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
-`/loop`, `/effort`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
+`/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
@@ -273,7 +273,12 @@ choice as the default for new sessions; `--session` (or `-s`) switches this sess
 saved default alone. Model ids
 match fuzzily everywhere (`-m` too): case-insensitive subsequence — `sonnet` finds `tknet/claude-sonnet-5-5`,
 `tknet sonnet` needs every word to match, several matches list the candidates — and the pickers' filters
-(including the model picker's) match the same way.
+(including the model picker's) match the same way. A name with no `/` that is a `groups` entry
+selects that whole list (`/model fast` saves the name). Those names are rows in the `/model`
+menu, and Enter on the exact name submits it, so it does not lose to a model id that only
+contains the same letters. `provider/name` pins that one model and
+does not fail over. `-m <group>` does the same for one run, which is how `/bg` keeps a group's
+fallbacks.
 
 ## Worktrees, background, subagents, MCP, plugins
 
@@ -352,6 +357,17 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
+- `/flow [on|off]` — this session only (saved in the session log, restored on resume; not the
+  default for a new session). While it is on, a user prompt starts with one short call on the
+  session model and no tools. That call answers `plan: yes` or `plan: no`. `yes` (a design
+  choice, a change that crosses modules, or more than one way to do the work) switches to
+  `roles.plan` for one tool-free plan, appends it, and switches back. Anything else, including
+  a failed decision or no `roles.plan` model, executes on the session model directly. The
+  yes/no decision stays on the session model and does not walk a group. The plan call does,
+  when `roles.plan` is a group or a list. After
+  that execution changes files, the harness runs the `reviewer` sub-agent on the diff. A report
+  of a real problem is one fix pass on the session model; `没有实质问题` ends the turn.
+  `/review` and sub-agents do not enter this path. `/plan` stays the manual gate.
 - `/goal <text>` — keep working toward a goal (autopilot). Setting it starts the work at once: the TUI
   sends one prompt ("start now, don't stop to ask" — the chat shows `Go: <text>`), queued behind a running turn.
   After each turn tango asks (tool-free)
@@ -879,7 +895,7 @@ stdin line, one JSON frame per stdout line. Human logs go to stderr; stdout is p
 Commands: `prompt`, `btw` (ephemeral, tool-free side question), `interrupt`, `shutdown` (`reason`:
 abort any turn, run SessionEnd hooks, reply, exit — sent by the TUI before it closes a session), `permission`
 (answers a `permission_request` frame by request id), `models` (list presets with key availability and,
-per model, `efforts` — the levels `/effort` takes on it, for the picker), `set_language` (`language`:
+per model, `efforts` — the levels `/effort` takes on it, for the picker — plus `groups`, the names of the non-empty `groups` entries), `set_language` (`language`:
 `auto`, `zh` or `en` — stored as said, whatever locale was typed; → `language`; anything else is an
 error),
 `set_model` (`modelId`, and optionally `effort`: one of the new model's levels or `off`, applied with the switch — one it does not take is an error and nothing changes; also saved as the default; → `model`, `warning`, `contextWindow`, `effort`, `efforts`, and `effortDropped` when the level in use is not one of the new model's, in which case it is off),
@@ -889,7 +905,7 @@ snapshot flags), `rewind`/`undo`/`redo` (time travel; refused while a turn runs)
 the rewind data plus `prompt`: interrupts a running turn, rewinds to before the turn — the
 last visible one, or the one `entryIndex` names — and returns its text for the client to preload;
 `/editlast`), `fork`/`branch`/
-`tree` (session forking and ancestry), `send` (`session`, `text`, `run?` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`; `run: true` on send/handoff marks a wake request), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `autorun` (`policy?`: auto/ask/off → `policy`, `maxDepth`, `perHour`, `runsLastHour`, `queued`), `find` (search all sessions incl. abandoned futures),
+`tree` (session forking and ancestry), `send` (`session`, `text`, `run?` → `to`, `targetLive`), `handoff` (alias `share`) / `takeover` (`session`, `note?` → `brief`; handoff also → `queueId`; handoff `full: true` copies the transcript instead → `full`, `chars`, `queueId`, no `brief`; `run: true` on send/handoff marks a wake request), `handoff_list` (→ `handoffs`), `handoff_cancel` (`queueId`), `autorun` (`policy?`: auto/ask/off → `policy`, `maxDepth`, `perHour`, `runsLastHour`, `queued`), `flow` (`on?`: `on` or `off`; omitted returns the current flag → `on`), `find` (search all sessions incl. abandoned futures),
 `export` (md/html transcript file), `transcript` (raw text incl. orphans), `rename`, `recap`
 (tool-free one-line summary via `btw_stream`), `sessions`, `history`
 (flattened transcript with paired tool calls/results, latest 300 items by default), `save_skill`,
@@ -901,10 +917,10 @@ instead. A client switches sessions by respawning the child with
 `TANGO_RESUME=<id or prefix>` (and optionally `TANGO_MODE`, `TANGO_MODEL`) in the environment —
 serve takes them from there, no flags. `TANGO_PICK_SESSION` (set by a bare `tango -r`) is for the
 TUI: it opens the session picker once serve says hello. `TANGO_LANGUAGE` (what `tango --language`
-sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — `goal`, the session's active goal, present only when one is set (a resumed session's ●goal badge shows from it), and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; `snapshotAsk`, the config switch — the TUI asks once per launch whether to prune them unless it is false) → `stream`
+sets) is read by the TUI alone: this run's interface language, over the setting. Frames: `hello` (session/model/tools/context, and with them `modelHome`, the first id of the session's list, `modelGroup`, the group name when the setting is a list and absent when one model is pinned, `effort`, the `efforts` the model takes, `language`, the interface-language setting, `holdsContent`, whether anything was ever said in, sent to or handed over to this session — one without is deleted when serve closes — `goal`, the session's active goal, present only when one is set (a resumed session's ●goal badge shows from it), and `staleSnapshots` (`sessions`, `bytes`, `days`: other sessions' tar snapshots idle for 7+ days, what a bare `/snapshot prune` would remove; `snapshotAsk`, the config switch — the TUI asks once per launch whether to prune them unless it is false) → `stream`
 (token deltas) → `tool_result` / `permission_request` (`rules`: what `a` saves; a running `task` call also sends
 `task_progress`: `callId`, `agent`, `step`, `tool`, `detail` per sub-agent tool) → `message` → `turn_end` (usage, context
-window/tokens + running cost) → `result` (per command). Side questions use request-id-tagged
+window/tokens + running cost, and `model`, the id the next prompt starts on) → `result` (per command). Side questions use request-id-tagged
 `btw_stream` frames and never enter session history. stdin EOF lets queued work finish, so pipes
 work too. After a finished prompt turn (never after an auto-started one, and only when it
 ended with `stopReason: stop`) the serve sends one more frame: `predict` with `options` — the
@@ -928,7 +944,7 @@ them; `/find` finds them), because every later request would carry the refused t
 way. A refusal that ends the stream instead (`finish_reason: sensitive/content_filter`) finishes the
 turn with `stopReason: "content_filter"` and the same reply data.
 
-Other frames: `notice` (a chat-line message such as a skipped config file or goal status),
+Other frames: `notice` (a chat-line message such as a skipped config file or goal status; a failover also sets `model` to the id now in use),
 `steered` (`text`, `display` when the prompt had one: a steer stopped the running prompt, which starts over as this combined prompt — the client replaces the prompt's bubble and drops the stopped attempt's output),
 `retry` (`attempt`, `max`, `reason`, `delayMs`, `text`: a model request failed before any output —
 including an `error` event or a stall inside an HTTP 200 stream — and is retried after `delayMs`;
@@ -965,7 +981,7 @@ reply data. All of these skip the prompt queue except `review` and `security_rev
 | someday | `someday` (`text`: empty lists `{items:[{n,id,createdAt,cwd,text}]}`, other text appends to `~/.tango/someday.json` and answers `added` + `items`, `rm <n>` removes that line of the list) — kept for reference only: never in the context, never shown to the model |
 | sessions | `session_preview` (`session` → `preview`), `session_rename` (`session`, `name`), `session_alias` (`alias`, optional `session` = the current one; `alias: ""` clears; at most 32 characters, no whitespace, refused when another session has it), `session_resolve` (`session`: id, id prefix, last `-` part or a session alias, case-insensitive → `id`; fails on no match or an ambiguous prefix), `queue` (→ `running`, `queued`) |
 | memory and skills | `memory` (→ `text`, `path`), `remember` (`text`), `skills` (→ `skills`), `preset_save` / `preset_get` (`name`, `text`), `preset_list` (→ `presets`), `init` (`force`; writes AGENTS.md) |
-| models and agents | `agents_show` (→ `roles`, `driver`, `subAgents`: name, readonly, model, description), `agents_set` (`role`, `model`) |
+| models and agents | `agents_show` (→ `roles`, `groups`, `driver`, `subAgents`: name, readonly, model, description), `agents_set` (`role`, `model`: an id or a `groups` name) |
 | usage and diagnostics | `usage` / `stats` (requests and cost by model and session), `insights` (→ `path` of an HTML report), `doctor` (→ `checks`), `snapshot` (`action` `size` | `prune`, `arg` for prune: `7d` / `<N>d` / `all` / a session id; size → `sessions` with `bytes` / `files` / `idleMs` / `cwd` / `topic`, prune → `removed`, `kept`, `freedBytes`; the live session is kept unless named), `debug_zip` (→ `path`), `mcp_list` (→ `servers` with `target` / `error`, `catalog`), `mcp_add` (`name`; → `added`, `auth`), `plugins_list` (→ `plugins`) |
 
 ## ACP (editors)
@@ -1649,7 +1665,8 @@ Grok login: `tango login grok` runs the public PKCE flow of `auth.x.ai` in the b
 | `permissions` | `{ "allow": [rules] }` (see "Permissions rules"; trust-gated in project files; in this global file a rule holds in every project) | `/permissions add global` |
 | `extraDirs` | extra writable directories (trust-gated in project files) | `/add_dir` |
 | `hooks` | lifecycle hooks (see "Hooks"; trust-gated in project files) | edit |
-| `roles` | models for `driver`, `subagent`, `longContext`, `plan` | `/agents` |
+| `roles` | `driver`, `subagent`, `longContext`, `plan`. Each value is one `provider/model` id, a `groups` name, or an array of ids | `/agents` |
+| `groups` | named ordered model lists. A role, `model`, or `-m` may name a group, one `provider/model` id, or (for a role or `model`) an array of ids. A string with no `/` is a group; a string with `/` is that one model. `/model <id>` pins one model and stops the walk. `/model <group>` selects the list and saves the name. After the usual retries, a balance, key, or missing-model failure is skipped for the rest of this process. A content filter, or a network failure that still produced no output, tries the next model for this request only, and the next prompt starts again at the first model that was not skipped. An invalid request, a context that is too long, or a stream that already produced text does not switch. The `/flow` yes/no decision does not walk the list. `/bg` passes a group name through; a role that is an array starts that background task on the first id | edit, `/model`, `/agents` |
 | `subAgents` | named sub-agents for the `task` tool: `[{ "name", "description", "instruction", "model", "readonly" }]` (see "Sub-agents: the task tool") | edit |
 | `mcpServers` | MCP servers `{ name: { command, args, env } \| { url, headers, transport } }` (trust-gated in project files) | edit, `/mcp add` |
 
@@ -1665,7 +1682,7 @@ A session merges up to three config files, lowest first:
 
 CLI flags and environment variables still win over all three. Single values come from the
 nearest layer. `permissions.allow`, `extraDirs` and each hook event's list add up across layers;
-`mcpServers`, `roles` and `keys` merge by name. `feishuWebhook` and legacy `beforeTool`/`afterTool`
+`mcpServers`, `roles`, `keys` and `groups` merge by name. `feishuWebhook` and legacy `beforeTool`/`afterTool`
 hooks are read only from the global file. A file with broken JSON is skipped with a notice.
 
 `hooks`, `permissions`, `mcpServers` and `extraDirs` from the shared file run commands or widen

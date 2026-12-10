@@ -60,6 +60,8 @@ pub struct StreamFail {
     pub blocked: Option<String>,
     /// AbortError
     pub aborted: bool,
+    /// The stream had already delivered a token. A retry or a model switch would repeat it.
+    pub started: bool,
 }
 
 impl StreamFail {
@@ -70,6 +72,7 @@ impl StreamFail {
             reason: String::new(),
             blocked: None,
             aborted: false,
+            started: false,
         }
     }
     fn aborted() -> Self {
@@ -79,6 +82,7 @@ impl StreamFail {
             reason: String::new(),
             blocked: None,
             aborted: true,
+            started: false,
         }
     }
 }
@@ -179,6 +183,7 @@ fn fail(spec: &Value, url: &str, status: u16, body: &str, retried: u64) -> Strea
             reason: String::new(),
             blocked: Some(b),
             aborted: false,
+            started: false,
         };
     }
     let env = crate::modelutil::key_env_name(spec);
@@ -412,6 +417,7 @@ fn stream_once(
                     reason,
                     blocked,
                     aborted: false,
+                    started: false,
                 },
                 None => StreamFail::plain(message),
             }),
@@ -471,6 +477,7 @@ fn stream_once(
                     reason,
                     blocked: None,
                     aborted: false,
+                    started: *started,
                 });
             }
         }
@@ -497,6 +504,7 @@ pub fn stream(
                     || e.retry == "no"
                     || e.reason.is_empty()
                 {
+                    e.started = started && !e.aborted;
                     return Err(e);
                 }
                 let limit = if e.retry == "maybe" {

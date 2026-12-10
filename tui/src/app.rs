@@ -527,6 +527,8 @@ enum Pending {
     HandoffList,
     HandoffCancel,
     Autorun,
+    /// /flow [on|off]: this session's plan-then-review switch
+    Flow,
     BubbleFill,
     Hygiene,
     HygieneAck,
@@ -1361,6 +1363,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/plan",
         "计划模式开关：禁止一切写操作，只出执行计划",
         "Plan mode on/off: no writes at all, an execution plan only",
+    ),
+    (
+        "/flow [on|off]",
+        "本会话：需要时先用 plan 角色写计划，改完文件后用 reviewer 复查",
+        "This session: plan with the plan role when needed, then reviewer after files change",
     ),
     (
         "/permissions [add|rm <rule>]",
@@ -2501,6 +2508,9 @@ pub struct App {
     /// argument completion candidates, fetched quietly on hello (models) and after each
     /// turn (sessions: new ones appear while this one runs)
     arg_models: Vec<String>,
+    /// `groups` names from the same `models` reply, so `/model fast` completes the
+    /// group and not a model id whose letters happen to contain f-a-s-t
+    arg_groups: Vec<String>,
     /// (id, label, current)
     arg_sessions: Vec<(String, String, bool)>,
     /// managed worktrees (name, branch, dirty count) for `/worktree` completion
@@ -2784,6 +2794,12 @@ pub struct App {
     pending: Vec<(u64, Pending)>,
     permission: Option<Permission>,
     model: String,
+    /// first id of the session's list; empty until hello. The footer warns while `model` is not this.
+    model_home: String,
+    /// group name when the setting is a list, shown after the working model
+    model_group: Option<String>,
+    /// `↯` stays on the working model until this instant
+    model_flash_until: Option<std::time::Instant>,
     /// reasoning effort level in use ("off" = the endpoint's default), and the levels /effort may
     /// take for the current model (they differ per model; serve sends both with hello and /model)
     effort: String,
@@ -2830,6 +2846,7 @@ impl App {
             toast: None,
             sel_send: None,
             arg_models: Vec::new(),
+            arg_groups: Vec::new(),
             arg_sessions: Vec::new(),
             arg_worktrees: Vec::new(),
             arg_worktrees_fetched: false,
@@ -2982,6 +2999,9 @@ impl App {
             pending: Vec::new(),
             permission: None,
             model: "…".into(),
+            model_home: String::new(),
+            model_group: None,
+            model_flash_until: None,
             effort: "off".into(),
             // until serve says what the model takes (hello): the commonest levels
             efforts: ["low", "medium", "high"].iter().map(|s| s.to_string()).collect(),
@@ -5748,11 +5768,21 @@ impl App {
                 all.push((off.to_string(), t("不发参数 · 用服务商的默认", "Sends no parameter · the provider's default").to_string(), "off".to_string()));
                 all
             }
-            "/model" => self
-                .arg_models
-                .iter()
-                .map(|m| (m.clone(), String::new(), m.clone()))
-                .collect(),
+            "/model" => {
+                let mut all: Vec<(String, String, String)> = self
+                    .arg_groups
+                    .iter()
+                    .map(|g| {
+                        (
+                            g.clone(),
+                            t("模型组 · 按名单顺序切换", "model group · the list, in order").to_string(),
+                            g.clone(),
+                        )
+                    })
+                    .collect();
+                all.extend(self.arg_models.iter().map(|m| (m.clone(), String::new(), m.clone())));
+                all
+            }
             "/cd" => {
                 // path completion: remembered dirs that match, then filesystem dirs under the prefix
                 let mut all: Vec<(String, String, String)> = Vec::new();
@@ -7019,6 +7049,22 @@ impl App {
                 let on = !self.plan_mode;
                 let id = serve.command("set_plan", vec![("on", Value::Bool(on))]);
                 self.pending.push((id, Pending::Plan));
+            }
+            "/flow" => {
+                let want = rest.trim();
+                if !want.is_empty() && want != "on" && want != "off" {
+                    self.push(
+                        t("用法：/flow [on|off]", "usage: /flow [on|off]"),
+                        Tone::Muted,
+                    );
+                } else {
+                    let mut extra = vec![];
+                    if !want.is_empty() {
+                        extra.push(("on", Value::String(want.into())));
+                    }
+                    let id = serve.command("flow", extra);
+                    self.pending.push((id, Pending::Flow));
+                }
             }
             "/permissions" => {
                 let arg = rest.trim();
@@ -10701,6 +10747,9 @@ impl App {
                 self.statusline = h.statusline.map(|t| t.to_string());
                 self.mouse_capture = Some(self.mouse);
                 self.model = h.model.unwrap_or_else(|| "?".into());
+                self.model_home = h.model_home.unwrap_or_else(|| self.model.clone());
+                self.model_group = h.model_group.filter(|g| !g.is_empty());
+                self.model_flash_until = None;
                 self.effort = h.effort.unwrap_or_else(|| "off".into());
                 self.remember_effort();
                 self.efforts = h.efforts;
@@ -10893,6 +10942,11 @@ impl App {
                 self.show_predictions(p.options);
             }
             ServeFrame::Notice(n) => {
+                if let Some(id) = n.model.filter(|id| !id.is_empty()) {
+                    self.model = id;
+                    self.model_flash_until =
+                        Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+                }
                 if let Some(text) = n.text {
                     let from = self.lines.len();
                     let tone = if text.starts_with("⑂ subagent ") { Tone::Subagent } else { Tone::Muted };
@@ -10979,6 +11033,13 @@ impl App {
                 self.running_tools.clear();
                 self.tool_args.clear();
                 self.turn_finished();
+                if let Some(id) = te.model.filter(|id| !id.is_empty()) {
+                    let home = self.model_home == id;
+                    self.model = id;
+                    if home {
+                        self.model_flash_until = None;
+                    }
+                }
                 if let Some(c) = te.total_cost_usd {
                     self.cost = c;
                 }
@@ -11080,6 +11141,7 @@ impl App {
                         (Pending::ArgModels, ok) => {
                             if ok {
                                 self.arg_models = Self::model_ids(d);
+                                self.arg_groups = Self::string_array(&d["groups"]);
                                 // the list arrived while "/model …" is still being typed
                                 self.refresh_popup();
                             }
@@ -11141,32 +11203,37 @@ impl App {
                         }
                         (Pending::Models, true) => {
                             let cur = d["current"].as_str().unwrap_or("").to_string();
-                            let mut items: Vec<PickItem> = d["models"]
-                                .as_array()
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|m| {
-                                            let id = m["id"].as_str()?.to_string();
-                                            let cw = m["contextWindow"].as_u64().unwrap_or(0);
-                                            Some(PickItem {
-                                                warn: !m["keyed"].as_bool().unwrap_or(false),
-                                                note: if cw == 0 {
-                                                    String::new()
-                                                } else {
-                                                    format!("{}k", cw / 1000)
-                                                },
-                                                current: id == cur,
-                                                label: id.clone(),
-                                                group: m["platform"]
-                                                    .as_str()
-                                                    .unwrap_or("")
-                                                    .to_string(),
-                                                id,
-                                            })
-                                        })
-                                        .collect()
+                            self.arg_groups = Self::string_array(&d["groups"]);
+                            let mut items: Vec<PickItem> = self
+                                .arg_groups
+                                .iter()
+                                .map(|name| PickItem {
+                                    group: t("模型组", "groups").into(),
+                                    id: name.clone(),
+                                    label: name.clone(),
+                                    note: t("按顺序切换", "in order").into(),
+                                    warn: false,
+                                    current: self.model_group.as_deref() == Some(name.as_str()),
                                 })
-                                .unwrap_or_default();
+                                .collect();
+                            if let Some(list) = d["models"].as_array() {
+                                items.extend(list.iter().filter_map(|m| {
+                                    let id = m["id"].as_str()?.to_string();
+                                    let cw = m["contextWindow"].as_u64().unwrap_or(0);
+                                    Some(PickItem {
+                                        warn: !m["keyed"].as_bool().unwrap_or(false),
+                                        note: if cw == 0 {
+                                            String::new()
+                                        } else {
+                                            format!("{}k", cw / 1000)
+                                        },
+                                        current: id == cur,
+                                        label: id.clone(),
+                                        group: m["platform"].as_str().unwrap_or("").to_string(),
+                                        id,
+                                    })
+                                }));
+                            }
                             // a source without a key says so instead of showing an empty group
                             if let Some(gs) = d["gateways"].as_array() {
                                 for g in gs {
@@ -11385,6 +11452,15 @@ impl App {
                         }
                         (Pending::Model, true) => {
                             self.model = d["model"].as_str().unwrap_or("?").into();
+                            self.model_home = d["modelHome"]
+                                .as_str()
+                                .unwrap_or(self.model.as_str())
+                                .to_string();
+                            self.model_group = d["modelGroup"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            self.model_flash_until = None;
                             self.effort = d["effort"].as_str().unwrap_or("off").into();
                             self.remember_effort();
                             self.efforts = Self::string_array(&d["efforts"]);
@@ -11672,6 +11748,17 @@ impl App {
                                     t("用户气泡：圆角边框 + 底色", "User bubble: rounded border + tinted background")
                                 } else {
                                     t("用户气泡：只留圆角边框，无底色", "User bubble: rounded border only, no background")
+                                },
+                                Tone::Success,
+                            );
+                        }
+                        (Pending::Flow, true) => {
+                            let on = d["on"].as_bool().unwrap_or(false);
+                            self.push(
+                                if on {
+                                    t("flow 开：需要时先用 plan 角色写计划，改完文件后用 reviewer 复查", "flow on: plan with the plan role when needed, then reviewer after files change")
+                                } else {
+                                    t("flow 关", "flow off")
                                 },
                                 Tone::Success,
                             );
@@ -12379,6 +12466,16 @@ impl App {
                         }
                         (Pending::Plan, true) => {
                             self.plan_mode = d["plan"].as_bool().unwrap_or(false);
+                            if d.get("modelHome").is_some() {
+                                self.model_home = d["modelHome"].as_str().unwrap_or("").to_string();
+                            }
+                            if d.get("modelGroup").is_some() {
+                                self.model_group = d["modelGroup"]
+                                    .as_str()
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string);
+                            }
+                            self.model_flash_until = None;
                             // roles.plan may have switched the model (and switches it back)
                             if let Some(m) = d["model"].as_str()
                                 && m != self.model
@@ -12655,7 +12752,23 @@ impl App {
                         (Pending::AgentsShow, true) => {
                             let mut text = t("角色模型路由：\n\n", "Model per role:\n\n").to_string();
                             let driver = d["driver"].as_str().unwrap_or("?");
-                            let get = |k: &str| d["roles"][k].as_str().unwrap_or(driver);
+                            let get = |k: &str| -> String {
+                                let v = &d["roles"][k];
+                                if let Some(s) = v.as_str() {
+                                    return s.to_string();
+                                }
+                                if let Some(a) = v.as_array() {
+                                    let s = a
+                                        .iter()
+                                        .filter_map(|x| x.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    if !s.is_empty() {
+                                        return s;
+                                    }
+                                }
+                                driver.to_string()
+                            };
                             for (role, note) in [
                                 ("driver", t("主会话（立即生效）", "The main session (at once)")),
                                 ("subagent", t("/subagent、/bg 与 task 工具默认", "Default for /subagent, /bg and the task tool")),
@@ -12663,6 +12776,24 @@ impl App {
                                 ("plan", t("plan 模式期间切换到它，退出后换回", "Used while plan mode is on; the previous one comes back after")),
                             ] {
                                 text.push_str(&format!("  {role:<12} {} · {note}\n", get(role)));
+                            }
+                            if let Some(g) = d["groups"].as_object().filter(|g| !g.is_empty()) {
+                                text.push_str(t(
+                                    "\n模型组（失败后按顺序换）：\n\n",
+                                    "\nModel groups (tried in order after a failure):\n\n",
+                                ));
+                                for (name, list) in g {
+                                    let ids = list
+                                        .as_array()
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|v| v.as_str())
+                                                .collect::<Vec<_>>()
+                                                .join(" → ")
+                                        })
+                                        .unwrap_or_default();
+                                    text.push_str(&format!("  {name:<12} {ids}\n"));
+                                }
                             }
                             text.push_str(t("\n/agents <role> <model> 设置\n\n子 agent（模型用 task 工具派活）：\n\n", "\nSet with /agents <role> <model>\n\nSub-agents (the model delegates to them with the task tool):\n\n"));
                             for a in d["subAgents"].as_array().into_iter().flatten() {
@@ -12774,7 +12905,8 @@ impl App {
                         | (Pending::Takeover, false)
                         | (Pending::HandoffList, false)
                         | (Pending::HandoffCancel, false)
-                        | (Pending::Autorun, false) => {
+                        | (Pending::Autorun, false)
+                        | (Pending::Flow, false) => {
                             self.push(
                                 format!("{}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
@@ -16252,21 +16384,38 @@ impl App {
         }
         if !name.is_empty() {
             sep(&mut spans, &mut segs, &mut total, room);
+            let flash = self
+                .model_flash_until
+                .is_some_and(|t| t > std::time::Instant::now());
+            let away = !self.model_home.is_empty() && self.model != self.model_home;
+            let name_style = self
+                .theme
+                .style(if flash || away { Tone::Warning } else { Tone::Text });
+            let shown = if flash { format!("↯ {name}") } else { name };
             let left = room.saturating_sub(total);
-            let full = display_width(&name) + 1 + display_width(&provider);
+            let full = display_width(&shown) + 1 + display_width(&provider);
             if !provider.is_empty() && full <= left {
-                let nw = display_width(&name);
-                spans.push(Span::styled(name, self.theme.style(Tone::Text)));
+                let nw = display_width(&shown);
+                spans.push(Span::styled(shown, name_style));
                 segs.push((1, nw));
                 spans.push(Span::styled(format!(" {provider}"), self.theme.style(Tone::Muted)));
                 segs.push((1, 1 + display_width(&provider)));
                 total += full;
             } else {
-                let n = clip_to_width(&name, left).trim_end().to_string();
+                let n = clip_to_width(&shown, left).trim_end().to_string();
                 let w = display_width(&n);
-                spans.push(Span::styled(n, self.theme.style(Tone::Text)));
+                spans.push(Span::styled(n, name_style));
                 segs.push((1, w));
                 total += w;
+            }
+            if let Some(g) = &self.model_group {
+                let piece = format!(" · {g}");
+                let gw = display_width(&piece);
+                if total + gw <= room {
+                    spans.push(Span::styled(piece, self.theme.style(Tone::Muted)));
+                    segs.push((1, gw));
+                    total += gw;
+                }
             }
         }
         // the level alone is its own button — no `effort` word on screen
@@ -18716,6 +18865,57 @@ mod tests {
         // a second click closes it
         click(&mut app, &mut serve, m);
         assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn footer_names_the_working_model_and_its_group() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({
+                "type": "hello", "sessionId": "12345678", "mode": "ask",
+                "model": "ruaara/qwen4-35b-a3b",
+                "modelHome": "ruaara/qwen4-35b-a3b",
+                "modelGroup": "fast"
+            }),
+            &mut serve,
+        );
+        let mut term = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let button = |app: &App, term: &Terminal<TestBackend>| {
+            let p = app.model_area;
+            let b = term.backend().buffer();
+            (p.x..p.x + p.width).map(|x| b[(x, p.y)].symbol()).collect::<String>()
+        };
+        term.draw(|f| app.draw(f)).unwrap();
+        let at = button(&app, &term);
+        assert!(at.contains("qwen4-35b-a3b") && at.contains("fast") && !at.contains('↯'), "{at}");
+
+        app.frame(
+            json!({"type": "notice", "text": "↯ switched", "model": "kimi-code/kimi-for-coding"}),
+            &mut serve,
+        );
+        term.draw(|f| app.draw(f)).unwrap();
+        let at = button(&app, &term);
+        assert!(at.contains('↯') && at.contains("kimi-for-coding") && at.contains("fast"), "{at}");
+
+        app.frame(json!({"type": "turn_end", "model": "ruaara/qwen4-35b-a3b"}), &mut serve);
+        term.draw(|f| app.draw(f)).unwrap();
+        let at = button(&app, &term);
+        assert!(at.contains("qwen4-35b-a3b") && !at.contains('↯'), "{at}");
+
+        app.frame(
+            json!({"type": "notice", "text": "↯ switched", "model": "kimi-code/kimi-for-coding"}),
+            &mut serve,
+        );
+        app.frame(json!({"type": "turn_end", "model": "kimi-code/kimi-for-coding"}), &mut serve);
+        app.model_flash_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        term.draw(|f| app.draw(f)).unwrap();
+        let at = button(&app, &term);
+        assert!(at.contains("kimi-for-coding") && at.contains("fast") && !at.contains('↯'), "{at}");
+        let p = app.model_area;
+        let fg = term.backend().buffer()[(p.x, p.y)].fg;
+        assert_ne!(fg, ratatui::style::Color::Reset, "a fallback stays warning-colored");
     }
 
     #[test]
@@ -22845,6 +23045,29 @@ mod tests {
         app.cursor = app.input.len();
         app.refresh_popup();
         assert!(app.popup.is_none(), "exactly one candidate: the menu is closed");
+    }
+
+    /// "/model fast" is the group name. Enter must submit that name, not the model id
+    /// whose letters contain f-a-s-t (flash-lite).
+    #[test]
+    fn enter_on_a_group_name_submits_the_name() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let key = |app: &mut App, serve: &mut Serve, c: KeyCode| app.key(c.into(), serve);
+        app.arg_groups = vec!["fast".into(), "smart".into()];
+        app.arg_models = vec![
+            "ruaara/gemini-3.1-flash-lite".into(),
+            "ruaara/gemini-3.5-flash-lite".into(),
+            "ruaara/qwen4-35b-a3b".into(),
+        ];
+        app.input = "/model fast".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        assert!(app.popup.is_none(), "the exact group name is the only prefix match, so the menu stays closed");
+        key(&mut app, &mut serve, KeyCode::Enter);
+        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
+        assert!(sent.contains("\"fast\""), "the group name, not a flash-lite id: {sent}");
+        assert!(!sent.contains("gemini"), "{sent}");
     }
 
     #[test]

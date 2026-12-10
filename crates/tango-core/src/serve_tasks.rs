@@ -5,6 +5,25 @@ use super::*;
 const SUB_SUFFIX: &str =
     "\n\n（你是子代理：在当前目录独立完成这个小任务，最后一句话总结你做了什么。）";
 
+/// What `tango serve -m` should receive. A string (an id or a group name) is passed through,
+/// so the child walks the group. An array cannot cross the process boundary, so the child
+/// is pinned to the first id.
+fn role_model_arg(cwd: &str, value: &Value) -> Option<String> {
+    if let Some(s) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(s.to_string());
+    }
+    if value.is_array() {
+        let models = crate::config::load_models();
+        let groups = crate::project_config::resolve_config(cwd).0["groups"].clone();
+        if let Ok(chain) = crate::config::model_chain(value, &models, &groups) {
+            return chain
+                .first()
+                .and_then(|m| m["id"].as_str().map(str::to_string));
+        }
+    }
+    None
+}
+
 impl Serve {
     /// Emit on the agent bus and wait for the hook's verdict (bounded: a turn holding the bus on
     /// a permission prompt must not freeze the immediate lane).
@@ -69,7 +88,7 @@ impl Serve {
                     );
                     return true;
                 }
-                let roles = crate::project_config::resolve_config(&cwd).0["roles"].clone();
+                let cfg = crate::project_config::resolve_config(&cwd).0;
                 let r = if name == "bg" {
                     let k = if cmd["long"] == json!(true) {
                         "longContext"
@@ -79,7 +98,7 @@ impl Serve {
                     self.start_task(
                         &prompt,
                         &arg(cmd, "name"),
-                        roles[k].as_str().map(String::from),
+                        role_model_arg(&cwd, &cfg["roles"][k]),
                         None,
                     )
                 } else {
@@ -87,7 +106,7 @@ impl Serve {
                     self.start_task(
                         &format!("{prompt}{SUB_SUFFIX}"),
                         &arg(cmd, "name"),
-                        roles["subagent"].as_str().map(String::from),
+                        role_model_arg(&cwd, &cfg["roles"]["subagent"]),
                         Some(me),
                     )
                 };

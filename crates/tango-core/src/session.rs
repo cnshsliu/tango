@@ -222,6 +222,20 @@ impl SessionStore {
         self.append(json!({ "kind": "model", "ts": self.now(), "modelId": model_id }))
     }
 
+    /// `/flow` for this session. A later entry wins; a rewind drops one that sits after it.
+    pub fn set_flow(&mut self, on: bool) -> std::io::Result<()> {
+        self.append(json!({ "kind": "flow", "ts": self.now(), "on": on }))
+    }
+
+    pub fn flow_on(&self) -> bool {
+        self.visible_entries()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "flow")
+            .and_then(|e| e["on"].as_bool())
+            .unwrap_or(false)
+    }
+
     pub fn rewind_to(&mut self, entry_index: usize) -> std::io::Result<()> {
         self.append(json!({ "kind": "rewind", "ts": self.now(), "to": entry_index }))
     }

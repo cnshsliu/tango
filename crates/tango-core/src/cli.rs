@@ -307,6 +307,8 @@ pub fn open_agent(
         sources,
         project,
         model,
+        chain,
+        group,
         effort,
         model_note,
     } = o;
@@ -317,6 +319,8 @@ pub fn open_agent(
         &config,
         project.as_ref(),
         &model,
+        &chain,
+        group,
         effort,
         args.max_tool_rounds,
         &perm,
@@ -344,6 +348,8 @@ fn make_agent(
     config: &Value,
     project: Option<&Value>,
     model: &Value,
+    chain: &[Value],
+    group: Option<String>,
     effort: Option<String>,
     max_tool_rounds: Option<u32>,
     perm: &Shared<PermState>,
@@ -386,6 +392,10 @@ fn make_agent(
         system_suffix: None,
         compact_at: 0.75,
         total_cost_usd: 0.0,
+        flow: store.lock().unwrap().flow_on(),
+        chain: if chain.is_empty() { vec![model.clone()] } else { chain.to_vec() },
+        group,
+        skipped: Arc::new(Mutex::new(Vec::new())),
     }));
     let inbox: Shared<Inbox> = Default::default();
     let sub = {
@@ -595,6 +605,7 @@ fn out_write(s: &str) {
 /// `tango "<prompt>"`: stream the answer's text, then close the session.
 pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     let mut streamed = false;
+    agent.flow_once = agent.live.lock().unwrap().flow;
     let r = agent.prompt(input, vec![], None, &mut |ev: &Value| {
         if ev["type"] == "text" {
             streamed = true;
@@ -686,6 +697,7 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
             json!({"type": "start", "session": session_id, "model": agent.model()["id"], "cwd": agent.cwd()}),
         );
     }
+    agent.flow_once = agent.live.lock().unwrap().flow;
     match agent.prompt(input, vec![], None, &mut |_| {}) {
         Ok(m) => {
             stop = m["stopReason"].as_str().unwrap_or("stop").to_string();
@@ -750,6 +762,17 @@ fn cli_listeners() -> Vec<Listener> {
         }
     });
     let retry: Listener = Box::new(|name: &str, p: &mut Value| {
+        if name == "model_switch" {
+            eprintln!(
+                "{}",
+                dim(&format!(
+                    "↯ {} failed ({}), switching to {}",
+                    p["from"].as_str().unwrap_or("?"),
+                    p["why"].as_str().unwrap_or(""),
+                    p["to"].as_str().unwrap_or("?")
+                ))
+            );
+        }
         if name == "retry" {
             eprintln!(
                 "{}",

@@ -5,7 +5,7 @@
 use crate::env_file::env_value;
 use crate::fs_retry::rename_retry;
 use crate::paths::tango_dir;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
 pub fn config_path() -> PathBuf {
@@ -313,7 +313,119 @@ fn stamp_gateway_source(models: &mut [Value]) {
     }
 }
 
-/// Exact id, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.
+/// Ids named by a config value, in order. A string containing `/` is one model id. A string
+/// without `/` is a name in `groups`. An array is model ids and nothing else.
+pub fn model_chain(value: &Value, models: &[Value], groups: &Value) -> Result<Vec<Value>, String> {
+    let ids = match value {
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() {
+                return Err("empty model".into());
+            }
+            if s.contains('/') {
+                vec![s.to_string()]
+            } else {
+                let Some(list) = groups.get(s).and_then(Value::as_array) else {
+                    return Err(format!("unknown model group \"{s}\""));
+                };
+                let ids: Vec<String> = list
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if ids.is_empty() {
+                    return Err(format!("model group \"{s}\" is empty"));
+                }
+                ids
+            }
+        }
+        Value::Array(a) => {
+            if a.is_empty() {
+                return Err("empty model list".into());
+            }
+            let mut ids = Vec::new();
+            for v in a {
+                let Some(s) = v.as_str() else {
+                    return Err("a model list holds model ids".into());
+                };
+                if !s.contains('/') {
+                    return Err(format!(
+                        "\"{s}\" is not a model id; name a group on its own, or list ids like provider/name"
+                    ));
+                }
+                ids.push(s.to_string());
+            }
+            ids
+        }
+        _ => return Err("model must be an id, a group name, or a list of ids".into()),
+    };
+    let mut out = Vec::new();
+    let mut missing = Vec::new();
+    for id in &ids {
+        match models.iter().find(|m| m["id"].as_str() == Some(id.as_str())) {
+            Some(m) => out.push(m.clone()),
+            None => missing.push(id.clone()),
+        }
+    }
+    if out.is_empty() {
+        return Err(format!(
+            "no usable model ({})",
+            if missing.is_empty() {
+                "empty".to_string()
+            } else {
+                format!("missing: {}", missing.join(", "))
+            }
+        ));
+    }
+    Ok(out)
+}
+
+/// The group name this session is walking, when `-m` or config `model` names one.
+/// An id, a fuzzy pick, or a bare list of ids is `None`.
+pub fn session_group(cfg: &Value, wanted: Option<&str>) -> Option<String> {
+    let name = wanted
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| cfg["model"].as_str().map(str::to_string))?;
+    if name.contains('/') {
+        return None;
+    }
+    cfg["groups"]
+        .get(&name)
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(|_| name)
+}
+
+/// The ordered specs for this session. `-m provider/name` and a fuzzy pick pin one model.
+/// `-m group`, or config `model` set to a group name or a list, keeps the whole list.
+pub fn session_chain(
+    cfg: &Value,
+    models: &[Value],
+    wanted: Option<&str>,
+    picked: &Value,
+) -> Vec<Value> {
+    if let Some(w) = wanted.map(str::trim).filter(|s| !s.is_empty()) {
+        if !w.contains('/') {
+            if let Ok(c) = model_chain(&json!(w), models, &cfg["groups"]) {
+                return c;
+            }
+        }
+        return vec![picked.clone()];
+    }
+    let m = &cfg["model"];
+    let groupish = m.is_array()
+        || m.as_str()
+            .is_some_and(|s| !s.contains('/') && cfg["groups"].get(s).is_some());
+    if groupish {
+        if let Ok(c) = model_chain(m, models, &cfg["groups"]) {
+            return c;
+        }
+    }
+    vec![picked.clone()]
+}
+
+/// Exact id, then a group name, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.
 pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result<Value, String> {
     let q = wanted
         .map(String::from)
@@ -325,6 +437,13 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
     if let Some(q) = q {
         if let Some(m) = models.iter().find(|m| m["id"].as_str() == Some(q.as_str())) {
             return Ok(m.clone());
+        }
+        if !q.contains('/') {
+            if let Ok(c) = model_chain(&json!(q), models, &cfg["groups"]) {
+                if let Some(m) = c.first() {
+                    return Ok(m.clone());
+                }
+            }
         }
         let words: Vec<String> = q
             .to_lowercase()
@@ -375,6 +494,13 @@ pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result
                 format!(". Did you mean: {}?", near.join(", "))
             }
         ));
+    }
+    if wanted.is_none() && cfg["model"].is_array() {
+        if let Ok(c) = model_chain(&cfg["model"], models, &cfg["groups"]) {
+            if let Some(m) = c.first() {
+                return Ok(m.clone());
+            }
+        }
     }
     if let Some(m) = models.iter().find(|m| has_key(m)) {
         return Ok(m.clone());
@@ -499,6 +625,29 @@ mod tests {
         assert!(pick_model(&models, &json!({}), None)
             .unwrap_err()
             .contains("no model configured"));
+    }
+    #[test]
+    fn a_group_name_is_the_chain_and_an_id_is_one_model() {
+        let models = vec![
+            json!({"id":"m/a","apiKey":"K"}),
+            json!({"id":"m/b","apiKey":"K"}),
+            json!({"id":"m/c","apiKey":"K"}),
+        ];
+        let cfg = json!({"groups":{"fast":["m/b","m/missing","m/c"]},"model":"fast"});
+        assert_eq!(pick_model(&models, &cfg, None).unwrap()["id"], "m/b");
+        let chain = session_chain(&cfg, &models, None, &json!({"id":"m/b"}));
+        assert_eq!(
+            chain.iter().map(|m| m["id"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["m/b", "m/c"]
+        );
+        let pinned = session_chain(&cfg, &models, Some("m/a"), &json!({"id":"m/a"}));
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0]["id"], "m/a");
+        assert_eq!(session_group(&cfg, None).as_deref(), Some("fast"));
+        assert_eq!(session_group(&cfg, Some("m/a")), None);
+        let listed = model_chain(&json!(["m/c", "m/a"]), &models, &json!({})).unwrap();
+        assert_eq!(listed[0]["id"], "m/c");
+        assert!(model_chain(&json!(["fast"]), &models, &cfg["groups"]).is_err());
     }
     #[test]
     fn hub_only_fresh_install_fetches_before_selection() {
