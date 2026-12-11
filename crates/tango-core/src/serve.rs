@@ -1027,22 +1027,16 @@ impl Serve {
             o
         }).collect();
         // group names belong in the same list the TUI completes against: "/model fast"
-        // is the group, and must not lose to a model id that merely contains those letters
+        // is the group, and must not lose to a model id that merely contains those letters.
+        // The suggested names are offered before they exist: choosing one that is not set
+        // up yet explains how, instead of switching (or matching a model by those letters).
         let cfg = crate::project_config::resolve_config(&self.cwd()).0;
-        let mut groups: Vec<&str> = cfg["groups"]
-            .as_object()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()))
-                    .map(|(k, _)| k.as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
-        groups.sort_unstable();
-        self.ok(
-            cmd,
-            json!({"current": self.model()["id"], "gateways": gateways, "models": models, "groups": groups}),
-        );
+        let (groups, groups_missing) =
+            crate::config::offered_groups(&cfg["groups"], &crate::config::load_models());
+        self.ok(cmd, json!({
+            "current": self.model()["id"], "gateways": gateways, "models": models,
+            "groups": groups, "groupsMissing": groups_missing,
+        }));
     }
 
     fn sessions(&self, cmd: &Value) {

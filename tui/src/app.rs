@@ -2516,6 +2516,9 @@ pub struct App {
     /// `groups` names from the same `models` reply, so `/model fast` completes the
     /// group and not a model id whose letters happen to contain f-a-s-t
     arg_groups: Vec<String>,
+    /// the offered groups `config.json` does not define yet (the suggested `fast`, `smart`):
+    /// listed with a note, and choosing one explains how to set it up
+    arg_groups_missing: Vec<String>,
     /// (id, label, current)
     arg_sessions: Vec<(String, String, bool)>,
     /// managed worktrees (name, branch, dirty count) for `/worktree` completion
@@ -2852,6 +2855,7 @@ impl App {
             sel_send: None,
             arg_models: Vec::new(),
             arg_groups: Vec::new(),
+            arg_groups_missing: Vec::new(),
             arg_sessions: Vec::new(),
             arg_worktrees: Vec::new(),
             arg_worktrees_fetched: false,
@@ -5778,9 +5782,18 @@ impl App {
                     .arg_groups
                     .iter()
                     .map(|g| {
+                        let unset = self.arg_groups_missing.iter().any(|m| m == g);
                         (
                             g.clone(),
-                            t("模型组 · 按名单顺序切换", "model group · the list, in order").to_string(),
+                            if unset {
+                                t(
+                                    "模型组 · 尚未配置，选中会告诉你怎么配",
+                                    "model group · not set up; choosing it explains how",
+                                )
+                                .to_string()
+                            } else {
+                                t("模型组 · 按名单顺序切换", "model group · the list, in order").to_string()
+                            },
                             g.clone(),
                         )
                     })
@@ -11155,6 +11168,7 @@ impl App {
                             if ok {
                                 self.arg_models = Self::model_ids(d);
                                 self.arg_groups = Self::string_array(&d["groups"]);
+                                self.arg_groups_missing = Self::string_array(&d["groupsMissing"]);
                                 // the list arrived while "/model …" is still being typed
                                 self.refresh_popup();
                             }
@@ -11217,6 +11231,8 @@ impl App {
                         (Pending::Models, true) => {
                             let cur = d["current"].as_str().unwrap_or("").to_string();
                             self.arg_groups = Self::string_array(&d["groups"]);
+                            self.arg_groups_missing = Self::string_array(&d["groupsMissing"]);
+                            let missing = |name: &str| self.arg_groups_missing.iter().any(|m| m == name);
                             let mut items: Vec<PickItem> = self
                                 .arg_groups
                                 .iter()
@@ -11224,8 +11240,12 @@ impl App {
                                     group: t("模型组", "groups").into(),
                                     id: name.clone(),
                                     label: name.clone(),
-                                    note: t("按顺序切换", "in order").into(),
-                                    warn: false,
+                                    note: if missing(name) {
+                                        t("尚未配置 · 选它会说明怎么配", "not set up · choosing it says how").into()
+                                    } else {
+                                        t("按顺序切换", "in order").into()
+                                    },
+                                    warn: missing(name),
                                     current: self.model_group.as_deref() == Some(name.as_str()),
                                 })
                                 .collect();
@@ -23032,6 +23052,55 @@ mod tests {
             app.input.iter().collect::<String>(),
             "/mo",
             "the partial word stays to be edited"
+        );
+    }
+
+    /// `/model ` offers `fast` and `smart` before `config.json` defines them, says which are
+    /// not set up yet, and still sends the choice: serve answers with how to configure it.
+    #[test]
+    fn an_offered_group_that_is_not_configured_is_listed_with_a_note() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let key = |app: &mut App, serve: &mut Serve, c: KeyCode| app.key(c.into(), serve);
+        app.arg_groups = vec!["fast".into(), "smart".into()];
+        app.arg_groups_missing = vec!["smart".into()];
+        app.arg_models = vec!["ruaara/gemini-3.5-flash-lite".into()];
+        app.input = "/model ".chars().collect();
+        app.cursor = app.input.len();
+        app.refresh_popup();
+        let p = app.popup.as_ref().expect("the menu is open: both groups and the model are listed");
+        assert_eq!(p.items.len(), 3, "{:?}", p.items);
+        let at = p.items.iter().position(|i| i == "smart").expect("smart is offered");
+        let said = |s: &str| p.descs[at].contains(s);
+        assert!(
+            said("尚未配置") || said("not set up"),
+            "the note says it is not set up: {:?}",
+            p.descs
+        );
+        let fast = p.items.iter().position(|i| i == "fast").expect("fast is offered");
+        assert!(!p.descs[fast].contains("尚未配置") && !p.descs[fast].contains("not set up"));
+
+        // choosing it is sent as the group name, never as a model whose id contains "s…"
+        key(&mut app, &mut serve, KeyCode::Down);
+        while app.popup.as_ref().unwrap().items[app.popup.as_ref().unwrap().sel] != "smart" {
+            key(&mut app, &mut serve, KeyCode::Down);
+        }
+        key(&mut app, &mut serve, KeyCode::Enter);
+        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
+        assert!(sent.contains("\"smart\"") && !sent.contains("flash-lite"), "{sent}");
+
+        // what serve says back is a line in the chat, not a toast that is gone in a moment
+        app.frame(
+            json!({"type": "notice", "text": "模型组 \"smart\" 还没有配置。\n\n\"smart\": [\"tknet/b\"]"}),
+            &mut serve,
+        );
+        // `push` splits on blank lines into one chat line per paragraph, each a notice
+        let all: String = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        assert!(all.contains("模型组 \"smart\" 还没有配置。"), "{all}");
+        assert!(all.contains("\"smart\": [\"tknet/b\"]"), "the lines to add are kept: {all}");
+        assert!(
+            app.lines.iter().filter(|l| l.text.contains("还没有配置") || l.text.contains("\"smart\"")).all(|l| l.notice),
+            "{all}"
         );
     }
 

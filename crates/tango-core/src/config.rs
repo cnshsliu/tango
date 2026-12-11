@@ -313,6 +313,82 @@ fn stamp_gateway_source(models: &mut [Value]) {
     }
 }
 
+/// Group names `/model ` always offers, so the idea of a group is visible before any is
+/// configured. They are suggestions, not built-ins: nothing uses them until `groups` defines
+/// them. `fast` is the everyday list (cheap, quick), `smart` the one for hard problems.
+pub const SUGGESTED_GROUPS: &[&str] = &["fast", "smart"];
+
+/// The names `/model ` completes for groups: every group that has members, plus the suggested
+/// ones. The second list is those of them that cannot be used yet (not defined, or empty):
+/// choosing one explains how to set it up instead of switching.
+pub fn offered_groups(groups: &Value, models: &[Value]) -> (Vec<String>, Vec<String>) {
+    let mut names: Vec<String> = groups
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, v)| v.as_array().is_some_and(|a| !a.is_empty()))
+                .map(|(k, _)| k.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    for s in SUGGESTED_GROUPS {
+        if !names.iter().any(|n| n == s) {
+            names.push((*s).to_string());
+        }
+    }
+    names.sort();
+    let missing = names
+        .iter()
+        .filter(|n| model_chain(&json!(n), models, groups).is_err())
+        .cloned()
+        .collect();
+    (names, missing)
+}
+
+/// A suggested group that was named but is not set up: the short line the command fails with.
+pub fn group_missing_short(name: &str, zh: bool) -> String {
+    if zh {
+        format!("模型组 \"{name}\" 还没有配置 — 配置方法见上面的说明")
+    } else {
+        format!("Model group \"{name}\" is not set up — how to configure it is above")
+    }
+}
+
+/// What a person reads after choosing a group that `config.json` does not define: what a group
+/// is for, what the two suggested names mean, and the exact lines to add, with model ids they
+/// already have. `ids` are the models on this machine, best ones first for the examples.
+pub fn group_help(name: &str, ids: &[String], zh: bool) -> String {
+    let example = |i: usize| ids.get(i).cloned().unwrap_or_else(|| "provider/model".to_string());
+    let (a, b) = (example(0), example(1.min(ids.len().saturating_sub(1))));
+    if zh {
+        format!(
+            "模型组 \"{name}\" 还没有配置。\n\n\
+             模型组是 config.json 的 `groups` 里的一张有序名单：平时用第一个，它失败（余额不足、密钥失效、超时、反复重读同一个文件）时自动换下一个，这一轮不中断。`fast`、`smart` 只是两个常用的名字，不是内置的——不写进配置就没有任何作用。\n\n\
+             - `fast`：日常用，便宜、快的模型\n\
+             - `smart`：难题用，能力最强的模型\n\n\
+             在 ~/.tango/config.json 里加上（名字换成你的模型 id）：\n\n\
+             \"groups\": {{\n\
+             \"fast\": [\"{a}\"],\n\
+             \"smart\": [\"{b}\", \"{a}\"],\n\
+             }}\n\n\
+             也可以给单个项目配：项目里的 .tango/config.json 同样认 `groups`。写好后 `/model {name}` 即可切到这一组；`/config` 能看到当前生效的配置。"
+        )
+    } else {
+        format!(
+            "Model group \"{name}\" is not configured.\n\n\
+             A group is an ordered list under `groups` in config.json: the first model is the one used, and when it fails (out of balance, a dead key, a timeout, rereading one file over and over) tango moves to the next without ending the turn. `fast` and `smart` are just two common names, not built in: until `groups` defines them they do nothing.\n\n\
+             - `fast`: the everyday models, cheap and quick\n\
+             - `smart`: the strongest model, for the hard problems\n\n\
+             Add this to ~/.tango/config.json (with your own model ids):\n\n\
+             \"groups\": {{\n\
+             \"fast\": [\"{a}\"],\n\
+             \"smart\": [\"{b}\", \"{a}\"],\n\
+             }}\n\n\
+             A project can define its own in its .tango/config.json, the same `groups` key. Then `/model {name}` selects it; `/config` shows what is in force."
+        )
+    }
+}
+
 /// Ids named by a config value, in order. A string containing `/` is one model id. A string
 /// without `/` is a name in `groups`. An array is model ids and nothing else.
 pub fn model_chain(value: &Value, models: &[Value], groups: &Value) -> Result<Vec<Value>, String> {
@@ -540,6 +616,45 @@ pub fn pick_model_with_catalogs(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_suggested_groups_are_offered_before_they_exist_and_marked_missing() {
+        let models = vec![json!({"id": "tknet/a"}), json!({"id": "tknet/b"})];
+        // nothing configured: both suggested names are offered, both unusable
+        let (names, missing) = offered_groups(&json!({}), &models);
+        assert_eq!(names, ["fast", "smart"]);
+        assert_eq!(missing, ["fast", "smart"]);
+        // `smart` defined: offered and usable; `fast` still missing
+        let cfg = json!({"groups": {"smart": ["tknet/b", "tknet/a"]}});
+        let (names, missing) = offered_groups(&cfg["groups"], &models);
+        assert_eq!(names, ["fast", "smart"]);
+        assert_eq!(missing, ["fast"]);
+        // an empty group is offered (it is a suggested name) but cannot be used; a group of
+        // its own the person made is offered when it has members, and never suggested
+        let cfg = json!({"groups": {"fast": [], "cheap": ["tknet/a"]}});
+        let (names, missing) = offered_groups(&cfg["groups"], &models);
+        assert_eq!(names, ["cheap", "fast", "smart"]);
+        assert_eq!(missing, ["fast", "smart"]);
+    }
+
+    #[test]
+    fn the_group_help_shows_the_lines_to_add_with_this_machine_s_model_ids() {
+        let ids = vec!["tknet/a".to_string(), "tknet/b".to_string()];
+        let zh = group_help("smart", &ids, true);
+        assert!(zh.contains("模型组 \"smart\" 还没有配置"), "{zh}");
+        assert!(!zh.contains("\\x20"), "no escape is left for the person to read: {zh}");
+        assert!(zh.contains("\"smart\": [\"tknet/b\", \"tknet/a\"]"), "{zh}");
+        assert!(zh.contains("\"fast\": [\"tknet/a\"]"), "{zh}");
+        assert!(zh.contains("~/.tango/config.json") && zh.contains("/model smart"), "{zh}");
+        let en = group_help("fast", &[], false);
+        assert!(en.contains("\"fast\": [\"provider/model\"]"), "no model yet: a placeholder: {en}");
+        assert!(en.contains("not built in"), "{en}");
+        assert_eq!(
+            group_missing_short("fast", true),
+            "模型组 \"fast\" 还没有配置 — 配置方法见上面的说明"
+        );
+    }
+
     /// A typo in a key would be sent as the credential: every request would fail with the
     /// provider's "invalid key", and the model would look broken rather than misconfigured.
     #[test]
