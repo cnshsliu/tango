@@ -85,6 +85,70 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
     }
 }
 
+/// Is there a release newer than this window? Asked once a day, off the window's thread:
+/// the answer is the update card's (`version`, `notesUrl`, `downloadUrl`), or null when this
+/// is the latest, the network is down, or `TANGO_NO_UPDATE_CHECK` is set. Never an error the
+/// person has to see.
+#[tauri::command]
+async fn check_update() -> Value {
+    tauri::async_runtime::spawn_blocking(|| {
+        tango_desktop::check_update(
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|u| {
+        serde_json::json!({
+            "version": u.version,
+            "notesUrl": u.notes_url,
+            "downloadUrl": u.download_url,
+        })
+    })
+    .unwrap_or_else(|| serde_json::Value::Null)
+}
+
+/// Open a release page or package download in the system's browser. Only this repository's
+/// URLs (see [`tango_desktop::is_release_url`]).
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !tango_desktop::is_release_url(&url) {
+        return Err(format!("not a release URL: {url}"));
+    }
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(&url);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = std::process::Command::new("cmd");
+        // `start "" <url>`: the empty title is what keeps a quoted URL from being taken for it
+        c.args(["/c", "start", "", &url]).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&url);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+    let mut cmd = {
+        let _ = &url;
+        std::process::Command::new("true")
+    };
+    let _ = &mut cmd;
+    cmd.status()
+        .map_err(|e| format!("cannot open the browser: {e}"))
+        .and_then(|s| if s.success() { Ok(()) } else { Err("the browser did not open".into()) })
+}
+
 #[tauri::command]
 fn send(backend: State<Backend>, line: String) -> Result<(), String> {
     backend.send(&line)
@@ -217,7 +281,7 @@ fn main() {
             app.manage(backend);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin, choose_folder])
+        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin, choose_folder, check_update, open_url])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 // the session ends with the window: serve runs its SessionEnd hooks

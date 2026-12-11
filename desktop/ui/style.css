@@ -280,3 +280,49 @@ dialog .call { background: var(--panel-2); border: 1px solid var(--line); border
   font-size: 13px;
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.3);
 }
+
+/* the update card: a corner note, not a dialog — a running session goes on under it */
+.update {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  width: min(360px, calc(100vw - 36px));
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 16px 18px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4);
+  z-index: 20;
+}
+.update h2 { margin: 0 0 8px; font-size: 15px; }
+.update p { margin: 0 0 8px; font-size: 13px; line-height: 1.55; color: var(--ink); }
+.update a { font-size: 12.5px; color: var(--dim); text-underline-offset: 3px; }
+.update a:hover { color: var(--ink); }
+.update-close {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--dim);
+  font-size: 16px;
+  line-height: 1;
+  padding: 0;
+}
+.update-close:hover { background: var(--panel-2); color: var(--ink); }
+.update-go {
+  display: block;
+  width: 100%;
+  margin-top: 12px;
+  padding: 9px 12px;
+  border: none;
+  border-radius: 9px;
+  background: var(--ok);
+  color: #10200f;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+}
+.update-go:hover { filter: brightness(1.08); }

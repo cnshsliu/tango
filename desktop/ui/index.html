@@ -70,6 +70,14 @@
       </form>
     </dialog>
 
+    <div id="update" class="update hidden" role="status" aria-live="polite">
+      <button id="update-close" class="update-close" title="这次不提醒 / Dismiss">×</button>
+      <h2 id="update-title"></h2>
+      <p id="update-body"></p>
+      <a id="update-notes" href="#">Release notes · 更新说明</a>
+      <button id="update-go" class="update-go"></button>
+    </div>
+
     <div id="toast" class="toast hidden"></div>
     <script type="module" src="app.js"></script>
   </body>

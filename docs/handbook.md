@@ -732,8 +732,6 @@ leaves `Tango.app` and a zip in `desktop/dist/`. An ad-hoc build opens on the ma
 it; on another Mac Gatekeeper asks first (right-click → Open). Notarization needs an Apple ID and
 is left to whoever distributes the build.
 
-## Terminal fonts and fallback
-
 ### Installers for Windows and Linux
 
 Each release carries the desktop installers next to the command-line packages (all named
@@ -760,6 +758,22 @@ Linux.
 
 Tango is a terminal UI: it writes characters and colours, and **the terminal's font draws every
 glyph**. Tango cannot select a font of its own — no escape sequence lets an app override the
+### Checking for updates
+
+A few seconds after it opens, the window asks GitHub (`cnshsliu/tango`, releases) whether a
+newer release than the one it was built from exists — at most once a day, whatever the number
+of windows. When there is one, a card sits in the corner: `Update Available · 有新版本`, the
+version, a `Release notes` link, and `Update`, which has the browser download the package for
+this platform from that release (when it has none, `Get it` opens the release page). The card
+is not a dialog: the session goes on under it, and installing stays your move — nothing is
+replaced while tango runs. `×` puts that version away until the next one.
+
+The check is one anonymous request to the GitHub API from the window; the answer is kept for a
+day in `update-check.json` beside the shell's log. Offline, rate-limited or refused, nothing is
+shown. To never ask, set `TANGO_NO_UPDATE_CHECK=1` in the environment the window starts from.
+
+## Terminal fonts and fallback
+
 terminal's font family. What it can do is choose codepoints that common fonts cover, and degrade
 when they are missing.
 

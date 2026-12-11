@@ -378,6 +378,149 @@ pub fn cwd_is_desktop_launch(
     system.is_some_and(|s| current.starts_with(s))
 }
 
+/// A newer release than the one this window was built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    /// The release's version without the `v`: `0.3.0`.
+    pub version: String,
+    /// The release page: what "Release notes" opens.
+    pub notes_url: String,
+    /// The package for this platform in that release, when it has one: what "Update" opens
+    /// (the browser downloads it). Else the release page.
+    pub download_url: String,
+}
+
+/// Where a build checks for releases: the repository the CI of this checkout publishes to.
+pub const RELEASES_API: &str = "https://api.github.com/repos/cnshsliu/tango/releases/latest";
+
+/// The versions of a release tag (`v0.3.0`, `0.3.0`): numbers only, a prerelease suffix ignored.
+fn version_parts(tag: &str) -> Vec<u64> {
+    tag.trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or("")
+        .split('.')
+        .map(|p| p.parse().unwrap_or(0))
+        .collect()
+}
+
+/// Whether the release `tag` is newer than the running `current` (`0.2.0`). A tag that is not
+/// a version is never newer.
+pub fn is_newer(current: &str, tag: &str) -> bool {
+    let (cur, new) = (version_parts(current), version_parts(tag));
+    if new.is_empty() || !tag.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) {
+        return false;
+    }
+    new > cur
+}
+
+/// The release the GitHub "latest release" endpoint described, when it is newer than
+/// `current`: its version, its page, and the package that fits `platform` and `arch`
+/// (the names `desktop/package.sh` and `desktop/package-macos.sh` make).
+pub fn update_from_release(body: &str, current: &str, platform: &str, arch: &str) -> Option<Update> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let tag = v["tag_name"].as_str()?;
+    if !is_newer(current, tag) {
+        return None;
+    }
+    let notes_url = v["html_url"].as_str()?.to_string();
+    let wanted = package_suffix(platform, arch);
+    let download_url = v["assets"]
+        .as_array()?
+        .iter()
+        .filter_map(|a| a["browser_download_url"].as_str())
+        .find(|u| wanted.iter().any(|w| u.ends_with(w)))
+        .map(str::to_string)
+        .unwrap_or(notes_url.clone());
+    Some(Update {
+        version: tag.trim_start_matches('v').to_string(),
+        notes_url,
+        download_url,
+    })
+}
+
+/// What the package for this platform is called at the end of its file name, longest first
+/// so `macos-arm64.zip` is chosen before a looser match.
+fn package_suffix(platform: &str, arch: &str) -> Vec<&'static str> {
+    match (platform, arch) {
+        ("macos", "aarch64") => vec!["-macos-arm64.zip"],
+        ("macos", _) => vec!["-macos-x64.zip"],
+        ("windows", "aarch64") => vec!["_arm64-setup.exe"],
+        ("windows", _) => vec!["_x64-setup.exe"],
+        ("linux", "aarch64") => vec!["_aarch64.AppImage", "_arm64.deb"],
+        ("linux", _) => vec!["_amd64.AppImage", "_amd64.deb"],
+        _ => vec![],
+    }
+}
+
+/// Ask GitHub for the latest release once a day: the answer is kept beside the shell's log
+/// (`update-check.json`), so a window opened many times a day is one request, well inside
+/// the API's limit for an anonymous caller. `TANGO_NO_UPDATE_CHECK` set to anything but `0`
+/// never asks. Nothing here fails loudly: no network, a blocked host or a bad answer means
+/// no card.
+pub fn check_update(current: &str, platform: &str, arch: &str) -> Option<Update> {
+    if std::env::var_os("TANGO_NO_UPDATE_CHECK").is_some_and(|v| v != "0") {
+        return None;
+    }
+    let cache = log_dir().map(|d| d.join("update-check.json"));
+    let cache = cache?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(kept) = std::fs::read_to_string(&cache) {
+        if let Ok(kept) = serde_json::from_str::<Value>(&kept) {
+            let fresh = kept["at"].as_u64().is_some_and(|at| now.saturating_sub(at) < 24 * 3600);
+            let same_build = kept["current"].as_str() == Some(current);
+            if fresh && same_build {
+                return serde_json::from_value::<UpdateSaved>(kept["update"].clone())
+                    .ok()
+                    .filter(|u| is_newer(current, &u.version))
+                    .map(Into::into);
+            }
+        }
+    }
+    let answer = ureq::get(RELEASES_API)
+        .set("Accept", "application/vnd.github+json")
+        .timeout(std::time::Duration::from_secs(8))
+        .call()
+        .ok()?
+        .into_string()
+        .ok()?;
+    let update = update_from_release(&answer, current, platform, arch);
+    let saved = match &update {
+        Some(u) => UpdateSaved { version: u.version.clone(), notes_url: u.notes_url.clone(), download_url: u.download_url.clone() },
+        None => UpdateSaved { version: String::new(), notes_url: String::new(), download_url: String::new() },
+    };
+    let _ = std::fs::write(
+        &cache,
+        serde_json::to_string(&json!({ "at": now, "current": current, "update": saved })).unwrap_or_default(),
+    );
+    update
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UpdateSaved {
+    version: String,
+    notes_url: String,
+    download_url: String,
+}
+
+impl From<UpdateSaved> for Update {
+    fn from(u: UpdateSaved) -> Self {
+        Update { version: u.version, notes_url: u.notes_url, download_url: u.download_url }
+    }
+}
+
+/// Whether a URL the page asks to open is one of ours: a GitHub page or download of this
+/// repository, over https, made of URL characters only (on Windows the browser is opened
+/// through `cmd start`, where a `&` or a newline would be a command of its own).
+pub fn is_release_url(url: &str) -> bool {
+    (url.starts_with("https://github.com/cnshsliu/tango/")
+        || url.starts_with("https://github-releases.githubusercontent.com/"))
+        && url.chars().all(|c| c.is_ascii_alphanumeric() || "-._~/:%?=#".contains(c))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +605,57 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_tag_is_an_update_and_anything_else_is_not() {
+        assert!(is_newer("0.2.0", "v0.3.0"));
+        assert!(is_newer("0.2.0", "0.2.1"));
+        assert!(is_newer("0.2.0", "v0.10.0"), "ten is more than two");
+        assert!(!is_newer("0.2.0", "v0.2.0"), "the same version");
+        assert!(!is_newer("0.2.0", "v0.1.9"), "older");
+        assert!(!is_newer("0.2.0", "nightly"), "not a version");
+        assert!(!is_newer("0.2.0", ""));
+    }
+
+    const RELEASE: &str = r#"{
+      "tag_name": "v0.3.0",
+      "html_url": "https://github.com/cnshsliu/tango/releases/tag/v0.3.0",
+      "assets": [
+        {"browser_download_url": "https://github.com/cnshsliu/tango/releases/download/v0.3.0/Tango_0.3.0_x64-setup.exe"},
+        {"browser_download_url": "https://github.com/cnshsliu/tango/releases/download/v0.3.0/Tango_0.3.0_amd64.AppImage"},
+        {"browser_download_url": "https://github.com/cnshsliu/tango/releases/download/v0.3.0/Tango-0.3.0-macos-arm64.zip"},
+        {"browser_download_url": "https://github.com/cnshsliu/tango/releases/download/v0.3.0/tango-0.3.0-linux-x64.tar.gz"}
+      ]
+    }"#;
+
+    #[test]
+    fn the_update_names_this_platform_s_package() {
+        let mac = update_from_release(RELEASE, "0.2.0", "macos", "aarch64").unwrap();
+        assert_eq!(mac.version, "0.3.0");
+        assert!(mac.download_url.ends_with("Tango-0.3.0-macos-arm64.zip"), "{}", mac.download_url);
+        assert_eq!(mac.notes_url, "https://github.com/cnshsliu/tango/releases/tag/v0.3.0");
+        let win = update_from_release(RELEASE, "0.2.0", "windows", "x86_64").unwrap();
+        assert!(win.download_url.ends_with("_x64-setup.exe"), "not the tarball: {}", win.download_url);
+        let linux = update_from_release(RELEASE, "0.2.0", "linux", "x86_64").unwrap();
+        assert!(linux.download_url.ends_with(".AppImage"), "{}", linux.download_url);
+        // a platform the release has no package for gets the release page, not the wrong file
+        let arm_win = update_from_release(RELEASE, "0.2.0", "windows", "aarch64").unwrap();
+        assert_eq!(arm_win.download_url, arm_win.notes_url);
+        // the same version, or a newer one already running: nothing to say
+        assert!(update_from_release(RELEASE, "0.3.0", "macos", "aarch64").is_none());
+        assert!(update_from_release(RELEASE, "1.0.0", "macos", "aarch64").is_none());
+        assert!(update_from_release("{\"message\":\"API rate limit exceeded\"}", "0.2.0", "macos", "aarch64").is_none());
+    }
+
+    #[test]
+    fn only_this_repository_s_urls_are_opened() {
+        assert!(is_release_url("https://github.com/cnshsliu/tango/releases/tag/v0.3.0"));
+        assert!(is_release_url("https://github-releases.githubusercontent.com/blob-proxy/vX"));
+        assert!(!is_release_url("http://github.com/cnshsliu/tango/releases/tag/v0.3.0"), "not https");
+        assert!(!is_release_url("https://evil.example/cnshsliu/tango"));
+        assert!(!is_release_url("https://github.com/cnshsliu/tango/releases\n--anything"));
+        assert!(!is_release_url("file:///Applications/Tango.app"));
+    }
+
+    #[test]
     fn the_log_dir_is_set_on_every_platform() {
         let dir = log_dir().expect("a home directory on this machine");
         assert!(dir.is_absolute(), "{}", dir.display());
@@ -472,6 +666,20 @@ mod tests {
             assert!(text.ends_with("Tango\\logs"), "{text}");
         } else {
             assert!(text.ends_with("tango"), "{text}");
+        }
+    }
+
+    /// The real request, for a machine that has the network: `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn the_latest_release_is_read_from_github() {
+        // a version nothing has reached yet, so the answer is the latest release there is
+        let u = check_update("0.0.1", std::env::consts::OS, std::env::consts::ARCH);
+        eprintln!("update: {u:?}");
+        if let Some(u) = u {
+            assert!(is_release_url(&u.notes_url), "{}", u.notes_url);
+            assert!(is_release_url(&u.download_url), "{}", u.download_url);
+            assert!(is_newer("0.0.1", &u.version));
         }
     }
 }

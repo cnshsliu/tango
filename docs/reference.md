@@ -573,6 +573,7 @@ The ones tango reads (beyond the model keys above):
 | `TANGO_PICK_SESSION` | set by a bare `tango -r`: the TUI opens the session picker |
 | `TANGO_LANGUAGE` | this run's interface language, set by `tango --language` |
 | `TANGO_GATEWAYS_JSON` | replace the three built-in gateway sources |
+| `TANGO_NO_UPDATE_CHECK` | any value but `0`: the desktop window never asks GitHub whether a newer release exists |
 | `TANGO_LAUNCH_NOTICE` | a notice the launcher hands the TUI |
 | `TANGO_KITTY_KEYS` | the Kitty keyboard protocol switch the terminal reports |
 | `TANGO_ENV_FROM_FILE` | names the variables tango itself took from `~/.tango/env` (the child runs trust the file, not a copy of it) |

@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeHtml, renderMarkdown } from '../markdown.js';
-import { Session, toolKind, tokens, cost, briefOf, parseBrief, commit } from '../view.js';
+import { Session, toolKind, tokens, cost, briefOf, parseBrief, commit, updateCard } from '../view.js';
 
 // ---- markdown: escaping first, formatting second
 
@@ -124,4 +124,31 @@ test('counts read like a status line', () => {
   assert.equal(cost(0), '$0.00');
   assert.equal(cost(0.0043), '$0.0043');
   assert.equal(cost(1.5), '$1.50');
+});
+
+// ---- the update card
+
+test('the update card names the version and the package, or stays away', () => {
+  const u = {
+    version: '0.3.0',
+    notesUrl: 'https://github.com/cnshsliu/tango/releases/tag/v0.3.0',
+    downloadUrl: 'https://github.com/cnshsliu/tango/releases/download/v0.3.0/Tango_0.3.0_amd64.AppImage',
+  };
+  const card = updateCard(u, null);
+  assert.equal(card.title, 'Update Available · 有新版本');
+  assert.ok(card.body.includes('Tango v0.3.0'), card.body);
+  assert.ok(card.downloads && card.go.includes('下载'));
+  assert.equal(card.notes, u.notesUrl);
+
+  // a release with no package for this platform sends the person to its page
+  const page = updateCard({ ...u, downloadUrl: u.notesUrl }, null);
+  assert.equal(page.downloads, false);
+  assert.equal(page.go, 'Get it · 去下载');
+  assert.ok(!page.body.includes('下载安装包'), page.body);
+
+  // nothing newer, or this version was dismissed
+  assert.equal(updateCard(null, null), null);
+  assert.equal(updateCard({ version: '' }, null), null);
+  assert.equal(updateCard(u, '0.3.0'), null);
+  assert.ok(updateCard(u, '0.2.9'), 'another dismissed version does not hide this one');
 });

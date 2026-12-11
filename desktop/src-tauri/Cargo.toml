@@ -27,3 +27,5 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tango-client = { path = "../../crates/tango-client" }
 # the chat's marker grammar and a tool call's one-line summary — decided in Rust, drawn in the UI
 tango-core = { path = "../../crates/tango-core" }
+# the update check: one GET of the GitHub releases API (the same client the model calls use)
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }

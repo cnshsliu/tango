@@ -202,3 +202,26 @@ export function commit(markersResult) {
     done: !!markersResult?.done,
   };
 }
+
+/**
+ * What the update card says, from the shell's `check_update` answer (`version`, `notesUrl`,
+ * `downloadUrl`): null when there is nothing to say — no newer release, or this version was
+ * dismissed until the next one. The card is a corner note, never a dialog: a running session
+ * is not interrupted.
+ */
+export function updateCard(update, dismissed) {
+  if (!update || !update.version) return null;
+  if (dismissed === update.version) return null;
+  const downloads = update.downloadUrl && update.downloadUrl !== update.notesUrl;
+  return {
+    version: update.version,
+    title: 'Update Available · 有新版本',
+    body: downloads
+      ? `Tango v${update.version} is ready. Your sessions won't be interrupted — the download only brings the package; install it when it suits you. / 新版本已发布。更新不会打断正在进行的会话：这里只下载安装包，方便时再安装。`
+      : `Tango v${update.version} is ready. Your sessions won't be interrupted. / 新版本已发布，更新不会打断正在进行的会话。`,
+    notes: update.notesUrl,
+    notesLabel: 'Release notes · 更新说明',
+    downloads,
+    go: downloads ? 'Update · 下载更新' : 'Get it · 去下载',
+  };
+}

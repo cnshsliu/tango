@@ -4,7 +4,7 @@
 // itself); the view model in view.js says where a frame lands; this file draws it and sends
 // what the user does.
 import { renderMarkdown } from './markdown.js';
-import { Session, toolKind, tokens, cost, commit } from './view.js';
+import { Session, toolKind, tokens, cost, commit, updateCard } from './view.js';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -53,6 +53,12 @@ const el = {
   pickerFilter: $('picker-filter'),
   pickerList: $('picker-list'),
   toast: $('toast'),
+  update: $('update'),
+  updateTitle: $('update-title'),
+  updateBody: $('update-body'),
+  updateNotes: $('update-notes'),
+  updateGo: $('update-go'),
+  updateClose: $('update-close'),
 };
 
 const state = {
@@ -696,6 +702,53 @@ async function addImage(file) {
   }
 }
 
+// ---------------------------------------------------------------- update
+
+// A newer release is a corner note, once a day (the shell keeps the answer), never a dialog:
+// what is running goes on. `×` puts this version away until the next one.
+const SKIP_KEY = 'tango-update-dismissed';
+
+function showUpdate(update) {
+  const card = updateCard(update, localStorage.getItem(SKIP_KEY));
+  if (!card) return;
+  el.updateTitle.textContent = card.title;
+  el.updateBody.textContent = card.body;
+  el.updateNotes.textContent = card.notesLabel;
+  el.updateGo.textContent = card.go;
+  el.update.dataset.version = card.version;
+  el.update.dataset.downloads = card.downloads ? '1' : '';
+  el.updateNotes.dataset.url = card.notes;
+  el.updateGo.dataset.url = update.downloadUrl;
+  el.update.classList.remove('hidden');
+}
+
+function hideUpdate(remember) {
+  if (remember) localStorage.setItem(SKIP_KEY, el.update.dataset.version ?? '');
+  el.update.classList.add('hidden');
+}
+
+el.updateClose.addEventListener('click', () => hideUpdate(true));
+el.updateNotes.addEventListener('click', (e) => {
+  e.preventDefault();
+  invoke('open_url', { url: el.updateNotes.dataset.url }).catch((e) => toast(String(e), 5000));
+});
+el.updateGo.addEventListener('click', () => {
+  const page = !el.update.dataset.downloads;
+  invoke('open_url', { url: el.updateGo.dataset.url })
+    .then(() => toast(page ? '已打开发布页 / release page opened' : '浏览器在下载安装包，下载后打开它即可 / downloading — open the package when it arrives', 6000))
+    .catch((e) => toast(String(e), 5000));
+  hideUpdate(false);
+});
+
+async function checkForUpdate() {
+  try {
+    const update = await invoke('check_update');
+    if (update) showUpdate(update);
+  } catch {
+    /* offline, or the check was turned off: nothing to say */
+  }
+}
+
 el.interrupt.addEventListener('click', () => {
   state.images = [];
   send({ cmd: 'interrupt' });
@@ -730,6 +783,8 @@ async function boot() {
   });
 
   newSession();
+  // once the session is up: a newer release is a corner note, not the first thing seen
+  setTimeout(checkForUpdate, 4000);
 }
 
 boot();
