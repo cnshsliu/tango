@@ -13269,10 +13269,10 @@ impl App {
     /// Input box rows: the work rule, the text rows, the bottom border. No blank padding
     /// rows: the draft sits right under the rule, the border right under the draft.
     fn input_height(&self, width: u16) -> u16 {
-        // the choices panel shows the draft on its own-answer line: the box keeps only its
-        // rule then, so a long answer never grows it under the panel
+        // the choices panel shows the draft on its own-answer line, inside this box: the box
+        // keeps its bottom border only then, so a long answer never grows it
         if self.own_answer_focused() {
-            return 1;
+            return 2;
         }
         let text = self.input_layout(Self::input_text_w(width)).lines.len().min(8) as u16;
         text + 2
@@ -13299,22 +13299,19 @@ impl App {
         (area.height.saturating_sub(1 + input_h)) as usize
     }
 
-    /// The choices panel's width: a fixed column at the left edge (never centered), as
-    /// wide as the terminal allows; rows wrap at its inner width, nothing is cut.
-    fn choice_panel_width(width: u16) -> u16 {
-        dialog_width(width).max(3)
-    }
-
-    /// Height of the choices panel as a layout row: 0 when hidden. The question
-    /// wraps at the dialog's inner width, so long asks stay fully readable.
-    /// `max_h` is what the screen can spare (everything else keeps its rows); a panel
-    /// taller than that is clipped in `draw`, never drawn over the input or status bar.
+    /// Height of the choices panel as a layout row: 0 when hidden. The panel has no frame
+    /// of its own — its rows sit inside the input box, between its side spines, starting
+    /// where the draft's text starts — so the question and the options wrap at the box's
+    /// inner width and long asks stay fully readable. `max_h` is what the screen can spare
+    /// (everything else keeps its rows); a panel taller than that is clipped in `draw`.
     fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16) -> u16 {
         let Some(c) = &self.choices else { return 0 };
         if self.choices_collapsed {
             return 0;
         }
-        let iw = (Self::choice_panel_width(width) as usize).saturating_sub(2); // bordered dialog inner width
+        // at least 2: a wide character never fits a one-column row, and the wrapper would
+        // never advance
+        let iw = (width.saturating_sub(INPUT_X + 2)).max(2) as usize; // the input box's inner width
         // a stand-in ask (nothing was written before ?choice) only repeats the title
         let q_rows = if Self::is_stand_in_ask(&c.question, self.chat_language()) {
             0
@@ -13344,20 +13341,41 @@ impl App {
         // while the panel is open, so the panel is where the typing shows
         let explain = usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
         let content = q_rows + preview + label_rows + notes + explain as u16 + 1;
-        // borders + the hint's rows (it wraps on a narrow dialog); capped so the chat keeps
-        // at least half the screen
-        (content + 2 + crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16)).min(term_h / 2).min(max_h).max(3)
+        // the title and the keys ride on the box's rule, so no frame and no hint rows are
+        // counted; capped so the chat keeps at least half the screen
+        content.min(term_h / 2).min(max_h)
     }
 
-    /// The choices panel's key hint (its rows are counted by `choices_panel_height`).
+    /// The input box's side spines and interior tint over `rows`: full-width rows that sit
+    /// inside the box (the choices panel's, while it is open).
+    fn input_spines(&self, f: &mut Frame, rows: Rect) {
+        if rows.height == 0 || rows.width < 2 {
+            return;
+        }
+        let frame = self.theme.style(Tone::Muted);
+        f.render_widget(
+            Paragraph::new("").style(Style::default().bg(self.theme.input_bg())),
+            Rect { x: 1, width: rows.width.saturating_sub(2), ..rows },
+        );
+        let spine: Vec<Line> = (0..rows.height)
+            .map(|_| Line::from(Span::styled("│", frame)))
+            .collect();
+        f.render_widget(Paragraph::new(spine.clone()), Rect { width: 1, ..rows });
+        f.render_widget(Paragraph::new(spine), Rect { x: rows.width - 1, width: 1, ..rows });
+    }
+
+    /// The choices panel's key hint, on the input box's rule at the right of its title.
+    /// Short on purpose: one row, beside the title, with the keys used most. The own-answer
+    /// line under the options says for itself that a written answer is sent with Enter, and
+    /// a number followed by Enter is in the handbook.
     fn choice_hint(&self) -> String {
         if self.choices.as_ref().is_some_and(|c| c.quick) {
-            return t("↑↓/点击/数字 选择 · enter 发送 · 末行可自己写 · esc 收起", "↑↓/click/number/enter select · a digit or Enter sends · last line: your own · esc hide").to_string();
+            return t("↑↓/点击/数字 选 · enter 发送 · esc 收起", "↑↓/click/number · enter sends · esc hide").to_string();
         }
         if self.choices.as_ref().is_some_and(|c| c.predicted) {
-            return t("↑↓/点击 选择 · enter 发送（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · Enter sends (or number + Enter) · last line: your own · esc hide").to_string();
+            return t("↑↓/点击 选 · enter 发送 · esc 收起", "↑↓/click · enter sends · esc hide").to_string();
         }
-        t("↑↓/点击 选择 · enter 确认（或输编号+enter） · 末行可自己写 · esc 收起", "↑↓/click select · enter confirm (or number + enter) · last line: your own · esc hide").to_string()
+        t("↑↓/点击 选 · enter 确认 · esc 收起", "↑↓/click · enter confirms · esc hide").to_string()
     }
 
     /// True while the choices panel shows its own-answer line: the input box hides its draft
@@ -13935,13 +13953,15 @@ impl App {
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, panel_a, queue_a, note_a, input_a, footer_a, status_a] =
+        // the choices panel is the top of the input box itself: its rows sit inside the
+        // frame, under the rule, so it comes right on the input
+        let [chat_a, jump_a, queue_a, note_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
-                Constraint::Length(panel_h),
                 Constraint::Length(queue_h),
                 Constraint::Length(note_h),
+                Constraint::Length(panel_h),
                 Constraint::Length(input_h),
                 Constraint::Length(footer_h),
                 Constraint::Length(1),
@@ -14785,21 +14805,16 @@ impl App {
             && panel_h > 0
         {
             self.choice_rows.clear();
-            let w = Self::choice_panel_width(panel_a.width);
-            let pop = Rect {
-                x: panel_a.x, // left edge, never centered: one place for every such panel
-                y: panel_a.y,
-                width: w,
+            // No frame of its own: the rows sit inside the input box, right under its rule
+            // (the rule carries the title and the keys — drawn with the input, below),
+            // between the box's own side spines and on its tint. The box grew to hold them.
+            let inner = Rect {
+                x: INPUT_X,
+                y: panel_a.y + 1,
+                width: area.width.saturating_sub(INPUT_X + 2).max(2),
                 height: panel_h,
             };
-            let title = self.choice_title();
-            let hint = self.choice_hint();
-            let inner = dialog_frame(&mut self.hint_buttons, f,
-                pop,
-                &title,
-                &hint,
-                self.theme,
-            );
+            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: panel_h });
             // the question wraps at the dialog width — long asks stay fully readable; a
             // stand-in ask (nothing before ?choice) is the title already: no second copy
             let q_style = self.theme.style(Tone::Selected);
@@ -15026,7 +15041,9 @@ impl App {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
                 x: 0,
-                y: if note_h > 0 {
+                y: if panel_h > 0 {
+                    panel_a.y
+                } else if note_h > 0 {
                     note_a.y
                 } else if queue_h > 0 {
                     queue_a.y
@@ -15098,7 +15115,15 @@ impl App {
         // the rule's right end: a rotating tip on long turns, and while idle the git labels —
         // `─ idle ─────── commit · push ─` — one click each (commit preloads /commit, push runs)
         let dash = self.theme.style(Tone::Muted);
-        let rule_right: Vec<Span<'static>> = if let Some(tp) = tip {
+        // the choices panel is open: this rule is the top of a box that holds the panel's
+        // rows as well, and its left end names the panel where the work ("空闲") otherwise
+        // sits; the panel's keys take the right end
+        let panel_open =
+            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0;
+        let rule_y = if panel_open { panel_a.y } else { input_a.y };
+        let rule_right: Vec<Span<'static>> = if panel_open {
+            Vec::new()
+        } else if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
         } else if !self.busy {
             // idle: the git labels (when there is work in them) and always 下一步
@@ -15125,8 +15150,9 @@ impl App {
         } else {
             Vec::new()
         };
+        let panel_title = self.choice_title();
         let mut rule_row = Self::rule_line(
-            &self.timed_work_text(),
+            &if panel_open { panel_title.clone() } else { self.timed_work_text() },
             rule_right,
             area.width as usize,
             self.theme.style(Tone::Muted),
@@ -15145,9 +15171,9 @@ impl App {
         for sp in rule_row.spans.iter() {
             let w = display_width(sp.content.as_ref()) as u16;
             if sp.content == "动作 ▾" || sp.content == "actions ▾" {
-                self.rule_label_areas.push((RuleLabel::Actions, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+                self.rule_label_areas.push((RuleLabel::Actions, Rect { x: rule_x, y: rule_y, width: w, height: 1 }));
             } else if sp.content == "下一步" || sp.content == "next" {
-                self.rule_label_areas.push((RuleLabel::Next, Rect { x: rule_x, y: input_a.y, width: w, height: 1 }));
+                self.rule_label_areas.push((RuleLabel::Next, Rect { x: rule_x, y: rule_y, width: w, height: 1 }));
             }
             rule_x = rule_x.saturating_add(w);
         }
@@ -15155,11 +15181,29 @@ impl App {
             Paragraph::new(rule_row),
             Rect {
                 x: 0,
-                y: input_a.y,
+                y: rule_y,
                 width: area.width,
                 height: 1,
             },
         );
+        // after the rule itself: drawn any earlier, the rule's dashes would cover it
+        if panel_open {
+            // the keys, over the rule's dashes at its right end; the hint's first row only
+            // (a narrow box shows its leading segments), never over the title or the corner
+            let hint = self.choice_hint();
+            let after_title = display_width(&panel_title) as u16 + 3; // "─ " and a space
+            let room = area.width.saturating_sub(after_title + 2);
+            // + 1: the hint always keeps one column to itself at the right
+            let w = (crate::dialog::hint_one_row_width(&hint) as u16 + 1).min(room);
+            // only the first row (a narrow box shows the hint's leading segments), and it
+            // ends one column before the corner whatever it wrapped at
+            let w = (crate::dialog::hint_first_row_width(&hint, w) + 1) as u16;
+            if w >= 8 {
+                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let found = crate::dialog::draw_hint_row(f, &hint, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
         // the box under the rule: text rows between two accent spines, the tint only inside
         // them, and a real bottom border — the frame cells stay on the terminal's own
         // background, the tint fills the interior alone
@@ -24226,18 +24270,20 @@ mod tests {
             // every row carries the digit that picks it (1-based), before its label
             for (n, label) in ["next", "next todo", "go ahead", "all the way", "retry", "plan first"].iter().enumerate() {
                 let num = format!("{}. ", n + 1);
-                let row = screen.lines().find(|r| r.trim_start().trim_start_matches('│').starts_with(&num) && r.contains(label)).unwrap_or_else(|| panic!("no numbered row for {label}: {screen}"));
+                // the rows sit inside the input box: past its left spine and the gap
+                let row = screen.lines().find(|r| r.trim_start().trim_start_matches('│').trim_start().starts_with(&num) && r.contains(label)).unwrap_or_else(|| panic!("no numbered row for {label}: {screen}"));
             }
             // the longest note is fully present (it used to be cut short)
             assert!(screen.contains("No checkpoint questions; report when it is done"), "full note shown: {screen}");
             assert!(screen.contains("One concrete suggestion"), "next note shown: {screen}");
             // one place, one look: at the left edge, the chat above it, nothing centered
             let pop = app.choice_rows[0].0;
-            assert_eq!(pop.x, 1, "left edge");
+            assert_eq!(pop.x, INPUT_X, "where the input box's text starts");
             assert!(app.modal_rect.is_none(), "a panel, not a modal");
             let _ = serve;
         });
     }
+
     #[test]
     fn quick_reply_next_todo_works_on_the_first_open_note() {
         let mut app = App::new();
@@ -25272,7 +25318,7 @@ mod tests {
             screen.iter().any(|r| r.contains("✎其他：直接写你的回答，enter发送")),
             "invitation missing: {screen:?}"
         );
-        assert_eq!(app.input_area.height, 1, "no draft rows in the box while the panel is open");
+        assert_eq!(app.input_area.height, 2, "no draft rows in the box while the panel is open: its bottom border only");
         // the terminal cursor waits on the line, right after the pen
         let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
         assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2, pen_row));
@@ -25282,11 +25328,15 @@ mod tests {
         let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
         assert!(screen[pen_row as usize].contains("✎改成蓝色"), "the answer shows on the line: {screen:?}");
         assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2 + 8, pen_row));
-        let (top, bottom) = (app.input_area.y as usize, (app.input_area.y + app.input_area.height) as usize);
+        // the box's rows under the panel's own-answer line (the row after its last clickable
+        // one; what is left is the border): no draft
+        let under = (app.choice_rows.last().unwrap().0.y + 2) as usize;
+        let bottom = (app.input_area.y + app.input_area.height) as usize;
+        assert!(under <= bottom, "{under} {bottom}");
         assert!(
-            screen[top..bottom].iter().all(|r| !r.contains("改成蓝色")),
+            screen[under..bottom].iter().all(|r| !r.contains("改成蓝色")),
             "the input box shows no draft under the panel: {:?}",
-            &screen[top..bottom]
+            &screen[under..bottom]
         );
         // esc keeps its meaning for the words first: the draft clears (as anywhere else), the
         // panel stays for the next esc — and once it is aside the box is the typing surface again
@@ -25744,16 +25794,18 @@ mod tests {
         assert_eq!(labels, ["下一步", "下个待办", "去做", "做完为止", "重试", "先讲计划"]);
         assert_eq!(c.sel, 0, "what's next preselected");
         t.draw(|f| app.draw(f)).unwrap();
-        // one place for every such panel: at the left edge, on its layout row under the chat
-        assert_eq!(app.choice_rows[0].0.x, 1, "{:?}", app.choice_rows[0].0);
+        // one place for every such panel: inside the input box, on the rows right under its
+        // rule, starting where the draft's own text starts
+        assert_eq!(app.choice_rows[0].0.x, INPUT_X, "{:?}", app.choice_rows[0].0);
         assert!(app.modal_rect.is_none(), "not a modal");
         // an open ?choice / predictions panel is replaced — never two panels
         app.frame(json!({"type": "predict", "options": ["looks good"]}), &mut serve);
         assert!(app.choices.as_ref().unwrap().quick, "a guess does not replace what the user opened");
         assert_eq!(app.choices.as_ref().unwrap().options.len(), 7, "it joins as a row instead");
         t.draw(|f| app.draw(f)).unwrap();
-        let (_, next_r) = app.rule_label_areas[1];
-        down(&mut app, &mut serve, next_r);
+        // while the panel is open the rule is the panel's: its title and its keys, none of
+        // the idle labels
+        assert!(app.rule_label_areas.is_empty(), "{:?}", app.rule_label_areas);
         // picking 去做 (index 2) sends that preset prompt as its own turn
         app.choices.as_mut().unwrap().sel = 2;
         app.pick_choice(&mut serve, 2);
@@ -25773,9 +25825,15 @@ mod tests {
         );
         // hover moves the pointer and highlight to the row under the mouse; a click picks it
         app.busy = false; // idle again, so the click submits instead of queueing
+        // the label's hit rect is registered by a draw made while no panel is open
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.rule_label_areas.len(), 2, "the idle labels are back: {:?}", app.rule_label_areas);
+        // read again: the box moved since the first read (a draft is in it now)
+        let (_, next_r) = app.rule_label_areas[1];
         down(&mut app, &mut serve, next_r);
         t.draw(|f| app.draw(f)).unwrap();
-        let (_, next_r) = app.rule_label_areas[1];
+        // (no label rect to refresh: with the panel open the rule is the panel's; `next_r`
+        // is where the label is again once the panel has closed)
         assert_eq!(app.choices.as_ref().unwrap().sel, 0);
         let (row, idx) = app.choice_rows.iter().find(|(_, i)| *i == 3).copied().expect("the finish row");
         mouse(&mut app, &mut serve, MouseEventKind::Moved, row.x + 2, row.y);
@@ -25784,8 +25842,11 @@ mod tests {
         assert!(app.choices.is_none(), "the click picked");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], KEEP_GOING_PROMPT, "the hovered row (做完为止) went out");
-        // esc hides the panel; the 下一步 label brings it back
+        // esc hides the panel; the 下一步 label brings it back (the box is a row lower again
+        // now that no panel is open: read the label's place from a fresh frame)
         app.busy = false;
+        t.draw(|f| app.draw(f)).unwrap();
+        let (_, next_r) = app.rule_label_areas[1];
         down(&mut app, &mut serve, next_r);
         app.key(KeyCode::Esc.into(), &mut serve);
         assert!(app.choices_collapsed, "esc hides it");
@@ -26019,10 +26080,14 @@ mod tests {
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         assert!(!app.choice_rows.is_empty());
+        // the panel's rows sit inside the input box: the box's last row is its bottom border,
+        // and nothing is drawn on it
+        let border_row = app.input_area.y + app.input_area.height - 1;
         let bottom = app.choice_rows.iter().map(|(r, _)| r.y + r.height).max().unwrap();
-        assert!(bottom <= app.input_area.y, "rows end at {bottom}, the input rule is {:?}: nothing drawn over it", app.input_area.y);
+        assert!(bottom <= border_row, "rows end at {bottom}, the border is {border_row}: nothing drawn over it");
+        // and none reaches past the panel's own rows (its first row is the box's rule)
         let last = app.choice_rows.last().unwrap().0;
-        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + app.choices_panel_height(80, 14, 8) , "inside the panel row");
+        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + 1 + app.choices_panel_height(80, 14, 8), "inside the panel row");
         // a number + Enter still picks a row that did not fit
         app.busy = false;
         app.key(KeyCode::Char('9').into(), &mut serve);
@@ -26110,7 +26175,7 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let b = t.backend().buffer();
         let pop = app.choice_rows[0].0;
-        assert_eq!(pop.x, 1, "the panel hugs the left edge");
+        assert_eq!(pop.x, INPUT_X, "the row starts where the input box's text does");
         // the label wraps: every word of it is on screen
         let words_on_screen: Vec<String> = (0..b.area.height)
             .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol().to_string()).collect::<String>())
@@ -26608,30 +26673,57 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_choice_dialog_uses_the_terminal_and_wraps_its_hint_when_narrow() {
+    fn the_choices_panel_is_the_top_of_the_input_box_at_any_width() {
         let mut app = App::new();
         app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
-        // wide terminal: the dialog grows to 100 columns, not 72
-        let h_wide = app.choices_panel_height(160, 40, 20);
         use ratatui::{Terminal, backend::TestBackend};
-        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let (x, right) = (app.choice_rows[0].0.x - 1, app.choice_rows[0].0.x - 1 + 100);
-        assert_eq!((x, right), (0, 100), "at the left edge, 100 wide");
-        // narrow: the hint wraps to a second row and the panel is a row taller for it
-        let h_narrow_one_row = app.choices_panel_height(60, 40, 20);
-        let h_narrow_wrapped = app.choices_panel_height(40, 40, 20);
-        assert!(h_narrow_wrapped > h_narrow_one_row, "{h_narrow_wrapped} vs {h_narrow_one_row}");
-        let mut terminal = Terminal::new(TestBackend::new(40, 40)).unwrap();
-        terminal.draw(|f| app.draw(f)).unwrap();
-        let buffer = terminal.backend().buffer();
-        let screen: String = (0..40)
-            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(screen.contains("esc收起"), "the hint's tail is on screen: {screen}");
-        let _ = h_wide;
+        // (rows with whitespace removed, since a wide glyph fills two cells), and the box
+        let look = |app: &mut App, w: u16, h: u16| -> (Vec<String>, Rect, Rect) {
+            let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buffer = term.backend().buffer();
+            let rows: Vec<String> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                })
+                .collect();
+            let first = app.choice_rows[0].0;
+            (rows, app.input_area, first)
+        };
+        for (w, h) in [(160u16, 40u16), (100, 30), (40, 40)] {
+            let (rows, input, first) = look(&mut app, w, h);
+            // one rounded box on screen, and it is the input's: as wide as the terminal
+            let tops: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.starts_with('╭')).map(|(y, _)| y).collect();
+            assert_eq!(tops.len(), 1, "{w}x{h}: one box: {rows:?}");
+            let top = tops[0];
+            assert!(rows[top].ends_with('╮'), "{w}x{h}: {}", rows[top]);
+            // its rule names the panel where the work (空闲 / idle) otherwise sits
+            assert!(rows[top].contains("Tango在等你选择"), "{w}x{h}: {}", rows[top]);
+            // the options are inside the box: under its rule, from the draft's own column,
+            // down to the bottom border, and the chat ends where the box begins
+            assert_eq!(first.x, INPUT_X, "{w}x{h}: {first:?}");
+            // (the question's own row or two sit between the rule and the first option)
+            assert!(first.y as usize > top, "{w}x{h}: {first:?} under the rule at {top}");
+            assert!(first.y < input.y + input.height, "{w}x{h}: {first:?} inside {input:?}");
+            assert_eq!(app.chat_area.y + app.chat_area.height, top as u16, "{w}x{h}: the chat gives up the box's rows");
+            assert!(rows[input.y as usize + input.height as usize - 1].starts_with('╰'), "{w}x{h}: the box closes under it");
+        }
+        // wide: the keys sit at the rule's right end, whole; narrow: the title still leads
+        let (rows, _, _) = look(&mut app, 160, 40);
+        let rule = rows.iter().find(|r| r.contains("Tango在等你选择")).unwrap().clone();
+        assert!(rule.contains("esc收起") && rule.contains("enter确认"), "{rule}");
+        assert!(rule.ends_with('╮'), "one box, closed at its right: {rule}");
+        assert!(rule.contains("──────────↑↓"), "the keys sit after the dashes, at the right: {rule}");
+        let (rows, _, _) = look(&mut app, 40, 40);
+        let rule = rows.iter().find(|r| r.contains("Tango在等你选择")).unwrap().clone();
+        assert!(rule.starts_with('╭') && rule.ends_with('╮'), "{rule}");
+        assert!(!rule.contains("╭╭"), "never a frame inside the frame: {rule}");
     }
 
     #[test]

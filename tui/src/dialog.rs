@@ -236,6 +236,37 @@ pub fn hint_block_rows(hint: &str, inner_width: u16) -> u16 {
     1 + hint_rows(hint, inner_width) as u16
 }
 
+/// Columns a hint takes on one row when nothing forces it to wrap: its text, the space
+/// `draw_hint` leaves before it, and the one it keeps after.
+pub fn hint_one_row_width(hint: &str) -> usize {
+    let w: usize = hint_lines(hint, u16::MAX)
+        .first()
+        .map(|row| row.iter().map(|p| UnicodeWidthStr::width(p.text.as_str())).sum())
+        .unwrap_or(0);
+    w.max(2)
+}
+
+/// Columns the first row of a hint takes when it has at most `max_w` to wrap in.
+pub fn hint_first_row_width(hint: &str, max_w: u16) -> usize {
+    hint_lines(hint, max_w)
+        .first()
+        .map(|row| row.iter().map(|p| UnicodeWidthStr::width(p.text.as_str())).sum())
+        .unwrap_or(0)
+}
+
+/// A hint drawn on a row that is not a dialog's: the input box's rule, where the choices
+/// panel's keys sit at the right. Only as many rows as `area` has are drawn (the rule has
+/// one), the keys stay buttons, and nothing is painted over the cells between them.
+pub fn draw_hint_row(f: &mut Frame, hint: &str, area: Rect, theme: Theme) -> Vec<HintButton> {
+    if area.width < 4 || area.height == 0 {
+        return Vec::new();
+    }
+    let palette = DialogPalette::for_theme(theme);
+    let plain = Style::new().fg(palette.hint);
+    let key_style = Style::new().fg(palette.title_fg).bg(palette.title_bg);
+    draw_hint(f, hint, area, plain, key_style)
+}
+
 /// Draws a dialog box with no hint row — the title, rounded borders, the themed surface —
 /// and returns the whole inner rectangle for content (the Queued panel above the input).
 pub fn render_dialog_plain(f: &mut Frame, area: Rect, title: &str, theme: Theme) -> Rect {
@@ -598,3 +629,4 @@ mod tests {
         assert_ne!(dark.title_bg, light.title_bg);
     }
 }
+
