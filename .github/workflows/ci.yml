@@ -297,12 +297,18 @@ jobs:
             Where-Object { $_.DisplayName -eq 'Tango' } | Select-Object -First 1
           if (-not $entry) { throw 'the NSIS installer wrote no uninstall entry' }
           # where it went: the entry's InstallLocation, else the per-user default
-          $dir = if ($entry.InstallLocation) { $entry.InstallLocation } else { Join-Path $env:LOCALAPPDATA 'Tango' }
+          # the NSIS entry keeps its path in quotes: `"C:\Users\…\Tango"`
+          $dir = if ($entry.InstallLocation) { $entry.InstallLocation.Trim('"') } else { Join-Path $env:LOCALAPPDATA 'Tango' }
           $bin = Join-Path $dir 'tango.exe'
           if (-not (Test-Path $bin)) { $bin = (Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter tango.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
           if (-not $bin) { throw 'no installed sidecar (tango.exe) found' }
           & $bin --version
           if ($LASTEXITCODE -ne 0) { throw 'the installed tango does not run' }
+          # and starts serve on a fresh TANGO_HOME with no config yet, greeting a client
+          $env:TANGO_HOME = Join-Path $env:RUNNER_TEMP 'tango-home'
+          # an empty line in, so serve sees end of input instead of waiting on the console
+          $hello = ('' | & $bin serve 2>$null | Select-Object -First 1)
+          if ("$hello" -notmatch '"type":"hello"') { throw "serve did not greet: $hello" }
           # the MSI: an administrative install unpacks it without changing the machine
           $msi = (Get-ChildItem desktop/dist/Tango_*_x64_en-US.msi)[0].FullName
           $out = Join-Path $env:RUNNER_TEMP 'msi'
@@ -340,8 +346,10 @@ jobs:
           deb=$(ls desktop/dist/Tango_*.deb)
           sudo apt-get install -y -q "./$deb"
           /usr/bin/tango --version
-          # the installed binary works on a fresh TANGO_HOME with no config yet
-          TANGO_HOME="$(mktemp -d)" /usr/bin/tango doctor >/dev/null
+          # the installed binary starts serve on a fresh TANGO_HOME with no config yet and
+          # greets a client (`doctor` exits non-zero on a machine with no model key, which
+          # is not a broken package)
+          TANGO_HOME="$(mktemp -d)" /usr/bin/tango serve < /dev/null 2>/dev/null | head -c 20000 | grep -q '"type":"hello"'
           test -x /usr/bin/tango-desktop
           dpkg -s tango | grep -q 'Status: install ok installed'
           # the rpm is a well-formed package that names the same files
