@@ -2839,6 +2839,8 @@ pub struct App {
     /// the preview's wrap width, captured each draw so key/wheel scrolling
     /// computes the same row count the dialog rendered
     perm_wrap_w: usize,
+    /// where the permission request was drawn last frame (inside the input box)
+    perm_area: Rect,
     /// alt+e armed: the destructive confirm (interrupt + code rollback) waits
     /// for a second press
     editlast_armed: bool,
@@ -3057,6 +3059,7 @@ impl App {
             ascii: false,
             perm_scroll: 0,
             perm_wrap_w: 76,
+            perm_area: Rect::default(),
             editlast_armed: false,
             exit_armed: None,
             prompt_menu: None,
@@ -13493,7 +13496,9 @@ impl App {
     /// where the draft's text starts — so the question and the options wrap at the box's
     /// inner width and long asks stay fully readable. `max_h` is what the screen can spare
     /// (everything else keeps its rows); a panel taller than that is clipped in `draw`.
-    fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16) -> u16 {
+    /// `framed` (a permission request holds the input box at the same time): the panel keeps
+    /// its own border and its hint block below, as it did before it moved into the box.
+    fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16, framed: bool) -> u16 {
         let Some(c) = &self.choices else { return 0 };
         if self.choices_collapsed {
             return 0;
@@ -13530,9 +13535,80 @@ impl App {
         // while the panel is open, so the panel is where the typing shows
         let explain = usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
         let content = q_rows + preview + label_rows + notes + explain as u16 + 1;
+        if framed {
+            let iw = (Self::choice_panel_width(width) as usize).saturating_sub(2);
+            let hint = crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16);
+            return (content + 2 + hint).min(term_h / 2).min(max_h).max(3);
+        }
         // the title and the keys ride on the box's rule, so no frame and no hint rows are
         // counted; capped so the chat keeps at least half the screen
         content.min(term_h / 2).min(max_h)
+    }
+
+    /// Width of the framed choices panel / permission dialog: a fixed column at the left
+    /// edge (never centered), as wide as the terminal allows.
+    fn choice_panel_width(width: u16) -> u16 {
+        dialog_width(width).max(3)
+    }
+
+    /// What a permission request shows inside the input box: its title, the keys on the
+    /// rule, and the body rows (what it wants, why, a window of the command, the other keys).
+    fn perm_view(&self, width: u16, term_h: u16) -> Option<(String, String, Vec<Line<'static>>, Vec<String>, usize)> {
+        let p = self.permission.as_ref()?;
+        let inner_w = width.saturating_sub(INPUT_X + 2).max(20) as usize;
+        let brief: Vec<Line> = if p.brief.is_empty() {
+            Vec::new()
+        } else {
+            wrap_chat_rows(&[p.brief.clone()], inner_w)
+                .into_iter()
+                .map(|r| Line::from(Span::styled(r.text, self.theme.style(Tone::Selected))))
+                .collect()
+        };
+        let reason: Vec<Line> = wrap_chat_rows(&[p.reason.clone()], inner_w)
+            .into_iter()
+            .map(|r| Line::from(Span::styled(r.text, self.theme.style(Tone::Warning))))
+            .collect();
+        let cmd_rows = wrap_chat_rows(&[p.detail.clone()], inner_w);
+        let total = cmd_rows.len();
+        // the preview keeps rows for the conversation: at most a quarter of the screen
+        let max_rows = PERM_PREVIEW_ROWS.min(term_h as usize / 4).max(1);
+        let shown = cmd_rows
+            .iter()
+            .skip(self.perm_scroll.min(total.saturating_sub(1)))
+            .take(max_rows)
+            .map(|r| Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Muted))))
+            .collect::<Vec<_>>();
+        let mut body: Vec<Line> = Vec::new();
+        body.extend(brief);
+        body.extend(reason);
+        body.push(Line::from(""));
+        body.extend(shown);
+        // the keys that do not fit the rule go inside, as clickable rows
+        let mut keys = vec![match Self::always_hint(p) {
+            Some(what) => tr!("a 始终允许（记住 {what}）" | "a always allow (remember {what})"),
+            None => t("a 始终允许", "a always allow").to_string(),
+        }];
+        keys.push(t("g 全局始终允许（所有项目）", "g always allow, every project").to_string());
+        keys.push(t("c 复制命令", "c copy the command").to_string());
+        if total > max_rows {
+            keys.push(tr!(
+                "↑↓/滚轮 滚动（{}/{} 行）" | "↑↓/wheel scroll ({}/{} lines)",
+                self.perm_scroll.min(total.saturating_sub(1)) + 1,
+                total
+            ));
+        }
+        let key_rows = keys.len();
+        let title = format!("⚠ {} · {}", p.name, t("需要确认", "needs your ok"));
+        let rule_keys = t("y 允许 · n 拒绝 · esc 取消", "y allow · n deny · esc cancel").to_string();
+        Some((title, rule_keys, body, keys, inner_w))
+    }
+
+    /// Rows the permission request takes inside the box (0 when there is none).
+    fn perm_panel_height(&self, width: u16, term_h: u16) -> u16 {
+        match self.perm_view(width, term_h) {
+            None => 0,
+            Some((_, _, body, keys, _)) => (body.len() + keys.len()) as u16,
+        }
     }
 
     /// The input box's side spines and interior tint over `rows`: full-width rows that sit
@@ -14145,6 +14221,9 @@ impl App {
         // the standing to-do panel (/todo show) sits above the input box; the choices panel
         // is the top of the input box itself, so it comes last, right on the input
         let todo_h = self.todo_panel_height(area.height);
+        // the permission request is the most urgent thing the box can hold: when it is up it
+        // takes the rule, and the choices panel falls back to its own framed look
+        let perm_h = self.perm_panel_height(area.width, area.height);
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -14154,23 +14233,26 @@ impl App {
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + 3 + 1),
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + 3 + 1),
+            perm_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
+                + perm_h as usize
                 + todo_h as usize
                 + jump_h as usize
                 + queue_h as usize
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, queue_a, note_a, todo_a, panel_a, input_a, footer_a, status_a] =
+        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
                 Constraint::Length(queue_h),
                 Constraint::Length(note_h),
                 Constraint::Length(todo_h),
+                Constraint::Length(perm_h),
                 Constraint::Length(panel_h),
                 Constraint::Length(input_h),
                 Constraint::Length(footer_h),
@@ -14179,6 +14261,38 @@ impl App {
             .areas(area);
         self.queue_area = queue_a;
         self.note_area = note_a;
+        self.perm_area = perm_a;
+        if perm_h > 0 {
+            // inside the box: the rule (drawn with the input below) carries the title and
+            // y/n/esc; the body sits between the box's spines, like the choices rows
+            if let Some((_, _, body, keys, inner_w)) = self.perm_view(area.width, area.height) {
+                self.perm_wrap_w = inner_w;
+                let inner = Rect {
+                    x: INPUT_X,
+                    y: perm_a.y + 1,
+                    width: (inner_w as u16).max(2),
+                    height: perm_h,
+                };
+                self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: perm_h });
+                let keep = body.len();
+                f.render_widget(
+                    Paragraph::new(body),
+                    Rect { x: inner.x, y: inner.y, width: inner.width, height: keep as u16 },
+                );
+                // the other keys (a / g / c, the scroll note) are rows of their own, and a
+                // click on one is the same as pressing it
+                for (i, k) in keys.iter().enumerate() {
+                    let at = Rect {
+                        x: inner.x,
+                        y: inner.y + keep as u16 + i as u16,
+                        width: inner.width,
+                        height: 1,
+                    };
+                    let found = crate::dialog::draw_hint_row(f, k, at, self.theme);
+                    self.hint_buttons.extend(found);
+                }
+            }
+        }
         if note_h > 0 && let Some(note) = &self.input_note {
             let title = tr!(
                 "关于模型组 · Esc 关闭 · PgUp/PgDn 滚动" | "About model groups · Esc closes · PgUp/PgDn scroll"
@@ -15377,9 +15491,16 @@ impl App {
         // rows as well, and its left end names the panel where the work ("空闲") otherwise
         // sits; the panel's keys take the right end
         let panel_open =
-            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0;
-        let rule_y = if panel_open { panel_a.y } else { input_a.y };
-        let rule_right: Vec<Span<'static>> = if panel_open {
+            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0;
+        let perm_open = perm_h > 0;
+        let rule_y = if perm_open {
+            perm_a.y
+        } else if panel_open {
+            panel_a.y
+        } else {
+            input_a.y
+        };
+        let rule_right: Vec<Span<'static>> = if perm_open || panel_open {
             Vec::new()
         } else if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
@@ -15409,8 +15530,15 @@ impl App {
             Vec::new()
         };
         let panel_title = self.choice_title();
+        let perm_keys = t("y 允许 · n 拒绝 · esc 取消", "y allow · n deny · esc cancel").to_string();
         let mut rule_row = Self::rule_line(
-            &if panel_open { panel_title.clone() } else { self.timed_work_text() },
+            &if perm_open {
+                self.perm_view(area.width, area.height).map(|v| v.0).unwrap_or_default()
+            } else if panel_open {
+                panel_title.clone()
+            } else {
+                self.timed_work_text()
+            },
             rule_right,
             area.width as usize,
             self.theme.style(Tone::Muted),
@@ -15445,6 +15573,15 @@ impl App {
             },
         );
         // after the rule itself: drawn any earlier, the rule's dashes would cover it
+        if perm_open {
+            // y / n / esc at the rule's right end, clickable like every other key hint
+            let w = (display_width(&perm_keys) as u16 + 1).min(area.width.saturating_sub(4));
+            if w >= 8 {
+                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let found = crate::dialog::draw_hint_row(f, &perm_keys, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
         if panel_open {
             // the keys, over the rule's dashes at its right end; the hint's first row only
             // (a narrow box shows its leading segments), never over the title or the corner
@@ -15815,80 +15952,6 @@ impl App {
                 )));
             }
             f.render_widget(Paragraph::new(rows), inner);
-        }
-
-        // permission modal
-        if let Some(p) = &self.permission {
-            let w = dialog_width(area.width);
-            let wrap_w = (w as usize).saturating_sub(2);
-            self.perm_wrap_w = wrap_w;
-            // everything wraps to the frame: a long path in the reason reads whole instead
-            // of being cut at the border, and the command preview shows a window that scrolls
-            let brief_rows = if p.brief.is_empty() {
-                Vec::new()
-            } else {
-                wrap_chat_rows(&[p.brief.clone()], wrap_w)
-            };
-            let reason_rows = wrap_chat_rows(&[p.reason.clone()], wrap_w);
-            let cmd_rows = wrap_chat_rows(&[p.detail.clone()], wrap_w);
-            let total = cmd_rows.len();
-            // what "a" remembers, up front: for a multi-command line every command word, so
-            // a risky tail does not ask again next time (and the user sees how broad that is
-            // before pressing it). One option per row: the keys read as a list.
-            let mut hint = t("y 允许\nn 拒绝", "y allow\nn deny").to_string();
-            match Self::always_hint(&p) {
-                Some(what) => hint.push_str(&tr!("\na 始终允许（记住 {what}）" | "\na always allow (remember {what})")),
-                None => hint.push_str(t("\na 始终允许", "\na always allow")),
-            }
-            hint.push_str(t("\ng 全局始终允许", "\ng always allow, all projects"));
-            hint.push_str(t("\nc 复制命令", "\nc copy the command"));
-            // the frame and the wrapped text leave this much for the preview; the scroll note
-            // is a hint row like the others, out of the same budget
-            let avail = area.height as usize;
-            let fixed = 2 + brief_rows.len() + reason_rows.len() + 1;
-            let mut hint_block = crate::dialog::hint_block_rows(&hint, wrap_w as u16) as usize;
-            let mut max_rows = PERM_PREVIEW_ROWS.min(avail.saturating_sub(fixed + hint_block)).max(1);
-            if total > max_rows {
-                hint = tr!(
-                    "↑↓/滚轮 滚动（{}/{} 行）\n{}" | "↑↓/wheel scroll ({}/{} lines)\n{}",
-                    self.perm_scroll + 1,
-                    total,
-                    hint
-                );
-                let grown = crate::dialog::hint_block_rows(&hint, wrap_w as u16) as usize;
-                if grown > hint_block {
-                    hint_block = grown;
-                    max_rows = PERM_PREVIEW_ROWS.min(avail.saturating_sub(fixed + hint_block)).max(1);
-                }
-            }
-            let max_scroll = total.saturating_sub(max_rows);
-            self.perm_scroll = self.perm_scroll.min(max_scroll);
-            let shown = cmd_rows
-                .iter()
-                .skip(self.perm_scroll)
-                .take(max_rows)
-                .map(|r| Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Muted))))
-                .collect::<Vec<_>>();
-            let h = (fixed + shown.len() + hint_block) as u16;
-            let h = h.max(5 + HINT_ROWS).min(area.height);
-            let popup = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
-            };
-            self.modal_rect = Some(popup);
-            let inner = dialog_frame(&mut self.hint_buttons, f, popup, &p.name, &hint, self.theme);
-            let mut body = Vec::new();
-            for r in &brief_rows {
-                body.push(Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Selected))));
-            }
-            for r in &reason_rows {
-                body.push(Line::from(Span::styled(r.text.clone(), self.theme.style(Tone::Warning))));
-            }
-            body.push(Line::from(""));
-            body.extend(shown);
-            f.render_widget(Paragraph::new(body), inner);
         }
 
         // the full-access (auto) acknowledgement dialog
@@ -22707,7 +22770,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn a_done_verdict_at_the_end_of_a_sentence_retires_the_note_too() {
         let dir = std::env::temp_dir().join(format!("tango-done-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -22739,10 +22801,9 @@ mod tests {
         let mut again = App::new();
         again.notes_home = Some(dir.clone());
         again.load_notes();
-        let texts: Vec<String> = again.todos.iter().map(|t| match &t.kind {
-            TodoKind::Note { text, .. } => text.clone(),
-            _ => String::new(),
-        }).collect();
+        let key = app2.notes_key();
+        let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("todos.json")).unwrap()).unwrap();
+        let texts: Vec<String> = saved[key.as_str()].as_array().map(|a| a.iter().filter_map(|n| n["text"].as_str().map(str::to_string)).collect()).unwrap_or_default();
         assert_eq!(texts, vec!["再看一眼 CI".to_string()], "only the unfinished one is saved");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -24411,9 +24472,12 @@ mod tests {
                 brief: String::new(),
             rules: Vec::new(),
             });
+            // the permission request moved inside the input box; the /todo list is one of
+            // the dialogs that still cover the screen and dim it
+            app.todo_dialog = true;
             let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
-            let keep = app.modal_rect.expect("the permission dialog is modal");
+            let keep = app.modal_rect.expect("the /todo dialog is modal");
             let p = DialogPalette::for_theme(theme);
             let b = term.backend().buffer();
             let mut undimmed = 0;
@@ -24599,14 +24663,25 @@ mod tests {
         let screen = rows.join("\n");
         // the reason's tail — the end of a path wider than the frame — is drawn, not cut
         assert!(screen.contains("render.py"), "the reason wraps: {screen}");
-        // and each answer is on a row of its own (the key tokens are the same in any language)
+        // y and n are on the box's rule (the title is there too); a / g / c are rows of
+        // their own below it, in order — the request is part of the input box, not a modal
+        let rule = app.perm_area.y as usize;
+        assert!(rows[rule].contains('╭') && rows[rule].contains("⚠ write"), "the rule: {}", rows[rule]);
         let row_of = |key: char| {
             rows.iter()
-                .position(|r| r.contains(&format!(" {key} ")))
+                .enumerate()
+                .find(|(i, r)| *i > rule && r.contains(&format!(" {key} ")))
+                .map(|(i, _)| i)
                 .unwrap_or_else(|| panic!("{key} not drawn:\n{}", rows.join("|\n")))
         };
-        let (y, n, a, g, c) = (row_of('y'), row_of('n'), row_of('a'), row_of('g'), row_of('c'));
-        assert!(y < n && n < a && a < g && g < c, "one option per row: {y} {n} {a} {g} {c}");
+        let (y, n) = (
+            rows[rule].find(" y ").expect("y on the rule"),
+            rows[rule].find(" n ").expect("n on the rule"),
+        );
+        assert!(y < n, "y before n on the rule: {y} {n}");
+        let (a, g, c) = (row_of('a'), row_of('g'), row_of('c'));
+        assert!(a < g && g < c, "one option per row: {a} {g} {c}");
+        assert!(app.modal_rect.is_none(), "not a modal any more");
     }
 
     #[test]
@@ -26598,7 +26673,7 @@ mod tests {
         assert!(bottom <= border_row, "rows end at {bottom}, the border is {border_row}: nothing drawn over it");
         // and none reaches past the panel's own rows (its first row is the box's rule)
         let last = app.choice_rows.last().unwrap().0;
-        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + 1 + app.choices_panel_height(80, 14, 8), "inside the panel row");
+        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + 1 + app.choices_panel_height(80, 14, 8, false), "inside the panel row");
         // a number + Enter still picks a row that did not fit
         app.busy = false;
         app.key(KeyCode::Char('9').into(), &mut serve);
@@ -27149,7 +27224,7 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], label, "a click on the wrapped tail picks the whole option");
         // the height was right: the panel's bottom row is its border, nothing spilled
-        let _ = app.choices_panel_height(120, 30, 15);
+        let _ = app.choices_panel_height(120, 30, 15, false);
     }
 
     #[test]
