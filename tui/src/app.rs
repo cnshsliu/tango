@@ -1190,9 +1190,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Ask a side question about the current context; it is not written to the session",
     ),
     (
-        "/todo [text]",
-        "记一条待办（/todo 买菜），并打开待办列表 · 不带内容只开关列表",
-        "Add a to-do (/todo buy milk) and open the list · bare only toggles the list",
+        "/todo [text|编号|show|hide]",
+        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo show 让待办和备查常驻输入框上方",
+        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo show keeps the list and /someday notes above the input",
     ),
     (
         "/problems",
@@ -1840,8 +1840,8 @@ const TIPS: &[(&str, &str)] = &[
     ("alt+enter 让进行中的回合立刻接着处理你刚打的这句", "alt+enter stops the model call and continues with what you typed"),
     ("忙碌时回车自动排队 · /queue 管理队列", "Enter while busy queues the prompt · /queue manages the queue"),
     (
-        "/todo <内容> 记待办 · 不带内容打开列表（❓、?suggest、?todos 也收在这里）",
-        "/todo <text> adds a to-do · bare opens the list (❓, ?suggest and ?todos land here too)",
+        "/todo <内容> 记待办 · /todo <编号> 去做那条 · /todo show 常驻（❓、?suggest、?todos 也收在这里）",
+        "/todo <text> adds a to-do · /todo <number> works it · /todo show keeps the list up (❓, ?suggest and ?todos land here too)",
     ),
     (
         "选项面板最后一行可直接写自己的回答，enter 发送 · esc 只收起面板",
@@ -2739,6 +2739,13 @@ pub struct App {
     notes_home: Option<std::path::PathBuf>,
     /// /todo dialog open
     todo_dialog: bool,
+    /// /todo show: the list (and the /someday notes) stay in a panel above the input until
+    /// /todo hide. The dialog (`/todo` bare) is a separate, momentary thing.
+    todo_persist: bool,
+    /// the /someday list, as serve last answered it: (number, when, text)
+    someday_items: Vec<(u64, String, String)>,
+    /// where the standing panel was drawn last frame
+    todo_panel_area: Rect,
     /// clickable button rects of the /todo dialog, rebuilt every draw
     todo_buttons: Vec<(Rect, TodoAction)>,
     /// what language servers last reported per file tango edited, by file name (/problems)
@@ -3004,6 +3011,9 @@ impl App {
             notes_loaded: false,
             notes_home: None,
             todo_dialog: false,
+            todo_persist: false,
+            someday_items: Vec::new(),
+            todo_panel_area: Rect::default(),
             todo_buttons: Vec::new(),
             problems: Vec::new(),
             problems_dialog: false,
@@ -4235,6 +4245,17 @@ impl App {
     }
 
     /// A /todo row button (click or key): expand / run / reply, or drop.
+    /// What "go do this row" means for each kind of entry: a note is worked, a suggestion is
+    /// run, a question is answered, a choice is expanded.
+    fn todo_primary(&self, i: usize) -> TodoAction {
+        match self.todos.get(i).map(|t| &t.kind) {
+            Some(TodoKind::Suggest { .. }) => TodoAction::Run(i),
+            Some(TodoKind::Question { .. }) => TodoAction::Reply(i),
+            Some(TodoKind::Choice { .. }) => TodoAction::Expand(i),
+            _ => TodoAction::Work(i),
+        }
+    }
+
     fn todo_action(&mut self, serve: &mut Serve, action: TodoAction) {
         match action {
             TodoAction::Expand(i) => self.expand_choice(i),
@@ -6737,9 +6758,33 @@ impl App {
                 }
             }
             "/todo" => {
-                // `/todo <text>` adds a note and shows the whole list; bare toggles it
+                // `/todo <text>` adds a note and shows the whole list; bare toggles it;
+                // `/todo <number>` goes and does that one; show/hide keep the panel up
                 let note = rest.trim();
-                if !note.is_empty() {
+                if note.eq_ignore_ascii_case("show") {
+                    self.todo_persist = true;
+                    let id = serve.command("someday", vec![("text", Value::String(String::new()))]);
+                    self.pending.push((id, Pending::Someday));
+                    self.push(
+                        t("待办和备查会一直显示在输入框上方 · /todo hide 关掉", "To-dos and kept notes stay above the input · /todo hide closes it"),
+                        Tone::Success,
+                    );
+                } else if note.eq_ignore_ascii_case("hide") {
+                    self.todo_persist = false;
+                    self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
+                } else if let Ok(idx) = note.parse::<usize>() {
+                    let n = self.todos.len();
+                    if idx == 0 || idx > n {
+                        self.push(
+                            tr!("待办里没有第 {idx} 条（当前 {n} 条）· /todo 查看" | "no to-do number {idx} ({n} on the list) · /todo shows them"),
+                            Tone::Warning,
+                        );
+                    } else {
+                        self.todo_sel = idx - 1;
+                        let act = self.todo_primary(idx - 1);
+                        self.todo_action(serve, act);
+                    }
+                } else if !note.is_empty() {
                     if let Some(i) = self.todos.iter().position(|t| matches!(&t.kind, TodoKind::Note { text, done: false } if text == note)) {
                         self.push(tr!("已在待办里：{note}" | "Already on the to-do list: {note}"), Tone::Muted);
                         self.todo_sel = i;
@@ -12178,6 +12223,17 @@ impl App {
                             }
                             if ok && d["removed"].as_str().is_none() {
                                 let items: Vec<&Value> = d["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                                // kept for the standing panel too
+                                self.someday_items = items
+                                    .iter()
+                                    .map(|it| {
+                                        (
+                                            it["n"].as_u64().unwrap_or(0),
+                                            it["createdAt"].as_str().unwrap_or("").chars().take(10).collect(),
+                                            it["text"].as_str().unwrap_or("").to_string(),
+                                        )
+                                    })
+                                    .collect();
                                 if items.is_empty() {
                                     self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
                                 }
@@ -13419,6 +13475,16 @@ impl App {
 
     /// The input box's side spines and interior tint over `rows`: full-width rows that sit
     /// inside the box (the choices panel's, while it is open).
+    /// Rows the standing to-do panel takes (`/todo show`): the open entries and a couple of
+    /// kept ideas, capped so the conversation keeps most of the screen. 0 when it is off.
+    fn todo_panel_height(&self, term_h: u16) -> u16 {
+        if !self.todo_persist {
+            return 0;
+        }
+        let rows = self.todos.len().min(6) + self.someday_items.len().min(3);
+        ((rows as u16) + 2).min(term_h / 4).max(3)
+    }
+
     fn input_spines(&self, f: &mut Frame, rows: Rect) {
         if rows.height == 0 || rows.width < 2 {
             return;
@@ -14006,6 +14072,9 @@ impl App {
         // the Queued panel sits right above the input, under the choices panel; the chat
         // gives up the rows (grok's queue)
         let queue_h = self.queue_panel_height(area.height);
+        // the standing to-do panel (/todo show) sits above the input box; the choices panel
+        // is the top of the input box itself, so it comes last, right on the input
+        let todo_h = self.todo_panel_height(area.height);
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -14019,19 +14088,19 @@ impl App {
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
+                + todo_h as usize
                 + jump_h as usize
                 + queue_h as usize
                 + note_h as usize
                 + footer_h as usize,
         );
-        // the choices panel is the top of the input box itself: its rows sit inside the
-        // frame, under the rule, so it comes right on the input
-        let [chat_a, jump_a, queue_a, note_a, panel_a, input_a, footer_a, status_a] =
+        let [chat_a, jump_a, queue_a, note_a, todo_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
                 Constraint::Length(queue_h),
                 Constraint::Length(note_h),
+                Constraint::Length(todo_h),
                 Constraint::Length(panel_h),
                 Constraint::Length(input_h),
                 Constraint::Length(footer_h),
@@ -15023,6 +15092,52 @@ impl App {
             }
         }
 
+        // the standing to-do panel: the open notes and the kept ideas, read-only — the
+        // dialog (`/todo`) is where a row is acted on
+        self.todo_panel_area = todo_a;
+        if todo_h > 0 {
+            let title = t("待办 · 备查 · /todo hide 关闭", "To-dos · Kept · /todo hide");
+            let inner = crate::dialog::render_dialog_plain(f, todo_a, &title, self.theme);
+            let mut y = inner.y;
+            for (i, item) in self.todos.iter().enumerate() {
+                if y >= inner.y + inner.height {
+                    break;
+                }
+                let ascii = self.ascii;
+                let (badge, text) = match &item.kind {
+                    TodoKind::Choice { question, .. } => (if ascii { "?" } else { "❓" }, question.clone()),
+                    TodoKind::Suggest { text } => (if ascii { "*" } else { "💡" }, text.clone()),
+                    TodoKind::Question { text } => ("？", text.clone()),
+                    TodoKind::Note { text, done } => (
+                        if ascii { if *done { "x" } else { "o" } } else if *done { "☑" } else { "☐" },
+                        text.clone(),
+                    ),
+                };
+                let head: String = text.chars().take(inner.width.saturating_sub(4) as usize).collect();
+                let style = if i == self.todo_sel { self.theme.style(Tone::Selected) } else { self.theme.style(Tone::Text) };
+                f.render_widget(Paragraph::new(format!("{badge} {}. {head}", i + 1)).style(style), Rect { x: inner.x, y, width: inner.width, height: 1 });
+                y += 1;
+            }
+            for (n, when, text) in self.someday_items.iter().take(3) {
+                if y >= inner.y + inner.height {
+                    break;
+                }
+                let head: String = text.chars().take(inner.width.saturating_sub(14) as usize).collect();
+                let badge = if self.ascii { "◇" } else { "◇" };
+                f.render_widget(
+                    Paragraph::new(format!("{badge} [{when}] {head}")).style(self.theme.style(Tone::Muted)),
+                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                );
+                y += 1;
+            }
+            if y < inner.y + inner.height {
+                f.render_widget(
+                    Paragraph::new(t("（没有待办 · /todo <内容> 记一条）", "(nothing on the list · /todo <text> adds one)")).style(self.theme.style(Tone::Muted)),
+                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                );
+            }
+        }
+
         // the Queued panel: a fixed row right above the input, one line per queued prompt
         // and a Steer button each (grok's queue). Steer hands the prompt to the running turn
         // at its next step instead of waiting for the turn to end; the title collapses it.
@@ -15114,6 +15229,8 @@ impl App {
                 x: 0,
                 y: if panel_h > 0 {
                     panel_a.y
+                } else if todo_h > 0 {
+                    todo_a.y
                 } else if note_h > 0 {
                     note_a.y
                 } else if queue_h > 0 {
@@ -22520,6 +22637,76 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn todo_by_number_goes_and_does_that_one() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo 补一条测试", &mut serve);
+        assert_eq!(app.todos.len(), 2);
+        app.run_slash("/todo 2", &mut serve);
+        let sent: Vec<Value> = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "prompt")
+            .collect();
+        let last = sent.last().unwrap();
+        let text = last["text"].as_str().unwrap();
+        assert!(text.contains("补一条测试"), "the second entry went out: {text}");
+        assert!(!text.contains("修登录 bug"), "and not the first: {text}");
+        assert!(text.contains("?done"), "it is worked as a to-do task: {text}");
+        assert_eq!(last["display"].as_str(), Some("补一条测试"), "the chat shows the note alone");
+        // out of range says so and sends nothing
+        let before = serve.sent.len();
+        app.run_slash("/todo 9", &mut serve);
+        assert_eq!(serve.sent.len(), before, "no prompt for a row that is not there");
+        assert!(app.lines.last().unwrap().text.contains("第 9 条"), "{:?}", app.lines.last().unwrap().text);
+    }
+
+    #[test]
+    fn todo_show_keeps_the_list_and_the_kept_ideas_above_the_input() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo show", &mut serve);
+        assert!(app.todo_persist);
+        app.todo_dialog = false; // `/todo <text>` also opened the dialog: this test is about the panel
+        let ask: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(ask["cmd"], "someday", "the kept ideas come along");
+        app.frame(
+            json!({"type": "result", "id": ask["id"], "ok": true, "data":
+                   {"items": [{"n": 1, "createdAt": "2026-12-11T00:00:00Z", "text": "把 CI 换成 matrix", "cwd": "/w/tango"}]}}),
+            &mut serve,
+        );
+        let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen: Vec<String> = (0..26)
+            .map(|y| {
+                (0..100)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
+            .collect();
+        let joined = screen.join("\n");
+        assert!(joined.contains("待办·备查"), "{screen:?}");
+        assert!(joined.contains("修登录bug"), "the to-do is shown: {screen:?}");
+        assert!(joined.contains("matrix"), "the kept idea too: {screen:?}");
+        // it is a layout row, not a cover: the chat ends where the panel begins
+        assert!(app.todo_panel_area.height >= 3, "{:?}", app.todo_panel_area);
+        assert_eq!(app.chat_area.y + app.chat_area.height, app.todo_panel_area.y);
+        // and it stays out of the way of typing: no modal, the input keeps its rows
+        assert!(app.modal_rect.is_none());
+        app.run_slash("/todo hide", &mut serve);
+        assert!(!app.todo_persist);
+        term.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.todo_panel_area.height, 0, "the rows go back to the chat");
+    }
+
     #[test]
     fn bare_discuss_invites_the_topic_and_fills_the_input() {
         let mut app = App::new();
