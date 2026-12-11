@@ -4324,8 +4324,8 @@ impl App {
                     // the ?done instruction rides to the model only: the chat, the queue and
                     // the history redraw after /restart or /resume show the note as written
                     let prompt = tr!(
-                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾单独一行输出 ?done，未完成不要输出。）" |
-                        "{text}\n\n(To-do task: actually complete it; when it is done, end your reply with a line `?done` — do not emit it if it is not done.)"
+                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾输出 ?done —— 单独一行或放在句子末尾都行；未完成不要输出。）" |
+                        "{text}\n\n(To-do task: actually complete it; when it is done, put `?done` at the end of your reply — on its own line or closing a sentence; do not emit it if it is not done.)"
                     );
                     self.commit_prompt(serve, &prompt, Some(text));
                 }
@@ -5478,11 +5478,17 @@ impl App {
             }
             // side suggestion: strip the marker (wherever it sits in the line), keep the
             // text in context, park it in todo
-            // ?done: the model judged the worked to-do actually finished — remove it now
-            if let Some(pos) = markers::directive_pos(line, "?done", true) {
-                let before = line[..pos].trim_end();
+            // ?done: the model judged the worked to-do actually finished — remove it now.
+            // It only has to CLOSE the line (`已补测试 ?done`, `✓ ?done`, `- **?done**`);
+            // one in the middle of a sentence is the marker being discussed, not a verdict
+            if let Some(pos) = markers::done_marker_at(line) {
+                let before: String = {
+                    let cs: Vec<char> = line[..pos].chars().collect();
+                    let deco = cs.iter().rev().take_while(|c| markers::is_done_decoration(**c)).count();
+                    cs[..cs.len() - deco].iter().collect::<String>().trim_end().to_string()
+                };
                 if !before.is_empty() {
-                    self.push(before.to_string(), Tone::Text);
+                    self.push(before, Tone::Text);
                 }
                 self.complete_working_todo();
                 i += 1;
@@ -22701,6 +22707,47 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_done_verdict_at_the_end_of_a_sentence_retires_the_note_too() {
+        let dir = std::env::temp_dir().join(format!("tango-done-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 补登录的回归测试", &mut serve);
+        app.run_slash("/todo 1", &mut serve);
+        assert_eq!(app.working_todo.as_deref(), Some("补登录的回归测试"), "it is being worked");
+        // the verdict rides at the end of the model's sentence, with decoration around it
+        app.stream = "登录用例已补上，跑过三轮 ?done".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty(), "the note retired itself");
+        let said: Vec<&str> = app.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(said.iter().any(|t| t.contains("待办完成")), "{said:?}");
+        let kept: String = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(kept.contains("登录用例已补上"), "the sentence stays, the marker goes: {kept}");
+        assert!(!kept.contains("?done"), "{kept}");
+        // a marker in the middle of a sentence is not a verdict
+        let mut app2 = App::new();
+        app2.notes_home = Some(dir.clone());
+        app2.run_slash("/todo 再看一眼 CI", &mut serve);
+        app2.run_slash("/todo 1", &mut serve);
+        app2.stream = "这条我先不动，按 ?done 的规矩等真正完成再标记。".into();
+        app2.commit_stream();
+        assert_eq!(app2.todos.len(), 1, "a mention retires nothing: {:?}", app2.todos);
+        // and the file agrees with the list
+        let mut again = App::new();
+        again.notes_home = Some(dir.clone());
+        again.load_notes();
+        let texts: Vec<String> = again.todos.iter().map(|t| match &t.kind {
+            TodoKind::Note { text, .. } => text.clone(),
+            _ => String::new(),
+        }).collect();
+        assert_eq!(texts, vec!["再看一眼 CI".to_string()], "only the unfinished one is saved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+
     #[test]
     fn a_slash_in_the_todo_dialog_reaches_the_input_instead_of_acting_on_a_row() {
         let mut app = App::new();

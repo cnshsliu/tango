@@ -6,6 +6,37 @@
 //! noise or a repeat, which lines belong to a `?todos` block. Whether a panel opens, what a line
 //! looks like, and where a click goes stay with the face.
 
+/// The junk a `?done` may wear at its edges: punctuation, emphasis, a bullet, a tick.
+pub fn is_done_decoration(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c,
+            '`' | '*' | '_' | '~' | '(' | ')' | '（' | '）' | '[' | ']' | '<' | '>' | '|'
+                | '-' | '—' | '–' | '•' | '·' | '#' | '+' | '=' | '✓' | '✔' | '✅'
+                | '：' | ':' | '。' | '、' | ',' | '，' | ';' | '；' | '!' | '！' | '?' | '？' | '.'
+                | '"' | '“' | '”' | '\'' | '’')
+}
+
+/// Where a `?done` verdict sits in a line — looser than "alone on its line", stricter than
+/// "anywhere". The marker must CLOSE the line (nothing after it but decoration), so the
+/// common shapes all count: `?done`, `✓ ?done`, `- **?done**`, `已加回归测试 ?done`.
+/// A marker in the middle of a sentence is the model talking *about* the marker
+/// (`按 ?done 标记处理`, `我不需要输出 ?done 才对`) and retires nothing. Inside inline backticks
+/// it is code. The fenced-code case is the caller's: it already skips ``` blocks.
+pub fn done_marker_at(line: &str) -> Option<usize> {
+    let marker = "?done";
+    let mut last = None;
+    let mut from = 0usize;
+    while let Some(at) = line[from..].find(marker) {
+        let at = from + at;
+        let in_code = line[..at].chars().filter(|&c| c == '`').count() % 2 == 1;
+        if !in_code && line[at + marker.len()..].chars().all(is_done_decoration) {
+            last = Some(at);
+        }
+        from = at + marker.len();
+    }
+    last
+}
+
 /// Where a protocol marker is a *directive* rather than prose mentioning it.
 /// Two rules kill the mis-parsed fragments: a marker inside inline backticks is code, not a
 /// directive; and the block markers (?choice / ?todos / ?done) stand alone on their line —
@@ -153,6 +184,33 @@ pub fn todos_items<'a>(lines: &'a [&'a str], i: usize) -> (Vec<&'a str>, usize) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_done_verdict_closes_its_line_and_wears_any_decoration() {
+        for line in [
+            "?done",
+            "  ?done  ",
+            "✓ ?done",
+            "- ?done",
+            "1. ?done",
+            "**?done**",
+            "已修复并补了测试 ?done",
+            "登录页改完了 ?done。",
+            "?done?done",
+        ] {
+            assert!(done_marker_at(line).is_some(), "{line}");
+        }
+        for line in [
+            "按 ?done 标记处理",
+            "我不需要输出 ?done 才对",
+            "?done 表示任务完成",
+            "the marker is `?done` in your prompt",
+            "",
+            "?dont",
+        ] {
+            assert!(done_marker_at(line).is_none(), "{line}");
+        }
+    }
+
     use super::*;
     use Step::{Await, Close, Note, Option, Preview, Skip};
 
