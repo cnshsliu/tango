@@ -4345,7 +4345,9 @@ impl App {
 
     /// /todo dialog keys: ↑↓/j k pick a row, 1-9 jump to one, enter acts on it (the
     /// row's first button: ✓ 完成 / 展开 / 执行 / 答复), d/delete drops it, esc/q close.
-    fn todo_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) {
+    /// Keys for the /todo dialog. `false` means the key was not the dialog's (a command
+    /// started): the caller lets it through to the input box.
+    fn todo_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) -> bool {
         let n = self.todos.len();
         let sel = self.todo_sel.min(n.saturating_sub(1));
         match k.code {
@@ -4362,13 +4364,8 @@ impl App {
                 }
             }
             KeyCode::Enter if n > 0 => {
-                let act = match self.todos[sel].kind {
-                    TodoKind::Choice { .. } => TodoAction::Expand(sel),
-                    TodoKind::Suggest { .. } => TodoAction::Run(sel),
-                    TodoKind::Question { .. } => TodoAction::Reply(sel),
-                    // a note: go do it (send its text), not tick it done
-                    TodoKind::Note { .. } => TodoAction::Work(sel),
-                };
+                // a note: go do it (send its text), not tick it done; the rest act on their row
+                let act = self.todo_primary(sel);
                 self.todo_action(serve, act);
             }
             // x completes a note (the [完成] button) and removes it; enter works on it instead
@@ -4378,8 +4375,17 @@ impl App {
             KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if n > 0 => {
                 self.todo_action(serve, TodoAction::Drop(sel))
             }
+            // typing a command wins over the dialog: `/` closes it and the key reaches the
+            // input box. Before this the dialog ate everything — `/todo hide` typed with it
+            // open ran its own keys instead, and its `d` deleted the selected row.
+            KeyCode::Char('/') => {
+                self.todo_dialog = false;
+                self.todo_buttons.clear();
+                return false;
+            }
             _ => {}
         }
+        true
     }
 
     /// /mcp and /mcp add: configured servers (with their address and last error), then the catalog.
@@ -9707,9 +9713,8 @@ impl App {
             self.queue_key(serve, k);
             return;
         }
-        if self.todo_dialog && !ctrl {
-            // modal like /queue: its keys never reach the input box
-            self.todo_key(serve, k);
+        if self.todo_dialog && !ctrl && self.todo_key(serve, k) {
+            // modal like /queue: its keys never reach the input box (`/` is the exception)
             return;
         }
         if self.problems_dialog && !ctrl {
@@ -22696,6 +22701,25 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn a_slash_in_the_todo_dialog_reaches_the_input_instead_of_acting_on_a_row() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo 补测试", &mut serve);
+        assert!(app.todo_dialog, "the list is open");
+        assert_eq!(app.todos.len(), 2);
+        // the dialog used to eat this: `d` deleted the selected row, nothing was typed
+        for c in "/todo hide".chars() {
+            app.key(KeyCode::Char(c).into(), &mut serve);
+        }
+        assert!(!app.todo_dialog, "`/` stepped the dialog aside");
+        assert_eq!(app.input.iter().collect::<String>(), "/todo hide");
+        assert_eq!(app.todos.len(), 2, "no row was deleted on the way");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(!app.todo_persist, "and the command ran");
+    }
+
     #[test]
     fn the_standing_panel_is_on_by_default_and_hide_is_remembered() {
         let dir = std::env::temp_dir().join(format!("tango-panel-{}", std::process::id()));
