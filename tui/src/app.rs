@@ -2448,17 +2448,27 @@ fn wrap_segment(
                 }
                 end += 1;
             }
+            // The run after the last space, and whether it is a long stretch of CJK: such a
+            // run has no spaces to break at, but breaks between any two of its characters.
+            let next_word = last_space.map(|s| {
+                let word = &chars[s + 1..];
+                let until = word.iter().position(|&c| c == ' ').unwrap_or(word.len());
+                let (cols, wide) = word[..until].iter().fold((0usize, false), |(cols, wide), c| {
+                    (cols + display_width(&c.to_string()), wide || display_width(&c.to_string()) == 2)
+                });
+                (cols, wide)
+            });
+            let long_cjk = next_word.is_some_and(|(word_w, wide)| word_w > w / 2 && wide);
             let (row_end, next) = if end >= chars.len() {
                 (end, end)
-            } else if let Some(sp) = last_space.filter(|&s| {
-                // a word that can't fit a whole row anyway (CJK run, URL) is hard-split
-                // right here instead — otherwise a lone "❯ " is left on its own row
-                let word_w: usize = chars[s + 1..]
-                    .iter()
-                    .take_while(|&&c| c != ' ')
-                    .map(|c| display_width(&c.to_string()))
-                    .sum();
-                s > idx && word_w <= w
+            } else if long_cjk {
+                // fill this row: the Chinese sentence is not pushed whole to the next one
+                let cut = cjk_cut(&chars[..end], idx, end);
+                (cut, cut)
+            } else if let Some(sp) = last_space.filter(|s| {
+                // a word that can't fit a whole row anyway (URL) is hard-split right here
+                // instead — otherwise a lone "❯ " is left on its own row
+                *s > idx && next_word.is_some_and(|(ww, _)| ww <= w)
             }) {
                 // break after the last space inside the window (word wrap)
                 (sp + 1, sp + 1)
@@ -2489,6 +2499,18 @@ fn wrap_segment(
             }
         }
     }
+}
+
+/// Where a row of CJK text that overflows at `end` is cut: at the edge, unless that would
+/// slice through a Latin word or an id sitting inside the Chinese (`config.json`) — then
+/// just before it. A wide character at the edge is already a clean break.
+fn cjk_cut(chars: &[char], idx: usize, end: usize) -> usize {
+    let wide = |c: char| display_width(&c.to_string()) == 2;
+    let mut cut = end;
+    while cut > idx + 1 && !wide(chars[cut - 1]) && chars[cut - 1] != ' ' {
+        cut -= 1;
+    }
+    if cut <= idx + 1 { end } else { cut }
 }
 
 fn parse_utc_offset(s: &str) -> Option<i64> {
@@ -16907,6 +16929,37 @@ mod tests {
         let rows = wrap_chat_rows(&["❯ hello wonderful world".to_string()], 12);
         let got: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(got, vec!["❯ hello ", "wonderful ", "world"]);
+    }
+
+    #[test]
+    fn a_chinese_sentence_fills_its_row_instead_of_moving_whole_to_the_next() {
+        // the group help's own paragraph: after "`fast`、`smart` " comes a long stretch of
+        // Chinese. Taken for one word it moved whole to the next row and left a third of
+        // the line blank.
+        let text = "模型组是 config.json 的 `groups` 里的一张有序名单：平时用第一个，它失败（余额不足、密钥失效、超时、反复重读同一个文件）时自动换下一个，这一轮不中断。`fast`、`smart` 只是两个常用的名字，不是内置的——不写进配置就没有任何作用。";
+        let w = 96;
+        let rows = wrap_chat_rows(&[text.to_string()], w);
+        assert!(rows.iter().all(|r| display_width(&r.text) <= w), "{:?}", rows);
+        // every row but the last is nearly full
+        for r in &rows[..rows.len() - 1] {
+            let cols = display_width(&r.text);
+            assert!(cols >= w - 8, "{cols} cols: {:?}", r.text);
+        }
+        // nothing lost, and the id inside the Chinese is in one piece
+        let joined: String = rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(joined, text);
+        assert!(rows.iter().any(|r| r.text.contains("config.json")), "{:?}", rows);
+
+        // a short Chinese word after a space is still a word: it is never cut in two
+        let text = "一二三四五六七八九十 使用 config.json 就好，别的都不用改。";
+        for w in 12..=48 {
+            let rows = wrap_chat_rows(&[text.to_string()], w);
+            assert!(rows.iter().all(|r| display_width(&r.text) <= w), "w={w}: {:?}", rows);
+            let joined: String = rows.iter().map(|r| r.text.as_str()).collect();
+            assert_eq!(joined, text, "w={w}");
+            // the only way "使用" is cut is a row that ends on 使
+            assert!(rows.iter().all(|r| !r.text.ends_with('使')), "w={w}: 使用 was split: {:?}", rows);
+        }
     }
 
     #[test]
