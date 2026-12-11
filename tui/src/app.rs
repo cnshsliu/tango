@@ -13491,13 +13491,104 @@ impl App {
         (area.height.saturating_sub(1 + input_h)) as usize
     }
 
-    /// Height of the choices panel as a layout row: 0 when hidden. The panel has no frame
+    /// The open picker's title: on the input box's rule when the picker is inline.
+    /// What the open picker needs on screen: `(window rows, query rows, pagination row,
+    /// hint rows, total rows)`. The layout reserves the total; the draw uses the same
+    /// window, so the picker never asks for more rows than it fills.
+    fn picker_metrics(&self, width: u16, term_h: u16) -> Option<(usize, usize, usize, usize, u16)> {
+        let p = self.picker.as_ref()?;
+        let filtered = p.filtered_items();
+        let two_line = Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree;
+        let per = if two_line { 2usize } else { 1 };
+        let headers = filtered
+            .iter()
+            .filter(|it| !it.group.is_empty())
+            .count()
+            .min(filtered.len());
+        let line_count = filtered.len() * per + headers;
+        let pagination = usize::from(line_count > 14);
+        let query_rows = usize::from(p.filterable());
+        let window = if two_line { 14 / per } else { 14 };
+        let iw = width.saturating_sub(INPUT_X + 2).max(20);
+        let hint_rows = crate::dialog::hint_block_rows(&self.picker_hint(), iw).min(2) as usize;
+        let rows = window.min(line_count);
+        let total = (rows + pagination + query_rows + hint_rows) as u16;
+        Some((window, query_rows, pagination, hint_rows, total.min(term_h / 2).max(3)))
+    }
+
+    /// The picker's key hint, as rows inside the box (the rule only carries the short form).
+    fn picker_hint(&self) -> &'static str {
+        let p = match self.picker.as_ref() { Some(p) => p, None => return "" };
+        if p.kind == PickerKind::Cwd {
+                t("输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消", "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel")
+            } else if p.kind == PickerKind::Model {
+                t("输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消", "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel")
+            } else if p.kind == PickerKind::Worktree {
+                t("enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭", "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close")
+            } else if p.filterable() {
+                t("输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消", "Type to filter · ↑↓/wheel select · enter confirm · esc cancel")
+            } else {
+                match p.kind {
+                    PickerKind::NvimBackend => t("↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器", "↑↓/wheel select · enter confirm · esc use the built-in viewer"),
+                    PickerKind::EditResolution => t("↑↓ 选择 · enter 提交 · esc 取消", "↑↓ select · enter submit · esc cancel"),
+                    PickerKind::Trust => t("↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）", "↑↓ select · enter confirm · esc later (off for now; /trust asks again)"),
+                    PickerKind::SnapshotPrune => t("↑↓ 选择 · enter 确认 · esc 稍后（/snapshot 再处理）", "↑↓ select · enter confirm · esc later (/snapshot)"),
+                    _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
+                }
+        }
+    }
+
+    /// The keys shown on the input box rule while the picker is inline: the short form.
+    fn picker_rule_keys(&self) -> String {
+        let p = match self.picker.as_ref() { Some(p) => p, None => return String::new() };
+        if p.filterable() {
+            t(
+                "输入 过滤 · ↑↓ 选 · enter 确认 · esc 取消",
+                "type to filter · ↑↓ pick · enter ok · esc cancel",
+            )
+            .to_string()
+        } else {
+            t("↑↓ 选 · enter 确认 · esc 取消", "↑↓ pick · enter ok · esc cancel").to_string()
+        }
+    }
+
+    fn picker_title(&self) -> &'static str {
+        let p = match self.picker.as_ref() { Some(p) => p, None => return "" };
+        match p.kind {
+                PickerKind::Model => t("选择模型", "Pick a model"),
+                PickerKind::Mode => t("执行授权 · 选中即切换", "Execution access · picking one switches to it"),
+                PickerKind::Session => t("选择会话", "Pick a session"),
+                PickerKind::HandoffTarget => t("分享给哪个会话 · 当前会话的摘要会并入它", "Share to which session · this session's brief is merged into it"),
+                PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
+                PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
+                PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
+                PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
+                PickerKind::Hygiene => t("上下文卫生 · 闲置技能/MCP · 选中关闭或重开", "Context hygiene · idle skills/MCP · pick to close or reopen"),
+                PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
+                PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
+                PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
+                PickerKind::Permissions => t("允许规则 · /permissions rm <rule> 移除", "Allow rules · /permissions rm <rule> removes one"),
+                PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
+                PickerKind::Worktree => t("worktree · 回车进入", "Worktrees · Enter moves the session into one"),
+                PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
+                PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
+                PickerKind::Command => t("命令面板", "Command palette"),
+                PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
+                PickerKind::Theme => t("选择主题", "Pick a theme"),
+                PickerKind::Language => t("选择界面语言", "Pick the interface language"),
+                PickerKind::NvimBackend => t("检测到 Neovim，如何查看？", "Neovim found — view with it?"),
+                PickerKind::EditResolution => t("内容已修改，如何处理？", "The content was modified — what now?"),
+                PickerKind::Cwd => t("选择工作目录", "Pick a working directory"),
+                }
+    }
+
     /// of its own — its rows sit inside the input box, between its side spines, starting
     /// where the draft's text starts — so the question and the options wrap at the box's
     /// inner width and long asks stay fully readable. `max_h` is what the screen can spare
     /// (everything else keeps its rows); a panel taller than that is clipped in `draw`.
     /// `framed` (a permission request holds the input box at the same time): the panel keeps
     /// its own border and its hint block below, as it did before it moved into the box.
+    /// Height of the choices panel as a layout row: 0 when hidden. The panel has no frame
     fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16, framed: bool) -> u16 {
         let Some(c) = &self.choices else { return 0 };
         if self.choices_collapsed {
@@ -14222,8 +14313,9 @@ impl App {
         // is the top of the input box itself, so it comes last, right on the input
         let todo_h = self.todo_panel_height(area.height);
         // the permission request is the most urgent thing the box can hold: when it is up it
-        // takes the rule, and the choices panel falls back to its own framed look
+        // takes the rule, and the picker / choices panels fall back to their own framed look
         let perm_h = self.perm_panel_height(area.width, area.height);
+        let pick_h = if perm_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -14233,11 +14325,12 @@ impl App {
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + 3 + 1),
-            perm_h > 0,
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + pick_h + 3 + 1),
+            perm_h > 0 || pick_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
+                + pick_h as usize
                 + perm_h as usize
                 + todo_h as usize
                 + jump_h as usize
@@ -14245,7 +14338,7 @@ impl App {
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, panel_a, input_a, footer_a, status_a] =
+        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, pick_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
@@ -14253,6 +14346,7 @@ impl App {
                 Constraint::Length(note_h),
                 Constraint::Length(todo_h),
                 Constraint::Length(perm_h),
+                Constraint::Length(pick_h),
                 Constraint::Length(panel_h),
                 Constraint::Length(input_h),
                 Constraint::Length(footer_h),
@@ -15491,16 +15585,19 @@ impl App {
         // rows as well, and its left end names the panel where the work ("空闲") otherwise
         // sits; the panel's keys take the right end
         let panel_open =
-            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0;
+            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0;
         let perm_open = perm_h > 0;
+        let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
+        } else if pick_open {
+            pick_a.y
         } else if panel_open {
             panel_a.y
         } else {
             input_a.y
         };
-        let rule_right: Vec<Span<'static>> = if perm_open || panel_open {
+        let rule_right: Vec<Span<'static>> = if perm_open || pick_open || panel_open {
             Vec::new()
         } else if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
@@ -15534,6 +15631,8 @@ impl App {
         let mut rule_row = Self::rule_line(
             &if perm_open {
                 self.perm_view(area.width, area.height).map(|v| v.0).unwrap_or_default()
+            } else if pick_open {
+                self.picker_title().to_string()
             } else if panel_open {
                 panel_title.clone()
             } else {
@@ -15579,6 +15678,16 @@ impl App {
             if w >= 8 {
                 let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
                 let found = crate::dialog::draw_hint_row(f, &perm_keys, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
+        if pick_open {
+            let keys = self.picker_rule_keys();
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            let w = (crate::dialog::hint_first_row_width(&keys, w) + 1) as u16;
+            if w >= 8 {
+                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
         }
@@ -15721,7 +15830,10 @@ impl App {
                 .sum::<usize>();
             let pagination = usize::from(line_count > 14);
             let query_rows = usize::from(p.filterable());
-            let mut shown = if two_line { 14 / per } else { 14 };
+            let (win_rows, _, _, hint_rows, _) = self
+                .picker_metrics(area.width, area.height)
+                .unwrap_or((14, query_rows, pagination, 0, 14));
+            let mut shown = win_rows;
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = dialog_width(area.width);
             let pop = if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
@@ -15752,51 +15864,24 @@ impl App {
                     height: h,
                 }
             };
-            let title = match p.kind {
-                PickerKind::Model => t("选择模型", "Pick a model"),
-                PickerKind::Mode => t("执行授权 · 选中即切换", "Execution access · picking one switches to it"),
-                PickerKind::Session => t("选择会话", "Pick a session"),
-                PickerKind::HandoffTarget => t("分享给哪个会话 · 当前会话的摘要会并入它", "Share to which session · this session's brief is merged into it"),
-                PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
-                PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
-                PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
-                PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
-                PickerKind::Hygiene => t("上下文卫生 · 闲置技能/MCP · 选中关闭或重开", "Context hygiene · idle skills/MCP · pick to close or reopen"),
-                PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
-                PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
-                PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
-                PickerKind::Permissions => t("允许规则 · /permissions rm <rule> 移除", "Allow rules · /permissions rm <rule> removes one"),
-                PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
-                PickerKind::Worktree => t("worktree · 回车进入", "Worktrees · Enter moves the session into one"),
-                PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
-                PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
-                PickerKind::Command => t("命令面板", "Command palette"),
-                PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
-                PickerKind::Theme => t("选择主题", "Pick a theme"),
-                PickerKind::Language => t("选择界面语言", "Pick the interface language"),
-                PickerKind::NvimBackend => t("检测到 Neovim，如何查看？", "Neovim found — view with it?"),
-                PickerKind::EditResolution => t("内容已修改，如何处理？", "The content was modified — what now?"),
-                PickerKind::Cwd => t("选择工作目录", "Pick a working directory"),
-            };
-            let hint = if p.kind == PickerKind::Cwd {
-                t("输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消", "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel")
-            } else if p.kind == PickerKind::Model {
-                t("输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消", "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel")
-            } else if p.kind == PickerKind::Worktree {
-                t("enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭", "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close")
-            } else if p.filterable() {
-                t("输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消", "Type to filter · ↑↓/wheel select · enter confirm · esc cancel")
+            let title = self.picker_title();
+            let hint = self.picker_hint();
+            // inline (the usual case): the picker is the top of the input box — its rule
+            // carries the title and the keys, its rows sit between the box's side spines.
+            // Framed only while a permission request holds the box.
+            let inner = if perm_h == 0 {
+                let at = Rect {
+                    x: INPUT_X,
+                    y: pick_a.y + 1,
+                    width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                    height: pick_h,
+                };
+                self.input_spines(f, Rect { x: 0, y: at.y, width: area.width, height: pick_h });
+                at
             } else {
-                match p.kind {
-                    PickerKind::NvimBackend => t("↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器", "↑↓/wheel select · enter confirm · esc use the built-in viewer"),
-                    PickerKind::EditResolution => t("↑↓ 选择 · enter 提交 · esc 取消", "↑↓ select · enter submit · esc cancel"),
-                    PickerKind::Trust => t("↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）", "↑↓ select · enter confirm · esc later (off for now; /trust asks again)"),
-                    PickerKind::SnapshotPrune => t("↑↓ 选择 · enter 确认 · esc 稍后（/snapshot 再处理）", "↑↓ select · enter confirm · esc later (/snapshot)"),
-                    _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
-                }
+                self.modal_rect = Some(pop);
+                dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme)
             };
-            self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
             let label_w = (inner.width as usize).saturating_sub(28);
             let sel_row = display
                 .iter()
@@ -15808,7 +15893,11 @@ impl App {
             } else {
                 sel_row - (keep - 1)
             };
-            self.picker_area = pop;
+            self.picker_area = if perm_h == 0 {
+                Rect { x: 0, y: pick_a.y, width: area.width, height: pick_h }
+            } else {
+                pop
+            };
             let win = &display[start..(start + shown).min(display.len())];
             self.picker_rows = win
                 .iter()
@@ -15935,6 +16024,18 @@ impl App {
                         self.theme.style(Tone::Muted),
                     )),
                 );
+            }
+            if perm_h == 0 {
+                // the rule shows the short keys; the full list (m/d/n for worktrees, ←→ for
+                // the model picker …) stays as rows under the items, still clickable
+                let at = Rect {
+                    x: inner.x,
+                    y: inner.y + inner.height.saturating_sub(hint_rows as u16),
+                    width: inner.width,
+                    height: hint_rows as u16,
+                };
+                let found = crate::dialog::draw_hint_row(f, hint, at, self.theme);
+                self.hint_buttons.extend(found);
             }
             if display.len() > 14 {
                 let nums: Vec<usize> = win
@@ -20434,7 +20535,7 @@ mod tests {
     }
 
     #[test]
-    fn mode_and_model_pickers_anchor_to_their_label_not_center() {
+    fn every_picker_opens_inside_the_input_box() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -20442,20 +20543,29 @@ mod tests {
         app.model = "apikeyfan/claude-opus-5-5".into();
         let mut t = Terminal::new(TestBackend::new(100, 30)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        let mode = app.mode_area;
-        let model = app.model_area;
-        assert!(mode.y > 0 && model.y > 0, "anchors populated");
-        // mode picker: bottom edge just above the mode label, left edge at the label
-        app.run_slash("/mode", &mut serve);
-        t.draw(|f| app.draw(f)).unwrap();
-        let pop = app.picker_area;
-        assert_eq!(pop.y + pop.height, mode.y, "mode picker sits right above its label: {pop:?} vs {mode:?}");
-        assert_eq!(pop.x, mode.x.min(100u16.saturating_sub(pop.width)), "left edge at the label, clamped");
-        assert!(pop.y < mode.y, "opens upward, not centered");
-        // model picker: same, anchored to the model label
+
+        for (cmd, title) in [("/mode", "执行授权"), ("/theme", "选择主题")] {
+            app.picker = None;
+            app.run_slash(cmd, &mut serve);
+            t.draw(|f| app.draw(f)).unwrap();
+            let pop = app.picker_area;
+            assert!(pop.height >= 4, "{cmd}: {pop:?}");
+            assert_eq!(pop.x, 0, "{cmd}: the box spans the terminal");
+            assert_eq!(pop.width, 100, "{cmd}: {pop:?}");
+            // it is the top of the input box: the row under it is the box's own
+            assert_eq!(pop.y + pop.height, app.input_area.y, "{cmd}: {pop:?} vs {:?}", app.input_area);
+            // the title sits on the box's rule, where the work text otherwise is
+            let rule: String = (0..100u16).map(|x| t.backend().buffer()[(x, pop.y)].symbol().to_string()).collect();
+            assert!(rule.replace(' ', "").contains(title), "{cmd}: the rule carries the title: {rule}");
+            assert!(rule.contains('╭'), "{cmd}: the box starts here: {rule}");
+            // no scrim: the conversation stays readable
+            assert!(app.modal_rect.is_none(), "{cmd}: not a modal");
+        }
+
+        // the model picker (filterable) shows its query row and its items in the box too
         app.picker = None;
         app.run_slash("/model", &mut serve);
-        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         app.frame(
             json!({"type":"result","id":sent["id"],"ok":true,"data":{"current":"apikeyfan/claude-opus-5-5","models":[
                 {"id":"zhipu-plan/glm-5.4","platform":"zhipu","keyed":true},
@@ -20465,14 +20575,14 @@ mod tests {
         );
         t.draw(|f| app.draw(f)).unwrap();
         let pop = app.picker_area;
-        assert_eq!(pop.y + pop.height, model.y, "model picker sits right above its label: {pop:?} vs {model:?}");
-        assert_eq!(pop.x, model.x.min(100u16.saturating_sub(pop.width)), "left edge at the label, clamped");
-        // a centered picker (theme) stays centered — only mode/model anchor
-        app.picker = None;
-        app.run_slash("/theme", &mut serve);
-        t.draw(|f| app.draw(f)).unwrap();
-        let pop = app.picker_area;
-        assert_eq!(pop.y, (30u16.saturating_sub(pop.height)) / 2, "theme stays centered");
+        assert_eq!(pop.y + pop.height, app.input_area.y, "model picker: {pop:?}");
+        assert!(app.modal_rect.is_none());
+        let rows: Vec<String> = (pop.y..pop.y + pop.height)
+            .map(|y| (0..100u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .collect();
+        let screen = rows.join("\n").replace(' ', "");
+        assert!(screen.contains("搜索:"), "the query row is inside: {screen}");
+        assert!(screen.contains("glm-5.4"), "the items too: {screen}");
     }
 
     #[test]
