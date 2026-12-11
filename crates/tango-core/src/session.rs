@@ -506,7 +506,9 @@ impl SessionStore {
     /// user message plus the compaction's verbatim `keep` tail (budgeted across earlier compactions).
     /// An `omit_images` entry drops image blocks from messages at or before it (a text-only model
     /// rejected them). Messages appended after that entry keep their images. An `elide` entry
-    /// drops the messages it names from this projection; the log lines stay.
+    /// drops the messages it names from this projection; the log lines stay. Five reads of one
+    /// file region anywhere in that projection collapse to the first read plus a note, even
+    /// when no `elide` entry was written.
     pub fn messages(&self) -> Vec<Value> {
         let idxs = self.visible_indices();
         let hidden = self.elide_spans();
@@ -559,7 +561,9 @@ impl SessionStore {
                 out.push(project_images(m, cut, idx));
             }
         }
-        out
+        // repeats already in the log (a pinned model that was never switched, or a run
+        // that finished before the next prompt) are left out here. The lines stay.
+        crate::spin::collapse_rereads(&out)
     }
 
     /// Remember that image blocks currently in context must not be sent again. Returns how many
@@ -963,6 +967,40 @@ mod tests {
         assert!(sent.contains("one") && sent.contains("four"), "{sent}");
         assert!(!sent.contains("two") && !sent.contains("three"), "{sent}");
         assert!(serde_json::to_string(&re.visible_entries()).unwrap().contains("three"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn repeated_reads_already_in_the_log_are_left_out_of_messages() {
+        let dir = tmp("reread");
+        let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"find it"}]}),
+            None,
+        )
+        .unwrap();
+        for (i, range) in ["373,376", "373,378", "373,380", "373,374", "373,375", "373,377"]
+            .iter()
+            .enumerate()
+        {
+            let id = format!("c{i}");
+            s.append_message(
+                json!({"role":"assistant","content":[{"type":"tool_call","id":id,"name":"bash","input":{"command":format!("sed -n {range}p tinode-db/main.go")}}]}),
+                None,
+            )
+            .unwrap();
+            s.append_message(
+                json!({"role":"user","content":[{"type":"tool_result","toolCallId":id,"content":[{"type":"text","text":"line"}]}]}),
+                None,
+            )
+            .unwrap();
+        }
+        let sent = serde_json::to_string(&s.messages()).unwrap();
+        assert!(sent.contains("373,376"), "{sent}");
+        assert!(!sent.contains("373,378") && !sent.contains("373,377"), "{sent}");
+        assert!(sent.contains("left out of this request"), "{sent}");
+        let stored = serde_json::to_string(&s.visible_entries()).unwrap();
+        assert!(stored.contains("373,378"), "the log keeps the repeat");
+        assert!(!stored.contains("left out of this request"), "the note is projection-only");
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]

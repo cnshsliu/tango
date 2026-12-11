@@ -3,10 +3,12 @@
 //! The wait guard already notes three calls with the exact same input. The failure this
 //! catches is the one next to that: `sed -n 373,376p`, then `373,378p`, then `373,374p`,
 //! then a `grep` of the same file — each call slightly different, none of them new. Five
-//! such reads in a row, of one path and one region, is the point the loop hands the turn
-//! to the next model in the group and leaves the repeats out of that request.
+//! such reads in a row, of one path and one region, is the point the loop leaves the
+//! repeats out of later requests. A group hands the turn to the next model. A pinned
+//! model stays, on the shorter context. Repeats already stored in the transcript are
+//! collapsed the same way when the next request is assembled.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
 /// How many reads of one region in a row count as stuck.
 pub const SPIN_READS: usize = 5;
@@ -39,31 +41,38 @@ pub struct Spin {
     pub path: String,
 }
 
-/// The trailing run of same-region reads, when it is long enough to be a stuck model.
-pub fn trailing(marks: &[Mark]) -> Option<Spin> {
+/// The reads at the end of `marks` that still look at one path and one region.
+/// Newest first. `None` when the newest step is not a read.
+fn suffix_run(marks: &[Mark]) -> Option<Vec<Region>> {
     let anchor = match marks.last()? {
-        Mark::Read(r) => r,
+        Mark::Read(r) => r.clone(),
         Mark::Stop => return None,
     };
-    let mut run: Vec<&Region> = vec![anchor];
+    let mut run = vec![anchor.clone()];
     let mut bound = anchor.range;
     for mark in marks.iter().rev().skip(1) {
         match mark {
             Mark::Stop => break,
             Mark::Read(r) if r.path != anchor.path => break,
             Mark::Read(r) => match r.range {
-                None => run.push(r),
+                None => run.push(r.clone()),
                 Some(got) => match bound {
                     None => {
                         bound = Some(got);
-                        run.push(r);
+                        run.push(r.clone());
                     }
-                    Some(b) if same_region(got, b) => run.push(r),
+                    Some(b) if same_region(got, b) => run.push(r.clone()),
                     Some(_) => break,
                 },
             },
         }
     }
+    Some(run)
+}
+
+/// The trailing run of same-region reads, when it is long enough to be a stuck model.
+pub fn trailing(marks: &[Mark]) -> Option<Spin> {
+    let run = suffix_run(marks)?;
     if run.len() < SPIN_READS {
         return None;
     }
@@ -75,8 +84,164 @@ pub fn trailing(marks: &[Mark]) -> Option<Spin> {
     Some(Spin {
         drop_from: if second == oldest { second + 1 } else { second },
         count: run.len(),
-        path: anchor.path.clone(),
+        path: run[0].path.clone(),
     })
+}
+
+/// Assistant message indexes to leave out, and the path each one was rereading.
+/// The first message of every run is absent from the map.
+fn dropped_rereads(marks: &[Mark]) -> std::collections::BTreeMap<usize, String> {
+    let mut drop_at = std::collections::BTreeMap::new();
+    for end in 0..marks.len() {
+        let Some(run) = suffix_run(&marks[..=end]) else {
+            continue;
+        };
+        if run.len() < SPIN_READS {
+            continue;
+        }
+        let keep = run[run.len() - 1].abs;
+        for r in &run {
+            if r.abs != keep {
+                drop_at.entry(r.abs).or_insert_with(|| r.path.clone());
+            }
+        }
+    }
+    drop_at
+}
+
+fn call_ids(message: &Value) -> Vec<String> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|b| b["type"] == "tool_call")
+        .filter_map(|b| b["id"].as_str().map(|s| s.to_string()))
+        .collect()
+}
+
+/// `None` when this message has no tool result. Otherwise the blocks to keep, which may
+/// be empty when every result belongs to a dropped call.
+fn without_results(
+    message: &Value,
+    drop_ids: &std::collections::HashSet<String>,
+) -> Option<Vec<Value>> {
+    let blocks = message["content"].as_array()?;
+    if !blocks.iter().any(|b| b["type"] == "tool_result") {
+        return None;
+    }
+    Some(
+        blocks
+            .iter()
+            .filter(|b| {
+                b["type"] != "tool_result"
+                    || !drop_ids.contains(b["toolCallId"].as_str().unwrap_or(""))
+            })
+            .cloned()
+            .collect(),
+    )
+}
+
+fn marks_of(messages: &[Value]) -> Vec<Mark> {
+    let mut marks = Vec::new();
+    for (i, m) in messages.iter().enumerate() {
+        match m["role"].as_str().unwrap_or("") {
+            "assistant" => {
+                let calls: Vec<&Value> = m["content"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|b| b["type"] == "tool_call")
+                    .collect();
+                if calls.is_empty() {
+                    marks.push(Mark::Stop);
+                } else {
+                    for b in calls {
+                        marks.push(mark_call(i, b["name"].as_str().unwrap_or(""), &b["input"]));
+                    }
+                }
+            }
+            "user" => {
+                let results_only = m["content"]
+                    .as_array()
+                    .map(|a| !a.is_empty() && a.iter().all(|b| b["type"] == "tool_result"))
+                    .unwrap_or(false);
+                if !results_only {
+                    marks.push(Mark::Stop);
+                }
+            }
+            _ => marks.push(Mark::Stop),
+        }
+    }
+    marks
+}
+
+/// Leave stuck rereads out of the messages a model will see. The first read of each run
+/// stays, with its tool result. Later reads of that same region, anywhere in the list,
+/// are replaced by one note. The stored transcript is untouched: this only rewrites the
+/// projection. Fewer than five reads, a search of a directory, a walk through a long
+/// file, or a write in between all stay as they are.
+pub fn collapse_rereads(messages: &[Value]) -> Vec<Value> {
+    let drop_at = dropped_rereads(&marks_of(messages));
+    if drop_at.is_empty() {
+        return messages.to_vec();
+    }
+    let drop_ids: std::collections::HashSet<String> = drop_at
+        .keys()
+        .flat_map(|i| call_ids(&messages[*i]))
+        .collect();
+    let mut skip = vec![false; messages.len()];
+    let mut rewrite: Vec<Option<Vec<Value>>> = vec![None; messages.len()];
+    for (i, m) in messages.iter().enumerate() {
+        if drop_at.contains_key(&i) {
+            skip[i] = true;
+            continue;
+        }
+        if let Some(kept) = without_results(m, &drop_ids) {
+            let n = m["content"].as_array().map(|a| a.len()).unwrap_or(0);
+            if kept.is_empty() {
+                skip[i] = true;
+            } else if kept.len() != n {
+                rewrite[i] = Some(kept);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < messages.len() {
+        if skip[i] {
+            let path = (i..messages.len())
+                .take_while(|j| skip[*j])
+                .find_map(|j| drop_at.get(&j))
+                .cloned()
+                .unwrap_or_else(|| "that file".to_string());
+            let omitted = (i..messages.len())
+                .take_while(|j| skip[*j])
+                .filter(|j| drop_at.contains_key(j))
+                .count();
+            while i < messages.len() && skip[i] {
+                i += 1;
+            }
+            out.push(json!({
+                "role": "user",
+                "content": [{
+                    "type": "text",
+                    "text": format!(
+                        "[model] {omitted} repeated reads of {path} were left out of this request. The first result is above. Do not read that region again."
+                    )
+                }]
+            }));
+            continue;
+        }
+        if let Some(kept) = rewrite[i].clone() {
+            let mut m = messages[i].clone();
+            m["content"] = Value::Array(kept);
+            out.push(m);
+        } else {
+            out.push(messages[i].clone());
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Classify one tool call. Anything that is not a read-only look at a file stops the run.
@@ -364,5 +529,91 @@ mod tests {
             .map(|i| read_at(i, "a.go", 1 + i as u64 * 2000, 2000))
             .collect();
         assert!(trailing(&chunks).is_none());
+    }
+
+    fn sed_pair(id: &str, range: &str) -> (Value, Value) {
+        (
+            json!({"role":"assistant","content":[{"type":"tool_call","id":id,"name":"bash","input":{"command":format!("sed -n {range}p tinode-db/main.go")}}]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":id,"content":[{"type":"text","text":"line"}]}]}),
+        )
+    }
+
+    #[test]
+    fn six_rereads_collapse_to_the_first_and_a_note() {
+        let mut msgs = vec![json!({"role":"user","content":[{"type":"text","text":"find it"}]})];
+        for (i, range) in ["373,376", "373,378", "373,380", "373,374", "373,375", "373,377"]
+            .iter()
+            .enumerate()
+        {
+            let (a, r) = sed_pair(&format!("c{i}"), range);
+            msgs.push(a);
+            msgs.push(r);
+        }
+        msgs.push(json!({"role":"assistant","content":[{"type":"text","text":"done"}]}));
+        let out = collapse_rereads(&msgs);
+        let s = serde_json::to_string(&out).unwrap();
+        assert!(s.contains("373,376"), "{s}");
+        assert!(!s.contains("373,378") && !s.contains("373,377"), "{s}");
+        assert!(s.contains("c0") && !s.contains("c1"), "{s}");
+        assert!(s.contains("left out of this request"), "{s}");
+        assert!(s.contains("done"), "{s}");
+        assert!(msgs.len() > out.len(), "the projection is shorter than the transcript");
+    }
+
+    #[test]
+    fn four_rereads_and_a_sliding_window_stay_whole() {
+        let mut few = vec![json!({"role":"user","content":[{"type":"text","text":"look"}]})];
+        for (i, range) in ["373,376", "373,378", "373,380", "373,374"].iter().enumerate() {
+            let (a, r) = sed_pair(&format!("c{i}"), range);
+            few.push(a);
+            few.push(r);
+        }
+        let s = serde_json::to_string(&collapse_rereads(&few)).unwrap();
+        assert!(s.contains("373,378") && s.contains("373,374"), "{s}");
+        assert!(!s.contains("left out of this request"), "{s}");
+
+        let mut walk = Vec::new();
+        for (i, range) in ["1,80", "81,160", "161,240", "241,320", "321,400"].iter().enumerate() {
+            let (a, r) = sed_pair(&format!("w{i}"), range);
+            walk.push(a);
+            walk.push(r);
+        }
+        let s = serde_json::to_string(&collapse_rereads(&walk)).unwrap();
+        assert!(s.contains("321,400") && s.contains("1,80"), "{s}");
+        assert!(!s.contains("left out of this request"), "{s}");
+    }
+
+    #[test]
+    fn a_run_in_the_middle_leaves_the_later_work() {
+        let mut msgs = vec![json!({"role":"user","content":[{"type":"text","text":"find it"}]})];
+        for (i, range) in ["373,376", "373,378", "373,380", "373,374", "373,375"].iter().enumerate() {
+            let (a, r) = sed_pair(&format!("c{i}"), range);
+            msgs.push(a);
+            msgs.push(r);
+        }
+        msgs.push(json!({"role":"assistant","content":[{"type":"tool_call","id":"other","name":"bash","input":{"command":"sed -n 1,20p other.go"}}]}));
+        msgs.push(json!({"role":"user","content":[{"type":"tool_result","toolCallId":"other","content":[{"type":"text","text":"other"}]}]}));
+        let s = serde_json::to_string(&collapse_rereads(&msgs)).unwrap();
+        assert!(s.contains("373,376") && !s.contains("373,378"), "{s}");
+        assert!(s.contains("other.go") && s.contains("other"), "{s}");
+    }
+
+    #[test]
+    fn five_parallel_reads_in_one_message_stay_whole() {
+        let calls: Vec<Value> = (0..5)
+            .map(|i| {
+                json!({"type":"tool_call","id":format!("p{i}"),"name":"bash","input":{"command":"sed -n 373,376p tinode-db/main.go"}})
+            })
+            .collect();
+        let results: Vec<Value> = (0..5)
+            .map(|i| json!({"type":"tool_result","toolCallId":format!("p{i}"),"content":[{"type":"text","text":"line"}]}))
+            .collect();
+        let msgs = vec![
+            json!({"role":"assistant","content":calls}),
+            json!({"role":"user","content":results}),
+        ];
+        let out = collapse_rereads(&msgs);
+        assert_eq!(out.len(), 2);
+        assert!(!serde_json::to_string(&out).unwrap().contains("left out of this request"));
     }
 }

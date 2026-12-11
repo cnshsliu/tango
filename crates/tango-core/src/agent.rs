@@ -366,6 +366,9 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     flow_diff: Option<String>,
     /// Set for one call (the flow plan) so its fallback list is not the session's.
     chain_over: Option<Vec<Value>>,
+    /// A pinned model already continued once this turn after its rereads were dropped.
+    /// A second run stops the turn. Cleared at the start of each prompt.
+    reread_held: bool,
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
@@ -415,6 +418,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             #[cfg(test)]
             flow_diff: None,
             chain_over: None,
+            reread_held: false,
         }
     }
 
@@ -955,17 +959,14 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         marks
     }
 
-    /// The model is rereading one file region. Drop the repeats from later requests and
-    /// continue this turn on the next model in the group. That model stays skipped for
-    /// the rest of the process, the same way a dead key does, so the next prompt does
-    /// not start on it again. A pinned model (a chain of one) is left alone. When the
-    /// group has no further model, the turn stops instead of repeating the loop.
+    /// The model is rereading one file region. Drop the repeats from later requests.
+    /// When another model in the group can take the turn, this one is skipped and that
+    /// one continues. A pinned model stays: the repeats are still dropped, and it
+    /// continues once on the shorter context. A second run in that same turn stops.
+    /// The last model in a group stops on the first run, since the others already did.
     /// `Some` ends the turn with that message.
     fn relieve_spin(&mut self) -> Option<Value> {
         let spin = crate::spin::trailing(&self.read_marks())?;
-        if self.lv().chain.len() <= 1 {
-            return None;
-        }
         let chain = self.walk_chain();
         let cur = self.model()["id"].as_str().unwrap_or("").to_string();
         // a model the person pinned with /model may sit outside the group: then the group's
@@ -976,27 +977,48 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         };
         let _ = self.st().elide(spin.drop_from, &spin.path, spin.count as u32);
         let file = spin.path.rsplit('/').next().unwrap_or(spin.path.as_str());
-        let Some(next) = next.filter(|m| m["id"].as_str() != Some(cur.as_str())) else {
+        if let Some(next) = next.filter(|m| m["id"].as_str() != Some(cur.as_str())) {
+            let next_id = next["id"].as_str().unwrap_or("").to_string();
+            self.remember_skip(&cur);
+            self.lv().model = next;
+            self.reread_held = false;
+            self.emit(
+                "model_switch",
+                json!({"from": cur, "to": next_id, "why": format!("stuck rereading {file}")}),
+            );
             self.append_wait_note(&format!(
-                "[model] {cur} repeated the same read of {} {} times. Those repeated calls were removed. Every other model in this group was already set aside, so this turn stopped. Do not read that same region again.",
+                "[model] {cur} repeated the same read of {} {} times, so those repeated calls were removed and this session switched to {next_id}. Continue from what is still in the transcript. Do not read that same region again.",
                 spin.path, spin.count
             ));
-            let shown = format!(
-                "{cur} got stuck rereading {file} and the other models in this group were already skipped, so this turn stopped. The repeated reads were left out of the next request. Continue, or /model to pick another model."
-            );
-            return Some(self.wait_stopped(&shown));
-        };
-        let next_id = next["id"].as_str().unwrap_or("").to_string();
-        self.remember_skip(&cur);
-        self.lv().model = next;
-        self.emit(
-            "model_switch",
-            json!({"from": cur, "to": next_id, "why": format!("stuck rereading {file}")}),
-        );
+            return None;
+        }
+        // `chain` here is the walk list, which has already dropped a skipped model, so a
+        // last-member check uses the configured group. A chain of one is a pin: continue
+        // once. A longer chain with no further member stops on this first run.
+        let stop = self.reread_held || self.lv().chain.len() > 1;
         self.append_wait_note(&format!(
-            "[model] {cur} repeated the same read of {} {} times, so those repeated calls were removed and this session switched to {next_id}. Continue from what is still in the transcript. Do not read that same region again.",
-            spin.path, spin.count
+            "[model] {cur} repeated the same read of {} {} times. Those repeated calls were removed. {}",
+            spin.path,
+            spin.count,
+            if stop {
+                "This turn stopped. Do not read that same region again."
+            } else {
+                "Continue from what is still in the transcript. Do not read that same region again."
+            }
         ));
+        if stop {
+            let shown = if chain.len() > 1 {
+                format!(
+                    "{cur} got stuck rereading {file} and the other models in this group were already skipped, so this turn stopped. The repeated reads were left out of the next request. Continue, or /model to pick another model."
+                )
+            } else {
+                format!(
+                    "{cur} got stuck rereading {file} again after the repeated reads were left out, so this turn stopped. Continue, or /model to pick another model."
+                )
+            };
+            return Some(self.wait_stopped(&shown));
+        }
+        self.reread_held = true;
         None
     }
 
@@ -1192,6 +1214,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
+        self.reread_held = false;
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
         }
@@ -2736,6 +2759,27 @@ mod tests {
         assert_eq!(text_of(&pinned.prompt("look", vec![], None, &mut |_| {}).unwrap()), "stayed");
         assert_eq!(pinned.model_stream.ids, ["m/a", "m/a", "m/a", "m/a", "m/a", "m/a"]);
         assert!(pinned.skipped_ids().is_empty());
+        let sent = pinned.model_stream.reqs.last().unwrap();
+        assert!(sent.contains("373,376"), "the first read stays: {sent}");
+        assert!(!sent.contains("373,378"), "a pinned model still drops the repeats: {sent}");
+        assert!(sent.contains("Do not read that same region again"), "{sent}");
+    }
+
+    #[test]
+    fn a_pinned_model_stops_when_it_rereads_again_in_the_same_turn() {
+        let mut spins = Vec::new();
+        for i in 1..=5 {
+            spins.push(sed_call(&format!("a{i}"), &format!("373,{}", 374 + i)));
+        }
+        for i in 1..=5 {
+            spins.push(sed_call(&format!("b{i}"), &format!("10,{}", 12 + i)));
+        }
+        let mut a = rec_agent(spins, vec![json!({"id": "m/a"})]);
+        let m = a.prompt("find it", vec![], None, &mut |_| {}).unwrap();
+        assert!(text_of(&m).contains("stuck rereading"), "{}", text_of(&m));
+        assert_eq!(a.model_stream.ids.len(), 10, "the second run stops; no eleventh call");
+        assert!(a.skipped_ids().is_empty(), "a pinned model is not skipped");
+        assert_eq!(a.model()["id"], "m/a");
     }
 
     #[test]

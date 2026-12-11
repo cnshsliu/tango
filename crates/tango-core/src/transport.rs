@@ -378,6 +378,37 @@ fn take_aborted(fold: &Fold) -> Result<Value, StreamFail> {
     Ok(msg)
 }
 
+/// Aliyun Token Plan publishes one base path per protocol. The console's Anthropic
+/// URL ends at `/apps/anthropic` because those clients append `/v1/messages`. Tango
+/// appends `/messages` and `/chat/completions`, so the paths it must call are
+/// `/apps/anthropic/v1` and `/compatible-mode/v1`. The retired
+/// `token-plan.maas.qianwenaiapi.com` host is the Beijing Token Plan endpoint.
+/// Other hosts, including Coding Plan and pay-as-you-go, are left as written.
+fn aliyun_token_plan_base(api: &str, base_url: &str) -> Option<String> {
+    let raw = base_url.trim();
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))?;
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = hostport.split(':').next().unwrap_or("");
+    let host = if host.eq_ignore_ascii_case("token-plan.maas.qianwenaiapi.com") {
+        "token-plan.cn-beijing.maas.aliyuncs.com".to_string()
+    } else if host.to_ascii_lowercase().starts_with("token-plan.")
+        && host.to_ascii_lowercase().ends_with(".maas.aliyuncs.com")
+    {
+        host.to_ascii_lowercase()
+    } else {
+        return None;
+    };
+    let path = if api == "anthropic-messages" {
+        "/apps/anthropic/v1"
+    } else {
+        "/compatible-mode/v1"
+    };
+    Some(format!("https://{host}{path}"))
+}
+
 /// One request: post, then fold the SSE body line by line. `started` flips at the first event.
 fn stream_once(
     r: &Request,
@@ -387,12 +418,10 @@ fn stream_once(
     attempt: &mut u64,
 ) -> Result<Value, StreamFail> {
     let spec = r.spec;
-    let base = spec["baseUrl"]
-        .as_str()
-        .unwrap_or("")
-        .trim_end_matches('/')
-        .to_string();
-    let anthropic = spec["api"] == "anthropic-messages";
+    let written = spec["baseUrl"].as_str().unwrap_or("").trim_end_matches('/');
+    let api = spec["api"].as_str().unwrap_or("");
+    let base = aliyun_token_plan_base(api, written).unwrap_or_else(|| written.to_string());
+    let anthropic = api == "anthropic-messages";
     let key = crate::config::resolve_api_key(spec).map_err(StreamFail::plain)?;
     let (url, headers, body, mut fold) = if anthropic {
         (
@@ -551,6 +580,56 @@ pub fn stream(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn aliyun_token_plan_uses_the_protocol_base() {
+        let openai = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1";
+        let anthropic = "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic/v1";
+        assert_eq!(
+            aliyun_token_plan_base("openai-completions", openai).as_deref(),
+            Some(openai)
+        );
+        // The console URL stops at /apps/anthropic; tango appends /messages, so /v1 is required.
+        assert_eq!(
+            aliyun_token_plan_base(
+                "anthropic-messages",
+                "https://token-plan.cn-beijing.maas.aliyuncs.com/apps/anthropic"
+            )
+            .as_deref(),
+            Some(anthropic)
+        );
+        assert_eq!(
+            aliyun_token_plan_base("anthropic-messages", openai).as_deref(),
+            Some(anthropic)
+        );
+        assert_eq!(
+            aliyun_token_plan_base(
+                "openai-completions",
+                "https://token-plan.maas.qianwenaiapi.com/compatible-mode/v1"
+            )
+            .as_deref(),
+            Some(openai)
+        );
+        assert_eq!(
+            aliyun_token_plan_base(
+                "anthropic-messages",
+                "https://token-plan.ap-southeast-1.maas.aliyuncs.com/v1"
+            )
+            .as_deref(),
+            Some("https://token-plan.ap-southeast-1.maas.aliyuncs.com/apps/anthropic/v1")
+        );
+        assert!(aliyun_token_plan_base(
+            "openai-completions",
+            "https://dashscope.aliyuncs.com/compatible-mode/v1"
+        )
+        .is_none());
+        assert!(aliyun_token_plan_base(
+            "openai-completions",
+            "https://coding.dashscope.aliyuncs.com/v1"
+        )
+        .is_none());
+    }
+
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 

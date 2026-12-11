@@ -344,12 +344,14 @@ in the conversation, as a `[wait guard]` line the model reads at its next step:
   (`sed` / `grep` / `cat` of `tinode-db/main.go` around the same lines, or the `read` / `grep`
   tools; a line or two either way still counts) are not a search anymore. Tango takes the
   repeats out of what the next request sends — the first look stays, the log keeps every
-  line (`/transcript` still shows them) — and continues the turn on the **next model in the
-  group**. The stuck model is skipped for the rest of the process, the same way a dead key is,
-  so the next prompt does not start on it again; `/model` clears the skip. A pinned model has
-  no next model, so the turn stays on it. The last model in the group stops the turn instead
-  of looping. Reads of different files, or of the next chunk of a long file, do not count.
-  A write in between ends the run.
+  line (`/transcript` still shows them). That includes a run already sitting in the middle
+  or at the end of the transcript, so a later `continue` does not resend it. On a **group**,
+  the turn continues on the next model. The stuck model is skipped for the rest of the
+  process, the same way a dead key is, so the next prompt does not start on it again;
+  `/model` clears the skip. The last model in the group stops the turn instead of looping.
+  A **pinned** model stays: the repeats are still left out, it continues once on that
+  shorter context, and a second run in the same turn stops. Reads of different files, or of
+  the next chunk of a long file, do not count. A write in between ends the run.
 - **the same test failing in a row** — a test or build family (`cargo test`, `go test`,
   `npm test`, `node test/…`, `pytest`, `vitest`/`jest`, `make test`, and the builds; matched on
   the runner, so a changed flag or path is still the same family) that fails four times in a

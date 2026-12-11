@@ -38,7 +38,8 @@ three hosted gateways (Tknet, TokenHub, Ruaara) whose live model catalogs merge 
 Add any other service in `~/.tango/models.json`. Fuzzy model matching: `sonnet` finds
 `tknet/claude-sonnet-5-5`; a saved model that disappeared never bricks a start. On a model
 group (`fast`, `smart`), a model that rereads the same file region over and over is skipped
-and the next model in that group continues, without the repeated reads.
+and the next model in that group continues, without the repeated reads. A pinned model
+stays, and those same repeats are still left out of the next request.
 
 **🧰 21 built-in tools** — `read` `write` `edit` `bash` `grep` `find` `ls` `lsp` `web_search`
 `web_fetch` `office_read` `office_write` `notify` `diff` `session_search`

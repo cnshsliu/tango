@@ -165,6 +165,16 @@ says so: choose one with `/model`, or add a custom model in `~/.tango/models.jso
 be selected, that same message is the line tango prints as it exits.
 A user entry can override a built-in with the same id or add any new provider/model id.
 
+Aliyun Token Plan (`token-plan.<region>.maas.aliyuncs.com`, and the retired host
+`token-plan.maas.qianwenaiapi.com`) is rewritten to the protocol path before the request.
+OpenAI-compatible calls go to `https://<host>/compatible-mode/v1` (`/chat/completions`).
+Anthropic calls go to `https://<host>/apps/anthropic/v1` (`/messages`). The console's
+Anthropic base stops at `/apps/anthropic` because other clients append `/v1/messages`;
+tango appends `/messages`, so it adds the `/v1` itself. A Beijing Token Plan entry can
+use either published URL. Coding Plan (`coding.dashscope.aliyuncs.com`) and pay-as-you-go
+(`dashscope.aliyuncs.com`) are not rewritten. The retired host is sent to
+`token-plan.cn-beijing.maas.aliyuncs.com`.
+
 ### Gateway sources: three, catalogs live
 
 Tango knows three gateway sources out of the box — separate services, separate keys:
@@ -386,8 +396,10 @@ again — a quota or validation 400 that merely mentions a token count is not tr
 turn ends when that second request is also rejected, or when compaction itself fails.
 `/transcript` always shows the raw log, orphans and all; `/export` writes it out as Markdown or
 HTML; nothing is ever deleted from the session file — compaction only changes what is *sent*.
-So does a stuck model: five reads of one file region stay in the log and are left out of later
-requests (`elide`), and the next model in the group continues the turn.
+So does a stuck model: five reads of one file region stay in the log and on screen, and are
+left out of later requests, including a run already in the middle or at the end of the
+transcript. The first read stays. A pinned model continues once on that shorter context; a
+second run in the same turn stops. In a group the next model continues the turn (`elide`).
 
 ## Hooks
 
@@ -571,9 +583,9 @@ The ones tango reads (beyond the model keys above):
 | `TANGO_TUI` | another TUI binary for an interactive launch |
 | `TANGO_RESUME`, `TANGO_MODE`, `TANGO_MODEL` | what a respawned serve opens (see "Serve protocol") |
 | `TANGO_PICK_SESSION` | set by a bare `tango -r`: the TUI opens the session picker |
+| `TANGO_NO_UPDATE_CHECK` | any value but `0`: the desktop window never asks GitHub whether a newer release exists |
 | `TANGO_LANGUAGE` | this run's interface language, set by `tango --language` |
 | `TANGO_GATEWAYS_JSON` | replace the three built-in gateway sources |
-| `TANGO_NO_UPDATE_CHECK` | any value but `0`: the desktop window never asks GitHub whether a newer release exists |
 | `TANGO_LAUNCH_NOTICE` | a notice the launcher hands the TUI |
 | `TANGO_KITTY_KEYS` | the Kitty keyboard protocol switch the terminal reports |
 | `TANGO_ENV_FROM_FILE` | names the variables tango itself took from `~/.tango/env` (the child runs trust the file, not a copy of it) |
