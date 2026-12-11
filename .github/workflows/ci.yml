@@ -306,6 +306,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'the installed tango does not run' }
           # and starts serve on a fresh TANGO_HOME with no config yet, greeting a client
           $env:TANGO_HOME = Join-Path $env:RUNNER_TEMP 'tango-home'
+          # serve refuses to start with no key at all; a placeholder is enough, nothing is requested
+          $env:TKNET_API_KEY = 'smoke-test-placeholder'
           # an empty line in, so serve sees end of input instead of waiting on the console
           $hello = ('' | & $bin serve 2>$null | Select-Object -First 1)
           if ("$hello" -notmatch '"type":"hello"') { throw "serve did not greet: $hello" }
@@ -346,10 +348,11 @@ jobs:
           deb=$(ls desktop/dist/Tango_*.deb)
           sudo apt-get install -y -q "./$deb"
           /usr/bin/tango --version
-          # the installed binary starts serve on a fresh TANGO_HOME with no config yet and
-          # greets a client (`doctor` exits non-zero on a machine with no model key, which
-          # is not a broken package)
-          TANGO_HOME="$(mktemp -d)" /usr/bin/tango serve < /dev/null 2>/dev/null | head -c 20000 | grep -q '"type":"hello"'
+          # the installed binary starts serve on a fresh TANGO_HOME and greets a client
+          # (`doctor` exits non-zero on a machine with no model key, which is not a broken
+          # package). serve refuses to start without any key at all, so a placeholder goes
+          # in: nothing is requested, the hello frame is the whole test.
+          TANGO_HOME="$(mktemp -d)" TKNET_API_KEY=smoke-test-placeholder /usr/bin/tango serve < /dev/null 2>/dev/null | head -c 20000 | grep -q '"type":"hello"'
           test -x /usr/bin/tango-desktop
           dpkg -s tango | grep -q 'Status: install ok installed'
           # the rpm is a well-formed package that names the same files
