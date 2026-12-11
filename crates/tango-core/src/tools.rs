@@ -681,15 +681,17 @@ mod tests {
     fn a_deadline_ends_the_call_and_says_why() {
         let d = tmp("bash-deadline");
         let t0 = std::time::Instant::now();
+        // long enough that the shell has printed its first line even on a loaded CI runner:
+        // a 600 ms cut once landed before `echo before` and the test read an empty output
         let r = bash_tool_until(
             &d.to_string_lossy(),
             "echo before; sleep 30",
             600.0,
             None,
-            Some(std::time::Instant::now() + Duration::from_millis(600)),
+            Some(std::time::Instant::now() + Duration::from_secs(2)),
         );
         let took = t0.elapsed();
-        assert!(took < Duration::from_secs(5), "the deadline cut it short: {took:?}");
+        assert!(took < Duration::from_secs(8), "the deadline cut it short: {took:?}");
         let text = r["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("before"), "{text}");
         assert!(text.contains("time budget ran out"), "{text}");
