@@ -734,7 +734,9 @@ backdrop, permission requests as the editor's own dialogs.
 `desktop/` is the same session in a window: Tauri 2, the system WebView, and `tango serve` started
 as a child exactly as the TUI starts it — a second client of the serve protocol, not a second
 agent. `desktop/package-macos.sh` makes a double-clickable `Tango.app` with the binary as its
-sidecar. The frontend is plain ES modules: no bundler, no framework, no npm install.
+sidecar; `desktop/package.sh` is tauri's bundler for the Windows setup exe and MSI and the Linux
+`.deb`, `.AppImage` and `.rpm`, each built on its own platform (CI's `desktop-bundle` job). The
+frontend is plain ES modules: no bundler, no framework, no npm install.
 
 ## Layout
 

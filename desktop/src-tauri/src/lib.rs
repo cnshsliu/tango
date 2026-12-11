@@ -321,6 +321,63 @@ pub fn brief(input: &Value) -> Value {
     json!({"text": s.text, "background": s.background})
 }
 
+/// The person's home directory: `$HOME` (macOS, Linux), else `$USERPROFILE` (Windows).
+pub fn home_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(Into::into)
+}
+
+/// The directory the shell's log file (`tango-desktop.log`) goes in. Launched from the
+/// desktop an app has no terminal, so a window that stays dead leaves one line here:
+/// macOS `~/Library/Logs`, Linux `$XDG_STATE_HOME/tango` (else `~/.local/state/tango`),
+/// Windows `%LOCALAPPDATA%\Tango\logs` (else `<home>\Tango\logs`).
+pub fn log_dir() -> Option<std::path::PathBuf> {
+    let home = home_dir();
+    #[cfg(target_os = "macos")]
+    {
+        home.map(|h| h.join("Library/Logs"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(target_os = "windows")]
+        let base = std::env::var_os("LOCALAPPDATA").map(Into::into).or(home);
+        #[cfg(not(target_os = "windows"))]
+        let base = std::env::var_os("XDG_STATE_HOME")
+            .map(Into::into)
+            .or_else(|| home.map(|h| h.join(".local/state")));
+        base.map(|b| {
+            if cfg!(windows) {
+                b.join("Tango/logs")
+            } else {
+                b.join("tango")
+            }
+        })
+    }
+}
+
+/// Whether a window that started in `current` should open its session in the home directory
+/// instead. That is the desktop launch: from Finder the working directory is `/`, and from
+/// Explorer or the Start menu it is where the app is installed or a system directory — none
+/// of them is a project, and a session there lists the wrong tree. `exe_dir` is where this
+/// executable lives; `system` the OS's own directory (`C:\Windows`), when there is one.
+pub fn cwd_is_desktop_launch(
+    current: &std::path::Path,
+    exe_dir: &std::path::Path,
+    system: Option<&std::path::Path>,
+) -> bool {
+    if current == std::path::Path::new("/") {
+        return true;
+    }
+    if current == exe_dir {
+        // the install directory itself (Explorer launches an app there). Only equality: a
+        // `cargo run` from a checkout has its executable somewhere under the working
+        // directory, and that is a project the person meant.
+        return true;
+    }
+    system.is_some_and(|s| current.starts_with(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +439,39 @@ mod tests {
         let b = brief(&json!({"agent": "explore", "description": "find it", "prompt": "x", "background": true}));
         assert_eq!(b["text"], "explore · find it");
         assert_eq!(b["background"], true);
+    }
+
+    #[test]
+    fn a_desktop_launch_moves_the_session_home_but_a_checkout_stays() {
+        use std::path::Path;
+        let install = Path::new("/Users/me/AppData/Local/Tango");
+        let exe = install.join("tango-desktop.exe");
+        let exe_dir = exe.parent().unwrap();
+        assert!(cwd_is_desktop_launch(Path::new("/"), exe_dir, None), "Finder");
+        assert!(cwd_is_desktop_launch(install, exe_dir, None), "Explorer: the install folder");
+        assert!(
+            cwd_is_desktop_launch(Path::new("/mnt/c/Windows/System32"), exe_dir, Some(Path::new("/mnt/c/Windows"))),
+            "a system directory"
+        );
+        // a checkout: the executable sits under the working directory, which is the project
+        let repo = Path::new("/Users/me/tango");
+        let dev_exe = repo.join("desktop/src-tauri/target/debug/tango-desktop");
+        assert!(!cwd_is_desktop_launch(repo, dev_exe.parent().unwrap(), None));
+        assert!(!cwd_is_desktop_launch(Path::new("/Users/me/tango/desktop"), dev_exe.parent().unwrap(), None));
+        assert!(!cwd_is_desktop_launch(Path::new("/Users/me"), Path::new("/usr/bin"), None), "home is a fine cwd");
+    }
+
+    #[test]
+    fn the_log_dir_is_set_on_every_platform() {
+        let dir = log_dir().expect("a home directory on this machine");
+        assert!(dir.is_absolute(), "{}", dir.display());
+        let text = dir.display().to_string();
+        if cfg!(target_os = "macos") {
+            assert!(text.ends_with("Library/Logs"), "{text}");
+        } else if cfg!(target_os = "windows") {
+            assert!(text.ends_with("Tango\\logs"), "{text}");
+        } else {
+            assert!(text.ends_with("tango"), "{text}");
+        }
     }
 }

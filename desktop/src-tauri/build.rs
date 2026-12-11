@@ -14,11 +14,15 @@ fn main() {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     // tui/ is a workspace of its own, so its binary lands under tui/target/; the repository's
     // target/ is where a `tango` release build or a copy from the installer would be
-    let mut src = here.join("../../tui/target").join(&profile).join("tango-tui");
+    // Windows binaries carry `.exe`; tauri-build names the sidecar `<externalBin>-<triple>.exe`
+    let exe = if target.contains("windows") { "tango-tui.exe" } else { "tango-tui" };
+    let mut src = here.join("../../tui/target").join(&profile).join(exe);
     if !src.exists() {
-        src = here.join("../../target").join(&profile).join("tango-tui");
+        src = here.join("../../target").join(&profile).join(exe);
     }
-    let dst = here.join("binaries").join(format!("tango-{target}"));
+    let dst = here
+        .join("binaries")
+        .join(format!("tango-{target}{}", if target.contains("windows") { ".exe" } else { "" }));
     println!("cargo:rerun-if-changed={}", src.display());
     if src.exists() {
         if let Err(e) = std::fs::create_dir_all(dst.parent().expect("binaries dir")) {

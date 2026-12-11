@@ -705,8 +705,8 @@ What the window does:
 
 - **Sessions** — the left rail lists them; `＋` starts a new one in the same directory, `📁`
   opens the system's folder dialog and starts one there (remembered for the next window: from
-  Finder there is no working directory to inherit, and a session at `$HOME` is rarely the one
-  you meant), a row reopens one (the transcript redraws first).
+  Finder, Explorer or the app grid there is no working directory to inherit, and a session at
+  `$HOME` is rarely the one you meant), a row reopens one (the transcript redraws first).
 - **The conversation** — streamed answers rendered as markdown, thinking collapsible, a gear line
   per tool call that opens to its command and output. A failed call says so.
 - **Permission asks** — a dialog with allow, reject, and "always" (which saves the same rules the
@@ -733,6 +733,30 @@ it; on another Mac Gatekeeper asks first (right-click → Open). Notarization ne
 is left to whoever distributes the build.
 
 ## Terminal fonts and fallback
+
+### Installers for Windows and Linux
+
+Each release carries the desktop installers next to the command-line packages (all named
+`Tango_<version>_…`):
+
+| Platform | Package | Installs |
+|---|---|---|
+| Windows x64 | `…_x64-setup.exe` (per user, no administrator) and `…_x64_en-US.msi` | `tango-desktop.exe` and `tango.exe` |
+| Linux x64, arm64 | `…_amd64.deb` / `…_arm64.deb`, `…_amd64.AppImage` / `…_aarch64.AppImage`, `…_x86_64.rpm` / `…_aarch64.rpm` | `/usr/bin/tango-desktop` and `/usr/bin/tango` |
+
+Both install the command-line `tango` with the window: after installing, `tango` is on the
+`PATH` (Windows: from a new terminal). On Windows a missing WebView2 runtime is downloaded and
+installed by the setup program. The window is not code-signed on Windows or Linux: SmartScreen
+and some desktops ask before the first launch.
+
+Build them from a checkout on the platform itself with `desktop/package.sh` (it uses tauri's
+bundler; on macOS `desktop/package-macos.sh` is still the one that signs). They cannot be
+cross-built: CI's `desktop-bundle` job makes the ones in a release.
+
+What differs from the Mac window: `📁` uses PowerShell's folder dialog on Windows and `zenity`
+or `kdialog` on Linux (with neither installed it does nothing), and the shell's log file is
+`tango-desktop.log` under `%LOCALAPPDATA%\Tango\logs` on Windows and `~/.local/state/tango` on
+Linux.
 
 Tango is a terminal UI: it writes characters and colours, and **the terminal's font draws every
 glyph**. Tango cannot select a font of its own — no escape sequence lets an app override the

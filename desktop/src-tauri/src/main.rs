@@ -21,12 +21,21 @@ fn start(backend: State<Backend>, cwd: Option<String>, resume: Option<String>) -
     backend.start(StartArgs { cwd, resume })
 }
 
-/// A folder picked in the system's own dialog, to start a session in: from Finder the window
-/// has no shell to inherit a working directory from, and a session rooted at `$HOME` lists the
-/// home directory when the user meant their project. macOS gets the real dialog; elsewhere a
-/// path can still be passed to `start` directly (the picker is a mac convenience today).
+/// A folder picked in the system's own dialog, to start a session in: launched from the
+/// desktop the window has no shell to inherit a working directory from, and a session rooted
+/// at `$HOME` lists the home directory when the user meant their project. Each platform uses
+/// what it has: macOS `osascript`, Windows a PowerShell folder dialog, Linux `zenity` or
+/// `kdialog` when either is installed. `None` when cancelled or unavailable.
 #[tauri::command]
 fn choose_folder() -> Option<String> {
+    let picked = |out: std::process::Output| -> Option<String> {
+        if !out.status.success() {
+            return None; // cancelled, or nothing to show a dialog with
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // the AppleScript form ends with a slash; a session cwd should not carry one
+        Some(path.trim_end_matches(['/', '\\']).to_string()).filter(|p| !p.is_empty())
+    };
     #[cfg(target_os = "macos")]
     {
         let out = std::process::Command::new("osascript")
@@ -36,14 +45,41 @@ fn choose_folder() -> Option<String> {
             ])
             .output()
             .ok()?;
-        if !out.status.success() {
-            return None; // cancelled
-        }
-        let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        // the AppleScript form ends with a slash; a session cwd should not
-        return Some(path.trim_end_matches('/').to_string()).filter(|p| !p.is_empty());
+        return picked(out);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let script = "\
+Add-Type -AssemblyName System.Windows.Forms
+$f = New-Object System.Windows.Forms.FolderBrowserDialog
+$f.Description = 'Open a folder in Tango'
+$f.UseDescriptionForTitle = $true
+if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Out.WriteLine($f.SelectedPath) }";
+        let out = std::process::Command::new("powershell.exe")
+            // CREATE_NO_WINDOW: no console flashes behind the dialog
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .creation_flags(0x0800_0000)
+            .output()
+            .ok()?;
+        return picked(out);
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut zenity = std::process::Command::new("zenity");
+        zenity.args(["--file-selection", "--directory", "--title=Open a folder in Tango"]);
+        let mut kdialog = std::process::Command::new("kdialog");
+        kdialog.args(["--title", "Open a folder in Tango", "--getexistingdirectory", "."]);
+        for cmd in [zenity, kdialog] {
+            match cmd.output() {
+                Ok(out) => return picked(out),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return None,
+            }
+        }
+        return None;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
     {
         None
     }
@@ -89,25 +125,29 @@ fn ui_error(message: String) {
     diag(&format!("ui: {message}"));
 }
 
-/// One line to stderr and to `~/Library/Logs/tango-desktop.log`: launched from Finder an app
-/// has no terminal, and a window that stays dead with nothing written down is undebuggable.
+/// One line to stderr and to the shell's log file (`tango-desktop.log`; where that is on
+/// each platform is [`tango_desktop::log_dir`]): launched from the desktop an app has no
+/// terminal, and a window that stays dead with nothing written down is undebuggable.
 fn diag(line: &str) {
     eprintln!("tango desktop: {line}");
     use std::io::Write;
-    if let Some(home) = std::env::var_os("HOME") {
-        let dir = std::path::Path::new(&home).join("Library/Logs");
-        let _ = std::fs::create_dir_all(&dir);
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("tango-desktop.log"))
-        {
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let _ = writeln!(f, "{secs} {line}");
-        }
+    let Some(dir) = tango_desktop::log_dir() else {
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("tango desktop: cannot make {}: {e}", dir.display());
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("tango-desktop.log"))
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{secs} {line}");
     }
 }
 
@@ -151,13 +191,25 @@ fn main() {
                 std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default(),
                 sidecar().is_some()
             ));
-            // launched from Finder the working directory is `/`; a session rooted there would
-            // see no project at all
-            let at_root = std::env::current_dir()
-                .map(|d| d == std::path::Path::new("/"))
-                .unwrap_or(false);
-            if at_root {
-                if let Some(home) = std::env::var_os("HOME") {
+            // launched from the desktop (Finder, Explorer, the app grid) the working
+            // directory is `/` or a system or install folder; a session rooted there would
+            // see no project at all, so the window opens in the home directory
+            let from_desktop = match std::env::current_dir() {
+                Ok(cwd) => {
+                    let exe_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|e| e.parent().map(std::path::Path::to_path_buf));
+                    let system = std::env::var_os("WINDIR").map(std::path::PathBuf::from);
+                    tango_desktop::cwd_is_desktop_launch(
+                        &cwd,
+                        exe_dir.as_deref().unwrap_or(std::path::Path::new("")),
+                        system.as_deref(),
+                    )
+                }
+                Err(_) => true,
+            };
+            if from_desktop {
+                if let Some(home) = tango_desktop::home_dir() {
                     let _ = std::env::set_current_dir(home);
                 }
             }

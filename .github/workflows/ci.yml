@@ -36,9 +36,21 @@ jobs:
         with:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            tui
+            desktop/src-tauri
       # the serve binary the ACP end-to-end test drives (it runs the real `tango serve`)
       - run: cargo build --locked -p tango-core --bins
       - run: cargo test --locked -p tango-core -p tango-client -p tango-acp
+      # the desktop window's Linux half (folder dialog, log directory, sidecar name) compiles
+      # on every push; the installers are the desktop-bundle job's
+      - name: the desktop window compiles (Linux)
+        run: |
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev
+          cargo build --locked --manifest-path tui/Cargo.toml
+          cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
       # the repo guards (docs coverage, hook-event tests) are Rust too: no Node anywhere
       - run: cargo build --locked -p tango-guard
       - run: target/debug/tango-guard docs-check
@@ -54,8 +66,8 @@ jobs:
         working-directory: tui
 
   # The desktop shell: its backend is tested against the real serve (no window), and the page's
-  # pure pieces under Node. macOS only for now — a Windows/Linux desktop job joins when the
-  # bundled installers do.
+  # pure pieces under Node. On macOS: the Windows and Linux desktop packages are built and
+  # installed by the `desktop-bundle` job below; its crate's tests have not been run there yet.
   desktop:
     name: desktop shell
     runs-on: macos-15
@@ -100,13 +112,22 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: tui
+          workspaces: |
+            tui
+            desktop/src-tauri
       - run: cargo test --release --locked
         working-directory: tui
       # tui's run covers the TUI only: the core's own tests are the core package's; tango-acp's
       # end-to-end test is unix-only and does not build here
       - run: cargo test --release --locked -p tango-core -p tango-client
       - run: cargo test --release --locked -p tango-acp --lib --test schema
+      # the desktop window's Windows half (PowerShell folder dialog, log directory, sidecar
+      # name) compiles on every push; the installers are the desktop-bundle job's
+      - name: the desktop window compiles (Windows)
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path tui/Cargo.toml
+          cargo check --release --locked --manifest-path desktop/src-tauri/Cargo.toml
 
   build:
     name: package ${{ matrix.platform }}
@@ -185,18 +206,35 @@ jobs:
             out/*.zip
           retention-days: 14
 
-  # The macOS app bundle: the window, the tango binary it ships as its sidecar, and the icon.
-  # The build is the release one, so the artifact is what a user would run.
+  # The desktop installers: the window and the tango binary it ships as its sidecar. The build
+  # is the release one, so the artifact is what a user would install.
   #
-  # On tags and on a manual run, not on every push: the job needs a macOS arm64 hosted runner,
-  # and that pool starves often enough that GitHub gives up after 15 minutes in the queue and
-  # fails the run without running a step. `gh workflow run ci` builds it any time.
+  #   macOS    Tango.app and a zip of it (desktop/package-macos.sh: sidecar, icon, signature)
+  #   Windows  the NSIS setup exe and the MSI (desktop/package.sh, tauri's bundler)
+  #   Linux    .deb, .AppImage and .rpm (desktop/package.sh), x64 and arm64
+  #
+  # On tags and on a manual run, not on every push: the macOS arm64 pool starves often enough
+  # that GitHub gives up after 15 minutes in the queue and fails the run without running a
+  # step. `gh workflow run ci` builds them any time. Each platform's job installs what it made
+  # and runs the shipped `tango` from the installed place.
   desktop-bundle:
-    name: bundle Tango.app
+    name: bundle the desktop (${{ matrix.platform }})
     needs: [desktop]
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    runs-on: macos-15
-    timeout-minutes: 40
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos
+          - os: windows-2025
+            platform: windows-x64
+          - os: ubuntu-24.04
+            platform: linux-x64
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@v1
@@ -209,9 +247,16 @@ jobs:
           workspaces: |
             tui
             desktop/src-tauri
-      # no certificate on the runner: the script falls back to an ad-hoc signature and says so
-      - run: desktop/package-macos.sh
-      - name: smoke test the bundle
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # ---- macOS: no certificate on the runner; the script falls back to an ad-hoc signature
+      - name: build (macOS)
+        if: matrix.platform == 'macos'
+        run: desktop/package-macos.sh
+      - name: smoke test the bundle (macOS)
+        if: matrix.platform == 'macos'
         run: |
           set -euo pipefail
           app=desktop/dist/Tango.app
@@ -221,9 +266,105 @@ jobs:
           # the binary works from inside the bundle, on a fresh TANGO_HOME with no config yet
           TANGO_HOME="$(mktemp -d)" "$app/Contents/MacOS/tango" doctor >/dev/null
       - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'macos'
         with:
           name: Tango-desktop-macos
           path: desktop/dist/*.zip
+          retention-days: 14
+
+      # ---- Windows: the sidecar the window's build script takes is tui/target/release/tango-tui.exe
+      # The tauri CLI comes from npm (a prebuilt binary): `cargo install tauri-cli` would compile
+      # it for minutes on every platform, once per job.
+      - name: the tauri CLI
+        if: matrix.platform != 'macos'
+        run: npm install -g @tauri-apps/cli@^2 && tauri --version
+      - name: build (Windows)
+        if: matrix.platform == 'windows-x64'
+        shell: bash
+        run: desktop/package.sh --no-install-cli
+      - name: smoke test the installers (Windows)
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem desktop/dist/Tango_*_x64-setup.exe)[0].FullName
+          # the NSIS installer, silently, for the current user — as a person's double-click ends
+          Start-Process -FilePath $setup -ArgumentList '/S' -Wait
+          $entry = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
+            Where-Object { $_.DisplayName -eq 'Tango' } | Select-Object -First 1
+          if (-not $entry) { throw 'the NSIS installer wrote no uninstall entry' }
+          # where it went: the entry's InstallLocation, else the per-user default
+          $dir = if ($entry.InstallLocation) { $entry.InstallLocation } else { Join-Path $env:LOCALAPPDATA 'Tango' }
+          $bin = Join-Path $dir 'tango.exe'
+          if (-not (Test-Path $bin)) { $bin = (Get-ChildItem $env:LOCALAPPDATA -Recurse -Filter tango.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName }
+          if (-not $bin) { throw 'no installed sidecar (tango.exe) found' }
+          & $bin --version
+          if ($LASTEXITCODE -ne 0) { throw 'the installed tango does not run' }
+          # the MSI: an administrative install unpacks it without changing the machine
+          $msi = (Get-ChildItem desktop/dist/Tango_*_x64_en-US.msi)[0].FullName
+          $out = Join-Path $env:RUNNER_TEMP 'msi'
+          Start-Process msiexec -ArgumentList "/a `"$msi`" /qn TARGETDIR=`"$out`"" -Wait
+          $sidecar = (Get-ChildItem $out -Recurse -Filter tango.exe | Select-Object -First 1)
+          if (-not $sidecar) { throw 'the MSI carries no sidecar' }
+          & $sidecar.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw 'the MSI sidecar does not run' }
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'windows-x64'
+        with:
+          name: Tango-desktop-windows-x64
+          path: desktop/dist/*.exe
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: matrix.platform == 'windows-x64'
+        with:
+          name: Tango-desktop-windows-x64-msi
+          path: desktop/dist/*.msi
+          retention-days: 14
+
+      # ---- Linux: webkit2gtk and the bundle tools; `rpm` is what the bundler shells out to
+      - name: dependencies (Linux)
+        if: startsWith(matrix.platform, 'linux')
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf rpm file
+      - name: build (Linux)
+        if: startsWith(matrix.platform, 'linux')
+        run: desktop/package.sh --no-install-cli
+      - name: smoke test the packages (Linux)
+        if: startsWith(matrix.platform, 'linux')
+        run: |
+          set -euo pipefail
+          deb=$(ls desktop/dist/Tango_*.deb)
+          sudo apt-get install -y -q "./$deb"
+          /usr/bin/tango --version
+          # the installed binary works on a fresh TANGO_HOME with no config yet
+          TANGO_HOME="$(mktemp -d)" /usr/bin/tango doctor >/dev/null
+          test -x /usr/bin/tango-desktop
+          dpkg -s tango | grep -q 'Status: install ok installed'
+          # the rpm is a well-formed package that names the same files
+          rpm -qlp desktop/dist/Tango_*.rpm | grep -qx /usr/bin/tango
+          # the AppImage unpacks to a tree whose sidecar runs
+          app=$(ls desktop/dist/Tango_*.AppImage)
+          chmod +x "$app"
+          "$app" --appimage-extract >/dev/null
+          ./squashfs-root/usr/bin/tango --version
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.platform, 'linux')
+        with:
+          name: Tango-desktop-${{ matrix.platform }}
+          path: desktop/dist/*.deb
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.platform, 'linux')
+        with:
+          name: Tango-desktop-${{ matrix.platform }}
+          path: desktop/dist/*.AppImage
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        if: startsWith(matrix.platform, 'linux')
+        with:
+          name: Tango-desktop-${{ matrix.platform }}
+          path: desktop/dist/*.rpm
           retention-days: 14
 
   release:
@@ -246,16 +387,28 @@ jobs:
           path: out
           pattern: tango-*
           merge-multiple: true
+      # the desktop installers ride along. They are built by their own jobs; when one did not
+      # run or failed, the command-line packages are still released — so this step may miss.
+      - uses: actions/download-artifact@v8
+        continue-on-error: true
+        with:
+          path: out
+          pattern: Tango-desktop-*
+          merge-multiple: true
       - name: checksums
         run: |
           cd out
           sha256sum tango-*.tar.gz tango-*.zip > SHA256SUMS
+          # the desktop packages, when this run made them
+          ls Tango_* 2>/dev/null | xargs -r sha256sum >> SHA256SUMS
           cat SHA256SUMS
       - name: GitHub release
         run: |
           version="${GITHUB_REF_NAME#v}"
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           assets=(out/tango-*.tar.gz out/tango-*.zip out/SHA256SUMS)
+          # the desktop installers, when this run made them
+          for f in out/Tango_*; do [ -e "$f" ] && assets+=("$f"); done
           if [ -f "$notes" ]; then
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" --notes-file "$notes"
           else
