@@ -529,6 +529,8 @@ enum Pending {
     Autorun,
     /// /flow [on|off]: this session's plan switch. Review is `/flow review`, a turn of its own.
     Flow,
+    /// /discuss on/off: the reply carries what is in force now
+    Discuss,
     BubbleFill,
     Hygiene,
     HygieneAck,
@@ -1386,6 +1388,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Plan mode on/off: no writes at all, an execution plan only",
     ),
     (
+        "/discuss [主题]",
+        "先讨论：只读，说清理解再问“我的理解是否正确”，你确认后才执行",
+        "Discuss first: read-only, the understanding is restated and confirmed before anything runs",
+    ),
+    (
         "/flow [on|off|review]",
         "本会话：需要时先用 plan 角色写计划。复查只在 /flow review",
         "This session: plan with the plan role when needed. Review only on /flow review",
@@ -1926,6 +1933,8 @@ enum QuickAct {
     Finish,
     Retry,
     Plan,
+    /// fills `/discuss ` in the input box instead of sending anything
+    Discuss,
 }
 
 #[derive(Clone, Debug)]
@@ -2837,6 +2846,9 @@ pub struct App {
     queue_auto_append: bool,
     /// plan mode badge (/plan)
     plan_mode: bool,
+    /// /flow and /discuss in force (serve's `hello`, then its replies): the status bar says so
+    flow_on: bool,
+    discuss_on: bool,
     /// active /goal text (badge)
     goal_text: Option<String>,
     /// tool detail level: 0 compact / 1 default / 2 full (/density)
@@ -3048,6 +3060,8 @@ impl App {
             queue_collapsed: false,
             input_note: None,
             plan_mode: false,
+            flow_on: false,
+            discuss_on: false,
             goal_text: None,
             pending: Vec::new(),
             permission: None,
@@ -7136,6 +7150,20 @@ impl App {
                 let id = serve.command("set_plan", vec![("on", Value::Bool(on))]);
                 self.pending.push((id, Pending::Plan));
             }
+            "/discuss" => {
+                let topic = rest.trim();
+                if topic.eq_ignore_ascii_case("off") || topic == "退出" {
+                    let id = serve.command("discuss", vec![("on", Value::String("off".into()))]);
+                    self.pending.push((id, Pending::Discuss));
+                } else if topic.is_empty() {
+                    // the invitation and the half-typed command: the topic is what comes next
+                    self.discuss_prefill();
+                } else {
+                    let id = serve.command("discuss", vec![("on", Value::String("on".into()))]);
+                    self.pending.push((id, Pending::Discuss));
+                    self.commit_prompt(serve, topic, None);
+                }
+            }
             "/flow" => {
                 let want = rest.trim();
                 if want == "review" {
@@ -10537,13 +10565,29 @@ impl App {
     /// approval, the run-to-the-end, the retry, the plan-first. Picking one sends it.
     /// The 下一步 panel: the replies that end most turns, in the choices panel (the one
     /// place for every such list). Picking one sends its preset, or takes the next todo.
+    /// /discuss with no topic (and the quick replies' 先讨论 row): say what happens next, then
+    /// put the command in the input box with the cursor after the space, waiting for the topic.
+    fn discuss_prefill(&mut self) {
+        self.push(
+            t(
+                "好的，先讨论，你我达成一致后，按你的指令执行。",
+                "All right — we discuss first; once we agree, I act on your word.",
+            ),
+            Tone::Muted,
+        );
+        self.input = "/discuss ".chars().collect();
+        self.cursor = self.input.len();
+        self.popup = None;
+    }
+
     fn open_quick_picker(&mut self) {
-        let rows: [(QuickAct, &str, &str, &str); 5] = [
+        let rows: [(QuickAct, &str, &str, &str); 6] = [
             (QuickAct::Next, t("下一步", "next"), t("下一步做什么？给一个具体建议", "What should happen next? One concrete suggestion"), NEXT_PROMPT),
             (QuickAct::Go, t("去做", "go ahead"), t("同意上一条提议，现在就做", "Approve the last proposal, do it now"), GO_AHEAD_PROMPT),
             (QuickAct::Finish, t("做完为止", "all the way"), t("不用中途确认，做完再汇报", "No checkpoint questions; report when it is done"), KEEP_GOING_PROMPT),
             (QuickAct::Retry, t("重试", "retry"), t("再试一次；再失败就换办法", "Try again; a different way if it fails again"), RETRY_PROMPT),
             (QuickAct::Plan, t("先讲计划", "plan first"), t("先给计划，批准后再动手", "The plan first; act after I approve it"), PLAN_FIRST_PROMPT),
+            (QuickAct::Discuss, t("先讨论", "discuss"), t("先谈清楚再动手；你确认后我才执行（填入 /discuss）", "Talk it through first; I act once you confirm (fills /discuss)"), ""),
         ];
         let mut options: Vec<ChoiceOption> = rows
             .iter()
@@ -10589,6 +10633,10 @@ impl App {
             }
             return;
         }
+        if act == QuickAct::Discuss {
+            self.discuss_prefill();
+            return;
+        }
         let prompt = match act {
             QuickAct::Next => NEXT_PROMPT,
             QuickAct::Go => GO_AHEAD_PROMPT,
@@ -10596,6 +10644,8 @@ impl App {
             QuickAct::Retry => RETRY_PROMPT,
             QuickAct::Plan => PLAN_FIRST_PROMPT,
             QuickAct::Todo => NEXT_PROMPT,
+            // returned above: 先讨论 fills the input box, it sends no prompt
+            QuickAct::Discuss => NEXT_PROMPT,
         };
         self.commit_prompt(serve, prompt, Some(label.to_string()));
     }
@@ -10864,6 +10914,9 @@ impl App {
                 self.model = h.model.unwrap_or_else(|| "?".into());
                 self.model_home = h.model_home.unwrap_or_else(|| self.model.clone());
                 self.model_group = h.model_group.filter(|g| !g.is_empty());
+                // what the session is already doing (a resume included): the badges say so
+                self.flow_on = h.flow.unwrap_or(false);
+                self.discuss_on = h.discuss.unwrap_or(false);
                 self.model_flash_until = None;
                 self.effort = h.effort.unwrap_or_else(|| "off".into());
                 self.remember_effort();
@@ -11892,8 +11945,25 @@ impl App {
                                 Tone::Success,
                             );
                         }
+                        (Pending::Discuss, true) => {
+                            self.discuss_on = d["on"].as_bool().unwrap_or(false);
+                            let back = d["mode"].as_str().unwrap_or("");
+                            // serve moved the session read-only (or back): the chip follows
+                            if let Some(m) = d["mode"].as_str().filter(|m| !m.is_empty()) {
+                                self.mode = m.to_string();
+                            }
+                            self.push(
+                                if self.discuss_on {
+                                    tr!("讨论模式开：只读，先谈理解；你确认后我才执行。选「理解正确，请执行」即开始" | "Discussion on: read-only, we talk it through first. Pick \"Understood — go ahead\" and I start")
+                                } else {
+                                    tr!("讨论结束，权限回到 {back}" | "discussion over, permission back to {back}")
+                                },
+                                Tone::Success,
+                            );
+                        }
                         (Pending::Flow, true) => {
                             let on = d["on"].as_bool().unwrap_or(false);
+                            self.flow_on = on;
                             self.push(
                                 if on {
                                     t("flow 开：需要时先用 plan 角色写计划。复查要另打 /flow review", "flow on: plan with the plan role when needed. Review is a separate /flow review")
@@ -13046,7 +13116,8 @@ impl App {
                         | (Pending::HandoffList, false)
                         | (Pending::HandoffCancel, false)
                         | (Pending::Autorun, false)
-                        | (Pending::Flow, false) => {
+                        | (Pending::Flow, false)
+                        | (Pending::Discuss, false) => {
                             self.push(
                                 format!("{}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
@@ -15930,6 +16001,13 @@ impl App {
         }
         if self.goal_text.is_some() {
             segs.push((Span::styled(" ●goal ", self.theme.style(Tone::Badge)), 4));
+        }
+        // what the session is doing besides answering: plan/flow/discuss each say so
+        if self.flow_on {
+            segs.push((Span::styled(" ◆flow ", self.theme.style(Tone::Badge)), 4));
+        }
+        if self.discuss_on {
+            segs.push((Span::styled(" ✎discuss ", self.theme.style(Tone::Badge)), 4));
         }
         if self.vim {
             let mode = if self.vim_command.is_some() {
@@ -22442,6 +22520,77 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn bare_discuss_invites_the_topic_and_fills_the_input() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/discuss", &mut serve);
+        let said = app.lines.last().unwrap().text.clone();
+        assert!(said.contains("先讨论") || said.contains("discuss"), "{said}");
+        assert_eq!(app.input.iter().collect::<String>(), "/discuss ");
+        assert_eq!(app.cursor, 9, "the cursor waits after the space");
+        assert!(serve.sent.is_empty(), "nothing goes out until the topic is typed");
+
+        // the quick replies' 先讨论 row does exactly the same
+        let mut app2 = App::new();
+        let mut serve2 = Serve::mock();
+        app2.open_quick_picker();
+        let i = app2
+            .choices
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .position(|o| o.act == Some(QuickAct::Discuss))
+            .expect("a discuss row in the next-step panel");
+        app2.pick_choice(&mut serve2, i);
+        assert_eq!(app2.input.iter().collect::<String>(), "/discuss ");
+        assert!(serve2.sent.is_empty(), "picking it sends no prompt");
+    }
+
+    #[test]
+    fn a_discuss_topic_switches_the_badge_on_and_off_with_serve() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/discuss 先讲清楚要改哪几处", &mut serve);
+        let on: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(
+            (on["cmd"].as_str(), on["on"].as_str()),
+            (Some("discuss"), Some("on")),
+            "the switch goes first, so the turn is already a discussion turn"
+        );
+        let prompt: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(prompt["cmd"], "prompt");
+        assert_eq!(prompt["text"], "先讲清楚要改哪几处", "the person's words, not the brief");
+        app.frame(
+            json!({"type": "result", "id": on["id"], "ok": true, "data": {"on": true, "mode": "readonly"}}),
+            &mut serve,
+        );
+        assert!(app.discuss_on);
+        assert_eq!(app.mode, "readonly", "the chip follows what serve did");
+        let segs: String = app.status_spans(200).iter().map(|s| s.content.to_string()).collect();
+        assert!(segs.contains("discuss"), "{segs}");
+
+        // a resumed session says so from its hello, before anything is typed
+        let mut app2 = App::new();
+        let mut serve2 = Serve::mock();
+        app2.frame(json!({"type": "hello", "protocol": 1, "discuss": true, "flow": true}), &mut serve2);
+        assert!(app2.discuss_on && app2.flow_on);
+        let segs: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
+        assert!(segs.contains("discuss") && segs.contains("flow"), "{segs}");
+
+        // /discuss off: serve answers with the mode it restored
+        app.run_slash("/discuss off", &mut serve);
+        let off: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((off["cmd"].as_str(), off["on"].as_str()), (Some("discuss"), Some("off")));
+        app.frame(
+            json!({"type": "result", "id": off["id"], "ok": true, "data": {"on": false, "mode": "ask"}}),
+            &mut serve,
+        );
+        assert!(!app.discuss_on);
+        assert!(!app.status_spans(200).iter().any(|s| s.content.contains("discuss")));
+    }
+
     fn flow_review_is_a_turn_and_the_switch_stays_immediate() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -25791,7 +25940,7 @@ mod tests {
         let c = app.choices.as_ref().expect("the panel opened");
         assert!(c.quick, "it is the 下一步 panel");
         let labels: Vec<&str> = c.options.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["下一步", "下个待办", "去做", "做完为止", "重试", "先讲计划"]);
+        assert_eq!(labels, ["下一步", "下个待办", "去做", "做完为止", "重试", "先讲计划", "先讨论"]);
         assert_eq!(c.sel, 0, "what's next preselected");
         t.draw(|f| app.draw(f)).unwrap();
         // one place for every such panel: inside the input box, on the rows right under its
@@ -25801,7 +25950,7 @@ mod tests {
         // an open ?choice / predictions panel is replaced — never two panels
         app.frame(json!({"type": "predict", "options": ["looks good"]}), &mut serve);
         assert!(app.choices.as_ref().unwrap().quick, "a guess does not replace what the user opened");
-        assert_eq!(app.choices.as_ref().unwrap().options.len(), 7, "it joins as a row instead");
+        assert_eq!(app.choices.as_ref().unwrap().options.len(), 8, "it joins as a row instead");
         t.draw(|f| app.draw(f)).unwrap();
         // while the panel is open the rule is the panel's: its title and its keys, none of
         // the idle labels

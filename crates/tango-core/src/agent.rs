@@ -326,6 +326,11 @@ pub struct Live {
     /// The prompt that should plan sets `Agent::flow_once` (a user prompt, not `/review`,
     /// `/flow review`, or a sub-agent).
     pub flow: bool,
+    /// /discuss: talk it through first; prompts are discussion turns until the person picks
+    /// "理解正确，请执行". Kept per session in the log (`discuss` entries).
+    pub discuss: bool,
+    /// the permission mode /discuss interrupted, to restore when it ends
+    pub discuss_before: Option<String>,
     /// Models to try, in order. One entry means `/model` pinned that model.
     pub chain: Vec<Value>,
     /// The group name when `chain` is that group. Absent when one model is pinned.
@@ -396,6 +401,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
                 flow: false,
+                discuss: false,
+                discuss_before: None,
                 group: None,
                 skipped: Arc::new(Mutex::new(Vec::new())),
             })),

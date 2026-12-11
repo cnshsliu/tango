@@ -161,6 +161,9 @@ pub struct Hello {
     pub stale_snapshots: Value,
     /// the config switch for the launch-time prune question
     pub snapshot_ask: Option<bool>,
+    /// /flow and /discuss in force for this session: the client's badges say so at once
+    pub flow: Option<bool>,
+    pub discuss: Option<bool>,
 }
 
 impl Hello {
@@ -198,6 +201,8 @@ impl Hello {
             keys: v.get("keys").cloned().unwrap_or(Value::Null),
             tools: v.get("tools").cloned().unwrap_or(Value::Null),
             stale_snapshots: v.get("staleSnapshots").cloned().unwrap_or(Value::Null),
+            flow: flag(v, "flow"),
+            discuss: flag(v, "discuss"),
             snapshot_ask: flag(v, "snapshotAsk"),
         }
     }

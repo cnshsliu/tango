@@ -290,6 +290,30 @@ impl SessionStore {
         self.append(json!({ "kind": "flow", "ts": self.now(), "on": on }))
     }
 
+    /// /discuss on or off. Turning it on remembers the permission mode it interrupted, so
+    /// the session can go back to it on "理解正确，请执行" — also after a resume.
+    pub fn set_discuss(&mut self, on: bool, mode_before: Option<&str>) -> std::io::Result<()> {
+        self.append(json!({ "kind": "discuss", "ts": self.now(), "on": on, "modeBefore": mode_before }))
+    }
+
+    pub fn discuss_on(&self) -> bool {
+        self.visible_entries()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "discuss")
+            .and_then(|e| e["on"].as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn discuss_mode_before(&self) -> Option<String> {
+        self.visible_entries()
+            .iter()
+            .rev()
+            .find(|e| e["kind"] == "discuss")
+            .and_then(|e| e["modeBefore"].as_str())
+            .map(String::from)
+    }
+
     pub fn flow_on(&self) -> bool {
         self.visible_entries()
             .iter()
@@ -1003,6 +1027,24 @@ mod tests {
         assert!(!stored.contains("left out of this request"), "the note is projection-only");
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn the_discussion_flag_and_the_interrupted_mode_survive_a_reopen() {
+        let dir = tmp("discuss");
+        let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
+        assert!(!s.discuss_on());
+        assert_eq!(s.discuss_mode_before(), None);
+        s.set_discuss(true, Some("auto")).unwrap();
+        assert!(s.discuss_on());
+        assert_eq!(s.discuss_mode_before().as_deref(), Some("auto"));
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        assert!(re.discuss_on(), "a resumed session is still discussing");
+        assert_eq!(re.discuss_mode_before().as_deref(), Some("auto"));
+        s.set_discuss(false, None).unwrap();
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        assert!(!re.discuss_on());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn list_skips_empty_and_sorts_newest_first() {
         let dir = tmp("list");

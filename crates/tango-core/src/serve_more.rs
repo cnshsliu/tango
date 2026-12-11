@@ -145,6 +145,26 @@ impl Serve {
                 }
                 self.ok(cmd, json!({"on": self.live.lock().unwrap().flow}));
             }
+            "discuss" => {
+                let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
+                match want.as_str() {
+                    "" => {}
+                    "on" | "true" => self.set_discuss(true),
+                    "off" | "false" => self.set_discuss(false),
+                    _ => {
+                        self.fail(cmd, "discuss: on or off");
+                        return true;
+                    }
+                }
+                let (on, before) = {
+                    let l = self.live.lock().unwrap();
+                    (l.discuss, l.discuss_before.clone())
+                };
+                self.ok(
+                    cmd,
+                    json!({"on": on, "mode": self.perm.lock().unwrap().mode, "modeBefore": before}),
+                );
+            }
             "autorun" => {
                 let want = crate::jsstr::trim(&arg(cmd, "policy")).to_string();
                 let mut a = self.autorun.lock().unwrap();

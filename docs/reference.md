@@ -436,7 +436,8 @@ every UI. A client respawns the serve child with `TANGO_RESUME=<id>` (and option
 `TANGO_MODEL`); `TANGO_PICK_SESSION` (set by a bare `tango -r`) opens the session picker once serve
 says hello.
 
-Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `staleSnapshots`, …) →
+Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`,
+`staleSnapshots`, …) →
 `stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
 `task_progress`) → `message` → `turn_end` (usage, context window/tokens, running cost) → `result`
 (per command). Side questions use request-id-tagged `btw_stream` frames and never enter session
@@ -446,7 +447,8 @@ keeps the work already done, and that sentence is the next user message. `steer`
 running model call so the sentence is handled now.
 
 Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
-`set_model`, `set_mode`, `set_plan`, `set_effort`, `set_theme`, `set_mouse`, `set_clipboard`,
+`set_model`, `set_mode`, `set_plan`, `discuss`, `set_effort`, `set_theme`, `set_mouse`,
+`set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
 `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /

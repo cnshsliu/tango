@@ -160,6 +160,8 @@ impl Fixture {
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
                 flow: false,
+                discuss: false,
+                discuss_before: None,
                 chain: vec![],
                 group: None,
                 skipped: Arc::new(Mutex::new(Vec::new())),

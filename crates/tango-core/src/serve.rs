@@ -292,6 +292,27 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_confirm, discuss_directive, discuss_exec};
+
+    #[test]
+    fn the_discussion_brief_carries_the_verbatim_confirm_row_and_only_that_row_confirms() {
+        for zh in [true, false] {
+            let d = discuss_directive(zh);
+            let confirm = if zh { DISCUSS_CONFIRM_ZH } else { DISCUSS_CONFIRM_EN };
+            assert!(d.contains("?choice"), "{d}");
+            assert!(d.contains(confirm), "the row the model must reproduce: {d}");
+            assert!(d.contains(if zh { "只读" } else { "read-only" }), "{d}");
+            assert!(discuss_confirm(confirm));
+            assert!(discuss_confirm(&format!("  {confirm}  ")), "picked text may be padded");
+            assert!(!discuss_exec(zh).is_empty());
+        }
+        // a paraphrase, a longer sentence, or a quote of it is not the confirm row
+        assert!(!discuss_confirm("理解正确"));
+        assert!(!discuss_confirm("理解正确，请执行吧"));
+        assert!(!discuss_confirm("选项是 理解正确，请执行"));
+        assert!(!discuss_confirm(""));
+    }
+
     #[test]
     fn editlast_target_follows_entry_index_or_the_last_visible_turn() {
         let list = [super::Turn { entry_index: 1, end: 2, hash: None }, super::Turn { entry_index: 5, end: 9, hash: None }];
@@ -488,6 +509,54 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
         effort,
         model_note,
     })
+}
+
+/// The one row a discussion ends on, in either interface language. `?choice` strips the
+/// number, so what the person picks is exactly one of these.
+pub(crate) const DISCUSS_CONFIRM_ZH: &str = "理解正确，请执行";
+pub(crate) const DISCUSS_CONFIRM_EN: &str = "Understood — go ahead";
+
+pub(crate) fn discuss_confirm(text: &str) -> bool {
+    let t = crate::jsstr::trim(text);
+    t == DISCUSS_CONFIRM_ZH || t == DISCUSS_CONFIRM_EN
+}
+
+/// The brief every discussion turn carries. The model must not act (read-only backs that
+/// up), must say what it understood and ask whether it got it right, and must end with the
+/// confirm row verbatim — the harness recognises that row, not a paraphrase.
+pub(crate) fn discuss_directive(zh: bool) -> String {
+    if zh {
+        format!(
+            "[讨论模式 /discuss] 现在不是执行阶段：不要修改任何文件，也不要运行有副作用的命令（只读权限已开启）。\n\
+             1. 用你自己的话复述你对用户需求的理解：目标、范围、约束，以及你不确定或觉得矛盾的地方。\n\
+             2. 有必要时提出最关键的 1-3 个澄清问题。\n\
+             3. 结尾必须问“我的理解是否正确？”，并原样输出下面这个 ?choice 块（不要增加或改写选项）：\n\n\
+             ?choice\n\
+             1. {DISCUSS_CONFIRM_ZH}\n\
+             \x20  讨论结束，按刚才达成的理解开始执行\n\n\
+             用户接下来可能选这一项，也可能继续补充或纠正；若他补充或纠正，就更新理解后再次复述并询问。\n\n用户这次说："
+        )
+    } else {
+        format!(
+            "[Discussion mode /discuss] This is not the execution stage: change no files and run nothing with side effects (read-only is on).\n\
+             1. In your own words, say what you understand of the request: the goal, the scope, the constraints, and anything unclear or contradictory.\n\
+             2. Ask the one to three questions that matter most, if any.\n\
+             3. End by asking \"Did I get that right?\", and reproduce this ?choice block verbatim (no extra or reworded options):\n\n\
+             ?choice\n\
+             1. {DISCUSS_CONFIRM_EN}\n\
+             \x20  End the discussion and act on what we agreed\n\n\
+             The person may pick that row, or add and correct; if they do, revise your understanding and ask again.\n\nWhat they said this time:"
+        )
+    }
+}
+
+/// The prompt the confirm row becomes.
+pub(crate) fn discuss_exec(zh: bool) -> &'static str {
+    if zh {
+        "用户已确认你的理解正确，讨论结束。现在按刚才讨论并确认的理解执行；讨论中若有补充或修正，以最新达成的理解为准。"
+    } else {
+        "The person confirmed your understanding; the discussion is over. Act on what we discussed and agreed — where anything was added or corrected along the way, the latest understanding wins."
+    }
 }
 
 fn model_not_found(err: &str) -> bool {
@@ -1469,6 +1538,8 @@ pub fn run(mut args: Args) -> i32 {
         compact_at,
         total_cost_usd: 0.0,
         flow: false,
+        discuss: false,
+        discuss_before: None,
         chain,
         group,
         skipped: Arc::new(Mutex::new(Vec::new())),
@@ -1634,6 +1705,7 @@ impl Serve {
             "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "modelHome": home, "cwd": cwd,
             "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
             "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
+            "discuss": self.live.lock().unwrap().discuss, "flow": self.live.lock().unwrap().flow,
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
         });
         let o = f.as_object_mut().unwrap();
@@ -1846,6 +1918,45 @@ impl Serve {
 }
 
 impl Serve {
+    /// /discuss on or off. While on, the session is read-only and the mode it interrupted is
+    /// kept — in the log too, so a resumed discussion goes back to it just the same.
+    fn set_discuss(&self, on: bool) {
+        if on {
+            let mut live = self.live.lock().unwrap();
+            if live.discuss {
+                return;
+            }
+            let mut perm = self.perm.lock().unwrap();
+            let before = perm.mode.clone();
+            live.discuss_before = Some(before.clone());
+            live.discuss = true;
+            perm.mode = "readonly".into();
+            let _ = self.st().set_discuss(true, Some(&before));
+        } else {
+            let before = self.live.lock().unwrap().discuss_before.take();
+            self.live.lock().unwrap().discuss = false;
+            if let Some(m) = before.filter(|m| ["confirm", "ask", "auto", "readonly"].contains(&m.as_str())) {
+                self.perm.lock().unwrap().mode = m;
+            }
+            let _ = self.st().set_discuss(false, None);
+        }
+    }
+
+    /// What the model is actually asked while /discuss is on. The person's own words are the
+    /// display either way: the discussion brief rides in front of them, and the confirm line
+    /// becomes the execution brief (and ends the discussion).
+    fn discuss_rewrite(&self, text: String) -> String {
+        if !self.live.lock().unwrap().discuss {
+            return text;
+        }
+        let zh = self.ui("zh", "en") == "zh";
+        if discuss_confirm(&text) {
+            self.set_discuss(false);
+            return discuss_exec(zh).to_string();
+        }
+        format!("{}\n\n{}", discuss_directive(zh), text)
+    }
+
     fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
         let text = cmd["text"].as_str().unwrap_or("").to_string();
         let paths: Vec<String> = cmd["images"]
@@ -1863,6 +1974,9 @@ impl Serve {
         if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
             return self.fail(cmd, "prompt: empty text");
         }
+        // /discuss rewrites what the model is asked (the person's words stay the display):
+        // a discussion turn while it is on, an execution turn on the confirm line
+        let text = self.discuss_rewrite(text);
         self.merge_inbox();
         self.receive_mail();
         self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
@@ -1887,7 +2001,9 @@ impl Serve {
             self.check_subtasks_later();
         }
         // the prediction rides on the worker like any turn: never concurrent with one
-        if idle && self.last_stop.lock().unwrap().as_str() == "stop" {
+        // no guesses of a next reply while a discussion is on: the only next step offered is
+        // the discussion's own "理解正确，请执行" row, and a second suggestion would crowd it
+        if idle && !self.live.lock().unwrap().discuss && self.last_stop.lock().unwrap().as_str() == "stop" {
             if let Some(tx) = self.jobs.lock().unwrap().as_ref() {
                 let _ = tx.send(Job::Predict);
             }
@@ -2198,6 +2314,7 @@ impl Serve {
 
 const IMMEDIATE: &[&str] = &[
     "set_mode",
+    "discuss",
     "set_plan",
     "set_effort",
     "status",
@@ -2359,6 +2476,14 @@ fn run_serve(
     agent.live = sv.live.clone();
     if sv.st().flow_on() {
         sv.live.lock().unwrap().flow = true;
+    }
+    // a resumed discussion is still a discussion, and the mode it goes back to is in the log
+    if sv.st().discuss_on() {
+        sv.live.lock().unwrap().discuss = true;
+        let before = sv.st().discuss_mode_before();
+        let mut perm = sv.perm.lock().unwrap();
+        perm.mode = "readonly".into();
+        sv.live.lock().unwrap().discuss_before = before;
     }
     agent.inbox = sv.inbox.clone();
     agent.abort = sv.abort.clone();
