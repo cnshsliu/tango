@@ -1191,8 +1191,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/todo [text|编号|show|hide]",
-        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo show 让待办和备查常驻输入框上方",
-        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo show keeps the list and /someday notes above the input",
+        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · 待办和备查默认常驻输入框上方，/todo hide 关掉",
+        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · the list and /someday notes stand above the input by default (/todo hide closes it)",
     ),
     (
         "/problems",
@@ -2741,7 +2741,11 @@ pub struct App {
     todo_dialog: bool,
     /// /todo show: the list (and the /someday notes) stay in a panel above the input until
     /// /todo hide. The dialog (`/todo` bare) is a separate, momentary thing.
+    /// On by default: the list shows itself when there is something on it, and the first time
+    /// it appears the chat says how to stop it (`/todo hide`, remembered in todos.json).
     todo_persist: bool,
+    /// the `/todo hide` hint has been said once per session
+    todo_panel_hinted: bool,
     /// the /someday list, as serve last answered it: (number, when, text)
     someday_items: Vec<(u64, String, String)>,
     /// where the standing panel was drawn last frame
@@ -3011,7 +3015,8 @@ impl App {
             notes_loaded: false,
             notes_home: None,
             todo_dialog: false,
-            todo_persist: false,
+            todo_persist: true,
+            todo_panel_hinted: false,
             someday_items: Vec::new(),
             todo_panel_area: Rect::default(),
             todo_buttons: Vec::new(),
@@ -4212,6 +4217,40 @@ impl App {
     }
 
     /// Load this directory's saved notes (once, when the serve cwd is first known).
+    /// The panel's on/off, kept beside the notes in `todos.json` under a key of its own (the
+    /// per-directory note lists are untouched).
+    /// Once per session, when the standing panel first has something in it: say that it is
+    /// there and how to stop it.
+    fn maybe_announce_panel(&mut self) {
+        if !self.todo_persist
+            || self.todo_panel_hinted
+            || (!self.todos.is_empty() || !self.someday_items.is_empty()) == false
+        {
+            return;
+        }
+        self.todo_panel_hinted = true;
+        self.push(
+            t(
+                "待办和备查显示在输入框上方 · /todo hide 关掉（会记住）",
+                "to-dos and kept notes show above the input · /todo hide closes it (remembered)",
+            ),
+            Tone::Muted,
+        );
+    }
+
+    fn save_panel_flag(&self, on: bool) {
+        let Some(file) = self.notes_file() else { return };
+        let mut all: serde_json::Map<String, Value> = fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        all.insert("panel".into(), json!({"on": on}));
+        if let Some(dir) = file.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(&file, serde_json::to_string(&Value::Object(all)).unwrap_or_default());
+    }
+
     fn load_notes(&mut self) {
         let Some(file) = self.notes_file() else { return };
         if self.notes_loaded {
@@ -4222,6 +4261,9 @@ impl App {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        if let Some(on) = all.get("panel").and_then(|v| v["on"].as_bool()) {
+            self.todo_persist = on;
+        }
         let Some(list) = all.get(&self.notes_key()).and_then(|v| v.as_array()) else { return };
         let mut at = note_slot(&self.todos);
         let mut purged = false;
@@ -6763,6 +6805,7 @@ impl App {
                 let note = rest.trim();
                 if note.eq_ignore_ascii_case("show") {
                     self.todo_persist = true;
+                    self.save_panel_flag(true);
                     let id = serve.command("someday", vec![("text", Value::String(String::new()))]);
                     self.pending.push((id, Pending::Someday));
                     self.push(
@@ -6771,6 +6814,7 @@ impl App {
                     );
                 } else if note.eq_ignore_ascii_case("hide") {
                     self.todo_persist = false;
+                    self.save_panel_flag(false);
                     self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
                 } else if let Ok(idx) = note.parse::<usize>() {
                     let n = self.todos.len();
@@ -6795,6 +6839,7 @@ impl App {
                         self.push(tr!("已记下：{note}" | "Noted: {note}"), Tone::Success);
                     }
                     self.todo_dialog = true;
+                    self.maybe_announce_panel();
                 } else {
                     self.todo_dialog = !self.todo_dialog;
                     self.todo_sel = 0;
@@ -10969,6 +11014,11 @@ impl App {
                 self.mode = h.mode.unwrap_or_else(|| "?".into());
                 self.serve_cwd = h.cwd.map(Into::into);
                 self.load_notes();
+                // the standing panel needs the kept ideas, which live in serve
+                if self.todo_persist {
+                    let id = serve.command("someday", vec![("text", Value::String(String::new()))]);
+                    self.pending.push((id, Pending::Someday));
+                }
                 self.session = short_session(h.session_id.as_deref().unwrap_or("?")).to_string();
                 self.session_full = h.session_id.clone().unwrap_or_default();
                 self.serve_branch = h.branch.unwrap_or_default();
@@ -12234,6 +12284,7 @@ impl App {
                                         )
                                     })
                                     .collect();
+                                self.maybe_announce_panel();
                                 if items.is_empty() {
                                     self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
                                 }
@@ -13481,7 +13532,15 @@ impl App {
         if !self.todo_persist {
             return 0;
         }
+        // while a question is on screen, the panel would only repeat it: the panel waits
+        if self.choices.as_ref().is_some_and(|c| !self.choices_collapsed) {
+            return 0;
+        }
+        // an empty panel would only eat rows: it appears with its first entry
         let rows = self.todos.len().min(6) + self.someday_items.len().min(3);
+        if rows == 0 {
+            return 0;
+        }
         ((rows as u16) + 2).min(term_h / 4).max(3)
     }
 
@@ -22638,6 +22697,50 @@ mod tests {
 
     #[test]
     #[test]
+    fn the_standing_panel_is_on_by_default_and_hide_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("tango-panel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // a new session: on, and the panel says how to stop it once there is something to see
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        assert!(app.todo_persist, "shown by default");
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        let said: String = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(said.contains("/todo hide"), "the hint names the way out: {said}");
+        // it is not repeated on every entry
+        app.run_slash("/todo 补测试", &mut serve);
+        assert_eq!(
+            app.lines.iter().filter(|l| l.text.contains("/todo hide")).count(),
+            1,
+            "said once per session"
+        );
+
+        // hide: off, and remembered
+        app.run_slash("/todo hide", &mut serve);
+        assert!(!app.todo_persist);
+        let mut again = App::new();
+        again.notes_home = Some(dir.clone());
+        again.load_notes();
+        assert!(!again.todo_persist, "the next window keeps it closed");
+
+        // show again, remembered the other way
+        let mut again2 = App::new();
+        let mut serve2 = Serve::mock();
+        again2.notes_home = Some(dir.clone());
+        again2.load_notes();
+        again2.run_slash("/todo show", &mut serve2);
+        assert!(again2.todo_persist);
+        let mut third = App::new();
+        third.notes_home = Some(dir.clone());
+        third.load_notes();
+        assert!(third.todo_persist);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn todo_by_number_goes_and_does_that_one() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -26406,6 +26509,7 @@ mod tests {
     #[test]
     fn a_choices_panel_taller_than_the_screen_is_clipped_not_drawn_over_the_input() {
         let mut app = App::new();
+        app.todo_persist = false; // this test is about the choices panel, not the standing list
         let mut serve = Serve::mock();
         app.busy = true;
         app.prompt_id = 7;
@@ -26979,6 +27083,7 @@ mod tests {
 
     #[test]
     fn stand_in_ask_is_not_repeated_under_the_title() {
+        // (the standing to-do panel is off: this is about the choices panel's first row)
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -27011,6 +27116,7 @@ mod tests {
     #[test]
     fn the_choices_panel_is_the_top_of_the_input_box_at_any_width() {
         let mut app = App::new();
+        app.todo_persist = false;
         app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
         use ratatui::{Terminal, backend::TestBackend};
