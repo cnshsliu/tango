@@ -425,8 +425,14 @@ function onFrame(f) {
       } else if (what === 'history') {
         loadHistory(f.data?.items ?? []);
       } else if (what === 'model-switch') {
-        if (!f.ok) toast(f.error ?? 'cannot switch', 5000);
-        else renderStatus();
+        if (!f.ok) {
+          toast(f.error ?? 'cannot switch', 5000);
+          // a group config.json does not define: serve's explanation stays in the chat
+          // (the terminal grows the input box for it; here it is a line of its own)
+          if (f.data?.help) view.lines.push({ kind: 'notice', text: f.data.help });
+        } else {
+          renderStatus();
+        }
       } else if (what === 'mode') {
         if (!f.ok) toast(f.error ?? 'cannot set the mode', 5000);
       }

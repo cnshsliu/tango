@@ -506,7 +506,7 @@ Every key the core reads, what it does and what sets it:
 | key | what it does | set by |
 | --- | --- | --- |
 | `model` | default model id | `/model <id>` |
-| `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one). `/model ` always offers the suggested names `fast` and `smart`; until `groups` defines one it comes back in the `models` reply under `groupsMissing`, and choosing it explains how to configure it instead of switching. A model that rereads one file region five times is skipped for the process and the next member continues. The repeats are left out of later requests even when the model stays (a pinned model continues once; a second run stops the turn) | edit |
+| `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one). `/model ` always offers the suggested names `fast` and `smart`; until `groups` defines one it comes back in the `models` reply under `groupsMissing`, and choosing it keeps the current model: the failed reply carries the explanation as `data.help` (the TUI shows it as a panel on the input box, Esc to close; the desktop window as a line in its chat). A model that rereads one file region five times is skipped for the process and the next member continues. The repeats are left out of later requests even when the model stays (a pinned model continues once; a second run stops the turn) | edit |
 | `roles` | models for `driver`, `subagent`, `longContext`, `plan` (an id, a group, or an array) | `/agents` |
 | `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |
 | `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |

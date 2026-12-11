@@ -856,7 +856,7 @@ impl Serve {
         };
         let is_group = grouped.is_some();
         // A suggested group the config does not define is not a fuzzy model query: say how
-        // to set it up (kept in the transcript), keep the current model.
+        // to set it up, and keep the current model.
         if grouped.is_none() && !q.contains('/') && crate::config::SUGGESTED_GROUPS.contains(&q.as_str()) {
             let zh = self.ui("zh", "en") == "zh";
             let ids: Vec<String> = models
@@ -864,8 +864,14 @@ impl Serve {
                 .filter(|m| crate::config::has_key(m))
                 .filter_map(|m| m["id"].as_str().map(str::to_string))
                 .collect();
-            self.out.send(json!({"type": "notice", "text": crate::config::group_help(&q, &ids, zh)}));
-            return self.fail(cmd, crate::config::group_missing_short(&q, zh));
+            // the long text rides on the failed reply, not into the transcript: the TUI opens
+            // it under the input box, the desktop window puts it in its chat
+            return self.reply(
+                cmd,
+                false,
+                Some(json!({"help": crate::config::group_help(&q, &ids, zh)})),
+                Some(crate::config::group_missing_short(&q, zh)),
+            );
         }
         let (model, chain, saved_name) = if let Some(chain) = grouped {
             let model = chain[0].clone();

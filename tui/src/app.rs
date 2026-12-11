@@ -850,6 +850,22 @@ enum PopKind {
     History,
 }
 
+/// A long note attached to the input box: why a `/model` choice did not switch (a group
+/// `config.json` does not define) and how to set it up. It is drawn as rows directly above
+/// the input — the box growing to explain itself, not a message joining the transcript —
+/// and leaves on Esc or with the next prompt sent.
+#[derive(Default)]
+struct InputNote {
+    text: String,
+    /// `text` wrapped at `rows_w` columns
+    rows: Vec<String>,
+    rows_w: usize,
+    /// the first row drawn
+    scroll: usize,
+    /// rows drawn (the panel's inner height), for scrolling by a page
+    visible: usize,
+}
+
 struct Popup {
     items: Vec<String>,
     descs: Vec<String>,
@@ -2665,12 +2681,16 @@ pub struct App {
     /// the Queued panel fixed above the input (grok's queue): its title row is the
     /// collapse toggle, each prompt row carries a Steer button — rects rebuilt every draw
     queue_area: Rect,
+    /// the note under the input (see [`InputNote`]); `Rect::default()` when there is none
+    note_area: Rect,
     queue_header_area: Rect,
     queue_steer_buttons: Vec<(Rect, usize)>,
     /// the same rows' Cancel (leaves the queue) and Edit (back to the input box) buttons
     queue_cancel_buttons: Vec<(Rect, usize)>,
     queue_edit_buttons: Vec<(Rect, usize)>,
     queue_collapsed: bool,
+    /// the note under the input (see [`InputNote`])
+    input_note: Option<InputNote>,
     /// the model's pending ?choice — an option panel above the input box
     choices: Option<Choices>,
     /// Esc collapses the panel; the todo entry (and badge) keep it findable
@@ -2998,11 +3018,13 @@ impl App {
             ime_restore: None,
             queue_buttons: Vec::new(),
             queue_area: Rect::default(),
+            note_area: Rect::default(),
             queue_header_area: Rect::default(),
             queue_steer_buttons: Vec::new(),
             queue_cancel_buttons: Vec::new(),
             queue_edit_buttons: Vec::new(),
             queue_collapsed: false,
+            input_note: None,
             plan_mode: false,
             goal_text: None,
             pending: Vec::new(),
@@ -4516,6 +4538,30 @@ impl App {
         }
         let rows = if self.queue_collapsed { 0 } else { self.local_queue.len().min(6) as u16 };
         (rows + 2).min(term_h / 3).max(3)
+    }
+
+    /// Rows the input's note takes: as many as its text wraps to, within what the screen
+    /// can spare (the chat keeps a few rows, the input and the bars keep theirs). Wraps
+    /// the text here, at the width it will be drawn, and forgets nothing on a resize.
+    fn input_note_height(&mut self, term_h: u16, term_w: u16) -> u16 {
+        let Some(note) = self.input_note.as_mut() else {
+            return 0;
+        };
+        let inner = term_w.saturating_sub(4).max(10) as usize;
+        if note.rows_w != inner || note.rows.is_empty() {
+            note.rows = wrap_chat_rows(&[note.text.clone()], inner)
+                .into_iter()
+                .map(|r| r.text)
+                .collect();
+            note.rows_w = inner;
+        }
+        let want = note.rows.len() as u16 + 2;
+        // at most half the screen: the conversation stays readable beside it, and a text
+        // longer than that is scrolled, not squeezed in
+        let h = want.min(term_h / 2).max(4);
+        note.visible = h.saturating_sub(2) as usize;
+        note.scroll = note.scroll.min(note.rows.len().saturating_sub(note.visible));
+        h
     }
 
     /// Open an image in the system viewer (macOS Preview / xdg-open). The TUI shows a
@@ -9156,6 +9202,8 @@ impl App {
         display: Option<String>,
         images: Vec<String>,
     ) {
+        // a note under the input explained the last thing typed there; a new prompt moves on
+        self.input_note = None;
         self.turn_started = Some(std::time::Instant::now());
         self.turn_chars = 0;
         self.last_output = self.turn_started;
@@ -10028,6 +10076,28 @@ impl App {
                     return;
                 }
                 _ => {}
+            }
+        }
+        // the input's note goes before anything those keys mean elsewhere: Esc closes it,
+        // PgUp/PgDn scroll it a page
+        if self.input_note.is_some() {
+            let up = self.keys.matches(Action::PageUp, k);
+            let down = self.keys.matches(Action::PageDown, k);
+            if k.code == KeyCode::Esc && k.modifiers == KeyModifiers::NONE {
+                self.input_note = None;
+                return;
+            }
+            if up || down {
+                if let Some(note) = self.input_note.as_mut() {
+                    let step = note.visible.max(1);
+                    let most = note.rows.len().saturating_sub(note.visible);
+                    note.scroll = if up {
+                        note.scroll.saturating_sub(step)
+                    } else {
+                        (note.scroll + step).min(most)
+                    };
+                }
+                return;
             }
         }
         if ctrl && k.code == KeyCode::Char('e') && self.popup.is_none() {
@@ -11483,7 +11553,22 @@ impl App {
                                 self.request_viewer(v);
                             }
                         }
+                        (Pending::Model, false) => {
+                            // a group `config.json` does not define: serve sent the
+                            // explanation. It belongs to what was just typed, so it opens
+                            // under the input box instead of joining the transcript
+                            let help = d["help"].as_str().unwrap_or("").to_string();
+                            if help.is_empty() {
+                                self.push(
+                                    format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
+                            } else {
+                                self.input_note = Some(InputNote { text: help, ..Default::default() });
+                            }
+                        }
                         (Pending::Model, true) => {
+                            self.input_note = None;
                             self.model = d["model"].as_str().unwrap_or("?").into();
                             self.model_home = d["modelHome"]
                                 .as_str()
@@ -13810,6 +13895,8 @@ impl App {
         // the Queued panel sits right above the input, under the choices panel; the chat
         // gives up the rows (grok's queue)
         let queue_h = self.queue_panel_height(area.height);
+        // the input's own note sits on the input's top edge, under the queue
+        let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
         let footer_h = u16::from(area.height >= 24);
         // the choices panel: as tall as its rows, within what the screen can spare (the
@@ -13817,22 +13904,43 @@ impl App {
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + 3 + 1),
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + 3 + 1),
         );
-        let chat_h = self
-            .chat_height(area, input_h)
-            .saturating_sub(panel_h as usize + jump_h as usize + queue_h as usize + footer_h as usize);
-        let [chat_a, jump_a, panel_a, queue_a, input_a, footer_a, status_a] = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(jump_h),
-            Constraint::Length(panel_h),
-            Constraint::Length(queue_h),
-            Constraint::Length(input_h),
-            Constraint::Length(footer_h),
-            Constraint::Length(1),
-        ])
-        .areas(area);
+        let chat_h = self.chat_height(area, input_h).saturating_sub(
+            panel_h as usize
+                + jump_h as usize
+                + queue_h as usize
+                + note_h as usize
+                + footer_h as usize,
+        );
+        let [chat_a, jump_a, panel_a, queue_a, note_a, input_a, footer_a, status_a] =
+            Layout::vertical([
+                Constraint::Min(1),
+                Constraint::Length(jump_h),
+                Constraint::Length(panel_h),
+                Constraint::Length(queue_h),
+                Constraint::Length(note_h),
+                Constraint::Length(input_h),
+                Constraint::Length(footer_h),
+                Constraint::Length(1),
+            ])
+            .areas(area);
         self.queue_area = queue_a;
+        self.note_area = note_a;
+        if note_h > 0 && let Some(note) = &self.input_note {
+            let title = tr!(
+                "关于模型组 · Esc 关闭 · PgUp/PgDn 滚动" | "About model groups · Esc closes · PgUp/PgDn scroll"
+            );
+            let inner = crate::dialog::render_dialog_plain(f, note_a, &title, self.theme);
+            let rows: Vec<Line> = note
+                .rows
+                .iter()
+                .skip(note.scroll)
+                .take(inner.height as usize)
+                .map(|r| Line::styled(r.clone(), self.theme.style(Tone::Text)))
+                .collect();
+            f.render_widget(Paragraph::new(rows), inner);
+        }
         self.mode_area = Rect::default();
         self.model_area = Rect::default();
         self.effort_area = Rect::default();
@@ -14896,7 +15004,9 @@ impl App {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
                 x: 0,
-                y: if queue_h > 0 {
+                y: if note_h > 0 {
+                    note_a.y
+                } else if queue_h > 0 {
                     queue_a.y
                 } else {
                     input_a.y
@@ -23089,19 +23199,81 @@ mod tests {
         let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
         assert!(sent.contains("\"smart\"") && !sent.contains("flash-lite"), "{sent}");
 
-        // what serve says back is a line in the chat, not a toast that is gone in a moment
+        // what serve says back is not a line in the transcript: the failed reply carries the
+        // explanation and the input box grows to show it, right on its own top edge
+        let filler = (1..=14).map(|i| format!("第 {i} 段：模型组是一张有序名单。")).collect::<Vec<_>>().join("\n\n");
+        let help = format!("模型组 \"smart\" 还没有配置。\n\n{filler}\n\n\"smart\": [\"tknet/b\"]\n\n写好后 /model smart");
+        app.pending.push((41, Pending::Model));
         app.frame(
-            json!({"type": "notice", "text": "模型组 \"smart\" 还没有配置。\n\n\"smart\": [\"tknet/b\"]"}),
+            json!({"type": "result", "id": 41, "ok": false,
+                   "error": "模型组 \"smart\" 还没有配置", "data": {"help": help}}),
             &mut serve,
         );
-        // `push` splits on blank lines into one chat line per paragraph, each a notice
+        let chat_before = app.lines.len();
+        {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            assert!(app.note_area.height > 0, "the note is drawn");
+            assert_eq!(app.note_area.bottom(), app.input_area.y, "glued to the input's top edge");
+            assert!(app.note_area.width == 80, "{:?}", app.note_area);
+            let screen: Vec<String> = (0..24)
+                .map(|y| (0..80).map(|x| term.backend().buffer()[(x, y)].symbol().to_string()).collect())
+                .collect();
+            let shown = screen.join("\n");
+            // a wide glyph fills two cells (the second blank): compare without the spaces
+            let squashed = shown.replace(' ', "");
+            assert!(squashed.contains("还没有配置"), "{shown}");
+            // the title names the keys, and the panel leaves the chat a few rows
+            assert!(shown.contains("Esc"), "how to close it is in the title: {shown}");
+            assert!(app.note_area.y >= 3, "the chat keeps some rows: {:?}", app.note_area);
+            // a long text scrolls: only part of it is on screen at once
+            assert!(!shown.contains("/model smart"), "the rest is a PgDn away: {shown}");
+            fn screen_text(app: &mut App, term: &mut Terminal<TestBackend>) -> String {
+                term.draw(|f| app.draw(f)).unwrap();
+                (0..24)
+                    .map(|y| {
+                        (0..80)
+                            .map(|x| term.backend().buffer()[(x, y)].symbol().to_string())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+            // a page at a time: a text this long takes more than one PgDn
+            let mut after = String::new();
+            for _ in 0..12 {
+                key(&mut app, &mut serve, KeyCode::PageDown);
+                after = screen_text(&mut app, &mut term);
+                if after.contains("/model smart") {
+                    break;
+                }
+            }
+            assert!(after.contains("/model smart"), "PgDn brings the end into view: {after}");
+            assert!(!after.replace(' ', "").contains("还没有配置"), "the start has scrolled off: {after}");
+            let mut back = String::new();
+            for _ in 0..12 {
+                key(&mut app, &mut serve, KeyCode::PageUp);
+                back = screen_text(&mut app, &mut term);
+                if back.replace(' ', "").contains("还没有配置") {
+                    break;
+                }
+            }
+            assert!(back.replace(' ', "").contains("还没有配置"), "PgUp returns to the start: {back}");
+        }
+        // nothing of it joined the transcript
         let all: String = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(all.contains("模型组 \"smart\" 还没有配置。"), "{all}");
-        assert!(all.contains("\"smart\": [\"tknet/b\"]"), "the lines to add are kept: {all}");
-        assert!(
-            app.lines.iter().filter(|l| l.text.contains("还没有配置") || l.text.contains("\"smart\"")).all(|l| l.notice),
-            "{all}"
-        );
+        assert!(!all.contains("还没有配置"), "{all}");
+        assert_eq!(app.lines.len(), chat_before);
+        // Esc closes it and nothing else: no row stays reserved
+        key(&mut app, &mut serve, KeyCode::Esc);
+        assert!(app.input_note.is_none());
+        {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            assert_eq!(app.note_area.height, 0);
+        }
     }
 
     /// "/model son" ⏎ with a row highlighted: that row's whole id is the model — Enter is not

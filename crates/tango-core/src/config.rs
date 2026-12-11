@@ -346,11 +346,12 @@ pub fn offered_groups(groups: &Value, models: &[Value]) -> (Vec<String>, Vec<Str
 }
 
 /// A suggested group that was named but is not set up: the short line the command fails with.
+/// The long explanation travels beside it, in the failed reply's `help`.
 pub fn group_missing_short(name: &str, zh: bool) -> String {
     if zh {
-        format!("模型组 \"{name}\" 还没有配置 — 配置方法见上面的说明")
+        format!("模型组 \"{name}\" 还没有配置")
     } else {
-        format!("Model group \"{name}\" is not set up — how to configure it is above")
+        format!("Model group \"{name}\" is not set up")
     }
 }
 
@@ -651,7 +652,7 @@ mod tests {
         assert!(en.contains("not built in"), "{en}");
         assert_eq!(
             group_missing_short("fast", true),
-            "模型组 \"fast\" 还没有配置 — 配置方法见上面的说明"
+            "模型组 \"fast\" 还没有配置"
         );
     }
 
