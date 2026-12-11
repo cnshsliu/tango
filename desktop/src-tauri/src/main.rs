@@ -70,7 +70,7 @@ if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::Ou
         zenity.args(["--file-selection", "--directory", "--title=Open a folder in Tango"]);
         let mut kdialog = std::process::Command::new("kdialog");
         kdialog.args(["--title", "Open a folder in Tango", "--getexistingdirectory", "."]);
-        for cmd in [zenity, kdialog] {
+        for mut cmd in [zenity, kdialog] {
             match cmd.output() {
                 Ok(out) => return picked(out),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,

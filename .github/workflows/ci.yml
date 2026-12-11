@@ -48,6 +48,9 @@ jobs:
       # on every push; the installers are the desktop-bundle job's
       - name: the desktop window compiles (Linux)
         run: |
+          # the runner's package index can be older than the pool it mirrors: without this
+          # apt asks for versions that are gone (404) and the step ends with exit code 100
+          sudo apt-get update -q
           sudo apt-get install -y -q libwebkit2gtk-4.1-dev librsvg2-dev patchelf
           cargo build --locked --manifest-path tui/Cargo.toml
           cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
