@@ -1958,6 +1958,8 @@ enum TodoAction {
     Drop(usize),   // dismiss without acting
     Done(usize),   // a note: mark done — it leaves the list
     Work(usize),   // a note: send its text as the next prompt — go do it
+    SomedayUp(usize),  // a kept idea: make it a to-do and drop it from someday
+    SomedayDrop(usize), // a kept idea: remove it (it was never going to happen)
 }
 
 /// How bad a language-server problem is; the order is the list's (errors first).
@@ -2738,7 +2740,8 @@ pub struct App {
     /// overrides the tango home for todos.json (tests; set before load_notes)
     notes_home: Option<std::path::PathBuf>,
     /// /todo dialog open
-    todo_dialog: bool,
+    /// /todo (bare): the management view, inside the input box
+    todo_manage: bool,
     /// /todo show: the list (and the /someday notes) stay in a panel above the input until
     /// /todo hide. The dialog (`/todo` bare) is a separate, momentary thing.
     /// On by default: the list shows itself when there is something on it, and the first time
@@ -2746,10 +2749,12 @@ pub struct App {
     todo_persist: bool,
     /// the `/todo hide` hint has been said once per session
     todo_panel_hinted: bool,
-    /// the /someday list, as serve last answered it: (number, when, text)
-    someday_items: Vec<(u64, String, String)>,
+    /// the /someday list, as serve last answered it: (number, id, when, text)
+    someday_items: Vec<(u64, String, String, String)>,
     /// where the standing panel was drawn last frame
     todo_panel_area: Rect,
+    /// where the /todo manager was drawn last frame (the input box's top)
+    todo_area: Rect,
     /// clickable button rects of the /todo dialog, rebuilt every draw
     todo_buttons: Vec<(Rect, TodoAction)>,
     /// what language servers last reported per file tango edited, by file name (/problems)
@@ -3018,11 +3023,12 @@ impl App {
             working_todo: None,
             notes_loaded: false,
             notes_home: None,
-            todo_dialog: false,
+            todo_manage: false,
             todo_persist: true,
             todo_panel_hinted: false,
             someday_items: Vec::new(),
             todo_panel_area: Rect::default(),
+            todo_area: Rect::default(),
             todo_buttons: Vec::new(),
             problems: Vec::new(),
             problems_dialog: false,
@@ -3973,7 +3979,7 @@ impl App {
                 quick: false,
             });
             self.choices_collapsed = false;
-            self.todo_dialog = false;
+            self.todo_manage = false;
             self.todo_buttons.clear();
         }
     }
@@ -4165,7 +4171,7 @@ impl App {
             self.todos.remove(idx);
             self.input = text.chars().collect();
             self.cursor = self.input.len();
-            self.todo_dialog = false;
+            self.todo_manage = false;
             self.todo_buttons.clear();
         }
     }
@@ -4336,6 +4342,22 @@ impl App {
                     self.commit_prompt(serve, &prompt, Some(text));
                 }
             }
+            TodoAction::SomedayUp(i) => {
+                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else { return };
+                // it becomes a note here and is removed from the global list; the note is
+                // saved with this directory's others, so the idea is not lost in the move
+                self.todos.insert(note_slot(&self.todos), TodoItem::note(&text));
+                self.save_notes();
+                let id2 = serve.command("someday", vec![("removeId", Value::String(id))]);
+                self.pending.push((id2, Pending::Someday));
+                self.push(tr!("已转入待办：{text}" | "Moved to the to-do list: {text}"), Tone::Success);
+            }
+            TodoAction::SomedayDrop(i) => {
+                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else { return };
+                let id2 = serve.command("someday", vec![("removeId", Value::String(id))]);
+                self.pending.push((id2, Pending::Someday));
+                self.push(tr!("已移除备查：{text}" | "Removed from the kept list: {text}"), Tone::Muted);
+            }
             TodoAction::Drop(i) => {
                 if i < self.todos.len() {
                     let was_note = matches!(self.todos[i].kind, TodoKind::Note { .. });
@@ -4346,7 +4368,13 @@ impl App {
                 }
             }
         }
-        self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
+        // keep the selection on a real row (the someday section may now be shorter)
+        let n = self.todos.len();
+        let m = self.someday_items.len();
+        let last = if m > 0 { n + m } else { n.saturating_sub(1) };
+        if self.todo_sel > last || (m == 0 && self.todo_sel > n.saturating_sub(1)) {
+            self.todo_sel = last;
+        }
     }
 
     /// /todo dialog keys: ↑↓/j k pick a row, 1-9 jump to one, enter acts on it (the
@@ -4355,37 +4383,63 @@ impl App {
     /// started): the caller lets it through to the input box.
     fn todo_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) -> bool {
         let n = self.todos.len();
-        let sel = self.todo_sel.min(n.saturating_sub(1));
+        let m = self.someday_items.len();
+        // selectable rows: the entries, then (after a section rule that is never selected)
+        // the kept ideas, whose index is sel - n - 1
+        let last = if m > 0 { n + m } else { n.saturating_sub(1) };
+        let sel = self.todo_sel.min(last);
+        let on_someday = m > 0 && sel > n;
+        let someday_idx = sel.saturating_sub(n + 1);
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.todo_dialog = false;
+                self.todo_manage = false;
                 self.todo_buttons.clear();
             }
-            KeyCode::Up | KeyCode::Char('k') => self.todo_sel = sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => self.todo_sel = (sel + 1).min(n.saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => {
+                let mut t = sel.saturating_sub(1);
+                if m > 0 && t == n && n > 0 {
+                    t = n - 1; // the section rule is not a row
+                }
+                self.todo_sel = t;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                let mut t = sel + 1;
+                if m > 0 && t == n {
+                    t += 1;
+                }
+                self.todo_sel = t.min(last);
+            }
             KeyCode::Char(c @ '1'..='9') => {
                 let i = c as usize - '1' as usize;
                 if i < n {
                     self.todo_sel = i;
                 }
             }
-            KeyCode::Enter if n > 0 => {
-                // a note: go do it (send its text), not tick it done; the rest act on their row
-                let act = self.todo_primary(sel);
-                self.todo_action(serve, act);
+            KeyCode::Enter if n > 0 || m > 0 => {
+                if on_someday {
+                    self.todo_action(serve, TodoAction::SomedayUp(someday_idx));
+                } else {
+                    // a note: go do it (send its text), not tick it done; the rest act on their row
+                    let act = self.todo_primary(sel);
+                    self.todo_action(serve, act);
+                }
             }
             // x completes a note (the [完成] button) and removes it; enter works on it instead
-            KeyCode::Char('x') if n > 0 => {
+            KeyCode::Char('x') if n > 0 && !on_someday => {
                 self.todo_action(serve, TodoAction::Done(sel))
             }
-            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if n > 0 => {
-                self.todo_action(serve, TodoAction::Drop(sel))
+            KeyCode::Char('d') | KeyCode::Delete | KeyCode::Backspace if n > 0 || m > 0 => {
+                if on_someday {
+                    self.todo_action(serve, TodoAction::SomedayDrop(someday_idx));
+                } else {
+                    self.todo_action(serve, TodoAction::Drop(sel))
+                }
             }
             // typing a command wins over the dialog: `/` closes it and the key reaches the
             // input box. Before this the dialog ate everything — `/todo hide` typed with it
             // open ran its own keys instead, and its `d` deleted the selected row.
             KeyCode::Char('/') => {
-                self.todo_dialog = false;
+                self.todo_manage = false;
                 self.todo_buttons.clear();
                 return false;
             }
@@ -6856,12 +6910,14 @@ impl App {
                         self.save_notes();
                         self.push(tr!("已记下：{note}" | "Noted: {note}"), Tone::Success);
                     }
-                    self.todo_dialog = true;
+                    // recording is not managing: the note goes on the standing list and the
+                    // prompt stays yours — /todo (bare) is how you open the manager
                     self.maybe_announce_panel();
                 } else {
-                    self.todo_dialog = !self.todo_dialog;
-                    self.todo_sel = 0;
-                    if !self.todo_dialog {
+                    self.todo_manage = !self.todo_manage;
+                    // opening lands where you left it (the newest note, usually), not at the top
+                    self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
+                    if !self.todo_manage {
                         self.todo_buttons.clear();
                     }
                 }
@@ -8608,7 +8664,7 @@ impl App {
                     return false;
                 }
                 // the /todo dialog's clickable buttons
-                if self.todo_dialog
+                if self.todo_manage
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
                 {
                     let pos = Position::new(m.column, m.row);
@@ -8621,7 +8677,7 @@ impl App {
                         self.todo_action(serve, action);
                         return false;
                     }
-                    self.todo_dialog = false;
+                    self.todo_manage = false;
                     self.todo_buttons.clear();
                     return false;
                 }
@@ -8971,7 +9027,7 @@ impl App {
                             } else if self.jump_area.contains(pos) {
                                 self.jump_to_bottom();
                             } else if self.todos_fold_area.contains(pos) {
-                                self.todo_dialog = true;
+                                self.todo_manage = true;
                                 self.todo_sel = 0;
                             } else if self.chat_area.contains(pos) {
                                 self.chat_press(m.row, m.column);
@@ -9725,7 +9781,7 @@ impl App {
             self.queue_key(serve, k);
             return;
         }
-        if self.todo_dialog && !ctrl && self.todo_key(serve, k) {
+        if self.todo_manage && !ctrl && self.todo_key(serve, k) {
             // modal like /queue: its keys never reach the input box (`/` is the exception)
             return;
         }
@@ -9739,7 +9795,7 @@ impl App {
             && !self.choices_collapsed
             && self.input.is_empty()
             && !self.queue_dialog
-            && !self.todo_dialog
+            && !self.todo_manage
         {
             match k.code {
                 KeyCode::Up => {
@@ -9801,7 +9857,7 @@ impl App {
             && !self.busy
             && !self.choices_collapsed
             && !self.queue_dialog
-            && !self.todo_dialog
+            && !self.todo_manage
             && let Some(c) = &self.choices
             && let Ok(n) = self
                 .input
@@ -9827,7 +9883,7 @@ impl App {
             && !self.input.is_empty()
             && self.own_answer_focused()
             && !self.queue_dialog
-            && !self.todo_dialog
+            && !self.todo_manage
             && self.popup.is_none()
             && self.picker.is_none()
             && self.viewer.is_none()
@@ -12288,7 +12344,7 @@ impl App {
                             } else if let Some(r) = d["removed"].as_str() {
                                 self.push(tr!("✓ 已移除：{r}" | "✓ Removed: {r}"), Tone::Success);
                             }
-                            if ok && d["removed"].as_str().is_none() {
+                            if ok {
                                 let items: Vec<&Value> = d["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
                                 // kept for the standing panel too
                                 self.someday_items = items
@@ -12296,23 +12352,29 @@ impl App {
                                     .map(|it| {
                                         (
                                             it["n"].as_u64().unwrap_or(0),
+                                            it["id"].as_str().unwrap_or("").to_string(),
                                             it["createdAt"].as_str().unwrap_or("").chars().take(10).collect(),
                                             it["text"].as_str().unwrap_or("").to_string(),
                                         )
                                     })
                                     .collect();
                                 self.maybe_announce_panel();
-                                if items.is_empty() {
-                                    self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
-                                }
-                                for it in items.iter().rev().take(30) {
-                                    let when = it["createdAt"].as_str().unwrap_or("").chars().take(10).collect::<String>();
-                                    let cwd = it["cwd"].as_str().unwrap_or("");
-                                    let folder = cwd.rsplit('/').next().unwrap_or(cwd);
-                                    self.push(
-                                        tr!("{}. [{}] {}  · {}  · /someday rm {}" | "{}. [{}] {}  · {}  · /someday rm {}", it["n"].as_u64().unwrap_or(0), when, it["text"].as_str().unwrap_or(""), folder, it["n"].as_u64().unwrap_or(0)),
-                                        Tone::Muted,
-                                    );
+                                // the chat list is what a bare /someday asks for; after an add
+                                // or a move the panel above the input already shows it
+                                let bare = d["added"].as_str().is_none() && d["removed"].as_str().is_none();
+                                if bare {
+                                    if items.is_empty() {
+                                        self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
+                                    }
+                                    for it in items.iter().rev().take(30) {
+                                        let when = it["createdAt"].as_str().unwrap_or("").chars().take(10).collect::<String>();
+                                        let cwd = it["cwd"].as_str().unwrap_or("");
+                                        let folder = cwd.rsplit('/').next().unwrap_or(cwd);
+                                        self.push(
+                                            tr!("{}. [{}] {}  · {}  · /someday rm {}" | "{}. [{}] {}  · {}  · /someday rm {}", it["n"].as_u64().unwrap_or(0), when, it["text"].as_str().unwrap_or(""), folder, it["n"].as_u64().unwrap_or(0)),
+                                            Tone::Muted,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -13645,6 +13707,27 @@ impl App {
         dialog_width(width).max(3)
     }
 
+    /// Rows the /todo manager needs inside the input box: the entries, a section rule and
+    /// the kept ideas under them. 0 when it is not open (the standing panel is separate).
+    fn todo_manage_height(&self, term_h: u16) -> u16 {
+        if !self.todo_manage {
+            return 0;
+        }
+        let rows = self.todos.len().min(12)
+            + usize::from(!self.someday_items.is_empty())
+            + self.someday_items.len().min(4);
+        (rows as u16).min(term_h / 3).max(3)
+    }
+
+    /// The manager's rule: title where the work text sits, keys at the right end.
+    fn todo_manage_keys(&self) -> String {
+        t(
+            "↑↓ 选 · enter 去做 · x 完成 · d 删除 · esc 退出",
+            "↑↓ pick · enter work · x done · d delete · esc close",
+        )
+        .to_string()
+    }
+
     /// Rows the full-access acknowledgement needs inside the input box: intro, a blank,
     /// the three risks, a blank, the warning and the checkbox row. 0 when it is not up.
     fn ack_panel_height(&self) -> u16 {
@@ -13729,6 +13812,10 @@ impl App {
     /// kept ideas, capped so the conversation keeps most of the screen. 0 when it is off.
     fn todo_panel_height(&self, term_h: u16) -> u16 {
         if !self.todo_persist {
+            return 0;
+        }
+        // the manager shows the same list with its buttons: no second copy above it
+        if self.todo_manage {
             return 0;
         }
         // while a question is on screen, the panel would only repeat it: the panel waits
@@ -14337,7 +14424,8 @@ impl App {
         // takes the rule, and the picker / choices panels fall back to their own framed look
         let perm_h = self.perm_panel_height(area.width, area.height);
         let ack_h = if perm_h == 0 { self.ack_panel_height() } else { 0 };
-        let pick_h = if perm_h == 0 && ack_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
+        let manage_h = if perm_h == 0 && ack_h == 0 { self.todo_manage_height(area.height) } else { 0 };
+        let pick_h = if perm_h == 0 && ack_h == 0 && manage_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -14347,12 +14435,13 @@ impl App {
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + ack_h + pick_h + 3 + 1),
-            perm_h > 0 || ack_h > 0 || pick_h > 0,
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + ack_h + manage_h + pick_h + 3 + 1),
+            perm_h > 0 || ack_h > 0 || manage_h > 0 || pick_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
                 + pick_h as usize
+                + manage_h as usize
                 + ack_h as usize
                 + perm_h as usize
                 + todo_h as usize
@@ -14361,7 +14450,7 @@ impl App {
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, ack_a, pick_a, panel_a, input_a, footer_a, status_a] =
+        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, ack_a, manage_a, pick_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
@@ -14370,6 +14459,7 @@ impl App {
                 Constraint::Length(todo_h),
                 Constraint::Length(perm_h),
                 Constraint::Length(ack_h),
+                Constraint::Length(manage_h),
                 Constraint::Length(pick_h),
                 Constraint::Length(panel_h),
                 Constraint::Length(input_h),
@@ -15078,31 +15168,25 @@ impl App {
                 }
             }
         }
-        // the /todo dialog: every unanswered choice and side suggestion, one row each
-        if self.todo_dialog {
-            let n = self.todos.len();
-            let h = (n.min(12) as u16) + 3 + HINT_ROWS; // rows + borders + padding
-            let w = dialog_width(area.width);
-            let pop = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
+        // the /todo manager: inside the input box (its rule, its spines), every entry with
+        // its two buttons, and the kept ideas below a section rule
+        if self.todo_manage && manage_h > 0 {
+            let inner = Rect {
+                x: INPUT_X,
+                y: manage_a.y + 1,
+                width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                height: manage_h,
             };
-            self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f,
-                pop,
-                t("待办 · Todo", "To-do"),
-                t("↑↓ 选择 · enter 去做/展开/执行/答复 · x 完成 · d 删除/忽略 · esc 关闭", "↑↓ select · enter work/expand/run/answer · x done · d delete/dismiss · esc close"),
-                self.theme,
-            );
+            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            self.todo_area = manage_a;
+            let n = self.todos.len();
             self.todo_buttons.clear();
             let btn_style = self.theme.style(Tone::Badge);
             let del_style = self.theme.style(Tone::Warning);
             let iw = inner.width as usize;
             let mut y = inner.y;
             for (i, item) in self.todos.iter().enumerate() {
-                if i >= 12 || y >= inner.y + inner.height {
+                if y >= inner.y + inner.height {
                     break;
                 }
                 let ascii = self.ascii;
@@ -15148,21 +15232,14 @@ impl App {
                         TodoAction::Done(i),
                     ),
                 };
-                // a note's second button is [完成] (not a delete), so it is not warning-red
                 let b2_style = if matches!(&item.kind, TodoKind::Note { .. }) { btn_style } else { del_style };
-                // a finished note reads as struck through and dim
                 let head_style = if matches!(&item.kind, TodoKind::Note { done: true, .. }) {
                     Style::default().add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
                 } else {
                     Style::default()
                 };
                 let head: String = head.chars().take(iw.saturating_sub(22)).collect();
-                let text_area = Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width.saturating_sub(20),
-                    height: 1,
-                };
+                let text_area = Rect { x: inner.x, y, width: inner.width.saturating_sub(20), height: 1 };
                 let (marker, row_style) = if i == self.todo_sel.min(n.saturating_sub(1)) {
                     ("❯", self.theme.style(Tone::Badge))
                 } else {
@@ -15172,30 +15249,56 @@ impl App {
                     Paragraph::new(format!("{marker}{badge} {head}")).style(row_style.patch(head_style)),
                     text_area,
                 );
-                let b1 = Rect {
-                    x: inner.x + inner.width.saturating_sub(14),
-                    y,
-                    width: 7,
-                    height: 1,
-                };
-                let b2 = Rect {
-                    x: inner.x + inner.width.saturating_sub(7),
-                    y,
-                    width: 7,
-                    height: 1,
-                };
+                let b1 = Rect { x: inner.x + inner.width.saturating_sub(14), y, width: 7, height: 1 };
+                let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
                 f.render_widget(Paragraph::new(b1_label).style(btn_style), b1);
                 f.render_widget(Paragraph::new(b2_label).style(b2_style), b2);
                 self.todo_buttons.push((b1, act1));
                 self.todo_buttons.push((b2, act2));
                 y += 1;
             }
-            if n == 0 {
+            if n == 0 && self.someday_items.is_empty() {
                 f.render_widget(
                     Paragraph::new(t("（空 · /todo <内容> 记一条；Tango 的 ?choice/?suggest/?todos 也收进这里）", "(empty · /todo <text> adds one; Tango's ?choice/?suggest/?todos land here too)")),
                     inner,
                 );
             }
+            // the kept ideas: same list, different file — move one up or drop it
+            if !self.someday_items.is_empty() && y < inner.y + inner.height {
+                f.render_widget(
+                    Paragraph::new(Span::styled(
+                        format!(" ── {} ──", t("备查", "kept for later")),
+                        self.theme.style(Tone::Muted),
+                    )),
+                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                );
+                y += 1;
+                for (j, (_, _id, when, text)) in self.someday_items.iter().enumerate() {
+                    if y >= inner.y + inner.height {
+                        break;
+                    }
+                    let sel = n + 1 + j; // the section rule is not selectable; rows follow it
+                    let head: String = text.chars().take(iw.saturating_sub(26)).collect();
+                    let (marker, row_style) = if self.todo_sel == sel {
+                        ("❯", self.theme.style(Tone::Badge))
+                    } else {
+                        (" ", self.theme.style(Tone::Muted))
+                    };
+                    f.render_widget(
+                        Paragraph::new(format!("{marker}◇ [{when}] {head}")).style(row_style),
+                        Rect { x: inner.x, y, width: inner.width.saturating_sub(20), height: 1 },
+                    );
+                    let b1 = Rect { x: inner.x + inner.width.saturating_sub(16), y, width: 9, height: 1 };
+                    let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
+                    f.render_widget(Paragraph::new(t("[转待办]", "[To to-do]")).style(btn_style), b1);
+                    f.render_widget(Paragraph::new(t("[删除]", "[Delete]")).style(del_style), b2);
+                    self.todo_buttons.push((b1, TodoAction::SomedayUp(j)));
+                    self.todo_buttons.push((b2, TodoAction::SomedayDrop(j)));
+                    y += 1;
+                }
+            }
+        } else {
+            self.todo_buttons.clear();
         }
 
         // the prompt menu: a small centered dialog anchored to a user bubble
@@ -15421,7 +15524,7 @@ impl App {
                 f.render_widget(Paragraph::new(format!("{badge} {}. {head}", i + 1)).style(style), Rect { x: inner.x, y, width: inner.width, height: 1 });
                 y += 1;
             }
-            for (_, when, text) in self.someday_items.iter().take(3) {
+            for (_, _, when, text) in self.someday_items.iter().take(3) {
                 if y >= inner.y + inner.height {
                     break;
                 }
@@ -15610,14 +15713,17 @@ impl App {
         // rows as well, and its left end names the panel where the work ("空闲") otherwise
         // sits; the panel's keys take the right end
         let panel_open =
-            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0;
+            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0 && manage_h == 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
+        let manage_open = manage_h > 0 && self.todo_manage;
         let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
         } else if ack_open {
             ack_a.y
+        } else if manage_open {
+            manage_a.y
         } else if pick_open {
             pick_a.y
         } else if panel_open {
@@ -15625,7 +15731,7 @@ impl App {
         } else {
             input_a.y
         };
-        let rule_right: Vec<Span<'static>> = if perm_open || ack_open || pick_open || panel_open {
+        let rule_right: Vec<Span<'static>> = if perm_open || ack_open || manage_open || pick_open || panel_open {
             Vec::new()
         } else if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
@@ -15661,6 +15767,8 @@ impl App {
                 self.perm_view(area.width, area.height).map(|v| v.0).unwrap_or_default()
             } else if ack_open {
                 self.ack_title()
+            } else if manage_open {
+                tr!("待办管理 ({})" | "To-dos ({})", self.todos.len())
             } else if pick_open {
                 self.picker_title().to_string()
             } else if panel_open {
@@ -15714,6 +15822,16 @@ impl App {
         if ack_open {
             let keys = self.ack_keys();
             let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            if w >= 8 {
+                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
+        if manage_open {
+            let keys = self.todo_manage_keys();
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            let w = (crate::dialog::hint_first_row_width(&keys, w) + 1) as u16;
             if w >= 8 {
                 let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
                 let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
@@ -20582,6 +20700,66 @@ mod tests {
     }
 
     #[test]
+    fn the_todo_manager_is_inside_the_input_box_and_carries_the_kept_ideas() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let dir = std::env::temp_dir().join(format!("tango-todo-mgr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo 补测试", &mut serve);
+        // the kept ideas come from serve; feed one back as its reply would
+        app.someday_items = vec![(1, "id-keep-1".into(), "2026-12-11".into(), "有空清理快照".into())];
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage, "bare /todo opens the manager");
+
+        let mut t = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let top = app.todo_area;
+        assert!(top.height >= 4 && top.width == 100 && top.x == 0, "{top:?}");
+        assert_eq!(top.y + top.height, app.input_area.y, "the manager is the top of the input box");
+        assert!(app.modal_rect.is_none(), "no scrim, no centered dialog");
+        assert!(app.todo_panel_area.height == 0, "the standing panel steps aside: {:?}", app.todo_panel_area);
+        let rule: String = (0..100u16).map(|x| t.backend().buffer()[(x, top.y)].symbol().to_string()).collect();
+        let rule = rule.replace(' ', "");
+        assert!(rule.contains("待办管理(2)"), "the title is on the rule: {rule}");
+        assert!(rule.contains("esc退出"), "and the keys are too: {rule}");
+        // the box's last content row is the one the input's own rows begin on
+        let rows: Vec<String> = ((top.y + 1)..(app.input_area.y + 1))
+            .map(|y| (0..100u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>().replace(' ', ""))
+            .collect();
+        let screen = rows.join("\n");
+        assert!(screen.contains("修登录bug"), "the entries are inside: {screen}");
+        assert!(screen.contains("备查"), "the kept ideas follow under a section rule: {screen}");
+        assert!(screen.contains("有空清理快照"), "{screen}");
+        assert!(screen.contains("[转待办]") && screen.contains("[删除]"), "with their buttons: {screen}");
+        // the buttons are hit targets: 转待办 moves the idea up and asks serve to remove it
+        let up = app
+            .todo_buttons
+            .iter()
+            .find(|(_, a)| matches!(a, TodoAction::SomedayUp(_)))
+            .map(|(r, _)| *r)
+            .expect("a 转待办 target");
+        assert!(up.y > top.y && up.y <= app.input_area.y, "inside the box: {up:?} vs {:?}", app.input_area);
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: up.x,
+                row: up.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        let texts: Vec<String> = app.todos.iter().map(|t| match &t.kind { TodoKind::Note { text, .. } => text.clone(), _ => String::new() }).collect();
+        assert!(texts.iter().any(|x| x == "有空清理快照"), "it became a to-do: {texts:?}");
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!((sent["cmd"].as_str(), sent["removeId"].as_str()), (Some("someday"), Some("id-keep-1")), "removed by id, not by number: {sent}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_full_access_acknowledgement_is_inside_the_input_box() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
@@ -22148,7 +22326,7 @@ mod tests {
         assert!(!cell.style().add_modifier.contains(Modifier::BOLD), "hover tone gone off the row");
         let (x, y) = (r.x + 2, r.y);
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), x, y);
-        assert!(app.todo_dialog, "clicking the fold line opens /todo");
+        assert!(app.todo_manage, "clicking the fold line opens /todo");
     }
 
     #[test]
@@ -23010,18 +23188,20 @@ mod tests {
 
 
     #[test]
-    fn a_slash_in_the_todo_dialog_reaches_the_input_instead_of_acting_on_a_row() {
+    fn a_slash_in_the_todo_manager_reaches_the_input_instead_of_acting_on_a_row() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/todo 修登录 bug", &mut serve);
         app.run_slash("/todo 补测试", &mut serve);
-        assert!(app.todo_dialog, "the list is open");
+        assert!(!app.todo_manage, "recording does not open the manager");
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage, "bare /todo opens it");
         assert_eq!(app.todos.len(), 2);
         // the dialog used to eat this: `d` deleted the selected row, nothing was typed
         for c in "/todo hide".chars() {
             app.key(KeyCode::Char(c).into(), &mut serve);
         }
-        assert!(!app.todo_dialog, "`/` stepped the dialog aside");
+        assert!(!app.todo_manage, "`/` stepped the dialog aside");
         assert_eq!(app.input.iter().collect::<String>(), "/todo hide");
         assert_eq!(app.todos.len(), 2, "no row was deleted on the way");
         app.key(KeyCode::Enter.into(), &mut serve);
@@ -23107,7 +23287,7 @@ mod tests {
         app.run_slash("/todo 修登录 bug", &mut serve);
         app.run_slash("/todo show", &mut serve);
         assert!(app.todo_persist);
-        app.todo_dialog = false; // `/todo <text>` also opened the dialog: this test is about the panel
+        app.todo_manage = false; // `/todo <text>` also opened the dialog: this test is about the panel
         let ask: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(ask["cmd"], "someday", "the kept ideas come along");
         app.frame(
@@ -24672,12 +24852,13 @@ mod tests {
                 brief: String::new(),
             rules: Vec::new(),
             });
-            // the permission request moved inside the input box; the /todo list is one of
-            // the dialogs that still cover the screen and dim it
-            app.todo_dialog = true;
+            // the permission request, the pickers and the /todo manager all moved inside the
+            // input box; the transcript viewer is what still covers the screen and dims it
+            app.local_queue.push(QueuedPrompt::text_only("先跑一遍测试"));
+            app.queue_dialog = true;
             let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
-            let keep = app.modal_rect.expect("the /todo dialog is modal");
+            let keep = app.modal_rect.expect("the /queue dialog is modal");
             let p = DialogPalette::for_theme(theme);
             let b = term.backend().buffer();
             let mut undimmed = 0;
@@ -25074,7 +25255,7 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/todo 修复登录 bug", &mut serve);
-        app.todo_dialog = false; // the picker is opened from the idle rule, not the dialog
+        app.todo_manage = false; // the picker is opened from the idle rule, not the dialog
         app.open_quick_picker();
         // the todo row previews the first open note
         let todo = app.choices.as_ref().unwrap().options.iter().find(|o| o.act == Some(QuickAct::Todo)).unwrap();
@@ -26419,7 +26600,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_dialog_reply_button_loads_question_into_input() {
+    fn todo_manage_reply_button_loads_question_into_input() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -27657,7 +27838,7 @@ mod tests {
                 a.stream = "?choice\n1. 甲\n2. 乙\n另外 ?suggest 补测试".into();
                 a.commit_stream();
                 a.choices = None;
-                a.todo_dialog = true;
+                a.todo_manage = true;
             }),
             ("choices", |a| {
                 a.stream = "?choice\n1. 甲\n2. 乙".into();
@@ -27690,7 +27871,7 @@ mod tests {
                 "{name}: the first Esc must only close the dialog"
             );
             assert!(
-                !app.todo_dialog
+                !app.todo_manage
                     && app.picker.is_none()
                     && app.popup.is_none()
                     && !app.queue_dialog
@@ -27706,14 +27887,17 @@ mod tests {
     }
 
     #[test]
-    fn todo_with_text_adds_a_note_and_lists_everything() {
+    fn todo_with_text_adds_a_note_without_opening_the_manager() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.stream = "?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
-        // `/todo <text>`: a note goes in ahead of the model's items and the list opens on it
+        // `/todo <text>`: a note goes in ahead of the model's items, and the prompt stays
+        // yours — recording is not managing
         app.run_slash("/todo 给 tango 加星标", &mut serve);
-        assert!(app.todo_dialog);
+        assert!(!app.todo_manage, "adding a note does not open the manager");
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage);
         assert_eq!(app.todo_sel, 0);
         assert!(matches!(&app.todos[0].kind, TodoKind::Note { text, done: false } if text == "给 tango 加星标"), "notes come first");
         assert_eq!(app.todos.len(), 2, "the choice is still there: the list shows all of it");
@@ -27723,7 +27907,7 @@ mod tests {
         assert_eq!(app.todos.len(), 2);
         // a second note goes after open notes; enter ticks the selected one
         app.run_slash("/todo 回复邮件", &mut serve);
-        assert_eq!(app.todo_sel, 1, "opened on the new note");
+        assert_eq!(app.todo_sel, 1, "the manager follows the newest note");
         let note = |a: &App, i: usize| match &a.todos[i].kind {
             TodoKind::Note { text, done } => (text.clone(), *done),
             _ => unreachable!(),
@@ -27741,9 +27925,9 @@ mod tests {
         assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
         // bare /todo closes; bare again reopens with everything still there
         app.run_slash("/todo", &mut serve);
-        assert!(!app.todo_dialog);
+        assert!(!app.todo_manage);
         app.run_slash("/todo", &mut serve);
-        assert!(app.todo_dialog && app.todos.len() == 2);
+        assert!(app.todo_manage && app.todos.len() == 2);
         // a new prompt does not retire notes (only heuristic questions retire)
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         assert!(app.todos.iter().any(|t| matches!(t.kind, TodoKind::Note { .. })));
@@ -27754,6 +27938,7 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/todo 修复登录 bug", &mut serve);
+        app.run_slash("/todo", &mut serve);
         app.busy = true;
         let n = serve.sent.len();
         app.key(KeyCode::Enter.into(), &mut serve);
@@ -27774,7 +27959,8 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/todo 修复登录 bug", &mut serve);
-        assert!(app.todo_dialog);
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage);
         // Enter sends the note as a prompt, but it STAYS in the list while it is worked
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
@@ -27827,6 +28013,7 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/todo 甲一", &mut serve);
         app.run_slash("/todo 甲二", &mut serve);
+        app.run_slash("/todo", &mut serve); // the manager is where keys act on a row
         app.key(KeyCode::Char('x').into(), &mut serve); // 甲二 done → gone
         app.serve_cwd = Some(dir.join("b"));
         app.run_slash("/todo 乙一", &mut serve);
@@ -27854,6 +28041,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         app.notes_home = Some(dir.clone());
         app.run_slash("/todo 买牛奶", &mut serve);
+        app.run_slash("/todo", &mut serve);
         assert_eq!(app.todos.len(), 1);
         app.key(KeyCode::Char('x').into(), &mut serve);
         assert!(app.todos.is_empty(), "done notes do not linger struck through");
@@ -27869,7 +28057,7 @@ mod tests {
     }
 
     #[test]
-    fn todo_dialog_is_fully_keyboard_driven() {
+    fn todo_manage_is_fully_keyboard_driven() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -27918,22 +28106,22 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty());
-        assert!(app.todo_dialog, "still open, now empty");
+        assert!(app.todo_manage, "still open, now empty");
         // enter on an empty list does nothing; esc closes
         key(&mut app, &mut serve, KeyCode::Enter);
         key(&mut app, &mut serve, KeyCode::Esc);
-        assert!(!app.todo_dialog);
+        assert!(!app.todo_manage);
         // enter on a choice re-opens its panel and closes the dialog
         app.stream = "?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         app.run_slash("/todo", &mut serve);
         key(&mut app, &mut serve, KeyCode::Enter);
-        assert!(app.choices.is_some() && !app.todo_dialog);
+        assert!(app.choices.is_some() && !app.todo_manage);
     }
 
     #[test]
-    fn todo_dialog_buttons_run_drop_expand() {
+    fn todo_manage_buttons_run_drop_expand() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -27941,7 +28129,7 @@ mod tests {
         app.commit_stream();
         assert_eq!(app.todos.len(), 2);
         app.run_slash("/todo", &mut serve);
-        assert!(app.todo_dialog);
+        assert!(app.todo_manage);
         {
             let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -27994,7 +28182,7 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty(), "dismissed choice retires");
-        assert!(app.todo_dialog, "dialog stays open after a button click");
+        assert!(app.todo_manage, "dialog stays open after a button click");
 
         // expand re-opens a parked choice's panel
         app.stream = "?choice\n1. 提交\n2. 再看看".into();

@@ -737,56 +737,118 @@ fn someday_file() -> std::path::PathBuf {
     crate::paths::tango_dir().join("someday.json")
 }
 
-fn someday_load() -> Vec<Value> {
-    std::fs::read_to_string(someday_file())
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
+/// Read the list: absent file or a JSON `null` is an empty list (fresh start); a file that
+/// exists but cannot be read or parsed is `None` — a mutating command must not rewrite the
+/// list from an empty guess and lose what is on disk. Only a list reads it as empty.
+fn someday_load() -> Option<Vec<Value>> {
+    let text = match std::fs::read_to_string(someday_file()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Null) => Some(Vec::new()),
+        Ok(v) => match v.as_array() {
+            Some(a) => Some(a.clone()),
+            None => None,
+        },
+        Err(_) => None,
+    }
+}
+
+/// tmp + rename (the project's atomic write, as in config::save_config): a reader or a crash
+/// never sees half a file, and a failed rename leaves the old list untouched.
+fn someday_save(items: &[Value]) -> Result<(), String> {
+    let dir = crate::paths::tango_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = someday_file();
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&Value::Array(items.to_vec())).unwrap() + "\n")
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    crate::fs_retry::rename_retry(&tmp, &path).map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}
+
+fn someday_arg(cmd: &Value, key: &str) -> String {
+    crate::jsstr::trim(&arg(cmd, key)).to_string()
+}
+
+/// What one `/someday` command does to the list: `(items, added, removed)`. Pure, so the
+/// rules are testable without a running serve. `add_text` is stored verbatim (a note that
+/// reads like a command, `rm 1`, stays a note); `remove_id` is the safe way to delete — a
+/// number shifts under your finger the moment the list changes.
+fn someday_apply(
+    mut items: Vec<Value>,
+    arg: &str,
+    add_text: Option<&str>,
+    remove_id: &str,
+    cwd: &str,
+) -> Result<(Vec<Value>, Option<String>, Option<String>), String> {
+    let push = |items: &mut Vec<Value>, text: String| {
+        items.push(json!({
+            "id": crate::session::uuid_v4(),
+            "createdAt": crate::session::iso_of(std::time::SystemTime::now()),
+            "cwd": cwd,
+            "text": text,
+        }));
+    };
+    if let Some(n) = arg.strip_prefix("rm ").map(crate::jsstr::trim) {
+        let Ok(n) = n.parse::<usize>() else {
+            return Err(format!("someday: rm needs a number from the list (got \"{n}\")"));
+        };
+        if n == 0 || n > items.len() {
+            return Err(format!("someday: no entry {n} (1-{})", items.len()));
+        }
+        let gone = items.remove(n - 1);
+        return Ok((items, None, gone["text"].as_str().map(String::from)));
+    }
+    if !remove_id.is_empty() {
+        let Some(at) = items.iter().position(|it| it["id"].as_str() == Some(remove_id)) else {
+            return Err(format!("someday: no entry with id {remove_id} (nothing was removed)"));
+        };
+        let gone = items.remove(at);
+        return Ok((items, None, gone["text"].as_str().map(String::from)));
+    }
+    if let Some(t) = add_text {
+        if !t.is_empty() {
+            push(&mut items, t.to_string());
+            return Ok((items, Some(t.to_string()), None));
+        }
+        return Ok((items, None, None));
+    }
+    if !arg.is_empty() {
+        push(&mut items, arg.to_string());
+        return Ok((items, Some(arg.to_string()), None));
+    }
+    Ok((items, None, None))
 }
 
 impl Serve {
     fn someday(&self, cmd: &Value) {
-        let arg = crate::jsstr::trim(&arg(cmd, "text")).to_string();
-        let mut items = someday_load();
-        // rm <n>: the list's 1-based number (latest last)
-        if let Some(n) = arg.strip_prefix("rm ").map(crate::jsstr::trim) {
-            let Ok(n) = n.parse::<usize>() else {
-                return self.fail(
-                    cmd,
-                    format!("someday: rm needs a number from the list (got \"{n}\")"),
-                );
-            };
-            if n == 0 || n > items.len() {
-                return self.fail(cmd, format!("someday: no entry {n} (1-{})", items.len()));
-            }
-            let gone = items.remove(n - 1);
-            let _ = std::fs::create_dir_all(crate::paths::tango_dir());
-            if let Err(e) = std::fs::write(
-                someday_file(),
-                serde_json::to_string_pretty(&Value::Array(items.clone())).unwrap() + "\n",
-            ) {
-                return self.fail(cmd, format!("someday: {e}"));
-            }
-            return self.ok(
-                cmd,
-                json!({ "removed": gone["text"], "items": someday_view(&items) }),
-            );
-        }
-        if !arg.is_empty() {
-            items.push(json!({ "id": crate::session::uuid_v4(), "createdAt": crate::session::iso_of(std::time::SystemTime::now()), "cwd": self.cwd(), "text": arg }));
-            let _ = std::fs::create_dir_all(crate::paths::tango_dir());
-            if let Err(e) = std::fs::write(
-                someday_file(),
-                serde_json::to_string_pretty(&Value::Array(items.clone())).unwrap() + "\n",
-            ) {
+        let arg = someday_arg(cmd, "text");
+        let add_text = cmd.get("addText").and_then(|v| v.as_str());
+        let remove_id = someday_arg(cmd, "removeId");
+        let items = match someday_load() {
+            Some(list) => list,
+            None => return self.fail(cmd, "someday: could not read the list, nothing was changed"),
+        };
+        let (next, added, removed) = match someday_apply(items, &arg, add_text, &remove_id, &self.cwd()) {
+            Ok(v) => v,
+            Err(e) => return self.fail(cmd, e),
+        };
+        let changed = added.is_some() || removed.is_some();
+        if changed {
+            if let Err(e) = someday_save(&next) {
                 return self.fail(cmd, format!("someday: {e}"));
             }
         }
-        self.ok(
-            cmd,
-            json!({ "items": someday_view(&items), "added": (!arg.is_empty()).then_some(arg) }),
-        );
+        self.ok(cmd, json!({ "items": someday_view(&next), "added": added, "removed": removed }));
     }
 }
 
@@ -890,5 +952,68 @@ impl Serve {
             }
             Err(e) => self.fail(&cmd, e),
         }
+    }
+}
+
+#[cfg(test)]
+mod someday_tests {
+    use super::someday_apply;
+    use serde_json::json;
+
+    fn item(id: &str, text: &str) -> serde_json::Value {
+        json!({"id": id, "createdAt": "2026-12-11T00:00:00Z", "cwd": "/w", "text": text})
+    }
+
+    #[test]
+    fn add_text_stores_the_words_verbatim_even_when_they_look_like_a_command() {
+        // the old path trimmed `text` and read a leading "rm " as a delete: a note that
+        // says "rm 1" would remove an entry instead of being kept
+        let list = vec![item("a", "先存着")];
+        let (next, added, removed) = someday_apply(list, "", Some("rm 1"), "", "/w").unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(next[1]["text"], "rm 1");
+        assert_eq!(added.as_deref(), Some("rm 1"));
+        assert_eq!(removed, None);
+        // and an empty addText changes nothing
+        let (same, added, removed) = someday_apply(next.clone(), "", Some(""), "", "/w").unwrap();
+        assert_eq!(same, next);
+        assert!(added.is_none() && removed.is_none());
+    }
+
+    #[test]
+    fn remove_id_deletes_that_entry_and_an_unknown_id_changes_nothing() {
+        let list = vec![item("a", "一"), item("b", "二"), item("c", "三")];
+        let (next, added, removed) = someday_apply(list.clone(), "", None, "b", "/w").unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(removed.as_deref(), Some("二"));
+        assert!(added.is_none());
+        assert!(next.iter().all(|i| i["id"] != "b"));
+        let err = someday_apply(list.clone(), "", None, "zz", "/w").unwrap_err();
+        assert!(err.contains("nothing was removed"), "{err}");
+        assert!(!someday_apply(list, "", None, "", "/w").is_err(), "empty id is not a delete");
+    }
+
+    #[test]
+    fn the_numbered_form_still_works_and_rejects_what_is_not_on_the_list() {
+        let list = vec![item("a", "一"), item("b", "二")];
+        let (next, _, removed) = someday_apply(list.clone(), "rm 2", None, "", "/w").unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(removed.as_deref(), Some("二"));
+        assert!(someday_apply(list.clone(), "rm 5", None, "", "/w").is_err());
+        assert!(someday_apply(list.clone(), "rm 0", None, "", "/w").is_err());
+        assert!(someday_apply(list.clone(), "rm x", None, "", "/w").is_err());
+    }
+
+    #[test]
+    fn a_bare_query_lists_and_a_plain_text_adds_it() {
+        let list = vec![item("a", "一")];
+        let (same, added, removed) = someday_apply(list.clone(), "", None, "", "/w").unwrap();
+        assert_eq!(same, list);
+        assert!(added.is_none() && removed.is_none());
+        let (next, added, _) = someday_apply(list.clone(), "有空再做", None, "", "/w").unwrap();
+        assert_eq!(next.len(), 2);
+        assert_eq!(added.as_deref(), Some("有空再做"));
+        assert_eq!(next[1]["cwd"], "/w", "where it was written down is kept");
+        assert!(next[1]["id"].as_str().is_some_and(|id| id.len() >= 8), "each entry has an id");
     }
 }

@@ -459,7 +459,7 @@ Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `model
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
 `debug_zip`, `context`, `config_show`, `permissions_add`/`permissions_list`/`permissions_remove`,
 `import`, `init`, `memory`, `remember`, `skills`, `preset_save`/`preset_get`/`preset_list`,
-`someday`, `session_preview`, `session_rename`, `session_alias`, `session_resolve`, `trust_status`,
+`someday` (`text` lists or adds; `rm <n>` by number; `addText` stores the words verbatim; `removeId` deletes by uuid), `session_preview`, `session_rename`, `session_alias`, `session_resolve`, `trust_status`,
 `git_state`, `git_commit`, `git_push`, `hygiene`, `hygiene_set`, `hygiene_close_all`,
 `hygiene_snooze`, `timeline`, `editlast`, `status`, `version`, `on`, `off`, `true`, `false`.
 
