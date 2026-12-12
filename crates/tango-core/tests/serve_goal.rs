@@ -143,7 +143,13 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
-            let answer = if last_user.contains("目标是否已达成") { "NO" } else { "ok" };
+            let answer = if last_user.contains("目标是否已达成") {
+                "NO"
+            } else if last_user.contains("suggest-next-test") {
+                "检查完成。**我建议**先跑一次回归测试。"
+            } else {
+                "ok"
+            };
             let chunk = json!({"choices": [{"delta": {"content": answer}, "finish_reason": "stop"}]});
             let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
@@ -190,8 +196,9 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
     let mut s = start(&h, None);
     let log = h.join("sessions").join(format!("{}.jsonl", s.session));
     assert_eq!(s.cmd(json!({"cmd":"flow", "on":"on"}))["ok"], true);
-    assert_eq!(s.cmd(json!({"cmd":"prompt", "text":"hello"}))["ok"], true);
-    s.wait(|v| v["type"] == "predict", "prediction");
+    assert_eq!(s.cmd(json!({"cmd":"prompt", "text":"suggest-next-test"}))["ok"], true);
+    let prediction = s.wait(|v| v["type"] == "predict", "prediction");
+    assert_eq!(prediction["options"][0], "Go ahead with your suggestion");
     s.shutdown();
     assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
     assert_eq!(session_hits.load(Ordering::SeqCst), 1);

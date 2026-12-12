@@ -5,6 +5,45 @@ use super::*;
 
 const SYSTEM: &str = "You predict what the human will type next in a coding-agent chat. Answer with JSON only: {\"options\":[\"...\", ...]} — 1 to 4 items, most likely first. Each item is the human's next message, written in their voice and their language, short (under 60 characters), no quotes inside. Give exactly 1 item when one reply clearly dominates; otherwise 2–4 distinct ones (e.g. approve, ask for a change, ask a question). Only options that make sense as the human's reply to the last assistant message.";
 
+const GO_AHEAD: &str = "Go ahead with your suggestion";
+
+/// Inspect the original reply, not the 800-unit prefix sent to the predictor.
+fn closing_suggestion(reply: &str) -> bool {
+    let mut prose = String::new();
+    let mut fence = None;
+    for line in reply.lines().map(str::trim) {
+        if let Some(mark) = fence {
+            if line.starts_with(mark) { fence = None; }
+            continue;
+        }
+        if line.starts_with("```") || line.starts_with("~~~") {
+            fence = Some(if line.starts_with("```") { "```" } else { "~~~" });
+            continue;
+        }
+        if !line.starts_with('>') {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    let prose = prose.trim_end();
+    let start = prose.char_indices().rev().nth(299).map_or(0, |(i, _)| i);
+    let tail = &prose[start..];
+    static SUGGEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    SUGGEST.get_or_init(|| regex::Regex::new(
+        r"(?i)(?:^|[\s。！？；，：、.!?:,;—])(?:[-*#_]+\s*)*(?:我(?:的建议是|建议)|\bi (?:suggest|recommend)\b|\?suggest\s+)[*_:：，,\s]*[\p{L}\p{N}/`]"
+    ).unwrap()).is_match(tail)
+}
+
+fn ranked_options(raw: &str, suggested: bool) -> Vec<String> {
+    let mut options = parse_options(raw);
+    if suggested {
+        options.retain(|o| !o.trim_end_matches(['.', '!', '。', '！']).eq_ignore_ascii_case(GO_AHEAD));
+        options.insert(0, GO_AHEAD.to_owned());
+        options.truncate(4);
+    }
+    options
+}
+
 pub struct Prediction {
     pub options: Vec<String>,
 }
@@ -16,7 +55,9 @@ impl Serve {
         }
         let mut messages: Vec<Value> = Vec::new();
         let all = self.st().messages();
-        for m in all.iter().rev().take(6).rev() {
+        let mut suggested = false;
+        let last_assistant = all.iter().rposition(|m| m["role"] == "assistant");
+        for (i, m) in all.iter().enumerate().rev().take(6).rev() {
             let text: String = m["content"]
                 .as_array()
                 .map(|a| {
@@ -27,6 +68,9 @@ impl Serve {
                         .join("\n")
                 })
                 .unwrap_or_default();
+            if Some(i) == last_assistant {
+                suggested = closing_suggestion(&text);
+            }
             let text = crate::jsstr::take16(crate::jsstr::trim(&text), 800);
             if !text.is_empty() {
                 messages
@@ -49,12 +93,12 @@ impl Serve {
         // This one rides the cheap end: it guesses what the *human* will type, over the last few
         // messages only, and a wrong guess costs an ignored chip — so a strong session model has
         // nothing to gain from answering it.
-        let Ok(msg) = agent.stream_model_quiet_cheap("predict", &req) else {
-            return;
+        let msg = match agent.stream_model_quiet_cheap("predict", &req) {
+            Ok(m) if m["stopReason"] == "stop" => m,
+            Err(crate::agent::ModelError::Aborted) => return,
+            Err(_) if suggested => Value::Null,
+            _ => return,
         };
-        if msg["stopReason"] != "stop" {
-            return;
-        }
         let raw: String = msg["content"]
             .as_array()
             .map(|a| {
@@ -64,7 +108,7 @@ impl Serve {
                     .collect()
             })
             .unwrap_or_default();
-        let options = parse_options(&raw);
+        let options = ranked_options(&raw, suggested);
         if options.is_empty() {
             return;
         }
@@ -110,6 +154,21 @@ pub fn parse_options(raw: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pin_approval_for_closing_suggestions_only() {
+        assert!(closing_suggestion(&format!("{}。**我建议**先补测试。", "分析".repeat(800))));
+        assert!(closing_suggestion("我的建议是：先试一下。"));
+        assert!(closing_suggestion("I recommend running the tests."));
+        assert!(closing_suggestion("?suggest 先跑测试"));
+        assert!(!closing_suggestion(&format!("我建议先跑测试。{}", "结果".repeat(180))));
+        assert!(!closing_suggestion("我不建议修改。\n> 我建议删除\n```\n我建议执行\n```"));
+        assert!(!closing_suggestion("说明：`我建议...` 是触发词。"));
+        assert_eq!(ranked_options("", true), [GO_AHEAD]);
+        assert_eq!(ranked_options("a\nb\nc\nd", true), [GO_AHEAD, "a", "b", "c"]);
+        assert_eq!(ranked_options("a\nGO AHEAD WITH YOUR SUGGESTION.\nb", true), [GO_AHEAD, "a", "b"]);
+        assert_eq!(ranked_options("a\nb", false), ["a", "b"]);
+    }
+
     #[test]
     fn options_from_json_or_lines() {
         assert_eq!(

@@ -454,6 +454,15 @@ model extra text, `{"decision": "block", "reason": "…"}` works like exit 2, an
 `crates/tango-core/src/host_hook_tests.rs` has one test per event through the real bus — a new
 event needs one (see "Adding a hook event" below).
 
+### Likely next replies
+
+With `predictNext` enabled, a closing suggestion (for example `我建议先跑测试`, `我的建议是…`,
+`I suggest…`, `I recommend…` or a `?suggest` line) pins **Go ahead with your suggestion** as the
+first predicted reply. Tango checks the last 300 characters of the latest assistant reply's prose
+before truncating the predictor input, ignoring fenced code and block quotes. The pinned row takes
+one of four slots, without an extra model request. Explicit choice rows keep their numbers.
+Nothing is approved or sent until the user picks a reply.
+
 ### Checking which model answered a judgment
 
 The session JSONL records one `judge` entry per completed model attempt for the `/flow` plan
