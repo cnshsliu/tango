@@ -1824,7 +1824,7 @@ fn find_existing_file_path(text: &str, click_idx: usize) -> Option<String> {
 /// One rendered terminal row of the chat: which source line, which char range, what text.
 /// Owning the wrap (instead of ratatui's Paragraph) is what makes character-exact
 /// mouse selection possible.
-/// A clickable action in the /queue dialog.
+/// A clickable action in the /queue manager (inside the input box).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum QueueAction {
     Supplement(usize), // hand this queued item to the running turn now
@@ -2701,9 +2701,9 @@ pub struct App {
     /// slash commands serve runs only once the running turn is over (WAITS_FOR_TURN), typed
     /// while it ran: sent in the order typed when it ends
     deferred: Vec<String>,
-    /// /queue dialog open (clickable per-item actions)
-    queue_dialog: bool,
-    /// keyboard-selected row in the /queue dialog
+    /// /queue manager open, inside the input box (clickable per-item actions)
+    queue_manage: bool,
+    /// keyboard-selected row in the /queue manager
     queue_sel: usize,
     /// the /todo dialog's selected row (keyboard)
     todo_sel: usize,
@@ -2711,17 +2711,11 @@ pub struct App {
     ime_restore: Option<String>,
     /// clickable button rects, rebuilt every draw
     queue_buttons: Vec<(Rect, QueueAction)>,
-    /// the Queued panel fixed above the input (grok's queue): its title row is the
-    /// collapse toggle, each prompt row carries a Steer button — rects rebuilt every draw
+    /// where the standing queue line was drawn last frame: one row, a count, no buttons
+    /// (above the input is for information; acting on a prompt is done in the manager)
     queue_area: Rect,
     /// the note under the input (see [`InputNote`]); `Rect::default()` when there is none
     note_area: Rect,
-    queue_header_area: Rect,
-    queue_steer_buttons: Vec<(Rect, usize)>,
-    /// the same rows' Cancel (leaves the queue) and Edit (back to the input box) buttons
-    queue_cancel_buttons: Vec<(Rect, usize)>,
-    queue_edit_buttons: Vec<(Rect, usize)>,
-    queue_collapsed: bool,
     /// the note under the input (see [`InputNote`])
     input_note: Option<InputNote>,
     /// the model's pending ?choice — an option panel above the input box
@@ -2753,8 +2747,9 @@ pub struct App {
     someday_items: Vec<(u64, String, String, String)>,
     /// where the standing panel was drawn last frame
     todo_panel_area: Rect,
-    /// where the /todo manager was drawn last frame (the input box's top)
-    todo_area: Rect,
+    /// where the box's manager (the /todo or the /queue one) was drawn last frame: the
+    /// rule row it speaks from, which is the top of the input box
+    manage_area: Rect,
     /// clickable button rects of the /todo dialog, rebuilt every draw
     todo_buttons: Vec<(Rect, TodoAction)>,
     /// what language servers last reported per file tango edited, by file name (/problems)
@@ -3013,7 +3008,7 @@ impl App {
             local_queue: Vec::new(),
             steering: std::collections::HashMap::new(),
             deferred: Vec::new(),
-            queue_dialog: false,
+            queue_manage: false,
             queue_sel: 0,
             todo_sel: 0,
             choices: None,
@@ -3028,7 +3023,7 @@ impl App {
             todo_panel_hinted: false,
             someday_items: Vec::new(),
             todo_panel_area: Rect::default(),
-            todo_area: Rect::default(),
+            manage_area: Rect::default(),
             todo_buttons: Vec::new(),
             problems: Vec::new(),
             problems_dialog: false,
@@ -3080,11 +3075,6 @@ impl App {
             queue_buttons: Vec::new(),
             queue_area: Rect::default(),
             note_area: Rect::default(),
-            queue_header_area: Rect::default(),
-            queue_steer_buttons: Vec::new(),
-            queue_cancel_buttons: Vec::new(),
-            queue_edit_buttons: Vec::new(),
-            queue_collapsed: false,
             input_note: None,
             plan_mode: false,
             flow_on: false,
@@ -4496,25 +4486,12 @@ impl App {
         self.viewer = Some(Viewer::read_only("MCP", text));
     }
 
-    /// merge one queued item into the RUNNING turn (clickable [并入当前])
-    fn queue_supplement_one(&mut self, serve: &mut Serve, idx: usize) {
-        if !self.busy {
-            self.push(
-                t("当前没有进行中的回合 — 回车直接发送或等待排队轮到它", "No turn is running — Enter sends it now, or it waits for its turn in the queue"),
-                Tone::Muted,
-            );
-            return;
-        }
-        if let Some(q) = self.local_queue.get(idx).cloned() {
-            self.local_queue.remove(idx);
-            self.steer_prompt(serve, q);
-        }
-    }
-
     /// merge the WHOLE queue into the running turn (clickable [全部并入当前])
     fn queue_action(&mut self, serve: &mut Serve, action: QueueAction) {
         match action {
-            QueueAction::Supplement(i) => self.queue_supplement_one(serve, i),
+            // [并入] is the queue line's Steer: into the running turn if there still is
+            // one, out as a prompt of its own if the turn ended while the prompt waited
+            QueueAction::Supplement(i) => self.steer_queued(serve, i),
             QueueAction::Remove(i) => {
                 if let Some(q) = self.local_queue.get(i).cloned() {
                     self.local_queue.remove(i);
@@ -4532,21 +4509,23 @@ impl App {
             }
         }
         self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
-        // nothing left to manage: the dialog closes itself (merge all, or the last one merged/removed)
+        // nothing left to manage: the manager closes itself (merge all, or the last one
+        // merged/removed) and the count line above the input goes with the queue
         if self.local_queue.is_empty() {
-            self.queue_dialog = false;
+            self.queue_manage = false;
             self.queue_buttons.clear();
         }
     }
 
-    /// /queue dialog keys: ↑↓/j k pick a row, enter/m merges it, e edits it, d/delete
-    /// drops it, a merges all, c clears, 1-9 jump to a row, esc/q close.
-    fn queue_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) {
+    /// /queue manager keys: ↑↓/j k pick a row, enter/m merges it, e edits it, d/delete
+    /// drops it, a merges all, c clears, 1-9 jump to a row, esc/q close. Returns false for
+    /// `/` so a typed command still reaches the input box (the manager steps aside).
+    fn queue_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) -> bool {
         let n = self.local_queue.len();
         let sel = self.queue_sel.min(n.saturating_sub(1));
         match k.code {
             KeyCode::Esc | KeyCode::Char('q') => {
-                self.queue_dialog = false;
+                self.queue_manage = false;
                 self.queue_buttons.clear();
             }
             KeyCode::Up | KeyCode::Char('k') => self.queue_sel = sel.saturating_sub(1),
@@ -4568,8 +4547,14 @@ impl App {
             KeyCode::Char('e') if n > 0 => self.queue_action(serve, QueueAction::Edit(sel)),
             KeyCode::Char('a') if n > 0 => self.queue_action(serve, QueueAction::SupplementAll),
             KeyCode::Char('c') if n > 0 => self.queue_action(serve, QueueAction::ClearAll),
+            KeyCode::Char('/') => {
+                self.queue_manage = false;
+                self.queue_buttons.clear();
+                return false;
+            }
             _ => {}
         }
+        true
     }
 
     fn queue_supplement_all(&mut self, serve: &mut Serve) {
@@ -4613,8 +4598,8 @@ impl App {
     }
 
     /// Steer a prompt into the running turn: serve stops the model call and continues with
-    /// these words as the next user message. Every such path goes through here (Steer,
-    /// the /queue dialog's merge, /queue auto append, Alt+Enter), so none can miss a turn that is
+    /// these words as the next user message. Every such path goes through here (the manager's
+    /// [并入], /queue auto append, Alt+Enter), so none can miss a turn that is
     /// already writing its final answer. When serve finds no prompt to steer, the words go out
     /// (or queue) as their own prompt.
     fn steer_prompt(&mut self, serve: &mut Serve, q: QueuedPrompt) {
@@ -4688,21 +4673,62 @@ impl App {
         );
     }
 
-    /// Height of the Queued panel as a layout row: 0 with nothing queued; its title row
-    /// alone when collapsed; otherwise one row per prompt, six at most (the title then
-    /// counts them). Never more than a third of the screen.
+    /// The standing queue line above the input: one row, shown only while the queue is not
+    /// being managed — the manager inside the box already lists the same prompts, and a
+    /// second copy above it would only repeat it. 0 when nothing is queued.
     /// Ask serve what git holds (uncommitted changes, unpushed commits) for the idle rule.
     fn refresh_git_state(&mut self, serve: &mut Serve) {
         let id = serve.command("git_state", vec![]);
         self.pending.push((id, Pending::GitState));
     }
 
-    fn queue_panel_height(&self, term_h: u16) -> u16 {
-        if self.local_queue.is_empty() {
+    fn queue_panel_height(&self) -> u16 {
+        u16::from(!self.local_queue.is_empty() && !self.queue_manage)
+    }
+
+    /// Rows the /queue manager takes inside the input box: one per queued prompt, ten at
+    /// most, never more than a third of the screen.
+    fn queue_manage_height(&self, term_h: u16) -> u16 {
+        if !self.queue_manage {
             return 0;
         }
-        let rows = if self.queue_collapsed { 0 } else { self.local_queue.len().min(6) as u16 };
-        (rows + 2).min(term_h / 3).max(3)
+        (self.local_queue.len().min(10) as u16 + 1).min(term_h / 3).max(3)
+    }
+
+    /// Only one manager fits the box's rule: `/todo` and `/queue` are mutually exclusive,
+    /// whichever is open owns the title, the keys and the rows.
+    fn manage_height(&self, term_h: u16) -> u16 {
+        if self.todo_manage {
+            self.todo_manage_height(term_h)
+        } else {
+            self.queue_manage_height(term_h)
+        }
+    }
+
+    /// The manager's own name on the rule, where the work text (`空闲`) otherwise sits.
+    fn manage_title(&self) -> String {
+        if self.queue_manage {
+            tr!("已排队 ({})" | "Queued ({})", self.local_queue.len())
+        } else {
+            tr!("待办管理 ({})" | "To-dos ({})", self.todos.len())
+        }
+    }
+
+    fn manage_keys(&self) -> String {
+        if self.queue_manage {
+            t(
+                "↑↓ 选 · enter 并入 · e 改 · d 删 · a 全并 · c 清空 · esc 退出",
+                "↑↓ pick · enter add · e edit · d delete · a add all · c clear · esc close",
+            )
+            .to_string()
+        } else {
+            self.todo_manage_keys()
+        }
+    }
+
+    /// A question is on screen (the panel holds the box's rule): other panels step aside.
+    fn choices_pending(&self) -> bool {
+        self.choices.as_ref().is_some_and(|_| !self.choices_collapsed)
     }
 
     /// Rows the input's note takes: as many as its text wraps to, within what the screen
@@ -6915,6 +6941,11 @@ impl App {
                     self.maybe_announce_panel();
                 } else {
                     self.todo_manage = !self.todo_manage;
+                    if self.todo_manage {
+                        // one manager owns the box's rule: opening this one sets the other aside
+                        self.queue_manage = false;
+                        self.queue_buttons.clear();
+                    }
                     // opening lands where you left it (the newest note, usually), not at the top
                     self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
                     if !self.todo_manage {
@@ -6978,9 +7009,13 @@ impl App {
                 } else if arg == "all" {
                     self.queue_supplement_all(serve);
                 } else if arg.is_empty() {
-                    self.queue_dialog = !self.queue_dialog;
+                    self.queue_manage = !self.queue_manage;
                     self.queue_sel = 0;
-                    if !self.queue_dialog {
+                    if self.queue_manage {
+                        // one manager owns the box's rule: opening this one sets the other aside
+                        self.todo_manage = false;
+                        self.todo_buttons.clear();
+                    } else {
                         self.queue_buttons.clear();
                     }
                 } else {
@@ -8566,8 +8601,8 @@ impl App {
                         return false;
                     }
                 }
-                // the /queue dialog's clickable buttons come first
-                if self.queue_dialog
+                // the /queue manager's buttons: [改] [并入] [删] on the row they belong to
+                if self.queue_manage
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
                 {
                     let pos = Position::new(m.column, m.row);
@@ -8580,52 +8615,29 @@ impl App {
                         self.queue_action(serve, action);
                         return false;
                     }
-                    // click outside the dialog closes it
-                    self.queue_dialog = false;
+                    // a click on a row's text picks it — the same ❯ the arrows move
+                    if pos.y > self.manage_area.y
+                        && (pos.y - self.manage_area.y - 1) < self.local_queue.len() as u16
+                    {
+                        self.queue_sel = (pos.y - self.manage_area.y - 1) as usize;
+                        return false;
+                    }
+                    // anywhere else steps aside: the box goes back to the draft
+                    self.queue_manage = false;
                     self.queue_buttons.clear();
                     return false;
                 }
-                // the Queued panel above the input: Steer hands that prompt to the running
-                // turn at once; the title row collapses/expands the list
+                // the count line above the input: clicking it opens the manager. The line
+                // itself has no buttons — acting on a queued prompt happens inside the box.
                 if let MouseEventKind::Down(MouseButton::Left) = m.kind
                     && !self.local_queue.is_empty()
+                    && self.queue_area.contains(Position::new(m.column, m.row))
                 {
-                    let pos = Position::new(m.column, m.row);
-                    if let Some((_, idx)) = self
-                        .queue_steer_buttons
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| r.contains(pos))
-                        .copied()
-                    {
-                        self.steer_queued(serve, idx);
-                        return false;
-                    }
-                    // ✕ takes the prompt out of the queue; ✎ puts it back in the input box
-                    let cancel_hit = self
-                        .queue_cancel_buttons
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| r.contains(pos))
-                        .map(|(_, i)| *i);
-                    if let Some(idx) = cancel_hit {
-                        self.queue_action(serve, QueueAction::Remove(idx));
-                        return false;
-                    }
-                    let edit_hit = self
-                        .queue_edit_buttons
-                        .iter()
-                        .rev()
-                        .find(|(r, _)| r.contains(pos))
-                        .map(|(_, i)| *i);
-                    if let Some(idx) = edit_hit {
-                        self.edit_queued(idx);
-                        return false;
-                    }
-                    if self.queue_header_area.contains(pos) {
-                        self.queue_collapsed = !self.queue_collapsed;
-                        return false;
-                    }
+                    self.queue_manage = true;
+                    self.queue_sel = 0;
+                    self.todo_manage = false;
+                    self.todo_buttons.clear();
+                    return false;
                 }
                 // the prompt menu: hover lights the row under the mouse (pointer follows)
                 if self.prompt_menu.is_some()
@@ -9395,9 +9407,9 @@ impl App {
         if let Some(next) = self.local_queue.first().cloned() {
             self.local_queue.remove(0);
             self.submit_prompt_display(serve, next.text, next.label, next.images);
-            // the last queued ask just went out: an open /queue dialog has nothing left
+            // the last queued ask just went out: an open manager has nothing left
             if self.local_queue.is_empty() {
-                self.queue_dialog = false;
+                self.queue_manage = false;
                 self.queue_buttons.clear();
             }
         }
@@ -9776,9 +9788,8 @@ impl App {
             }
             return;
         }
-        if self.queue_dialog && !ctrl {
-            // the dialog is modal: its keys never reach the input box
-            self.queue_key(serve, k);
+        if self.queue_manage && !ctrl && self.queue_key(serve, k) {
+            // the manager holds the keys while it is up (`/` is the exception)
             return;
         }
         if self.todo_manage && !ctrl && self.todo_key(serve, k) {
@@ -9794,7 +9805,7 @@ impl App {
         if self.choices.is_some()
             && !self.choices_collapsed
             && self.input.is_empty()
-            && !self.queue_dialog
+            && !self.queue_manage
             && !self.todo_manage
         {
             match k.code {
@@ -9856,7 +9867,7 @@ impl App {
             && k.modifiers.is_empty()
             && !self.busy
             && !self.choices_collapsed
-            && !self.queue_dialog
+            && !self.queue_manage
             && !self.todo_manage
             && let Some(c) = &self.choices
             && let Ok(n) = self
@@ -9882,7 +9893,7 @@ impl App {
             && k.modifiers.is_empty()
             && !self.input.is_empty()
             && self.own_answer_focused()
-            && !self.queue_dialog
+            && !self.queue_manage
             && !self.todo_manage
             && self.popup.is_none()
             && self.picker.is_none()
@@ -13814,8 +13825,9 @@ impl App {
         if !self.todo_persist {
             return 0;
         }
-        // the manager shows the same list with its buttons: no second copy above it
-        if self.todo_manage {
+        // a manager (todo or queue) holds the box's rule; while one is up the standing
+        // panels do not stack a second copy of the same list above it
+        if self.todo_manage || self.queue_manage {
             return 0;
         }
         // while a question is on screen, the panel would only repeat it: the panel waits
@@ -14414,17 +14426,24 @@ impl App {
         // jump-to-bottom pill: its own row above the input, never over the chat or the
         // status bar; the chat shrinks by one so nothing gets covered
         let jump_h = u16::from(self.scroll_back > 0);
-        // the Queued panel sits right above the input, under the choices panel; the chat
-        // gives up the rows (grok's queue)
-        let queue_h = self.queue_panel_height(area.height);
-        // the standing to-do panel (/todo show) sits above the input box; the choices panel
-        // is the top of the input box itself, so it comes last, right on the input
-        let todo_h = self.todo_panel_height(area.height);
         // the permission request is the most urgent thing the box can hold: when it is up it
         // takes the rule, and the picker / choices panels fall back to their own framed look
         let perm_h = self.perm_panel_height(area.width, area.height);
         let ack_h = if perm_h == 0 { self.ack_panel_height() } else { 0 };
-        let manage_h = if perm_h == 0 && ack_h == 0 { self.todo_manage_height(area.height) } else { 0 };
+        // the queue manager is the lowest claimant of the box's rule: when a permission
+        // request, the full-access card, a picker or a pending question wants it, the queue
+        // collapses back to its line above rather than drawing a second frame beside them
+        if self.queue_manage
+            && (perm_h > 0 || ack_h > 0 || self.picker.is_some() || self.choices_pending())
+        {
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+        }
+        // the queue's one information row, above the input; the standing to-do panel
+        // (/todo show) likewise, and the choices panel is the top of the input box itself
+        let queue_h = self.queue_panel_height();
+        let todo_h = self.todo_panel_height(area.height);
+        let manage_h = if perm_h == 0 && ack_h == 0 { self.manage_height(area.height) } else { 0 };
         let pick_h = if perm_h == 0 && ack_h == 0 && manage_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
@@ -14468,6 +14487,7 @@ impl App {
             ])
             .areas(area);
         self.queue_area = queue_a;
+        self.manage_area = manage_a;
         self.note_area = note_a;
         self.perm_area = perm_a;
         self.ack_area = ack_a;
@@ -15002,54 +15022,35 @@ impl App {
             );
         }
 
-        // /queue dialog: clickable per-item actions
-        if self.queue_dialog {
-            let n = self.local_queue.len();
-            let h = (n.min(10) as u16) + 3 + HINT_ROWS; // rows + rule + footer buttons + borders
-            let w = dialog_width(area.width);
-            let pop = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
+        // the /queue manager: inside the input box (its rule, its spines), one row per
+        // queued prompt with its three buttons; the bulk actions ride the rule's keys
+        if self.queue_manage && manage_h > 0 {
+            let inner = Rect {
+                x: INPUT_X,
+                y: manage_a.y + 1,
+                width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                height: manage_h,
             };
-            self.modal_rect = Some(pop);
-            let inner = dialog_frame(&mut self.hint_buttons, f,
-                pop,
-                t("提示队列", "Prompt queue"),
-                t("↑↓ 选择 · enter 并入 · e 改 · d 删 · a 全部并入 · c 清空 · 点击按钮 · esc 关闭", "↑↓ select · enter add to the turn · e edit · d delete · a add all · c clear · click a button · esc close"),
-                self.theme,
-            );
-            let sel = self.queue_sel.min(n.saturating_sub(1));
+            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            let n = self.local_queue.len();
             self.queue_buttons.clear();
+            let sel = self.queue_sel.min(n.saturating_sub(1));
             let iw = inner.width as usize;
             let btn_style = self.theme.style(Tone::Badge);
             let del_style = self.theme.style(Tone::Warning);
             let mut y = inner.y;
             for (i, q) in self.local_queue.iter().enumerate() {
-                if i >= 10 {
+                if y >= inner.y + inner.height {
                     break;
                 }
-                let head: String = q
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| {
-                        q.text
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .chars()
-                            .take(iw.saturating_sub(26))
-                            .collect()
-                    })
-                    .chars()
-                    .collect();
-                let text_area = Rect {
-                    x: inner.x,
-                    y,
-                    width: inner.width.saturating_sub(31),
-                    height: 1,
-                };
+                let shown = q.label.clone().unwrap_or_else(|| {
+                    q.text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .to_string()
+                });
+                let head: String = shown.chars().take(iw.saturating_sub(22)).collect();
                 let (marker, row_style) = if i == sel {
                     ("❯", self.theme.style(Tone::Badge))
                 } else {
@@ -15057,59 +15058,46 @@ impl App {
                 };
                 f.render_widget(
                     Paragraph::new(format!("{marker}{}. {head}", i + 1)).style(row_style),
-                    text_area,
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width.saturating_sub(21),
+                        height: 1,
+                    },
                 );
-                // [改] [并入] [删] buttons at the right edge
-                let by = y;
-                let b0 = Rect {
-                    x: inner.x + inner.width.saturating_sub(23),
-                    y: by,
-                    width: 7,
-                    height: 1,
-                };
-                f.render_widget(Paragraph::new(t(" [改] ", " [Edit] ")).style(btn_style), b0);
+                // [改] [并入] [删]: the row's three keys, clickable. Seven columns each, so
+                // the Chinese (4–6 wide) and the English (5–6) labels both sit without gaps
+                let b0 = Rect { x: inner.x + inner.width.saturating_sub(20), y, width: 6, height: 1 };
+                let b1 = Rect { x: inner.x + inner.width.saturating_sub(14), y, width: 7, height: 1 };
+                let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
+                f.render_widget(Paragraph::new(t("[改]", "[Edit]")).style(btn_style), b0);
+                f.render_widget(Paragraph::new(t("[并入]", "[Add]")).style(btn_style), b1);
+                f.render_widget(Paragraph::new(t("[删]", "[Del]")).style(del_style), b2);
                 self.queue_buttons.push((b0, QueueAction::Edit(i)));
-                let bx1 = inner.x + inner.width.saturating_sub(16);
-                let b1 = Rect {
-                    x: bx1,
-                    y: by,
-                    width: 8,
-                    height: 1,
-                };
-                f.render_widget(Paragraph::new(t(" [并入] ", " [Add] ")).style(btn_style), b1);
-                let bx2 = inner.x + inner.width.saturating_sub(7);
-                let b2 = Rect {
-                    x: bx2,
-                    y: by,
-                    width: 7,
-                    height: 1,
-                };
-                f.render_widget(Paragraph::new(t(" [删] ", " [Delete] ")).style(del_style), b2);
                 self.queue_buttons.push((b1, QueueAction::Supplement(i)));
                 self.queue_buttons.push((b2, QueueAction::Remove(i)));
                 y += 1;
             }
             if n == 0 {
-                f.render_widget(Paragraph::new(t("（队列为空 · 忙碌时按回车排队）", "(the queue is empty · Enter while busy queues a prompt)")), inner);
+                f.render_widget(
+                    Paragraph::new(t(
+                        "（队列为空 · 忙碌时按回车排队）",
+                        "(the queue is empty · Enter while busy queues a prompt)",
+                    )),
+                    inner,
+                );
+            } else if inner.height > 1 {
+                // the bulk actions, on the manager's last row: same two keys, clickable
+                let fy = inner.y + inner.height - 1;
+                let fb1 = Rect { x: inner.x, y: fy, width: 11, height: 1 };
+                let fb2 = Rect { x: inner.x + 12, y: fy, width: 8, height: 1 };
+                f.render_widget(Paragraph::new(t("[全部并入]", "[Add all]")).style(btn_style), fb1);
+                f.render_widget(Paragraph::new(t("[清空]", "[Clear]")).style(del_style), fb2);
+                self.queue_buttons.push((fb1, QueueAction::SupplementAll));
+                self.queue_buttons.push((fb2, QueueAction::ClearAll));
             }
-            // footer: [全部并入] [清空]
-            let fy = inner.y + inner.height.saturating_sub(1);
-            let fb1 = Rect {
-                x: inner.x + inner.width / 2 - 18,
-                y: fy,
-                width: 12,
-                height: 1,
-            };
-            let fb2 = Rect {
-                x: inner.x + inner.width / 2 + 4,
-                y: fy,
-                width: 8,
-                height: 1,
-            };
-            f.render_widget(Paragraph::new(t(" [全部并入] ", " [Add all] ")).style(btn_style), fb1);
-            f.render_widget(Paragraph::new(t(" [清空] ", " [Clear] ")).style(del_style), fb2);
-            self.queue_buttons.push((fb1, QueueAction::SupplementAll));
-            self.queue_buttons.push((fb2, QueueAction::ClearAll));
+        } else {
+            self.queue_buttons.clear();
         }
 
         // the /problems dialog: what language servers report for the files tango edited
@@ -15178,7 +15166,6 @@ impl App {
                 height: manage_h,
             };
             self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
-            self.todo_area = manage_a;
             let n = self.todos.len();
             self.todo_buttons.clear();
             let btn_style = self.theme.style(Tone::Badge);
@@ -15544,90 +15531,25 @@ impl App {
             }
         }
 
-        // the Queued panel: a fixed row right above the input, one line per queued prompt
-        // and a Steer button each (grok's queue). Steer hands the prompt to the running turn
-        // at its next step instead of waiting for the turn to end; the title collapses it.
-        self.queue_steer_buttons.clear();
-        self.queue_cancel_buttons.clear();
-        self.queue_edit_buttons.clear();
-        self.queue_header_area = Rect::default();
+        // the standing queue line above the input: how many are waiting, and where to
+        // manage them. Information only — a click opens the manager inside the box, but
+        // nothing up here acts on a prompt by itself.
         if queue_h > 0 && !self.local_queue.is_empty() {
             let n = self.local_queue.len();
-            let title = if self.queue_collapsed {
-                tr!("已排队 {n} ⌄" | "Queued ({n}) ⌄")
-            } else if n > 6 {
-                tr!("已排队 ({n}) ⌃" | "Queued ({n}) ⌃")
-            } else {
-                tr!("已排队 ⌃" | "Queued ⌃")
-            };
-            let inner = crate::dialog::render_dialog_plain(f, queue_a, &title, self.theme);
-            self.queue_header_area = Rect {
-                x: queue_a.x,
-                y: queue_a.y,
-                width: (display_width(&title) as u16 + 4).min(queue_a.width),
-                height: 1,
-            };
-            if !self.queue_collapsed && inner.width > 0 {
-                let steer = if self.ascii { "> Steer" } else { "↳ Steer" };
-                let icon = if self.ascii { "> " } else { "⤷ " };
-                let steer_w = display_width(steer) as u16;
-                // ✎ puts the prompt back in the input box; ✕ takes it out of the queue
-                let (edit, cancel) = if self.ascii { (" e ", " x ") } else { (" ✎ ", " ✕ ") };
-                let (edit_w, cancel_w) = (3u16, 3u16);
-                let text_w = inner.width.saturating_sub(steer_w + edit_w + cancel_w + 3);
-                for (i, q) in self.local_queue.iter().take(inner.height as usize).enumerate() {
-                    let y = inner.y + i as u16;
-                    let shown = q.label.clone().unwrap_or_else(|| q.text.clone());
-                    let text = fit_call(&shown, text_w.saturating_sub(2) as usize);
-                    f.render_widget(
-                        Paragraph::new(Line::from(vec![
-                            Span::styled(icon, self.theme.style(Tone::Muted)),
-                            Span::styled(text, self.theme.style(Tone::Text)),
-                        ])),
-                        Rect {
-                            x: inner.x,
-                            y,
-                            width: text_w,
-                            height: 1,
-                        },
-                    );
-                    let button = Rect {
-                        x: inner.x + inner.width - steer_w,
-                        y,
-                        width: steer_w,
-                        height: 1,
-                    };
-                    f.render_widget(
-                        Paragraph::new(Span::styled(steer, self.theme.style(Tone::Muted))),
-                        button,
-                    );
-                    self.queue_steer_buttons.push((button, i));
-                    let edit_button = Rect {
-                        x: button.x.saturating_sub(edit_w),
-                        y,
-                        width: edit_w,
-                        height: 1,
-                    };
-                    f.render_widget(
-                        Paragraph::new(Span::styled(edit, self.theme.style(Tone::Muted))),
-                        edit_button,
-                    );
-                    self.queue_edit_buttons.push((edit_button, i));
-                    let cancel_button = Rect {
-                        x: edit_button.x.saturating_sub(cancel_w),
-                        y,
-                        width: cancel_w,
-                        height: 1,
-                    };
-                    f.render_widget(
-                        Paragraph::new(Span::styled(cancel, self.theme.style(Tone::Muted))),
-                        cancel_button,
-                    );
-                    self.queue_cancel_buttons.push((cancel_button, i));
-                }
-            }
+            let label = tr!(
+                "⏳ 已排队 {n} · 回合结束依次发出 · 点这里或 /queue 管理"
+                | "⏳ Queued {n} · sent in order when the turn ends · click here or /queue to manage"
+            );
+            f.render_widget(
+                Paragraph::new(label).style(self.theme.style(Tone::Muted)),
+                Rect {
+                    x: INPUT_X,
+                    y: queue_a.y,
+                    width: queue_a.width.saturating_sub(INPUT_X).max(2),
+                    height: 1,
+                },
+            );
         }
-
         // completion popup, glued above the input rule (above the Queued panel when it shows)
         if let Some(p) = &self.popup {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
@@ -15716,7 +15638,7 @@ impl App {
             self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0 && manage_h == 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
-        let manage_open = manage_h > 0 && self.todo_manage;
+        let manage_open = manage_h > 0 && (self.todo_manage || self.queue_manage);
         let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
@@ -15768,7 +15690,7 @@ impl App {
             } else if ack_open {
                 self.ack_title()
             } else if manage_open {
-                tr!("待办管理 ({})" | "To-dos ({})", self.todos.len())
+                self.manage_title()
             } else if pick_open {
                 self.picker_title().to_string()
             } else if panel_open {
@@ -15829,7 +15751,7 @@ impl App {
             }
         }
         if manage_open {
-            let keys = self.todo_manage_keys();
+            let keys = self.manage_keys();
             let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
             let w = (crate::dialog::hint_first_row_width(&keys, w) + 1) as u16;
             if w >= 8 {
@@ -20717,7 +20639,7 @@ mod tests {
 
         let mut t = Terminal::new(TestBackend::new(100, 26)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        let top = app.todo_area;
+        let top = app.manage_area;
         assert!(top.height >= 4 && top.width == 100 && top.x == 0, "{top:?}");
         assert_eq!(top.y + top.height, app.input_area.y, "the manager is the top of the input box");
         assert!(app.modal_rect.is_none(), "no scrim, no centered dialog");
@@ -21037,7 +20959,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_dialog_click_buttons_and_keyboard_paths() {
+    fn the_queue_manager_is_inside_the_box_and_every_action_is_clickable() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
@@ -21047,18 +20969,40 @@ mod tests {
             QueuedPrompt::text_only("第三问"),
         ];
 
-        // /queue opens the clickable dialog; buttons are laid out at draw time
+        // /queue opens the manager: the top of the input box, not a dialog over the chat
         app.run_slash("/queue", &mut serve);
-        assert!(app.queue_dialog);
+        assert!(app.queue_manage);
         {
             use ratatui::{Terminal, backend::TestBackend};
             let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
         }
         assert!(
-            app.queue_buttons.len() >= 8,
-            "2 per item + 2 footer buttons"
+            app.queue_buttons.len() >= 11,
+            "3 buttons per item + the two bulk actions"
         );
+        let top = app.manage_area;
+        assert!(top.height >= 4, "the manager holds its rows: {top:?}");
+        assert_eq!(top.y + top.height, app.input_area.y, "it is the top of the input box");
+        assert!(app.modal_rect.is_none(), "no scrim, nothing centered");
+        assert_eq!(app.queue_area.height, 0, "the count line steps aside while it is managed");
+        // one manager owns the box's rule: /todo and /queue never hold it at once
+        app.run_slash("/todo 记一条", &mut serve);
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage && !app.queue_manage, "opening /todo set the queue aside");
+        app.run_slash("/queue", &mut serve);
+        assert!(app.queue_manage && !app.todo_manage, "and the other way round");
+        let rule: String = {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            (0..100u16)
+                .map(|x| term.backend().buffer()[(x, top.y)].symbol().to_string())
+                .collect::<String>()
+                .replace(' ', "")
+        };
+        assert!(rule.contains("已排队(3)"), "the title sits where 空闲 does: {rule}");
+        assert!(rule.contains("esc退出"), "and the keys at the rule's right end: {rule}");
 
         // click [删] on item 1 (find its Remove(0) rect)
         let (del0, _): (Rect, QueueAction) = app
@@ -21135,7 +21079,7 @@ mod tests {
             &mut serve,
         );
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_dialog, "an empty queue closes the dialog");
+        assert!(!app.queue_manage, "an empty queue closes the manager");
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!((sent2["cmd"].as_str(), sent2["text"].as_str()), (Some("steer"), Some("第三问")));
         // queue more and reopen
@@ -21164,20 +21108,20 @@ mod tests {
             &mut serve,
         );
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_dialog, "clearing closes it too");
+        assert!(!app.queue_manage, "clearing closes it too");
 
         // Esc closes while items remain
         app.local_queue = vec![QueuedPrompt::text_only("y")];
         app.run_slash("/queue", &mut serve);
-        assert!(app.queue_dialog);
+        assert!(app.queue_manage);
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
             &mut serve,
         );
-        assert!(!app.queue_dialog);
+        assert!(!app.queue_manage);
     }
     #[test]
-    fn queued_panel_sits_above_the_input_with_a_steer_button_per_prompt() {
+    fn the_queue_line_above_the_input_is_read_only_and_clicking_it_opens_the_manager() {
         use ratatui::{
             Terminal,
             backend::{Backend, TestBackend},
@@ -21185,74 +21129,87 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        // nothing queued: no panel, the input where it always is
+        // nothing queued: no line, the input where it always is
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 0, "no panel for an empty queue");
+        assert_eq!(app.queue_area.height, 0, "no line for an empty queue");
         let (input_y, chat_h) = (app.input_area.y, app.chat_area.height);
         app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 4, "title row + two prompts + borders");
-        assert_eq!(app.queue_area.bottom(), app.input_area.y, "right on the input rule");
+        assert_eq!(app.queue_area.height, 1, "one row of information, whatever the queue holds");
+        assert_eq!(app.queue_area.bottom(), app.input_area.y, "right above the input");
         assert_eq!(app.input_area.y, input_y, "the input stays where it is");
-        assert_eq!(app.chat_area.height, chat_h - 4, "the chat gives up the rows instead");
-        assert_eq!(app.queue_steer_buttons.len(), 2, "one Steer per prompt");
-        // the screen as compact rows (wide chars leave a blank cell after them)
-        let screen = |terminal: &mut Terminal<TestBackend>, app: &mut App| -> Vec<String> {
-            terminal.draw(|f| app.draw(f)).unwrap();
-            let buffer = terminal.backend().buffer();
-            (0..24)
-                .map(|y| {
-                    (0..80)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect::<String>()
-                })
-                .collect()
+        assert_eq!(app.chat_area.height, chat_h - 1, "the chat gives up that one row");
+        assert!(app.queue_buttons.is_empty(), "above the input nothing is actionable");
+        let on_line = |app: &App| {
+            app.hint_buttons
+                .iter()
+                .filter(|(r, _)| app.queue_area.intersects(*r))
+                .count()
         };
-        let top = app.queue_area.y;
-        let rows = screen(&mut terminal, &mut app);
-        assert!(rows[top as usize].contains("已排队⌃"), "{rows:?}");
-        assert!(rows[top as usize + 1].contains("⤷请部署") && rows[top as usize + 1].contains("↳Steer"), "{rows:?}");
-        assert!(rows[top as usize + 2].contains("⤷部署完后测试") && rows[top as usize + 2].contains("↳Steer"), "{rows:?}");
-        // every Steer button sits on its own row, flush right
-        let ((r0, i0), (r1, i1)) = (app.queue_steer_buttons[0], app.queue_steer_buttons[1]);
-        assert_eq!((i0, i1), (0, 1));
-        assert_eq!((r0.y, r1.y), (top + 1, top + 2));
-        assert_eq!(r0.right(), app.queue_area.right() - 1, "one column off the border");
-        // more than six: six rows show, the title counts them
-        for i in 3..=9 {
-            app.local_queue.push(QueuedPrompt::text_only(&format!("第 {i} 条")));
-        }
-        let rows = screen(&mut terminal, &mut app);
-        assert_eq!(app.queue_area.height, 8, "six rows + borders");
-        assert_eq!(app.queue_steer_buttons.len(), 6);
-        // the panel grows upward into the chat: its title row is not where it was
-        assert!(rows[app.queue_area.y as usize].contains("已排队(9)⌃"), "{rows:?}");
-        // a click on the title collapses it to the title row; the buttons go with the rows
-        let h = app.queue_header_area;
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), h.x + 2, h.y);
-        assert!(app.queue_collapsed);
-        // a fresh backend: wide chars leave stale cells in a reused TestBackend buffer
-        let mut fresh = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        fresh.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 3, "collapsed: borders + title row");
-        assert!(app.queue_steer_buttons.is_empty(), "no Steer buttons while collapsed");
-        let buffer = fresh.backend().buffer();
-        let title: String = (0..80)
+        assert_eq!(on_line(&app), 0, "the line above the input carries no buttons");
+        let buffer = terminal.backend().buffer();
+        let line: String = (0..80)
             .map(|x| buffer[(x, app.queue_area.y)].symbol())
             .collect::<String>()
             .chars()
             .filter(|c| !c.is_whitespace())
             .collect();
-        assert!(title.contains("已排队9⌄"), "{title:?}");
-        assert!(app.queue_area.bottom() == app.input_area.y, "still right on the input rule");
-        // and the panel is gone once the queue is
+        assert!(line.contains("已排队2"), "the line counts them: {line}");
+        assert!(line.contains("管理"), "and says where to act: {line}");
+        // nine more: the line stays one row (the list belongs to the manager)
+        for i in 3..=9 {
+            app.local_queue.push(QueuedPrompt::text_only(&format!("第 {i} 条")));
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 1, "a long queue is still one line above");
+        // clicking it opens the manager inside the box, which is where the buttons are
+        let q = app.queue_area;
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), q.x + 4, q.y);
+        assert!(app.queue_manage, "the line opens the manager");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 0, "and the line steps aside");
+        assert_eq!(app.manage_area.y + app.manage_area.height, app.input_area.y);
+        assert!(
+            app.queue_buttons.iter().any(|(_, a)| *a == QueueAction::Supplement(0)),
+            "the rows carry their buttons"
+        );
+        // the queue emptying takes the line with it
+        app.queue_manage = false;
         app.local_queue.clear();
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.queue_area.height, 0);
         assert_eq!(app.input_area.y, input_y, "the input is back where it was");
+    }
+
+    #[test]
+    fn the_queue_manager_gives_the_rule_to_a_permission_request() {
+        // the queue is the surface most likely to be open while a turn runs, and that is
+        // exactly when a permission request arrives: the request owns the rule, and the
+        // manager collapses back to its line rather than drawing a second frame
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.local_queue = vec![QueuedPrompt::text_only("第一问"), QueuedPrompt::text_only("第二问")];
+        app.run_slash("/queue", &mut serve);
+        assert!(app.queue_manage);
+        app.permission = Some(Permission {
+            request: 1,
+            name: "bash".into(),
+            detail: "git push origin main".into(),
+            reason: "publishes to a remote".into(),
+            brief: String::new(),
+            rules: Vec::new(),
+        });
+        let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(!app.queue_manage, "the queue yielded the rule");
+        assert_eq!(app.queue_area.height, 1, "it is back to the count line");
+        let rule: String = (0..100u16)
+            .map(|x| term.backend().buffer()[(x, app.perm_area.y)].symbol().to_string())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(rule.contains("bash"), "the request speaks from the rule: {rule}");
+        assert!(!rule.contains("已排队"), "the queue's own title is gone: {rule}");
     }
 
     #[test]
@@ -21262,14 +21219,22 @@ mod tests {
         let mut serve = Serve::mock();
         app.busy = true;
         app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
+        app.queue_manage = true; // the manager is where a prompt is acted on
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
+        let steer = |app: &App, i: usize| {
+            app.queue_buttons
+                .iter()
+                .find(|(_, a)| *a == QueueAction::Supplement(i))
+                .map(|(r, _)| *r)
+                .unwrap()
+        };
         // the running prompt, with what its stopped attempt printed so far
         app.push_user("写发布说明");
         app.lines.last_mut().unwrap().prompt_state = Some(PromptState::Running);
         app.push("旧的半截回答", Tone::Text);
-        // click Steer on the second prompt: it leaves the queue and goes to serve as a steer
-        let (rect, _) = app.queue_steer_buttons[1];
+        // click [并入] on the second prompt: it leaves the queue and goes to serve as a steer
+        let rect = steer(&app, 1);
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("请部署")]);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -21288,7 +21253,7 @@ mod tests {
         // a steer that found no turn (it ended just then) goes out as a prompt of its own
         app.local_queue.push(QueuedPrompt::text_only("晚到的"));
         terminal.draw(|f| app.draw(f)).unwrap();
-        let (rect, _) = app.queue_steer_buttons[1];
+        let rect = steer(&app, 1);
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
         let late: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(late["cmd"], "steer");
@@ -21298,26 +21263,31 @@ mod tests {
         assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("晚到的")));
         app.frame(json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}), &mut serve);
         app.local_queue = vec![QueuedPrompt::text_only("请部署")];
-        // idle: Steer sends the prompt now — steering wakes the session either way
+        // idle: [并入] sends the prompt now — steering wakes the session either way
         app.busy = false;
+        app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
-        let (rect, _) = app.queue_steer_buttons[0];
+        let rect = steer(&app, 0);
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
         assert!(app.local_queue.is_empty());
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("请部署")));
         assert!(app.busy, "that prompt started a turn");
-        // a click elsewhere on the panel steers nothing
+        // a click on a row's text picks it, it does not steer
         app.local_queue.push(QueuedPrompt::text_only("第三条"));
         app.busy = false;
+        app.queue_manage = true;
+        app.queue_sel = 1;
         terminal.draw(|f| app.draw(f)).unwrap();
-        let q = app.queue_area;
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), q.x + q.width / 2, q.y + 1);
+        let top = app.manage_area;
+        // the first prompt row is the one under the manager's rule
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), top.x + 4, top.y + 1);
         assert_eq!(app.local_queue.len(), 1, "the row's text is not a button");
+        assert_eq!(app.queue_sel, 0, "and the click only moved the ❯");
     }
 
     #[test]
-    fn queue_dialog_is_fully_keyboard_driven() {
+    fn the_queue_manager_is_fully_keyboard_driven() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
@@ -21329,7 +21299,7 @@ mod tests {
         key(&mut app, &mut serve, KeyCode::Down);
         key(&mut app, &mut serve, KeyCode::Char('d'));
         assert_eq!(app.local_queue, ["一", "三", "四"].map(QueuedPrompt::text_only).to_vec());
-        assert!(app.input.is_empty(), "dialog keys never type into the input");
+        assert!(app.input.is_empty(), "the manager's keys never type into the input");
         key(&mut app, &mut serve, KeyCode::Char('3'));
         key(&mut app, &mut serve, KeyCode::Enter);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
@@ -21338,23 +21308,28 @@ mod tests {
         key(&mut app, &mut serve, KeyCode::Up);
         key(&mut app, &mut serve, KeyCode::Up);
         assert_eq!(app.queue_sel, 0);
-        assert!(app.queue_dialog, "items left: still open");
+        assert!(app.queue_manage, "items left: still open");
         key(&mut app, &mut serve, KeyCode::Char('a'));
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_dialog, "merge all empties the queue and closes the dialog");
+        assert!(!app.queue_manage, "merge all empties the queue and closes the manager");
         // merging the last item one by one closes it as well
         app.local_queue = ["五", "六"].map(QueuedPrompt::text_only).to_vec();
         app.run_slash("/queue", &mut serve);
         key(&mut app, &mut serve, KeyCode::Enter);
-        assert!(app.queue_dialog);
+        assert!(app.queue_manage);
         key(&mut app, &mut serve, KeyCode::Enter);
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_dialog);
+        assert!(!app.queue_manage);
         // q closes while items remain
         app.local_queue = vec![QueuedPrompt::text_only("x")];
         app.run_slash("/queue", &mut serve);
         key(&mut app, &mut serve, KeyCode::Char('q'));
-        assert!(!app.queue_dialog);
+        assert!(!app.queue_manage);
+        // and `/` reaches the input box: managing never traps the keyboard
+        app.run_slash("/queue", &mut serve);
+        key(&mut app, &mut serve, KeyCode::Char('/'));
+        assert!(!app.queue_manage, "`/` stepped the manager aside");
+        assert_eq!(app.input.iter().collect::<String>(), "/");
     }
 
     #[test]
@@ -24852,13 +24827,12 @@ mod tests {
                 brief: String::new(),
             rules: Vec::new(),
             });
-            // the permission request, the pickers and the /todo manager all moved inside the
-            // input box; the transcript viewer is what still covers the screen and dims it
-            app.local_queue.push(QueuedPrompt::text_only("先跑一遍测试"));
-            app.queue_dialog = true;
+            // the permission request, the pickers, the /todo and /queue managers all moved
+            // inside the input box; /problems is what still covers the screen and dims it
+            app.problems_dialog = true;
             let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
-            let keep = app.modal_rect.expect("the /queue dialog is modal");
+            let keep = app.modal_rect.expect("the /problems dialog is modal");
             let p = DialogPalette::for_theme(theme);
             let b = term.backend().buffer();
             let mut undimmed = 0;
@@ -27851,7 +27825,7 @@ mod tests {
                 a.refresh_popup();
                 assert!(a.popup.is_some());
             }),
-            ("queue", |a| a.queue_dialog = true),
+            ("queue", |a| a.queue_manage = true),
             ("problems", |a| a.problems_dialog = true),
             ("history popup", |a| {
                 a.push_user("第一问");
@@ -27874,7 +27848,7 @@ mod tests {
                 !app.todo_manage
                     && app.picker.is_none()
                     && app.popup.is_none()
-                    && !app.queue_dialog
+                    && !app.queue_manage
                     && !app.problems_dialog
                     && app.prompt_menu.is_none()
                     && (app.choices.is_none() || app.choices_collapsed),
@@ -30212,7 +30186,8 @@ mod tests {
         });
     }
 
-    /// Cancel and Edit sit next to Steer on every queued prompt; the /queue dialog edits too.
+    /// [改] and [删] sit next to [并入] on every row of the /queue manager, and the manager
+    /// is the only place a queued prompt is acted on — the line above the input just counts.
     #[test]
     fn queued_prompts_can_be_cancelled_and_edited() {
         use ratatui::{Terminal, backend::TestBackend};
@@ -30231,19 +30206,36 @@ mod tests {
             );
         };
         let input_text = |app: &App| app.input.iter().collect::<String>();
+        let btn = |app: &App, action: QueueAction| {
+            app.queue_buttons
+                .iter()
+                .find(|(_, a)| *a == action)
+                .map(|(r, _)| *r)
+                .expect("the manager's button")
+        };
 
         app.local_queue = vec![
             QueuedPrompt::text_only("第一问"),
             QueuedPrompt::text_only("第二问"),
             QueuedPrompt::text_only("第三问"),
         ];
+        app.run_slash("/queue", &mut serve);
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_steer_buttons.len(), 3);
-        assert_eq!(app.queue_cancel_buttons.len(), 3, "one Cancel per prompt");
-        assert_eq!(app.queue_edit_buttons.len(), 3, "one Edit per prompt");
+        assert!(app.queue_manage, "the manager lists them");
+        let n_rows = app.local_queue.len();
+        assert_eq!(
+            app.queue_buttons.iter().filter(|(_, a)| matches!(a, QueueAction::Remove(_))).count(),
+            n_rows,
+            "one [删] per prompt"
+        );
+        assert_eq!(
+            app.queue_buttons.iter().filter(|(_, a)| matches!(a, QueueAction::Edit(_))).count(),
+            n_rows,
+            "one [改] per prompt"
+        );
 
-        // Cancel on the second: it leaves the queue, nothing is sent
-        let (cancel1, _) = app.queue_cancel_buttons[1];
+        // [删] on the second: it leaves the queue, nothing is sent
+        let cancel1 = btn(&app, QueueAction::Remove(1));
         click(&mut app, &mut serve, cancel1.x + 1, cancel1.y);
         assert_eq!(
             app.local_queue,
@@ -30252,12 +30244,12 @@ mod tests {
         assert!(serve.sent.is_empty(), "cancel removes; it sends nothing");
         assert!(app.lines.iter().any(|l| l.text.contains("已移除排队 #2")));
 
-        // Edit on the new first: its text returns to the input box; the half-written draft
-        // is stashed, not lost
+        // [改] on the new first: its text returns to the input box; the half-written draft
+        // is stashed, not lost, and the manager stays open for the rest
         app.input = "写到一半".chars().collect();
         app.cursor = app.input.len();
         terminal.draw(|f| app.draw(f)).unwrap();
-        let (edit0, _) = app.queue_edit_buttons[0];
+        let edit0 = btn(&app, QueueAction::Edit(0));
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第三问")]);
         assert_eq!(input_text(&app), "第一问");
@@ -30266,11 +30258,10 @@ mod tests {
         assert!(serve.sent.is_empty(), "edit does not send");
         assert!(app.lines.iter().any(|l| l.text.contains("排队 #1") && l.text.contains("输入框")));
 
-        // the box is emptied (the edited prompt was sent or cleared): the dialog's e edits
-        // the selected row
+        // with the box emptied, `e` edits the selected row — keyboard and mouse agree
         app.input.clear();
         app.cursor = 0;
-        app.run_slash("/queue", &mut serve);
+        app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
         assert!(
             app.queue_buttons.iter().any(|(_, a)| *a == QueueAction::Edit(0)),
@@ -30281,14 +30272,15 @@ mod tests {
             &mut serve,
         );
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_dialog, "the dialog closes once the queue is empty");
+        assert!(!app.queue_manage, "the manager closes once the queue is empty");
         assert_eq!(input_text(&app), "第三问");
 
         // nothing is lost when both the box and the stash hold text: the edit is refused
         app.local_queue = vec![QueuedPrompt::text_only("第四问")];
         app.input = "还在写".chars().collect();
+        app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
-        let (edit0, _) = app.queue_edit_buttons[0];
+        let edit0 = btn(&app, QueueAction::Edit(0));
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第四问")], "stays queued");
         assert_eq!(input_text(&app), "还在写");

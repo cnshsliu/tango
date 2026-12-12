@@ -138,19 +138,26 @@ turn runs, that bar's color scrolls down the newest thinking block (in 256 color
 terminals without 24-bit color; once idle, or with `/animations off`, it is a flat dim bar).
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
-are sent in order when the turn ends. They show in a **Queued** panel right above the input box,
-one line each with a `↳ Steer` button: click Steer and the running model call stops at once.
-What the turn already wrote stays in the chat and in the conversation, including file edits.
-The queued sentence goes out on its own, as the next user message, and the model continues
-from that context (when nothing runs, the queued prompt is sent at once). `/undo` still rewinds
-by hand. `✎` beside it takes that prompt out of the queue and
-back into the input box — text and image chips — to change and send it; what you were typing goes
-to the Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `✕` drops
-the prompt from the queue and sends nothing. Click the
-panel's title to fold it down to one line. `/queue` shows the same list as a dialog, and its `[并入当前]` button steers
-the running turn with one — the same as Steer: the model call stops and that sentence is handled next, with the work so far kept. The dialog works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`)
-picks a row, Enter steers it, `e` edits it, `d` deletes it, `a` steers all (one next message, so the call stops once), `c` clears, Esc closes. Once the
-queue is empty the dialog closes on its own. Alt+Enter does the same for what you're typing: the running model call
+are sent in order when the turn ends. While anything waits, one line sits above the input —
+`⏳ 已排队 2 · 点这里或 /queue 管理`. That line is **information only**: one row, no buttons,
+however long the queue is. Acting on a prompt happens in the **manager, which is the top of the
+input box** (`/queue`, or click the line): its rule reads `已排队 (N)` where `空闲` otherwise
+sits and carries the keys at its right end, and each row between the box's spines has
+`[并入] [改] [删]`, with `[全部并入] [清空]` on the last row.
+
+`[并入]` (or Enter on a row) steers: the running model call stops at once, what it already
+wrote stays in the chat and in the conversation including file edits, and that sentence is
+handled next as the next user message (with no turn running it goes out as a prompt of its
+own). `/undo` still rewinds by hand. `[改]` takes the prompt out of the queue and back into the
+input box — text and image chips — to change and send it; what you were typing goes to the
+Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `[删]` drops
+it and sends nothing. It works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`) picks a row, Enter
+steers it, `e` edits it, `d` deletes it, `a` steers all (one next message, so the call stops
+once), `c` clears, Esc closes, and `/` steps it aside so a command still reaches the input box.
+The manager is the lowest claimant of the box's rule: a permission request, the full-access
+card, a picker or a pending question takes it and the queue collapses back to its line rather
+than drawing a second frame — and `/todo` and `/queue` never hold it at the same time. Once the
+queue is empty the manager closes on its own. Alt+Enter does the same for what you're typing: the running model call
 stops and your text is handled next. If no prompt of yours is running (it just ended, or an
 automatic goal or loop turn runs), the words wait at the front of the queue instead. Ctrl+C (or Esc) stops the current
 reply and keeps the queue. A steer sent after that interrupt, while the turn is still stopping, still continues with the steered text. Interrupting again before that continuation begins cancels a steer already accepted.
@@ -933,7 +940,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/cost` | This session's cost and message count |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |
-| `/queue` | Manage queued prompts: `rm <n>`, `all` (steer all into the running turn as the next message; the work so far stays), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn stop the model call and continue with that sentence, like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
+| `/queue` | Open the manager **inside the input box** (`[并入] [改] [删]` per row, keys on its rule; the line above the input only counts); `rm <n>`, `all` (steer all into the running turn as the next message; the work so far stays), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn stop the model call and continue with that sentence, like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |
 | `/interrupt` | Stop the current turn (same as Ctrl+C) |
 | `/mcp [add <名字>]` | MCP servers and the tools they provide, each with its address or the reason it is down. `/mcp add context7` adds a well-known remote server (Context7, DeepWiki, GitHub, Sentry) to `~/.tango/config.json`; GitHub and Sentry also need a token in `GITHUB_PAT` / `SENTRY_ACCESS_TOKEN`. `/restart` connects it |
 | `/plugins` | Installed local plugins |
