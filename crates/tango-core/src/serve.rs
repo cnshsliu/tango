@@ -293,7 +293,7 @@ pub fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_back_effort, discuss_confirm, discuss_directive,
+        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_back_effort, discuss_confirm, discuss_confirmed_prompt, discuss_directive,
         discuss_exec, discuss_pick_sel, discuss_route, discuss_split,
     };
     use serde_json::{Value, json};
@@ -402,6 +402,8 @@ mod tests {
         let text_only = json!({"id": "p/text", "efforts": []});
         assert_eq!(discuss_back_effort(&effort_route, &opus).as_deref(), Some("high"));
         assert_eq!(discuss_back_effort(&effort_route, &text_only), None, "never show an unsupported effort as active");
+        let missing_primary = discuss_route("p/gone", &["p/gone".into(), "p/fallback".into()], None, Some("high"), "ask");
+        assert!(discuss_back(&missing_primary, &models(&["p/fallback"]), &json!({})).is_err(), "never upgrade a fallback into the selected executor");
     }
 
     /// Everything gone means an error, not a silent substitution: the session stays read-only
@@ -441,6 +443,12 @@ mod tests {
         assert!(e.contains("missing"), "it explains why execution must remain blocked: {e}");
         let returns = discuss_route("p/primary", &["p/primary".into(), "p/fallback".into()], None, Some("high"), "ask");
         assert_eq!(returns["effort"], "high", "the effort rides on the same return route");
+        let (run, brief) = discuss_confirmed_prompt(true, Ok(()));
+        assert!(run && brief.contains("执行"), "successful restoration allows the execution brief: {brief}");
+        let (run, blocked) = discuss_confirmed_prompt(true, Err("primary p/primary is missing".into()));
+        assert!(!run, "missing primary must not start implementation");
+        assert!(blocked.contains("只读") && blocked.contains("p/primary"), "{blocked}");
+        assert!(!blocked.contains("用户已确认你的理解正确"), "no execution brief on restore failure: {blocked}");
         // and a route that never borrowed anything is not an error: there is nothing to restore
         let none = discuss_route("p/x", &[], None, None, "ask");
         assert_eq!(discuss_back(&none, &models(&["p/x"]), &json!({})).unwrap().len(), 1);
@@ -778,6 +786,16 @@ pub(super) fn discuss_back_effort(route: &Value, model: &Value) -> Option<String
 
 pub(crate) const DISCUSS_CONFIRM_ZH: &str = "理解正确，请执行";
 pub(crate) const DISCUSS_CONFIRM_EN: &str = "Understood — go ahead";
+
+/// Only a successful hand-back may release the agreed plan to the implementation model.
+/// A failed restore leaves the discussion directive in force, so a borrowed model cannot
+/// receive an execution brief.
+pub(super) fn discuss_confirmed_prompt(zh: bool, restore: Result<(), String>) -> (bool, String) {
+    match restore {
+        Ok(()) => (true, discuss_exec(zh).to_string()),
+        Err(e) => (false, format!("{}\n\n[系统] {e}", discuss_directive(zh))),
+    }
+}
 
 pub(crate) fn discuss_confirm(text: &str) -> bool {
     let t = crate::jsstr::trim(text);
@@ -2298,6 +2316,8 @@ impl Serve {
             "modeBefore": before_mode,
             "model": self.live.lock().unwrap().model["id"],
             "modelBefore": route.as_ref().and_then(|r| r["model"].as_str()),
+            "effort": self.live.lock().unwrap().effort.clone().unwrap_or_else(|| "off".into()),
+            "efforts": crate::reasoning::efforts_for(&self.live.lock().unwrap().model),
         }))
     }
 
@@ -2369,29 +2389,28 @@ impl Serve {
         let zh = self.ui("zh", "en") == "zh";
         if discuss_confirm(&text) {
             let borrowed = self.live.lock().unwrap().model["id"].as_str().unwrap_or("").to_string();
-            return match self.end_discuss() {
-                Ok(v) => {
-                    // the work goes back to the model the person was on: one line says so, and
-                    // it carries the id so the status bar changes with it
-                    if let Some(back) = v["modelBack"].as_str() {
-                        if !back.is_empty() && back != borrowed {
-                            self.model_notice(
-                                self.ui(
-                                    &format!("· 讨论结束，这几轮的结论交给 {back} 执行"),
-                                    &format!("· discussion over — {back} now carries out what was agreed"),
-                                ),
-                                back,
-                            );
-                        }
+            let ended = self.end_discuss();
+            let decision = ended.as_ref().map(|_| ()).map_err(|e| e.clone());
+            let (run, prompt) = discuss_confirmed_prompt(zh, decision);
+            return if run {
+                // The route and effort are restored before returning this brief to prompt_body.
+                if let Ok(v) = &ended {
+                    if let Some(back) = v["modelBack"].as_str().filter(|back| !back.is_empty() && *back != borrowed) {
+                        self.model_notice(
+                            self.ui(
+                                &format!("· 讨论结束，这几轮的结论交给 {back} 执行"),
+                                &format!("· discussion over — {back} now carries out what was agreed"),
+                            ),
+                            back,
+                        );
                     }
-                    discuss_exec(zh).to_string()
                 }
-                // the model to execute on is gone: say so and stay in the discussion, rather
-                // than carrying out the plan on the model that was only meant for talking
-                Err(e) => {
-                    self.notice(e.clone());
-                    format!("{}\n\n{text}\n\n[系统] {e}", discuss_directive(zh))
+                prompt
+            } else {
+                if let Err(e) = ended {
+                    self.notice(e);
                 }
+                format!("{prompt}\n\n{text}")
             };
         }
         format!("{}\n\n{}", discuss_directive(zh), text)

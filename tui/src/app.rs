@@ -21512,6 +21512,8 @@ mod tests {
         assert_eq!(app.model, "p/opus", "the label says what these turns run on");
         assert_eq!(app.effort, "low", "the effort follows the borrowed model");
         assert_eq!(app.efforts, vec!["low", "high"]);
+        assert_eq!(app.effort, "low", "the effort follows the borrowed model");
+        assert_eq!(app.efforts, vec!["low", "high"]);
         let said = texts(&app).join("\n");
         assert!(
             said.contains("p/opus") && said.contains("p/gpt"),
@@ -23761,15 +23763,18 @@ mod tests {
         let segs: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
         assert!(segs.contains("discuss") && segs.contains("flow"), "{segs}");
 
-        // /discuss off: serve answers with the mode it restored
+        // /discuss off returns the original model and effort in its result
         app.run_slash("/discuss off", &mut serve);
         let off: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!((off["cmd"].as_str(), off["on"].as_str()), (Some("discuss"), Some("off")));
         app.frame(
-            json!({"type": "result", "id": off["id"], "ok": true, "data": {"on": false, "mode": "ask"}}),
+            json!({"type": "result", "id": off["id"], "ok": true, "data": {"on": false, "mode": "ask", "model": "p/gpt", "modelBack": "p/gpt", "effort": "high", "efforts": ["high", "max"]}}),
             &mut serve,
         );
         assert!(!app.discuss_on);
+        assert_eq!(app.model, "p/gpt");
+        assert_eq!(app.effort, "high", "the original model's effort is restored");
+        assert_eq!(app.efforts, vec!["high", "max"]);
         assert!(!app.status_spans(200).iter().any(|s| s.content.contains("discuss")));
     }
 
