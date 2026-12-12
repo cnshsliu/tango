@@ -46,7 +46,10 @@ impl Serve {
             .filter(|n| *n >= 1.0)
             .unwrap_or(f64::INFINITY)
             .min(300.0) as u64);
-        let Ok(msg) = agent.stream_model_quiet(&req, &mut |_| {}) else {
+        // This one rides the cheap end: it guesses what the *human* will type, over the last few
+        // messages only, and a wrong guess costs an ignored chip — so a strong session model has
+        // nothing to gain from answering it.
+        let Ok(msg) = agent.stream_model_quiet_cheap(&req, &mut |_| {}) else {
             return;
         };
         if msg["stopReason"] != "stop" {

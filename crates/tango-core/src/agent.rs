@@ -1405,10 +1405,43 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         cheaper_decision(&self.model(), &self.cheap_chain())
     }
 
-    /// One quiet call, on the cheap end: a session pinned to a strong model must not pay a strong
-    /// price for a yes/no. A cheap call that fails is retried once on the session model, so this
-    /// is never worse than not asking. A failure or any answer other than `plan: yes` means the
-    /// prompt is executed directly.
+    /// One quiet harness question on the cheap end: tried on the cheap group's head first, then
+    /// retried once on the session model when the cheap call itself fails, and always leaving the
+    /// session model in place afterwards. `flow_decide` and the next-reply prediction use it. The
+    /// warm keep-alive, the goal's done-check and the compaction summary deliberately do not: each
+    /// reason is written where the call is made.
+    pub(crate) fn stream_model_quiet_cheap(
+        &mut self,
+        req: &Value,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        let session = self.model();
+        let mut try_specs: Vec<Value> = Vec::new();
+        if let Some(cheap) = self.decision_model() {
+            try_specs.push(cheap);
+        }
+        try_specs.push(session.clone());
+        let last = try_specs.len() - 1;
+        for (i, spec) in try_specs.iter().enumerate() {
+            self.lv().model = spec.clone();
+            let outcome = self.stream_model_quiet(req, on_event);
+            // whatever answered, the round itself stays on the model the user chose
+            self.lv().model = session.clone();
+            match outcome {
+                Ok(m) => return Ok(m),
+                Err(ModelError::Aborted) => return Err(ModelError::Aborted),
+                Err(_) if self.aborted() => return Err(ModelError::Aborted),
+                Err(e) if i == last => return Err(e),
+                // a dead cheap end is not a reason to skip the question: ask the session model
+                Err(_) => {}
+            }
+        }
+        Err(ModelError::Other("nothing to ask".into()))
+    }
+
+    /// One quiet call on the cheap end: a session pinned to a strong model must not pay a strong
+    /// price for a yes/no. A failure or any answer other than `plan: yes` means the prompt is
+    /// executed directly.
     fn flow_decide(&mut self) -> Result<bool, ModelError> {
         let mut req = self.request();
         req["tools"] = json!([]);
@@ -1420,32 +1453,18 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req["system"] = json!(format!(
             "{system}\n\n# Flow decide\nDecide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
         ));
-        let session = self.model();
-        let mut try_specs: Vec<Value> = Vec::new();
-        if let Some(cheap) = self.decision_model() {
-            try_specs.push(cheap);
-        }
-        try_specs.push(session.clone());
-        for spec in &try_specs {
-            self.lv().model = spec.clone();
-            let outcome = self.stream_model_quiet(&req, &mut |_| {});
-            // whatever the answer, the round itself stays on the model the user chose
-            self.lv().model = session.clone();
-            match outcome {
-                Ok(m) => {
-                    if self.aborted() || m["stopReason"] == "aborted" {
-                        return Err(ModelError::Aborted);
-                    }
-                    self.charge(&m);
-                    return Ok(flow_wants_plan(&text_of(&m)));
+        match self.stream_model_quiet_cheap(&req, &mut |_| {}) {
+            Ok(m) => {
+                if self.aborted() || m["stopReason"] == "aborted" {
+                    return Err(ModelError::Aborted);
                 }
-                Err(ModelError::Aborted) => return Err(ModelError::Aborted),
-                Err(_) if self.aborted() => return Err(ModelError::Aborted),
-                // a dead cheap end is not a reason to skip the question: ask the session model
-                Err(_) => {}
+                self.charge(&m);
+                Ok(flow_wants_plan(&text_of(&m)))
             }
+            Err(ModelError::Aborted) => Err(ModelError::Aborted),
+            Err(_) if self.aborted() => Err(ModelError::Aborted),
+            Err(_) => Ok(false),
         }
-        Ok(false)
     }
 
     fn flow_plan_chain(&self) -> Vec<Value> {
@@ -1737,6 +1756,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
     }
 
+    /// The compaction summary. It stays on the session model, and not for cost's sake: what this
+    /// call writes is the only thing the dropped context becomes, so a cheap summary loses facts no
+    /// later round can get back. It is rare (a context fill crossing `compact_at`, or an overflow),
+    /// which is the other half of the trade.
     fn summarize(
         &mut self,
         system: &str,
@@ -2506,6 +2529,23 @@ mod tests {
         assert_eq!(a.model_stream.seen, ["m/cheap", "m/session", "m/plan", "m/session"]);
         assert!(a.skipped_ids().is_empty(), "a quiet failure must not bench a model");
         assert_eq!(a.model()["id"], "m/session");
+    }
+
+    /// The same helper the prediction job calls: the cheap end answers, the round is untouched,
+    /// and a model that was never asked stays unskipped.
+    #[test]
+    fn a_quiet_harness_question_goes_to_the_cheap_end() {
+        let mut a = chain_agent(vec![Ok(done(
+            json!([{"type":"text","text":"[\"go on\"]"}]),
+            "stop",
+        ))]);
+        a.flow_decide_model = Some(json!({"id": "m/cheap"}));
+        let req = json!({"system":"s","messages":[],"tools":[],"maxTokens":64});
+        let m = a.stream_model_quiet_cheap(&req, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "[\"go on\"]");
+        assert_eq!(a.model_stream.seen, ["m/cheap"]);
+        assert_eq!(a.model()["id"], "m/a", "the round keeps the session model");
+        assert!(a.skipped_ids().is_empty());
     }
 
     #[test]

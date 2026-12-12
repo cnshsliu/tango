@@ -238,6 +238,22 @@ Tests below is already met, and the ladder has no cost regression waiting in it.
 
 Not built: the ladder itself (`/flow auto`, `auto model`), the nudge, and phases B/A/C.
 
+Also done, in the same lane: the **other quiet calls were audited against this rule, and they did
+not all move** — there is no single "cheap-end" policy to apply, because each question is priced
+differently:
+
+| quiet call | model it runs on | why |
+| --- | --- | --- |
+| `/flow` yes/no (`flow_decide`) | cheap end | a wrong answer costs one unneeded plan |
+| next-reply prediction (`serve_predict.rs`) | cheap end | it guesses the *human*, over the last few messages; a wrong guess is an ignored chip |
+| warm keep-alive (`serve_tools.rs`) | **session model, required** | its whole job is keeping that model's provider prompt cache warm; a cheap-end ping warms a cache no round hits and turns a saved call into a paid miss |
+| `/goal` done-check (`serve_more.rs`) | session model | it rides the full context to judge work the session model itself claims; a wrong YES stops the autopilot, a wrong NO spends a whole round — once per round, not per turn |
+| compaction summary (`summarize`) | session model | the summary is what the dropped context becomes; a cheap one loses facts no later round can recover, and it is rare |
+
+`stream_model_quiet_cheap` is the shared helper for the two that move (cheap end first, one retry on
+the session model, session model restored after); the three that stay each carry their reason as a
+doc comment at the call site, so a later agent does not "unify" them by mistake.
+
 ## Tests
 
 - **B**: the roster reaches the model — assert a `task{agent:"reasoner"}` request's model id comes from

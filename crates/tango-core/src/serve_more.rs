@@ -400,6 +400,10 @@ impl Serve {
             self.notice(self.ui(&format!("目标连续 {max} 轮未达成，自动继续已暂停（/goal resume 继续，/goal max N 调整上限，0 为不限）"), &format!("Goal not met after {max} rounds; auto-continue paused (/goal resume to carry on, /goal max N to adjust, 0 = unlimited)")));
             return;
         }
+        // On the session model on purpose, unlike the flow decision: this verdict rides the whole
+        // context to judge work the session model itself claims is finished. A wrong YES stops the
+        // autopilot, a wrong NO spends another full round — so one short call saved here is priced
+        // against a whole round, and it happens once per round, not once per turn.
         let Ok(check) = agent.ask_quiet(&format!(
             "目标是否已达成？目标：{text}\n只回答 YES 或 NO。"
         )) else {

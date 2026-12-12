@@ -463,6 +463,11 @@ impl Warming {
 impl Serve {
     /// One keep-alive on the worker: ask() rides the full context with no tools and writes
     /// nothing to the session; the response is discarded.
+    ///
+    /// It stays on the session model on purpose, and it is the one quiet call that must not be
+    /// moved to the cheap end: what this keeps warm is *that* model's provider prompt cache, so a
+    /// cheap-end keep-alive would warm a cache no round ever hits — trading a saved call for a paid
+    /// cache miss on every real turn.
     pub(super) fn warm(&self, agent: &mut A) {
         let r = agent.ask_quiet(WARM_TEXT);
         static NULL: Value = Value::Null;

@@ -544,7 +544,8 @@ Every key the core reads, what it does and what sets it:
 | `lspDiagnostics` | the problems badge in the status bar fed by language servers | `/config` |
 | `redactSecrets` | secret redaction in tool output (default on) | edit |
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
-| `warming` | idle keep-alives that keep the provider's prompt cache warm | edit |
+| `warming` | idle keep-alives that keep the provider's prompt cache warm. They ride the **session model** on purpose: the cache being kept is that model's, so a cheap-end keep-alive would warm a cache no round hits | edit |
+| `predictNext` | guess the human's next message after a turn (default on; `false` turns it off). The guess rides the **cheap end** — `groups.fast`, or the session model when it is already there — since a wrong guess only costs an ignored chip | edit |
 | `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
