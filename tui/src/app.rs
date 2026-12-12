@@ -4386,6 +4386,10 @@ impl App {
                     if was_note {
                         self.save_notes();
                     }
+                    if self.todos.is_empty() {
+                        self.todo_manage = false;
+                        self.todo_buttons.clear();
+                    }
                 }
             }
         }
@@ -23538,6 +23542,20 @@ mod tests {
     }
 
     #[test]
+    fn deleting_the_last_todo_closes_the_manager() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 唯一待办", &mut serve);
+        app.todo_manage = true;
+        assert_eq!(app.todos.len(), 1);
+
+        app.todo_action(&mut serve, TodoAction::Drop(0));
+
+        assert!(app.todos.is_empty());
+        assert!(!app.todo_manage, "the empty manager should close after its last row is deleted");
+    }
+
+    #[test]
     fn todo_by_number_goes_and_does_that_one() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -28426,11 +28444,7 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty());
-        assert!(app.todo_manage, "still open, now empty");
-        // enter on an empty list does nothing; esc closes
-        key(&mut app, &mut serve, KeyCode::Enter);
-        key(&mut app, &mut serve, KeyCode::Esc);
-        assert!(!app.todo_manage);
+        assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
         // enter on a choice re-opens its panel and closes the dialog
         app.stream = "?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
@@ -28502,7 +28516,7 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty(), "dismissed choice retires");
-        assert!(app.todo_manage, "dialog stays open after a button click");
+        assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
 
         // expand re-opens a parked choice's panel
         app.stream = "?choice\n1. 提交\n2. 再看看".into();
