@@ -2879,6 +2879,8 @@ pub struct App {
     /// /flow and /discuss in force (serve's `hello`, then its replies): the status bar says so
     flow_on: bool,
     discuss_on: bool,
+    /// model the current discussion will return to, restored from hello on resume
+    discuss_model_before: Option<String>,
     /// the words typed after `/discuss `, held until serve says the discussion is open (and on
     /// which model): only then is the topic — with any model selector taken out — submitted.
     /// If serve refuses, the words go back to the input box and nothing is sent.
@@ -3101,6 +3103,7 @@ impl App {
             plan_mode: false,
             flow_on: false,
             discuss_on: false,
+            discuss_model_before: None,
             discuss_draft: None,
             goal_text: None,
             pending: Vec::new(),
@@ -7015,6 +7018,8 @@ impl App {
                     // recording is not managing: the note goes on the standing list and the
                     // prompt stays yours — /todo (bare) is how you open the manager
                     self.maybe_announce_panel();
+                } else if !self.todo_manage && self.todos.is_empty() && self.someday_items.is_empty() {
+                    self.push(t("暂无待办或备查 · /todo <内容> 记一条", "No to-dos or kept ideas · /todo <text> adds one"), Tone::Muted);
                 } else {
                     self.todo_manage = !self.todo_manage;
                     if self.todo_manage {
@@ -11187,6 +11192,7 @@ impl App {
                 // what the session is already doing (a resume included): the badges say so
                 self.flow_on = h.flow.unwrap_or(false);
                 self.discuss_on = h.discuss.unwrap_or(false);
+                self.discuss_model_before = h.model_before.filter(|id| !id.is_empty());
                 self.model_flash_until = None;
                 self.effort = h.effort.unwrap_or_else(|| "off".into());
                 self.remember_effort();
@@ -13434,10 +13440,14 @@ impl App {
                                 self.input = format!("/discuss {draft}").chars().collect();
                                 self.cursor = self.input.len();
                             }
-                            self.push(
-                                format!("{}", r.error.as_deref().unwrap_or("?")),
-                                Tone::Error,
-                            );
+                            if let Some(help) = d["help"].as_str().filter(|help| !help.is_empty()) {
+                                self.input_note = Some(InputNote { text: help.to_string(), ..Default::default() });
+                            } else {
+                                self.push(
+                                    format!("{}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
+                            }
                         }
                         (Pending::Handoff, false)
                         | (Pending::Takeover, false)
@@ -16461,6 +16471,17 @@ impl App {
         }
     }
 
+    /// The discussion status shown in both default and custom status bars.
+    fn discuss_status_text(&self) -> String {
+        if !self.discuss_on {
+            return String::new();
+        }
+        match self.discuss_model_before.as_deref().filter(|id| *id != self.model) {
+            Some(back) => format!("✎discuss {} → {back}", self.model),
+            None => "✎discuss".to_string(),
+        }
+    }
+
     /// Status bar spans fitted to `width`; a custom {placeholder} template replaces the whole bar.
     /// On a narrow terminal the least useful segments go first (ctx, sess, the pinned ▶),
     /// then the model name shortens — work/idle, cost and the ❓ badge always stay.
@@ -16492,7 +16513,8 @@ impl App {
                     ),
                 )
                 .replace("{pct}", &format!("{percent}%"))
-                .replace("{work}", &work);
+                .replace("{work}", &work)
+                .replace("{discuss}", &self.discuss_status_text());
             return vec![
                 // no badge background here: the emoji alone is the /history shortcut
                 Span::styled(self.history_label(), self.theme.style(Tone::Muted)),
@@ -16605,7 +16627,7 @@ impl App {
             segs.push((Span::styled(" ◆flow ", self.theme.style(Tone::Badge)), 4));
         }
         if self.discuss_on {
-            segs.push((Span::styled(" ✎discuss ", self.theme.style(Tone::Badge)), 4));
+            segs.push((Span::styled(format!(" {} ", self.discuss_status_text()), self.theme.style(Tone::Badge)), 4));
         }
         if self.vim {
             let mode = if self.vim_command.is_some() {
@@ -21506,6 +21528,16 @@ mod tests {
         );
         assert_eq!(serve2.sent.len(), 1, "and no prompt went out in its place");
         assert!(!app2.discuss_on);
+
+        let mut app3 = App::new();
+        let mut serve3 = Serve::mock();
+        app3.run_slash("/discuss fast topic", &mut serve3);
+        let id3 = serde_json::from_str::<Value>(serve3.sent.last().unwrap()).unwrap()["id"].clone();
+        app3.frame(json!({"type": "result", "id": id3, "ok": false,
+            "error": "fast is not configured", "data": {"help": "configure fast"}}), &mut serve3);
+        assert_eq!(app3.input.iter().collect::<String>(), "/discuss fast topic");
+        assert_eq!(app3.input_note.as_ref().map(|note| note.text.as_str()), Some("configure fast"));
+        assert_eq!(serve3.sent.len(), 1);
     }
 
     /// The two kinds of prompt, enforced: nothing you are asked to answer covers the screen
@@ -21770,7 +21802,13 @@ mod tests {
         assert!(!default.contains("m1"), "model moved to the input block: {default}");
 
         app.statusline = Some("{model}|{mode}|{pct}%|{unknown}".into());
+        app.discuss_on = true;
+        app.discuss_model_before = Some("m0".into());
         let text = app.status_segments_text();
+        assert!(!text.contains("✎discuss"), "custom templates remain opt-in");
+        app.statusline = Some("{model}|{mode}|{pct}%|{discuss}|{unknown}".into());
+        let text = app.status_segments_text();
+        assert!(text.contains("✎discuss m1 → m0"), "the discuss placeholder names both models: {text}");
         assert!(text.contains("m1|ask"), "placeholders replaced: {text}");
         assert!(text.contains("25%"), "pct computed: {text}");
         assert!(
@@ -23542,6 +23580,19 @@ mod tests {
     }
 
     #[test]
+    fn bare_todo_without_entries_shows_a_notice_without_opening() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo", &mut serve);
+        assert!(!app.todo_manage);
+        assert!(app.lines.iter().any(|l| l.text.contains("暂无待办") || l.text.contains("No to-dos")));
+
+        app.someday_items = vec![(1, "id".into(), "2026-01-01".into(), "later".into())];
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage, "kept ideas remain accessible");
+    }
+
+    #[test]
     fn deleting_the_last_todo_closes_the_manager() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -23685,8 +23736,12 @@ mod tests {
         // a resumed session says so from its hello, before anything is typed
         let mut app2 = App::new();
         let mut serve2 = Serve::mock();
-        app2.frame(json!({"type": "hello", "protocol": 1, "discuss": true, "flow": true}), &mut serve2);
+        app2.frame(json!({"type": "hello", "protocol": 1, "model": "borrowed/model", "modelBefore": "home/model", "discuss": true, "flow": true}), &mut serve2);
         assert!(app2.discuss_on && app2.flow_on);
+        assert_eq!(app2.model, "borrowed/model");
+        assert_eq!(app2.discuss_model_before.as_deref(), Some("home/model"));
+        let resumed_status: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
+        assert!(resumed_status.contains("borrowed/model") && resumed_status.contains("home/model"), "resume status explains the borrowed route: {resumed_status}");
         let segs: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
         assert!(segs.contains("discuss") && segs.contains("flow"), "{segs}");
 
