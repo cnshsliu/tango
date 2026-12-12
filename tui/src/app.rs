@@ -2881,6 +2881,7 @@ pub struct App {
     discuss_on: bool,
     /// model the current discussion will return to, restored from hello on resume
     discuss_model_before: Option<String>,
+    discuss_effort_before: Option<String>,
     /// the words typed after `/discuss `, held until serve says the discussion is open (and on
     /// which model): only then is the topic — with any model selector taken out — submitted.
     /// If serve refuses, the words go back to the input box and nothing is sent.
@@ -3104,6 +3105,7 @@ impl App {
             flow_on: false,
             discuss_on: false,
             discuss_model_before: None,
+            discuss_effort_before: None,
             discuss_draft: None,
             goal_text: None,
             pending: Vec::new(),
@@ -11193,6 +11195,7 @@ impl App {
                 self.flow_on = h.flow.unwrap_or(false);
                 self.discuss_on = h.discuss.unwrap_or(false);
                 self.discuss_model_before = h.model_before.filter(|id| !id.is_empty());
+                self.discuss_effort_before = h.effort_before.filter(|effort| !effort.is_empty());
                 self.model_flash_until = None;
                 self.effort = h.effort.unwrap_or_else(|| "off".into());
                 self.remember_effort();
@@ -12237,6 +12240,13 @@ impl App {
                             // while a discussion borrows one is the borrowed model
                             if let Some(m) = d["model"].as_str().filter(|m| !m.is_empty()) {
                                 self.model = m.to_string();
+                            }
+                            if let Some(effort) = d["effort"].as_str() {
+                                self.effort = effort.to_string();
+                                self.remember_effort();
+                            }
+                            if let Some(efforts) = d["efforts"].as_array() {
+                                self.efforts = efforts.iter().filter_map(|e| e.as_str().map(String::from)).collect();
                             }
                             let borrowed = d["model"].as_str().unwrap_or("");
                             let returns = d["modelBefore"]
@@ -21492,6 +21502,7 @@ mod tests {
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {
                 "on": true, "mode": "readonly", "model": "p/opus", "modelBefore": "p/gpt",
+                "effort": "low", "efforts": ["low", "high"], "effortBefore": "high",
                 "topic": "讨论权限模型"
             }}),
             &mut serve,
@@ -21499,6 +21510,8 @@ mod tests {
         assert!(app.discuss_on);
         assert_eq!(app.mode, "readonly", "the chip follows serve");
         assert_eq!(app.model, "p/opus", "the label says what these turns run on");
+        assert_eq!(app.effort, "low", "the effort follows the borrowed model");
+        assert_eq!(app.efforts, vec!["low", "high"]);
         let said = texts(&app).join("\n");
         assert!(
             said.contains("p/opus") && said.contains("p/gpt"),
@@ -23736,10 +23749,13 @@ mod tests {
         // a resumed session says so from its hello, before anything is typed
         let mut app2 = App::new();
         let mut serve2 = Serve::mock();
-        app2.frame(json!({"type": "hello", "protocol": 1, "model": "borrowed/model", "modelBefore": "home/model", "discuss": true, "flow": true}), &mut serve2);
+        app2.frame(json!({"type": "hello", "protocol": 1, "model": "borrowed/model", "modelBefore": "home/model", "effort": "low", "effortBefore": "high", "efforts": ["low"], "discuss": true, "flow": true}), &mut serve2);
         assert!(app2.discuss_on && app2.flow_on);
         assert_eq!(app2.model, "borrowed/model");
         assert_eq!(app2.discuss_model_before.as_deref(), Some("home/model"));
+        assert_eq!(app2.discuss_effort_before.as_deref(), Some("high"));
+        assert_eq!(app2.effort, "low");
+        assert_eq!(app2.efforts, vec!["low"]);
         let resumed_status: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
         assert!(resumed_status.contains("borrowed/model") && resumed_status.contains("home/model"), "resume status explains the borrowed route: {resumed_status}");
         let segs: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();

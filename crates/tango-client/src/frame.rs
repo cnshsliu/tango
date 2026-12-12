@@ -166,6 +166,8 @@ pub struct Hello {
     pub discuss: Option<bool>,
     /// the model a resumed discussion will return to; absent when it borrowed none
     pub model_before: Option<String>,
+    /// the effort level the borrowed discussion model will return to
+    pub effort_before: Option<String>,
 }
 
 impl Hello {
@@ -206,6 +208,7 @@ impl Hello {
             flow: flag(v, "flow"),
             discuss: flag(v, "discuss"),
             model_before: text(v, "modelBefore"),
+            effort_before: text(v, "effortBefore"),
             snapshot_ask: flag(v, "snapshotAsk"),
         }
     }

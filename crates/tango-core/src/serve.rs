@@ -293,7 +293,7 @@ pub fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_confirm, discuss_directive,
+        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_back_effort, discuss_confirm, discuss_directive,
         discuss_exec, discuss_pick_sel, discuss_route, discuss_split,
     };
     use serde_json::{Value, json};
@@ -327,6 +327,15 @@ mod tests {
             (None, "smartness 有多重要".into())
         );
         assert_eq!(discuss_split("", known), (None, "".into()));
+        assert_eq!(
+            discuss_split("missing/model discuss this", known),
+            (Some("missing/model".into()), "discuss this".into())
+        );
+        assert_eq!(
+            discuss_split("fast discuss this", known),
+            (Some("fast".into()), "discuss this".into())
+        );
+        assert_eq!(discuss_split("missing/model", known), (None, "missing/model".into()));
     }
 
     /// Named in the words > named by the client > config `discussModel` > the model in force.
@@ -388,6 +397,11 @@ mod tests {
         let back = discuss_back(&pinned, &models(&["p/opus"]), &json!({})).unwrap();
         assert_eq!(back.len(), 1);
         assert_eq!(back[0]["id"], json!("p/opus"));
+        let effort_route = discuss_route("p/opus", &["p/opus".into()], None, Some("high"), "ask");
+        let opus = json!({"id": "p/opus", "efforts": ["low", "high"]});
+        let text_only = json!({"id": "p/text", "efforts": []});
+        assert_eq!(discuss_back_effort(&effort_route, &opus).as_deref(), Some("high"));
+        assert_eq!(discuss_back_effort(&effort_route, &text_only), None, "never show an unsupported effort as active");
     }
 
     /// Everything gone means an error, not a silent substitution: the session stays read-only
@@ -401,7 +415,7 @@ mod tests {
             None,
             "ask",
         );
-        // the pinned id is gone but the group it came from still resolves
+        // every saved chain member is gone, but the group itself still resolves to live models
         let back = discuss_back(
             &route,
             &models(&["p/new", "p/older"]),
@@ -413,6 +427,20 @@ mod tests {
         // model that cannot be restored, not a silent substitution
         let e = discuss_back(&route, &models(&["p/unrelated"]), &json!({})).unwrap_err();
         assert!(e.contains("p/gpt"), "{e}");
+        // if the primary model disappeared, never silently promote a surviving fallback to
+        // the model that runs the agreed implementation
+        let chain_route = discuss_route(
+            "p/primary",
+            &["p/primary".into(), "p/fallback".into()],
+            None,
+            None,
+            "ask",
+        );
+        let e = discuss_back(&chain_route, &models(&["p/fallback"]), &json!({})).unwrap_err();
+        assert!(e.contains("p/primary"), "{e}");
+        assert!(e.contains("missing"), "it explains why execution must remain blocked: {e}");
+        let returns = discuss_route("p/primary", &["p/primary".into(), "p/fallback".into()], None, Some("high"), "ask");
+        assert_eq!(returns["effort"], "high", "the effort rides on the same return route");
         // and a route that never borrowed anything is not an error: there is nothing to restore
         let none = discuss_route("p/x", &[], None, None, "ask");
         assert_eq!(discuss_back(&none, &models(&["p/x"]), &json!({})).unwrap().len(), 1);
@@ -638,9 +666,9 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
 /// The one row a discussion ends on, in either interface language. `?choice` strips the
 /// number, so what the person picks is exactly one of these.
     /// The words after `/discuss ` may open with the model to talk with: the first token, and only
-/// when `known` accepts it — exactly a configured model id or a configured group name — with
-/// something left over to discuss. Nothing is guessed: a topic that merely starts with a word
-/// that looks like one keeps every word it has, and a lone token is a topic, not a selector.
+/// when it is a known selector, a suggested group, or resembles a provider/model ID, with
+/// something left over to discuss. Unknown model IDs and missing suggested groups are validated
+/// rather than sent as prose. A lone token remains a topic, not a selector.
 pub(super) fn discuss_split(text: &str, known: impl Fn(&str) -> bool) -> (Option<String>, String) {
     let text = crate::jsstr::trim(text).to_string();
     let Some(first) = text.split_whitespace().next() else {
@@ -650,7 +678,7 @@ pub(super) fn discuss_split(text: &str, known: impl Fn(&str) -> bool) -> (Option
     if rest.is_empty() {
         return (None, text);
     }
-    if known(first) {
+    if known(first) || first.contains('/') || crate::config::SUGGESTED_GROUPS.contains(&first) {
         (Some(first.to_string()), rest)
     } else {
         (None, text)
@@ -695,9 +723,23 @@ pub(super) fn discuss_back(
         .as_array()
         .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
+    // `model` is the route's actual first model, not just a display label. Returning a
+    // shortened chain after that id vanished would silently change the user's chosen executor
+    // to a fallback. Refuse the hand-back instead; end_discuss keeps the session read-only.
+    if let Some(primary) = route["model"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(model) = by_id(primary) {
+            let tail: Vec<Value> = saved
+                .iter()
+                .filter(|id| id.as_str() != primary)
+                .filter_map(|id| by_id(id))
+                .collect();
+            return Ok(std::iter::once(model).chain(tail).collect());
+        }
+    }
     let found: Vec<Value> = saved.iter().filter_map(|id| by_id(id)).collect();
     if !found.is_empty() {
-        return Ok(found);
+        let primary = route["model"].as_str().unwrap_or("?");
+        return Err(format!("primary model {primary} from the interrupted route is missing"));
     }
     if let Some(pinned) = route["model"].as_str().filter(|s| !s.is_empty()) {
         if let Some(m) = by_id(pinned) {
@@ -721,6 +763,17 @@ pub(super) fn discuss_back(
         "the model this discussion interrupted is gone from the config ({})",
         route["model"].as_str().unwrap_or("?")
     ))
+}
+
+/// Return the interrupted effort only when the restored primary model accepts it. The same
+/// helper is used for the live route and its protocol reply, keeping the footer and next request
+/// in sync.
+pub(super) fn discuss_back_effort(route: &Value, model: &Value) -> Option<String> {
+    let effort = route["effort"].as_str()?;
+    crate::reasoning::efforts_for(model)
+        .iter()
+        .any(|supported| supported == effort)
+        .then(|| effort.to_string())
 }
 
 pub(crate) const DISCUSS_CONFIRM_ZH: &str = "理解正确，请执行";
@@ -1924,6 +1977,7 @@ impl Serve {
             "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
             "discuss": self.live.lock().unwrap().discuss,
             "modelBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["model"].as_str()),
+            "effortBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["effort"].as_str()),
             "flow": self.live.lock().unwrap().flow,
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
         });
@@ -2273,12 +2327,7 @@ impl Serve {
         if let Some(c) = back {
             let m0 = c[0].clone();
             let id = m0["id"].as_str().unwrap_or("").to_string();
-            let efforts = crate::reasoning::efforts_for(&m0);
-            let effort = route
-                .as_ref()
-                .and_then(|r| r["effort"].as_str())
-                .filter(|e| efforts.iter().any(|x| x == e))
-                .map(String::from);
+            let effort = route.as_ref().and_then(|r| discuss_back_effort(r, &m0));
             {
                 let mut live = self.live.lock().unwrap();
                 live.model = m0;
@@ -2305,6 +2354,8 @@ impl Serve {
             "mode": self.perm.lock().unwrap().mode,
             "model": self.live.lock().unwrap().model["id"],
             "modelBack": restored,
+            "effort": self.live.lock().unwrap().effort.clone().unwrap_or_else(|| "off".into()),
+            "efforts": crate::reasoning::efforts_for(&self.live.lock().unwrap().model),
         }))
     }
 
