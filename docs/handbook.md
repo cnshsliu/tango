@@ -97,7 +97,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Find the logo | An empty session shows the centered TANGO wordmark (block letters, cyan gradient + twinkle) with the dancer and a hint. Your first message ends the dancer and hint but keeps the wordmark at the top of the chat, with your first message at the bottom: screenshot-friendly. It scrolls away as the chat grows, is not saved with the session, and is skipped on terminals under 20 rows or 30 columns |
 | Get back to the prompt you're reading about | Scrolled up, the dim top row shows that prompt; click it to jump there |
 | Hop between your prompts | `alt+↑` / `alt+↓` walk to the previous / next prompt, landing it at the top of the view; the last `alt+↓` returns to the bottom |
-| Search the whole transcript | Ctrl+T, then `/` |
+| Search the whole transcript | Ctrl+T, then `/`. The reader is the **one** surface that still covers the screen and dims what is behind it: every prompt — permission, pickers, the `/todo` / `/queue` / `/problems` managers, a `?choice` panel — works inside the input box, and a test keeps it that way |
 | Ask a side question | `/btw <question>`. The answer doesn't enter the session |
 | Answer the model's ❓ panel | ↑↓ + Enter, click, or type the option number + Enter. Esc hides it; `/todo` brings it back |
 

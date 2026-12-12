@@ -21395,6 +21395,79 @@ mod tests {
         assert_eq!(app.queue_sel, 0, "and the click only moved the ❯");
     }
 
+    /// The two kinds of prompt, enforced: nothing you are asked to answer covers the screen
+    /// any more — every one of them works inside the input box (or, for the prompt menu,
+    /// floats beside the bubble it names). The transcript reader is the deliberate
+    /// exception: it is a document, not a prompt, and it dims what is behind it.
+    #[test]
+    fn only_the_reader_still_dims_the_screen() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let cases: Vec<(&str, fn(&mut App, &mut Serve))> = vec![
+            ("the permission request", |a, _| {
+                a.permission = Some(Permission {
+                    request: 1,
+                    name: "bash".into(),
+                    detail: "git push origin main".into(),
+                    reason: "publishes to a remote".into(),
+                    brief: String::new(),
+                    rules: Vec::new(),
+                });
+            }),
+            ("the full-access card", |a, _| a.full_access = Some(false)),
+            ("a picker", |a, _| a.open_mode_picker()),
+            ("the /todo manager", |a, s| {
+                a.run_slash("/todo 记一条", s);
+                a.run_slash("/todo", s);
+                assert!(a.todo_manage);
+            }),
+            ("the /queue manager", |a, s| {
+                a.local_queue = vec![QueuedPrompt::text_only("排队一")];
+                a.run_slash("/queue", s);
+                assert!(a.queue_manage);
+            }),
+            ("the /problems manager", |a, s| {
+                a.frame(diag_frame("src/a.ts", 12, "error", "bad type"), s);
+                a.run_slash("/problems", s);
+                assert!(a.problems_manage);
+            }),
+            ("a ?choice panel", |a, _| {
+                a.stream = "?choice\n1. 甲\n2. 乙".into();
+                a.commit_stream();
+                assert!(a.choices.is_some());
+            }),
+            ("the prompt menu", |a, _| {
+                a.push_user("第一问");
+                a.prompt_menu = Some(0);
+                a.prompt_menu_at = (40, 6);
+            }),
+            ("the completion popup", |a, _| {
+                a.input = "/mo".chars().collect();
+                a.cursor = a.input.len();
+                a.refresh_popup();
+                assert!(a.popup.is_some());
+            }),
+        ];
+        for (name, open) in cases {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            open(&mut app, &mut serve);
+            let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            assert!(
+                app.modal_rect.is_none(),
+                "{name} must not put a scrim over the conversation"
+            );
+        }
+        // and the reader does: the one surface that is allowed to
+        let mut app = App::new();
+        app.push_user("第一问");
+        app.push("回答", Tone::Text);
+        app.open_transcript();
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        assert!(app.modal_rect.is_some(), "the reader is modal by design");
+    }
+
     #[test]
     fn only_one_manager_owns_the_input_box_at_a_time() {
         // /todo, /queue and /problems each want the box's rule: opening one sets the others
