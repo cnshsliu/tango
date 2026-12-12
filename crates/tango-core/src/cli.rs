@@ -395,6 +395,7 @@ fn make_agent(
         flow: store.lock().unwrap().flow_on(),
         discuss: false,
         discuss_before: None,
+        discuss_route: None,
         chain: if chain.is_empty() { vec![model.clone()] } else { chain.to_vec() },
         group,
         skipped: Arc::new(Mutex::new(Vec::new())),

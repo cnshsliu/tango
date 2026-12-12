@@ -301,7 +301,7 @@ fn add_unique(list: &Value, more: &[String]) -> Vec<String> {
 }
 
 impl Serve {
-    fn effective(&self) -> (Value, Vec<Value>, Option<Value>) {
+    pub(super) fn effective(&self) -> (Value, Vec<Value>, Option<Value>) {
         crate::project_config::resolve_config(&self.cwd())
     }
 

@@ -290,10 +290,43 @@ impl SessionStore {
         self.append(json!({ "kind": "flow", "ts": self.now(), "on": on }))
     }
 
-    /// /discuss on or off. Turning it on remembers the permission mode it interrupted, so
-    /// the session can go back to it on "理解正确，请执行" — also after a resume.
-    pub fn set_discuss(&mut self, on: bool, mode_before: Option<&str>) -> std::io::Result<()> {
-        self.append(json!({ "kind": "discuss", "ts": self.now(), "on": on, "modeBefore": mode_before }))
+    /// /discuss on or off. Turning it on remembers the permission mode it interrupted — and
+    /// the model route it borrowed, when the discussion runs on a different model than the
+    /// session — so "理解正确，请执行" goes back to both, also after a resume or a restart.
+    /// `route` holds model ids, the group name and the effort level only: never a key.
+    pub fn set_discuss(
+        &mut self,
+        on: bool,
+        mode_before: Option<&str>,
+        route: Option<&Value>,
+    ) -> std::io::Result<()> {
+        let mut entry = json!({
+            "kind": "discuss",
+            "ts": self.now(),
+            "on": on,
+            "modeBefore": mode_before,
+        });
+        if let Some(r) = route {
+            if let (Some(ro), Some(eo)) = (r.as_object(), entry.as_object_mut()) {
+                for (k, v) in ro {
+                    eo.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        self.append(entry)
+    }
+
+    /// The route the discussion borrowed, from the entry that switched it on. Once a later
+    /// entry switches it off there is none to read: a resume must not go back to a route of a
+    /// discussion that already ended. A log written before discussions could borrow a model
+    /// carries no route, and the mode-only restore — all it has — keeps working.
+    pub fn discuss_route(&self) -> Option<Value> {
+        let last = self
+            .visible_entries()
+            .into_iter()
+            .rev()
+            .find(|e| e["kind"] == "discuss")?;
+        (last["on"] == json!(true)).then(|| last.get("route").cloned()).flatten()
     }
 
     pub fn discuss_on(&self) -> bool {
@@ -303,6 +336,18 @@ impl SessionStore {
             .find(|e| e["kind"] == "discuss")
             .and_then(|e| e["on"].as_bool())
             .unwrap_or(false)
+    }
+
+    /// The selector the discussion runs on (a model id or a group name), from that same entry.
+    pub fn discuss_model(&self) -> Option<String> {
+        let last = self
+            .visible_entries()
+            .into_iter()
+            .rev()
+            .find(|e| e["kind"] == "discuss")?;
+        (last["on"] == json!(true))
+            .then(|| last["discussModel"].as_str().map(String::from))
+            .flatten()
     }
 
     pub fn discuss_mode_before(&self) -> Option<String> {
@@ -1033,15 +1078,57 @@ mod tests {
         let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
         assert!(!s.discuss_on());
         assert_eq!(s.discuss_mode_before(), None);
-        s.set_discuss(true, Some("auto")).unwrap();
+        s.set_discuss(true, Some("auto"), None).unwrap();
         assert!(s.discuss_on());
         assert_eq!(s.discuss_mode_before().as_deref(), Some("auto"));
         let re = SessionStore::open(&dir, &s.id).unwrap();
         assert!(re.discuss_on(), "a resumed session is still discussing");
         assert_eq!(re.discuss_mode_before().as_deref(), Some("auto"));
-        s.set_discuss(false, None).unwrap();
+        s.set_discuss(false, None, None).unwrap();
         let re = SessionStore::open(&dir, &s.id).unwrap();
         assert!(!re.discuss_on());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A discussion that borrowed a model keeps both ends of the route in the log, and drops
+    /// them when it ends: a restart then knows what to talk with and what to hand the work to,
+    /// even if the default model changed while the discussion was open.
+    #[test]
+    fn a_borrowed_discussion_model_survives_a_reopen() {
+        let dir = tmp("discuss-model");
+        let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
+        s.set_discuss(true, Some("auto"), None).unwrap();
+        assert!(s.discuss_route().is_none(), "a mode-only discussion borrows nothing");
+        assert!(s.discuss_model().is_none());
+        s.set_discuss(
+            true,
+            Some("ask"),
+            Some(&json!({
+                "route": {"model": "p/gpt", "chain": ["p/gpt"], "group": null, "effort": "high", "mode": "ask"},
+                "discussModel": "smart"
+            })),
+        )
+        .unwrap();
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        let r = re.discuss_route().expect("the route is in the log");
+        assert_eq!(
+            (r["model"].as_str(), r["effort"].as_str(), r["mode"].as_str()),
+            (Some("p/gpt"), Some("high"), Some("ask")),
+            "{r}"
+        );
+        assert_eq!(
+            re.discuss_model().as_deref(),
+            Some("smart"),
+            "the selector, so a group keeps its chain"
+        );
+        // ending it takes both back: nothing is restored that belongs to a closed discussion
+        s.set_discuss(false, None, None).unwrap();
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        assert!(!re.discuss_on());
+        assert!(
+            re.discuss_route().is_none() && re.discuss_model().is_none(),
+            "the route of an ended discussion is gone"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

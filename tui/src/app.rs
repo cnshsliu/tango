@@ -2879,6 +2879,10 @@ pub struct App {
     /// /flow and /discuss in force (serve's `hello`, then its replies): the status bar says so
     flow_on: bool,
     discuss_on: bool,
+    /// the words typed after `/discuss `, held until serve says the discussion is open (and on
+    /// which model): only then is the topic — with any model selector taken out — submitted.
+    /// If serve refuses, the words go back to the input box and nothing is sent.
+    discuss_draft: Option<String>,
     /// active /goal text (badge)
     goal_text: Option<String>,
     /// tool detail level: 0 compact / 1 default / 2 full (/density)
@@ -3097,6 +3101,7 @@ impl App {
             plan_mode: false,
             flow_on: false,
             discuss_on: false,
+            discuss_draft: None,
             goal_text: None,
             pending: Vec::new(),
             permission: None,
@@ -7421,9 +7426,17 @@ impl App {
                     // the invitation and the half-typed command: the topic is what comes next
                     self.discuss_prefill();
                 } else {
-                    let id = serve.command("discuss", vec![("on", Value::String("on".into()))]);
+                    // the first word may name the model to talk with; serve owns that call
+                    // (it has the catalog), so the topic is submitted only once it agrees
+                    let id = serve.command(
+                        "discuss",
+                        vec![
+                            ("on", Value::String("on".into())),
+                            ("text", Value::String(topic.to_string())),
+                        ],
+                    );
+                    self.discuss_draft = Some(topic.to_string());
                     self.pending.push((id, Pending::Discuss));
-                    self.commit_prompt(serve, topic, None);
                 }
             }
             "/flow" => {
@@ -12210,14 +12223,37 @@ impl App {
                             if let Some(m) = d["mode"].as_str().filter(|m| !m.is_empty()) {
                                 self.mode = m.to_string();
                             }
+                            // and the model label shows what the turns actually run on, which
+                            // while a discussion borrows one is the borrowed model
+                            if let Some(m) = d["model"].as_str().filter(|m| !m.is_empty()) {
+                                self.model = m.to_string();
+                            }
+                            let borrowed = d["model"].as_str().unwrap_or("");
+                            let returns = d["modelBefore"]
+                                .as_str()
+                                .or(d["modelBack"].as_str())
+                                .unwrap_or("");
+                            let topic = self.discuss_draft.take().and_then(|_| {
+                                d["topic"].as_str().map(|t| t.to_string())
+                            });
                             self.push(
                                 if self.discuss_on {
-                                    tr!("讨论模式开：只读，先谈理解；你确认后我才执行。选「理解正确，请执行」即开始" | "Discussion on: read-only, we talk it through first. Pick \"Understood — go ahead\" and I start")
-                                } else {
+                                    if borrowed.is_empty() || borrowed == returns {
+                                        tr!("讨论模式开：只读，先谈理解；你确认后我才执行。选「理解正确，请执行」即开始" | "Discussion on: read-only, we talk it through first. Pick \"Understood — go ahead\" and I start")
+                                    } else {
+                                        tr!("讨论模式开：只读，这几轮用 {borrowed} 谈；你确认后回到 {returns} 再执行" | "Discussion on: read-only, these turns talk with {borrowed}; once you confirm it goes back to {returns} and I act")
+                                    }
+                                } else if returns.is_empty() || borrowed == returns {
                                     tr!("讨论结束，权限回到 {back}" | "discussion over, permission back to {back}")
+                                } else {
+                                    tr!("讨论结束，模型回到 {returns} · 权限回到 {back}" | "discussion over, model back to {returns} · permission back to {back}")
                                 },
                                 Tone::Success,
                             );
+                            // accepted: the topic (selector removed) is what gets discussed
+                            if let Some(t) = topic.filter(|t| !t.is_empty()) {
+                                self.commit_prompt(serve, &t, None);
+                            }
                         }
                         (Pending::Flow, true) => {
                             let on = d["on"].as_bool().unwrap_or(false);
@@ -13387,13 +13423,24 @@ impl App {
                             self.nvim_preference = d["nvimViewer"].as_str().unwrap_or("ask").into();
                             self.push(t("Neovim 只读偏好已保存", "Neovim read-only preference saved"), Tone::Muted);
                         }
+                        (Pending::Discuss, false) => {
+                            // nothing was opened and nothing was sent: the half-typed line goes
+                            // back to the box, model selector and all, to be corrected
+                            if let Some(draft) = self.discuss_draft.take() {
+                                self.input = format!("/discuss {draft}").chars().collect();
+                                self.cursor = self.input.len();
+                            }
+                            self.push(
+                                format!("{}", r.error.as_deref().unwrap_or("?")),
+                                Tone::Error,
+                            );
+                        }
                         (Pending::Handoff, false)
                         | (Pending::Takeover, false)
                         | (Pending::HandoffList, false)
                         | (Pending::HandoffCancel, false)
                         | (Pending::Autorun, false)
-                        | (Pending::Flow, false)
-                        | (Pending::Discuss, false) => {
+                        | (Pending::Flow, false) => {
                             self.push(
                                 format!("{}", r.error.as_deref().unwrap_or("?")),
                                 Tone::Error,
@@ -21395,6 +21442,68 @@ mod tests {
         assert_eq!(app.queue_sel, 0, "and the click only moved the ❯");
     }
 
+    /// `/discuss <model> <topic>`: the words go to serve first (it owns the catalog), the
+    /// topic is submitted only once the discussion is open, and the selector never reaches
+    /// the model. A model serve cannot resolve leaves the draft where it was.
+    #[test]
+    fn a_discussion_borrows_a_model_and_gives_it_back() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.model = "p/gpt".into();
+        app.run_slash("/discuss smart 讨论权限模型", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["on"].as_str(),
+                sent["text"].as_str()
+            ),
+            (Some("discuss"), Some("on"), Some("smart 讨论权限模型")),
+            "{sent}"
+        );
+        assert_eq!(serve.sent.len(), 1, "the topic waits for the model to resolve");
+        let id = sent["id"].clone();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {
+                "on": true, "mode": "readonly", "model": "p/opus", "modelBefore": "p/gpt",
+                "topic": "讨论权限模型"
+            }}),
+            &mut serve,
+        );
+        assert!(app.discuss_on);
+        assert_eq!(app.mode, "readonly", "the chip follows serve");
+        assert_eq!(app.model, "p/opus", "the label says what these turns run on");
+        let said = texts(&app).join("\n");
+        assert!(
+            said.contains("p/opus") && said.contains("p/gpt"),
+            "the borrow and the return are both stated: {said}"
+        );
+        let now: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            (now["cmd"].as_str(), now["text"].as_str()),
+            (Some("prompt"), Some("讨论权限模型")),
+            "the selector is taken out; the model sees only the topic"
+        );
+
+        // a selector serve refuses: nothing opens, nothing sends, the words come back to edit
+        let mut app2 = App::new();
+        let mut serve2 = Serve::mock();
+        app2.run_slash("/discuss nope 讨论一下", &mut serve2);
+        assert_eq!(serve2.sent.len(), 1);
+        let id2 = serde_json::from_str::<Value>(serve2.sent.last().unwrap()).unwrap()["id"].clone();
+        app2.frame(
+            json!({"type": "result", "id": id2, "ok": false, "error": "unknown model group \"nope\""}),
+            &mut serve2,
+        );
+        assert_eq!(
+            app2.input.iter().collect::<String>(),
+            "/discuss nope 讨论一下",
+            "the draft comes back whole, to be corrected"
+        );
+        assert_eq!(serve2.sent.len(), 1, "and no prompt went out in its place");
+        assert!(!app2.discuss_on);
+    }
+
     /// The two kinds of prompt, enforced: nothing you are asked to answer covers the screen
     /// any more — every one of them works inside the input box (or, for the prompt menu,
     /// floats beside the bubble it names). The transcript reader is the deliberate
@@ -23533,19 +23642,25 @@ mod tests {
         app.run_slash("/discuss 先讲清楚要改哪几处", &mut serve);
         let on: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(
-            (on["cmd"].as_str(), on["on"].as_str()),
-            (Some("discuss"), Some("on")),
-            "the switch goes first, so the turn is already a discussion turn"
+            (on["cmd"].as_str(), on["on"].as_str(), on["text"].as_str()),
+            (Some("discuss"), Some("on"), Some("先讲清楚要改哪几处")),
+            "the switch goes first, and the words ride with it for serve to read a model out of them"
         );
-        let prompt: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!(prompt["cmd"], "prompt");
-        assert_eq!(prompt["text"], "先讲清楚要改哪几处", "the person's words, not the brief");
+        assert_eq!(serve.sent.len(), 1, "the topic waits until the discussion is actually open");
         app.frame(
-            json!({"type": "result", "id": on["id"], "ok": true, "data": {"on": true, "mode": "readonly"}}),
+            json!({"type": "result", "id": on["id"], "ok": true, "data": {
+                "on": true, "mode": "readonly", "topic": "先讲清楚要改哪几处"
+            }}),
             &mut serve,
         );
         assert!(app.discuss_on);
         assert_eq!(app.mode, "readonly", "the chip follows what serve did");
+        let prompt: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(
+            (prompt["cmd"].as_str(), prompt["text"].as_str()),
+            (Some("prompt"), Some("先讲清楚要改哪几处")),
+            "then the person's own words, not the brief"
+        );
         let segs: String = app.status_spans(200).iter().map(|s| s.content.to_string()).collect();
         assert!(segs.contains("discuss"), "{segs}");
 

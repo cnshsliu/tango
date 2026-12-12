@@ -148,22 +148,57 @@ impl Serve {
             "discuss" => {
                 let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
                 match want.as_str() {
-                    "" => {}
-                    "on" | "true" => self.set_discuss(true),
-                    "off" | "false" => self.set_discuss(false),
+                    // a bare query reports what is in force and changes nothing
+                    "" => {
+                        let (on, before) = {
+                            let l = self.live.lock().unwrap();
+                            (l.discuss, l.discuss_before.clone())
+                        };
+                        self.ok(
+                            cmd,
+                            json!({"on": on, "mode": self.perm.lock().unwrap().mode, "modeBefore": before}),
+                        );
+                    }
+                    // `text` is what the person typed after /discuss: its first word may name
+                    // the model to talk with. The route is resolved here, before the
+                    // discussion is accepted, and the reply hands back the topic to submit —
+                    // with the selector taken out, so the model never sees its own name as a
+                    // request. A client that sends only `on` still works: the configured
+                    // default applies and there is no topic to send.
+                    "on" | "true" => {
+                        let raw = cmd["text"].as_str().map(str::to_string);
+                        let explicit = crate::jsstr::trim(&arg(cmd, "model")).to_string();
+                        let (parsed, topic) = match &raw {
+                            Some(t) => {
+                                let (sel, rest) = self.discuss_split(t);
+                                (sel, Some(rest))
+                            }
+                            None => (None, None),
+                        };
+                        let sel = crate::serve::discuss_pick_sel(
+                            parsed,
+                            (!explicit.is_empty()).then_some(explicit),
+                            self.discuss_default_sel(),
+                        );
+                        match self.begin_discuss(sel.as_deref()) {
+                            Ok(mut v) => {
+                                if let Some(t) = topic {
+                                    v["topic"] = json!(t);
+                                }
+                                self.ok(cmd, v);
+                            }
+                            Err(e) => self.fail(cmd, e),
+                        }
+                    }
+                    "off" | "false" => match self.end_discuss() {
+                        Ok(v) => self.ok(cmd, v),
+                        Err(e) => self.fail(cmd, e),
+                    },
                     _ => {
                         self.fail(cmd, "discuss: on or off");
                         return true;
                     }
                 }
-                let (on, before) = {
-                    let l = self.live.lock().unwrap();
-                    (l.discuss, l.discuss_before.clone())
-                };
-                self.ok(
-                    cmd,
-                    json!({"on": on, "mode": self.perm.lock().unwrap().mode, "modeBefore": before}),
-                );
             }
             "autorun" => {
                 let want = crate::jsstr::trim(&arg(cmd, "policy")).to_string();

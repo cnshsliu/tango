@@ -436,7 +436,7 @@ every UI. A client respawns the serve child with `TANGO_RESUME=<id>` (and option
 `TANGO_MODEL`); `TANGO_PICK_SESSION` (set by a bare `tango -r`) opens the session picker once serve
 says hello.
 
-Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`,
+Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`,
 `staleSnapshots`, …) →
 `stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
 `task_progress`) → `message` → `turn_end` (usage, context window/tokens, running cost) → `result`
@@ -447,7 +447,7 @@ keeps the work already done, and that sentence is the next user message. `steer`
 running model call so the sentence is handled now.
 
 Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
-`set_model`, `set_mode`, `set_plan`, `discuss`, `set_effort`, `set_theme`, `set_mouse`,
+`set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — its first word is taken as a model selector only when it is exactly a configured id or group and something is left to discuss — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
@@ -539,6 +539,7 @@ Every key the core reads, what it does and what sets it:
 | `redactSecrets` | secret redaction in tool output (default on) | edit |
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
 | `warming` | idle keep-alives that keep the provider's prompt cache warm | edit |
+| `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
 | `autoRunMaxDepth`, `autoRunPerHour` | autorun limits | edit |

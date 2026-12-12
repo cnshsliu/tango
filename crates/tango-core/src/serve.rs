@@ -292,7 +292,131 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_confirm, discuss_directive, discuss_exec};
+    use super::{
+        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_confirm, discuss_directive,
+        discuss_exec, discuss_pick_sel, discuss_route, discuss_split,
+    };
+    use serde_json::{Value, json};
+
+    fn models(ids: &[&str]) -> Vec<Value> {
+        ids.iter().map(|id| json!({"id": id, "provider": "p"})).collect()
+    }
+
+    /// A selector is a whole word that names something real, and a topic never loses a word to
+    /// a guess: `/discuss fastify 的路由问题` is a topic about fastify, not a group named fast.
+    #[test]
+    fn a_discussion_selector_is_exact_and_never_eats_a_topic_word() {
+        let known = |t: &str| t == "smart" || t == "p/opus";
+        assert_eq!(
+            discuss_split("smart 讨论一下权限模型", known),
+            (Some("smart".into()), "讨论一下权限模型".into())
+        );
+        assert_eq!(
+            discuss_split("p/opus 讨论一下", known),
+            (Some("p/opus".into()), "讨论一下".into())
+        );
+        // no remainder: the lone token is what they want to talk about, not a model
+        assert_eq!(discuss_split("smart", known), (None, "smart".into()));
+        // a near miss keeps every word
+        assert_eq!(
+            discuss_split("fastify 的路由问题", known),
+            (None, "fastify 的路由问题".into())
+        );
+        assert_eq!(
+            discuss_split("smartness 有多重要", known),
+            (None, "smartness 有多重要".into())
+        );
+        assert_eq!(discuss_split("", known), (None, "".into()));
+    }
+
+    /// Named in the words > named by the client > config `discussModel` > the model in force.
+    #[test]
+    fn a_discussion_model_follows_named_then_configured_then_current() {
+        assert_eq!(
+            discuss_pick_sel(
+                Some("in-words".into()),
+                Some("by-client".into()),
+                Some("from-config".into())
+            )
+            .as_deref(),
+            Some("in-words"),
+            "what the person typed wins"
+        );
+        assert_eq!(
+            discuss_pick_sel(None, Some("by-client".into()), Some("from-config".into())).as_deref(),
+            Some("by-client")
+        );
+        assert_eq!(
+            discuss_pick_sel(None, None, Some("from-config".into())).as_deref(),
+            Some("from-config"),
+            "the configured default applies to a plain /discuss <topic>"
+        );
+        assert_eq!(
+            discuss_pick_sel(None, None, None),
+            None,
+            "and with no default the current model talks"
+        );
+    }
+
+    /// The saved route is ids, order and names — enough to go back, never a credential.
+    #[test]
+    fn the_route_a_discussion_saves_is_ids_only_and_comes_back_in_order() {
+        let route = discuss_route(
+            "p/gpt",
+            &["p/gpt".to_string(), "p/mini".to_string()],
+            Some("fast"),
+            Some("high"),
+            "ask",
+        );
+        assert_eq!(route["model"], json!("p/gpt"));
+        assert_eq!(route["chain"], json!(["p/gpt", "p/mini"]));
+        assert_eq!(route["group"], json!("fast"));
+        assert_eq!(route["mode"], json!("ask"));
+        assert!(
+            !route.to_string().contains("key"),
+            "nothing that looks like a key is stored: {route}"
+        );
+        let live = models(&["p/mini", "p/gpt"]); // catalog order is not walking order
+        let back = discuss_back(&route, &live, &json!({"fast": ["p/opus"]})).unwrap();
+        assert_eq!(
+            back.iter().map(|m| m["id"].as_str().unwrap().to_string()).collect::<Vec<_>>(),
+            vec!["p/gpt", "p/mini"],
+            "the chain comes back in the order it was walked, not the catalog's"
+        );
+        // a pinned model with no chain of its own still goes back to itself
+        let pinned = discuss_route("p/opus", &[], None, None, "auto");
+        let back = discuss_back(&pinned, &models(&["p/opus"]), &json!({})).unwrap();
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0]["id"], json!("p/opus"));
+    }
+
+    /// Everything gone means an error, not a silent substitution: the session stays read-only
+    /// rather than executing on the model that was only borrowed for talking.
+    #[test]
+    fn a_gone_discussion_model_falls_back_to_its_group_then_refuses() {
+        let route = discuss_route(
+            "p/gpt",
+            &["p/gpt".to_string()],
+            Some("fast"),
+            None,
+            "ask",
+        );
+        // the pinned id is gone but the group it came from still resolves
+        let back = discuss_back(
+            &route,
+            &models(&["p/new", "p/older"]),
+            &json!({"fast": ["p/new", "p/older"]}),
+        )
+        .unwrap();
+        assert_eq!(back[0]["id"], json!("p/new"), "the group's chain is walked again");
+        // the models are gone and the group no longer resolves to any: an error naming the
+        // model that cannot be restored, not a silent substitution
+        let e = discuss_back(&route, &models(&["p/unrelated"]), &json!({})).unwrap_err();
+        assert!(e.contains("p/gpt"), "{e}");
+        // and a route that never borrowed anything is not an error: there is nothing to restore
+        let none = discuss_route("p/x", &[], None, None, "ask");
+        assert_eq!(discuss_back(&none, &models(&["p/x"]), &json!({})).unwrap().len(), 1);
+    }
 
     #[test]
     fn the_discussion_brief_carries_the_verbatim_confirm_row_and_only_that_row_confirms() {
@@ -513,6 +637,92 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
 
 /// The one row a discussion ends on, in either interface language. `?choice` strips the
 /// number, so what the person picks is exactly one of these.
+    /// The words after `/discuss ` may open with the model to talk with: the first token, and only
+/// when `known` accepts it — exactly a configured model id or a configured group name — with
+/// something left over to discuss. Nothing is guessed: a topic that merely starts with a word
+/// that looks like one keeps every word it has, and a lone token is a topic, not a selector.
+pub(super) fn discuss_split(text: &str, known: impl Fn(&str) -> bool) -> (Option<String>, String) {
+    let text = crate::jsstr::trim(text).to_string();
+    let Some(first) = text.split_whitespace().next() else {
+        return (None, text);
+    };
+    let rest = crate::jsstr::trim(&text[first.len()..]).to_string();
+    if rest.is_empty() {
+        return (None, text);
+    }
+    if known(first) {
+        (Some(first.to_string()), rest)
+    } else {
+        (None, text)
+    }
+}
+
+/// What the discussion talks with: the model the person named in the words, then the one the
+/// client named outright, then config `discussModel`, then nothing — which means the model the
+/// session is already on. Naming one beats the default; the default beats the current.
+pub(super) fn discuss_pick_sel(
+    parsed: Option<String>,
+    explicit: Option<String>,
+    configured: Option<String>,
+) -> Option<String> {
+    parsed.or(explicit).or(configured)
+}
+
+/// What a discussion interrupts, kept so it can be handed back: the model id, the chain it was
+/// walking in that order, the group name when one was walking, the effort level and the
+/// permission mode. Ids and names only — a provider key is never part of it.
+pub(super) fn discuss_route(
+    model_id: &str,
+    chain_ids: &[String],
+    group: Option<&str>,
+    effort: Option<&str>,
+    mode: &str,
+) -> Value {
+    json!({"model": model_id, "chain": chain_ids, "group": group, "effort": effort, "mode": mode})
+}
+
+/// The way back at the end of a discussion: the interrupted models that still exist, in the
+/// order they were being walked. When every one of them has gone, a group that still resolves
+/// is retried by name; when neither survives, this is an error — the caller keeps the session
+/// read-only rather than running the plan on the model that was only meant for talking.
+pub(super) fn discuss_back(
+    route: &Value,
+    models: &[Value],
+    groups: &Value,
+) -> Result<Vec<Value>, String> {
+    let by_id = |id: &str| models.iter().find(|m| m["id"].as_str() == Some(id)).cloned();
+    let saved: Vec<String> = route["chain"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let found: Vec<Value> = saved.iter().filter_map(|id| by_id(id)).collect();
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    if let Some(pinned) = route["model"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(m) = by_id(pinned) {
+            return Ok(vec![m]);
+        }
+    }
+    if let Some(g) = route["group"].as_str().filter(|s| !s.is_empty()) {
+        // the group is tried by name, and if it no longer resolves the error says both: the
+        // model that cannot come back, and why walking the group is not an option either
+        match crate::config::model_chain(&json!(g), models, groups) {
+            Ok(chain) => return Ok(chain),
+            Err(e) => {
+                return Err(format!(
+                    "the model this discussion interrupted is gone from the config ({}); its group \"{g}\" does not resolve either ({e})",
+                    route["model"].as_str().unwrap_or("?")
+                ))
+            }
+        }
+    }
+    Err(format!(
+        "the model this discussion interrupted is gone from the config ({})",
+        route["model"].as_str().unwrap_or("?")
+    ))
+}
+
 pub(crate) const DISCUSS_CONFIRM_ZH: &str = "理解正确，请执行";
 pub(crate) const DISCUSS_CONFIRM_EN: &str = "Understood — go ahead";
 
@@ -644,6 +854,12 @@ impl Serve {
     }
     fn notice(&self, text: String) {
         self.out.send(json!({"type": "notice", "text": text}));
+    }
+
+    /// A notice that also names the model the session now runs on, so every client's status
+    /// bar tells the truth about the turns it is about to show.
+    fn model_notice(&self, text: String, model: &str) {
+        self.out.send(json!({"type": "notice", "text": text, "model": model}));
     }
 
     /// The id the next prompt starts on: the first model this process has not given up on.
@@ -1540,6 +1756,7 @@ pub fn run(mut args: Args) -> i32 {
         flow: false,
         discuss: false,
         discuss_before: None,
+        discuss_route: None,
         chain,
         group,
         skipped: Arc::new(Mutex::new(Vec::new())),
@@ -1705,7 +1922,9 @@ impl Serve {
             "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "modelHome": home, "cwd": cwd,
             "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
             "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
-            "discuss": self.live.lock().unwrap().discuss, "flow": self.live.lock().unwrap().flow,
+            "discuss": self.live.lock().unwrap().discuss,
+            "modelBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["model"].as_str()),
+            "flow": self.live.lock().unwrap().flow,
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
         });
         let o = f.as_object_mut().unwrap();
@@ -1918,31 +2137,178 @@ impl Serve {
 }
 
 impl Serve {
-    /// /discuss on or off. While on, the session is read-only and the mode it interrupted is
-    /// kept — in the log too, so a resumed discussion goes back to it just the same.
-    fn set_discuss(&self, on: bool) {
-        if on {
-            let mut live = self.live.lock().unwrap();
-            if live.discuss {
-                return;
+    /// The words after `/discuss ` may open with the model to talk with: the first token, and
+    /// only when it is exactly a configured model id (it holds a `/`) or the name of a
+    /// configured group, with something left to discuss. Nothing is guessed — a topic that
+    /// merely starts with a word that looks like one keeps every word it has.
+    pub(super) fn discuss_split(&self, text: &str) -> (Option<String>, String) {
+        let models = crate::config::load_models();
+        let groups = self.effective().0["groups"].clone();
+        discuss_split(text, |t| {
+            if t.contains('/') {
+                models.iter().any(|m| m["id"].as_str() == Some(t))
+            } else {
+                groups.get(t).is_some()
             }
-            let mut perm = self.perm.lock().unwrap();
-            let before = perm.mode.clone();
-            live.discuss_before = Some(before.clone());
-            live.discuss = true;
-            perm.mode = "readonly".into();
-            let _ = self.st().set_discuss(true, Some(&before));
-        } else {
-            let before = self.live.lock().unwrap().discuss_before.take();
-            self.live.lock().unwrap().discuss = false;
-            if let Some(m) = before.filter(|m| ["confirm", "ask", "auto", "readonly"].contains(&m.as_str())) {
-                self.perm.lock().unwrap().mode = m;
-            }
-            let _ = self.st().set_discuss(false, None);
-        }
+        })
     }
 
-    /// What the model is actually asked while /discuss is on. The person's own words are the
+    /// The model a discussion runs on when the person did not name one: config `discussModel`,
+    /// an id or a group name, and otherwise no override — the model already in force talks.
+    /// A configured value that is only whitespace counts as unset.
+    pub(super) fn discuss_default_sel(&self) -> Option<String> {
+        self.effective().0["discussModel"]
+            .as_str()
+            .map(crate::jsstr::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    }
+
+    /// Resolve a selector with the same catalog and group logic `/model` uses, so an unknown
+    /// id or an empty group fails here with the message that names it — not later, mid-turn.
+    fn discuss_chain(&self, sel: &str) -> Result<Vec<Value>, String> {
+        let models = crate::config::load_models();
+        let groups = self.effective().0["groups"].clone();
+        crate::config::model_chain(&json!(sel), &models, &groups)
+    }
+
+    /// Turn `/discuss` on, optionally borrowing a model for the talking part. The session's
+    /// route moves and nothing else does: no global model preference is written, and the route
+    /// it interrupts — model, chain, group, effort, permission mode — is kept in the log so
+    /// the end of the discussion can go back to it even after a restart. Re-entering with a
+    /// different model changes what the discussion runs on but never the return point.
+    pub(super) fn begin_discuss(&self, sel: Option<&str>) -> Result<Value, String> {
+        // resolve first: a bad selector must leave the session exactly as it was
+        let chain = match sel {
+            Some(s) => Some(self.discuss_chain(s).map_err(|e| {
+                self.ui(
+                    &format!("{e}。讨论模型未切换"),
+                    &format!("{e} (the discussion model was not switched)"),
+                )
+            })?),
+            None => None,
+        };
+        let before_mode = self.perm.lock().unwrap().mode.clone();
+        let mut logged_model: Option<String> = None;
+        {
+            let mut live = self.live.lock().unwrap();
+            if !live.discuss {
+                let ids: Vec<String> = live
+                    .chain
+                    .iter()
+                    .filter_map(|m| m["id"].as_str().map(str::to_string))
+                    .collect();
+                live.discuss_before = Some(before_mode.clone());
+                live.discuss_route = Some(discuss_route(
+                    live.model["id"].as_str().unwrap_or(""),
+                    &ids,
+                    live.group.as_deref(),
+                    live.effort.as_deref(),
+                    &before_mode,
+                ));
+                live.discuss = true;
+            }
+            if let Some(c) = chain {
+                let m0 = c[0].clone();
+                let id = m0["id"].as_str().unwrap_or("").to_string();
+                // an effort level the borrowed model does not take is dropped for the
+                // discussion and comes back with the original model
+                let efforts = crate::reasoning::efforts_for(&m0);
+                live.effort = live.effort.clone().filter(|e| efforts.contains(e));
+                live.model = m0;
+                live.chain = c;
+                live.group = sel.filter(|s| !s.contains('/')).map(String::from);
+                live.skipped.lock().unwrap().clear();
+                // what the log keeps is the selector as typed, so a group stays a group (with
+                // its fallback chain) across a restart instead of collapsing to its first model
+                logged_model = sel.map(String::from).or(Some(id));
+            }
+        }
+        // switch_model would take the same lock; the log records the borrowed model directly
+        if let Some(id) = &logged_model {
+            let _ = self.st().set_model(id);
+        }
+        {
+            let mut perm = self.perm.lock().unwrap();
+            perm.mode = "readonly".into();
+        }
+        let route = self.live.lock().unwrap().discuss_route.clone();
+        let _ = self.st().set_discuss(
+            true,
+            Some(&before_mode),
+            Some(&json!({"route": route, "discussModel": logged_model})),
+        );
+        Ok(json!({
+            "on": true,
+            "mode": self.perm.lock().unwrap().mode,
+            "modeBefore": before_mode,
+            "model": self.live.lock().unwrap().model["id"],
+            "modelBefore": route.as_ref().and_then(|r| r["model"].as_str()),
+        }))
+    }
+
+    /// End the discussion. The route it borrowed goes back **before** anything else runs, so
+    /// the first implementation call uses the model the person was on — never the borrowed
+    /// one — and the permission mode returns with it. If that model and its group have both
+    /// left the config, the session stays read-only and says what is missing rather than
+    /// acting on a model nobody chose.
+    pub(super) fn end_discuss(&self) -> Result<Value, String> {
+        let route = self.live.lock().unwrap().discuss_route.clone();
+        // resolve the way back first, so a failure changes nothing
+        let back: Option<Vec<Value>> = match &route {
+            Some(r) => {
+                let models = crate::config::load_models();
+                let groups = self.effective().0["groups"].clone();
+                let gone = |e: String| {
+                    self.ui(
+                        &format!("讨论前的模型已不在配置里（{}），会话保持只读：先 /model 选一个，再重复这句；{e}", r["model"].as_str().unwrap_or("?")),
+                        &format!("the model this discussion interrupted is gone from the config ({}); the session stays read-only — pick one with /model, then repeat this ({e})", r["model"].as_str().unwrap_or("?")),
+                    )
+                };
+                Some(discuss_back(r, &models, &groups).map_err(gone)?)
+            }
+            None => None,
+        };
+        let mut restored: Option<String> = None;
+        if let Some(c) = back {
+            let m0 = c[0].clone();
+            let id = m0["id"].as_str().unwrap_or("").to_string();
+            let efforts = crate::reasoning::efforts_for(&m0);
+            let effort = route
+                .as_ref()
+                .and_then(|r| r["effort"].as_str())
+                .filter(|e| efforts.iter().any(|x| x == e))
+                .map(String::from);
+            {
+                let mut live = self.live.lock().unwrap();
+                live.model = m0;
+                live.chain = c;
+                live.group = route.as_ref().and_then(|r| r["group"].as_str()).map(String::from);
+                live.effort = effort;
+                live.skipped.lock().unwrap().clear();
+            }
+            let _ = self.st().set_model(&id);
+            restored = Some(id);
+        }
+        {
+            let mut live = self.live.lock().unwrap();
+            live.discuss = false;
+            live.discuss_route = None;
+        }
+        let before = self.live.lock().unwrap().discuss_before.take();
+        if let Some(m) = before.filter(|m| ["confirm", "ask", "auto", "readonly"].contains(&m.as_str())) {
+            self.perm.lock().unwrap().mode = m;
+        }
+        let _ = self.st().set_discuss(false, None, None);
+        Ok(json!({
+            "on": false,
+            "mode": self.perm.lock().unwrap().mode,
+            "model": self.live.lock().unwrap().model["id"],
+            "modelBack": restored,
+        }))
+    }
+
+/// What the model is actually asked while /discuss is on. The person's own words are the
     /// display either way: the discussion brief rides in front of them, and the confirm line
     /// becomes the execution brief (and ends the discussion).
     fn discuss_rewrite(&self, text: String) -> String {
@@ -1951,8 +2317,31 @@ impl Serve {
         }
         let zh = self.ui("zh", "en") == "zh";
         if discuss_confirm(&text) {
-            self.set_discuss(false);
-            return discuss_exec(zh).to_string();
+            let borrowed = self.live.lock().unwrap().model["id"].as_str().unwrap_or("").to_string();
+            return match self.end_discuss() {
+                Ok(v) => {
+                    // the work goes back to the model the person was on: one line says so, and
+                    // it carries the id so the status bar changes with it
+                    if let Some(back) = v["modelBack"].as_str() {
+                        if !back.is_empty() && back != borrowed {
+                            self.model_notice(
+                                self.ui(
+                                    &format!("· 讨论结束，这几轮的结论交给 {back} 执行"),
+                                    &format!("· discussion over — {back} now carries out what was agreed"),
+                                ),
+                                back,
+                            );
+                        }
+                    }
+                    discuss_exec(zh).to_string()
+                }
+                // the model to execute on is gone: say so and stay in the discussion, rather
+                // than carrying out the plan on the model that was only meant for talking
+                Err(e) => {
+                    self.notice(e.clone());
+                    format!("{}\n\n{text}\n\n[系统] {e}", discuss_directive(zh))
+                }
+            };
         }
         format!("{}\n\n{}", discuss_directive(zh), text)
     }
@@ -2481,9 +2870,27 @@ fn run_serve(
     if sv.st().discuss_on() {
         sv.live.lock().unwrap().discuss = true;
         let before = sv.st().discuss_mode_before();
+        // both ends of the borrowed route come back from the log, so a restart in the middle
+        // of a discussion keeps talking on the same model and still knows where to return
+        let route = sv.st().discuss_route();
+        if let Some(r) = &route {
+            sv.live.lock().unwrap().discuss_route = Some(r.clone());
+        }
         let mut perm = sv.perm.lock().unwrap();
         perm.mode = "readonly".into();
         sv.live.lock().unwrap().discuss_before = before;
+        // the selector as recorded (an id or a group) is what the discussion runs on again; a
+        // group keeps its whole chain, and a model that has gone is simply left alone
+        if let Some(sel) = sv.st().discuss_model() {
+            let models = crate::config::load_models();
+            let groups = sv.effective().0["groups"].clone();
+            if let Ok(chain) = crate::config::model_chain(&json!(sel), &models, &groups) {
+                let mut live = sv.live.lock().unwrap();
+                live.model = chain[0].clone();
+                live.chain = chain;
+                live.group = if sel.contains('/') { None } else { Some(sel.clone()) };
+            }
+        }
     }
     agent.inbox = sv.inbox.clone();
     agent.abort = sv.abort.clone();

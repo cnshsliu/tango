@@ -1206,6 +1206,7 @@ fn run_sub(
         flow: false,
         discuss: false,
         discuss_before: None,
+        discuss_route: None,
         chain,
         group: None,
         skipped,

@@ -162,6 +162,7 @@ impl Fixture {
                 flow: false,
                 discuss: false,
                 discuss_before: None,
+                discuss_route: None,
                 chain: vec![],
                 group: None,
                 skipped: Arc::new(Mutex::new(Vec::new())),

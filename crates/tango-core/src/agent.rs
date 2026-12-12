@@ -331,6 +331,10 @@ pub struct Live {
     pub discuss: bool,
     /// the permission mode /discuss interrupted, to restore when it ends
     pub discuss_before: Option<String>,
+    /// the model route /discuss borrowed for the discussion, and the one it has to go back
+    /// to: `{model, chain, group, effort, mode}`. Model ids only — a provider key never
+    /// enters here, the session log, or the reply.
+    pub discuss_route: Option<Value>,
     /// Models to try, in order. One entry means `/model` pinned that model.
     pub chain: Vec<Value>,
     /// The group name when `chain` is that group. Absent when one model is pinned.
@@ -403,6 +407,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 flow: false,
                 discuss: false,
                 discuss_before: None,
+                discuss_route: None,
                 group: None,
                 skipped: Arc::new(Mutex::new(Vec::new())),
             })),
