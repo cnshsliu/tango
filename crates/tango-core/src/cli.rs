@@ -291,6 +291,18 @@ pub fn open_agent(
     abort: Arc<AtomicBool>,
     listeners: Vec<Listener>,
 ) -> Result<Open, String> {
+    open_with_tasks(args, perm, abort, listeners, Arc::new(|_, _| {}))
+}
+
+type TaskEvents = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+fn open_with_tasks(
+    args: &Args,
+    perm: Shared<PermState>,
+    abort: Arc<AtomicBool>,
+    listeners: Vec<Listener>,
+    task_events: TaskEvents,
+) -> Result<Open, String> {
     let o = crate::serve::open_session(&crate::serve::Args {
         model: args.model.clone(),
         cwd: args.cwd.clone(),
@@ -326,6 +338,7 @@ pub fn open_agent(
         &perm,
         &abort,
         listeners,
+        task_events,
     );
     let warning = model_note.or_else(|| crate::config::key_problem(&agent.model()));
     Ok(Open {
@@ -355,6 +368,7 @@ fn make_agent(
     perm: &Shared<PermState>,
     abort: &Arc<AtomicBool>,
     listeners: Vec<Listener>,
+    task_events: TaskEvents,
 ) -> A {
     let config = config.clone();
     let model = model.clone();
@@ -420,7 +434,7 @@ fn make_agent(
             project_dir,
             seq: Default::default(),
             running: Default::default(),
-            emit: Arc::new(|_, _| {}),
+            emit: task_events,
         })
     };
     let tools = Toolset {
@@ -666,6 +680,13 @@ fn emit_line(event: Value) {
 pub const JSON_TOOL_OUTPUT_CHARS: usize = 2000;
 
 impl JsonRun {
+    fn account(&mut self, event: &Value) {
+        for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate() {
+            self.total[i] += event["usage"][*key].as_u64().unwrap_or(0);
+        }
+        self.cost += event["costUsd"].as_f64().unwrap_or(0.0);
+    }
+
     fn emit(&mut self, event: Value) {
         emit_line(event);
     }
@@ -696,11 +717,7 @@ impl JsonRun {
             "reviewing" => self.emit(json!({"type": "notice", "text": crate::agent::reviewing_notice(cli_lang_zh())})),
             "turn_end" => {
                 let u = &p["usage"];
-                self.total[0] += u["input"].as_u64().unwrap_or(0);
-                self.total[1] += u["output"].as_u64().unwrap_or(0);
-                self.total[2] += u["cacheRead"].as_u64().unwrap_or(0);
-                self.total[3] += u["cacheWrite"].as_u64().unwrap_or(0);
-                self.cost += p["costUsd"].as_f64().unwrap_or(0.0);
+                self.account(p);
                 self.emit(json!({"type": "step_finish", "step": self.step, "stopReason": p["stopReason"], "usage": u, "costUsd": crate::serve::jsnum(p["costUsd"].as_f64().unwrap_or(0.0))}));
             }
             _ => {}
@@ -1513,7 +1530,15 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         }));
         let r2 = run.clone();
         let l: Listener = Box::new(move |name: &str, p: &mut Value| r2.lock().unwrap().on(name, p));
-        let o = open_agent(&args, perm.clone(), abort.clone(), vec![l])?;
+        // Child calls do not pass through the parent's turn_end listener. Count each
+        // completed task once without inventing extra parent steps or streaming its text.
+        let totals = run.clone();
+        let tasks: TaskEvents = Arc::new(move |name, payload| {
+            if name == "task_done" {
+                totals.lock().unwrap().account(&payload);
+            }
+        });
+        let o = open_with_tasks(&args, perm.clone(), abort.clone(), vec![l], tasks)?;
         if let Some(w) = &o.warning {
             eprintln!("⚠ {w}");
         }

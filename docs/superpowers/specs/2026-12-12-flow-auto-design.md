@@ -69,8 +69,14 @@ session cannot escalate today is that no definition points up: on this machine
 Add one definition to `subAgents`:
 
 ```json
-{"name":"reasoner","description":"the hard part: multi-file root cause, a design decision with more than one defensible answer, or reasoning you are not confident about. Stronger model, slower and dearer — use it when the work is genuinely above the session model, not for ordinary lookups.","model":"smart"}
+{"name":"reasoner","description":"the hard part: multi-file root cause, a design decision with more than one defensible answer, or reasoning you are not confident about. Stronger model, slower and dearer — use it when the work is genuinely above the session model, not for ordinary lookups.","model":"smart","readonly":true}
 ```
+
+**Handoff completion:** In the controlled trial, one of three nudged runs requested a background
+`reasoner`. The child stopped after a tool result, without a final report. A launch receipt is not a
+handoff. Run `reasoner` inline even on `background:true`, return its report as the matching tool
+result and account for completed child usage in the parent. Keep other read-only tasks asynchronous
+when requested. The regression test checks the next parent request for a child-only value.
 
 Nothing else is needed for the model to see it: the `task` tool's own description is generated from
 the roster (`host.rs:249` → `crate::task::description(&all_sub_agents(&self.sub_agents))`), so a new

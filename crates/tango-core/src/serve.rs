@@ -3185,7 +3185,13 @@ impl Serve {
                 self.out.send(f);
             }
             "task_done" => {
-                self.stats.lock().unwrap().cost += p["costUsd"].as_f64().unwrap_or(0.0);
+                {
+                    let mut s = self.stats.lock().unwrap();
+                    s.cost += p["costUsd"].as_f64().unwrap_or(0.0);
+                    s.input += p["usage"]["input"].as_u64().unwrap_or(0);
+                    s.output += p["usage"]["output"].as_u64().unwrap_or(0);
+                    s.cache_read += p["usage"]["cacheRead"].as_u64().unwrap_or(0);
+                }
                 if p["background"] != json!(true) {
                     return;
                 }

@@ -84,7 +84,7 @@ pub fn description(list: &[SubAgentDef]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Delegate a focused task to a sub-agent with a fresh context. It sees none of this conversation, so the prompt must carry every detail it needs (paths, goal, what to report). Only its final report comes back, which keeps this context small. Use it proactively for investigation, review and research; do small, tightly scoped lookups yourself. background: true (read-only agents only) returns at once; the report arrives later as a message. Read-only agents have no bash: ask them for read/grep/find/ls/web work only, and name the directories to search (a scan of the whole home directory is slow).\nAgents:\n{lines}"
+        "Delegate a focused task to a sub-agent with a fresh context. It sees none of this conversation, so the prompt must carry every detail it needs (paths, goal, what to report). Only its final report comes back, which keeps this context small. Use it proactively for investigation, review and research; do small, tightly scoped lookups yourself. Use foreground for reasoner: its report always returns in the tool result, even if background was requested. For other read-only agents background: true returns at once; the report arrives later as a message. Read-only agents have no bash: ask them for read/grep/find/ls/web work only, and name the directories to search (a scan of the whole home directory is slow).\nAgents:\n{lines}"
     )
 }
 
@@ -141,14 +141,13 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
         .get("description")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if input
-        .get("background")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        if !def.readonly {
-            return error(format!("background tasks must be read-only; \"{name}\" can write. Run it in the foreground."));
-        }
+    let background = input["background"].as_bool().unwrap_or(false);
+    if background && !def.readonly {
+        return error(format!("background tasks must be read-only; \"{name}\" can write. Run it in the foreground."));
+    }
+    // A reasoner handoff is a dependency of the very next model request. A detached
+    // worker can outlive that request (or be killed when a one-shot CLI exits).
+    if background && name != "reasoner" {
         return match deps.start(&def, input) {
             Err(e) => error(e),
             Ok(id) => text(format!("started background task {id} ({name}: {desc}). Its report arrives as a message when done; keep working meanwhile.")),
@@ -165,11 +164,23 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
         crate::session::short_id(&r.session_id),
         truncate(&body, MAX_RESULT)
     );
-    if r.ok {
+    if r.ok && (name != "reasoner" || !r.text.trim().is_empty()) {
         text(out)
     } else {
         error(out)
     }
+}
+
+#[test]
+fn reasoner_is_joined_but_other_readonly_tasks_can_detach() {
+    use serde_json::json;
+    let deps = MockDeps { custom: vec![json!({"name":"reasoner", "readonly":true})] };
+    let call = |name: &str| execute(&deps, &json!({"agent":name,"background":true,"prompt":"diagnose"}));
+    assert!(call("reasoner")["content"][0]["text"].as_str().unwrap().contains("report:reasoner:diagnose"));
+    assert!(call("explore")["content"][0]["text"].as_str().unwrap().contains("started background task"));
+    assert_eq!(call("general")["isError"], true);
+    let failed = execute(&deps, &json!({"agent":"reasoner","background":true,"prompt":"failrun"}));
+    assert_eq!(failed["isError"], true);
 }
 
 /// Deterministic deps for parity: run echoes the prompt, start fails on "failstart".

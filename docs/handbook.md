@@ -250,6 +250,9 @@ the sub-agent had found so far.
   works, review a change or research the web, so that dozens of file reads never fill your
   session's context. It can run in the background: the model keeps working, and the report
   arrives later. A `⑂ 后台 explore … 完成` notice tells you when.
+- A configured read-only `reasoner` returns its report before the main model continues, even if
+  the model asks for background execution. This keeps a one-shot run from exiting before the
+  second opinion arrives. A missing or interrupted report is a failure, not a completed handoff.
 - `general` can edit files and run commands in your current directory. It goes through the
   same permission prompts as the main session. In plan mode and `readonly` mode the model
   can only use read-only sub-agents.

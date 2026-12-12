@@ -250,7 +250,7 @@ impl ToolExec for Toolset {
                     "agent":{"type":"string","description":"Sub-agent name (default explore)"},
                     "description":{"type":"string","description":"Short label, e.g. \"find the auth middleware\""},
                     "prompt":{"type":"string","description":"Complete, self-contained instructions and what to report back"},
-                    "background":{"type":"boolean","description":"Run without waiting (read-only agents only)"}
+                    "background":{"type":"boolean","description":"Run without waiting (read-only agents only; reasoner always returns its report inline)"}
                 },"required":["description","prompt"]}
             }));
         }
@@ -313,7 +313,10 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
         self.subs.to_vec()
     }
     fn run(&self, def: &crate::task::SubAgentDef, input: &Value) -> crate::task::TaskRunResult {
-        let r = (self.run)(def, input, "", self.abort);
+        // Only start() can set the internal thread flag. Tool input is not trusted.
+        let mut foreground = input.clone();
+        foreground["__background"] = json!(false);
+        let r = (self.run)(def, &foreground, "", self.abort);
         crate::task::TaskRunResult {
             text: r["text"].as_str().unwrap_or("").to_string(),
             session_id: r["sessionId"].as_str().unwrap_or("").to_string(),
@@ -1281,7 +1284,8 @@ fn run_sub(
                     .unwrap_or_default(),
             )
             .to_string();
-            let ok = msg["stopReason"] != "aborted" && msg["stopReason"] != "error";
+            let ok = msg["stopReason"] != "aborted" && msg["stopReason"] != "error"
+                && (def.name != "reasoner" || (!text.is_empty() && msg["stopReason"] == "stop"));
             if !ok && text.is_empty() {
                 let partial = partial_report(&sub_store.lock().unwrap().all_messages(), 8000);
                 (
@@ -1300,7 +1304,17 @@ fn run_sub(
     };
     let cost = agent.total_cost_usd();
     ctx.live.lock().unwrap().total_cost_usd += cost;
-    let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "background": background});
+    // Include turns before compaction as well. Only numerical usage leaves the child.
+    let mut usage = json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0});
+    for e in sub_store.lock().unwrap().entries() {
+        if e["kind"] == "message" && e["message"]["role"] == "assistant" {
+            for key in ["input", "output", "cacheRead", "cacheWrite"] {
+                let tokens = e["message"]["usage"][key].as_u64().unwrap_or(0);
+                usage[key] = json!(usage[key].as_u64().unwrap_or(0) + tokens);
+            }
+        }
+    }
+    let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "usage": usage, "background": background});
     (text, ok, sid, done)
 }
 

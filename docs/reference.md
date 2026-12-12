@@ -120,7 +120,10 @@ re-reads the file when it changes; logs go to `~/Library/Logs/tango-task.log`. C
 
 `tango --format json` prints one JSON object per line on stdout — the event stream of the run:
 `start`, model `step`s, each tool `call` with its output and duration, `usage` and `cost`,
-`error`s — and the last line is always a `done` summary. A script filters with jq:
+`error`s — and the last line is always a `done` summary. Its `usage` and `costUsd` include completed
+sub-agents, including `reasoner`; do not add the child session a second time. `steps`, `toolCalls`
+and individual `step_finish` records describe the parent. Price totals require configured model rates.
+A script filters with jq:
 
 ```sh
 tango --format json --max-tool-rounds 10 -y "run the tests" | jq -c 'select(.type=="done")'
@@ -689,6 +692,13 @@ afterwards and not just inferable from the definition. The built-in
 (`driver`, `subagent`, `longContext`, `plan`) and `/flow`'s plan call on models of their own, and
 `/agents` shows or switches them. A model group name works there too: the sub-agent fails over down
 the group like any other call.
+
+A configured read-only `reasoner` always runs in the foreground, even with `background:true`.
+The next parent model request receives the report as the `task` result, not a launch receipt.
+An interrupted, truncated or empty report is not a successful handoff. The normal interrupt and
+round cap still apply. Other read-only agents can still run in the background. Session totals
+include completed child input, output, cache reads and cost, without enlarging the parent's context
+estimate by the child's tokens.
 
 ### When a round is above its model: the 上交提醒
 
