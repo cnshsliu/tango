@@ -636,7 +636,10 @@ redirect chain is re-checked at every hop). Pages are converted to markdown-like
 ## Sub-agents: the task tool
 
 The `task` tool starts a sub-agent: it gets the prompt, works with a fresh context, and only its
-final report comes back — questions and reviews that would flood the main context. The built-in
+final report comes back — questions and reviews that would flood the main context. Each sub-agent
+session records the model it actually ran on (a `{"kind":"model"}` entry in its own log, next to
+`meta.parent`), so "did that handoff go up the ladder or stay on `roles.subagent`" is answerable
+afterwards and not just inferable from the definition. The built-in
 `reviewer` is read-only (no bash, no edits) by contract; `roles` in `config.json` puts sub-agents
 (`driver`, `subagent`, `longContext`, `plan`) and `/flow`'s plan call on models of their own, and
 `/agents` shows or switches them. A model group name works there too: the sub-agent fails over down

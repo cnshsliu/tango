@@ -1185,6 +1185,12 @@ fn run_sub(
         }
     };
     let sid = sub_store.lock().unwrap().id.clone();
+    // Which model this sub-agent actually ran on, in its own session record. Without it there is
+    // no way to answer, after the fact, whether a handoff really moved up the ladder or silently
+    // stayed on `roles.subagent` — the whole point of a definition that names a model.
+    if let Some(mid) = model["id"].as_str().filter(|s| !s.is_empty()) {
+        let _ = sub_store.lock().unwrap().set_model(mid);
+    }
     let tools = Toolset {
         mcp: if def.readonly {
             Arc::new(std::sync::Mutex::new(vec![]))
