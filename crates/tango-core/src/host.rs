@@ -1120,6 +1120,63 @@ pub struct SubCtx {
 
 pub const MAX_BG_TASKS: usize = 4;
 
+/// A foreground `reasoner` may not hold the parent turn forever: a wedged model connection gets
+/// cancelled after this long and the parent receives a tool error. 120s unless the config says
+/// otherwise. `reasonerTimeoutSeconds` is a positive number; anything else falls back to the
+/// default. It bounds the wait on the foreground lane only — a late finisher is never charged
+/// and never delivered.
+pub const REASONER_TIMEOUT_SECS: f64 = 120.0;
+
+/// `reasonerTimeoutSeconds` from the merged project config: a positive number wins, everything
+/// else (missing, zero, negative, non-numeric) falls back to `REASONER_TIMEOUT_SECS`.
+pub fn reasoner_timeout_secs(cfg: &Value) -> f64 {
+    match cfg["reasonerTimeoutSeconds"].as_f64() {
+        Some(s) if s > 0.0 => s,
+        _ => REASONER_TIMEOUT_SECS,
+    }
+}
+
+/// Snapshot a child's accounting from outside: take the usage and cost the child has reached so
+/// far. `costUsd` in the snapshot is already priced with the child's model rates. The snapshot
+/// only ever grows (the child's own turn listener keeps adding to it), so a waiter that timed
+/// out sees at least everything a turn had charged; amounts the child has not reached yet are
+/// never invented.
+fn freeze_child_accounting(
+    child_usage: &Shared<Value>,
+    id: &str,
+    input: &Value,
+    ok: bool,
+    timeout: bool,
+) -> Value {
+    let st = child_usage.lock().unwrap();
+    let (usage, cost) = (st["usage"].clone(), st["costUsd"].clone());
+    json!({
+        "id": id, "agent": "reasoner",
+        "description": input["description"].as_str().unwrap_or(""),
+        "ok": ok, "sessionId": Value::Null, "costUsd": cost,
+        "usage": usage, "background": false, "timeout": timeout
+    })
+}
+
+/// The child's single accounting moment: charge the record into the parent's live totals and
+/// emit its one `task_done`. Every lane in `task_runner` ends here — exactly once per child:
+/// the foreground wait on normal completion, timeout, abort or panic, and the background
+/// thread when its child finishes. `run_sub` never charges by itself.
+fn finish_child(ctx: &SubCtx, done: &Value) {
+    ctx.live
+        .lock()
+        .unwrap()
+        .total_cost_usd += done["costUsd"].as_f64().unwrap_or(0.0);
+    (ctx.emit)("task_done", done.clone());
+}
+
+/// Runs a sub-agent to completion. It never emits `task_done` itself: it only keeps the shared
+/// usage snapshot current and returns its result. The single accounting moment belongs to
+/// whoever waits for the child — the foreground wait in `task_runner` (normal completion,
+/// timeout, abort or panic) or, for a background task, the child thread when its wait was
+/// abandoned. This removes the race a child-side check had: a freeze racing the child's own
+/// check could let both parties charge, or neither.
+#[allow(clippy::too_many_arguments)]
 fn run_sub(
     ctx: &Arc<SubCtx>,
     def: &crate::task::SubAgentDef,
@@ -1127,6 +1184,9 @@ fn run_sub(
     abort: Arc<AtomicBool>,
     id: &str,
     background: bool,
+    // Usage snapshot of the child's own turns, owned by the caller and kept current by a bus
+    // listener; the timeout lane reads it to freeze the known amount.
+    child_usage: &Shared<Value>,
 ) -> (String, bool, String, Value) {
     let (pcwd, pmodel, psuffix, skipped) = {
         let l = ctx.live.lock().unwrap();
@@ -1230,6 +1290,25 @@ fn run_sub(
         Some(def.readonly),
     );
     bus.abort = Some(abort.clone());
+    // Running-usage snapshot of this child: every assistant `turn_end` adds to `usage` while the
+    // child runs, so whoever stops waiting (the reasoner timeout) can charge exactly what is
+    // known — no invented amounts. `costUsd` is the agent's own per-turn figure (`p.costUsd`),
+    // already priced with the child's model rates. The caller owns the snapshot; this only fills
+    // it.
+    {
+        let snap = child_usage.clone();
+        bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| {
+            if ev == "turn_end" {
+                let mut st = snap.lock().unwrap();
+                let mut u = st["usage"].clone();
+                for key in ["input", "output", "cacheRead", "cacheWrite"] {
+                    u[key] = json!(u[key].as_u64().unwrap_or(0) + p["usage"][key].as_u64().unwrap_or(0));
+                }
+                st["usage"] = u;
+                st["costUsd"] = json!(p["costUsd"].as_f64().unwrap_or(0.0));
+            }
+        }));
+    }
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
@@ -1303,7 +1382,6 @@ fn run_sub(
         Err(e) => (format!("sub-agent failed: {}", e.message()), false),
     };
     let cost = agent.total_cost_usd();
-    ctx.live.lock().unwrap().total_cost_usd += cost;
     // Include turns before compaction as well. Only numerical usage leaves the child.
     let mut usage = json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0});
     for e in sub_store.lock().unwrap().entries() {
@@ -1314,6 +1392,14 @@ fn run_sub(
             }
         }
     }
+    // Refresh the shared snapshot with the final figures (the turn listener already tracked
+    // them; this keeps it exact even if the final report differs from the per-turn sums).
+    // Whoever ends the wait emits the child's single `task_done` with these.
+    {
+        let mut st = child_usage.lock().unwrap();
+        st["usage"] = usage.clone();
+        st["costUsd"] = json!(cost);
+    }
     let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "usage": usage, "background": background});
     (text, ok, sid, done)
 }
@@ -1321,6 +1407,10 @@ fn run_sub(
 /// The parent's `task` runner: foreground runs inline; `__background` starts a thread whose report
 /// is delivered to the parent's inbox.
 pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
+    let cfg = {
+        let l = ctx.live.lock().unwrap();
+        crate::project_config::resolve_config(&l.cwd).0
+    };
     Arc::new(
         move |def: &crate::task::SubAgentDef,
               input: &Value,
@@ -1334,9 +1424,13 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                 let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
                 ctx.running.fetch_add(1, SeqCst);
                 let (c, d, i, tid) = (ctx.clone(), def.clone(), input.clone(), id.clone());
+                let cu: Shared<Value> = Default::default();
                 std::thread::spawn(move || {
                     let (text, ok, sid, done) =
-                        run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true);
+                        run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true, &cu);
+                    // Background tasks have no waiter: this thread is the single accounting
+                    // owner and charges its own child once, through the shared finish lane.
+                    finish_child(&c, &done);
                     let note = format!(
                         "（后台任务 {tid} · {}：{} {} · session {}）\n{text}",
                         d.name,
@@ -1359,14 +1453,103 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                             None,
                         );
                     }
-                    (c.emit)("task_done", done);
                     c.running.fetch_sub(1, SeqCst);
                 });
                 return json!({"id": id});
             }
             let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
-            let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false);
-            (ctx.emit)("task_done", done);
+            // A foreground reasoner may not hold this turn forever: a wedged model connection is
+            // cancelled after `reasonerTimeoutSeconds` and the parent receives a tool error, so
+            // the turn can continue. The child runs on its own abort flag — the timeout never
+            // touches the parent's flag (a Ctrl+C still propagates, no other task changes).
+            // Accounting: this waiting lane is the child's single accounting owner. `run_sub`
+            // only keeps the shared usage snapshot current; whoever ends the wait emits the one
+            // `task_done` — normal completion (full result), timeout/abort (whatever the
+            // snapshot had reached), or panic (likely zero). A timeout charges only usage
+            // received by the deadline, never a late finisher's, and never waits for one.
+            if def.name == "reasoner" {
+                let timeout_secs = reasoner_timeout_secs(&cfg);
+                // A wild value (u64::MAX seconds) must not overflow `from_secs_f64`.
+                let wait_deadline = std::time::Duration::from_secs_f64(timeout_secs.min(1e9));
+                // The child sends its full result over this channel when it ends; the wait reads
+                // the channel directly — no handle join, no result copy.
+                let (tx, rx) = std::sync::mpsc::channel::<(String, bool, String, Value)>();
+                let child_abort = Arc::new(AtomicBool::new(false));
+                // Usage snapshot, kept current by the child's own turn_end listener. This lane
+                // reads it if it stops waiting before the child reports.
+                let child_usage: Shared<Value> = Arc::new(Mutex::new(json!({"usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0}, "costUsd": 0.0})));
+                std::thread::spawn({
+                    let (c, d, i, ca, tid, cu) = (ctx.clone(), def.clone(), input.clone(), child_abort.clone(), id.clone(), child_usage.clone());
+                    move || {
+                        // Best-effort: if the parent already left (timeout/abort) this send
+                        // fails and the thread simply drops its result; it never charges.
+                        let r = run_sub(&c, &d, &i, ca, &tid, false, &cu);
+                        if tx.send(r).is_err() {
+                            return;
+                        }
+                        // Nobody is left to charge: this lane ends here without a `task_done`.
+                    }
+                });
+                let started = std::time::Instant::now();
+                // Wait in short slices so a parent abort is noticed promptly; the deadline and
+                // the abort both end the wait early, the child keeps running detached. `left`
+                // is the full deadline minus the time already waited; when the remaining time
+                // runs out, `recv_timeout`'s own wait — not a coarse second check — is what
+                // ends it, within a few milliseconds of the deadline.
+                let wait = loop {
+                    let left = wait_deadline.saturating_sub(started.elapsed());
+                    if left.is_zero() {
+                        break Err(());
+                    }
+                    // min(20ms, remaining): poll often enough that a parent abort is noticed
+                    // promptly, without busy-waiting the whole deadline.
+                    let tick = left.min(std::time::Duration::from_millis(20));
+                    match rx.recv_timeout(tick) {
+                        Ok(r) => break Ok(r),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break Err(()),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            // A parent abort (Ctrl+C) is just as fatal to the wait as the
+                            // deadline: stop waiting, detach the child on its own flag, and
+                            // report an interruption. Never touch the parent's flag.
+                            if abort.load(SeqCst) {
+                                child_abort.store(true, SeqCst);
+                                let record = freeze_child_accounting(&child_usage, &id, &input, false, false);
+                                finish_child(&ctx, &record);
+                                return json!({"text": "aborted", "isError": true, "sessionId": Value::Null});
+                            }
+                        }
+                    }
+                };
+                match wait {
+                    Ok((text, ok, sid, done)) => {
+                        // Normal completion: this lane is the single accounting owner.
+                        finish_child(&ctx, &done);
+                        return json!({"text": text, "ok": ok, "sessionId": sid});
+                    }
+                    Err(_) => {
+                        // Timeout or a dead child: cancel the wedged call and stop waiting; the
+                        // child keeps running on its own thread and is never charged from here.
+                        // Only usage received by the deadline goes into its single accounting
+                        // record; a late finisher charges nothing, ever.
+                        child_abort.store(true, SeqCst);
+                        let record = freeze_child_accounting(&child_usage, &id, &input, false, true);
+                        finish_child(&ctx, &record);
+                        return json!({
+                            "text": format!(
+                                "reasoner did not report within {}s; its task was cancelled — the parent turn continues and a late result is not delivered",
+                                crate::serve::jsnum(timeout_secs)
+                            ),
+                            "isError": true,
+                            "sessionId": Value::Null
+                        });
+                    }
+                }
+            }
+            // Other foreground sub-agents run inline; this lane is their single accounting
+            // owner and charges the child once, through the shared finish lane.
+            let cu: Shared<Value> = Default::default();
+            let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false, &cu);
+            finish_child(&ctx, &done);
             json!({"text": text, "ok": ok, "sessionId": sid})
         },
     )

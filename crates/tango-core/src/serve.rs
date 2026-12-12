@@ -57,6 +57,10 @@ struct Stats {
     input: u64,
     output: u64,
     cache_read: u64,
+    main_usage: [u64; 4],
+    main_cost: f64,
+    sub_usage: [u64; 4],
+    sub_cost: f64,
 }
 
 #[derive(Default)]
@@ -1343,6 +1347,10 @@ impl Serve {
         let s = self.stats.lock().unwrap();
         let tokens = json!({"input": s.input, "output": s.output, "cacheRead": s.cache_read});
         let cost = s.cost;
+        let main_usage = json!({"input": s.main_usage[0], "output": s.main_usage[1], "cacheRead": s.main_usage[2], "cacheWrite": s.main_usage[3]});
+        let sub_usage = json!({"input": s.sub_usage[0], "output": s.sub_usage[1], "cacheRead": s.sub_usage[2], "cacheWrite": s.sub_usage[3]});
+        let main_cost = s.main_cost;
+        let sub_cost = s.sub_cost;
         drop(s);
         let goal = self.goal.lock().unwrap().text.clone();
         self.ok(cmd, json!({
@@ -1352,12 +1360,16 @@ impl Serve {
             "cwd": cwd,
             "contextMessages": self.st().message_count(),
             "totalCostUsd": jsnum(cost),
+            "mainCostUsd": jsnum(main_cost),
+            "subAgentCostUsd": jsnum(sub_cost),
             "contextTokens": self.token_estimate(),
             "contextWindow": self.window(),
             "autocompact": jsnum(compact_at),
             "effort": effort.unwrap_or_else(|| "off".into()),
             "efforts": crate::reasoning::efforts_for(&model),
             "sessionTokens": tokens,
+            "mainUsage": main_usage,
+            "subAgentUsage": sub_usage,
             "goal": goal,
             "loop": self.looper.lock().unwrap().prompt.clone().filter(|p| !p.is_empty()),
             "plan": plan,
@@ -2090,6 +2102,10 @@ impl Serve {
                     s.input += input;
                     s.output += p["usage"]["output"].as_u64().unwrap_or(0);
                     s.cache_read += p["usage"]["cacheRead"].as_u64().unwrap_or(0);
+                    for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate() {
+                        s.main_usage[i] += p["usage"][*key].as_u64().unwrap_or(0);
+                    }
+                    s.main_cost += p["costUsd"].as_f64().unwrap_or(0.0);
                     s.cost
                 };
                 let mut f = json!({"type": "turn_end"});
@@ -3186,11 +3202,18 @@ impl Serve {
             }
             "task_done" => {
                 {
+                    // Every task_done (foreground included) is the child's one accounting
+                    // moment: it is charged here and never again. A timed-out wait's record
+                    // carries zero usage, so adding it adds nothing.
                     let mut s = self.stats.lock().unwrap();
                     s.cost += p["costUsd"].as_f64().unwrap_or(0.0);
                     s.input += p["usage"]["input"].as_u64().unwrap_or(0);
                     s.output += p["usage"]["output"].as_u64().unwrap_or(0);
                     s.cache_read += p["usage"]["cacheRead"].as_u64().unwrap_or(0);
+                    for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate() {
+                        s.sub_usage[i] += p["usage"][*key].as_u64().unwrap_or(0);
+                    }
+                    s.sub_cost += p["costUsd"].as_f64().unwrap_or(0.0);
                 }
                 if p["background"] != json!(true) {
                     return;

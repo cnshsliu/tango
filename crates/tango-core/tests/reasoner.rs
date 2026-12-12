@@ -69,5 +69,12 @@ fn reasoner_report_reaches_parent_before_exit_and_costs_are_included() {
     assert_eq!(done["usage"]["input"], 30, "{stdout}");
     assert_eq!(done["usage"]["output"], 6);
     assert!((done["costUsd"].as_f64().unwrap()-0.046).abs()<1e-8, "{stdout}");
+    // main/sub breakdown: parent turn_end is on main, background reasoner task_done is on sub
+    assert_eq!(done["mainUsage"]["input"], 20, "{stdout}");
+    assert_eq!(done["mainUsage"]["output"], 4, "{stdout}");
+    assert_eq!(done["subAgentUsage"]["input"], 10, "{stdout}");
+    assert_eq!(done["subAgentUsage"]["output"], 2, "{stdout}");
+    assert!((done["mainCostUsd"].as_f64().unwrap()-0.024).abs()<1e-8, "{stdout}");
+    assert!((done["subAgentCostUsd"].as_f64().unwrap()-0.022).abs()<1e-8, "{stdout}");
     let _ = std::fs::remove_dir_all(dir);
 }

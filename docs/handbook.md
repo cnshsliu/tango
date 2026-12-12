@@ -253,6 +253,13 @@ the sub-agent had found so far.
 - A configured read-only `reasoner` returns its report before the main model continues, even if
   the model asks for background execution. This keeps a one-shot run from exiting before the
   second opinion arrives. A missing or interrupted report is a failure, not a completed handoff.
+  A foreground `reasoner` is also time-bounded by `reasonerTimeoutSeconds` in `config.json`
+  (default 120 seconds; only positive numbers count): if the model call is wedged, the wait ends
+  at the timeout, the reasoner's task is cancelled and the main model receives an error naming
+  the timeout and carries on — your turn never hangs on a stuck handoff. Only the usage
+  received up to the deadline is charged to the session (counted once); a late finisher is
+  charged nothing and its report, arriving after the timeout, is not delivered to the model.
+  Ctrl+C still stops everything at once.
 - `general` can edit files and run commands in your current directory. It goes through the
   same permission prompts as the main session. In plan mode and `readonly` mode the model
   can only use read-only sub-agents.

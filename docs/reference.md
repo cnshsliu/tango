@@ -121,8 +121,11 @@ re-reads the file when it changes; logs go to `~/Library/Logs/tango-task.log`. C
 `tango --format json` prints one JSON object per line on stdout — the event stream of the run:
 `start`, model `step`s, each tool `call` with its output and duration, `usage` and `cost`,
 `error`s — and the last line is always a `done` summary. Its `usage` and `costUsd` include completed
-sub-agents, including `reasoner`; do not add the child session a second time. `steps`, `toolCalls`
-and individual `step_finish` records describe the parent. Price totals require configured model rates.
+sub-agents, including `reasoner`; do not add the child session a second time. The same `done` line
+also carries the split: `mainUsage` / `mainCostUsd` for the parent turn and `subAgentUsage` /
+`subAgentCostUsd` for sub-agents (the legacy `usage` / `costUsd` stay their sum). `steps`,
+`toolCalls` and individual `step_finish` records describe the parent. Price totals require configured
+model rates.
 A script filters with jq:
 
 ```sh
@@ -599,6 +602,7 @@ Every key the core reads, what it does and what sets it:
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
 | `autoRunMaxDepth`, `autoRunPerHour` | autorun limits | edit |
 | `subAgents` | named sub-agents for the `task` tool | edit |
+| `reasonerTimeoutSeconds` | a foreground `reasoner` may not hold the parent turn forever: after this many seconds a wedged model call is cancelled and the parent gets a tool error and continues; only usage received by the deadline is charged — a late finisher is charged nothing and never delivered to the parent. Default 120; only a positive number is honored (zero, negative or non-numeric values fall back to the default) | edit |
 | `mcpServers` | MCP servers (trust-gated in project files) | edit, `/mcp add` |
 | `hooks` | lifecycle hooks (trust-gated in project files) | edit |
 | `permissions` | `{ "allow": [rules] }` (trust-gated in project files) | `/permissions add global` |
@@ -698,7 +702,12 @@ The next parent model request receives the report as the `task` result, not a la
 An interrupted, truncated or empty report is not a successful handoff. The normal interrupt and
 round cap still apply. Other read-only agents can still run in the background. Session totals
 include completed child input, output, cache reads and cost, without enlarging the parent's context
-estimate by the child's tokens.
+estimate by the child's tokens. A foreground `reasoner` is also bounded by `reasonerTimeoutSeconds`
+(default 120, a positive number): a wedged call is cancelled after that, the parent turn continues
+with an error naming the timeout, and only the usage received by the deadline is charged — a late
+finisher is charged nothing and never enters the parent's inbox. `serve status` reports the same split as the JSON `done` line:
+besides the combined `sessionTokens` / `totalCostUsd` it carries `mainUsage`, `subAgentUsage`,
+`mainCostUsd` and `subAgentCostUsd`.
 
 ### When a round is above its model: the 上交提醒
 

@@ -671,6 +671,12 @@ struct JsonRun {
     tools: u64,
     total: [u64; 4],
     cost: f64,
+    // main/sub breakdown (subAgentUsage is [input, output, cacheRead, cacheWrite], subAgentCostUsd
+    // is its total; mainUsage/mainCostUsd are the remainder). Legacy total/cost stay the sum.
+    main_usage: [u64; 4],
+    main_cost: f64,
+    sub_usage: [u64; 4],
+    sub_cost: f64,
 }
 
 fn emit_line(event: Value) {
@@ -685,6 +691,22 @@ impl JsonRun {
             self.total[i] += event["usage"][*key].as_u64().unwrap_or(0);
         }
         self.cost += event["costUsd"].as_f64().unwrap_or(0.0);
+    }
+
+    /// Same as `account`, plus the main/sub split. `sub` is true for sub-agent task reports
+    /// (foreground and background alike); everything else (parent turn_end) lands on `main`.
+    fn account_split(&mut self, event: &Value, sub: bool) {
+        self.account(event);
+        let lane = if sub { &mut self.sub_usage } else { &mut self.main_usage };
+        let cost_lane = if sub { &mut self.sub_cost } else { &mut self.main_cost };
+        for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate() {
+            lane[i] += event["usage"][*key].as_u64().unwrap_or(0);
+        }
+        *cost_lane += event["costUsd"].as_f64().unwrap_or(0.0);
+    }
+
+    fn usage_json(u: &[u64; 4]) -> Value {
+        json!({"input": u[0], "output": u[1], "cacheRead": u[2], "cacheWrite": u[3]})
     }
 
     fn emit(&mut self, event: Value) {
@@ -717,7 +739,7 @@ impl JsonRun {
             "reviewing" => self.emit(json!({"type": "notice", "text": crate::agent::reviewing_notice(cli_lang_zh())})),
             "turn_end" => {
                 let u = &p["usage"];
-                self.account(p);
+                self.account_split(p, false);
                 self.emit(json!({"type": "step_finish", "step": self.step, "stopReason": p["stopReason"], "usage": u, "costUsd": crate::serve::jsnum(p["costUsd"].as_f64().unwrap_or(0.0))}));
             }
             _ => {}
@@ -752,7 +774,7 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
     }
     {
         let mut r = run.lock().unwrap();
-        let d = json!({"type": "done", "session": session_id, "stopReason": stop, "steps": r.step, "toolCalls": r.tools, "usage": {"input": r.total[0], "output": r.total[1], "cacheRead": r.total[2], "cacheWrite": r.total[3]}, "costUsd": crate::serve::jsnum(r.cost), "ms": t0.elapsed().as_millis() as u64});
+        let d = json!({"type": "done", "session": session_id, "stopReason": stop, "steps": r.step, "toolCalls": r.tools, "usage": {"input": r.total[0], "output": r.total[1], "cacheRead": r.total[2], "cacheWrite": r.total[3]}, "mainUsage": JsonRun::usage_json(&r.main_usage), "subAgentUsage": JsonRun::usage_json(&r.sub_usage), "costUsd": crate::serve::jsnum(r.cost), "mainCostUsd": crate::serve::jsnum(r.main_cost), "subAgentCostUsd": crate::serve::jsnum(r.sub_cost), "ms": t0.elapsed().as_millis() as u64});
         emit_line(d);
     }
     code
@@ -1527,15 +1549,21 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
             tools: 0,
             total: [0; 4],
             cost: 0.0,
+            main_usage: [0; 4],
+            main_cost: 0.0,
+            sub_usage: [0; 4],
+            sub_cost: 0.0,
         }));
         let r2 = run.clone();
         let l: Listener = Box::new(move |name: &str, p: &mut Value| r2.lock().unwrap().on(name, p));
         // Child calls do not pass through the parent's turn_end listener. Count each
         // completed task once without inventing extra parent steps or streaming its text.
+        // Every task_done (foreground and background alike) is the child's single
+        // accounting moment; nothing extra is printed for it beyond the done summary.
         let totals = run.clone();
         let tasks: TaskEvents = Arc::new(move |name, payload| {
             if name == "task_done" {
-                totals.lock().unwrap().account(&payload);
+                totals.lock().unwrap().account_split(&payload, true);
             }
         });
         let o = open_with_tasks(&args, perm.clone(), abort.clone(), vec![l], tasks)?;
