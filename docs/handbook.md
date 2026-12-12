@@ -41,7 +41,8 @@ the [README](../README.md) and the [reference](reference.md).
    so the fix is obvious: put the variable that holds the key there.
 2. Open a project directory and run `tango`. The fullscreen TUI starts a new session there.
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
-   with their durations.
+   with their durations. A markdown table in an answer is drawn as columns: each cell wraps
+   inside its own column, and the columns stay put when the terminal is narrower than the row.
 4. When tango wants to do something risky (delete files, `git push`, write outside the
    project — the temp directories `$TMPDIR` and `/tmp` excepted: a draft written there is
    never asked for), a dialog asks first. Press `y` to allow, `n` to refuse, or `a` to allow

@@ -7,10 +7,11 @@ use crate::theme::{Theme, Tone};
 use crate::viewer::{PromptState, Viewer};
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Paragraph, Row, Table, Widget, Wrap};
 use serde_json::{Value, json};
 // the serve protocol's frames; `ratatui::Frame` is the drawn one
 use tango_client::frame::Frame as ServeFrame;
@@ -2345,6 +2346,8 @@ fn row_char_at(row: &ChatRow, column: u16) -> usize {
 
 /// Wrap with per-line widths: user lines bound for a bordered bubble wrap
 /// narrower (2 border/pad columns each side); everything else uses the full width.
+/// A run of markdown table rows is laid out with ratatui's `Table` instead, so each
+/// cell wraps inside its column rather than the whole row wrapping at the screen edge.
 fn wrap_chat_rows_mixed(
     texts: &[String],
     width: usize,
@@ -2355,7 +2358,26 @@ fn wrap_chat_rows_mixed(
 ) -> Vec<ChatRow> {
     let mut rows = Vec::new();
     let w = width.max(1);
-    for (line, text) in texts.iter().enumerate() {
+    let mut line = 0;
+    while line < texts.len() {
+        if let Some(n) = markdown_table_run(&texts[line..]) {
+            for (src, text) in render_markdown_table(&texts[line..line + n], w) {
+                rows.push(ChatRow {
+                    line: line + src,
+                    cs: 0,
+                    ce: text.chars().count(),
+                    text,
+                    x: 0,
+                    user: is_user.get(line + src).copied().unwrap_or(false),
+                    think: false,
+                    border: false,
+                    wordmark: false,
+                });
+            }
+            line += n;
+            continue;
+        }
+        let text = &texts[line];
         let user = is_user.get(line).copied().unwrap_or(false);
         // thinking lines wrap 2 columns narrower via the flagged wrapper (the "▍ "
         // gutter); bubble-bound user lines reserve the frame columns
@@ -2375,8 +2397,234 @@ fn wrap_chat_rows_mixed(
             r.wordmark = is_wordmark;
         }
         rows.extend(part);
+        line += 1;
     }
     rows
+}
+
+/// `[HH:MM] ` that chat_lines() prepends when timestamps are on, or nothing.
+fn timestamp_prefix(s: &str) -> Option<&str> {
+    let b = s.as_bytes();
+    if b.len() >= 8
+        && b[0] == b'['
+        && b[3] == b':'
+        && b[6] == b']'
+        && b[7] == b' '
+        && b[1].is_ascii_digit()
+        && b[2].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[5].is_ascii_digit()
+    {
+        Some(&s[..8])
+    } else {
+        None
+    }
+}
+
+fn without_timestamp(s: &str) -> &str {
+    timestamp_prefix(s).map_or(s, |p| &s[p.len()..])
+}
+
+/// A stored markdown row: `| cells |`, not a fenced line (those are indented).
+fn is_pipe_row(s: &str) -> bool {
+    without_timestamp(s).starts_with('|')
+}
+
+fn is_separator_cells(core: &str) -> bool {
+    core.contains('-') && core.chars().all(|c| matches!(c, '-' | ':' | '|' | ' '))
+}
+
+fn clean_cell(cell: &str) -> String {
+    cell.trim().replace("**", "").replace('`', "").trim().to_string()
+}
+
+/// How many leading lines form one markdown table (at least two real rows).
+fn markdown_table_run(texts: &[String]) -> Option<usize> {
+    let mut n = 0;
+    while n < texts.len() && is_pipe_row(&texts[n]) {
+        n += 1;
+    }
+    if n == 0 {
+        return None;
+    }
+    let rows = parse_pipe_rows(&texts[..n]);
+    (rows.len() >= 2).then_some(n)
+}
+
+/// (source index within the run, cells) for every non-separator row.
+fn parse_pipe_rows(texts: &[String]) -> Vec<(usize, Vec<String>)> {
+    let mut rows = Vec::new();
+    for (i, line) in texts.iter().enumerate() {
+        if !is_pipe_row(line) {
+            break;
+        }
+        let core = without_timestamp(line).trim().trim_matches('|');
+        if core.is_empty() || is_separator_cells(core) {
+            continue;
+        }
+        rows.push((i, core.split('|').map(clean_cell).collect()));
+    }
+    rows
+}
+
+/// Wrap `text` to `width` columns with ratatui's paragraph wrapper.
+fn wrap_cell(text: &str, width: u16) -> Vec<String> {
+    if text.is_empty() || width == 0 {
+        return vec![String::new()];
+    }
+    let height = (text.chars().count() as u16).saturating_add(1).max(1);
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    Widget::render(Paragraph::new(text).wrap(Wrap { trim: false }), area, &mut buf);
+    let mut lines = buffer_lines(&buf);
+    while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn buffer_lines(buf: &Buffer) -> Vec<String> {
+    let mut out = Vec::with_capacity(buf.area.height as usize);
+    for y in 0..buf.area.height {
+        let mut s = String::new();
+        let mut skip = 0u16;
+        for x in 0..buf.area.width {
+            let sym = buf[(x, y)].symbol();
+            let cw = display_width(sym) as u16;
+            if skip == 0 {
+                s.push_str(sym);
+            }
+            skip = skip.max(cw).saturating_sub(1);
+        }
+        out.push(s.trim_end().to_string());
+    }
+    out
+}
+
+/// Column widths that fit `total`, shrinking the widest columns first. The
+/// returned widths are what ratatui's horizontal layout actually assigns, which
+/// is what `Table` will paint.
+fn table_column_widths(naturals: &[usize], total: u16, spacing: u16) -> Vec<u16> {
+    let n = naturals.len();
+    if n == 0 || total == 0 {
+        return Vec::new();
+    }
+    let gaps = spacing.saturating_mul(n.saturating_sub(1) as u16);
+    let avail = total.saturating_sub(gaps).max(n as u16) as u32;
+    let mut widths: Vec<u16> = naturals.iter().map(|&w| (w as u16).max(1)).collect();
+    let mut sum: u32 = widths.iter().map(|&w| w as u32).sum();
+    while sum > avail {
+        let i = widths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| *w)
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        if widths[i] <= 1 {
+            break;
+        }
+        widths[i] -= 1;
+        sum -= 1;
+    }
+    let rects = Layout::horizontal(widths.iter().copied().map(Constraint::Length))
+        .spacing(spacing)
+        .split(Rect::new(0, 0, total, 1));
+    rects.iter().take(n).map(|r| r.width.max(1)).collect()
+}
+
+/// Lay a markdown table out with ratatui's `Table`. Each returned row is
+/// `(source index within the run, visible text)` and fits in `width` columns.
+/// The header is followed by a `─` rule; cells wrap inside their column.
+fn render_markdown_table(texts: &[String], width: usize) -> Vec<(usize, String)> {
+    let rows = parse_pipe_rows(texts);
+    if rows.len() < 2 || width == 0 {
+        return Vec::new();
+    }
+    let gutter = timestamp_prefix(&texts[0]).map(|p| (p.to_string(), display_width(p)));
+    let inner = width.saturating_sub(gutter.as_ref().map(|(_, g)| *g).unwrap_or(0)).max(1);
+    let cols = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+    if cols == 0 {
+        return Vec::new();
+    }
+    const SPACING: u16 = 2;
+    let naturals: Vec<usize> = (0..cols)
+        .map(|c| {
+            rows.iter()
+                .filter_map(|(_, cells)| cells.get(c))
+                .map(|cell| display_width(cell))
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        })
+        .collect();
+    let widths = table_column_widths(&naturals, inner as u16, SPACING);
+    if widths.len() != cols {
+        return Vec::new();
+    }
+    let wrapped: Vec<Vec<Vec<String>>> = rows
+        .iter()
+        .map(|(_, cells)| {
+            (0..cols)
+                .map(|c| wrap_cell(cells.get(c).map(String::as_str).unwrap_or(""), widths[c]))
+                .collect()
+        })
+        .collect();
+    let constraints: Vec<Constraint> = widths.iter().copied().map(Constraint::Length).collect();
+    let header_h = wrapped[0].iter().map(|c| c.len()).max().unwrap_or(1).max(1) as u16;
+    let header = Row::new(
+        wrapped[0]
+            .iter()
+            .map(|lines| lines.join("\n"))
+            .collect::<Vec<_>>(),
+    )
+    .height(header_h);
+    let mut body_h = 0u16;
+    let body: Vec<Row> = wrapped
+        .iter()
+        .skip(1)
+        .map(|cells| {
+            let h = cells.iter().map(|c| c.len()).max().unwrap_or(1).max(1) as u16;
+            body_h = body_h.saturating_add(h);
+            Row::new(cells.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>()).height(h)
+        })
+        .collect();
+    let total_h = header_h.saturating_add(body_h).max(1);
+    let area = Rect::new(0, 0, inner as u16, total_h);
+    let mut buf = Buffer::empty(area);
+    let table = Table::new(body, constraints)
+        .header(header)
+        .column_spacing(SPACING);
+    Widget::render(table, area, &mut buf);
+    let painted = buffer_lines(&buf);
+    let mut out = Vec::new();
+    let header_src = rows[0].0;
+    for line in painted.iter().take(header_h as usize) {
+        out.push((header_src, line.clone()));
+    }
+    let rule_w = widths.iter().map(|&w| w as usize).sum::<usize>()
+        + SPACING as usize * cols.saturating_sub(1);
+    out.push((header_src, "─".repeat(rule_w.min(inner))));
+    let mut y = header_h as usize;
+    for (cells, (src, _)) in wrapped.iter().skip(1).zip(rows.iter().skip(1)) {
+        let h = cells.iter().map(|c| c.len()).max().unwrap_or(1);
+        for line in painted.iter().skip(y).take(h) {
+            out.push((*src, line.clone()));
+        }
+        y += h;
+    }
+    if let Some((prefix, g)) = gutter {
+        for (i, (_, line)) in out.iter_mut().enumerate() {
+            if i == 0 {
+                line.insert_str(0, &prefix);
+            } else {
+                line.insert_str(0, &" ".repeat(g));
+            }
+        }
+    }
+    out
 }
 
 /// Word wrap with char-index tracking; long words (URLs, CJK runs) hard-split at width.
@@ -5347,8 +5595,9 @@ impl App {
     }
 
     /// Lightweight markdown commit: fences become indented gray blocks (markers stripped),
-    /// headings turn bold, ** and ` markers vanish, `|` tables are re-flowed into aligned
-    /// columns. No inline spans — one style per line.
+    /// headings turn bold, ** and ` markers vanish, `|` tables are kept as rows and drawn
+    /// later with ratatui's `Table` (each cell wraps inside its column). No inline spans —
+    /// one style per line.
     /// The language the conversation is written in, from the newest user prompt
     /// that has letters: CJK ideographs alone → Chinese, kana → Japanese, hangul →
     /// Korean, otherwise English. Chat lines the TUI itself wrote (tools, notices,
@@ -5787,30 +6036,13 @@ impl App {
         }
     }
 
-    /// Re-flow a markdown table into fixed-width terminal columns (CJK-aware padding).
+    /// Keep a markdown table as `| cell | cell |` rows. Column widths depend on the
+    /// terminal, so the actual grid is ratatui's `Table` at draw time
+    /// (`render_markdown_table`); storing the padded line here wrapped the whole row
+    /// at the screen edge and the columns fell apart.
     fn push_table(&mut self, run: &[&str]) {
-        let rows: Vec<Vec<String>> = run
-            .iter()
-            .filter(|l| {
-                let core = l.trim_matches('|');
-                // drop blanks and rows that are nothing but ---/:-- separators (pipes included)
-                !core.is_empty()
-                    && !(core.contains('-')
-                        && core.chars().all(|c| matches!(c, '-' | ':' | '|' | ' ')))
-            })
-            .map(|l| {
-                l.trim_matches('|')
-                    .split('|')
-                    .map(|c| {
-                        c.trim()
-                            .replace("**", "")
-                            .replace('`', "")
-                            .trim()
-                            .to_string()
-                    })
-                    .collect()
-            })
-            .collect();
+        let owned: Vec<String> = run.iter().map(|l| (*l).to_string()).collect();
+        let rows = parse_pipe_rows(&owned);
         if rows.len() < 2 {
             // not a real table — keep the raw pipes as plain lines
             for l in run {
@@ -5818,27 +6050,10 @@ impl App {
             }
             return;
         }
-        let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        let mut width = vec![0usize; cols];
-        for r in &rows {
-            for (c, cell) in r.iter().enumerate() {
-                width[c] = width[c].max(display_width(cell));
-            }
-        }
-        for (n, r) in rows.iter().enumerate() {
-            let mut out = String::from(" ");
-            for (c, cell) in r.iter().enumerate() {
-                out.push_str(cell);
-                out.push_str(&" ".repeat(width[c].saturating_sub(display_width(cell)) + 2));
-            }
+        for (n, (_, cells)) in rows.iter().enumerate() {
+            let line = format!("| {} |", cells.join(" | "));
             let style = if n == 0 { Tone::Selected } else { Tone::Text };
-            self.push(out.trim_end(), style);
-            if n == 0 {
-                self.push(
-                    format!(" {}", "─".repeat(width.iter().sum::<usize>() + 2 * cols)),
-                    Tone::Muted,
-                );
-            }
+            self.push(line, style);
         }
     }
 
@@ -26001,6 +26216,76 @@ mod tests {
         // not a file → no match, no panic
         assert_eq!(find_existing_file_path("no paths here at all", 3), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_table_wraps_each_column() {
+        let long = "答错只多花一份计划，它猜的是人会说什么，只看最后几条截断消息";
+        let texts = vec![
+            "| quiet call | 跑在谁身上 | 判断依据 |".to_string(),
+            "| --- | --- | --- |".to_string(),
+            format!("| /flow 要不要写计划 | cheap end | {long} |"),
+        ];
+        let rows = render_markdown_table(&texts, 40);
+        assert!(rows.len() > 3, "the long cell wraps onto more than one row");
+        for (_, text) in &rows {
+            assert!(
+                display_width(text) <= 40,
+                "row wider than the terminal: {text}"
+            );
+        }
+        let header = rows.iter().find(|(_, t)| t.contains("判断依据")).unwrap();
+        let why_col = display_width(&header.1[..header.1.find("判断依据").unwrap()]);
+        let who_col = display_width(&header.1[..header.1.find("跑在谁身上").unwrap()]);
+        let first = rows.iter().find(|(_, t)| t.contains("cheap end")).unwrap();
+        assert_eq!(
+            display_width(&first.1[..first.1.find("cheap end").unwrap()]),
+            who_col,
+            "the second column starts at the same place on every row"
+        );
+        assert_eq!(
+            display_width(&first.1[..first.1.find('答').unwrap()]),
+            why_col,
+            "the third column starts at the same place on the first body row"
+        );
+        let cont = rows
+            .iter()
+            .find(|(_, t)| t.contains("截断消息") && !t.contains("cheap"))
+            .expect("the third column continues on its own row");
+        let tail = cont.1.find(|c: char| c != ' ').unwrap();
+        assert_eq!(
+            display_width(&cont.1[..tail]),
+            why_col,
+            "the continuation stays in the third column: {}",
+            cont.1
+        );
+    }
+
+    #[test]
+    fn markdown_table_in_the_chat_keeps_its_columns() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let mut app = App::new();
+        app.stream = "\
+| quiet call | 跑在谁身上 | 判断依据 |
+| --- | --- | --- |
+| /flow 要不要写计划 | cheap end | 答错只多花一份计划，它猜的是人会说什么，只看最后几条截断消息 |
+"
+        .into();
+        app.commit_stream();
+        let mut term = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let cont = app
+            .chat_rows
+            .iter()
+            .find(|r| r.text.contains("截断消息") && !r.text.contains("cheap"))
+            .expect("drawn table wraps the third column");
+        assert!(
+            cont.text.starts_with(' '),
+            "a wrapped cell continues in its column, not at column 0: {}",
+            cont.text
+        );
+        assert!(display_width(&cont.text) <= 40);
     }
 
     #[test]
