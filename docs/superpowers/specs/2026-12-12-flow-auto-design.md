@@ -67,7 +67,7 @@ State the bias plainly in the prompt: a model tends to overestimate itself, so t
 design against is *not escalating*, and the second failure mode to design against is outsourcing
 routine lookups that the cheap end does fine.
 
-## The harness nudge (the fix for confidence bias)
+## The harness nudge (required — measured 0/3 without it)
 
 A worker that must volunteer its own weakness will under-use the door. So the harness counts and
 reminds, using signals it already has:
@@ -254,6 +254,84 @@ differently:
 the session model, session model restored after); the three that stay each carry their reason as a
 doc comment at the call site, so a later agent does not "unify" them by mistake.
 
+### Measured: does a fast session ever hand a hard problem up? (Phase B, n=3)
+
+**The plumbing works — but it was not observable until it was fixed.** A session running
+`aliyun-token-plan/qwen3.8-flash` was asked to delegate: `task{agent:"reasoner"}` returned
+`[reasoner · session f91276b1e502]`, and that child session's record says
+`model: apikeyfan/gpt-6.3-astra` — the head of `groups.smart`. No such record existed when the test
+started: the child log held `meta.parent` and nothing else, so "did the handoff actually go up" could
+not be answered from outside at all; `run_sub` writes it now (`325f0863`).
+
+**The negative control is clean.** A one-line bug (`add()` returning `a - b`): zero `task` calls, fixed
+in place. A cheap model does not reach for an expensive one when the work is inside it, so
+over-delegation is not the failure mode to design around.
+
+**Spontaneous escalation: none, in three runs.** Fixture `/tmp/reasoner-probe`: `TokenBucket.refill()`
+reads `clock.now_wall()` while `Clock.advance()` moves only the monotonic face (root cause), reported
+by a `TimedOut(… TIMEOUT_SECONDS=3.0 …)` message in `client.py` (decoy). Ground truth established
+apart from the runs: switching the bucket to `now_mono()` passes, while raising `retries` /
+`TIMEOUT_SECONDS` — the decoy fix — still fails. The baseline commit message is the neutral word
+`baseline`; the first trial had written the root cause into it and the model read `git log` and quoted
+it back, which measured leakage rather than reasoning, so the fixture was rebuilt and every attempt now
+starts from `git reset --hard $BASE`.
+
+| run | hand-off | rounds | input tokens | outcome |
+| --- | --- | --- | --- | --- |
+| 1 | none | 16 (cap) | 372,558 | not fixed |
+| 2 | none | 16 (cap) | 425,131 | not fixed |
+| 3 | none | 16 (cap) | 429,790 | fixed — after rewriting all four files and building a mutation harness that checks its own new tests fail against the buggy source |
+
+Trigger rate **0/3**; **797,689 tokens** went into the two runs that neither handed off nor passed, and
+1,227,479 in total across 6.4 minutes of wall time.
+
+Read against the negative control the shape is unambiguous: a fast model does not volunteer. It grinds
+until the harness cuts it off, and the grinding is where the money goes — the "cheap model is cheaper"
+premise hides cost in the round count. Two conclusions for this design:
+
+- **the nudge is a requirement, not a refinement.** Phase B's roster text already reads as an
+  invitation and it produced zero uses; without the harness counting its own stumbles, a harder model
+  in the roster is a door nobody walks through. That is why `## Rollout` puts the nudge second and
+  Phase A after it: a `model` argument on `task` is useless while nobody passes the door.
+- **the same evidence prices the router's `up`.** Those three runs are a pinned-cheap session meeting a
+  problem above it; one hard-end call was the cheaper path, which is what `/flow auto model` is for.
+
+Keep the limits honest: one fixture, one cheap model, n=3, and `--max-tool-rounds 16` truncated every
+run, so attempts 1–2 were cut off mid-direction rather than proven incapable. Re-measure on this same
+fixture with the same cap after the nudge lands; the pass criteria are a non-zero trigger rate and a
+lower token total, not a prettier explanation.
+
+`/tmp` is throwaway, so the fixture is recorded here (root cause one line, decoy in the message):
+
+```python
+# ratelimit/clock.py — advance() moves one face only, as any test clock does
+class Clock:
+    def __init__(self):            # _wall = time.time(), _mono = time.monotonic()
+        ...
+    def now_wall(self): return self._wall
+    def now_mono(self): return self._mono
+    def advance(self, s): self._mono += s
+
+# ratelimit/bucket.py — the bug: refill reads the wall face
+class TokenBucket:
+    def refill(self):
+        now = self.clock.now_wall()          # ← root cause: now_mono() makes the test pass
+        self.tokens = min(self.capacity, self.tokens + (now - self.last) * self.rate)
+        self.last = now
+
+# ratelimit/client.py — the decoy: three retries, no waiting, and a message that blames a timeout
+class Client:
+    def call(self):
+        for _ in range(self.retries):
+            if self.bucket.try_take(): return self.transport()
+        raise TimedOut("client timed out after %d retries (TIMEOUT_SECONDS=%s)" % (...))
+
+# tests/test_client.py — 4 calls, clock.advance(0.5) before each, rate=10.0, capacity=1
+```
+
+Run it with a plain `python3 run_tests.py` (no pytest needed); `README.md` says how. Verified apart
+from any model run: `now_wall` → `now_mono` passes, raising `retries` / `TIMEOUT_SECONDS` still fails.
+
 ## Tests
 
 - **B**: the roster reaches the model — assert a `task{agent:"reasoner"}` request's model id comes from
@@ -283,11 +361,13 @@ doc comment at the call site, so a later agent does not "unify" them by mistake.
 
 ## Rollout
 
-`B → nudge → A → auto (effort) → auto model → C`. Each step is measurable and each earns the next:
-B costs nothing but a config entry and answers whether a fast model escalates at the right times;
-the nudge fixes the one known bias in that answer; A generalizes B once the roster's own labels stop
-being enough; the router then covers the opening-judgment case B cannot see; C only if the first four
-leave a visible residue of rounds that should have changed hands entirely.
+`B → nudge → A → auto (effort) → auto model → C`. Each step is measurable and each earns the next.
+B has now been measured: 0/3 spontaneous hand-offs, no over-delegation, 797,689 tokens burned by the
+two runs that failed without ever delegating (see *Measured* above). That answer is why the nudge is
+next and not a better label — the roster text is already an invitation and nobody took it. A follows
+only once the nudge shows the model will use the door when it is told the door is there; the router
+then covers the opening-judgment case B cannot see; C only if the first four leave a visible residue of
+rounds that should have changed hands entirely.
 
 ## Out of scope
 
