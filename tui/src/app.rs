@@ -1824,6 +1824,14 @@ fn find_existing_file_path(text: &str, click_idx: usize) -> Option<String> {
 /// One rendered terminal row of the chat: which source line, which char range, what text.
 /// Owning the wrap (instead of ratatui's Paragraph) is what makes character-exact
 /// mouse selection possible.
+/// Which list owns the input box's rule when a manager is open.
+#[derive(Clone, Copy, PartialEq)]
+enum Manager {
+    Todo,
+    Queue,
+    Problems,
+}
+
 /// A clickable action in the /queue manager (inside the input box).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum QueueAction {
@@ -2755,11 +2763,13 @@ pub struct App {
     /// what language servers last reported per file tango edited, by file name (/problems)
     problems: Vec<FileProblems>,
     /// /problems dialog open
-    problems_dialog: bool,
+    problems_manage: bool,
     /// the /problems dialog's selected row over the whole list (keyboard, wheel)
     problems_sel: usize,
     /// clickable rows of the /problems dialog (rect → row), rebuilt every draw
     problems_rows: Vec<(Rect, usize)>,
+    /// the same rows' [填入] button: put that diagnostic's fix request in the input box
+    problems_fill_buttons: Vec<(Rect, usize)>,
     /// the status bar's problems badge, rebuilt every draw (a click opens /problems)
     problems_area: Rect,
     /// the history emoji at the left end of the status bar, rebuilt every draw (a click
@@ -2850,6 +2860,11 @@ pub struct App {
     exit_armed: Option<std::time::Instant>,
     /// the prompt menu (click a user bubble): anchored line index
     prompt_menu: Option<usize>,
+    /// the click that opened it (column, row in the chat): the menu is anchored there, the
+    /// way a context menu is, rather than floating in the middle of the screen
+    prompt_menu_at: (u16, u16),
+    /// the menu's own rect last frame, so a click outside it closes it
+    prompt_menu_area: Rect,
     /// clickable rows of the prompt menu, rebuilt every draw
     prompt_menu_buttons: Vec<(Rect, u8)>,
     /// the lit row of the prompt menu: hover and ↑↓ move it, Enter/number/click act on it
@@ -3026,9 +3041,10 @@ impl App {
             manage_area: Rect::default(),
             todo_buttons: Vec::new(),
             problems: Vec::new(),
-            problems_dialog: false,
+            problems_manage: false,
             problems_sel: 0,
             problems_rows: Vec::new(),
+            problems_fill_buttons: Vec::new(),
             problems_area: Rect::default(),
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
@@ -3067,6 +3083,8 @@ impl App {
             editlast_armed: false,
             exit_armed: None,
             prompt_menu: None,
+            prompt_menu_at: (0, 0),
+            prompt_menu_area: Rect::default(),
             prompt_menu_buttons: Vec::new(),
             prompt_menu_sel: 0,
             edit_target_head: None,
@@ -3228,7 +3246,7 @@ impl App {
         // problems belong to the session that edited the files
         self.problems.clear();
         self.problems_sel = 0;
-        self.problems_dialog = false;
+        self.problems_manage = false;
         self.problems_rows.clear();
         self.respawn = Some(target);
     }
@@ -3407,6 +3425,7 @@ impl App {
             {
                 self.prompt_menu = source;
                 self.prompt_menu_sel = 0;
+                self.prompt_menu_at = (column, row);
                 return;
             }
             // only a line that actually carries collapsed output opens the transcript
@@ -4103,13 +4122,15 @@ impl App {
     }
 
     fn close_problems(&mut self) {
-        self.problems_dialog = false;
+        self.problems_manage = false;
         self.problems_rows.clear();
+        self.problems_fill_buttons.clear();
     }
 
-    /// /problems dialog keys: ↑↓/j k and 1-9 pick a row, enter puts a fix request for it in
-    /// the input (nothing is sent), y copies the list, x clears it, esc/q closes.
-    fn problems_key(&mut self, k: crossterm::event::KeyEvent) {
+    /// /problems manager keys: ↑↓/j k and 1-9 pick a row, enter puts a fix request for it
+    /// in the input (nothing is sent), y copies the list, x clears it, esc/q closes. `/`
+    /// steps the manager aside so a typed command still reaches the input box.
+    fn problems_key(&mut self, k: crossterm::event::KeyEvent) -> bool {
         let n = self.problem_count();
         let sel = self.problems_sel.min(n.saturating_sub(1));
         match k.code {
@@ -4146,6 +4167,10 @@ impl App {
                     Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
                 }
             }
+            KeyCode::Char('/') => {
+                self.close_problems();
+                return false;
+            }
             KeyCode::Char('x') => {
                 self.problems.clear();
                 self.problems_sel = 0;
@@ -4153,6 +4178,7 @@ impl App {
             }
             _ => {}
         }
+        true
     }
 
     /// Answer a heuristic question: preload its text into the input box for editing.
@@ -4695,13 +4721,42 @@ impl App {
         (self.local_queue.len().min(10) as u16 + 1).min(term_h / 3).max(3)
     }
 
-    /// Only one manager fits the box's rule: `/todo` and `/queue` are mutually exclusive,
-    /// whichever is open owns the title, the keys and the rows.
+    /// Rows the /problems manager takes inside the input box: one per diagnostic (twelve
+    /// visible at most) plus its bulk row, never more than a third of the screen.
+    fn problems_manage_height(&self, term_h: u16) -> u16 {
+        if !self.problems_manage {
+            return 0;
+        }
+        (self.problem_count().min(12) as u16 + 1).min(term_h / 3).max(3)
+    }
+
+    /// Only one manager fits the box's rule: `/todo`, `/queue` and `/problems` are mutually
+    /// exclusive, whichever is open owns the title, the keys and the rows.
     fn manage_height(&self, term_h: u16) -> u16 {
         if self.todo_manage {
             self.todo_manage_height(term_h)
-        } else {
+        } else if self.queue_manage {
             self.queue_manage_height(term_h)
+        } else {
+            self.problems_manage_height(term_h)
+        }
+    }
+
+    /// Opening a manager sets the other two aside (their buttons and rows are rebuilt on the
+    /// next draw, so nothing is left pointing at a rect that is no longer drawn).
+    fn close_other_managers(&mut self, keep: Manager) {
+        if keep != Manager::Todo {
+            self.todo_manage = false;
+            self.todo_buttons.clear();
+        }
+        if keep != Manager::Queue {
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+        }
+        if keep != Manager::Problems {
+            self.problems_manage = false;
+            self.problems_rows.clear();
+            self.problems_fill_buttons.clear();
         }
     }
 
@@ -4709,12 +4764,21 @@ impl App {
     fn manage_title(&self) -> String {
         if self.queue_manage {
             tr!("已排队 ({})" | "Queued ({})", self.local_queue.len())
+        } else if self.problems_manage {
+            tr!("诊断 ({})" | "Problems ({})", self.problem_count())
         } else {
             tr!("待办管理 ({})" | "To-dos ({})", self.todos.len())
         }
     }
 
     fn manage_keys(&self) -> String {
+        if self.problems_manage {
+            return t(
+                "↑↓ 选 · enter 填入 · y 复制 · x 清空 · esc 退出",
+                "↑↓ pick · enter fill · y copy · x clear · esc close",
+            )
+            .to_string();
+        }
         if self.queue_manage {
             t(
                 "↑↓ 选 · enter 并入 · e 改 · d 删 · a 全并 · c 清空 · esc 退出",
@@ -6891,10 +6955,13 @@ impl App {
             "/history" => self.open_history(),
             "/problems" => {
                 // the list of what language servers report for the files tango edited
-                self.problems_dialog = !self.problems_dialog;
+                self.problems_manage = !self.problems_manage;
                 self.problems_sel = 0;
-                if !self.problems_dialog {
+                if self.problems_manage {
+                    self.close_other_managers(Manager::Problems);
+                } else {
                     self.problems_rows.clear();
+                    self.problems_fill_buttons.clear();
                 }
             }
             "/todo" => {
@@ -6942,9 +7009,7 @@ impl App {
                 } else {
                     self.todo_manage = !self.todo_manage;
                     if self.todo_manage {
-                        // one manager owns the box's rule: opening this one sets the other aside
-                        self.queue_manage = false;
-                        self.queue_buttons.clear();
+                        self.close_other_managers(Manager::Todo);
                     }
                     // opening lands where you left it (the newest note, usually), not at the top
                     self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
@@ -7012,9 +7077,7 @@ impl App {
                     self.queue_manage = !self.queue_manage;
                     self.queue_sel = 0;
                     if self.queue_manage {
-                        // one manager owns the box's rule: opening this one sets the other aside
-                        self.todo_manage = false;
-                        self.todo_buttons.clear();
+                        self.close_other_managers(Manager::Queue);
                     } else {
                         self.queue_buttons.clear();
                     }
@@ -8635,8 +8698,7 @@ impl App {
                 {
                     self.queue_manage = true;
                     self.queue_sel = 0;
-                    self.todo_manage = false;
-                    self.todo_buttons.clear();
+                    self.close_other_managers(Manager::Queue);
                     return false;
                 }
                 // the prompt menu: hover lights the row under the mouse (pointer follows)
@@ -8671,8 +8733,10 @@ impl App {
                         }
                         return false;
                     }
-                    self.prompt_menu = None;
-                    self.prompt_menu_buttons.clear();
+                    if !self.prompt_menu_area.contains(pos) {
+                        self.prompt_menu = None;
+                        self.prompt_menu_buttons.clear();
+                    }
                     return false;
                 }
                 // the /todo dialog's clickable buttons
@@ -8880,7 +8944,7 @@ impl App {
                         }
                         _ => {}
                     }
-                } else if self.problems_dialog {
+                } else if self.problems_manage {
                     // the wheel scrolls the /problems list, never the chat behind it
                     let n = self.problem_count();
                     match m.kind {
@@ -8903,16 +8967,30 @@ impl App {
                             self.problems_sel = (self.problems_sel + 3).min(n.saturating_sub(1))
                         }
                         MouseEventKind::Down(MouseButton::Left) => {
-                            // a click picks a row; one outside the dialog closes it
+                            // [填入] writes that diagnostic's fix request into the draft; a
+                            // click on the row's text only picks it; outside closes the manager
                             let pos = Position::new(m.column, m.row);
-                            let hit = self
+                            if let Some((_, i)) = self
+                                .problems_fill_buttons
+                                .iter()
+                                .find(|(r, _)| r.contains(pos))
+                                .cloned()
+                            {
+                                self.problems_sel = i;
+                                self.problems_key(crossterm::event::KeyEvent::new(
+                                    KeyCode::Enter,
+                                    KeyModifiers::NONE,
+                                ));
+                                return false;
+                            }
+                            if let Some(i) = self
                                 .problems_rows
                                 .iter()
                                 .find(|(r, _)| r.contains(pos))
-                                .map(|(_, i)| *i);
-                            if let Some(i) = hit {
+                                .map(|(_, i)| *i)
+                            {
                                 self.problems_sel = i;
-                            } else if self.modal_rect.map(|r| !r.contains(pos)).unwrap_or(true) {
+                            } else if !self.manage_area.contains(pos) {
                                 self.close_problems();
                             }
                         }
@@ -8933,10 +9011,12 @@ impl App {
                         }
                         MouseEventKind::ScrollUp => {
                             self.sel_send = None; // the text under it scrolled away
+                            self.prompt_menu = None; // and so did the bubble its menu named
                             self.scroll_back += 3
                         }
                         MouseEventKind::ScrollDown => {
                             self.sel_send = None;
+                            self.prompt_menu = None;
                             self.scroll_chat_down(3)
                         }
                         // one ordered click handler: input-box image chip → jump badge →
@@ -9796,9 +9876,8 @@ impl App {
             // modal like /queue: its keys never reach the input box (`/` is the exception)
             return;
         }
-        if self.problems_dialog && !ctrl {
-            // modal like /todo: its keys never reach the input box
-            self.problems_key(k);
+        if self.problems_manage && !ctrl && self.problems_key(k) {
+            // the manager holds the keys while it is up (`/` is the exception)
             return;
         }
         // the choices panel navigates only when the input is empty — typing wins
@@ -15100,62 +15179,76 @@ impl App {
             self.queue_buttons.clear();
         }
 
-        // the /problems dialog: what language servers report for the files tango edited
-        if self.problems_dialog {
-            let rows = self.problem_rows();
-            let h = (rows.len().min(16) as u16 + 3 + HINT_ROWS).min(area.height);
-            let w = dialog_width(area.width);
-            let pop = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
+        // the /problems manager: inside the input box, one row per diagnostic the language
+        // servers reported for files tango edited; [填入] writes that file's fix request into
+        // the draft (nothing is sent), the rule's keys copy or clear the list
+        if self.problems_manage && manage_h > 0 {
+            let inner = Rect {
+                x: INPUT_X,
+                y: manage_a.y + 1,
+                width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                height: manage_h,
             };
-            self.modal_rect = Some(pop);
-            let title = tr!("诊断 · Problems ({})" | "Diagnostics · Problems ({})", rows.len());
-            let inner = dialog_frame(
-                &mut self.hint_buttons,
-                f,
-                pop,
-                &title,
-                t("↑↓/滚轮 滚动 · enter 填入输入框 · y 复制 · x 清空 · esc 关闭", "↑↓/wheel scroll · enter put into the input box · y copy · x clear · esc close"),
-                self.theme,
-            );
+            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            let rows = self.problem_rows();
             self.problems_rows.clear();
+            self.problems_fill_buttons.clear();
             if rows.is_empty() {
-                let text = t("没有诊断 · tango 编辑文件后，语言服务器报告的问题列在这里", "No diagnostics · the problems language servers report for files tango edited are listed here");
                 f.render_widget(
-                    Paragraph::new(text).style(self.theme.style(Tone::Muted)),
+                    Paragraph::new(t(
+                        "没有诊断 · tango 编辑文件后，语言服务器报告的问题列在这里",
+                        "No diagnostics · the problems language servers report for files tango edited are listed here",
+                    ))
+                    .style(self.theme.style(Tone::Muted)),
                     inner,
                 );
             } else {
-                // the selection is kept in view: the window follows it (no stored offset)
-                let keep = (inner.height as usize).max(1);
+                // the window follows the selection (no stored offset), as it did in the dialog
+                let keep = (inner.height.saturating_sub(1) as usize).max(1);
                 let sel = self.problems_sel.min(rows.len() - 1);
                 let start = sel.saturating_sub(keep - 1);
+                let fill = t("[填入]", "[Fill]");
+                let fill_w = display_width(&fill) as u16 + 1;
                 for (i, (text, severity)) in rows.iter().enumerate().skip(start).take(keep) {
                     let selected = i == sel;
-                    let tone = if selected {
-                        Tone::Badge
-                    } else {
-                        severity.tone()
-                    };
+                    let tone = if selected { Tone::Badge } else { severity.tone() };
                     let head = if selected { "❯ " } else { "  " };
-                    let text = format!(
-                        "{head}{}",
-                        clip_to_width(text, inner.width.saturating_sub(2) as usize)
-                    );
+                    let y = inner.y + (i - start) as u16;
                     let r = Rect {
                         x: inner.x,
-                        y: inner.y + (i - start) as u16,
-                        width: inner.width,
+                        y,
+                        width: inner.width.saturating_sub(fill_w + 1),
                         height: 1,
                     };
-                    f.render_widget(Paragraph::new(text).style(self.theme.style(tone)), r);
+                    f.render_widget(
+                        Paragraph::new(format!(
+                            "{head}{}",
+                            clip_to_width(text, r.width.saturating_sub(2) as usize)
+                        ))
+                        .style(self.theme.style(tone)),
+                        r,
+                    );
                     self.problems_rows.push((r, i));
+                    let b = Rect {
+                        x: inner.x + inner.width.saturating_sub(fill_w),
+                        y,
+                        width: fill_w,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(fill.clone()).style(self.theme.style(Tone::Badge)),
+                        b,
+                    );
+                    self.problems_fill_buttons.push((b, i));
                 }
+                // the bulk actions live on the rule's keys (`y 复制 · x 清空`), which are
+                // themselves clickable — no second row of buttons in a box this short
             }
+        } else {
+            self.problems_rows.clear();
+            self.problems_fill_buttons.clear();
         }
+
         // the /todo manager: inside the input box (its rule, its spines), every entry with
         // its two buttons, and the kept ideas below a section rule
         if self.todo_manage && manage_h > 0 {
@@ -15288,17 +15381,32 @@ impl App {
             self.todo_buttons.clear();
         }
 
-        // the prompt menu: a small centered dialog anchored to a user bubble
+        // 「这条消息」: the one surface that still floats. It is a context menu — it names a
+        // place in the chat, not the prompt — so it hangs under the bubble that was clicked
+        // and covers nothing else: no scrim, no dimming, the conversation stays readable
         if self.prompt_menu.is_some() {
-            let w = dialog_width(area.width);
+            let w = dialog_width(area.width).min(46).min(area.width.saturating_sub(2));
             let h = 6 + HINT_ROWS;
+            let (cx, cy) = self.prompt_menu_at;
+            // one column left of the click, and below it; flipped up when the box would run
+            // past the input, clamped so it never leaves the screen
+            let x = cx
+                .saturating_sub(1)
+                .min(area.width.saturating_sub(w + 1))
+                .min(area.width.saturating_sub(1));
+            let below = cy + 1;
+            let y = if below + h <= self.input_area.y.saturating_sub(1) {
+                below
+            } else {
+                cy.saturating_sub(h).max(1)
+            };
             let pop = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
+                x,
+                y,
                 width: w,
                 height: h,
             };
-            self.modal_rect = Some(pop);
+            self.prompt_menu_area = pop;
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, t("这条消息", "This message"), t("↑↓/悬停 选择 · enter/数字/点击 执行 · esc 关闭", "↑↓/hover select · enter/number/click run · esc close"), self.theme);
             self.prompt_menu_buttons.clear();
             let mut y = inner.y;
@@ -15638,7 +15746,8 @@ impl App {
             self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0 && manage_h == 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
-        let manage_open = manage_h > 0 && (self.todo_manage || self.queue_manage);
+        let manage_open =
+            manage_h > 0 && (self.todo_manage || self.queue_manage || self.problems_manage);
         let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
@@ -21287,6 +21396,25 @@ mod tests {
     }
 
     #[test]
+    fn only_one_manager_owns_the_input_box_at_a_time() {
+        // /todo, /queue and /problems each want the box's rule: opening one sets the others
+        // aside, so the title and the keys never describe two lists at once
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.local_queue = vec![QueuedPrompt::text_only("排队一")];
+        app.run_slash("/todo 记一条", &mut serve);
+        app.frame(diag_frame("src/a.ts", 12, "error", "bad type"), &mut serve);
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage);
+        app.run_slash("/queue", &mut serve);
+        assert!(app.queue_manage && !app.todo_manage, "the queue took the rule");
+        app.run_slash("/problems", &mut serve);
+        assert!(app.problems_manage && !app.queue_manage, "diagnostics took it back");
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage && !app.problems_manage, "and the to-dos again");
+    }
+
+    #[test]
     fn the_queue_manager_is_fully_keyboard_driven() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -24620,7 +24748,7 @@ mod tests {
         assert!(status.contains(" ✗1 ⚠1 /problems "), "{status}");
 
         app.run_slash("/problems", &mut serve);
-        assert!(app.problems_dialog);
+        assert!(app.problems_manage);
         let rows: Vec<String> = app.problem_rows().into_iter().map(|(t, _)| t).collect();
         assert_eq!(rows.len(), 2, "files by name");
         assert!(
@@ -24649,7 +24777,7 @@ mod tests {
     }
 
     #[test]
-    fn problems_dialog_enter_fills_a_fix_request_and_esc_only_closes() {
+    fn problems_manage_enter_fills_a_fix_request_and_esc_only_closes() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.frame(diag_frame("src/a.ts", 12, "error", "bad type"), &mut serve);
@@ -24658,13 +24786,13 @@ mod tests {
         let key = |app: &mut App, serve: &mut Serve, c: KeyCode| app.key(c.into(), serve);
         key(&mut app, &mut serve, KeyCode::Down);
         key(&mut app, &mut serve, KeyCode::Enter);
-        assert!(!app.problems_dialog);
+        assert!(!app.problems_manage);
         let draft: String = app.input.iter().collect();
         assert_eq!(draft, "请修复 @src/b.ts#3：second");
         // Esc closes without touching the draft; a closed list ignores its keys
         app.run_slash("/problems", &mut serve);
         key(&mut app, &mut serve, KeyCode::Esc);
-        assert!(!app.problems_dialog);
+        assert!(!app.problems_manage);
         key(&mut app, &mut serve, KeyCode::Char('x'));
         assert_eq!(
             app.problem_count(),
@@ -24713,24 +24841,34 @@ mod tests {
             area.x + 1,
             area.y,
         );
-        assert!(app.problems_dialog);
-        // the dialog is a modal: the screen behind it is dimmed, and its rows are clickable
+        assert!(app.problems_manage);
+        // the manager is the top of the input box: no scrim, its own rule, its rows between
+        // the box's spines, each with a [填入] button
         term.draw(|f| app.draw(f)).unwrap();
-        assert!(app.modal_rect.is_some());
+        assert!(app.modal_rect.is_none(), "nothing is dimmed any more");
+        let top = app.manage_area;
+        assert!(top.height >= 3, "the manager holds its rows: {top:?}");
+        assert_eq!(top.y + top.height, app.input_area.y, "it is the top of the input box");
+        let rule: String = (0..100u16)
+            .map(|x| term.backend().buffer()[(x, top.y)].symbol().to_string())
+            .collect::<String>()
+            .replace(' ', "");
+        assert!(rule.contains("诊断(1)"), "the title counts them: {rule}");
+        assert!(rule.contains("enter填入"), "the keys ride the rule: {rule}");
+        assert_eq!(app.problems_fill_buttons.len(), 1, "one [填入] per diagnostic");
         let screen = term.backend().to_string();
-        assert!(
-            screen.contains("Problems (1)"),
-            "the title counts the problems"
-        );
         assert!(
             screen.contains("src/a.ts:12:3"),
             "the row names file, line and column"
         );
         assert!(screen.contains("bad type"), "and the server's message");
-        assert!(
-            screen.contains("enter 填入输入框"),
-            "the hint row names the keys"
-        );
+        // the rule's key hint is itself clickable (the same contract as the other managers)
+        let hint_hits = app
+            .hint_buttons
+            .iter()
+            .filter(|(r, _)| r.y == top.y)
+            .count();
+        assert!(hint_hits >= 3, "the keys on the rule can be clicked: {hint_hits}");
         assert_eq!(app.problems_rows.len(), 1);
         let (row_rect, row) = app.problems_rows[0];
         assert_eq!(row, 0);
@@ -24827,12 +24965,16 @@ mod tests {
                 brief: String::new(),
             rules: Vec::new(),
             });
-            // the permission request, the pickers, the /todo and /queue managers all moved
-            // inside the input box; /problems is what still covers the screen and dims it
-            app.problems_dialog = true;
+            // every prompt — permission, pickers, the /todo, /queue and /problems managers,
+            // even the /problems context menu — now works inside the box or floats without a
+            // scrim; only the transcript reader still covers the screen and dims it
+            app.push_user("第一问");
+            app.push("回答", Tone::Text);
+            app.open_transcript();
+            assert!(app.viewer.is_some(), "the transcript opened");
             let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
-            let keep = app.modal_rect.expect("the /problems dialog is modal");
+            let keep = app.modal_rect.expect("the reader is modal");
             let p = DialogPalette::for_theme(theme);
             let b = term.backend().buffer();
             let mut undimmed = 0;
@@ -25156,9 +25298,25 @@ mod tests {
         app.key(KeyCode::Char('1').into(), &mut serve);
         assert!(app.prompt_menu.is_none());
         assert!(app.toast.as_ref().is_some_and(|(txt, _)| txt.contains("已复制")));
-        // a click outside closes it
+        // anchored under the bubble that was clicked, and it dims nothing
         app.prompt_menu = Some(0);
+        app.prompt_menu_at = (60, 8);
         t.draw(|f| app.draw(f)).unwrap();
+        assert!(app.modal_rect.is_none(), "a context menu dims nothing");
+        let pop = app.prompt_menu_area;
+        assert!(pop.x <= 60, "beside the column clicked: {pop:?}");
+        assert!(
+            (pop.y as i32 - 8).abs() <= (pop.height + 1) as i32,
+            "at the bubble's row, not the middle of the screen: {pop:?}"
+        );
+        assert!(
+            pop.x + pop.width <= 100 && pop.y + pop.height <= 20,
+            "and fully on screen: {pop:?}"
+        );
+        // a click on the menu itself keeps it
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), pop.x + 1, pop.y);
+        assert!(app.prompt_menu.is_some(), "the menu is not outside itself");
+        // a click anywhere else closes it
         mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 1, 1);
         assert!(app.prompt_menu.is_none(), "click outside closes");
     }
@@ -27826,7 +27984,7 @@ mod tests {
                 assert!(a.popup.is_some());
             }),
             ("queue", |a| a.queue_manage = true),
-            ("problems", |a| a.problems_dialog = true),
+            ("problems", |a| a.problems_manage = true),
             ("history popup", |a| {
                 a.push_user("第一问");
                 a.open_history();
@@ -27849,7 +28007,7 @@ mod tests {
                     && app.picker.is_none()
                     && app.popup.is_none()
                     && !app.queue_manage
-                    && !app.problems_dialog
+                    && !app.problems_manage
                     && app.prompt_menu.is_none()
                     && (app.choices.is_none() || app.choices_collapsed),
                 "{name}: the dialog is still open"
