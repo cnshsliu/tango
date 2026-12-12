@@ -11,6 +11,30 @@ part to a stronger model. The pre-round router (`/flow auto`) is demoted to the 
 is knowable from the prompt alone. Self-assessment before the fact is unreliable; self-assessment
 after repeated tool failures is not.
 
+## 术语 / Terms
+
+The canonical bilingual table is `docs/reference.md` → *Workflow modes* → 中英对照. These are the only
+words this design uses:
+
+| 中文 | English | used here for |
+| --- | --- | --- |
+| 上交 | escalate / hand off | phases B / A / C — the worker moving hard work up |
+| 上交提醒 | nudge | the harness counting its own stumbles and naming the door |
+| 按难度自动 | round routing | the `/flow auto` and `/flow auto model` levels |
+| 档位 | effort level | what 按难度自动 moves — the word already belongs to `/effort` |
+
+Two names are deliberately **not** used:
+
+- **自动档位** for a routing level. `档位` is the model's effort level throughout the UI today
+  (`/effort [档位|off]`, `这个模型没有可选档位`, `档位随当前模型而定`); borrowing it would make
+  "按难度自动调档位" unreadable. The split is: 档位 is the lever, 按难度自动 is what moves it.
+- **自动** unqualified. The permission mode's `auto` is **完全放行** (`/mode auto`, `/auto`) — a
+  different axis (authority, not model choice). Any screen showing both says 完全放行 and 按难度自动,
+  never 自动 twice.
+
+Sub-agent names stay exactly as written in `config.json` (`reasoner`, `reviewer`) and are never
+translated, so the roster, the tool text and the config file match character for character.
+
 ## Two ends and a default
 
 Routing moves between config anchors, never between chain positions, so a pinned model never blocks
@@ -78,9 +102,10 @@ reminds, using signals it already has:
 - turns spent in the round against a threshold well below `max_turns` (64, `agent.rs:414`).
 
 At a turn boundary (`agent.rs:1236`) append one wait note naming the option:
-`已连续失败 3 次 — 可用 task{agent:"reasoner"} 或 /flow auto model 上交难点`. Deterministic, free,
-no extra call, and it turns a self-assessment problem into a reminder. Do **not** auto-escalate from
-the nudge: the model still decides, so an idle round changes nothing from today's behaviour.
+`[flow] 上交提醒 · 同一操作已连续失败 3 次:可用 task{agent:"reasoner"} 把难点上交,或 /flow auto model
+按难度换模型。` — the wording is the canonical line under `## 术语 / Terms`, not a draft. Deterministic,
+free, no extra call, and it turns a self-assessment problem into a reminder. Do **not** auto-escalate
+from the nudge: the model still decides, so an idle round changes nothing from today's behaviour.
 
 ## Phase A — `task` names the model (small code)
 
@@ -218,7 +243,9 @@ pub enum Flow { Off, Plan, Auto, AutoModel }   // wire: "off" | "on" | "auto" | 
 ## UI
 
 - Same badge strip as `✎discuss {model} → {back}` (`app.rs:16485`) and the `flow` segment
-  (`app.rs:23754`): `⚙auto effort` / `⚙auto model`, and while off-baseline `high → max (本轮)`.
+  (`app.rs:23754`). Today `/flow on` shows `◆flow`; the routing levels show `◆按难度` (effort only) and
+  `◆按难度+模型`, so the badge never says 自动 on its own (that word belongs to 完全放行). While a round
+  runs off its baseline the badge carries the move: `档位 high → max (本轮)`, `模型 fast → smart (本轮)`.
 - Announce a gear change or a handover the moment it happens, in the `model_switch` line style, and
   name the gear in the recap. Silence is the failure mode to avoid: quality drift with no explanation
   is blamed on the product.

@@ -239,6 +239,23 @@ higher tier. The built-in tknet presets have no tiers (tknet bills its list pric
 
 ## Workflow modes
 
+### 中英对照 (the words the screens use)
+
+The Chinese below is literal UI text: copy it when implementing, do not invent a phrasing on the spot.
+
+| 中文 | English | where it lives | why this word |
+| --- | --- | --- | --- |
+| 上交 | escalate / hand off | moving the round's own work up: `task{agent:"reasoner"}`, `/flow auto model` | new — no existing string uses 上交 / 委派 / 转交, so the verb is free |
+| 上交提醒 | nudge | one transcript line: `[flow] 上交提醒 · 同一操作已连续失败 3 次:可用 task{agent:"reasoner"} 把难点上交,或 /flow auto model 按难度换模型。` | `提醒` is already the word for a harness-initiated notice (`/hygiene`: `已不再自动提醒`, `不再提醒`); the line rides the existing `[flow]` prefix, like `[model]` and `[hook]` |
+| 按难度自动 | round routing | the level name for `/flow auto` (effort only) and `/flow auto model` (also switches model) | **not** 自动档位: 档位 already means the model's effort level |
+| 档位 | effort level | `/effort [档位\|off]`, the footer, config `efforts`, `这个模型没有可选档位` | existing meaning, untouched. The distinction is exactly this: 档位 is the lever, 按难度自动 is what moves it |
+| 完全放行 | permission `auto` | `/mode auto`, `/auto`, the mode picker | never shortened to 自动 beside 按难度自动 — 完全放行 and 按难度自动 are two different axes (authority vs. model choice) |
+| 讨论 / 规划 / 复查 | discuss / plan / review | `/discuss`, `/plan`, `/flow review` (`正在复查中`) | existing terms, unchanged |
+
+A sub-agent's name stays as written in `config.json` (`reasoner`, `reviewer`) and is never translated
+on screen: the roster, `/subagent` output and the config file have to match character for character or
+the name cannot be typed back.
+
 ### Worktrees, background, subagents, MCP, plugins
 
 - **/worktree** — managed git worktrees (`~/.tango/worktrees/<name>`, branch `tango/<name>`):
