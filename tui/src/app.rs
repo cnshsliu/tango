@@ -3043,6 +3043,11 @@ pub struct App {
     closed_runs: std::collections::HashSet<usize>,
     /// chars received this turn (text + thinking deltas) — the ↓ readout
     turn_chars: u64,
+    /// tokens per second of the last main-turn model request: output tokens over its
+    /// elapsed seconds, shown in the status bar and as `{tps}`. None when there is
+    /// nothing honest to show — no finished turn yet, or the last one was a quiet
+    /// harness call, a borrowed model, or reported no usage.
+    last_tps: Option<f64>,
     /// when the running turn last produced anything (a delta or a tool
     /// result) — sets the rule sweep's speed and the stall dim
     last_output: Option<std::time::Instant>,
@@ -3306,6 +3311,7 @@ impl App {
             snapshot_asked: false,
             turn_started: None,
             turn_secs: std::collections::HashMap::new(),
+            last_tps: None,
             folded_turns: std::collections::HashSet::new(),
             open_runs: std::collections::HashSet::new(),
             open_turn: None,
@@ -11546,20 +11552,39 @@ impl App {
             ServeFrame::TaskProgress(tp) => {
                 self.last_output = Some(std::time::Instant::now());
                 let id = tp.call_id.unwrap_or_default();
+                let agent = tp.agent.as_deref().unwrap_or("?");
                 let detail: String = tp.detail.unwrap_or_default().chars().take(80).collect();
-                let text = tr!(
-                    "⚙ task {} · 第{}步 {} {}" | "⚙ task {} · step {} {} {}",
-                    tp.agent.as_deref().unwrap_or("?"),
-                    tp.step.unwrap_or(0),
-                    tp.tool.as_deref().unwrap_or("?"),
-                    detail
-                );
-                if let Some(line) = self
-                    .lines
-                    .iter_mut()
-                    .rev()
-                    .find(|l| !id.is_empty() && l.tool_id.as_deref() == Some(id.as_str()))
-                {
+                // The resolved model id, not the group it was picked from. Shown on every step so
+                // a failover mid-run changes what the line says without waiting for the result.
+                let model = tp.model.as_deref().unwrap_or("").trim();
+                let on = if model.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {model}")
+                };
+                let text = if tp.tool.as_deref() == Some("start") {
+                    // the first frame: the child is about to run, no step yet
+                    tr!(
+                        "⚙ task {agent}{on} · 启动" | "⚙ task {agent}{on} · starting"
+                    )
+                } else {
+                    tr!(
+                        "⚙ task {agent}{on} · 第{}步 {} {}" | "⚙ task {agent}{on} · step {} {} {}",
+                        tp.step.unwrap_or(0),
+                        tp.tool.as_deref().unwrap_or("?"),
+                        detail
+                    )
+                };
+                let line = self.lines.iter_mut().rev().find(|l| {
+                    if !id.is_empty() {
+                        l.tool_id.as_deref() == Some(id.as_str())
+                    } else {
+                        // serve's task frames carry no tool call id (the sub-agent runs inside the
+                        // executor, which never sees it), so the agent name on the line is the key
+                        l.text.starts_with(&format!("⚙ task {agent}"))
+                    }
+                });
+                if let Some(line) = line {
                     line.text = text.trim_end().to_string();
                 }
             }
@@ -11695,6 +11720,25 @@ impl App {
                 self.running_tools.clear();
                 self.tool_args.clear();
                 self.turn_finished();
+                // The speed readout measures the *request*, not the turn: the model's own output
+                // tokens over the seconds that request ran (serve carries it as `seconds`). Tool
+                // time between requests would otherwise divide the model's speed away, and the
+                // turn's wall clock is not the model's. turn_end arrives while the turn is still
+                // busy (the `result` frame ends it later), so this runs with no busy check — an
+                // earlier `!self.busy` guard made the number impossible to ever set. What is
+                // ignored: a quiet harness call (`main == false`, ask_quiet on a borrowed lane),
+                // a frame with no reported usage, and a frame without a per-request clock (an
+                // older serve) — in the last two cases the last honest number stays rather than
+                // showing a guess.
+                {
+                    let out = te.usage_output.unwrap_or(0);
+                    let secs = te.seconds.unwrap_or(0.0);
+                    if te.main.unwrap_or(true) && out > 0 && secs > 0.0 {
+                        self.last_tps = Some(out as f64 / secs);
+                    } else if !te.main.unwrap_or(true) {
+                        self.last_tps = None;
+                    }
+                }
                 if let Some(id) = te.model.filter(|id| !id.is_empty()) {
                     let home = self.model_home == id;
                     self.model = id;
@@ -16996,11 +17040,17 @@ impl App {
         match self.turn_started {
             Some(t0) => {
                 let ms = t0.elapsed().as_millis();
+                // the last main-turn model request's speed, when there is an honest number for it
+                let speed = match self.last_tps {
+                    Some(v) => format!(" · {:.0} tok/s", v),
+                    None => String::new(),
+                };
                 format!(
-                    "● {} · {} · ↓{}",
+                    "● {} · {} · ↓{}{}",
                     self.phase_text(),
                     Self::fmt_elapsed(ms as u64 / 1000),
-                    Self::fmt_tokens(self.turn_chars)
+                    Self::fmt_tokens(self.turn_chars),
+                    speed
                 )
             }
             None => format!("● {}", self.phase_text()),
@@ -17771,6 +17821,75 @@ mod tests {
 
     use super::*;
     use std::collections::BTreeSet;
+
+    /// The speed readout is the model request's own: its output tokens over the seconds that
+    /// request ran (`seconds`, from the agent's clock), never the turn's wall time — and it is
+    /// computed while the turn is still busy, because turn_end arrives before the result frame.
+    /// A quiet harness call (`main: false`) clears it; a frame with no clock keeps the last
+    /// honest number rather than showing a guess.
+    #[test]
+    fn tps_is_the_last_main_request_not_the_whole_turn() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.turn_started = Some(std::time::Instant::now());
+        app.frame(
+            json!({"type":"turn_end","usage":{"input":10,"output":200},"seconds":4.0,"main":true}),
+            &mut serve,
+        );
+        assert_eq!(app.last_tps, Some(50.0), "200 tokens over 4 s of request time");
+        let s = app.work_text();
+        assert!(s.contains("50 tok/s"), "shown in the busy line: {s}");
+        // no per-request clock: the honest number stays, it is not replaced by a turn-length guess
+        app.frame(json!({"type":"turn_end","usage":{"output":100},"main":true}), &mut serve);
+        assert_eq!(app.last_tps, Some(50.0));
+        // a quiet harness call on a borrowed lane is not the session's speed
+        app.frame(
+            json!({"type":"turn_end","usage":{"output":900},"seconds":1.0,"main":false}),
+            &mut serve,
+        );
+        assert_eq!(app.last_tps, None);
+        assert!(!app.work_text().contains("tok/s"), "readout disappears with it: {}", app.work_text());
+    }
+
+    /// The live task line carries the model the child resolved, at start and after a failover,
+    /// and serve's frames (which have no tool call id) still land on the right line by agent.
+    #[test]
+    fn task_lines_show_the_subagent_model() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c9","name":"task"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","agent":"explore","step":0,"tool":"start","detail":"","model":"anthropic/claude-x"}),
+            &mut serve,
+        );
+        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
+        assert!(line.text.contains("anthropic/claude-x"), "start names the model: {}", line.text);
+        // a failover's new model replaces it on the next step
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","agent":"explore","step":2,"tool":"model","detail":"a → openai/y","model":"openai/y"}),
+            &mut serve,
+        );
+        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
+        assert!(line.text.contains("openai/y") && line.text.contains("第2步"), "failover: {}", line.text);
+        // serve's task frames have no callId: the agent name on the line is the key
+        app.frame(
+            json!({"type":"task_progress","agent":"explore","step":3,"tool":"grep","detail":"q","model":"openai/y"}),
+            &mut serve,
+        );
+        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
+        assert!(line.text.contains("第3步"), "matched without callId: {}", line.text);
+        // a different agent's progress never touches this line
+        app.frame(
+            json!({"type":"task_progress","agent":"general","step":1,"tool":"read","detail":"f","model":"m"}),
+            &mut serve,
+        );
+        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
+        assert!(line.text.contains("第3步"), "untouched: {}", line.text);
+    }
 
     #[test]
     fn task_progress_updates_the_running_task_line() {

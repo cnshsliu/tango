@@ -1406,6 +1406,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let req = self.request();
             let model = self.model();
             self.emit("before_request", json!({"req": req, "model": model}));
+            // The clock for the speed readout: this request only, not the turn around it —
+            // tool time between requests would otherwise divide the model's tokens away.
+            let t_req = std::time::Instant::now();
             let message = match self.stream_model(&req, on_event) {
                 Ok(m) => m,
                 Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
@@ -1437,7 +1440,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             };
             let cost = cost_usd(&self.model(), &usage);
             self.add_cost(cost);
-            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
+            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": true, "seconds": t_req.elapsed().as_secs_f64(), "modelId": self.model()["id"].as_str().unwrap_or("")}));
             let calls: Vec<Value> = message["content"]
                 .as_array()
                 .map(|a| {
@@ -1910,6 +1913,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
+        let t_req = std::time::Instant::now();
         let streamed = if announce {
             self.stream_model(&req, on_event)
         } else {
@@ -1924,7 +1928,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 };
                 let cost = cost_usd(&self.model(), &usage);
                 self.add_cost(cost);
-                self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}));
+                let te = json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": announce, "seconds": t_req.elapsed().as_secs_f64(), "modelId": self.model()["id"].as_str().unwrap_or("")});
+                self.emit("turn_end", te);
                 Ok(message)
             }
             Err(e) => {

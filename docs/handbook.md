@@ -241,7 +241,13 @@ influence its behavior; permission checks still apply to whatever it then does.
 
 For investigation the model can delegate on its own with the `task` tool. You don't type a
 command; you see a tool line such as `⚙ task explore · find where tokens are refreshed`. While
-the sub-agent works, that line shows its latest step (`⚙ task explore · 第3步 grep 英智`). When
+the sub-agent works, that line shows its latest step and the model it runs on
+(`⚙ task explore · anthropic/claude-x · 第3步 grep 英智`). The model named is the resolved
+provider/model the child actually got — from `model` in its definition, else `roles.subagent`,
+else the parent's model, taking the first usable entry of that group — and it changes on the line
+when the child fails over to another model mid-run. The finished report's header carries it too:
+`[explore · session 1a2b3c4d · anthropic/claude-x]`. A background run says it in the `⑂ 后台 …`
+notice. When
 it ends, the sub-agent's report goes back to the model, which carries on from there. Ctrl+C
 stops the sub-agent too, including a model call already in flight. The model still gets what
 the sub-agent had found so far.

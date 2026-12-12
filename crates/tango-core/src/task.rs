@@ -92,6 +92,9 @@ pub struct TaskRunResult {
     pub text: String,
     pub session_id: String,
     pub ok: bool,
+    /// the resolved provider/model id the sub-agent actually ran on (empty when unknown).
+    /// A model id, never a group name: `def.model` → `roles.subagent` → the parent's model.
+    pub model: String,
 }
 
 pub trait TaskDeps {
@@ -159,11 +162,14 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
     } else {
         r.text.trim().to_string()
     };
-    let out = format!(
-        "[{name} · session {}]\n{}",
-        crate::session::short_id(&r.session_id),
-        truncate(&body, MAX_RESULT)
-    );
+    // The header keeps its "[name · session id]" shape and appends the model the run ended on,
+    // so both the parent model and the user see which lane actually did the work. No model
+    // known (a run that died before it resolved one) keeps the old two-field header.
+    let mut header = format!("[{name} · session {}", crate::session::short_id(&r.session_id));
+    if !r.model.trim().is_empty() {
+        header.push_str(&format!(" · {}", r.model.trim()));
+    }
+    let out = format!("{}]\n{}", header, truncate(&body, MAX_RESULT));
     if r.ok && (name != "reasoner" || !r.text.trim().is_empty()) {
         text(out)
     } else {
@@ -183,6 +189,22 @@ fn reasoner_is_joined_but_other_readonly_tasks_can_detach() {
     assert_eq!(failed["isError"], true);
 }
 
+/// The header keeps its `[name · session id]` shape (that prefix is what readers key on) and
+/// appends the resolved model id the run ended on, so the parent — and the user reading the
+/// transcript — sees which model did the work instead of guessing from the group name.
+#[test]
+fn task_header_names_the_model_it_ran_on() {
+    use serde_json::json;
+    let deps = MockDeps { custom: vec![] };
+    let out = execute(&deps, &json!({"agent":"explore","prompt":"p","description":"d"}))["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let head = out.lines().next().unwrap();
+    assert!(head.starts_with("[explore · session "), "prefix kept: {head}");
+    assert!(head.contains("· anthropic/claude-test]"), "model named: {head}");
+}
+
 /// Deterministic deps for parity: run echoes the prompt, start fails on "failstart".
 pub struct MockDeps {
     pub custom: Vec<Value>,
@@ -198,6 +220,7 @@ impl TaskDeps for MockDeps {
             text: format!("report:{}:{}", def.name, prompt),
             session_id: "sess-abcdef123456".into(),
             ok: !prompt.contains("failrun"),
+            model: "anthropic/claude-test".into(),
         }
     }
     fn start(&self, def: &SubAgentDef, input: &Value) -> Result<String, String> {

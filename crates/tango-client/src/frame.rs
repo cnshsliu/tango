@@ -255,6 +255,8 @@ pub struct TaskProgress {
     pub step: Option<u64>,
     pub tool: Option<String>,
     pub detail: Option<String>,
+    /// the resolved model id the sub-agent runs on — at start, after a failover, and on every step
+    pub model: Option<String>,
 }
 
 impl TaskProgress {
@@ -265,6 +267,7 @@ impl TaskProgress {
             step: num(v, "step"),
             tool: text(v, "tool"),
             detail: text(v, "detail"),
+            model: text(v, "model"),
         }
     }
 }
@@ -414,9 +417,17 @@ pub struct TurnEnd {
     pub context_tokens: Option<u64>,
     /// the usage's input count, used when `contextTokens` is absent
     pub usage_input: Option<u64>,
+    /// the usage's output count — the numerator of the client's tokens-per-second readout
+    pub usage_output: Option<u64>,
     pub context_window: Option<u64>,
     /// the id the next prompt starts on
     pub model: Option<String>,
+    /// false when the call was a quiet harness question (ask_quiet) that ran on a
+    /// borrowed lane, not the session's own turn
+    pub main: Option<bool>,
+    /// the model request's own wall time in seconds — the denominator of the tps readout.
+    /// Absent on a turn_end that came from a lane without a per-request clock.
+    pub seconds: Option<f64>,
 }
 
 impl TurnEnd {
@@ -425,8 +436,11 @@ impl TurnEnd {
             total_cost_usd: real(v, "totalCostUsd"),
             context_tokens: num(v, "contextTokens"),
             usage_input: num(v.get("usage").unwrap_or(&Value::Null), "input"),
+            usage_output: num(v.get("usage").unwrap_or(&Value::Null), "output"),
             context_window: num(v, "contextWindow"),
             model: text(v, "model"),
+            main: v.get("main").and_then(Value::as_bool),
+            seconds: v.get("seconds").and_then(Value::as_f64),
         }
     }
 }

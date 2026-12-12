@@ -321,6 +321,7 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
             text: r["text"].as_str().unwrap_or("").to_string(),
             session_id: r["sessionId"].as_str().unwrap_or("").to_string(),
             ok: r["ok"] == json!(true),
+            model: r["model"].as_str().unwrap_or("").to_string(),
         }
     }
     fn start(&self, def: &crate::task::SubAgentDef, input: &Value) -> Result<String, String> {
@@ -1254,6 +1255,17 @@ fn run_sub(
     if let Some(mid) = model["id"].as_str().filter(|s| !s.is_empty()) {
         let _ = sub_store.lock().unwrap().set_model(mid);
     }
+    // What the child really runs on is user-visible feedback from the first moment it is known:
+    // a resolved provider/model id (`model["id"]`, after the chain picked the first usable
+    // entry), never the group name it was picked from. `task_progress` with `tool: "start"` is
+    // that moment; serve turns it into a frame, the clients show the id on the task line.
+    let model_id = model["id"].as_str().unwrap_or("").to_string();
+    if !model_id.is_empty() {
+        (ctx.emit)(
+            "task_progress",
+            json!({"agent": def.name, "id": id, "step": 0, "tool": "start", "detail": "", "model": model_id.clone()}),
+        );
+    }
     let tools = Toolset {
         mcp: if def.readonly {
             Arc::new(std::sync::Mutex::new(vec![]))
@@ -1312,14 +1324,16 @@ fn run_sub(
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
+        let started_on = model_id.clone();
         bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| {
             if ev == "before_tool" {
                 step += 1;
-                emit("task_progress", json!({"agent": name, "step": step, "tool": p["call"]["name"], "detail": call_gist(&p["call"]["input"])}));
+                emit("task_progress", json!({"agent": name, "step": step, "tool": p["call"]["name"], "detail": call_gist(&p["call"]["input"]), "model": started_on}));
             } else if ev == "model_switch" {
                 let from = p["from"].as_str().unwrap_or("");
                 let to = p["to"].as_str().unwrap_or("");
-                emit("task_progress", json!({"agent": name, "step": step, "tool": "model", "detail": format!("{from} → {to}")}));
+                // the failover's new model is the one to show from now on, not the one we started on
+                emit("task_progress", json!({"agent": name, "step": step, "tool": "model", "detail": format!("{from} → {to}"), "model": to}));
             }
         }));
     }
@@ -1400,7 +1414,7 @@ fn run_sub(
         st["usage"] = usage.clone();
         st["costUsd"] = json!(cost);
     }
-    let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "usage": usage, "background": background});
+    let done = json!({"id": id, "agent": def.name, "description": desc, "ok": ok, "sessionId": sid, "costUsd": cost, "usage": usage, "background": background, "model": model_id});
     (text, ok, sid, done)
 }
 
@@ -1432,11 +1446,12 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                     // owner and charges its own child once, through the shared finish lane.
                     finish_child(&c, &done);
                     let note = format!(
-                        "（后台任务 {tid} · {}：{} {} · session {}）\n{text}",
+                        "（后台任务 {tid} · {}：{} {} · session {} · {}）\n{text}",
                         d.name,
                         i["description"].as_str().unwrap_or(""),
                         if ok { "完成" } else { "失败" },
-                        crate::session::short_id(&sid)
+                        crate::session::short_id(&sid),
+                        done["model"].as_str().unwrap_or("?")
                     );
                     let busy = {
                         let mut ib = c.inbox.lock().unwrap();
@@ -1524,7 +1539,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                     Ok((text, ok, sid, done)) => {
                         // Normal completion: this lane is the single accounting owner.
                         finish_child(&ctx, &done);
-                        return json!({"text": text, "ok": ok, "sessionId": sid});
+                        return json!({"text": text, "ok": ok, "sessionId": sid, "model": done["model"]});
                     }
                     Err(_) => {
                         // Timeout or a dead child: cancel the wedged call and stop waiting; the
@@ -1550,7 +1565,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
             let cu: Shared<Value> = Default::default();
             let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false, &cu);
             finish_child(&ctx, &done);
-            json!({"text": text, "ok": ok, "sessionId": sid})
+            json!({"text": text, "ok": ok, "sessionId": sid, "model": done["model"]})
         },
     )
 }

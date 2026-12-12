@@ -495,8 +495,14 @@ says hello.
 Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`,
 `staleSnapshots`, …) →
 `stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
-`task_progress`) → `message` → `turn_end` (usage, context window/tokens, running cost) → `result`
-(per command). Side questions use request-id-tagged `btw_stream` frames and never enter session
+`task_progress`, whose `model` is the resolved model id the child runs on — sent once at start with
+`tool: "start"`, again on every step, and with the new id after a `model_switch` failover) →
+`message` → `turn_end` (usage, context window/tokens, running cost, plus `main` — false for a quiet
+harness call on a borrowed lane — `seconds`, that model request's own wall time, and `modelId`) →
+`result`
+(per command). A `turn_end`'s `seconds` and `usage.output` are what a client divides for its
+tokens-per-second readout: the speed of one main-turn request, never of the whole turn (tool time
+between requests is not the model's). `task_done` carries the same `model`. Side questions use request-id-tagged `btw_stream` frames and never enter session
 history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
 `trust_request`, `cwd_missing`. A `steered` frame's `text` is the new sentence alone: the turn
 keeps the work already done, and that sentence is the next user message. `steer` stops the

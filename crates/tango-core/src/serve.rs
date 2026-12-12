@@ -2116,6 +2116,14 @@ impl Serve {
                         v.clone()
                     };
                 }
+                // the client measures the speed of the main turn from this frame: say when the
+                // call ran on a quiet harness lane (ask_quiet), not the session model, and on
+                // which model — sub-agent usage never lands here, only the main prompt's
+                f["main"] = json!(p.get("main").unwrap_or(&json!(true)));
+                f["modelId"] = json!(sv.model()["id"].as_str().unwrap_or(""));
+                // the request's own wall time (agent.rs) — the denominator of the tps readout.
+                // Absent on a turn_end that came from a lane without a clock.
+                f["seconds"] = p.get("seconds").cloned().unwrap_or(Value::Null);
                 f["totalCostUsd"] = jsnum(total);
                 f["contextTokens"] = json!(if input > 0 {
                     input
@@ -2170,11 +2178,11 @@ impl Serve {
                 let from = p["from"].as_str().unwrap_or("?");
                 let to = p["to"].as_str().unwrap_or("?");
                 let why = p["why"].as_str().unwrap_or("");
-                let text = sv.ui(
+                let f = json!({"type": "notice", "text": sv.ui(
                     &format!("↯ {from} 失败（{why}），改用 {to}"),
                     &format!("↯ {from} failed ({why}), switching to {to}"),
-                );
-                sv.out.send(json!({"type": "notice", "text": text, "model": to}));
+                ), "model": to});
+                sv.out.send(f);
             }
             "retry" => {
                 let text = crate::modelutil::retry_text(
@@ -3227,16 +3235,22 @@ impl Serve {
                         "report written to the session; the model reads it with the next message",
                     )
                 };
-                let (a, id, desc, ok, sid) = (
+                let (a, id, desc, ok, sid, m) = (
                     p["agent"].as_str().unwrap_or(""),
                     p["id"].as_str().unwrap_or(""),
                     p["description"].as_str().unwrap_or(""),
                     p["ok"] == json!(true),
                     short_id(p["sessionId"].as_str().unwrap_or("")),
+                    p["model"].as_str().unwrap_or(""),
                 );
+                let on = if m.is_empty() {
+                    String::new()
+                } else {
+                    self.ui(&format!(" · 模型 {m}"), &format!(" · on {m}"))
+                };
                 self.notice(self.ui(
-                    &format!("⑂ 后台 {a} {id}「{desc}」{} · {tail} · /resume {sid} 看全程", if ok { "完成" } else { "失败" }),
-                    &format!("⑂ background {a} {id} \"{desc}\" {} · {tail} · /resume {sid} for the full run", if ok { "done" } else { "failed" }),
+                    &format!("⑂ 后台 {a} {id}「{desc}」{}{on} · {tail} · /resume {sid} 看全程", if ok { "完成" } else { "失败" }),
+                    &format!("⑂ background {a} {id} \"{desc}\" {}{on} · {tail} · /resume {sid} for the full run", if ok { "done" } else { "failed" }),
                 ));
             }
             _ => {}
