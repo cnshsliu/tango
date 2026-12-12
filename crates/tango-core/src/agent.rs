@@ -61,6 +61,21 @@ pub(crate) fn flow_wants_plan(text: &str) -> bool {
     false
 }
 
+/// The chain with the ids this process gave up on removed — possibly empty, which is a real answer:
+/// it means "no fast model is available", not "try the dead ones again".
+pub(crate) fn usable_except(chain: &[Value], skipped: &[String]) -> Vec<Value> {
+    chain
+        .iter()
+        .filter(|m| {
+            m["id"]
+                .as_str()
+                .map(|id| !skipped.iter().any(|s| s == id))
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Which model the flow decision should run on: `Some` when the session model sits outside the
 /// cheap group (otherwise a yes/no answer is billed at the hard end), `None` when it is already
 /// at or below the cheap end, or when no cheap group resolves. A group's order is the user's, so
@@ -1487,32 +1502,26 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
     }
 
-    /// The cheap end as configured: `groups.fast` through the same resolver `/model` uses, minus
-    /// the ids this process has given up on. Empty when the group is missing or none of its ids
-    /// are in the catalog, which is what keeps an unconfigured setup on today's behaviour.
+    /// The cheap end as configured — the required judge for the quiet calls. `groups.fast` through
+    /// the same resolver `/model` uses, minus the ids this process has given up on; empty means
+    /// there is no fast model to ask, and the caller falls back to the session model.
     fn cheap_chain(&self) -> Vec<Value> {
         let cfg = crate::project_config::resolve_config(&self.cwd()).0;
         let models = crate::config::load_models();
         let chain = crate::config::model_chain(&cfg["groups"]["fast"], &models, &cfg["groups"])
             .unwrap_or_default();
         let skipped = self.skipped_ids();
-        let usable: Vec<Value> = chain
-            .iter()
-            .filter(|m| {
-                m["id"]
-                    .as_str()
-                    .map(|id| !skipped.iter().any(|s| s == id))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect();
-        if usable.is_empty() {
-            chain
-        } else {
-            usable
-        }
+        // `walk_chain` falls back to the whole chain when everything is skipped, because a round
+        // needs some model. The decision has the opposite shape: fast is the required judge, and
+        // when fast is undefined, unresolvable or entirely given up on, there is no fast model to
+        // ask — so the caller answers with the session model instead of re-asking a dead one.
+        usable_except(&chain, &skipped)
     }
 
+    /// Which model the quiet judgment runs on. Fast is the rule, not a preference: when the session
+    /// model is not already one of the usable fast ids, the judgment goes to the fast group's head.
+    /// `None` — the session model answers — only when `groups.fast` is undefined, none of its ids
+    /// resolve against the catalog, or every one of them is a model this process gave up on.
     fn decision_model(&self) -> Option<Value> {
         #[cfg(test)]
         if let Some(m) = &self.flow_decide_model {
@@ -2799,6 +2808,23 @@ mod tests {
         assert_eq!(cheaper_decision(&json!({"id":"m/c2"}), &cheap()), None);
         // no cheap group configured: today's behaviour, one call on the session model
         assert_eq!(cheaper_decision(&json!({"id":"m/hard"}), &[]), None);
+    }
+
+    /// The judgment must be answered by fast. When fast has nothing left to ask, the answer is not
+    /// "ask a dead one again" — it is "ask the session model", which is what an empty chain means.
+    #[test]
+    fn a_fasted_out_group_leaves_no_judge() {
+        let chain = || vec![json!({"id": "m/c1"}), json!({"id": "m/c2"})];
+        assert_eq!(usable_except(&chain(), &[]), chain());
+        assert_eq!(
+            usable_except(&chain(), &["m/c1".to_string()]),
+            vec![json!({"id": "m/c2"})]
+        );
+        assert!(
+            usable_except(&chain(), &["m/c1".to_string(), "m/c2".to_string()]).is_empty(),
+            "walk_chain keeps a last resort; the decision deliberately does not"
+        );
+        assert_eq!(cheaper_decision(&json!({"id": "m/hard"}), &[]), None);
     }
 
     struct FlowTools {

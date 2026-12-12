@@ -332,18 +332,21 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
 - `/flow [on|off|review]` — this session only (saved in the session log, restored on resume; not the
-  default for a new session). While it is on, a user prompt starts with one short call and no tools,
-  and that call runs on the **cheap end**: the session model when it already sits inside
-  `groups.fast`, otherwise that group's head (a model this process gave up on is passed over). A
-  session pinned to a strong model therefore does not pay a strong price for a yes/no. That call
+  default for a new session). While it is on, a user prompt starts with one short call and no tools.
+  **That judgment runs on fast, as a rule, not as a preference**: `groups.fast` answers it — the
+  session model when it is already one of the group's usable ids, otherwise the group's head. Only
+  when there is no fast model to ask (`groups.fast` undefined, none of its ids in the catalog, or
+  every one of them a model this process gave up on) does the session model answer it instead. So a
+  session pinned to a strong model never pays a strong price for a yes/no, and a dead fast group
+  means the question is asked on the session model rather than re-asked on a model known to be down.
+  That call
   answers `plan: yes` or `plan: no`. `yes` (a design
   choice, a change that crosses modules, or more than one way to do the work) switches to
   `roles.plan` for one tool-free plan, appends it, and switches back. Anything else, including
   a failed decision or no `roles.plan` model, executes on the session model directly. The
   decision uses one model and does not walk a group; when the cheap-end call fails it is asked
   once more on the session model, so a dead cheap channel cannot silently skip the question, and a
-  quiet failure there never benches a model. With no `groups.fast` (or none of its ids in the
-  catalog) the decision stays on the session model. The plan call does walk a group,
+  quiet failure there never benches a model. The plan call does walk a group,
   when `roles.plan` is a group or a list. The harness does not review that diff. `/flow review`
   runs the `reviewer` sub-agent on the current diff whether or not flow is on. The screen says
   `正在复查中` (`Reviewing` in English) when that review starts. Ctrl+C during the review stops it
@@ -563,7 +566,7 @@ Every key the core reads, what it does and what sets it:
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
 | `warming` | idle keep-alives that keep the provider's prompt cache warm. They ride the **session model** on purpose: the cache being kept is that model's, so a cheap-end keep-alive would warm a cache no round hits | edit |
 | `escalationNudge` | the once-per-round 上交提醒 after repeated tool failures (default on; `false` keeps the transcript free of it) | edit |
-| `predictNext` | guess the human's next message after a turn (default on; `false` turns it off). The guess rides the **cheap end** — `groups.fast`, or the session model when it is already there — since a wrong guess only costs an ignored chip | edit |
+| `predictNext` | guess the human's next message after a turn (default on; `false` turns it off). The guess is answered by **fast**, as a rule: `groups.fast` (the session model when it is already one of its usable ids, that group's head otherwise), falling back to the session model only when no fast model can be asked — a wrong guess only costs an ignored chip | edit |
 | `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |

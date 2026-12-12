@@ -181,10 +181,14 @@ stops the two mechanisms from duplicating each other.
   back on the chain head. That is the hook; it needs no new call site. Three lines out:
   `plan: yes|no`, `effort: keep|up|down`, `model: keep|up|down`. One parser change
   (`flow_wants_plan`, `agent.rs:44`): first line per key, missing key means `keep`.
-- The call itself runs on the **cheapest usable model** — the session model when it is at or below
-  the cheap end, otherwise the head of `groups.fast`. `flow_decide` currently runs on the session
-  model and never walks a group (`docs/reference.md:318-323`); using an expensive model to decide
-  whether to spend one is self-defeating, so that sentence and its test change together.
+- **The judgment is answered by fast — as a rule, not a preference** (built): `groups.fast`, the
+  session model only when it is already one of the group's usable ids. The exception is exactly one:
+  **no fast model can be asked** — `groups.fast` undefined, none of its ids in the catalog, or every
+  one of them a model this process gave up on (`usable_except`, `agent.rs`), in which case the
+  session model answers. `walk_chain` keeps a last-resort fallback because a round needs some model;
+  the decision deliberately keeps none, because asking a known-dead model to decide is worse than
+  asking the model in hand. `flow_decide` used to run on the session model and never walk a group
+  (`docs/reference.md` said so); that sentence and its test changed with it.
 - Unparseable answer, failed call, abort, missing anchor → `keep`, and the round runs exactly as
   today (`agent.rs:1375` already treats a failed decision as "no"). Routing must never become a new
   way to break a round.
