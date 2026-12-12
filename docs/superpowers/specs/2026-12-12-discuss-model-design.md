@@ -5,7 +5,7 @@ A discussion borrows a model, not a new session. The first implementation reques
 ## Command and configuration
 
 - `/discuss <model> <topic>` uses the explicit model ID or configured group. `/discuss <topic>` uses `discussModel` from the effective config (for example `{"discussModel":"smart"}`), otherwise the current route. Missing or blank means no override. Bare `/discuss` still prefills the command. `off` and `退出` remain reserved.
-- Only an exact known ID or group followed by a nonempty topic is a selector. No fuzzy matching on free text. Otherwise keep the whole topic, including its first word. An invalid configured default or unresolvable selected group produces an actionable error, not a silent substitution.
+- With a nonempty topic following it, a known ID or group, a suggested group (`fast` or `smart`), or a provider/model-shaped first word is a selector. Unknown IDs are rejected and missing suggested groups show setup help. No fuzzy matching on other free text; otherwise keep the whole topic, including its first word. A lone token remains a topic. An invalid configured default or unresolvable selected group produces an actionable error, not a silent substitution.
 
 ## Lifecycle
 

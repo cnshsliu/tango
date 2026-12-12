@@ -447,7 +447,7 @@ keeps the work already done, and that sentence is the next user message. `steer`
 running model call so the sentence is handled now.
 
 Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
-`set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — its first word is taken as a model selector only when it is exactly a configured id or group and something is left to discuss — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
+`set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,

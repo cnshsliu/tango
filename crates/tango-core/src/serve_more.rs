@@ -180,6 +180,19 @@ impl Serve {
                             (!explicit.is_empty()).then_some(explicit),
                             self.discuss_default_sel(),
                         );
+                        if let Some(name) = sel.as_deref().filter(|name| {
+                            crate::config::SUGGESTED_GROUPS.contains(name)
+                                && !self.effective().0["groups"].get(*name).is_some_and(Value::is_array)
+                        }) {
+                            let zh = self.ui("zh", "en") == "zh";
+                            let ids: Vec<String> = crate::config::load_models()
+                                .iter()
+                                .filter(|m| crate::config::has_key(m))
+                                .filter_map(|m| m["id"].as_str().map(String::from))
+                                .collect();
+                            self.reply(cmd, false, Some(json!({"help": crate::config::group_help(name, &ids, zh)})), Some(crate::config::group_missing_short(name, zh)));
+                            return true;
+                        }
                         match self.begin_discuss(sel.as_deref()) {
                             Ok(mut v) => {
                                 if let Some(t) = topic {
