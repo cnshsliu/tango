@@ -94,13 +94,21 @@ pub(crate) fn is_refusal(text: &str) -> bool {
     .any(|k| t.contains(k))
 }
 
-/// When the harness tells the model the door exists: the *same* call failing twice, or any three
-/// calls in a row failing. One slip is ordinary work; past that the round is spending tokens on a
-/// problem above the model running it — which is exactly what the 3-run measurement showed (three
-/// runs, zero hand-offs, 797,689 tokens spent on two of them that never passed).
-pub(crate) fn nudge_due(same: usize, any: usize) -> Option<usize> {
+/// When the harness tells the model the door exists: the *same* call failing twice, any three calls
+/// in a row failing, or **the same call returning the same result twice** (no progress). The last
+/// one is what the live runs taught us: a model debugging a failing test writes `python3
+/// run_tests.py; echo "EXIT=$?"`, the shell's exit code is then the `echo`'s 0, and every one of
+/// those failures arrives as a *successful* tool result — 17 tool results, 0 of them errors, in a
+/// run that was failing a test five times over. An error counter alone never fires on exactly the
+/// rounds it was built for. A repeated (call, result) pair needs no exit code and no keywords: it is
+/// rounds it was built for. A repeated (call, result) pair needs no exit code and no keywords: it is
+/// what spinning looks like from outside — and it takes three in a row, since that signal carries no
+/// error of its own.
+pub(crate) fn nudge_due(same: usize, any: usize, repeat: usize) -> Option<usize> {
     if same >= 2 {
         Some(same)
+    } else if repeat >= 3 {
+        Some(repeat)
     } else if any >= 3 {
         Some(any)
     } else {
@@ -1317,6 +1325,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let mut same_fail = 0usize;
         let mut any_fail = 0usize;
         let mut last_fail = String::new();
+        let mut repeat = 0usize;
+        let mut last_pair = String::new();
         let mut nudged = false;
         self.reread_held = false;
         if let Some(g) = self.wait_guard.as_mut() {
@@ -1440,23 +1450,30 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             // 上交提醒: the round's own stumbles, counted after the results are in (so the model
             // reads them as its failures, not the harness's opinion), said once per round at most.
             // A refusal is not a stumble: plan and read-only want authority, not a stronger model.
+            // The no-progress pair counter is deliberately *not* reset by a successful result: a
+            // failing test run through `; echo "EXIT=$?"` reports success every time.
             for (call, res) in calls.iter().zip(results.iter()) {
-                if res["isError"] != json!(true) {
-                    same_fail = 0;
-                    any_fail = 0;
-                    last_fail.clear();
+                let text = text_blocks(res);
+                if is_refusal(&text) {
                     continue;
                 }
-                if is_refusal(&text_blocks(res)) {
-                    continue;
-                }
-                any_fail += 1;
                 let key = call_key(call);
-                same_fail = if key == last_fail { same_fail + 1 } else { 1 };
-                last_fail = key;
+                let digest: String = text.chars().take(240).collect();
+                let pair = format!("{key}\u{1}{digest}");
+                repeat = if pair == last_pair { repeat + 1 } else { 1 };
+                last_pair = pair;
+                if res["isError"] == json!(true) {
+                    any_fail += 1;
+                    same_fail = if key == last_fail { same_fail + 1 } else { 1 };
+                    last_fail = key.clone();
+                } else {
+                    any_fail = 0;
+                    same_fail = 0;
+                    last_fail.clear();
+                }
             }
             if !nudged && self.escalation_nudge_on() {
-                if let Some(n) = nudge_due(same_fail, any_fail) {
+                if let Some(n) = nudge_due(same_fail, any_fail, repeat) {
                     nudged = true;
                     let cfg = crate::project_config::resolve_config(&self.cwd()).0;
                     let zh = crate::serve::interface_language(
@@ -2636,10 +2653,12 @@ mod tests {
 
     #[test]
     fn the_nudge_lines_name_only_doors_that_exist() {
-        assert_eq!(nudge_due(1, 1), None);
-        assert_eq!(nudge_due(1, 2), None, "one slip of each kind is ordinary work");
-        assert_eq!(nudge_due(2, 2), Some(2), "the same failing call twice is a wall");
-        assert_eq!(nudge_due(1, 3), Some(3), "three different failures in a row is a wall");
+        assert_eq!(nudge_due(1, 1, 1), None);
+        assert_eq!(nudge_due(1, 2, 2), None, "one slip of each kind is ordinary work");
+        assert_eq!(nudge_due(0, 0, 2), None, "twice the same answer is not yet a pattern");
+        assert_eq!(nudge_due(2, 2, 1), Some(2), "the same failing call twice is a wall");
+        assert_eq!(nudge_due(1, 3, 1), Some(3), "three different failures in a row is a wall");
+        assert_eq!(nudge_due(0, 0, 3), Some(3), "same call, same answer, three times: spinning");
         assert!(is_refusal("plan mode — research only; /plan off to execute"));
         assert!(is_refusal("read-only mode: only read-only sub-agents (explore)"));
         assert!(is_refusal("user declined (needs approval)"));
@@ -2682,6 +2701,89 @@ mod tests {
         );
         a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
         assert!(flow_notes(&a).is_empty(), "plan vetoes must not read as incapacity");
+    }
+
+    /// The shape the live runs showed: a failing test run through `; echo "EXIT=$?"` returns 0, so
+    /// every result is "successful" and only the repetition says the round is stuck.
+    struct SpinTools;
+    impl ToolExec for SpinTools {
+        fn has(&self, name: &str) -> bool {
+            name == "bash"
+        }
+        fn schemas(&self) -> Vec<Value> {
+            vec![json!({"name":"bash"})]
+        }
+        fn writes(&self, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn execute(
+            &mut self,
+            _: &str,
+            _: &Value,
+            _: &str,
+            _: &str,
+            _: &Arc<AtomicBool>,
+            _: Option<std::time::Instant>,
+        ) -> Result<Value, String> {
+            Ok(json!({"content":[{"type":"text","text":"FAIL test_four_calls_over_time\nEXIT=0"}],"isError":false}))
+        }
+    }
+
+    #[test]
+    fn a_failing_test_that_reports_success_still_nudges_once() {
+        let mut a = nudge_agent(
+            vec![
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(json!([{"type":"text","text":"asking for help"}]), "stop"),
+            ],
+            SpinTools,
+        );
+        a.prompt("make it pass", vec![], None, &mut |_| {}).unwrap();
+        let notes = flow_notes(&a);
+        assert_eq!(notes.len(), 1, "identical answers three times is the only signal here: {notes:?}");
+    }
+
+    /// Re-running a command whose output changed is progress, however slow: no note.
+    struct MovingTools(u32);
+    impl ToolExec for MovingTools {
+        fn has(&self, name: &str) -> bool {
+            name == "bash"
+        }
+        fn schemas(&self) -> Vec<Value> {
+            vec![json!({"name":"bash"})]
+        }
+        fn writes(&self, _: &str, _: &Value) -> bool {
+            false
+        }
+        fn execute(
+            &mut self,
+            _: &str,
+            _: &Value,
+            _: &str,
+            _: &str,
+            _: &Arc<AtomicBool>,
+            _: Option<std::time::Instant>,
+        ) -> Result<Value, String> {
+            self.0 += 1;
+            Ok(json!({"content":[{"type":"text","text":format!("run {} of the same test", self.0)}],"isError":false}))
+        }
+    }
+
+    #[test]
+    fn work_that_changes_the_answer_is_not_spinning() {
+        let mut a = nudge_agent(
+            vec![
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(json!([{"type":"text","text":"done"}]), "stop"),
+            ],
+            MovingTools(0),
+        );
+        a.prompt("iterate", vec![], None, &mut |_| {}).unwrap();
+        assert!(flow_notes(&a).is_empty(), "same command, different output = progress");
     }
 
     #[test]

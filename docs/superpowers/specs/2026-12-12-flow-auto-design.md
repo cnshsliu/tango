@@ -19,7 +19,7 @@ words this design uses:
 | 中文 | English | used here for |
 | --- | --- | --- |
 | 上交 | escalate / hand off | phases B / A / C — the worker moving hard work up |
-| 上交提醒 | nudge | the harness counting its own stumbles and naming the door |
+| 上交提醒 | nudge | built: the harness counts its own stumbles and names the door — see *The harness nudge* |
 | 按难度自动 | round routing | the `/flow auto` and `/flow auto model` levels |
 | 档位 | effort level | what 按难度自动 moves — the word already belongs to `/effort` |
 
@@ -91,21 +91,34 @@ State the bias plainly in the prompt: a model tends to overestimate itself, so t
 design against is *not escalating*, and the second failure mode to design against is outsourcing
 routine lookups that the cheap end does fine.
 
-## The harness nudge (required — measured 0/3 without it)
+## The harness nudge (built) — and the signal that made it work
 
-A worker that must volunteer its own weakness will under-use the door. So the harness counts and
-reminds, using signals it already has:
+A worker that must volunteer its own weakness will under-use the door, so the harness counts and
+reminds. The count as built (`agent.rs`, at the turn boundary of `prompt_loop`):
 
-- identical tool errors twice in a row, or a tool call repeating after a failure;
-- repeated-read spin — the same predicates `relieve_spin` uses today (`spin::trailing`,
-  `read_marks`, `agent.rs:935`, `:980`);
-- turns spent in the round against a threshold well below `max_turns` (64, `agent.rs:414`).
+- the same call (tool + arguments) failing **twice** in a row (`isError`);
+- any three calls in a row failing;
+- the same call returning **byte-identical output three times**.
 
-At a turn boundary (`agent.rs:1236`) append one wait note naming the option:
-`[flow] 上交提醒 · 同一操作已连续失败 3 次:可用 task{agent:"reasoner"} 把难点上交,或 /flow auto model
-按难度换模型。` — the wording is the canonical line under `## 术语 / Terms`, not a draft. Deterministic,
-free, no extra call, and it turns a self-assessment problem into a reminder. Do **not** auto-escalate
-from the nudge: the model still decides, so an idle round changes nothing from today's behaviour.
+The third signal is the one the live runs forced on this design. The first version counted only
+`isError`, and the measurement came back: a session that ran a failing test 5 times over produced
+**17 tool results and 0 errors**. The reason is the model's own habit — `python3 run_tests.py;
+echo "EXIT=$?"` — the shell exits with the `echo`'s status, so a red test suite arrives as a successful
+tool result every time. An error counter alone never fires on precisely the rounds it was built for;
+repetition is the signal that needs no exit code and no keyword matching. A changed output is progress,
+however slow, so the pair includes the result text (first 240 chars).
+
+Excluded on purpose: a **refused** call. `is_refusal` drops plan-mode, read-only and declined-permission
+results from the count — that round needs authority, not a stronger model, and telling it to hand the
+work up would be wrong advice.
+
+The line, once per round, on the `[flow]` prefix it shares with the plan notice:
+`[flow] 上交提醒 · 已连续失败 3 次:这活可能超出当前模型,可用 task{agent:"reasoner"} 把难点上交(更强的模型,
+只回结论)。也可以先 /plan 写计划再动手。` Its tail names only doors that exist: `hard_agent()` looks for a
+`subAgents` entry whose `model` resolves into `hard_chain()`, and with none it suggests `/plan` and
+`/model` and quotes no name (the earlier draft advertised `/flow auto model`, which is not built).
+Deterministic, free, no extra call. Do **not** auto-escalate from the nudge: the model still decides, so
+a run that ignores it behaves exactly as before.
 
 ## Phase A — `task` names the model (small code)
 

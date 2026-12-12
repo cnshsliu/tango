@@ -666,8 +666,12 @@ the group like any other call.
 ### When a round is above its model: the 上交提醒
 
 `escalationNudge` (default on) watches the round's own stumbles at the turn boundary: the *same* call
-(tool + arguments) failing twice in a row, or any three calls failing in a row. Then it appends one
-note — once per round, never again — naming only the doors that exist: a sub-agent whose `model`
+(tool + arguments) failing twice in a row, any three calls failing in a row, or the same call returning
+**byte-identical output three times**. That third one is not decoration: a model debugging a failing
+test writes `python3 run_tests.py; echo "EXIT=$?"`, the shell then exits with the `echo`'s 0, and the
+failure arrives as a successful tool result — one measured run held 17 tool results and zero errors
+while the same test failed five times. Repetition needs no exit code and no keywords. Then it appends
+one note — once per round, never again — naming only the doors that exist: a sub-agent whose `model`
 resolves into the hard end (`roles.thinking`, else `roles.plan`, else `groups.smart`) is quoted by
 name; with no such entry the note suggests `/plan` and `/model` and quotes nothing. A **refused** call
 (plan mode, read-only, a declined permission) is not a stumble and does not count — that round needs
