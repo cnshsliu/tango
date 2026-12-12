@@ -61,6 +61,19 @@ pub(crate) fn flow_wants_plan(text: &str) -> bool {
     false
 }
 
+/// Which model the flow decision should run on: `Some` when the session model sits outside the
+/// cheap group (otherwise a yes/no answer is billed at the hard end), `None` when it is already
+/// at or below the cheap end, or when no cheap group resolves. A group's order is the user's, so
+/// its head is the cheap end by definition.
+pub(crate) fn cheaper_decision(current: &Value, cheap: &[Value]) -> Option<Value> {
+    let id = current["id"].as_str().unwrap_or("");
+    let head = cheap.first()?;
+    if head["id"].as_str() == Some(id) || cheap.iter().any(|m| m["id"].as_str() == Some(id)) {
+        return None;
+    }
+    Some(head.clone())
+}
+
 /// The one line the screen shows when a flow review starts. The reviewer itself may think
 /// for a long time with nothing else on screen.
 pub(crate) fn reviewing_notice(zh: bool) -> &'static str {
@@ -371,6 +384,10 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     /// `roles.plan` and the working tree.
     #[cfg(test)]
     flow_plan_model: Option<Value>,
+    /// Tests substitute the cheap-end model the decision runs on. Production leaves this empty and
+    /// reads `groups.fast`.
+    #[cfg(test)]
+    flow_decide_model: Option<Value>,
     #[cfg(test)]
     flow_diff: Option<String>,
     /// Set for one call (the flow plan) so its fallback list is not the session's.
@@ -427,6 +444,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             flow_once: false,
             #[cfg(test)]
             flow_plan_model: None,
+            #[cfg(test)]
+            flow_decide_model: None,
             #[cfg(test)]
             flow_diff: None,
             chain_over: None,
@@ -1349,8 +1368,47 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
     }
 
-    /// One quiet call on the session model. A failure or any answer other than `plan: yes`
-    /// means the prompt is executed directly.
+    /// The cheap end as configured: `groups.fast` through the same resolver `/model` uses, minus
+    /// the ids this process has given up on. Empty when the group is missing or none of its ids
+    /// are in the catalog, which is what keeps an unconfigured setup on today's behaviour.
+    fn cheap_chain(&self) -> Vec<Value> {
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let models = crate::config::load_models();
+        let chain = crate::config::model_chain(&cfg["groups"]["fast"], &models, &cfg["groups"])
+            .unwrap_or_default();
+        let skipped = self.skipped_ids();
+        let usable: Vec<Value> = chain
+            .iter()
+            .filter(|m| {
+                m["id"]
+                    .as_str()
+                    .map(|id| !skipped.iter().any(|s| s == id))
+                    .unwrap_or(true)
+            })
+            .cloned()
+            .collect();
+        if usable.is_empty() {
+            chain
+        } else {
+            usable
+        }
+    }
+
+    fn decision_model(&self) -> Option<Value> {
+        #[cfg(test)]
+        if let Some(m) = &self.flow_decide_model {
+            if m["id"].as_str() != self.model()["id"].as_str() {
+                return Some(m.clone());
+            }
+            return None;
+        }
+        cheaper_decision(&self.model(), &self.cheap_chain())
+    }
+
+    /// One quiet call, on the cheap end: a session pinned to a strong model must not pay a strong
+    /// price for a yes/no. A cheap call that fails is retried once on the session model, so this
+    /// is never worse than not asking. A failure or any answer other than `plan: yes` means the
+    /// prompt is executed directly.
     fn flow_decide(&mut self) -> Result<bool, ModelError> {
         let mut req = self.request();
         req["tools"] = json!([]);
@@ -1362,18 +1420,32 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req["system"] = json!(format!(
             "{system}\n\n# Flow decide\nDecide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
         ));
-        match self.stream_model_quiet(&req, &mut |_| {}) {
-            Ok(m) => {
-                if self.aborted() || m["stopReason"] == "aborted" {
-                    return Err(ModelError::Aborted);
-                }
-                self.charge(&m);
-                Ok(flow_wants_plan(&text_of(&m)))
-            }
-            Err(ModelError::Aborted) => Err(ModelError::Aborted),
-            Err(_) if self.aborted() => Err(ModelError::Aborted),
-            Err(_) => Ok(false),
+        let session = self.model();
+        let mut try_specs: Vec<Value> = Vec::new();
+        if let Some(cheap) = self.decision_model() {
+            try_specs.push(cheap);
         }
+        try_specs.push(session.clone());
+        for spec in &try_specs {
+            self.lv().model = spec.clone();
+            let outcome = self.stream_model_quiet(&req, &mut |_| {});
+            // whatever the answer, the round itself stays on the model the user chose
+            self.lv().model = session.clone();
+            match outcome {
+                Ok(m) => {
+                    if self.aborted() || m["stopReason"] == "aborted" {
+                        return Err(ModelError::Aborted);
+                    }
+                    self.charge(&m);
+                    return Ok(flow_wants_plan(&text_of(&m)));
+                }
+                Err(ModelError::Aborted) => return Err(ModelError::Aborted),
+                Err(_) if self.aborted() => return Err(ModelError::Aborted),
+                // a dead cheap end is not a reason to skip the question: ask the session model
+                Err(_) => {}
+            }
+        }
+        Ok(false)
     }
 
     fn flow_plan_chain(&self) -> Vec<Value> {
@@ -2296,6 +2368,21 @@ mod tests {
         assert!(!flow_review_clean("[reviewer · session ab]\nfoo.rs:12 resets the page wrong"));
     }
 
+    #[test]
+    fn the_cheap_end_only_buys_when_the_session_is_outside_it() {
+        let cheap = || vec![json!({"id":"m/c1"}), json!({"id":"m/c2"})];
+        // a hard-end session gets the cheap head instead
+        assert_eq!(
+            cheaper_decision(&json!({"id":"m/hard"}), &cheap()),
+            Some(json!({"id":"m/c1"}))
+        );
+        // a session already at or inside the cheap group is left alone
+        assert_eq!(cheaper_decision(&json!({"id":"m/c1"}), &cheap()), None);
+        assert_eq!(cheaper_decision(&json!({"id":"m/c2"}), &cheap()), None);
+        // no cheap group configured: today's behaviour, one call on the session model
+        assert_eq!(cheaper_decision(&json!({"id":"m/hard"}), &[]), None);
+    }
+
     struct FlowTools {
         report: String,
         saw: Arc<Mutex<bool>>,
@@ -2344,6 +2431,7 @@ mod tests {
         );
         a.flow_once = true;
         a.flow_plan_model = Some(json!({"id":"m/plan","cost":{"input":1,"output":2}}));
+        a.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1,"output":2}}));
         a.flow_diff = Some("diff -- foo.rs\n+bug".into());
         a
     }
@@ -2362,6 +2450,62 @@ mod tests {
         let joined = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
         assert!(!joined.contains("[flow]"), "{joined}");
         assert!(!joined.contains("m/plan"));
+    }
+
+    /// The same scripted flow round, but recording which model each call was sent to.
+    fn flow_step_agent(
+        steps: Vec<Result<Value, ModelError>>,
+        tools: FlowTools,
+    ) -> Agent<StepModel, FlowTools, Bus, NoCtx> {
+        let mut a = Agent::new(
+            store(),
+            StepModel { steps, seen: vec![] },
+            tools,
+            Bus(None),
+            NoCtx,
+            json!({"id":"m/session","cost":{"input":1,"output":2}}),
+            ".",
+        );
+        a.flow_once = true;
+        a.flow_plan_model = Some(json!({"id":"m/plan","cost":{"input":1,"output":2}}));
+        a.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1,"output":2}}));
+        a.flow_diff = Some("diff -- foo.rs\n+bug".into());
+        a
+    }
+
+    #[test]
+    fn the_flow_decision_runs_on_the_cheap_end() {
+        let mut a = flow_step_agent(
+            vec![
+                Ok(done(json!([{"type":"text","text":"plan: no"}]), "stop")),
+                Ok(done(json!([{"type":"text","text":"done directly"}]), "stop")),
+            ],
+            FlowTools { report: "没有实质问题".into(), saw: Arc::new(Mutex::new(false)), interrupt: false },
+        );
+        let m = a.prompt("fix the typo", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "done directly");
+        // the yes/no went to the cheap end, the work stayed on the model the user chose
+        assert_eq!(a.model_stream.seen, ["m/cheap", "m/session"]);
+        assert_eq!(a.model()["id"], "m/session");
+    }
+
+    #[test]
+    fn a_dead_cheap_end_still_asks_the_session_model() {
+        let mut a = flow_step_agent(
+            vec![
+                Err(ModelError::Other("m/cheap: HTTP 503 upstream".into())),
+                Ok(done(json!([{"type":"text","text":"plan: yes"}]), "stop")),
+                Ok(done(json!([{"type":"text","text":"change foo.rs"}]), "stop")),
+                Ok(done(json!([{"type":"text","text":"implemented"}]), "stop")),
+            ],
+            FlowTools { report: "没有实质问题".into(), saw: Arc::new(Mutex::new(false)), interrupt: false },
+        );
+        let m = a.prompt("add a filter", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "implemented");
+        // the question is asked again on the session model, then the plan on the plan model
+        assert_eq!(a.model_stream.seen, ["m/cheap", "m/session", "m/plan", "m/session"]);
+        assert!(a.skipped_ids().is_empty(), "a quiet failure must not bench a model");
+        assert_eq!(a.model()["id"], "m/session");
     }
 
     #[test]

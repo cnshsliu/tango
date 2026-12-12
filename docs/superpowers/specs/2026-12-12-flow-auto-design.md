@@ -226,6 +226,18 @@ pub enum Flow { Off, Plan, Auto, AutoModel }   // wire: "off" | "on" | "auto" | 
 - `/flow auto` replies `{level, cheapEnd, hardEnd, effortLevels, note}` so the TUI needs no new
   knowledge to render it.
 
+## Status
+
+Done on `main`: **the decision call no longer runs on the session model.** `flow_decide` asks the
+cheap end (`cheaper_decision`, `groups.fast` through `cheap_chain`, skipped ids passed over), retries
+once on the session model when that cheap call fails, and always restores the session model before
+the round runs; `docs/reference.md` and the handbook row were rewritten with it, and the tests
+`the_flow_decision_runs_on_the_cheap_end`, `a_dead_cheap_end_still_asks_the_session_model` and
+`the_cheap_end_only_buys_when_the_session_is_outside_it` pin it. So the "Decision cost" bullet under
+Tests below is already met, and the ladder has no cost regression waiting in it.
+
+Not built: the ladder itself (`/flow auto`, `auto model`), the nudge, and phases B/A/C.
+
 ## Tests
 
 - **B**: the roster reaches the model — assert a `task{agent:"reasoner"}` request's model id comes from

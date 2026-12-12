@@ -315,12 +315,18 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
 - `/flow [on|off|review]` — this session only (saved in the session log, restored on resume; not the
-  default for a new session). While it is on, a user prompt starts with one short call on the
-  session model and no tools. That call answers `plan: yes` or `plan: no`. `yes` (a design
+  default for a new session). While it is on, a user prompt starts with one short call and no tools,
+  and that call runs on the **cheap end**: the session model when it already sits inside
+  `groups.fast`, otherwise that group's head (a model this process gave up on is passed over). A
+  session pinned to a strong model therefore does not pay a strong price for a yes/no. That call
+  answers `plan: yes` or `plan: no`. `yes` (a design
   choice, a change that crosses modules, or more than one way to do the work) switches to
   `roles.plan` for one tool-free plan, appends it, and switches back. Anything else, including
   a failed decision or no `roles.plan` model, executes on the session model directly. The
-  yes/no decision stays on the session model and does not walk a group. The plan call does,
+  decision uses one model and does not walk a group; when the cheap-end call fails it is asked
+  once more on the session model, so a dead cheap channel cannot silently skip the question, and a
+  quiet failure there never benches a model. With no `groups.fast` (or none of its ids in the
+  catalog) the decision stays on the session model. The plan call does walk a group,
   when `roles.plan` is a group or a list. The harness does not review that diff. `/flow review`
   runs the `reviewer` sub-agent on the current diff whether or not flow is on. The screen says
   `正在复查中` (`Reviewing` in English) when that review starts. Ctrl+C during the review stops it
