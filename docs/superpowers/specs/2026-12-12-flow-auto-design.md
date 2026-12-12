@@ -263,7 +263,18 @@ the round runs; `docs/reference.md` and the handbook row were rewritten with it,
 `the_cheap_end_only_buys_when_the_session_is_outside_it` pin it. So the "Decision cost" bullet under
 Tests below is already met, and the ladder has no cost regression waiting in it.
 
-Not built: the ladder itself (`/flow auto`, `auto model`), the nudge, and phases B/A/C.
+Done on `main`: **the 上交提醒 (nudge) is built** — the count runs at the turn boundary in
+`prompt_loop` (`nudge_due`: the same `call_key` failing twice, or any three failures in a row), a
+refusal (`is_refusal`: plan, read-only, declined) never counts, the line is said once per round, and
+`nudge_notice` names only doors that exist (`hard_agent()` returns a `subAgents` entry whose `model`
+resolves into `hard_chain()`; otherwise the line suggests `/plan` and `/model` and quotes no name).
+`escalationNudge` defaults on. Tests: `the_nudge_lines_name_only_doors_that_exist`,
+`repeated_failures_get_one_escalation_nudge_per_round`, `a_refusal_is_not_a_stumble_and_says_nothing`.
+Not yet measured live: the same 3-run fixture must now show a non-zero trigger rate and a lower token
+total — that re-measurement is the acceptance test for this section, and until it is done the nudge is
+only proven in the unit tests.
+
+Not built: the ladder itself (`/flow auto`, `auto model`), and phases A/C.
 
 Also done, in the same lane: the **other quiet calls were audited against this rule, and they did
 not all move** — there is no single "cheap-end" policy to apply, because each question is priced

@@ -246,7 +246,7 @@ The Chinese below is literal UI text: copy it when implementing, do not invent a
 | 中文 | English | where it lives | why this word |
 | --- | --- | --- | --- |
 | 上交 | escalate / hand off | moving the round's own work up: `task{agent:"reasoner"}`, `/flow auto model` | new — no existing string uses 上交 / 委派 / 转交, so the verb is free |
-| 上交提醒 | nudge | one transcript line: `[flow] 上交提醒 · 同一操作已连续失败 3 次:可用 task{agent:"reasoner"} 把难点上交,或 /flow auto model 按难度换模型。` | `提醒` is already the word for a harness-initiated notice (`/hygiene`: `已不再自动提醒`, `不再提醒`); the line rides the existing `[flow]` prefix, like `[model]` and `[hook]` |
+| 上交提醒 | nudge | one transcript line, once per round: `[flow] 上交提醒 · 已连续失败 3 次:这活可能超出当前模型,可用 task{agent:"reasoner"} 把难点上交(更强的模型,只回结论)。也可以先 `/plan` 写计划再动手。` | `提醒` is already the word for a harness-initiated notice (`/hygiene`: `已不再自动提醒`, `不再提醒`); the line rides the existing `[flow]` prefix, like `[model]` and `[hook]`. Its tail names **only doors that exist**: no hard-end sub-agent in the roster means it suggests `/plan` and `/model` and quotes no name. A refused call (plan mode, read-only, `user declined`) is not a stumble and never starts the count |
 | 按难度自动 | round routing | the level name for `/flow auto` (effort only) and `/flow auto model` (also switches model) | **not** 自动档位: 档位 already means the model's effort level |
 | 档位 | effort level | `/effort [档位\|off]`, the footer, config `efforts`, `这个模型没有可选档位` | existing meaning, untouched. The distinction is exactly this: 档位 is the lever, 按难度自动 is what moves it |
 | 完全放行 | permission `auto` | `/mode auto`, `/auto`, the mode picker | never shortened to 自动 beside 按难度自动 — 完全放行 and 按难度自动 are two different axes (authority vs. model choice) |
@@ -562,6 +562,7 @@ Every key the core reads, what it does and what sets it:
 | `redactSecrets` | secret redaction in tool output (default on) | edit |
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
 | `warming` | idle keep-alives that keep the provider's prompt cache warm. They ride the **session model** on purpose: the cache being kept is that model's, so a cheap-end keep-alive would warm a cache no round hits | edit |
+| `escalationNudge` | the once-per-round 上交提醒 after repeated tool failures (default on; `false` keeps the transcript free of it) | edit |
 | `predictNext` | guess the human's next message after a turn (default on; `false` turns it off). The guess rides the **cheap end** — `groups.fast`, or the session model when it is already there — since a wrong guess only costs an ignored chip | edit |
 | `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
@@ -661,6 +662,19 @@ afterwards and not just inferable from the definition. The built-in
 (`driver`, `subagent`, `longContext`, `plan`) and `/flow`'s plan call on models of their own, and
 `/agents` shows or switches them. A model group name works there too: the sub-agent fails over down
 the group like any other call.
+
+### When a round is above its model: the 上交提醒
+
+`escalationNudge` (default on) watches the round's own stumbles at the turn boundary: the *same* call
+(tool + arguments) failing twice in a row, or any three calls failing in a row. Then it appends one
+note — once per round, never again — naming only the doors that exist: a sub-agent whose `model`
+resolves into the hard end (`roles.thinking`, else `roles.plan`, else `groups.smart`) is quoted by
+name; with no such entry the note suggests `/plan` and `/model` and quotes nothing. A **refused** call
+(plan mode, read-only, a declined permission) is not a stumble and does not count — that round needs
+authority, not strength. Nothing is switched automatically: the line only says the door is there, so a
+run that ignores it behaves exactly as it did before. The measurement behind it: 3 runs of a
+cross-file root-cause bug on a cheap model, 0 spontaneous hand-offs, all three truncated at the round
+cap, 797,689 tokens spent on the two that never passed (`escalating-a-hard-work` spec, *Measured*).
 
 ## The shell behind the `bash` tool
 

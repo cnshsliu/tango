@@ -74,6 +74,73 @@ pub(crate) fn cheaper_decision(current: &Value, cheap: &[Value]) -> Option<Value
     Some(head.clone())
 }
 
+/// A failed call that is really a *refusal* is not a stumble: the model lacks authority, not
+/// strength, and telling it to hand the work up would be wrong advice. These strings come from the
+/// veto paths in `host.rs` (plan, read-only, rule deny, user declined) — the same stringly-typed
+/// classification `modelutil::switch_kind` does for stream errors.
+pub(crate) fn is_refusal(text: &str) -> bool {
+    let t = text.to_lowercase();
+    [
+        "plan mode",
+        "read-only mode",
+        "user declined",
+        "permission",
+        "denied",
+        "refused",
+        "not allowed",
+        "requires approval",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// When the harness tells the model the door exists: the *same* call failing twice, or any three
+/// calls in a row failing. One slip is ordinary work; past that the round is spending tokens on a
+/// problem above the model running it — which is exactly what the 3-run measurement showed (three
+/// runs, zero hand-offs, 797,689 tokens spent on two of them that never passed).
+pub(crate) fn nudge_due(same: usize, any: usize) -> Option<usize> {
+    if same >= 2 {
+        Some(same)
+    } else if any >= 3 {
+        Some(any)
+    } else {
+        None
+    }
+}
+
+/// The 上交提醒 line. It names only doors that are real at this moment: the sub-agent whose
+/// definition points at the hard end when there is one, otherwise the two commands every session
+/// already has. An affordance that is not built yet is never advertised.
+pub(crate) fn nudge_notice(n: usize, agent: Option<&str>, zh: bool) -> String {
+    if zh {
+        match agent {
+            Some(a) => format!(
+                "[flow] 上交提醒 · 已连续失败 {n} 次:这活可能超出当前模型,可用 task{{agent:\"{a}\"}} 把难点上交(更强的模型,只回结论)。也可以先 `/plan` 写计划再动手。"
+            ),
+            None => format!(
+                "[flow] 上交提醒 · 已连续失败 {n} 次:这活可能超出当前模型,可先 `/plan` 写计划,或用 `/model` 换更强的模型继续。"
+            ),
+        }
+    } else {
+        match agent {
+            Some(a) => format!(
+                "[flow] escalation nudge · {n} failed calls in a row: this may be above the current model. Hand the hard part up with task{{agent:\"{a}\"}} (a stronger model, report only), or write a plan with /plan first."
+            ),
+            None => format!(
+                "[flow] escalation nudge · {n} failed calls in a row: this may be above the current model. Write a plan with /plan, or switch to a stronger model with /model."
+            ),
+        }
+    }
+}
+
+/// Same tool, same arguments — the shape of a retry that will fail the same way. Truncated: this
+/// is only compared to itself, and a huge `write` payload should not be hashed whole per turn.
+pub(crate) fn call_key(call: &Value) -> String {
+    let mut s = call["name"].as_str().unwrap_or("").to_string();
+    s.push_str(&serde_json::to_string(&call["input"]).unwrap_or_default());
+    s.chars().take(200).collect()
+}
+
 /// The one line the screen shows when a flow review starts. The reviewer itself may think
 /// for a long time with nothing else on screen.
 pub(crate) fn reviewing_notice(zh: bool) -> &'static str {
@@ -1245,6 +1312,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
+        // the round's own stumble count: identical failures in a row, failures of any kind in a
+        // row, and whether the 上交提醒 has already been said (one per round, never a refrain)
+        let mut same_fail = 0usize;
+        let mut any_fail = 0usize;
+        let mut last_fail = String::new();
+        let mut nudged = false;
         self.reread_held = false;
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
@@ -1364,6 +1437,35 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             if let Some(done) = self.relieve_spin() {
                 return Ok(done);
             }
+            // 上交提醒: the round's own stumbles, counted after the results are in (so the model
+            // reads them as its failures, not the harness's opinion), said once per round at most.
+            // A refusal is not a stumble: plan and read-only want authority, not a stronger model.
+            for (call, res) in calls.iter().zip(results.iter()) {
+                if res["isError"] != json!(true) {
+                    same_fail = 0;
+                    any_fail = 0;
+                    last_fail.clear();
+                    continue;
+                }
+                if is_refusal(&text_blocks(res)) {
+                    continue;
+                }
+                any_fail += 1;
+                let key = call_key(call);
+                same_fail = if key == last_fail { same_fail + 1 } else { 1 };
+                last_fail = key;
+            }
+            if !nudged && self.escalation_nudge_on() {
+                if let Some(n) = nudge_due(same_fail, any_fail) {
+                    nudged = true;
+                    let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+                    let zh = crate::serve::interface_language(
+                        cfg["language"].as_str().unwrap_or("auto"),
+                    ) == "zh";
+                    let agent = self.hard_agent();
+                    self.append_wait_note(&nudge_notice(n, agent.as_deref(), zh));
+                }
+            }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
     }
@@ -1403,6 +1505,69 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             return None;
         }
         cheaper_decision(&self.model(), &self.cheap_chain())
+    }
+
+    /// The hard end as configured: `roles.thinking`, else `roles.plan`, else `groups.smart`. Empty
+    /// when none of them resolves, which is what makes the 上交提醒 fall back to `/plan` and
+    /// `/model` instead of naming a door that leads nowhere.
+    fn hard_chain(&self) -> Vec<Value> {
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let models = crate::config::load_models();
+        let groups = cfg["groups"].clone();
+        for key in ["thinking", "plan"] {
+            let v = &cfg["roles"][key];
+            if v.is_null() {
+                continue;
+            }
+            if let Ok(chain) = crate::config::model_chain(v, &models, &groups) {
+                if !chain.is_empty() {
+                    return chain;
+                }
+            }
+        }
+        crate::config::model_chain(&groups["smart"], &models, &groups).unwrap_or_default()
+    }
+
+    /// `escalationNudge` (default on): the once-per-round 上交提醒. Off for anyone who wants the
+    /// transcript to hold nothing they did not ask for.
+    fn escalation_nudge_on(&self) -> bool {
+        crate::project_config::resolve_config(&self.cwd()).0["escalationNudge"]
+            .as_bool()
+            .unwrap_or(true)
+    }
+
+    /// A sub-agent the model can hand the hard part to *today*: one whose definition points at the
+    /// hard end. `None` when the roster has no such entry — otherwise the nudge would name a
+    /// delegate that runs on the same cheap model it is escaping.
+    fn hard_agent(&self) -> Option<String> {
+        if !self.tools.has("task") {
+            return None;
+        }
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let models = crate::config::load_models();
+        let ids: Vec<String> = self
+            .hard_chain()
+            .iter()
+            .filter_map(|m| m["id"].as_str().map(str::to_string))
+            .collect();
+        if ids.is_empty() {
+            return None;
+        }
+        cfg["subAgents"]
+            .as_array()?
+            .iter()
+            .find_map(|a| {
+                let name = a["name"].as_str()?.trim();
+                let raw = a["model"].as_str()?.trim();
+                if name.is_empty() || raw.is_empty() {
+                    return None;
+                }
+                let chain =
+                    crate::config::model_chain(&json!(raw), &models, &cfg["groups"]).ok()?;
+                let first = chain.first()?;
+                let head = first["id"].as_str()?;
+                ids.iter().any(|i| i == head).then(|| name.to_string())
+            })
     }
 
     /// One quiet harness question on the cheap end: tried on the cheap group's head first, then
@@ -2389,6 +2554,134 @@ mod tests {
         assert_eq!(reviewing_notice(false), "Reviewing");
         assert!(flow_review_clean("[reviewer · session ab]\n没有实质问题"));
         assert!(!flow_review_clean("[reviewer · session ab]\nfoo.rs:12 resets the page wrong"));
+    }
+
+    /// A tool that only fails, the way a command does when the problem is above the model.
+    struct FailTools;
+    impl ToolExec for FailTools {
+        fn has(&self, name: &str) -> bool {
+            name == "bash"
+        }
+        fn schemas(&self) -> Vec<Value> {
+            vec![json!({"name":"bash"})]
+        }
+        fn writes(&self, _: &str, _: &Value) -> bool {
+            true
+        }
+        fn execute(
+            &mut self,
+            _: &str,
+            _: &Value,
+            _: &str,
+            _: &str,
+            _: &Arc<AtomicBool>,
+            _: Option<std::time::Instant>,
+        ) -> Result<Value, String> {
+            Ok(json!({"content":[{"type":"text","text":"Traceback: KeyError 'tokens'"}],"isError":true}))
+        }
+    }
+
+    /// A call that was *refused* is not a stumble: plan mode wants authority, not a smarter model.
+    struct VetoTools;
+    impl ToolExec for VetoTools {
+        fn has(&self, name: &str) -> bool {
+            name == "bash"
+        }
+        fn schemas(&self) -> Vec<Value> {
+            vec![json!({"name":"bash"})]
+        }
+        fn writes(&self, _: &str, _: &Value) -> bool {
+            true
+        }
+        fn execute(
+            &mut self,
+            _: &str,
+            _: &Value,
+            _: &str,
+            _: &str,
+            _: &Arc<AtomicBool>,
+            _: Option<std::time::Instant>,
+        ) -> Result<Value, String> {
+            Ok(json!({"content":[{"type":"text","text":"plan mode — research only; /plan off to execute"}],"isError":true}))
+        }
+    }
+
+    fn nudge_agent(replies: Vec<Value>, tools: impl ToolExec + 'static) -> Agent<ScriptModel, impl ToolExec, Bus, NoCtx> {
+        Agent::new(
+            store(),
+            ScriptModel(replies),
+            tools,
+            Bus(None),
+            NoCtx,
+            json!({"id":"m/session","cost":{"input":1,"output":2}}),
+            ".",
+        )
+    }
+
+    fn flow_notes(a: &Agent<ScriptModel, impl ToolExec, Bus, NoCtx>) -> Vec<String> {
+        a.store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| text_blocks(m))
+            .filter(|t| t.starts_with("[flow] "))
+            .collect()
+    }
+
+    fn same_call() -> Value {
+        json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"python3 run_tests.py"}}])
+    }
+
+    #[test]
+    fn the_nudge_lines_name_only_doors_that_exist() {
+        assert_eq!(nudge_due(1, 1), None);
+        assert_eq!(nudge_due(1, 2), None, "one slip of each kind is ordinary work");
+        assert_eq!(nudge_due(2, 2), Some(2), "the same failing call twice is a wall");
+        assert_eq!(nudge_due(1, 3), Some(3), "three different failures in a row is a wall");
+        assert!(is_refusal("plan mode — research only; /plan off to execute"));
+        assert!(is_refusal("read-only mode: only read-only sub-agents (explore)"));
+        assert!(is_refusal("user declined (needs approval)"));
+        assert!(!is_refusal("Traceback: KeyError 'tokens'"));
+        // the reasoner door is named only when the caller found one
+        assert!(nudge_notice(3, Some("reasoner"), true).contains("task{agent:\"reasoner\"}"));
+        assert!(!nudge_notice(3, None, true).contains("reasoner"));
+        assert!(nudge_notice(3, None, true).contains("/plan"));
+        assert!(nudge_notice(3, None, false).contains("/model"));
+    }
+
+    #[test]
+    fn repeated_failures_get_one_escalation_nudge_per_round() {
+        let mut a = nudge_agent(
+            vec![
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(json!([{"type":"text","text":"stopped guessing"}]), "stop"),
+            ],
+            FailTools,
+        );
+        let m = a.prompt("make it pass", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "stopped guessing");
+        let notes = flow_notes(&a);
+        assert_eq!(notes.len(), 1, "a nudge is said once, not every turn: {notes:?}");
+        assert!(notes[0].starts_with("[flow] "), "{notes:?}");
+    }
+
+    #[test]
+    fn a_refusal_is_not_a_stumble_and_says_nothing() {
+        let mut a = nudge_agent(
+            vec![
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(same_call(), "tool_use"),
+                done(json!([{"type":"text","text":"planning instead"}]), "stop"),
+            ],
+            VetoTools,
+        );
+        a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
+        assert!(flow_notes(&a).is_empty(), "plan vetoes must not read as incapacity");
     }
 
     #[test]
