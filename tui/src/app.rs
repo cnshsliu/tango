@@ -2841,6 +2841,8 @@ pub struct App {
     perm_wrap_w: usize,
     /// where the permission request was drawn last frame (inside the input box)
     perm_area: Rect,
+    /// where the full-access ack was drawn last frame
+    ack_area: Rect,
     /// alt+e armed: the destructive confirm (interrupt + code rollback) waits
     /// for a second press
     editlast_armed: bool,
@@ -3060,6 +3062,7 @@ impl App {
             perm_scroll: 0,
             perm_wrap_w: 76,
             perm_area: Rect::default(),
+            ack_area: Rect::default(),
             editlast_armed: false,
             exit_armed: None,
             prompt_menu: None,
@@ -13642,6 +13645,24 @@ impl App {
         dialog_width(width).max(3)
     }
 
+    /// Rows the full-access acknowledgement needs inside the input box: intro, a blank,
+    /// the three risks, a blank, the warning and the checkbox row. 0 when it is not up.
+    fn ack_panel_height(&self) -> u16 {
+        u16::from(self.full_access.is_some()) * 9
+    }
+
+    fn ack_title(&self) -> String {
+        t("⚠ 要启用完全放行吗？", "⚠ Turn on full access?").to_string()
+    }
+
+    fn ack_keys(&self) -> String {
+        if self.full_access == Some(true) {
+            t("enter 确认启用 · esc 取消", "enter confirm · esc cancel").to_string()
+        } else {
+            t("空格 勾选了解风险 · esc 取消", "space tick · esc cancel").to_string()
+        }
+    }
+
     /// What a permission request shows inside the input box: its title, the keys on the
     /// rule, and the body rows (what it wants, why, a window of the command, the other keys).
     fn perm_view(&self, width: u16, term_h: u16) -> Option<(String, String, Vec<Line<'static>>, Vec<String>, usize)> {
@@ -14315,7 +14336,8 @@ impl App {
         // the permission request is the most urgent thing the box can hold: when it is up it
         // takes the rule, and the picker / choices panels fall back to their own framed look
         let perm_h = self.perm_panel_height(area.width, area.height);
-        let pick_h = if perm_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
+        let ack_h = if perm_h == 0 { self.ack_panel_height() } else { 0 };
+        let pick_h = if perm_h == 0 && ack_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -14325,12 +14347,13 @@ impl App {
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + pick_h + 3 + 1),
-            perm_h > 0 || pick_h > 0,
+            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + ack_h + pick_h + 3 + 1),
+            perm_h > 0 || ack_h > 0 || pick_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
                 + pick_h as usize
+                + ack_h as usize
                 + perm_h as usize
                 + todo_h as usize
                 + jump_h as usize
@@ -14338,7 +14361,7 @@ impl App {
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, pick_a, panel_a, input_a, footer_a, status_a] =
+        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, ack_a, pick_a, panel_a, input_a, footer_a, status_a] =
             Layout::vertical([
                 Constraint::Min(1),
                 Constraint::Length(jump_h),
@@ -14346,6 +14369,7 @@ impl App {
                 Constraint::Length(note_h),
                 Constraint::Length(todo_h),
                 Constraint::Length(perm_h),
+                Constraint::Length(ack_h),
                 Constraint::Length(pick_h),
                 Constraint::Length(panel_h),
                 Constraint::Length(input_h),
@@ -14356,6 +14380,7 @@ impl App {
         self.queue_area = queue_a;
         self.note_area = note_a;
         self.perm_area = perm_a;
+        self.ack_area = ack_a;
         if perm_h > 0 {
             // inside the box: the rule (drawn with the input below) carries the title and
             // y/n/esc; the body sits between the box's spines, like the choices rows
@@ -15396,7 +15421,7 @@ impl App {
                 f.render_widget(Paragraph::new(format!("{badge} {}. {head}", i + 1)).style(style), Rect { x: inner.x, y, width: inner.width, height: 1 });
                 y += 1;
             }
-            for (n, when, text) in self.someday_items.iter().take(3) {
+            for (_, when, text) in self.someday_items.iter().take(3) {
                 if y >= inner.y + inner.height {
                     break;
                 }
@@ -15587,9 +15612,12 @@ impl App {
         let panel_open =
             self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0;
         let perm_open = perm_h > 0;
+        let ack_open = ack_h > 0 && self.full_access.is_some();
         let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
+        } else if ack_open {
+            ack_a.y
         } else if pick_open {
             pick_a.y
         } else if panel_open {
@@ -15597,7 +15625,7 @@ impl App {
         } else {
             input_a.y
         };
-        let rule_right: Vec<Span<'static>> = if perm_open || pick_open || panel_open {
+        let rule_right: Vec<Span<'static>> = if perm_open || ack_open || pick_open || panel_open {
             Vec::new()
         } else if let Some(tp) = tip {
             vec![Span::styled(format!(" {tp} ─"), dash)]
@@ -15631,6 +15659,8 @@ impl App {
         let mut rule_row = Self::rule_line(
             &if perm_open {
                 self.perm_view(area.width, area.height).map(|v| v.0).unwrap_or_default()
+            } else if ack_open {
+                self.ack_title()
             } else if pick_open {
                 self.picker_title().to_string()
             } else if panel_open {
@@ -15678,6 +15708,15 @@ impl App {
             if w >= 8 {
                 let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
                 let found = crate::dialog::draw_hint_row(f, &perm_keys, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
+        if ack_open {
+            let keys = self.ack_keys();
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            if w >= 8 {
+                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
         }
@@ -16057,21 +16096,29 @@ impl App {
 
         // the full-access (auto) acknowledgement dialog
         if let Some(ack) = self.full_access {
-            let w = dialog_width(area.width);
-            let h = (12 + HINT_ROWS).min(area.height);
-            let popup = Rect {
-                x: (area.width.saturating_sub(w)) / 2,
-                y: (area.height.saturating_sub(h)) / 2,
-                width: w,
-                height: h,
-            };
-            let hint = if ack {
-                t("enter 确认启用 · esc 取消", "enter confirm · esc cancel").to_string()
+            // inside the input box, like every other prompt that needs an answer from you
+            let inner = if ack_h > 0 {
+                let at = Rect {
+                    x: INPUT_X,
+                    y: ack_a.y + 1,
+                    width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                    height: ack_h,
+                };
+                self.input_spines(f, Rect { x: 0, y: at.y, width: area.width, height: ack_h });
+                at
             } else {
-                t("空格 勾选了解风险 · esc 取消", "space tick that you understand the risks · esc cancel").to_string()
+                let w = dialog_width(area.width);
+                let h = (12 + HINT_ROWS).min(area.height);
+                let popup = Rect {
+                    x: (area.width.saturating_sub(w)) / 2,
+                    y: (area.height.saturating_sub(h)) / 2,
+                    width: w,
+                    height: h,
+                };
+                self.modal_rect = Some(popup);
+                let (at, ak) = (self.ack_title(), self.ack_keys());
+                dialog_frame(&mut self.hint_buttons, f, popup, &at, &ak, self.theme)
             };
-            self.modal_rect = Some(popup);
-            let inner = dialog_frame(&mut self.hint_buttons, f, popup, t("⚠ 要启用完全放行吗？", "⚠ Turn on full access?"), &hint, self.theme);
             let mut body = vec![
                 Line::from(Span::styled(
                     t("启用后，任务可以直接执行以下操作，无需逐次请求你确认：", "Once it is on, tasks can do the following without asking you each time:"),
@@ -20532,6 +20579,49 @@ mod tests {
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "set_model");
         assert_eq!(sent["modelId"], "zhipu-plan/glm-5.4");
+    }
+
+    #[test]
+    fn the_full_access_acknowledgement_is_inside_the_input_box() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.full_access = Some(false);
+        let mut t = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let lines_before = app.lines.len();
+        // no scrim: the conversation stays readable while you read the risks
+        assert!(app.modal_rect.is_none(), "not a modal");
+        // the ack is the top of the input box: its rows end where the input's begin
+        let box_top = app.ack_area.y;
+        assert!(box_top > 0 && app.ack_area.height >= 9, "{:?}", app.ack_area);
+        let rule: String = (0..110u16)
+            .map(|x| t.backend().buffer()[(x, box_top)].symbol().to_string())
+            .collect();
+        assert!(rule.contains('╭') && rule.replace(' ', "").contains("⚠要启用完全放行吗？"), "the title is on the rule: {rule}");
+        // the checkbox and 启用 are hit targets inside the box, above the input rows
+        assert_eq!(app.full_access_buttons.len(), 2, "{:?}", app.full_access_buttons);
+        for (r, _) in &app.full_access_buttons {
+            assert!(*r != Rect::default(), "{r:?}");
+            // the box's last content row is the one the input's own rows begin on
+            assert!(r.y <= app.input_area.y, "inside the box: {r:?} vs {:?}", app.input_area);
+            assert!(r.y >= box_top, "inside the box: {r:?}");
+        }
+        let rows: Vec<String> = (0..28u16)
+            .map(|y| (0..110u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .collect();
+        let screen = rows.join("\n").replace(' ', "");
+        assert!(screen.contains("我已了解风险"), "the checkbox is inside: {screen}");
+        assert!(screen.contains("启用"), "and the enable button too: {screen}");
+        // space ticks it; the rule then names enter as the next step
+        app.key(KeyCode::Char(' ').into(), &mut serve);
+        assert_eq!(app.full_access, Some(true));
+        t.draw(|f| app.draw(f)).unwrap();
+        let rows: Vec<String> = (0..28u16)
+            .map(|y| (0..110u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .collect();
+        assert!(rows.join("\n").replace(' ', "").contains("enter确认启用"), "the rule says what is next");
+        assert_eq!(app.lines.len(), lines_before, "nothing was added to the transcript");
     }
 
     #[test]
