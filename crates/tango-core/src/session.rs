@@ -281,6 +281,14 @@ impl SessionStore {
         self.append(e)
     }
 
+    /// Audit metadata only: neither a chat message nor a change to the resume model.
+    pub(crate) fn record_judge(
+        &mut self, purpose: &str, model_id: &str, route: &str, status: &str,
+    ) -> std::io::Result<()> {
+        self.append(json!({"kind":"judge", "ts":self.now(), "purpose":purpose,
+            "modelId":model_id, "route":route, "status":status}))
+    }
+
     pub fn set_model(&mut self, model_id: &str) -> std::io::Result<()> {
         self.append(json!({ "kind": "model", "ts": self.now(), "modelId": model_id }))
     }

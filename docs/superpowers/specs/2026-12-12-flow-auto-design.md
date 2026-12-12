@@ -272,7 +272,17 @@ pub enum Flow { Off, Plan, Auto, AutoModel }   // wire: "off" | "on" | "auto" | 
 
 ## Status
 
-Done on `main`: **the decision call no longer runs on the session model.** `flow_decide` asks the
+**Runtime audit:** `flow` and `predict` write one `kind: judge` session entry per attempt with
+`ts`, `purpose`, `modelId`, `route` and `status`. This is not a model switch. See *Checking which
+model answered a judgment* in the reference. A two-endpoint serve test checks both the requests
+received and the persisted log. Flow accounting uses the answering model's prices.
+
+**Nudge re-test:** In three runs per version, neither the error-only trigger (e3) nor the added
+repeat trigger (e4) emitted a nudge or resulted in a hand-off. The original test's PASS marker
+appeared in 3/3 and 2/3 logs respectively; one e3 and two e4 runs hit the cap. This fixture does
+not establish whether a model would act on a reminder it actually saw, or what a hand-off costs.
+
+Done on `main`: **the decision prefers fast.** `flow_decide` asks the
 cheap end (`cheaper_decision`, `groups.fast` through `cheap_chain`, skipped ids passed over), retries
 once on the session model when that cheap call fails, and always restores the session model before
 the round runs; `docs/reference.md` and the handbook row were rewritten with it, and the tests

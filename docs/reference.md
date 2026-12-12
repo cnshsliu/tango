@@ -454,6 +454,21 @@ model extra text, `{"decision": "block", "reason": "…"}` works like exit 2, an
 `crates/tango-core/src/host_hook_tests.rs` has one test per event through the real bus — a new
 event needs one (see "Adding a hook event" below).
 
+### Checking which model answered a judgment
+
+The session JSONL records one `judge` entry per completed model attempt for the `/flow` plan
+check (`purpose: flow`) and Likely next replies (`purpose: predict`). Inspect the log directly:
+
+```sh
+jq -c 'select(.kind == "judge")' "${TANGO_HOME:-$HOME/.tango}/sessions/<session-id>.jsonl"
+```
+
+`ts` timestamps the attempt, `modelId` identifies the model called. `route` is `fast` (borrowed),
+`session_fast` (already in fast), `no_fast` (no usable fast model), or `session_retry` (after a
+failed fast call). `status` is `ok`, `error`, `blocked` or `aborted`; `ok` means a response came
+back, not that the answer parsed. A retry has its own entry. These records contain no prompts,
+answers, error bodies or credentials. They neither enter chat history nor select a model on resume.
+
 ## Serve protocol (the UI seam)
 
 `tango serve` speaks a typed JSONL protocol on stdin/stdout: one JSON frame per line. The TUI, the

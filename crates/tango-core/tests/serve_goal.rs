@@ -172,6 +172,43 @@ fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
 }
 
 #[test]
+fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
+    let session_hits = Arc::new(AtomicUsize::new(0));
+    let fast_hits = Arc::new(AtomicUsize::new(0));
+    let h = home_counting("judge", session_hits.clone());
+    let path = h.join("models.json");
+    let mut models: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut fast = models[0].clone();
+    fast["id"] = json!("mock/fast");
+    fast["model"] = json!("fast");
+    fast["baseUrl"] = json!(fake_model_counting(fast_hits.clone()));
+    models.push(fast);
+    std::fs::write(path, serde_json::to_vec(&models).unwrap()).unwrap();
+    let cfg = json!({"groups":{"fast":["mock/fast"]}, "predictNext":true,
+        "warming":false, "snapshotAsk":false});
+    std::fs::write(h.join("config.json"), cfg.to_string()).unwrap();
+    let mut s = start(&h, None);
+    let log = h.join("sessions").join(format!("{}.jsonl", s.session));
+    assert_eq!(s.cmd(json!({"cmd":"flow", "on":"on"}))["ok"], true);
+    assert_eq!(s.cmd(json!({"cmd":"prompt", "text":"hello"}))["ok"], true);
+    s.wait(|v| v["type"] == "predict", "prediction");
+    s.shutdown();
+    assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(session_hits.load(Ordering::SeqCst), 1);
+    let judges: Vec<Value> = std::fs::read_to_string(log).unwrap().lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| e["kind"] == "judge").collect();
+    assert_eq!(judges.len(), 2);
+    for (entry, purpose) in judges.iter().zip(["flow", "predict"]) {
+        assert_eq!(entry["purpose"], purpose);
+        assert_eq!(entry["modelId"], "mock/fast");
+        assert_eq!(entry["route"], "fast");
+        assert_eq!(entry["status"], "ok");
+    }
+    let _ = std::fs::remove_dir_all(h);
+}
+
+#[test]
 fn a_goal_is_still_there_after_a_restart_or_a_quit_and_resume() {
     let h = home();
     let mut s = start(&h, None);

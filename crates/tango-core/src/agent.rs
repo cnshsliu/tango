@@ -560,12 +560,16 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn charge(&mut self, message: &Value) {
+        self.charge_for(message, &self.model());
+    }
+
+    fn charge_for(&mut self, message: &Value, model: &Value) {
         let usage = if message["usage"].is_object() {
             message["usage"].clone()
         } else {
             json!({"input":0,"output":0})
         };
-        let cost = cost_usd(&self.model(), &usage);
+        let cost = cost_usd(model, &usage);
         self.add_cost(cost);
         self.emit(
             "turn_end",
@@ -771,7 +775,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, true, true)
+        self.stream_model_with(req, on_event, true, None)
     }
 
     /// The same, for a request the user did not ask for (the next-message prediction, session
@@ -782,7 +786,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, false, false)
+        self.stream_model_with(req, on_event, false, Some(self.model()))
     }
 
     fn skip_list(&self) -> Shared<Vec<String>> {
@@ -880,16 +884,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
         announce: bool,
-        failover: bool,
+        quiet_model: Option<Value>,
     ) -> Result<Value, ModelError> {
-        let chain = if failover {
-            self.walk_chain()
+        // A quiet call borrows a spec, not Live.model: a concurrent /model must survive it.
+        let failover = quiet_model.is_none();
+        let (chain, mut at) = if let Some(spec) = quiet_model {
+            (vec![spec], 0)
         } else {
-            vec![self.model()]
-        };
-        let mut at = {
+            let chain = self.walk_chain();
             let id = self.model()["id"].clone();
-            chain.iter().position(|m| m["id"] == id).unwrap_or(0)
+            let at = chain.iter().position(|m| m["id"] == id).unwrap_or(0);
+            (chain, at)
         };
         let mut tried: Vec<String> = Vec::new();
         let mut last: Option<ModelError> = None;
@@ -1505,6 +1510,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// The cheap end as configured — the required judge for the quiet calls. `groups.fast` through
     /// the same resolver `/model` uses, minus the ids this process has given up on; empty means
     /// there is no fast model to ask, and the caller falls back to the session model.
+    #[cfg(not(test))]
     fn cheap_chain(&self) -> Vec<Value> {
         let cfg = crate::project_config::resolve_config(&self.cwd()).0;
         let models = crate::config::load_models();
@@ -1518,19 +1524,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         usable_except(&chain, &skipped)
     }
 
-    /// Which model the quiet judgment runs on. Fast is the rule, not a preference: when the session
-    /// model is not already one of the usable fast ids, the judgment goes to the fast group's head.
-    /// `None` — the session model answers — only when `groups.fast` is undefined, none of its ids
-    /// resolve against the catalog, or every one of them is a model this process gave up on.
-    fn decision_model(&self) -> Option<Value> {
+    fn judge_routes(&self) -> Vec<(Value, &'static str)> {
+        let session = self.model();
         #[cfg(test)]
-        if let Some(m) = &self.flow_decide_model {
-            if m["id"].as_str() != self.model()["id"].as_str() {
-                return Some(m.clone());
-            }
-            return None;
+        let fast = self.flow_decide_model.clone().into_iter().collect::<Vec<_>>();
+        #[cfg(not(test))]
+        let fast = self.cheap_chain();
+        if let Some(first) = cheaper_decision(&session, &fast) {
+            vec![(first, "fast"), (session, "session_retry")]
+        } else if fast.is_empty() {
+            vec![(session, "no_fast")]
+        } else {
+            vec![(session, "session_fast")]
         }
-        cheaper_decision(&self.model(), &self.cheap_chain())
     }
 
     /// The hard end as configured: `roles.thinking`, else `roles.plan`, else `groups.smart`. Empty
@@ -1603,31 +1609,38 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// reason is written where the call is made.
     pub(crate) fn stream_model_quiet_cheap(
         &mut self,
+        purpose: &str,
         req: &Value,
-        on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        let session = self.model();
-        let mut try_specs: Vec<Value> = Vec::new();
-        if let Some(cheap) = self.decision_model() {
-            try_specs.push(cheap);
-        }
-        try_specs.push(session.clone());
-        let last = try_specs.len() - 1;
-        for (i, spec) in try_specs.iter().enumerate() {
-            self.lv().model = spec.clone();
-            let outcome = self.stream_model_quiet(req, on_event);
-            // whatever answered, the round itself stays on the model the user chose
-            self.lv().model = session.clone();
+        for (spec, route) in self.judge_routes() {
+            let outcome = self.stream_model_with(req, &mut |_| {}, false, Some(spec.clone()));
+            let status = match &outcome {
+                _ if self.aborted() => "aborted",
+                Err(ModelError::Aborted) => "aborted",
+                Err(_) => "error",
+                Ok(m) if m["stopReason"] == "aborted" => "aborted",
+                Ok(m) if m["stopReason"] == "content_filter" => "blocked",
+                Ok(_) => "ok",
+            };
+            let id = spec["id"].as_str().unwrap_or("?");
+            if let Err(e) = self.st().record_judge(purpose, id, route, status) {
+                eprintln!("judge log: {e}");
+            }
+            if status == "aborted" {
+                return Err(ModelError::Aborted);
+            }
             match outcome {
-                Ok(m) => return Ok(m),
-                Err(ModelError::Aborted) => return Err(ModelError::Aborted),
-                Err(_) if self.aborted() => return Err(ModelError::Aborted),
-                Err(e) if i == last => return Err(e),
-                // a dead cheap end is not a reason to skip the question: ask the session model
-                Err(_) => {}
+                Err(_) if route == "fast" => continue,
+                Ok(m) => {
+                    if purpose == "flow" {
+                        self.charge_for(&m, &spec);
+                    }
+                    return Ok(m);
+                }
+                Err(e) => return Err(e),
             }
         }
-        Err(ModelError::Other("nothing to ask".into()))
+        unreachable!("the session is always available as a judge")
     }
 
     /// One quiet call on the cheap end: a session pinned to a strong model must not pay a strong
@@ -1644,14 +1657,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req["system"] = json!(format!(
             "{system}\n\n# Flow decide\nDecide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
         ));
-        match self.stream_model_quiet_cheap(&req, &mut |_| {}) {
-            Ok(m) => {
-                if self.aborted() || m["stopReason"] == "aborted" {
-                    return Err(ModelError::Aborted);
-                }
-                self.charge(&m);
-                Ok(flow_wants_plan(&text_of(&m)))
-            }
+        match self.stream_model_quiet_cheap("flow", &req) {
+            Ok(m) => Ok(flow_wants_plan(&text_of(&m))),
             Err(ModelError::Aborted) => Err(ModelError::Aborted),
             Err(_) if self.aborted() => Err(ModelError::Aborted),
             Err(_) => Ok(false),
@@ -2948,8 +2955,52 @@ mod tests {
         assert_eq!(text_of(&m), "implemented");
         // the question is asked again on the session model, then the plan on the plan model
         assert_eq!(a.model_stream.seen, ["m/cheap", "m/session", "m/plan", "m/session"]);
+        let st = a.st();
+        let disk = SessionStore::open(&st.dir, &st.id).unwrap();
+        let judges: Vec<_> = disk.entries().iter().filter(|e| e["kind"] == "judge").collect();
+        assert_eq!(judges.len(), 2);
+        for (e, id, route, status) in [
+            (judges[0], "m/cheap", "fast", "error"),
+            (judges[1], "m/session", "session_retry", "ok"),
+        ] {
+            assert_eq!(e["purpose"], "flow");
+            assert_eq!(e["modelId"], id);
+            assert_eq!(e["route"], route);
+            assert_eq!(e["status"], status);
+            assert!(e["ts"].is_string());
+            assert!(!e.to_string().contains("upstream"));
+        }
+        drop(st);
         assert!(a.skipped_ids().is_empty(), "a quiet failure must not bench a model");
         assert_eq!(a.model()["id"], "m/session");
+    }
+
+    #[test]
+    fn judge_records_session_routes_and_does_not_retry_an_abort() {
+        for (fast, route) in [(None, "no_fast"), (Some(json!({"id":"m/a"})), "session_fast")] {
+            let mut a = chain_agent(vec![Ok(done(json!([]), "stop"))]);
+            a.flow_decide_model = fast;
+            a.stream_model_quiet_cheap("predict", &json!({})).unwrap();
+            assert_eq!(a.st().entries().last().unwrap()["route"], route);
+            assert_eq!(a.model_stream.seen, ["m/a"]);
+        }
+        let mut a = chain_agent(vec![Err(ModelError::Aborted)]);
+        a.flow_decide_model = Some(json!({"id":"m/cheap"}));
+        assert!(matches!(a.flow_decide(), Err(ModelError::Aborted)));
+        assert_eq!(a.st().entries().last().unwrap()["status"], "aborted");
+        assert_eq!(a.model_stream.seen, ["m/cheap"]);
+    }
+
+    #[test]
+    fn flow_charges_the_judge_not_the_session() {
+        let reply = done(json!([{"type":"text","text":"plan: no"}]), "stop");
+        let fast = json!({"id":"m/cheap", "cost":{"input":1,"output":2}});
+        let expected = cost_usd(&fast, &reply["usage"]);
+        assert!(expected > 0.0);
+        let mut a = chain_agent(vec![Ok(reply)]);
+        a.flow_decide_model = Some(fast);
+        assert!(!a.flow_decide().unwrap());
+        assert_eq!(a.total_cost_usd(), expected);
     }
 
     /// The same helper the prediction job calls: the cheap end answers, the round is untouched,
@@ -2962,7 +3013,18 @@ mod tests {
         ))]);
         a.flow_decide_model = Some(json!({"id": "m/cheap"}));
         let req = json!({"system":"s","messages":[],"tools":[],"maxTokens":64});
-        let m = a.stream_model_quiet_cheap(&req, &mut |_| {}).unwrap();
+        let m = a.stream_model_quiet_cheap("predict", &req).unwrap();
+        let st = a.st();
+        let disk = SessionStore::open(&st.dir, &st.id).unwrap();
+        drop(st);
+        let entry = disk.entries().last().unwrap();
+        assert_eq!(entry["kind"], "judge");
+        assert_eq!(entry["purpose"], "predict");
+        assert_eq!(entry["route"], "fast");
+        assert_eq!(entry["modelId"], "m/cheap");
+        assert_eq!(entry.as_object().unwrap().len(), 6);
+        assert!(disk.messages().is_empty());
+        assert_eq!(disk.last_model(), None);
         assert_eq!(text_of(&m), "[\"go on\"]");
         assert_eq!(a.model_stream.seen, ["m/cheap"]);
         assert_eq!(a.model()["id"], "m/a", "the round keeps the session model");

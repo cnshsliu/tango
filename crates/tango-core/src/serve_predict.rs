@@ -1,5 +1,5 @@
-//! Predict what the user will type next: one quiet model call after a turn, no tools, nothing
-//! written to the session. One option → ghost text in the input (Tab accepts); several → the
+//! Predict what the user will type next after a turn. Only judge metadata, not the suggestions,
+//! goes in the session log. One option → ghost text in the input (Tab accepts); several → the
 //! TUI's quick-reply picker. `predictNext: false` in config turns it off.
 use super::*;
 
@@ -49,7 +49,7 @@ impl Serve {
         // This one rides the cheap end: it guesses what the *human* will type, over the last few
         // messages only, and a wrong guess costs an ignored chip — so a strong session model has
         // nothing to gain from answering it.
-        let Ok(msg) = agent.stream_model_quiet_cheap(&req, &mut |_| {}) else {
+        let Ok(msg) = agent.stream_model_quiet_cheap("predict", &req) else {
             return;
         };
         if msg["stopReason"] != "stop" {
