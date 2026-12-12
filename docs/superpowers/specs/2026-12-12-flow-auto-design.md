@@ -98,15 +98,15 @@ reminds. The count as built (`agent.rs`, at the turn boundary of `prompt_loop`):
 
 - the same call (tool + arguments) failing **twice** in a row (`isError`);
 - any three calls in a row failing;
-- the same call returning **byte-identical output three times**.
+- three consecutive matching tool/input and output prefixes (200 and 240 characters);
+- the same named test failing on a later tool turn after an edit/write, without an intervening pass.
 
-The third signal is the one the live runs forced on this design. The first version counted only
-`isError`, and the measurement came back: a session that ran a failing test 5 times over produced
-**17 tool results and 0 errors**. The reason is the model's own habit — `python3 run_tests.py;
-echo "EXIT=$?"` — the shell exits with the `echo`'s status, so a red test suite arrives as a successful
-tool result every time. An error counter alone never fires on precisely the rounds it was built for;
-repetition is the signal that needs no exit code and no keyword matching. A changed output is progress,
-however slow, so the pair includes the result text (first 240 chars).
+The e3/e4 logs contained 89 tool results, none flagged as errors. Pipelines and trailing `echo`
+masked the test exit codes. In e4 run 3, steps 4, 10 and 12 all reported `FAIL test_four_calls_over_time`,
+but edits separated the calls and `tail` became `grep`. Conversely, failures in other runs included
+intentional tests against old source. Track standalone verdicts by name, not total FAIL mentions.
+Ignore obvious Git restore probes and clear a name on PASS. Prefer the configured read-only `reasoner`
+over a specialist reviewer on the same smart group; the reminder is never a delegation itself.
 
 Excluded on purpose: a **refused** call. `is_refusal` drops plan-mode, read-only and declined-permission
 results from the count — that round needs authority, not a stronger model, and telling it to hand the
@@ -115,8 +115,8 @@ work up would be wrong advice.
 The line, once per round, on the `[flow]` prefix it shares with the plan notice:
 `[flow] 上交提醒 · 已连续失败 3 次:这活可能超出当前模型,可用 task{agent:"reasoner"} 把难点上交(更强的模型,
 只回结论)。也可以先 /plan 写计划再动手。` Its tail names only doors that exist: `hard_agent()` looks for a
-`subAgents` entry whose `model` resolves into `hard_chain()`, and with none it suggests `/plan` and
-`/model` and quotes no name (the earlier draft advertised `/flow auto model`, which is not built).
+read-only `reasoner` whose usable head is a different hard model. With none it quotes no name.
+The retest variant starts with `[flow] 上交提醒 · 修改后同一测试仍失败。`
 Deterministic, free, no extra call. Do **not** auto-escalate from the nudge: the model still decides, so
 a run that ignores it behaves exactly as before.
 
@@ -293,13 +293,11 @@ Tests below is already met, and the ladder has no cost regression waiting in it.
 Done on `main`: **the 上交提醒 (nudge) is built** — the count runs at the turn boundary in
 `prompt_loop` (`nudge_due`: the same `call_key` failing twice, or any three failures in a row), a
 refusal (`is_refusal`: plan, read-only, declined) never counts, the line is said once per round, and
-`nudge_notice` names only doors that exist (`hard_agent()` returns a `subAgents` entry whose `model`
-resolves into `hard_chain()`; otherwise the line suggests `/plan` and `/model` and quotes no name).
+`hard_agent()` names only a suitable read-only `reasoner`; otherwise the line quotes no agent.
 `escalationNudge` defaults on. Tests: `the_nudge_lines_name_only_doors_that_exist`,
 `repeated_failures_get_one_escalation_nudge_per_round`, `a_refusal_is_not_a_stumble_and_says_nothing`.
-Not yet measured live: the same 3-run fixture must now show a non-zero trigger rate and a lower token
-total — that re-measurement is the acceptance test for this section, and until it is done the nudge is
-only proven in the unit tests.
+Measure reminder incidence separately from subsequent delegation. Count parent and child tokens,
+including cached reads; a zero or missing price table cannot establish a monetary saving.
 
 Not built: the ladder itself (`/flow auto`, `auto model`), and phases A/C.
 

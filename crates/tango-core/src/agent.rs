@@ -109,16 +109,53 @@ pub(crate) fn is_refusal(text: &str) -> bool {
     .any(|k| t.contains(k))
 }
 
-/// When the harness tells the model the door exists: the *same* call failing twice, any three calls
-/// in a row failing, or **the same call returning the same result twice** (no progress). The last
-/// one is what the live runs taught us: a model debugging a failing test writes `python3
-/// run_tests.py; echo "EXIT=$?"`, the shell's exit code is then the `echo`'s 0, and every one of
-/// those failures arrives as a *successful* tool result — 17 tool results, 0 of them errors, in a
-/// run that was failing a test five times over. An error counter alone never fires on exactly the
-/// rounds it was built for. A repeated (call, result) pair needs no exit code and no keywords: it is
-/// rounds it was built for. A repeated (call, result) pair needs no exit code and no keywords: it is
-/// what spinning looks like from outside — and it takes three in a row, since that signal carries no
-/// error of its own.
+/// Track named test verdicts across tool turns. A shell pipeline can succeed even when the
+/// test fails. Count a retest only after a successful edit; ignore duplicate lines and parallel
+/// calls in the same turn. An intervening PASS clears the evidence (including red/green checks).
+#[derive(Default)]
+struct RedTests {
+    revision: usize,
+    seen: std::collections::HashMap<String, (usize, u32)>,
+}
+
+impl RedTests {
+    fn observe(&mut self, turn: u32, tool: &str, text: &str, error: bool) -> bool {
+        if matches!(tool, "edit" | "write") && !error {
+            self.revision += 1;
+        }
+        if tool != "bash" {
+            return false;
+        }
+        let mut repeated = std::collections::HashSet::new();
+        for line in text.lines() {
+            let mut words = line.split_whitespace();
+            let (Some(verdict), Some(name)) = (words.next(), words.next()) else { continue };
+            if words.next().is_some() || name.len() > 256 || !name.split("::").last().unwrap_or("").starts_with("test_") {
+                continue;
+            }
+            match verdict {
+                "PASS" | "PASSED" => {
+                    self.seen.remove(name);
+                    repeated.remove(name);
+                }
+                "FAIL" | "FAILED" => {
+                    if let Some(&(revision, last)) = self.seen.get(name) {
+                        if revision < self.revision && last < turn {
+                            repeated.insert(name);
+                        }
+                    }
+                    if self.seen.len() < 256 || self.seen.contains_key(name) {
+                        self.seen.insert(name.to_owned(), (self.revision, turn));
+                    }
+                }
+                _ => {}
+            }
+        }
+        !repeated.is_empty()
+    }
+}
+
+/// Consecutive tool errors or repeated call/output prefixes.
 pub(crate) fn nudge_due(same: usize, any: usize, repeat: usize) -> Option<usize> {
     if same >= 2 {
         Some(same)
@@ -1347,6 +1384,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let mut last_fail = String::new();
         let mut repeat = 0usize;
         let mut last_pair = String::new();
+        let mut red_tests = RedTests::default();
         let mut nudged = false;
         self.reread_held = false;
         if let Some(g) = self.wait_guard.as_mut() {
@@ -1472,10 +1510,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             // A refusal is not a stumble: plan and read-only want authority, not a stronger model.
             // The no-progress pair counter is deliberately *not* reset by a successful result: a
             // failing test run through `; echo "EXIT=$?"` reports success every time.
+            if nudged || self.aborted() { continue; }
+            let mut still_red = false;
             for (call, res) in calls.iter().zip(results.iter()) {
                 let text = text_blocks(res);
-                if is_refusal(&text) {
+                let error = res["isError"] == true;
+                if error && is_refusal(&text) {
                     continue;
+                }
+                let tool = call["name"].as_str().unwrap_or("");
+                // Intentional negative controls test an older copy, not the current fix.
+                let command = call["input"]["command"].as_str().unwrap_or("");
+                if tool != "bash" || !["git checkout", "git restore", "git stash", "git show HEAD:"].iter().any(|s| command.contains(s)) {
+                    still_red |= red_tests.observe(_turn, tool, &text, error);
                 }
                 let key = call_key(call);
                 let digest: String = text.chars().take(240).collect();
@@ -1492,16 +1539,20 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     last_fail.clear();
                 }
             }
-            if !nudged && self.escalation_nudge_on() {
-                if let Some(n) = nudge_due(same_fail, any_fail, repeat) {
-                    nudged = true;
-                    let cfg = crate::project_config::resolve_config(&self.cwd()).0;
-                    let zh = crate::serve::interface_language(
-                        cfg["language"].as_str().unwrap_or("auto"),
-                    ) == "zh";
-                    let agent = self.hard_agent();
-                    self.append_wait_note(&nudge_notice(n, agent.as_deref(), zh));
-                }
+            let streak = nudge_due(same_fail, any_fail, repeat);
+            if (still_red || streak.is_some()) && self.escalation_nudge_on() {
+                nudged = true;
+                let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+                let zh = crate::serve::interface_language(cfg["language"].as_str().unwrap_or("auto")) == "zh";
+                let agent = self.hard_agent();
+                let note = match (still_red, agent.as_deref(), zh) {
+                    (true, Some(a), true) => format!("[flow] 上交提醒 · 修改后同一测试仍失败。若不是在验证旧代码，建议先用 task{{agent:\"{a}\"}} 上交根因分析，附上失败输出和已尝试的修改。"),
+                    (true, Some(a), false) => format!("[flow] escalation nudge · The same test still fails after edits. Unless checking old code, consider task{{agent:\"{a}\"}} for a second opinion with the failure output and attempted fixes."),
+                    (true, None, true) => "[flow] 上交提醒 · 修改后同一测试仍失败。请先复核根因，再继续修改。".into(),
+                    (true, None, false) => "[flow] escalation nudge · The same test still fails after edits. Recheck the cause before editing again.".into(),
+                    _ => nudge_notice(streak.unwrap(), agent.as_deref(), zh),
+                };
+                self.append_wait_note(&note);
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
@@ -1585,21 +1636,14 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if ids.is_empty() {
             return None;
         }
-        cfg["subAgents"]
-            .as_array()?
-            .iter()
-            .find_map(|a| {
-                let name = a["name"].as_str()?.trim();
-                let raw = a["model"].as_str()?.trim();
-                if name.is_empty() || raw.is_empty() {
-                    return None;
-                }
-                let chain =
-                    crate::config::model_chain(&json!(raw), &models, &cfg["groups"]).ok()?;
-                let first = chain.first()?;
-                let head = first["id"].as_str()?;
-                ids.iter().any(|i| i == head).then(|| name.to_string())
-            })
+        // A diff reviewer is not a general debugging delegate, even on the same smart group.
+        let roster = crate::task::all_sub_agents(cfg["subAgents"].as_array()?);
+        let reasoner = roster.iter().find(|a| a.name == "reasoner" && a.readonly)?;
+        let raw = reasoner.model.as_deref()?;
+        let chain = crate::config::model_chain(&json!(raw), &models, &cfg["groups"]).ok()?;
+        let usable = usable_except(&chain, &self.skipped_ids());
+        let head = usable.first()?["id"].as_str()?;
+        (self.model()["id"] != head && ids.iter().any(|i| i == head)).then(|| reasoner.name.clone())
     }
 
     /// One quiet harness question on the cheap end: tried on the cheap group's head first, then
@@ -2724,7 +2768,7 @@ mod tests {
     struct SpinTools;
     impl ToolExec for SpinTools {
         fn has(&self, name: &str) -> bool {
-            name == "bash"
+            matches!(name, "bash" | "edit")
         }
         fn schemas(&self) -> Vec<Value> {
             vec![json!({"name":"bash"})]
@@ -2785,6 +2829,35 @@ mod tests {
             self.0 += 1;
             Ok(json!({"content":[{"type":"text","text":format!("run {} of the same test", self.0)}],"isError":false}))
         }
+    }
+
+    #[test]
+    fn retest_needs_an_edit_and_a_persistent_failure() {
+        let mut red = RedTests::default();
+        let fail = "FAIL test_one\nFAIL test_one";
+        assert!(!red.observe(1, "bash", fail, false));
+        assert!(!red.observe(2, "edit", "failed", true));
+        assert!(!red.observe(3, "bash", fail, false));
+        assert!(!red.observe(4, "write", "ok", false));
+        assert!(!red.observe(5, "bash", "FAIL test_two", false));
+        assert!(!red.observe(6, "bash", "FAIL test_one\nPASS test_one", false));
+        assert!(!red.observe(7, "bash", fail, false));
+        assert!(!red.observe(8, "edit", "ok", false));
+        assert!(!red.observe(9, "read", fail, false));
+        assert!(red.observe(10, "bash", "traceback\nFAIL test_one\nEXIT=1", false));
+    }
+
+    #[test]
+    fn same_test_still_red_across_edits_and_different_pipelines() {
+        let run = |cmd: &str, id: &str| done(json!([{"type":"tool_call","id":id,"name":"bash","input":{"command":cmd}}]), "tool_use");
+        let mut a = nudge_agent(vec![
+            run("python3 run_tests.py | tail", "1"),
+            done(json!([{"type":"tool_call","id":"2","name":"edit","input":{}}]), "tool_use"),
+            run("python3 run_tests.py | grep FAIL", "3"),
+            done(json!([{"type":"text","text":"done"}]), "stop"),
+        ], SpinTools);
+        a.prompt("debug", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(flow_notes(&a).len(), 1);
     }
 
     #[test]

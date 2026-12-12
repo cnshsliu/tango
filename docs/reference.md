@@ -683,15 +683,18 @@ the group like any other call.
 
 ### When a round is above its model: the 上交提醒
 
-`escalationNudge` (default on) watches the round's own stumbles at the turn boundary: the *same* call
-(tool + arguments) failing twice in a row, any three calls failing in a row, or the same call returning
-**byte-identical output three times**. That third one is not decoration: a model debugging a failing
-test writes `python3 run_tests.py; echo "EXIT=$?"`, the shell then exits with the `echo`'s 0, and the
-failure arrives as a successful tool result — one measured run held 17 tool results and zero errors
-while the same test failed five times. Repetition needs no exit code and no keywords. Then it appends
-one note — once per round, never again — naming only the doors that exist: a sub-agent whose `model`
-resolves into the hard end (`roles.thinking`, else `roles.plan`, else `groups.smart`) is quoted by
-name; with no such entry the note suggests `/plan` and `/model` and quotes nothing. A **refused** call
+`escalationNudge` (default on) adds at most one reminder per round. It watches for two failures
+of the same call, three consecutive failed calls, or three consecutive matching call/output prefixes
+(200 and 240 characters). It also tracks named tests across turns. If `bash` reports `FAIL test_name`
+or `FAILED path::test_name` again after a successful `edit` or `write`, intervening reads and changes
+to the shell pipeline do not hide the failure. A matching `PASS` or `PASSED` clears it. Only standalone
+two-field verdicts count, up to 256 names per round. Commands containing `git checkout`, `git restore`,
+`git stash` or `git show HEAD:` are excluded from this test signal as possible negative controls.
+
+The reminder names a configured read-only `reasoner` only if its first non-skipped model differs from
+the current one and is in the hard group (`roles.thinking`, else `roles.plan`, else `groups.smart`).
+It never sends debugging work to a diff reviewer just because both use the same model. Without a
+suitable reasoner, the retest note asks the worker to recheck the cause. A **refused** call
 (plan mode, read-only, a declined permission) is not a stumble and does not count — that round needs
 authority, not strength. Nothing is switched automatically: the line only says the door is there, so a
 run that ignores it behaves exactly as it did before. The measurement behind it: 3 runs of a
