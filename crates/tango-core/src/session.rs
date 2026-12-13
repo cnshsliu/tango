@@ -309,9 +309,17 @@ impl SessionStore {
     /// Audit metadata only: neither a chat message nor a change to the resume model.
     pub(crate) fn record_judge(
         &mut self, purpose: &str, model_id: &str, route: &str, status: &str,
+        verdict: Option<(bool, Option<&'static str>)>,
     ) -> std::io::Result<()> {
-        self.append(json!({"kind":"judge", "ts":self.now(), "purpose":purpose,
-            "modelId":model_id, "route":route, "status":status}))
+        let mut entry = json!({"kind":"judge", "ts":self.now(), "purpose":purpose,
+            "modelId":model_id, "route":route, "status":status});
+        if let Some((plan, effort)) = verdict {
+            entry["plan"] = json!(if plan { "yes" } else { "no" });
+            if let Some(direction) = effort {
+                entry["effort"] = json!(direction);
+            }
+        }
+        self.append(entry)
     }
 
     pub fn set_model(&mut self, model_id: &str) -> std::io::Result<()> {

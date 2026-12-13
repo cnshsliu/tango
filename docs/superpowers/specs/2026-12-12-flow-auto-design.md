@@ -278,6 +278,30 @@ pub enum Flow { Off, Plan, Auto, AutoModel }   // wire: "off" | "on" | "auto" | 
 
 ## Status
 
+### Fast judge calibration (2026-12-13)
+
+Ten independent read-only sessions used `aliyun-token-plan/qwen3.8-flash` at baseline `medium`.
+Labels were assigned before running. Each session used the real `/flow auto effort` classifier
+once (`session_fast`, status `ok`); execution was interrupted after the judgment. These measure
+classification, not successful execution, actual gear changes, savings or response quality.
+
+| Task | Expected plan / effort | Logged plan / effort |
+| --- | --- | --- |
+| Check Git branch and clean status | no / down | no / down |
+| Fix README title typo | no / down | no / down |
+| Look up reasoner timeout default | no / down | no / down |
+| Add date-format edge-case tests | no / keep | no / keep |
+| Explain Rust iterator chain | no / keep | no / keep |
+| Disable next button on last page | no / keep | no / keep |
+| Analyze asynchronous double writes and exactly-once counterexample | yes / up | no / invalid |
+| Diagnose duplicate refunds under replay and crashes | yes / up | yes / up |
+| Compare CRDT and OT for offline collaboration | yes / up | yes / up |
+| Design gateway billing across partial streams and retries | yes / up | no / invalid |
+
+Plan and effort each matched 8/10; hard-task up recall was 2/4. Both misses had invalid effort,
+not explicit keep votes. `plan: no` can be a parser default. This small, hand-labelled sample does
+not establish a bias toward keeping effort low. No raw classifier output is logged.
+
 **Runtime audit:** `flow` and `predict` write one `kind: judge` session entry per attempt with
 `ts`, `purpose`, `modelId`, `route` and `status`. This is not a model switch. See *Checking which
 model answered a judgment* in the reference. A two-endpoint serve test checks both the requests

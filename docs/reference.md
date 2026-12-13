@@ -489,8 +489,12 @@ jq -c 'select(.kind == "judge")' "${TANGO_HOME:-$HOME/.tango}/sessions/<session-
 `ts` timestamps the attempt, `modelId` identifies the model called. `route` is `fast` (borrowed),
 `session_fast` (already in fast), `no_fast` (no usable fast model), or `session_retry` (after a
 failed fast call). `status` is `ok`, `error`, `blocked` or `aborted`; `ok` means a response came
-back, not that the answer parsed. A retry has its own entry. These records contain no prompts,
-answers, error bodies or credentials. They neither enter chat history nor select a model on resume.
+back, not that the answer parsed. A retry has its own entry. Successful `flow` attempts include
+`plan` (`yes` or `no`, defaulting to `no` for unrecognized text). In `/flow auto` they also include
+`effort` (`up`, `down`, `keep`, or `invalid` for a missing, malformed or incomplete response).
+This is the judge's decision **before** clamping to supported levels: a `gear` entry records an
+actual change. Prediction and failed attempts have no verdict fields. The records contain no raw
+prompts, answers, error bodies or credentials. They neither enter chat history nor select a model on resume.
 
 ## Serve protocol (the UI seam)
 

@@ -49,11 +49,17 @@ struct RoundEffort {
     announced: bool,
 }
 
-fn effort_step(spec: &Value, baseline: Option<&str>, answer: &str) -> Option<(String, &'static str)> {
-    let direction = answer.lines().find_map(|line| {
+fn effort_verdict(answer: &str) -> &'static str {
+    let value = answer.lines().find_map(|line| {
         let (key, value) = line.trim().split_once(':')?;
-        key.eq_ignore_ascii_case("effort").then(|| value.trim().to_ascii_lowercase())
-    })?;
+        key.eq_ignore_ascii_case("effort").then(|| value.trim())
+    }).unwrap_or("");
+    ["up", "down", "keep"].into_iter()
+        .find(|v| v.eq_ignore_ascii_case(value)).unwrap_or("invalid")
+}
+
+fn effort_step(spec: &Value, baseline: Option<&str>, answer: &str) -> Option<(String, &'static str)> {
+    let direction = effort_verdict(answer);
     let mut levels = crate::reasoning::efforts_for(spec);
     // Some provider menus put the disabled setting last. It is never the strongest level.
     levels.sort_by_key(|s| !crate::reasoning::is_effort_off(s));
@@ -62,7 +68,7 @@ fn effort_step(spec: &Value, baseline: Option<&str>, answer: &str) -> Option<(St
         Some(b) => levels.iter().position(|s| s == b)?,
         None => levels.iter().position(|s| s == "medium").unwrap_or(levels.len() / 2),
     };
-    let (to, why) = match direction.as_str() {
+    let (to, why) = match direction {
         "up" => ((index + 1).min(levels.len() - 1), "up"),
         "down" => (index.saturating_sub(1), "down"),
         _ => return None,
@@ -1716,6 +1722,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         purpose: &str,
         req: &Value,
     ) -> Result<Value, ModelError> {
+        self.judge_request(purpose, req, false)
+    }
+
+    fn judge_request(&mut self, purpose: &str, req: &Value, auto: bool) -> Result<Value, ModelError> {
         for (spec, route) in self.judge_routes() {
             let outcome = self.stream_model_with(req, &mut |_| {}, false, Some(spec.clone()), None);
             let status = match &outcome {
@@ -1727,7 +1737,18 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 Ok(_) => "ok",
             };
             let id = spec["id"].as_str().unwrap_or("?");
-            if let Err(e) = self.st().record_judge(purpose, id, route, status) {
+            // Record the classifier's vote, even when a boundary prevents a gear change.
+            let verdict = match &outcome {
+                Ok(m) if purpose == "flow" && status == "ok" => {
+                    let answer = text_of(m);
+                    let effort = auto.then(|| if m["stopReason"] == "stop" {
+                        effort_verdict(&answer)
+                    } else { "invalid" });
+                    Some((flow_wants_plan(&answer), effort))
+                }
+                _ => None,
+            };
+            if let Err(e) = self.st().record_judge(purpose, id, route, status, verdict) {
                 eprintln!("judge log: {e}");
             }
             if status == "aborted" {
@@ -1768,7 +1789,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             "Decide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
         };
         req["system"] = json!(format!("{system}\n\n# Flow decide\n{instruction}"));
-        match self.stream_model_quiet_cheap("flow", &req) {
+        match self.judge_request("flow", &req, auto) {
             Ok(m) => {
                 let answer = text_of(&m);
                 let gear = if auto && m["stopReason"] == "stop" {
@@ -3108,6 +3129,9 @@ mod tests {
         let disk = SessionStore::open(&st.dir, &st.id).unwrap();
         let judges: Vec<_> = disk.entries().iter().filter(|e| e["kind"] == "judge").collect();
         assert_eq!(judges.len(), 2);
+        assert!(judges[0].get("plan").is_none());
+        assert_eq!(judges[1]["plan"], "yes");
+        assert!(judges[1].get("effort").is_none());
         for (e, id, route, status) in [
             (judges[0], "m/cheap", "fast", "error"),
             (judges[1], "m/session", "session_retry", "ok"),
@@ -3505,6 +3529,25 @@ mod tests {
         a.prompt("execute", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(a.model_stream.ids, ["m/a", "m/cheap", "m/a", "m/b"]);
         assert_eq!(a.model_stream.efforts, [json!("high"), Value::Null, json!("medium"), json!("high")]);
+    }
+
+    #[test]
+    fn judge_logs_verdict_even_without_a_gear_change() {
+        for (answer, plan, effort) in [
+            ("plan: yes\neffort: keep", "yes", "keep"),
+            ("plan: no\neffort: up", "no", "up"),
+            ("plan: no\neffort: down", "no", "down"),
+            ("plan: no\neffort: private-text", "no", "invalid"),
+            ("private-text", "no", "invalid"),
+        ] {
+            let mut a = chain_agent(vec![Ok(done(json!([{"type":"text","text":answer}]), "stop"))]);
+            a.flow_decide(true).unwrap();
+            let st = a.st();
+            let row = st.entries().last().unwrap();
+            assert_eq!(row["plan"], plan);
+            assert_eq!(row["effort"], effort);
+            assert!(!row.to_string().contains("private-text"));
+        }
     }
 
     #[test]
