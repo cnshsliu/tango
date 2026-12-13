@@ -163,6 +163,7 @@ pub struct Hello {
     pub snapshot_ask: Option<bool>,
     /// /flow and /discuss in force for this session: the client's badges say so at once
     pub flow: Option<bool>,
+    pub flow_level: Option<String>,
     pub discuss: Option<bool>,
     /// the model a resumed discussion will return to; absent when it borrowed none
     pub model_before: Option<String>,
@@ -206,6 +207,7 @@ impl Hello {
             tools: v.get("tools").cloned().unwrap_or(Value::Null),
             stale_snapshots: v.get("staleSnapshots").cloned().unwrap_or(Value::Null),
             flow: flag(v, "flow"),
+            flow_level: text(v, "flowLevel"),
             discuss: flag(v, "discuss"),
             model_before: text(v, "modelBefore"),
             effort_before: text(v, "effortBefore"),

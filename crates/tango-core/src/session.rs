@@ -10,6 +10,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const SUMMARY_OPEN: &str = "<summary of earlier conversation>";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FlowLevel {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
+impl FlowLevel {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "on" | "true" => Some(Self::On),
+            "off" | "false" => Some(Self::Off),
+            "auto" | "auto effort" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self { Self::Off => "off", Self::On => "on", Self::Auto => "auto" }
+    }
+
+    pub fn enabled(self) -> bool { self != Self::Off }
+}
+
 fn image_blocks(message: &Value) -> usize {
     let mut n = 0;
     for b in message["content"].as_array().into_iter().flatten() {
@@ -295,7 +320,16 @@ impl SessionStore {
 
     /// `/flow` for this session. A later entry wins; a rewind drops one that sits after it.
     pub fn set_flow(&mut self, on: bool) -> std::io::Result<()> {
-        self.append(json!({ "kind": "flow", "ts": self.now(), "on": on }))
+        self.set_flow_level(if on { FlowLevel::On } else { FlowLevel::Off })
+    }
+
+    pub fn set_flow_level(&mut self, level: FlowLevel) -> std::io::Result<()> {
+        self.append(json!({"kind":"flow", "ts":self.now(), "on":level.enabled(), "level":level.name()}))
+    }
+
+    pub fn record_effort(&mut self, id: &str, from: &str, to: &str, direction: &str) -> std::io::Result<()> {
+        self.append(json!({"kind":"gear", "ts":self.now(), "modelId":id,
+            "from":from, "to":to, "reason":direction}))
     }
 
     /// /discuss on or off. Turning it on remembers the permission mode it interrupted — and
@@ -368,12 +402,17 @@ impl SessionStore {
     }
 
     pub fn flow_on(&self) -> bool {
-        self.visible_entries()
-            .iter()
-            .rev()
-            .find(|e| e["kind"] == "flow")
-            .and_then(|e| e["on"].as_bool())
-            .unwrap_or(false)
+        self.flow_level().enabled()
+    }
+
+    pub fn flow_level(&self) -> FlowLevel {
+        let entries = self.visible_entries();
+        let Some(e) = entries.iter().rev().find(|e| e["kind"] == "flow") else {
+            return FlowLevel::Off;
+        };
+        e["level"].as_str().and_then(FlowLevel::parse).unwrap_or_else(|| {
+            if e["on"] == true { FlowLevel::On } else { FlowLevel::Off }
+        })
     }
 
     pub fn rewind_to(&mut self, entry_index: usize) -> std::io::Result<()> {
@@ -903,6 +942,23 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         d
     }
+    #[test]
+    fn flow_levels_restore_old_logs_and_follow_rewinds() {
+        let d = tmp("flow-level");
+        let mut st = SessionStore::create(&d, "/w", None, None, None, None).unwrap();
+        assert_eq!(st.flow_level(), FlowLevel::Off);
+        st.append(json!({"kind":"flow","on":true})).unwrap();
+        let old = st.entry_count() - 1;
+        assert_eq!(st.flow_level(), FlowLevel::On);
+        st.set_flow_level(FlowLevel::Auto).unwrap();
+        assert_eq!(st.entries().last().unwrap()["on"], true);
+        assert_eq!(SessionStore::open(&d, &st.id).unwrap().flow_level(), FlowLevel::Auto);
+        st.rewind_to(old).unwrap();
+        assert_eq!(st.flow_level(), FlowLevel::On);
+        st.set_flow(false).unwrap();
+        assert!(!st.flow_on());
+    }
+
     #[test]
     fn an_alias_survives_renames_and_meta_rewrites() {
         let d = tmp("alias");

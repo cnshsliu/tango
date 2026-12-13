@@ -143,7 +143,15 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
-            let answer = if last_user.contains("目标是否已达成") {
+            let answer = if last_user.contains("auto-effort-probe") {
+                if body.contains("# Flow decide") {
+                    "plan: no\neffort: up"
+                } else if body.contains("\"reasoning_effort\":\"high\"") {
+                    "raised-for-execution"
+                } else {
+                    "baseline-execution"
+                }
+            } else if last_user.contains("目标是否已达成") {
                 "NO"
             } else if last_user.contains("suggest-next-test") {
                 "检查完成。**我建议**先跑一次回归测试。"
@@ -222,6 +230,38 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
         assert_eq!(entry["route"], "fast");
         assert_eq!(entry["status"], "ok");
     }
+    let _ = std::fs::remove_dir_all(h);
+}
+
+#[test]
+fn auto_effort_alias_and_resume_preserve_legacy_flow_bit() {
+    let h = home_counting("auto-effort", Arc::new(AtomicUsize::new(0)));
+    let mut s = start(&h, None);
+    let id = s.session.clone();
+    for arg in ["auto", "auto effort"] {
+        let r = s.cmd(json!({"cmd":"flow","on":arg}));
+        assert_eq!(r["data"]["level"], "auto", "{r}");
+        assert_eq!(r["data"]["on"], true);
+    }
+    assert_eq!(s.cmd(json!({"cmd":"flow","on":"auto model"}))["ok"], false);
+    assert_eq!(s.cmd(json!({"cmd":"flow"}))["data"]["level"], "auto");
+    let config_before = std::fs::read(h.join("config.json")).unwrap();
+    let prompt = json!({"cmd":"prompt","text":"auto-effort-probe"});
+    assert_eq!(s.cmd(prompt.clone())["ok"], true);
+    let log = h.join("sessions").join(format!("{id}.jsonl"));
+    let transcript = std::fs::read_to_string(&log).unwrap();
+    assert!(transcript.contains("raised-for-execution"), "{transcript}");
+    assert_eq!(transcript.matches("\"kind\":\"gear\"").count(), 1);
+    assert_eq!(std::fs::read(h.join("config.json")).unwrap(), config_before);
+    s.shutdown();
+    let mut s = start(&h, Some(&id));
+    assert_eq!(s.hello["flow"], true);
+    assert_eq!(s.hello["flowLevel"], "auto");
+    assert_eq!(s.cmd(json!({"cmd":"flow","on":"on"}))["data"]["level"], "on");
+    assert_eq!(s.cmd(prompt)["ok"], true);
+    assert!(std::fs::read_to_string(log).unwrap().contains("baseline-execution"));
+    assert_eq!(s.cmd(json!({"cmd":"flow","on":"off"}))["data"]["on"], false);
+    s.shutdown();
     let _ = std::fs::remove_dir_all(h);
 }
 

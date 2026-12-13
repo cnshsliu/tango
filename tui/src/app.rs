@@ -1394,9 +1394,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Discuss first: read-only, the understanding is restated and confirmed before anything runs",
     ),
     (
-        "/flow [on|off|review]",
-        "本会话：需要时先用 plan 角色写计划。复查只在 /flow review",
-        "This session: plan with the plan role when needed. Review only on /flow review",
+        "/flow [on|off|auto|auto effort|review]",
+        "按需规划；auto 按难度自动调整本轮推理力度；review 复查",
+        "Plan as needed; auto adjusts effort for this prompt; review checks the diff",
     ),
     (
         "/permissions [add|rm <rule>]",
@@ -3129,6 +3129,7 @@ pub struct App {
     plan_mode: bool,
     /// /flow and /discuss in force (serve's `hello`, then its replies): the status bar says so
     flow_on: bool,
+    flow_auto: bool,
     discuss_on: bool,
     /// model the current discussion will return to, restored from hello on resume
     discuss_model_before: Option<String>,
@@ -3355,6 +3356,7 @@ impl App {
             input_note: None,
             plan_mode: false,
             flow_on: false,
+            flow_auto: false,
             discuss_on: false,
             discuss_model_before: None,
             discuss_effort_before: None,
@@ -7688,9 +7690,9 @@ impl App {
                     // the reviewer can think for minutes: same busy lifecycle as /review
                     self.prompt_id = id;
                     self.busy = true;
-                } else if !want.is_empty() && want != "on" && want != "off" {
+                } else if !matches!(want, "" | "on" | "off" | "auto" | "auto effort") {
                     self.push(
-                        t("用法：/flow [on|off|review]", "usage: /flow [on|off|review]"),
+                        t("用法：/flow [on|off|auto|auto effort|review]", "usage: /flow [on|off|auto|auto effort|review]"),
                         Tone::Muted,
                     );
                 } else {
@@ -11425,6 +11427,7 @@ impl App {
                 self.model_group = h.model_group.filter(|g| !g.is_empty());
                 // what the session is already doing (a resume included): the badges say so
                 self.flow_on = h.flow.unwrap_or(false);
+                self.flow_auto = h.flow_level.as_deref() == Some("auto");
                 self.discuss_on = h.discuss.unwrap_or(false);
                 self.discuss_model_before = h.model_before.filter(|id| !id.is_empty());
                 self.discuss_effort_before = h.effort_before.filter(|effort| !effort.is_empty());
@@ -12538,8 +12541,11 @@ impl App {
                         (Pending::Flow, true) => {
                             let on = d["on"].as_bool().unwrap_or(false);
                             self.flow_on = on;
+                            self.flow_auto = d["level"] == "auto";
                             self.push(
-                                if on {
+                                if self.flow_auto {
+                                    t("flow 按难度自动：按需规划，只调整本轮推理力度，不切换执行模型。", "flow auto effort: plan as needed and adjust effort for this round only, without switching execution models.")
+                                } else if on {
                                     t("flow 开：需要时先用 plan 角色写计划。复查要另打 /flow review", "flow on: plan with the plan role when needed. Review is a separate /flow review")
                                 } else {
                                     t("flow 关", "flow off")
@@ -16898,7 +16904,8 @@ impl App {
         }
         // what the session is doing besides answering: plan/flow/discuss each say so
         if self.flow_on {
-            segs.push((Span::styled(" ◆flow ", self.theme.style(Tone::Badge)), 4));
+            let label = if self.flow_auto { t(" ◆按难度 ", " ◆flow auto ") } else { " ◆flow " };
+            segs.push((Span::styled(label, self.theme.style(Tone::Badge)), 4));
         }
         if self.discuss_on {
             segs.push((Span::styled(format!(" {} ", self.discuss_status_text()), self.theme.style(Tone::Badge)), 4));
@@ -24134,6 +24141,25 @@ mod tests {
         assert!(!app.status_spans(200).iter().any(|s| s.content.contains("discuss")));
     }
 
+    #[test]
+    fn flow_auto_effort_switch_and_resume() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for cmd in ["/flow auto", "/flow auto effort"] {
+            app.run_slash(cmd, &mut serve);
+            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!(sent["on"], cmd.trim_start_matches("/flow "));
+            app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"on":true,"level":"auto"}}), &mut serve);
+            assert!(app.flow_auto && app.flow_on);
+        }
+        app.frame(json!({"type":"hello","protocol":1,"flow":true,"flowLevel":"auto"}), &mut serve);
+        let status = app.status_segments_text();
+        assert!(status.contains("按难度") || status.contains("flow auto"), "{status}");
+        app.frame(json!({"type":"hello","protocol":1,"flow":true}), &mut serve);
+        assert!(app.flow_on && !app.flow_auto);
+    }
+
+    #[test]
     fn flow_review_is_a_turn_and_the_switch_stays_immediate() {
         let mut app = App::new();
         let mut serve = Serve::mock();

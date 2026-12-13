@@ -1836,7 +1836,7 @@ pub fn run(mut args: Args) -> i32 {
         system_suffix: None,
         compact_at,
         total_cost_usd: 0.0,
-        flow: false,
+        flow: Default::default(),
         discuss: false,
         discuss_before: None,
         discuss_route: None,
@@ -1965,7 +1965,7 @@ impl Serve {
             })
             .collect();
         let bytes: u64 = stale.iter().map(|s| s.bytes).sum();
-        let (model, effort, compact_at, cwd, group, home) = {
+        let (model, effort, compact_at, cwd, group, home, flow_level) = {
             let l = self.live.lock().unwrap();
             let home = l
                 .chain
@@ -1980,6 +1980,7 @@ impl Serve {
                 l.cwd.clone(),
                 l.group.clone(),
                 home,
+                l.flow,
             )
         };
         let st = self.st();
@@ -2008,7 +2009,7 @@ impl Serve {
             "discuss": self.live.lock().unwrap().discuss,
             "modelBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["model"].as_str()),
             "effortBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["effort"].as_str()),
-            "flow": self.live.lock().unwrap().flow,
+            "flow": flow_level.enabled(), "flowLevel": flow_level.name(),
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
         });
         let o = f.as_object_mut().unwrap();
@@ -2156,6 +2157,12 @@ impl Serve {
                     }
                 }
                 sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
+            }
+            "flow_effort" => {
+                let from = p["from"].as_str().unwrap_or("off");
+                let to = p["to"].as_str().unwrap_or("");
+                sv.notice(sv.ui(&format!("[flow] 本轮推理力度：{from} → {to}"),
+                    &format!("[flow] Effort this round: {from} → {to}")));
             }
             "reviewing" => {
                 let text = crate::agent::reviewing_notice(sv.ui("zh", "en") == "zh");
@@ -2541,7 +2548,7 @@ impl Serve {
             self.flow.lock().unwrap().steer_open = true;
         }
         let r = loop {
-            agent.flow_once = !continued && self.live.lock().unwrap().flow;
+            agent.flow_once = !continued && self.live.lock().unwrap().flow.enabled();
             let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
                 if ev["type"] != "done" {
                     out.send(json!({"type": "stream", "event": ev}));
@@ -2959,9 +2966,8 @@ fn run_serve(
         &cwd,
     );
     agent.live = sv.live.clone();
-    if sv.st().flow_on() {
-        sv.live.lock().unwrap().flow = true;
-    }
+    let level = sv.st().flow_level();
+    sv.live.lock().unwrap().flow = level;
     // a resumed discussion is still a discussion, and the mode it goes back to is in the log
     if sv.st().discuss_on() {
         sv.live.lock().unwrap().discuss = true;

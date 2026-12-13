@@ -40,6 +40,36 @@ pub fn message_tokens(m: &Value) -> u64 {
     (chars as f64 / 3.5).round() as u64
 }
 
+/// Kept on the prompt stack, never in Live or the user's saved preferences.
+struct RoundEffort {
+    model: String,
+    baseline: Option<String>,
+    level: String,
+    direction: &'static str,
+    announced: bool,
+}
+
+fn effort_step(spec: &Value, baseline: Option<&str>, answer: &str) -> Option<(String, &'static str)> {
+    let direction = answer.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        key.eq_ignore_ascii_case("effort").then(|| value.trim().to_ascii_lowercase())
+    })?;
+    let mut levels = crate::reasoning::efforts_for(spec);
+    // Some provider menus put the disabled setting last. It is never the strongest level.
+    levels.sort_by_key(|s| !crate::reasoning::is_effort_off(s));
+    if levels.len() < 2 { return None; }
+    let index = match baseline {
+        Some(b) => levels.iter().position(|s| s == b)?,
+        None => levels.iter().position(|s| s == "medium").unwrap_or(levels.len() / 2),
+    };
+    let (to, why) = match direction.as_str() {
+        "up" => ((index + 1).min(levels.len() - 1), "up"),
+        "down" => (index.saturating_sub(1), "down"),
+        _ => return None,
+    };
+    (baseline != Some(levels[to].as_str())).then(|| (levels[to].clone(), why))
+}
+
 /// The harness decision line. The first `plan:` line wins; anything else means no.
 pub(crate) fn flow_wants_plan(text: &str) -> bool {
     for line in text.lines() {
@@ -465,7 +495,7 @@ pub struct Live {
     /// `/flow on`: a user prompt may plan, then execute. Review is `/flow review`, not automatic.
     /// The prompt that should plan sets `Agent::flow_once` (a user prompt, not `/review`,
     /// `/flow review`, or a sub-agent).
-    pub flow: bool,
+    pub flow: crate::session::FlowLevel,
     /// /discuss: talk it through first; prompts are discussion turns until the person picks
     /// "理解正确，请执行". Kept per session in the log (`discuss` entries).
     pub discuss: bool,
@@ -550,7 +580,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 system_suffix: None,
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
-                flow: false,
+                flow: Default::default(),
                 discuss: false,
                 discuss_before: None,
                 discuss_route: None,
@@ -815,7 +845,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, true, None)
+        self.stream_model_with(req, on_event, true, None, None)
     }
 
     /// The same, for a request the user did not ask for (the next-message prediction, session
@@ -826,7 +856,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
-        self.stream_model_with(req, on_event, false, Some(self.model()))
+        self.stream_model_with(req, on_event, false, Some(self.model()), None)
     }
 
     fn skip_list(&self) -> Shared<Vec<String>> {
@@ -925,6 +955,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
         announce: bool,
         quiet_model: Option<Value>,
+        mut gear: Option<&mut RoundEffort>,
     ) -> Result<Value, ModelError> {
         // A quiet call borrows a spec, not Live.model: a concurrent /model must survive it.
         let failover = quiet_model.is_none();
@@ -954,6 +985,23 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 self.lv().model = spec.clone();
             }
             let mut one = req.clone();
+            if let Some(g) = gear.as_deref_mut() {
+                let live = self.lv();
+                let applies = live.flow == crate::session::FlowLevel::Auto && !live.discuss
+                    && id == g.model && live.effort == g.baseline;
+                drop(live);
+                if applies {
+                    one["effort"] = json!(g.level);
+                    if !g.announced {
+                        g.announced = true;
+                        let from = g.baseline.as_deref().unwrap_or("off");
+                        let _ = self.st().record_effort(&id, from, &g.level, g.direction);
+                        self.emit("flow_effort", json!({"from":from,"to":g.level,"modelId":id}));
+                    }
+                } else {
+                    gear = None;
+                }
+            }
             let retries = spec
                 .get("retries")
                 .and_then(Value::as_f64)
@@ -1397,9 +1445,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
         }
-        if flow {
-            self.flow_plan(on_event)?;
-        }
+        let auto = self.lv().flow == crate::session::FlowLevel::Auto;
+        let mut gear = if flow && !(auto && self.lv().discuss) {
+            let (plan, gear) = self.flow_decide(auto)?;
+            if plan { self.flow_plan(on_event)?; }
+            gear
+        } else { None };
         for _turn in 0..self.max_turns {
             self.announce_instructions();
             self.flush_supplements();
@@ -1414,10 +1465,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let model = self.model();
             self.emit("before_request", json!({"req": req, "model": model}));
             self.request_sample = None;
-            let message = match self.stream_model(&req, on_event) {
+            let message = match self.stream_model_with(&req, on_event, true, None, gear.as_mut()) {
                 Ok(m) => m,
                 Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
-                    self.recover_overflow(e, on_event)?
+                    self.recover_overflow(e, on_event, gear.as_mut())?
                 }
                 // a text-only model rejected a picture: drop it from later requests and stop
                 // so the user can describe it. Do not ask the model to continue without it.
@@ -1666,7 +1717,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         req: &Value,
     ) -> Result<Value, ModelError> {
         for (spec, route) in self.judge_routes() {
-            let outcome = self.stream_model_with(req, &mut |_| {}, false, Some(spec.clone()));
+            let outcome = self.stream_model_with(req, &mut |_| {}, false, Some(spec.clone()), None);
             let status = match &outcome {
                 _ if self.aborted() => "aborted",
                 Err(ModelError::Aborted) => "aborted",
@@ -1699,7 +1750,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// One quiet call on the cheap end: a session pinned to a strong model must not pay a strong
     /// price for a yes/no. A failure or any answer other than `plan: yes` means the prompt is
     /// executed directly.
-    fn flow_decide(&mut self) -> Result<bool, ModelError> {
+    fn flow_decide(&mut self, auto: bool) -> Result<(bool, Option<RoundEffort>), ModelError> {
+        let model = self.model();
+        let baseline = self.lv().effort.clone();
         let mut req = self.request();
         req["tools"] = json!([]);
         req["maxTokens"] = json!(256);
@@ -1707,14 +1760,28 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             o.remove("effort");
         }
         let system = req["system"].as_str().unwrap_or("").to_string();
-        req["system"] = json!(format!(
-            "{system}\n\n# Flow decide\nDecide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
-        ));
+        let instruction = if auto {
+            "Classify the latest user request. Return exactly two lines:\nplan: yes|no\neffort: keep|up|down\n\
+             Choose one value per line. Plan yes for design choices, cross-module changes or multiple plausible approaches; otherwise no. \
+             Independently choose up for hard reasoning, subtle debugging or trade-offs, down for routine commands, lookups or trivial edits, keep for ordinary work or uncertainty. Do not answer the request."
+        } else {
+            "Decide whether the latest user message needs a written plan before implementation. Reply with exactly one line and no other text: plan: yes or plan: no. yes: a design choice, a change that crosses modules, or more than one reasonable way to do it. no: a question, a local fix, a test, a command, or work that is already fully specified."
+        };
+        req["system"] = json!(format!("{system}\n\n# Flow decide\n{instruction}"));
         match self.stream_model_quiet_cheap("flow", &req) {
-            Ok(m) => Ok(flow_wants_plan(&text_of(&m))),
+            Ok(m) => {
+                let answer = text_of(&m);
+                let gear = if auto && m["stopReason"] == "stop" {
+                    effort_step(&model, baseline.as_deref(), &answer).map(|(level, direction)| RoundEffort {
+                        model: model["id"].as_str().unwrap_or("").to_owned(),
+                        baseline, level, direction, announced: false,
+                    })
+                } else { None };
+                Ok((flow_wants_plan(&answer), gear))
+            }
             Err(ModelError::Aborted) => Err(ModelError::Aborted),
             Err(_) if self.aborted() => Err(ModelError::Aborted),
-            Err(_) => Ok(false),
+            Err(_) => Ok((false, None)),
         }
     }
 
@@ -1739,9 +1806,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn flow_plan(&mut self, on_event: &mut dyn FnMut(&Value)) -> Result<(), ModelError> {
-        if !self.flow_decide()? {
-            return Ok(());
-        }
         let chain = self.flow_plan_chain();
         if chain.is_empty() {
             return Ok(());
@@ -2106,13 +2170,14 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         &mut self,
         err: ModelError,
         on_event: &mut dyn FnMut(&Value),
+        gear: Option<&mut RoundEffort>,
     ) -> Result<Value, ModelError> {
         match self.compact("overflow") {
             Ok(true) => {
                 let req = self.request();
                 let model = self.model();
                 self.emit("before_request", json!({"req": req, "model": model}));
-                self.stream_model(&req, on_event)
+                self.stream_model_with(&req, on_event, true, None, gear)
             }
             Ok(false) => Err(err),
             Err(ce) => Err(ModelError::Other(format!(
@@ -3070,7 +3135,7 @@ mod tests {
         }
         let mut a = chain_agent(vec![Err(ModelError::Aborted)]);
         a.flow_decide_model = Some(json!({"id":"m/cheap"}));
-        assert!(matches!(a.flow_decide(), Err(ModelError::Aborted)));
+        assert!(matches!(a.flow_decide(true), Err(ModelError::Aborted)));
         assert_eq!(a.st().entries().last().unwrap()["status"], "aborted");
         assert_eq!(a.model_stream.seen, ["m/cheap"]);
     }
@@ -3083,7 +3148,7 @@ mod tests {
         assert!(expected > 0.0);
         let mut a = chain_agent(vec![Ok(reply)]);
         a.flow_decide_model = Some(fast);
-        assert!(!a.flow_decide().unwrap());
+        assert!(!a.flow_decide(false).unwrap().0);
         assert_eq!(a.total_cost_usd(), expected);
     }
 
@@ -3357,6 +3422,7 @@ mod tests {
         steps: Vec<Result<Value, ModelError>>,
         ids: Vec<String>,
         reqs: Vec<String>,
+        efforts: Vec<Value>,
     }
     impl ModelStream for Rec {
         fn stream(
@@ -3368,6 +3434,7 @@ mod tests {
             _: &mut dyn FnMut(Value),
         ) -> Result<Value, ModelError> {
             self.ids.push(spec["id"].as_str().unwrap_or("").to_string());
+            self.efforts.push(req["effort"].clone());
             self.reqs
                 .push(serde_json::to_string(&req["messages"]).unwrap_or_default());
             self.steps.remove(0)
@@ -3390,7 +3457,7 @@ mod tests {
     ) -> Agent<Rec, EchoTools, Names, NoCtx> {
         let mut a = Agent::new(
             store(),
-            Rec { steps, ids: vec![], reqs: vec![] },
+            Rec { steps, ids: vec![], reqs: vec![], efforts: vec![] },
             EchoTools(false),
             Names(Arc::new(Mutex::new(vec![]))),
             NoCtx,
@@ -3399,6 +3466,58 @@ mod tests {
         );
         a.live.lock().unwrap().chain = chain;
         a
+    }
+
+    #[test]
+    fn auto_effort_uses_one_judge_and_only_changes_execution_in_this_prompt() {
+        let reply = |s: &str| Ok(done(json!([{"type":"text","text":s}]), "stop"));
+        let mut a = rec_agent(vec![reply("plan: yes\neffort: up"), reply("plan here"),
+            sed_call("c1", "1,2"), reply("done"), reply("next")],
+            vec![json!({"id":"p/work", "efforts":["low","high","max"]})]);
+        a.flow_once = true;
+        a.lv().flow = crate::session::FlowLevel::Auto;
+        a.lv().effort = Some("low".into());
+        a.flow_decide_model = Some(json!({"id":"p/fast"}));
+        a.flow_plan_model = Some(json!({"id":"p/plan"}));
+        a.prompt("design", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(a.lv().effort.as_deref(), Some("low"));
+        a.prompt("next", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(a.model_stream.ids, ["p/fast", "p/plan", "p/work", "p/work", "p/work"]);
+        assert_eq!(a.model_stream.efforts, [Value::Null, Value::Null, json!("high"), json!("high"), json!("low")]);
+        assert_eq!(a.st().entries().iter().filter(|e| e["kind"] == "gear").count(), 1);
+    }
+
+    #[test]
+    fn auto_effort_skips_discussion_and_does_not_leak_to_fallback() {
+        let answer = || Ok(done(json!([{"type":"text","text":"done"}]), "stop"));
+        let mut a = rec_agent(vec![answer(),
+            Ok(done(json!([{"type":"text","text":"plan: no\neffort: down"}]), "stop")),
+            Err(ModelError::Other("m/a: HTTP 402 insufficient balance".into())), answer()],
+            vec![json!({"id":"m/a"}), json!({"id":"m/b"})]);
+        a.lv().flow = crate::session::FlowLevel::Auto;
+        a.lv().effort = Some("high".into());
+        a.lv().discuss = true;
+        a.flow_once = true;
+        a.prompt("talk", vec![], None, &mut |_| {}).unwrap();
+        a.lv().discuss = false;
+        a.flow_once = true;
+        a.flow_decide_model = Some(json!({"id":"m/cheap"}));
+        a.prompt("execute", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(a.model_stream.ids, ["m/a", "m/cheap", "m/a", "m/b"]);
+        assert_eq!(a.model_stream.efforts, [json!("high"), Value::Null, json!("medium"), json!("high")]);
+    }
+
+    #[test]
+    fn auto_effort_steps_are_relative_and_bounded() {
+        let m = json!({"efforts":["low", "medium", "xhigh"]});
+        assert_eq!(effort_step(&m, None, "effort: down").unwrap().0, "low");
+        assert_eq!(effort_step(&m, None, "effort: up").unwrap().0, "xhigh");
+        assert_eq!(effort_step(&m, Some("low"), "effort: down"), None);
+        assert_eq!(effort_step(&m, Some("xhigh"), "effort: up"), None);
+        assert_eq!(effort_step(&m, None, "effort: keep\neffort: up"), None);
+        assert_eq!(effort_step(&m, None, "effort: invalid"), None);
+        assert_eq!(effort_step(&json!({"reasoning":false}), None, "effort: up"), None);
+        assert_eq!(effort_step(&json!({"efforts":["low","max","none"]}), Some("max"), "effort: up"), None);
     }
 
     #[test]

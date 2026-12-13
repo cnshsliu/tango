@@ -1284,7 +1284,7 @@ fn run_sub(
         system_suffix: Some(sub_agent_prompt(def) + psuffix.as_deref().unwrap_or("")),
         compact_at: 0.75,
         total_cost_usd: 0.0,
-        flow: false,
+        flow: Default::default(),
         discuss: false,
         discuss_before: None,
         discuss_route: None,

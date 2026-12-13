@@ -159,7 +159,7 @@ impl Fixture {
                 system_suffix: None,
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
-                flow: false,
+                flow: Default::default(),
                 discuss: false,
                 discuss_before: None,
                 discuss_route: None,

@@ -337,8 +337,16 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
-- `/flow [on|off|review]` — this session only (saved in the session log, restored on resume; not the
-  default for a new session). While it is on, a user prompt starts with one short call and no tools.
+- `/flow [on|off|auto|auto effort|review]` — this session only (off by default; bare `/flow` reports
+  the level). `/flow on` checks whether to plan. `/flow auto` and `/flow auto effort` add an effort
+  decision to **the same** tool-free check. The judge returns `effort: up`, `down` or `keep` in
+  addition to the plan line. Up/down move one step on the execution model's supported ladder, with
+  disabled reasoning at the low end. Without a saved setting, step from `medium` or the middle
+  entry. Keep, an invalid effort verdict or fewer than two levels leaves the baseline untouched.
+  A change is announced once and logged as `gear`. It applies to this prompt's execution calls,
+  not planning or fallback models, and never overwrites `/effort` or model preferences. Auto skips
+  open discussions. The `◆按难度` / `◆flow auto` badge indicates the policy, not a permission change.
+  `auto model` is not supported.
   **That judgment runs on fast, as a rule, not as a preference**: `groups.fast` answers it — the
   session model when it is already one of the group's usable ids, otherwise the group's head. Only
   when there is no fast model to ask (`groups.fast` undefined, none of its ids in the catalog, or
@@ -491,6 +499,11 @@ ACP face and the desktop window are all clients of it — a feature that lands i
 every UI. A client respawns the serve child with `TANGO_RESUME=<id>` (and optionally `TANGO_MODE`,
 `TANGO_MODEL`); `TANGO_PICK_SESSION` (set by a bare `tango -r`) opens the session picker once serve
 says hello.
+
+The `flow` command accepts `on` values `on`, `off`, `auto` or `auto effort`; omitting it queries
+state. Its reply retains boolean `on` and adds `level` (`off`, `on`, `auto`). `hello` retains the
+boolean `flow` and adds `flowLevel`. Both enabled levels read as true to old clients. Sessions
+without a level restore from the old boolean. Automatic effort changes use a `notice` frame.
 
 Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`,
 `staleSnapshots`, …) →

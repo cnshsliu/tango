@@ -305,7 +305,13 @@ refusal (`is_refusal`: plan, read-only, declined) never counts, the line is said
 Measure reminder incidence separately from subsequent delegation. Count parent and child tokens,
 including cached reads; a zero or missing price table cannot establish a monetary saving.
 
-Not built: the ladder itself (`/flow auto`, `auto model`), and phases A/C.
+Built: `/flow auto` = `/flow auto effort`. The fast judge returns plan and effort together.
+The execution override is local to the prompt, not a mutation of `Live.effort`. Missing baselines
+use `medium` or the middle index for directional moves, and keep sends no override. `none` and
+`minimal` sort before active levels even on providers whose menu ends with `none`. Only a real
+change emits a notice and `gear` entry. Auto skips open discussions. The protocol retains the old
+boolean and adds `level` / `flowLevel`. The third decision line, extra response metadata and
+`/flow auto model` remain design targets, as do phases A/C.
 
 Also done, in the same lane: the **other quiet calls were audited against this rule, and they did
 not all move** — there is no single "cheap-end" policy to apply, because each question is priced

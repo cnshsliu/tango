@@ -406,7 +406,7 @@ fn make_agent(
         system_suffix: None,
         compact_at: 0.75,
         total_cost_usd: 0.0,
-        flow: store.lock().unwrap().flow_on(),
+        flow: store.lock().unwrap().flow_level(),
         discuss: false,
         discuss_before: None,
         discuss_route: None,
@@ -628,7 +628,7 @@ fn out_write(s: &str) {
 /// `tango "<prompt>"`: stream the answer's text, then close the session.
 pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     let mut streamed = false;
-    agent.flow_once = agent.live.lock().unwrap().flow;
+    agent.flow_once = agent.live.lock().unwrap().flow.enabled();
     let r = agent.prompt(input, vec![], None, &mut |ev: &Value| {
         if ev["type"] == "text" {
             streamed = true;
@@ -736,6 +736,7 @@ impl JsonRun {
             }
             "retry" => self.emit(json!({"type": "retry", "step": self.step, "attempt": p["attempt"], "max": p["max"], "reason": p["reason"], "delayMs": p["delayMs"]})),
             "omit_images" => self.emit(json!({"type": "notice", "text": crate::modelutil::text_only_notice(cli_lang_zh())})),
+            "flow_effort" => self.emit(json!({"type":"notice", "text":flow_effort_text(p)})),
             "reviewing" => self.emit(json!({"type": "notice", "text": crate::agent::reviewing_notice(cli_lang_zh())})),
             "turn_end" => {
                 let u = &p["usage"];
@@ -757,7 +758,7 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
             json!({"type": "start", "session": session_id, "model": agent.model()["id"], "cwd": agent.cwd()}),
         );
     }
-    agent.flow_once = agent.live.lock().unwrap().flow;
+    agent.flow_once = agent.live.lock().unwrap().flow.enabled();
     match agent.prompt(input, vec![], None, &mut |_| {}) {
         Ok(m) => {
             stop = m["stopReason"].as_str().unwrap_or("stop").to_string();
@@ -806,9 +807,19 @@ fn stderr_lines(o: &Open, red_style: bool) {
     }
 }
 
+fn flow_effort_text(p: &Value) -> String {
+    let from = p["from"].as_str().unwrap_or("off");
+    let to = p["to"].as_str().unwrap_or("");
+    if cli_lang_zh() { format!("[flow] 本轮推理力度：{from} → {to}") }
+    else { format!("[flow] Effort this round: {from} → {to}") }
+}
+
 /// The one-shot's one-line tool printer (TTY only) and retry notes on stderr, after the gate.
 fn cli_listeners() -> Vec<Listener> {
     let before: Listener = Box::new(|name: &str, p: &mut Value| {
+        if name == "flow_effort" && tty_out() {
+            out_write(&format!("{}\n", dim(&flow_effort_text(p))));
+        }
         if name == "reviewing" && tty_out() {
             out_write(&format!("{}\n", dim(crate::agent::reviewing_notice(cli_lang_zh()))));
         }

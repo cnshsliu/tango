@@ -129,21 +129,18 @@ impl Serve {
             "flow" => {
                 let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
                 if !want.is_empty() {
-                    let on = match want.as_str() {
-                        "on" | "true" => true,
-                        "off" | "false" => false,
-                        _ => {
-                            self.fail(cmd, "flow: on or off");
-                            return true;
-                        }
+                    let Some(level) = crate::session::FlowLevel::parse(&want) else {
+                        self.fail(cmd, "flow: on, off, auto or auto effort");
+                        return true;
                     };
-                    self.live.lock().unwrap().flow = on;
-                    if let Err(e) = self.st().set_flow(on) {
+                    if let Err(e) = self.st().set_flow_level(level) {
                         self.fail(cmd, e.to_string());
                         return true;
                     }
+                    self.live.lock().unwrap().flow = level;
                 }
-                self.ok(cmd, json!({"on": self.live.lock().unwrap().flow}));
+                let level = self.live.lock().unwrap().flow;
+                self.ok(cmd, json!({"on":level.enabled(), "level":level.name()}));
             }
             "discuss" => {
                 let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
