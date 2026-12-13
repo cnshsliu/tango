@@ -522,6 +522,8 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     /// A pinned model already continued once this turn after its rereads were dropped.
     /// A second run stops the turn. Cleared at the start of each prompt.
     reread_held: bool,
+    /// The last successful provider attempt, before tool time or session persistence.
+    request_sample: Option<(String, f64)>,
 }
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
@@ -577,6 +579,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             flow_diff: None,
             chain_over: None,
             reread_held: false,
+            request_sample: None,
         }
     }
 
@@ -610,7 +613,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.add_cost(cost);
         self.emit(
             "turn_end",
-            json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost}),
+            json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main":false, "modelId":model["id"]}),
         );
     }
 
@@ -971,6 +974,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 }
             }
             let abort = self.abort.clone();
+            let started = std::time::Instant::now();
             let result = {
                 let events = &mut self.events;
                 let mut on_retry = |info: Value| {
@@ -994,7 +998,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     });
                     at += 1;
                 }
-                Ok(m) => return Ok(m),
+                Ok(m) => {
+                    self.request_sample = Some((id, started.elapsed().as_secs_f64()));
+                    return Ok(m);
+                }
                 Err(ModelError::Aborted) => return Err(ModelError::Aborted),
                 Err(ModelError::Started(msg)) => return Err(ModelError::Other(msg)),
                 Err(e) if !failover || at + 1 >= chain.len() => {
@@ -1406,9 +1413,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let req = self.request();
             let model = self.model();
             self.emit("before_request", json!({"req": req, "model": model}));
-            // The clock for the speed readout: this request only, not the turn around it —
-            // tool time between requests would otherwise divide the model's tokens away.
-            let t_req = std::time::Instant::now();
+            self.request_sample = None;
             let message = match self.stream_model(&req, on_event) {
                 Ok(m) => m,
                 Err(e) if crate::modelutil::context_overflow(&e.message()) && !self.aborted() => {
@@ -1440,7 +1445,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             };
             let cost = cost_usd(&self.model(), &usage);
             self.add_cost(cost);
-            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": true, "seconds": t_req.elapsed().as_secs_f64(), "modelId": self.model()["id"].as_str().unwrap_or("")}));
+            let (model_id, seconds) = self.request_sample.take().unwrap_or_default();
+            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": true, "seconds": seconds, "modelId": model_id}));
             let calls: Vec<Value> = message["content"]
                 .as_array()
                 .map(|a| {
@@ -1913,7 +1919,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
-        let t_req = std::time::Instant::now();
         let streamed = if announce {
             self.stream_model(&req, on_event)
         } else {
@@ -1928,7 +1933,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 };
                 let cost = cost_usd(&self.model(), &usage);
                 self.add_cost(cost);
-                let te = json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": announce, "seconds": t_req.elapsed().as_secs_f64(), "modelId": self.model()["id"].as_str().unwrap_or("")});
+                let (model_id, seconds) = self.request_sample.take().unwrap_or_default();
+                let te = json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": false, "seconds": seconds, "modelId": model_id});
                 self.emit("turn_end", te);
                 Ok(message)
             }

@@ -196,7 +196,17 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
     let mut s = start(&h, None);
     let log = h.join("sessions").join(format!("{}.jsonl", s.session));
     assert_eq!(s.cmd(json!({"cmd":"flow", "on":"on"}))["ok"], true);
-    assert_eq!(s.cmd(json!({"cmd":"prompt", "text":"suggest-next-test"}))["ok"], true);
+    s.next += 1;
+    writeln!(s.stdin, "{}", json!({"id":s.next,"cmd":"prompt", "text":"suggest-next-test"})).unwrap();
+    let judge = s.wait(|v| v["type"] == "turn_end", "flow judgment");
+    assert_eq!(judge["main"], false);
+    assert_eq!(judge["modelId"], "mock/fast");
+    let answer = s.wait(|v| v["type"] == "turn_end", "main request");
+    assert_eq!(answer["main"], true);
+    assert_eq!(answer["modelId"], "mock/mock");
+    assert!(answer["seconds"].as_f64().unwrap() > 0.0);
+    let result = s.wait(|v| v["type"] == "result" && v["id"] == s.next, "prompt result");
+    assert_eq!(result["ok"], true);
     let prediction = s.wait(|v| v["type"] == "predict", "prediction");
     assert_eq!(prediction["options"][0], "Go ahead with your suggestion");
     s.shutdown();

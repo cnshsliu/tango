@@ -2120,7 +2120,9 @@ impl Serve {
                 // call ran on a quiet harness lane (ask_quiet), not the session model, and on
                 // which model — sub-agent usage never lands here, only the main prompt's
                 f["main"] = json!(p.get("main").unwrap_or(&json!(true)));
-                f["modelId"] = json!(sv.model()["id"].as_str().unwrap_or(""));
+                if f["modelId"].is_null() {
+                    f["modelId"] = sv.model()["id"].clone();
+                }
                 // the request's own wall time (agent.rs) — the denominator of the tps readout.
                 // Absent on a turn_end that came from a lane without a clock.
                 f["seconds"] = p.get("seconds").cloned().unwrap_or(Value::Null);

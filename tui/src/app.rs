@@ -1551,8 +1551,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ("/subtask", "同 /subagent（旧名）", "Same as /subagent (old name)"),
     (
         "/statusline [tpl|off]",
-        "自定义状态栏模板：{model} {mode} {cost} {ctx} {pct} {session}",
-        "A custom status-bar template: {model} {mode} {cost} {ctx} {pct} {session}",
+        "自定义状态栏模板：{model} {mode} {cost} {ctx} {pct} {session} {tps}",
+        "A custom status-bar template: {model} {mode} {cost} {ctx} {pct} {session} {tps}",
     ),
     ("/theme", "选择并实时应用 dark/light/auto 主题", "Pick and apply a dark/light/auto theme at once"),
     (
@@ -3044,9 +3044,7 @@ pub struct App {
     /// chars received this turn (text + thinking deltas) — the ↓ readout
     turn_chars: u64,
     /// tokens per second of the last main-turn model request: output tokens over its
-    /// elapsed seconds, shown in the status bar and as `{tps}`. None when there is
-    /// nothing honest to show — no finished turn yet, or the last one was a quiet
-    /// harness call, a borrowed model, or reported no usage.
+    /// elapsed seconds, shown in the status bar and as `{tps}`. Reset on model/session changes.
     last_tps: Option<f64>,
     /// when the running turn last produced anything (a delta or a tool
     /// result) — sets the rule sweep's speed and the stall dim
@@ -3401,6 +3399,17 @@ impl App {
         &self.model
     }
 
+    fn display_model(&mut self, id: String) {
+        if self.model != id {
+            self.last_tps = None;
+            self.model = id;
+        }
+    }
+
+    fn tps_text(&self) -> String {
+        self.last_tps.map(|v| format!("{v:.1} tok/s")).unwrap_or_default()
+    }
+
     pub fn mouse_enabled(&self) -> bool {
         self.mouse
     }
@@ -3498,6 +3507,7 @@ impl App {
         self.images.clear();
         self.next_image = 1;
         self.busy = false;
+        self.last_tps = None;
         self.turn_started = None; // the old session's timer must not read as a running turn
         self.deferred.clear(); // kept slash commands belonged to the session left behind
         self.cost = 0.0;
@@ -7776,7 +7786,7 @@ impl App {
                     let cur = self.statusline.clone().unwrap_or_else(|| "（默认）".into());
                     self.push(
                         tr!(
-                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} · /statusline off 恢复默认" | "Current status-bar template: {cur}\nPlaceholders: {{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} · /statusline off restores the default"
+                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off 恢复默认" | "Current status-bar template: {cur}\nPlaceholders: {{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off restores the default"
                         ),
                         Tone::Muted,
                     );
@@ -11409,6 +11419,7 @@ impl App {
                 }
                 self.statusline = h.statusline.map(|t| t.to_string());
                 self.mouse_capture = Some(self.mouse);
+                self.last_tps = None;
                 self.model = h.model.unwrap_or_else(|| "?".into());
                 self.model_home = h.model_home.unwrap_or_else(|| self.model.clone());
                 self.model_group = h.model_group.filter(|g| !g.is_empty());
@@ -11630,7 +11641,7 @@ impl App {
             }
             ServeFrame::Notice(n) => {
                 if let Some(id) = n.model.filter(|id| !id.is_empty()) {
-                    self.model = id;
+                    self.display_model(id);
                     self.model_flash_until =
                         Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
                 }
@@ -11720,31 +11731,21 @@ impl App {
                 self.running_tools.clear();
                 self.tool_args.clear();
                 self.turn_finished();
-                // The speed readout measures the *request*, not the turn: the model's own output
-                // tokens over the seconds that request ran (serve carries it as `seconds`). Tool
-                // time between requests would otherwise divide the model's speed away, and the
-                // turn's wall clock is not the model's. turn_end arrives while the turn is still
-                // busy (the `result` frame ends it later), so this runs with no busy check — an
-                // earlier `!self.busy` guard made the number impossible to ever set. What is
-                // ignored: a quiet harness call (`main == false`, ask_quiet on a borrowed lane),
-                // a frame with no reported usage, and a frame without a per-request clock (an
-                // older serve) — in the last two cases the last honest number stays rather than
-                // showing a guess.
-                {
-                    let out = te.usage_output.unwrap_or(0);
-                    let secs = te.seconds.unwrap_or(0.0);
-                    if te.main.unwrap_or(true) && out > 0 && secs > 0.0 {
-                        self.last_tps = Some(out as f64 / secs);
-                    } else if !te.main.unwrap_or(true) {
-                        self.last_tps = None;
-                    }
-                }
                 if let Some(id) = te.model.filter(|id| !id.is_empty()) {
                     let home = self.model_home == id;
-                    self.model = id;
+                    self.display_model(id);
                     if home {
                         self.model_flash_until = None;
                     }
+                }
+                // A fallback may have produced the answer while the footer already shows
+                // the home model. Quiet calls and untimed frames are not new samples.
+                if te.main == Some(true) && let Some(seconds) = te.seconds {
+                    self.last_tps = te.usage_output
+                        .filter(|&n| n > 0 && seconds.is_finite() && seconds > 0.0)
+                        .filter(|_| te.model_id.as_deref() == Some(self.model.as_str()))
+                        .map(|n| n as f64 / seconds)
+                        .filter(|v| v.is_finite());
                 }
                 if let Some(c) = te.total_cost_usd {
                     self.cost = c;
@@ -12187,7 +12188,7 @@ impl App {
                         }
                         (Pending::Model, true) => {
                             self.input_note = None;
-                            self.model = d["model"].as_str().unwrap_or("?").into();
+                            self.display_model(d["model"].as_str().unwrap_or("?").into());
                             self.model_home = d["modelHome"]
                                 .as_str()
                                 .unwrap_or(self.model.as_str())
@@ -12498,7 +12499,7 @@ impl App {
                             // and the model label shows what the turns actually run on, which
                             // while a discussion borrows one is the borrowed model
                             if let Some(m) = d["model"].as_str().filter(|m| !m.is_empty()) {
-                                self.model = m.to_string();
+                                self.display_model(m.to_string());
                             }
                             if let Some(effort) = d["effort"].as_str() {
                                 self.effort = effort.to_string();
@@ -13281,7 +13282,7 @@ impl App {
                             if let Some(m) = d["model"].as_str()
                                 && m != self.model
                             {
-                                self.model = m.into();
+                                self.display_model(m.into());
                                 self.push(tr!("模型 → {m}" | "model → {m}"), Tone::Muted);
                             }
                             if let Some(w) = d["warning"].as_str() {
@@ -16782,6 +16783,7 @@ impl App {
                     ),
                 )
                 .replace("{pct}", &format!("{percent}%"))
+                .replace("{tps}", &self.tps_text())
                 .replace("{work}", &work)
                 .replace("{discuss}", &self.discuss_status_text());
             return vec![
@@ -16830,6 +16832,9 @@ impl App {
                 1,
             ),
         ];
+        if self.last_tps.is_some() {
+            segs.push((Span::styled(format!(" {} ", self.tps_text()), self.theme.style(Tone::Muted)), 3));
+        }
         if self.context_window > 0 {
             let percent = self.context_tokens.saturating_mul(100) / self.context_window;
             segs.push((
@@ -17040,17 +17045,11 @@ impl App {
         match self.turn_started {
             Some(t0) => {
                 let ms = t0.elapsed().as_millis();
-                // the last main-turn model request's speed, when there is an honest number for it
-                let speed = match self.last_tps {
-                    Some(v) => format!(" · {:.0} tok/s", v),
-                    None => String::new(),
-                };
                 format!(
-                    "● {} · {} · ↓{}{}",
+                    "● {} · {} · ↓{}",
                     self.phase_text(),
                     Self::fmt_elapsed(ms as u64 / 1000),
-                    Self::fmt_tokens(self.turn_chars),
-                    speed
+                    Self::fmt_tokens(self.turn_chars)
                 )
             }
             None => format!("● {}", self.phase_text()),
@@ -17825,8 +17824,7 @@ mod tests {
     /// The speed readout is the model request's own: its output tokens over the seconds that
     /// request ran (`seconds`, from the agent's clock), never the turn's wall time — and it is
     /// computed while the turn is still busy, because turn_end arrives before the result frame.
-    /// A quiet harness call (`main: false`) clears it; a frame with no clock keeps the last
-    /// honest number rather than showing a guess.
+    /// Quiet calls and frames with no clock leave the previous measurement alone.
     #[test]
     fn tps_is_the_last_main_request_not_the_whole_turn() {
         let mut app = App::new();
@@ -17834,12 +17832,11 @@ mod tests {
         app.busy = true;
         app.turn_started = Some(std::time::Instant::now());
         app.frame(
-            json!({"type":"turn_end","usage":{"input":10,"output":200},"seconds":4.0,"main":true}),
+            json!({"type":"turn_end","model":"p/a","modelId":"p/a","usage":{"input":10,"output":200},"seconds":4.0,"main":true}),
             &mut serve,
         );
         assert_eq!(app.last_tps, Some(50.0), "200 tokens over 4 s of request time");
-        let s = app.work_text();
-        assert!(s.contains("50 tok/s"), "shown in the busy line: {s}");
+        assert!(app.status_segments_text().contains("50.0 tok/s"));
         // no per-request clock: the honest number stays, it is not replaced by a turn-length guess
         app.frame(json!({"type":"turn_end","usage":{"output":100},"main":true}), &mut serve);
         assert_eq!(app.last_tps, Some(50.0));
@@ -17848,8 +17845,33 @@ mod tests {
             json!({"type":"turn_end","usage":{"output":900},"seconds":1.0,"main":false}),
             &mut serve,
         );
+        assert_eq!(app.last_tps, Some(50.0));
+        assert!(!app.work_text().contains("tok/s"), "shown only once, in the footer");
+        app.frame(json!({"type":"hello","protocol":1,"model":"p/a"}), &mut serve);
         assert_eq!(app.last_tps, None);
-        assert!(!app.work_text().contains("tok/s"), "readout disappears with it: {}", app.work_text());
+    }
+
+    #[test]
+    fn tps_footer_tracks_only_the_displayed_model() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.model = "p/a".into();
+        let sample = json!({"type":"turn_end","modelId":"p/a","model":"p/a","usage":{"output":85},"seconds":2.0,"main":true});
+        app.frame(sample.clone(), &mut serve);
+        assert!(!app.busy);
+        assert!(app.status_segments_text().contains("42.5 tok/s"));
+        let screen = input_screen(&mut app, 100, 24);
+        assert!(screen.last().unwrap().contains("42.5 tok/s"), "{screen:#?}");
+        assert!(!app.status_segments_text_at(10).contains("tok/s"));
+        app.statusline = Some("{model} {tps}".into());
+        assert!(app.status_segments_text().contains("p/a 42.5 tok/s"));
+        app.frame(json!({"type":"notice","model":"p/b"}), &mut serve);
+        assert!(!app.status_segments_text().contains("tok/s"));
+        app.frame(json!({"model":"p/b","modelId":"p/a","type":"turn_end","main":true,"usage":{"output":85},"seconds":2}), &mut serve);
+        assert!(!app.status_segments_text().contains("tok/s"));
+        app.frame(sample, &mut serve);
+        app.frame(json!({"type":"turn_end","modelId":"p/a","main":true,"usage":{"output":85},"seconds":0}), &mut serve);
+        assert!(!app.status_segments_text().contains("tok/s"));
     }
 
     /// The live task line carries the model the child resolved, at start and after a failover,

@@ -422,6 +422,8 @@ pub struct TurnEnd {
     pub context_window: Option<u64>,
     /// the id the next prompt starts on
     pub model: Option<String>,
+    /// The provider/model that produced this usage, which can differ after failover.
+    pub model_id: Option<String>,
     /// false when the call was a quiet harness question (ask_quiet) that ran on a
     /// borrowed lane, not the session's own turn
     pub main: Option<bool>,
@@ -439,6 +441,7 @@ impl TurnEnd {
             usage_output: num(v.get("usage").unwrap_or(&Value::Null), "output"),
             context_window: num(v, "contextWindow"),
             model: text(v, "model"),
+            model_id: text(v, "modelId"),
             main: v.get("main").and_then(Value::as_bool),
             seconds: v.get("seconds").and_then(Value::as_f64),
         }

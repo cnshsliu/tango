@@ -666,6 +666,13 @@ The ones tango reads (beyond the model keys above):
 
 ## Observability
 
+The bottom status bar keeps the current model's last completed main request rate visible while
+idle or working, for example `42.5 tok/s`. Use `{tps}` in a custom `/statusline`. This is reported
+output tokens divided by the provider request's elapsed seconds, including time to first token,
+not a live estimate. Tool time and earlier failed models are excluded. Quiet calls, planning and
+sub-agents do not supply samples. Switching models or sessions clears the rate; a narrow bar may
+omit it to preserve higher-priority indicators.
+
 What the status bar shows and what the commands report: `ctx` is the input size of the last model
 request (fresh + cache read + cache write tokens; for Anthropic-style endpoints taken from
 `message_start` or, when a gateway sends zeros there, `message_delta`; an endpoint that reports no
