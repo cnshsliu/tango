@@ -302,6 +302,18 @@ Plan and effort each matched 8/10; hard-task up recall was 2/4. Both misses had 
 not explicit keep votes. `plan: no` can be a parser default. This small, hand-labelled sample does
 not establish a bias toward keeping effort low. No raw classifier output is logged.
 
+### Invalid verdict investigation (same model, same ten labels)
+
+The original two invalid logs lacked finish metadata; their individual causes cannot be recovered.
+With diagnostics and the old worker prompt, 5/10 were invalid: four normal stops (155–585 text
+characters instead of the expected two short lines), one length stop. The old request inherited
+worker instructions and sent the task as a direct user command. Isolating the classifier and
+passing recent dialogue as quoted JSON removed both observed failure shapes without additional
+calls, a larger output cap or looser parsing. Two independent passes over the same ten cases:
+0/20 invalid, 20/20 effort matches, 8/8 hard up votes, 19/20 plan matches (case 7 varied).
+Provider-reported output tokens per ten: 20,095 before, 1,727 and 2,085 after. These are not
+billing estimates or a hard cap; the provider reported more than the requested 256 on some calls.
+
 **Runtime audit:** `flow` and `predict` write one `kind: judge` session entry per attempt with
 `ts`, `purpose`, `modelId`, `route` and `status`. This is not a model switch. See *Checking which
 model answered a judgment* in the reference. A two-endpoint serve test checks both the requests

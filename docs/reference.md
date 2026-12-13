@@ -492,6 +492,11 @@ failed fast call). `status` is `ok`, `error`, `blocked` or `aborted`; `ok` means
 back, not that the answer parsed. A retry has its own entry. Successful `flow` attempts include
 `plan` (`yes` or `no`, defaulting to `no` for unrecognized text). In `/flow auto` they also include
 `effort` (`up`, `down`, `keep`, or `invalid` for a missing, malformed or incomplete response).
+The flow classifier receives its own instructions and the last six nonempty text messages as
+JSON data (up to 4,000 characters each, keeping both ends). Images are marked, not sent. The
+execution model still receives its normal context. `stopReason`, `outputTokens`, `textChars` and
+`thinkingChars` help distinguish truncation (`length`) from malformed text (`stop` with `invalid`);
+character counts measure returned blocks, not unreported internal reasoning.
 This is the judge's decision **before** clamping to supported levels: a `gear` entry records an
 actual change. Prediction and failed attempts have no verdict fields. The records contain no raw
 prompts, answers, error bodies or credentials. They neither enter chat history nor select a model on resume.
