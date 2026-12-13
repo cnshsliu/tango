@@ -294,6 +294,23 @@ Plan and effort each matched 8/10; hard-task up recall was 2/4. Both misses had 
 not explicit keep votes. `plan: no` can be a parser default. This small, hand-labelled sample does
 not establish a bias toward keeping effort low. No raw classifier output is logged.
 
+### Classifier-only thinking switch (2026-12-13)
+
+Paired `/flow auto model` smoke test on `aliyun-token-plan/qwen3.8-flash`, ten original cases,
+three concurrent isolated sessions at a time, one attempt per case, fixed labels. The previous
+release ran first. Time is from sending the prompt to receiving the judge's `turn_end`, not
+execution time. Each run was interrupted at that boundary. No retry or extra model call was added.
+
+| Judge policy | Output tokens | Thinking chars | Mean / median seconds | Plan | Effort | Model | Joint |
+| --- | ---: | ---: | --- | --- | --- | --- | --- |
+| Provider default | 1,866 | 6,367 | 2.79 / 2.33 | 10/10 | 9/10 | 8/10 | 7/10 |
+| Thinking disabled | 120 | 0 | 0.78 / 0.78 | 10/10 | 10/10 | 7/10 | 7/10 |
+
+All hard cases selected smart in both arms. The disabled arm picked fast rather than keep for all
+three ordinary tasks, including the date-test task that the baseline kept. This matters on a
+smart-pinned session even though these sessions were fast. These small samples measure classifier
+behavior, not end-to-end quality, billing or an assurance that every provider honors the switch.
+
 ### Invalid verdict investigation (same model, same ten labels)
 
 The original two invalid logs lacked finish metadata; their individual causes cannot be recovered.

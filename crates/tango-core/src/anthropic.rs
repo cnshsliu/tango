@@ -227,7 +227,9 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
         "messages": to_anthropic_messages(req["messages"].as_array().unwrap_or(&vec![])),
         "stream": true
     });
-    if let Some(effort) = req.get("effort").and_then(Value::as_str) {
+    if req["flowJudge"] == true {
+        body["thinking"] = json!({"type":"disabled"});
+    } else if let Some(effort) = req.get("effort").and_then(Value::as_str) {
         if !effort.is_empty() {
             let extra = crate::reasoning::anthropic_effort(
                 spec["model"].as_str().unwrap_or(""),
@@ -404,6 +406,18 @@ pub fn stream_events(spec_id: &str, body: &str) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flow_judge_suppresses_thinking_only_for_classification() {
+        let spec = json!({"model":"claude-sonnet-4-5"});
+        let mut req = json!({"flowJudge":true,"messages":[],"maxTokens":256});
+        let b = request_body(&spec, &req);
+        assert_eq!(b["thinking"]["type"], "disabled");
+        assert_eq!(b["max_tokens"], 256);
+        assert!(b.get("flowJudge").is_none());
+        req.as_object_mut().unwrap().remove("flowJudge");
+        assert!(request_body(&spec, &req).get("thinking").is_none());
+    }
+
     #[test]
     fn usage_merge() {
         let mut u = json!({"input": 10, "output": 0});

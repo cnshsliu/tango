@@ -418,7 +418,21 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
         "stream_options": {"include_usage": true}
     });
     body[max_key] = json!(max_tokens);
-    if let Some(effort) = req.get("effort").and_then(Value::as_str) {
+    // The classifier is not an execution effort level. Use the provider's switch
+    // without sending an unsupported `reasoning_effort: none` to every endpoint.
+    let judge = req["flowJudge"] == true;
+    if judge {
+        let model = spec["model"].as_str().unwrap_or("").rsplit('/').next().unwrap_or("").to_ascii_lowercase();
+        if base.contains("openrouter.ai") {
+            body["reasoning"] = json!({"enabled":false});
+        } else if model.starts_with("qwen") {
+            body["enable_thinking"] = json!(false);
+        } else if model.starts_with("glm-") || model.starts_with("deepseek-") {
+            body["thinking"] = json!({"type":"disabled"});
+        } else if spec["efforts"].as_array().is_some_and(|levels| levels.iter().any(|l| l == "none")) {
+            body["reasoning_effort"] = json!("none");
+        }
+    } else if let Some(effort) = req.get("effort").and_then(Value::as_str) {
         if !effort.is_empty() && spec["reasoning"].as_bool() != Some(false) {
             let extra =
                 crate::reasoning::openai_effort(spec["model"].as_str().unwrap_or(""), base, effort);
@@ -429,8 +443,10 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
             }
         }
     }
-    if let Some(tb) = spec.get("thinkingBudget").and_then(Value::as_u64) {
-        body["thinking_budget"] = json!(tb);
+    if !judge {
+        if let Some(tb) = spec.get("thinkingBudget").and_then(Value::as_u64) {
+            body["thinking_budget"] = json!(tb);
+        }
     }
     let tools = req["tools"].as_array().cloned().unwrap_or_default();
     if !tools.is_empty() {
@@ -442,6 +458,31 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flow_judge_disables_thinking_without_changing_normal_requests() {
+        let spec = json!({"model":"vendor/qwen3.8-flash","thinkingBudget":2048});
+        let judge = json!({"flowJudge":true,"maxTokens":256,"tools":[],"messages":[]});
+        let body = request_body(&spec, &judge);
+        assert_eq!(body["enable_thinking"], false);
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking_budget").is_none());
+        assert!(body.get("flowJudge").is_none());
+        let normal = request_body(&spec, &json!({"effort":"medium"}));
+        assert_eq!(normal["enable_thinking"], true);
+        assert_eq!(normal["thinking_budget"], 2048);
+        for model in ["glm-5.4", "deepseek-v4-flash"] {
+            assert_eq!(request_body(&json!({"model":model}), &judge)["thinking"]["type"], "disabled");
+        }
+        let router = request_body(&json!({"model":"qwen/qwen3","baseUrl":"https://openrouter.ai/api/v1"}), &judge);
+        assert_eq!(router["reasoning"]["enabled"], false);
+        assert!(router.get("enable_thinking").is_none());
+        let explicit = request_body(&json!({"model":"custom","efforts":["none","low"]}), &judge);
+        assert_eq!(explicit["reasoning_effort"], "none");
+        let unsupported = request_body(&json!({"model":"o3"}), &judge);
+        assert!(unsupported.get("reasoning_effort").is_none());
+        assert!(unsupported.get("thinking").is_none());
+    }
+
     #[test]
     fn native_openai_rules() {
         let spec = json!({"id":"m","model":"gpt-5","baseUrl":"https://api.openai.com/v1"});

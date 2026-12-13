@@ -144,7 +144,8 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
             let answer = if last_user.contains("route-probe") {
-                if body.contains("# Flow decide") && body.contains("model: fast|smart|keep") {
+                if body.contains("# Flow decide") && body.contains("model: fast|smart|keep")
+                    && body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
                     "plan: no\neffort: up\nmodel: smart"
                 } else if body.contains("\"model\":\"smart\"") && body.contains("\"reasoning_effort\":\"high\"") {
                     "smart-high-executed"
@@ -247,6 +248,8 @@ fn auto_model_borrows_smart_for_one_prompt_and_resumes_the_policy() {
     let path = h.join("models.json");
     let mut models: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let mut strong = models[0].clone();
+    models[0]["model"] = json!("qwen3.8-flash");
+    models[0]["thinkingBudget"] = json!(2048);
     strong["id"] = json!("mock/smart");
     strong["model"] = json!("smart");
     strong["baseUrl"] = json!(fake_model_counting(smart.clone()));
