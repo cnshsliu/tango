@@ -2134,7 +2134,7 @@ impl Serve {
                     sv.token_estimate()
                 });
                 f["contextWindow"] = sv.window();
-                f["model"] = json!(sv.settle_model());
+                f["model"] = if p["routed"] == true { p["modelId"].clone() } else { json!(sv.settle_model()) };
                 sv.out.send(f);
             }
             "after_tool" => {
@@ -2157,6 +2157,20 @@ impl Serve {
                     }
                 }
                 sv.out.send(json!({"type": "tool_result", "call": {"id": call["id"], "name": call["name"], "input": call["input"]}, "isError": p["result"]["isError"] == json!(true), "ms": p["ms"], "output": crate::jsstr::take16(&result_text(&p["result"]["content"]), 4000)}));
+            }
+            "flow_model" => {
+                let id = p["to"].as_str().unwrap_or("?");
+                let group = p["group"].as_str().unwrap_or("?");
+                sv.model_notice(sv.ui(&format!("[flow] 本轮模型：{group} → {id}"),
+                    &format!("[flow] Model this round: {group} → {id}")), id);
+            }
+            "flow_return" => {
+                sv.out.send(json!({"type":"notice", "model":p["model"]}));
+            }
+            "flow_unavailable" => {
+                let group = p["group"].as_str().unwrap_or("?");
+                sv.notice(sv.ui(&format!("[flow] {group} 组不可用，保留会话模型"),
+                    &format!("[flow] No usable {group} model; keeping the session model")));
             }
             "flow_effort" => {
                 let from = p["from"].as_str().unwrap_or("off");
@@ -2548,7 +2562,9 @@ impl Serve {
             self.flow.lock().unwrap().steer_open = true;
         }
         let r = loop {
-            agent.flow_once = !continued && self.live.lock().unwrap().flow.enabled();
+            let flow_level = self.live.lock().unwrap().flow;
+            agent.flow_once = !continued && flow_level.enabled()
+                && !(flow_level == crate::session::FlowLevel::AutoModel && self.perm.lock().unwrap().plan);
             let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
                 if ev["type"] != "done" {
                     out.send(json!({"type": "stream", "event": ev}));

@@ -48,15 +48,7 @@ it.
 - **Default gear** — the session model and its `efforts[id]`: where a round starts and what it returns
   to.
 
-Every answer the router gives is relative — `keep | up | down` — and never names a model, so the
-decision prompt carries no catalog and a hallucinated id can't be silently dropped by
-`model_chain` (`config.rs:446`).
-
-| Default gear sits | up means | down means |
-| --- | --- | --- |
-| at or below the cheap end | the hard end | `keep` |
-| at or above the hard end | `keep` | the cheap end |
-| in neither group | inert: the level degrades to `on`, no badge |
+Effort is relative (`keep | up | down`). Execution is an absolute group choice (`fast | smart | keep`), never an arbitrary provider id. The two execution groups are `groups.fast` and `groups.smart`, independent of `roles.plan`. A pin is a default, not a veto. If already in the requested group, keep the selected model. Missing or unusable targets keep the session model.
 
 ## Phase B — a harder sub-agent exists (config and prompt only, no code)
 
@@ -185,7 +177,7 @@ stops the two mechanisms from duplicating each other.
 - One call per round, inside `flow_decide` (`agent.rs:1354`), which `flow_plan` (`:1399`) already runs
   at the top of `prompt_loop` (`:1233`) just after `settle_session()` (`:1157`, `:727`) put the round
   back on the chain head. That is the hook; it needs no new call site. Three lines out:
-  `plan: yes|no`, `effort: keep|up|down`, `model: keep|up|down`. One parser change
+  `plan: yes|no`, `effort: keep|up|down`, `model: fast|smart|keep`. One parser change
   (`flow_wants_plan`, `agent.rs:44`): first line per key, missing key means `keep`.
 - **The judgment is answered by fast — as a rule, not a preference** (built): `groups.fast`, the
   session model only when it is already one of the group's usable ids. The exception is exactly one:
@@ -346,8 +338,10 @@ The execution override is local to the prompt, not a mutation of `Live.effort`. 
 use `medium` or the middle index for directional moves, and keep sends no override. `none` and
 `minimal` sort before active levels even on providers whose menu ends with `none`. Only a real
 change emits a notice and `gear` entry. Auto skips open discussions. The protocol retains the old
-boolean and adds `level` / `flowLevel`. The third decision line, extra response metadata and
-`/flow auto model` remain design targets, as do phases A/C.
+boolean and adds `level` / `flowLevel`. `/flow auto model` (`auto-model` on the wire) uses a third
+line in the same fast decision. No second classification on failure. The execution route lives on
+Agent, not in Live; the `flow_route` event in session JSONL records the resolved model switch.
+Phases A/C remain design targets.
 
 Also done, in the same lane: the **other quiet calls were audited against this rule, and they did
 not all move** — there is no single "cheap-end" policy to apply, because each question is priced

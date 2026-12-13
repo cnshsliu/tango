@@ -130,7 +130,7 @@ impl Serve {
                 let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
                 if !want.is_empty() {
                     let Some(level) = crate::session::FlowLevel::parse(&want) else {
-                        self.fail(cmd, "flow: on, off, auto or auto effort");
+                        self.fail(cmd, "flow: on, off, auto, auto effort or auto model");
                         return true;
                     };
                     if let Err(e) = self.st().set_flow_level(level) {

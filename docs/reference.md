@@ -337,7 +337,7 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   ask → plan → confirm → readonly → ask. Plan goes on over the permission mode and off again
   at the next step. `auto` is never in the cycle (from auto the next press is plan); full
   access stays an explicit `/mode auto` or picker choice. The input block's bar turns orange while plan is on.
-- `/flow [on|off|auto|auto effort|review]` — this session only (off by default; bare `/flow` reports
+- `/flow [on|off|auto|auto effort|auto model|review]` — this session only (off by default; bare `/flow` reports
   the level). `/flow on` checks whether to plan. `/flow auto` and `/flow auto effort` add an effort
   decision to **the same** tool-free check. The judge returns `effort: up`, `down` or `keep` in
   addition to the plan line. Up/down move one step on the execution model's supported ladder, with
@@ -346,7 +346,17 @@ isolation), MCP server→client capabilities (sampling/roots), plugin marketplac
   A change is announced once and logged as `gear`. It applies to this prompt's execution calls,
   not planning or fallback models, and never overwrites `/effort` or model preferences. Auto skips
   open discussions. The `◆按难度` / `◆flow auto` badge indicates the policy, not a permission change.
-  `auto model` is not supported.
+  `/flow auto model` adds `model: fast`, `smart` or `keep` to that same judgment. A single
+  classifier request selects all three dimensions. Unlike the other levels, a failed fast call
+  does not trigger a second classification: execute on the session model. Missing or malformed
+  model votes also keep it. Explicit `/plan` and `/discuss` take precedence. A target is resolved
+  only against `groups.fast` or `groups.smart`, in order, skipping unavailable credentials and
+  skipped ids. If the current model belongs to the requested group, or no usable target exists,
+  it stays in place. Otherwise the selected group serves this prompt's execution and tool turns,
+  with normal in-group failover. Effort is relative to the selected model's own saved baseline.
+  The original model and effort are not overwritten; temporary routing ends even on error or abort.
+  `judge.model` logs the vote (or `invalid`); `flow_route` logs a switch by id. `judge.modelId`
+  remains the classifier. The optional plan still uses `roles.plan`.
   **That judgment runs on fast, as a rule, not as a preference**: `groups.fast` answers it — the
   session model when it is already one of the group's usable ids, otherwise the group's head. Only
   when there is no fast model to ask (`groups.fast` undefined, none of its ids in the catalog, or
@@ -509,9 +519,9 @@ every UI. A client respawns the serve child with `TANGO_RESUME=<id>` (and option
 `TANGO_MODEL`); `TANGO_PICK_SESSION` (set by a bare `tango -r`) opens the session picker once serve
 says hello.
 
-The `flow` command accepts `on` values `on`, `off`, `auto` or `auto effort`; omitting it queries
-state. Its reply retains boolean `on` and adds `level` (`off`, `on`, `auto`). `hello` retains the
-boolean `flow` and adds `flowLevel`. Both enabled levels read as true to old clients. Sessions
+The `flow` command accepts `on` values `on`, `off`, `auto`, `auto effort` or `auto model`; omitting it queries
+state. Its reply retains boolean `on` and adds `level` (`off`, `on`, `auto`, `auto-model`). `hello` retains the
+boolean `flow` and adds `flowLevel`. All enabled levels read as true to old clients. Sessions
 without a level restore from the old boolean. Automatic effort changes use a `notice` frame.
 
 Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`,

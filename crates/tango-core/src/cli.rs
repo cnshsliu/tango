@@ -736,6 +736,7 @@ impl JsonRun {
             }
             "retry" => self.emit(json!({"type": "retry", "step": self.step, "attempt": p["attempt"], "max": p["max"], "reason": p["reason"], "delayMs": p["delayMs"]})),
             "omit_images" => self.emit(json!({"type": "notice", "text": crate::modelutil::text_only_notice(cli_lang_zh())})),
+            "flow_model" | "flow_unavailable" => self.emit(json!({"type":"notice", "text":flow_model_text(p)})),
             "flow_effort" => self.emit(json!({"type":"notice", "text":flow_effort_text(p)})),
             "reviewing" => self.emit(json!({"type": "notice", "text": crate::agent::reviewing_notice(cli_lang_zh())})),
             "turn_end" => {
@@ -807,6 +808,16 @@ fn stderr_lines(o: &Open, red_style: bool) {
     }
 }
 
+fn flow_model_text(p: &Value) -> String {
+    let group = p["group"].as_str().unwrap_or("?");
+    match (p["to"].as_str(), cli_lang_zh()) {
+        (Some(id), true) => format!("[flow] 本轮模型：{group} → {id}"),
+        (Some(id), false) => format!("[flow] Model this round: {group} → {id}"),
+        (None, true) => format!("[flow] {group} 组不可用，保留会话模型"),
+        (None, false) => format!("[flow] No usable {group} model; keeping the session model"),
+    }
+}
+
 fn flow_effort_text(p: &Value) -> String {
     let from = p["from"].as_str().unwrap_or("off");
     let to = p["to"].as_str().unwrap_or("");
@@ -817,6 +828,9 @@ fn flow_effort_text(p: &Value) -> String {
 /// The one-shot's one-line tool printer (TTY only) and retry notes on stderr, after the gate.
 fn cli_listeners() -> Vec<Listener> {
     let before: Listener = Box::new(|name: &str, p: &mut Value| {
+        if matches!(name, "flow_model" | "flow_unavailable") && tty_out() {
+            out_write(&format!("{}\n", dim(&flow_model_text(p))));
+        }
         if name == "flow_effort" && tty_out() {
             out_write(&format!("{}\n", dim(&flow_effort_text(p))));
         }

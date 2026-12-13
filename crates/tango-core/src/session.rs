@@ -16,6 +16,7 @@ pub enum FlowLevel {
     Off,
     On,
     Auto,
+    AutoModel,
 }
 
 impl FlowLevel {
@@ -24,12 +25,15 @@ impl FlowLevel {
             "on" | "true" => Some(Self::On),
             "off" | "false" => Some(Self::Off),
             "auto" | "auto effort" => Some(Self::Auto),
+            "auto model" | "auto-model" => Some(Self::AutoModel),
             _ => None,
         }
     }
 
+    pub fn automatic(self) -> bool { matches!(self, Self::Auto | Self::AutoModel) }
+
     pub fn name(self) -> &'static str {
-        match self { Self::Off => "off", Self::On => "on", Self::Auto => "auto" }
+        match self { Self::Off => "off", Self::On => "on", Self::Auto => "auto", Self::AutoModel => "auto-model" }
     }
 
     pub fn enabled(self) -> bool { self != Self::Off }
@@ -309,11 +313,14 @@ impl SessionStore {
     /// Audit metadata only: neither a chat message nor a change to the resume model.
     pub(crate) fn record_judge(
         &mut self, purpose: &str, model_id: &str, route: &str, status: &str,
-        verdict: Option<(bool, Option<&'static str>, &Value)>,
+        verdict: Option<(bool, Option<&'static str>, Option<&'static str>, &Value)>,
     ) -> std::io::Result<()> {
         let mut entry = json!({"kind":"judge", "ts":self.now(), "purpose":purpose,
             "modelId":model_id, "route":route, "status":status});
-        if let Some((plan, effort, response)) = verdict {
+        if let Some((plan, effort, model, response)) = verdict {
+            if let Some(target) = model {
+                entry["model"] = json!(target);
+            }
             let chars = |kind: &str| response["content"].as_array().into_iter().flatten()
                 .filter(|b| b["type"] == kind)
                 .map(|b| b["text"].as_str().unwrap_or("").chars().count()).sum::<usize>();
@@ -340,6 +347,10 @@ impl SessionStore {
 
     pub fn set_flow_level(&mut self, level: FlowLevel) -> std::io::Result<()> {
         self.append(json!({"kind":"flow", "ts":self.now(), "on":level.enabled(), "level":level.name()}))
+    }
+
+    pub(crate) fn record_route(&mut self, from: &str, to: &str, group: &str) -> std::io::Result<()> {
+        self.append(json!({"kind":"flow_route", "ts":self.now(), "from":from, "to":to, "group":group}))
     }
 
     pub fn record_effort(&mut self, id: &str, from: &str, to: &str, direction: &str) -> std::io::Result<()> {

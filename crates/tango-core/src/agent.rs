@@ -49,6 +49,31 @@ struct RoundEffort {
     announced: bool,
 }
 
+/// Temporary execution state. The model selected by the user stays in Live throughout.
+struct RoundRoute {
+    home: Value,
+    home_effort: Option<String>,
+    chain: Vec<Value>,
+    current: Value,
+    effort: Option<String>,
+}
+
+impl RoundRoute {
+    fn active(&self, live: &Live) -> bool {
+        live.flow == crate::session::FlowLevel::AutoModel && !live.discuss
+            && live.model["id"] == self.home && live.effort == self.home_effort
+    }
+}
+
+fn model_verdict(answer: &str) -> &'static str {
+    let value = answer.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once(':')?;
+        key.eq_ignore_ascii_case("model").then(|| value.trim())
+    }).unwrap_or("");
+    ["fast", "smart", "keep"].into_iter()
+        .find(|v| v.eq_ignore_ascii_case(value)).unwrap_or("invalid")
+}
+
 fn effort_verdict(answer: &str) -> &'static str {
     let value = answer.lines().find_map(|line| {
         let (key, value) = line.trim().split_once(':')?;
@@ -555,6 +580,7 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     flow_diff: Option<String>,
     /// Set for one call (the flow plan) so its fallback list is not the session's.
     chain_over: Option<Vec<Value>>,
+    round_route: Option<RoundRoute>,
     /// A pinned model already continued once this turn after its rereads were dropped.
     /// A second run stops the turn. Cleared at the start of each prompt.
     reread_held: bool,
@@ -614,6 +640,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             #[cfg(test)]
             flow_diff: None,
             chain_over: None,
+            round_route: None,
             reread_held: false,
             request_sample: None,
         }
@@ -622,8 +649,20 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     fn lv(&self) -> std::sync::MutexGuard<'_, Live> {
         self.live.lock().unwrap_or_else(|p| p.into_inner())
     }
+    fn active_route(&self) -> Option<&RoundRoute> {
+        self.round_route.as_ref().filter(|r| r.active(&self.lv()))
+    }
+
     pub fn model(&self) -> Value {
-        self.lv().model.clone()
+        self.active_route().map(|r| r.current.clone()).unwrap_or_else(|| self.lv().model.clone())
+    }
+
+    fn select_attempt(&mut self, model: Value) {
+        if let Some(route) = self.round_route.as_mut() {
+            route.current = model;
+        } else {
+            self.lv().model = model;
+        }
     }
     pub fn cwd(&self) -> String {
         self.lv().cwd.clone()
@@ -633,10 +672,6 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
     fn add_cost(&self, c: f64) {
         self.lv().total_cost_usd += c;
-    }
-
-    fn charge(&mut self, message: &Value) {
-        self.charge_for(message, &self.model());
     }
 
     fn charge_for(&mut self, message: &Value, model: &Value) {
@@ -887,6 +922,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 return c.clone();
             }
         }
+        if let Some(r) = self.active_route() {
+            return r.chain.clone();
+        }
         let c = self.lv().chain.clone();
         if c.is_empty() {
             vec![self.model()]
@@ -970,7 +1008,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         } else {
             let chain = self.walk_chain();
             let id = self.model()["id"].clone();
-            let at = chain.iter().position(|m| m["id"] == id).unwrap_or(0);
+            let at = if self.chain_over.is_some() { 0 } else {
+                chain.iter().position(|m| m["id"] == id).unwrap_or(0)
+            };
             (chain, at)
         };
         let mut tried: Vec<String> = Vec::new();
@@ -987,14 +1027,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 self.emit("model_switch", json!({"from": from, "to": id, "why": why}));
             }
             tried.push(id.clone());
-            if failover {
-                self.lv().model = spec.clone();
+            if failover && self.chain_over.is_none() {
+                self.select_attempt(spec.clone());
             }
             let mut one = req.clone();
+            if let Some(route) = self.active_route() {
+                if route.chain[0]["id"] != id {
+                    one.as_object_mut().unwrap().remove("effort");
+                }
+            }
             if let Some(g) = gear.as_deref_mut() {
                 let live = self.lv();
-                let applies = live.flow == crate::session::FlowLevel::Auto && !live.discuss
-                    && id == g.model && live.effort == g.baseline;
+                let applies = live.flow.automatic() && !live.discuss && id == g.model
+                    && self.round_route.as_ref().map_or(live.effort == g.baseline, |r| r.active(&live));
                 drop(live);
                 if applies {
                     one["effort"] = json!(g.level);
@@ -1103,8 +1148,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             (
                 l.cwd.clone(),
                 l.system_suffix.clone(),
-                l.effort.clone(),
-                l.model.clone(),
+                self.round_route.as_ref().filter(|r| r.active(&l)).map_or_else(|| l.effort.clone(), |r| r.effort.clone()),
+                self.round_route.as_ref().filter(|r| r.active(&l)).map_or_else(|| l.model.clone(), |r| r.current.clone()),
             )
         };
         let system = self.ctx.system_prompt(&cwd) + suffix.as_deref().unwrap_or("");
@@ -1204,7 +1249,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(next) = next.filter(|m| m["id"].as_str() != Some(cur.as_str())) {
             let next_id = next["id"].as_str().unwrap_or("").to_string();
             self.remember_skip(&cur);
-            self.lv().model = next;
+            self.select_attempt(next);
             self.reread_held = false;
             self.emit(
                 "model_switch",
@@ -1219,7 +1264,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         // `chain` here is the walk list, which has already dropped a skipped model, so a
         // last-member check uses the configured group. A chain of one is a pin: continue
         // once. A longer chain with no further member stops on this first run.
-        let stop = self.reread_held || self.lv().chain.len() > 1;
+        let stop = self.reread_held || self.request_chain().len() > 1;
         self.append_wait_note(&format!(
             "[model] {cur} repeated the same read of {} {} times. Those repeated calls were removed. {}",
             spin.path,
@@ -1409,6 +1454,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             ib.hook_stop = None;
         }
         let result = self.prompt_loop(prompt_at, flow, on_event);
+        // All exits, including errors and Ctrl+C, discard the borrowed chain before any
+        // post-turn jobs. Never restore over an explicit mid-round /model change.
+        if self.round_route.take().is_some() {
+            self.emit("flow_return", json!({"model":self.model()["id"]}));
+        }
         let result = match result {
             Ok(m) => Ok(m),
             Err(e) => {
@@ -1451,11 +1501,24 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if let Some(g) = self.wait_guard.as_mut() {
             g.start();
         }
-        let auto = self.lv().flow == crate::session::FlowLevel::Auto;
-        let mut gear = if flow && !(auto && self.lv().discuss) {
-            let (plan, gear) = self.flow_decide(auto)?;
+        let level = self.lv().flow;
+        let mut gear = if flow && !(level.automatic() && self.lv().discuss) {
+            let home = self.model()["id"].clone();
+            let effort = self.lv().effort.clone();
+            let (plan, answer) = self.flow_decide(level.automatic())?;
             if plan { self.flow_plan(on_event)?; }
-            gear
+            let unchanged = self.model()["id"] == home && self.lv().effort == effort;
+            if level == crate::session::FlowLevel::AutoModel && unchanged && !self.aborted() {
+                self.route_round(model_verdict(&answer));
+            }
+            if level.automatic() && unchanged {
+                let model = self.model();
+                let baseline = self.active_route().map_or(effort, |r| r.effort.clone());
+                effort_step(&model, baseline.as_deref(), &answer).map(|(level, direction)| RoundEffort {
+                    model: model["id"].as_str().unwrap_or("").to_owned(),
+                    baseline, level, direction, announced: false,
+                })
+            } else { None }
         } else { None };
         for _turn in 0..self.max_turns {
             self.announce_instructions();
@@ -1503,7 +1566,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let cost = cost_usd(&self.model(), &usage);
             self.add_cost(cost);
             let (model_id, seconds) = self.request_sample.take().unwrap_or_default();
-            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": true, "seconds": seconds, "modelId": model_id}));
+            self.emit("turn_end", json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": true, "seconds": seconds, "modelId": model_id, "routed":self.active_route().is_some()}));
             let calls: Vec<Value> = message["content"]
                 .as_array()
                 .map(|a| {
@@ -1726,6 +1789,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     }
 
     fn judge_request(&mut self, purpose: &str, req: &Value, auto: bool) -> Result<Value, ModelError> {
+        let choose_model = auto && self.lv().flow == crate::session::FlowLevel::AutoModel;
+        // Model routing is a single vote: do not pay for a second classification on
+        // the session model if a fast request was already attempted.
         for (spec, route) in self.judge_routes() {
             let outcome = self.stream_model_with(req, &mut |_| {}, false, Some(spec.clone()), None);
             let status = match &outcome {
@@ -1744,7 +1810,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     let effort = auto.then(|| if m["stopReason"] == "stop" {
                         effort_verdict(&answer)
                     } else { "invalid" });
-                    Some((flow_wants_plan(&answer), effort, m))
+                    let target = choose_model.then(|| if m["stopReason"] == "stop" { model_verdict(&answer) } else { "invalid" });
+                    Some((flow_wants_plan(&answer), effort, target, m))
                 }
                 _ => None,
             };
@@ -1755,7 +1822,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 return Err(ModelError::Aborted);
             }
             match outcome {
-                Err(_) if route == "fast" => continue,
+                Err(_) if route == "fast" && !choose_model => continue,
                 Ok(m) => {
                     if purpose == "flow" {
                         self.charge_for(&m, &spec);
@@ -1771,9 +1838,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// One quiet call on the cheap end: a session pinned to a strong model must not pay a strong
     /// price for a yes/no. A failure or any answer other than `plan: yes` means the prompt is
     /// executed directly.
-    fn flow_decide(&mut self, auto: bool) -> Result<(bool, Option<RoundEffort>), ModelError> {
-        let model = self.model();
-        let baseline = self.lv().effort.clone();
+    fn flow_decide(&mut self, auto: bool) -> Result<(bool, String), ModelError> {
+        let choose_model = auto && self.lv().flow == crate::session::FlowLevel::AutoModel;
         // Do not give the classifier the worker's competing instructions to act, use
         // tools or answer the user. Keep recent dialogue for short follow-ups.
         let all = self.st().messages();
@@ -1792,7 +1858,13 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             Some(json!({"role":m["role"], "text":excerpt}))
         }).take(6).collect();
         dialogue.reverse();
-        let instruction = if auto {
+        let instruction = if choose_model {
+            "Classify the latest user request. Return exactly three lines:\nplan: yes|no\neffort: keep|up|down\nmodel: fast|smart|keep\n\
+             Choose one value per line. Plan yes for design choices, cross-module changes or multiple plausible approaches; otherwise no. \
+             Effort up for hard reasoning, down for trivial work, keep for ordinary work. Choose the execution model independently: \
+             fast for routine commands, lookups, straightforward edits or well-specified implementation; smart for subtle debugging, \
+             architectural trade-offs or complex reasoning during execution; keep for ordinary work or uncertainty. Never output an id."
+        } else if auto {
             "Classify the latest user request. Return exactly two lines:\nplan: yes|no\neffort: keep|up|down\n\
              Choose one value per line. Plan yes for design choices, cross-module changes or multiple plausible approaches; otherwise no. \
              Independently choose up for hard reasoning, subtle debugging or trade-offs, down for routine commands, lookups or trivial edits, keep for ordinary work or uncertainty. Do not answer the request."
@@ -1805,18 +1877,42 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         match self.judge_request("flow", &req, auto) {
             Ok(m) => {
                 let answer = text_of(&m);
-                let gear = if auto && m["stopReason"] == "stop" {
-                    effort_step(&model, baseline.as_deref(), &answer).map(|(level, direction)| RoundEffort {
-                        model: model["id"].as_str().unwrap_or("").to_owned(),
-                        baseline, level, direction, announced: false,
-                    })
-                } else { None };
-                Ok((flow_wants_plan(&answer), gear))
+                if m["stopReason"] != "stop" { return Ok((false, String::new())); }
+                Ok((flow_wants_plan(&answer), answer))
             }
             Err(ModelError::Aborted) => Err(ModelError::Aborted),
             Err(_) if self.aborted() => Err(ModelError::Aborted),
-            Err(_) => Ok((false, None)),
+            Err(_) => Ok((false, String::new())),
         }
+    }
+
+    fn route_round(&mut self, choice: &str) {
+        if !matches!(choice, "fast" | "smart") { return; }
+        let cfg = crate::project_config::resolve_config(&self.cwd()).0;
+        let models = crate::config::load_models();
+        let group = crate::config::model_chain(&json!(choice), &models, &cfg["groups"]).unwrap_or_default();
+        self.borrow_group(choice, &group, &cfg["efforts"]);
+    }
+
+    fn borrow_group(&mut self, choice: &str, group: &[Value], efforts: &Value) {
+        let mut chain = usable_except(group, &self.skipped_ids());
+        chain.retain(|m| crate::config::key_problem(m).is_none());
+        let home = self.model()["id"].clone();
+        if chain.iter().any(|m| m["id"] == home) { return; }
+        let Some(current) = chain.first().cloned() else {
+            self.emit("flow_unavailable", json!({"group":choice}));
+            return;
+        };
+        let id = current["id"].as_str().unwrap_or("");
+        let effort = efforts[id].as_str()
+            .filter(|e| crate::reasoning::efforts_for(&current).iter().any(|v| v == e))
+            .map(str::to_owned);
+        let home_effort = self.lv().effort.clone();
+        let route = RoundRoute { home:home.clone(), home_effort, chain, current:current.clone(), effort };
+        if !route.active(&self.lv()) { return; }
+        self.round_route = Some(route);
+        let _ = self.st().record_route(home.as_str().unwrap_or(""), id, choice);
+        self.emit("flow_model", json!({"from":home,"to":id,"group":choice}));
     }
 
     fn flow_plan_chain(&self) -> Vec<Value> {
@@ -1844,23 +1940,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if chain.is_empty() {
             return Ok(());
         }
-        let prev_model = self.model();
-        let prev_suffix = self.lv().system_suffix.clone();
-        let prev_over = self.chain_over.clone();
-        self.chain_over = Some(chain.clone());
-        self.lv().model = chain[0].clone();
-        self.lv().system_suffix = Some(format!(
-            "{}\n\n# Flow plan\nPlanning only. Do not call tools and do not edit files. Write a short plan the implementing model can follow: the approach, the files to change, and how to check the result.",
-            prev_suffix.as_deref().unwrap_or("")
-        ));
+        // A plan borrows a request, not the user's live model or system settings.
         let mut req = self.request();
+        req["system"] = json!(format!(
+            "{}\n\n# Flow plan\nPlanning only. Do not call tools and do not edit files. Write a short plan the implementing model can follow: the approach, the files to change, and how to check the result.",
+            req["system"].as_str().unwrap_or("")
+        ));
         req["tools"] = json!([]);
         if let Some(o) = req.as_object_mut() {
             o.remove("effort");
+            o.remove("maxTokens");
         }
+        let prev_over = self.chain_over.replace(chain.clone());
         let streamed = self.stream_model(&req, on_event);
-        self.lv().model = prev_model;
-        self.lv().system_suffix = prev_suffix;
         self.chain_over = prev_over;
         let message = match streamed {
             Ok(m) => m,
@@ -1871,7 +1963,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if self.aborted() || message["stopReason"] == "aborted" {
             return Err(ModelError::Aborted);
         }
-        self.charge(&message);
+        let planner = self.request_sample.as_ref()
+            .and_then(|(id, _)| chain.iter().find(|m| m["id"] == *id))
+            .unwrap_or(&chain[0]);
+        self.charge_for(&message, planner);
         if text_of(&message).trim().is_empty() {
             return Ok(());
         }
@@ -3590,6 +3685,41 @@ mod tests {
         assert_eq!(row["textChars"], 0);
         assert_eq!(row["thinkingChars"], 7);
         assert!(!row.to_string().contains("private"));
+    }
+
+    #[test]
+    fn auto_model_routes_are_bounded_and_do_not_leak() {
+        assert_eq!(model_verdict("model: SMART"), "smart");
+        assert_eq!(model_verdict("model: fast\nmodel: smart"), "fast");
+        assert_eq!(model_verdict("model: keep"), "keep");
+        assert_eq!(model_verdict("model: arbitrary/id"), "invalid");
+        assert_eq!(model_verdict("effort: up"), "invalid");
+        let mut a = chain_agent(vec![Err(ModelError::Aborted),
+            Ok(done(json!([{"type":"text","text":"home"}]), "stop"))]);
+        a.lv().flow = crate::session::FlowLevel::AutoModel;
+        a.remember_skip("p/dead");
+        let dead = json!({"id":"p/dead","apiKey":"k"});
+        a.borrow_group("fast", &[dead.clone()], &Value::Null);
+        assert!(a.round_route.is_none());
+        a.borrow_group("fast", &[dead,json!({"id":"p/fast","apiKey":"k"})], &Value::Null);
+        assert_eq!(a.model()["id"], "p/fast");
+        assert_eq!(a.lv().model["id"], "m/a");
+        a.prompt("abort", vec![], None, &mut |_| {}).unwrap();
+        assert!(a.round_route.is_none());
+        a.prompt("resume", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(a.model_stream.seen, ["p/fast", "m/a"]);
+    }
+
+    #[test]
+    fn auto_model_failed_vote_does_not_classify_twice() {
+        let mut a = chain_agent(vec![Err(ModelError::Other("503".into())),
+            Ok(done(json!([{"type":"text","text":"home"}]), "stop"))]);
+        a.flow_once = true;
+        a.lv().flow = crate::session::FlowLevel::AutoModel;
+        a.flow_decide_model = Some(json!({"id":"p/fast"}));
+        a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(a.model_stream.seen, ["p/fast", "m/a"]);
+        assert_eq!(a.st().entries().iter().filter(|e| e["kind"] == "judge").count(), 1);
     }
 
     #[test]

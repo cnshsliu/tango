@@ -143,7 +143,13 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
-            let answer = if last_user.contains("auto-effort-probe") {
+            let answer = if last_user.contains("route-probe") {
+                if body.contains("# Flow decide") && body.contains("model: fast|smart|keep") {
+                    "plan: no\neffort: up\nmodel: smart"
+                } else if body.contains("\"model\":\"smart\"") && body.contains("\"reasoning_effort\":\"high\"") {
+                    "smart-high-executed"
+                } else { "normal-execution" }
+            } else if last_user.contains("auto-effort-probe") {
                 if body.contains("# Flow decide") {
                     "plan: no\neffort: up"
                 } else if body.contains("\"reasoning_effort\":\"high\"") {
@@ -234,6 +240,46 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
 }
 
 #[test]
+fn auto_model_borrows_smart_for_one_prompt_and_resumes_the_policy() {
+    let fast = Arc::new(AtomicUsize::new(0));
+    let smart = Arc::new(AtomicUsize::new(0));
+    let h = home_counting("auto-model", fast.clone());
+    let path = h.join("models.json");
+    let mut models: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let mut strong = models[0].clone();
+    strong["id"] = json!("mock/smart");
+    strong["model"] = json!("smart");
+    strong["baseUrl"] = json!(fake_model_counting(smart.clone()));
+    models.push(strong);
+    std::fs::write(path, serde_json::to_vec(&models).unwrap()).unwrap();
+    let cfg = json!({"groups":{"fast":["mock/mock"],"smart":["mock/smart"]},
+        "efforts":{"mock/mock":"low","mock/smart":"medium"},"predictNext":false,"warming":false});
+    std::fs::write(h.join("config.json"), cfg.to_string()).unwrap();
+    let mut s = start(&h, None);
+    let id = s.session.clone();
+    let r = s.cmd(json!({"cmd":"flow","on":"auto model"}));
+    assert_eq!(r["data"]["level"], "auto-model", "{r}");
+    assert_eq!(s.cmd(json!({"cmd":"prompt","text":"route-probe"}))["ok"], true);
+    let log = std::fs::read_to_string(h.join("sessions").join(format!("{id}.jsonl"))).unwrap();
+    assert!(log.contains("smart-high-executed"), "{log}");
+    let rows: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let judge = rows.iter().find(|e| e["kind"] == "judge").unwrap();
+    assert_eq!(judge["model"], "smart");
+    assert_eq!(judge["modelId"], "mock/mock");
+    assert_eq!(fast.load(Ordering::SeqCst), 1);
+    assert_eq!(smart.load(Ordering::SeqCst), 1);
+    assert_eq!(s.cmd(json!({"cmd":"status"}))["data"]["model"], "mock/mock");
+    s.shutdown();
+    let s = start(&h, Some(&id));
+    assert_eq!(s.hello["flowLevel"], "auto-model");
+    assert_eq!(s.hello["model"], "mock/mock");
+    assert_eq!(s.hello["flow"], true);
+    s.shutdown();
+    assert_eq!(std::fs::read_to_string(h.join("config.json")).unwrap(), cfg.to_string());
+    let _ = std::fs::remove_dir_all(h);
+}
+
+#[test]
 fn auto_effort_alias_and_resume_preserve_legacy_flow_bit() {
     let h = home_counting("auto-effort", Arc::new(AtomicUsize::new(0)));
     let mut s = start(&h, None);
@@ -243,7 +289,7 @@ fn auto_effort_alias_and_resume_preserve_legacy_flow_bit() {
         assert_eq!(r["data"]["level"], "auto", "{r}");
         assert_eq!(r["data"]["on"], true);
     }
-    assert_eq!(s.cmd(json!({"cmd":"flow","on":"auto model"}))["ok"], false);
+    assert_eq!(s.cmd(json!({"cmd":"flow","on":"auto unknown"}))["ok"], false);
     assert_eq!(s.cmd(json!({"cmd":"flow"}))["data"]["level"], "auto");
     let config_before = std::fs::read(h.join("config.json")).unwrap();
     let prompt = json!({"cmd":"prompt","text":"auto-effort-probe"});
