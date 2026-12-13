@@ -143,7 +143,11 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
-            let answer = if last_user.contains("route-probe") {
+            let answer = if last_user.contains("Predict my next message now") {
+                if body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
+                    "prediction-without-thinking"
+                } else { "prediction-default" }
+            } else if last_user.contains("route-probe") {
                 if body.contains("# Flow decide") && body.contains("model: fast|smart|keep")
                     && body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
                     "plan: no\neffort: up\nmodel: smart"
@@ -201,7 +205,8 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
     let mut models: Vec<Value> = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     let mut fast = models[0].clone();
     fast["id"] = json!("mock/fast");
-    fast["model"] = json!("fast");
+    fast["model"] = json!("qwen3.8-flash");
+    fast["thinkingBudget"] = json!(2048);
     fast["baseUrl"] = json!(fake_model_counting(fast_hits.clone()));
     models.push(fast);
     std::fs::write(path, serde_json::to_vec(&models).unwrap()).unwrap();
@@ -224,6 +229,7 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
     assert_eq!(result["ok"], true);
     let prediction = s.wait(|v| v["type"] == "predict", "prediction");
     assert_eq!(prediction["options"][0], "Go ahead with your suggestion");
+    assert_eq!(prediction["options"][1], "prediction-without-thinking");
     s.shutdown();
     assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
     assert_eq!(session_hits.load(Ordering::SeqCst), 1);

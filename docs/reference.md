@@ -502,12 +502,14 @@ failed fast call). `status` is `ok`, `error`, `blocked` or `aborted`; `ok` means
 back, not that the answer parsed. A retry has its own entry. Successful `flow` attempts include
 `plan` (`yes` or `no`, defaulting to `no` for unrecognized text). In `/flow auto` they also include
 `effort` (`up`, `down`, `keep`, or `invalid` for a missing, malformed or incomplete response).
-Only the `/flow` classifier requests non-thinking output, including on a session-model fallback.
+Both the `/flow` classifier and Likely next replies (`purpose: predict`) request non-thinking
+output, including on a session-model fallback. Successful prediction attempts also log
+`stopReason`, `outputTokens`, `textChars` and `thinkingChars`, never the suggested replies.
 Chat Completions uses `enable_thinking: false` on Qwen, `thinking.type: disabled` on GLM and
 DeepSeek, `reasoning.enabled: false` on OpenRouter, or `reasoning_effort: none` when the model
 explicitly lists `none` in `efforts`. Other Chat Completions models retain provider defaults.
 Messages API requests use `thinking.type: disabled`. The classifier sends no `thinking_budget`;
-providers may ignore the switch. Planning, execution and next-reply prediction are unaffected.
+providers may ignore the switch. Planning, execution, warming and goal checks are unaffected.
 The flow classifier receives its own instructions and the last six nonempty text messages as
 JSON data (up to 4,000 characters each, keeping both ends). Images are marked, not sent. The
 execution model still receives its normal context. `stopReason`, `outputTokens`, `textChars` and

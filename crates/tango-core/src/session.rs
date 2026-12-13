@@ -313,14 +313,12 @@ impl SessionStore {
     /// Audit metadata only: neither a chat message nor a change to the resume model.
     pub(crate) fn record_judge(
         &mut self, purpose: &str, model_id: &str, route: &str, status: &str,
-        verdict: Option<(bool, Option<&'static str>, Option<&'static str>, &Value)>,
+        verdict: Option<(bool, Option<&'static str>, Option<&'static str>)>,
+        response: Option<&Value>,
     ) -> std::io::Result<()> {
         let mut entry = json!({"kind":"judge", "ts":self.now(), "purpose":purpose,
             "modelId":model_id, "route":route, "status":status});
-        if let Some((plan, effort, model, response)) = verdict {
-            if let Some(target) = model {
-                entry["model"] = json!(target);
-            }
+        if let Some(response) = response {
             let chars = |kind: &str| response["content"].as_array().into_iter().flatten()
                 .filter(|b| b["type"] == kind)
                 .map(|b| b["text"].as_str().unwrap_or("").chars().count()).sum::<usize>();
@@ -328,6 +326,11 @@ impl SessionStore {
             entry["outputTokens"] = json!(response["usage"]["output"].as_u64());
             entry["textChars"] = json!(chars("text"));
             entry["thinkingChars"] = json!(chars("thinking"));
+        }
+        if let Some((plan, effort, model)) = verdict {
+            if let Some(target) = model {
+                entry["model"] = json!(target);
+            }
             entry["plan"] = json!(if plan { "yes" } else { "no" });
             if let Some(direction) = effort {
                 entry["effort"] = json!(direction);
