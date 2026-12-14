@@ -487,6 +487,13 @@ before truncating the predictor input, ignoring fenced code and block quotes. Th
 one of four slots, without an extra model request. Explicit choice rows keep their numbers.
 Nothing is approved or sent until the user picks a reply.
 
+The predictor sees both ends of long final replies. It is asked to stick to the current task,
+answer explicit alternatives and avoid invented problems or skipped checks. Local ranking favors
+specific replies sharing topic words with the assistant over generic continuations and thanks.
+Common English and Chinese acknowledgments and approvals are grouped by intent; replies with
+different identifiers, negations or question marks are not merged just for sharing words. The
+four-row limit applies after filtering. These heuristics add no model call and cannot verify facts.
+
 ### Checking which model answered a judgment
 
 The session JSONL records one `judge` entry per completed model attempt for the `/flow` plan
