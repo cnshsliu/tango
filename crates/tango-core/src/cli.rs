@@ -429,6 +429,7 @@ fn make_agent(
         budget_warned: false,
         budget_ignored: false,
         per_call_warned: false,
+        handoff_nudged: false,
         flow: store.lock().unwrap().flow_level(),
         discuss: false,
         discuss_before: None,
@@ -799,7 +800,10 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
     }
     {
         let mut r = run.lock().unwrap();
-        let d = json!({"type": "done", "session": session_id, "stopReason": stop, "steps": r.step, "toolCalls": r.tools, "usage": {"input": r.total[0], "output": r.total[1], "cacheRead": r.total[2], "cacheWrite": r.total[3]}, "mainUsage": JsonRun::usage_json(&r.main_usage), "subAgentUsage": JsonRun::usage_json(&r.sub_usage), "costUsd": crate::serve::jsnum(r.cost), "mainCostUsd": crate::serve::jsnum(r.main_cost), "subAgentCostUsd": crate::serve::jsnum(r.sub_cost), "ms": t0.elapsed().as_millis() as u64});
+        // P0-3: the bill, in CNY beside the USD the accounting uses, so a headless run reports
+        // what it cost without the caller having to know the rate.
+        let rate = crate::cost::cny_rate();
+        let d = json!({"type": "done", "session": session_id, "stopReason": stop, "steps": r.step, "toolCalls": r.tools, "usage": {"input": r.total[0], "output": r.total[1], "cacheRead": r.total[2], "cacheWrite": r.total[3]}, "mainUsage": JsonRun::usage_json(&r.main_usage), "subAgentUsage": JsonRun::usage_json(&r.sub_usage), "costUsd": crate::serve::jsnum(r.cost), "costCny": crate::serve::jsnum(crate::cost::usd_to_cny(r.cost, rate)), "cnyRate": crate::serve::jsnum(rate), "costPriced": crate::cost::priced(&agent.model()), "mainCostUsd": crate::serve::jsnum(r.main_cost), "subAgentCostUsd": crate::serve::jsnum(r.sub_cost), "ms": t0.elapsed().as_millis() as u64});
         emit_line(d);
     }
     code

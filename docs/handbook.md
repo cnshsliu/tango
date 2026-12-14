@@ -956,6 +956,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/status` | Session info: id, model, mode, cache hit rate |
 | `/version` | Version details: tango core and TUI versions (warns when they differ), git commit of a source checkout, Node, platform, serve protocol, model, install paths |
 | `/cost` | This session's cost and message count |
+| `/budget [CNY\|hard on\|off]` | This session's cost gate. Bare: show the lines and what has been spent. A number sets the pause line (warn line = half); `0` turns the gate off; `hard on` makes a headless run stop at the pause line too instead of only warning |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |
 | `/queue` | Open the manager **inside the input box** (`[并入] [改] [删]` per row, keys on its rule; the line above the input only counts); `rm <n>`, `all` (steer all into the running turn as the next message; the work so far stays), `clear`; in the dialog `e` puts a prompt back in the input box to edit. `auto append` makes Enter during a turn stop the model call and continue with that sentence, like Alt+Enter; `auto off` goes back to queueing; bare `auto` shows which is on. Lasts until you quit |

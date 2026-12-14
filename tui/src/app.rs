@@ -507,6 +507,8 @@ enum Pending {
     ResumeResolve,
     Mode,
     Compact,
+    /// /budget: the reply carries the lines and what the session has spent
+    Budget,
     Status,
     Skill,
     History,
@@ -1214,6 +1216,16 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     ("/cost", "本会话花费与上下文条数", "This session's cost and context size"),
     (
+        "/budget [CNY|hard on|off]",
+        "查看/设置本会话的费用闸门（人民币；提醒线默认 ¥50、暂停线 ¥100，暂停线 = 参数值）· /budget 0 关掉",
+        "Show or set this session's cost gate (CNY; warn ¥50 / pause ¥100 by default, the argument is the pause line) · /budget 0 turns it off",
+    ),
+    (
+        "/budget [CNY|hard on|off]",
+        "查看/设置本会话的费用闸门（人民币）：提醒线/暂停线，默认 ¥50/¥100；/budget 30 把暂停线设为 ¥30，0 关闭闸门",
+        "Show or set this session's cost gate in CNY (warn/pause lines, default ¥50/¥100). /budget 30 sets the pause line to ¥30; 0 turns the gate off",
+    ),
+    (
         "/density",
         "工具详情密度 0紧凑/1默认/2完整 · /density [0|1|2]",
         "Tool detail 0 compact / 1 default / 2 full · /density [0|1|2]",
@@ -1552,7 +1564,7 @@ const SLASH: &[(&str, &str, &str)] = &[
     (
         "/statusline [tpl|off]",
         "自定义状态栏模板：{model} {mode} {cost} {ctx} {pct} {session} {tps}",
-        "A custom status-bar template: {model} {mode} {cost} {ctx} {pct} {session} {tps}",
+        "A custom status-bar template: {model} {mode} {cost} {cny} {ctx} {pct} {session} {tps}",
     ),
     ("/theme", "选择并实时应用 dark/light/auto 主题", "Pick and apply a dark/light/auto theme at once"),
     (
@@ -3170,6 +3182,11 @@ pub struct App {
     mode: String,
     session: String,
     cost: f64,
+    /// the same session total in CNY, and whether the model's price is known — an unpriced model
+    /// must read 未定价/unpriced rather than a confident ¥0.00 (cost.rs `priced`)
+    cost_cny: Option<f64>,
+    cost_priced: bool,
+    cny_rate: f64,
     context_tokens: u64,
     context_window: u64,
     pub quit: bool,
@@ -3379,6 +3396,9 @@ impl App {
             mode: String::new(),
             session: String::new(),
             cost: 0.0,
+            cost_cny: None,
+            cost_priced: true,
+            cny_rate: 6.66,
             context_tokens: 0,
             context_window: 0,
             quit: false,
@@ -3515,6 +3535,8 @@ impl App {
         self.turn_started = None; // the old session's timer must not read as a running turn
         self.deferred.clear(); // kept slash commands belonged to the session left behind
         self.cost = 0.0;
+        self.cost_cny = None;
+        self.cost_priced = true;
         self.context_tokens = 0;
         self.context_window = 0;
         self.scroll_back = 0;
@@ -7790,7 +7812,7 @@ impl App {
                     let cur = self.statusline.clone().unwrap_or_else(|| "（默认）".into());
                     self.push(
                         tr!(
-                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off 恢复默认" | "Current status-bar template: {cur}\nPlaceholders: {{model}} {{mode}} {{cost}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off restores the default"
+                            "当前状态栏模板：{cur}\n可用占位符：{{model}} {{mode}} {{cost}} {{cny}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off 恢复默认" | "Current status-bar template: {cur}\nPlaceholders: {{model}} {{mode}} {{cost}} {{cny}} {{session}} {{tokens}} {{ctx}} {{pct}} {{work}} {{tps}} · /statusline off restores the default"
                         ),
                         Tone::Muted,
                     );
@@ -7964,6 +7986,10 @@ impl App {
             "/cost" => {
                 let id = serve.command("status", vec![]);
                 self.pending.push((id, Pending::Status));
+            }
+            "/budget" => {
+                let id = serve.command("budget", vec![("value", Value::String(rest.trim().into()))]);
+                self.pending.push((id, Pending::Budget));
             }
             "/diff" => {
                 let staged = rest.split_whitespace().any(|part| part == "--staged");
@@ -11756,6 +11782,15 @@ impl App {
                 if let Some(c) = te.total_cost_usd {
                     self.cost = c;
                 }
+                if let Some(c) = te.total_cost_cny {
+                    self.cost_cny = Some(c);
+                }
+                if let Some(p) = te.cost_priced {
+                    self.cost_priced = p;
+                }
+                if let Some(r) = te.cny_rate {
+                    self.cny_rate = r;
+                }
                 self.context_tokens = te
                     .context_tokens
                     .or(te.usage_input)
@@ -12236,6 +12271,28 @@ impl App {
                             self.mode = d["mode"].as_str().unwrap_or("?").into();
                             self.push(tr!("模式 → {}" | "mode → {}", self.mode), Tone::Muted);
                         }
+                        (Pending::Budget, true) => {
+                            // the serve's lines and this session's spend, both in CNY
+                            let g = |k: &str| d[k].as_f64().unwrap_or(0.0);
+                            if g("pauseCny") <= 0.0 {
+                                self.push(
+                                    tr!("费用闸门：已关闭 · 本会话 {}" | "cost gate: off · this session {}",
+                                        format!("¥{:.2}", g("spentCny"))),
+                                    Tone::Muted,
+                                );
+                            } else {
+                                self.push(
+                                    tr!(
+                                        "费用闸门：提醒 ¥{:.2} · 暂停 ¥{:.2} · 单次提醒 ¥{:.2} · 本会话已花 ¥{:.2}{}" |
+                                        "cost gate: warn ¥{:.2} · pause ¥{:.2} · per-call ¥{:.2} · this session ¥{:.2}{}",
+                                        g("warnCny"), g("pauseCny"), g("perCallCny"), g("spentCny"),
+                                        if d["hard"].as_bool().unwrap_or(false) { tr!(" · 无交互也暂停" | " · pauses headless too") } else { String::new() }
+                                    ),
+                                    Tone::Muted,
+                                );
+                            }
+                        }
+                        (Pending::Budget, false) => {}
                         (Pending::Compact, true) => self.push(
                             tr!(
                                 "压缩：{} · 上下文 {} 条消息" | "compact: {} · context {} messages",
@@ -16764,6 +16821,20 @@ impl App {
         }
     }
 
+    /// The session's cost as the status bar shows it: CNY first (the currency the bill is paid
+    /// in), USD in parentheses (the accounting unit), or 未定价/unpriced when the model has no
+    /// price table. An unpriced model must never read as ¥0.00 — that is indistinguishable from a
+    /// free plan, and the user cannot tell that cost is simply invisible.
+    fn cost_text(&self) -> String {
+        if !self.cost_priced {
+            return tr!("未定价" | "unpriced");
+        }
+        let cny = self
+            .cost_cny
+            .unwrap_or(self.cost * if self.cny_rate > 0.0 { self.cny_rate } else { 6.66 });
+        format!("¥{cny:.2} (${:.4})", self.cost)
+    }
+
     /// Status bar spans fitted to `width`; a custom {placeholder} template replaces the whole bar.
     /// On a narrow terminal the least useful segments go first (ctx, sess, the pinned ▶),
     /// then the model name shortens — work/idle, cost and the ❓ badge always stay.
@@ -16781,6 +16852,7 @@ impl App {
                 .replace("{model}", &self.model)
                 .replace("{mode}", &self.mode)
                 .replace("{cost}", &format!("{:.4}", self.cost))
+                .replace("{cny}", &self.cost_text())
                 .replace("{session}", &self.session)
                 .replace(
                     "{tokens}",
@@ -16822,7 +16894,7 @@ impl App {
             ),
             (
                 Span::styled(
-                    format!(" ${:.4} ", self.cost),
+                    format!(" {} ", self.cost_text()),
                     self.theme.style(Tone::Warning),
                 ),
                 10,

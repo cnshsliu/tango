@@ -10,6 +10,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const COMPACT_KEEP_TOKENS: u64 = 20_000;
+
+/// P0-4: compact on money, not only on window fill. A session past this many CNY that still
+/// carries more than [`COST_COMPACT_TOKENS`] is paying for that input on every request.
+pub const COST_COMPACT_CNY: f64 = 20.0;
+/// The context size below which a cost-triggered compaction is not worth the summary call.
+pub const COST_COMPACT_TOKENS: u64 = 100_000;
+
+/// P1-1: one tool result larger than this is trimmed before it enters the conversation. 20K
+/// tokens is the spec's line; at the 3.5 chars/token estimate that is ~70K characters.
+pub const TOOL_RESULT_CAP_TOKENS: u64 = 20_000;
+pub const TOOL_RESULT_CAP_CHARS: usize = (TOOL_RESULT_CAP_TOKENS * 7 / 2) as usize;
+/// How much of an oversized result survives: a short head for the command and its opening lines,
+/// and a long tail, because build errors and test failures come at the end.
+pub const TOOL_RESULT_HEAD_CHARS: usize = 4_000;
+pub const TOOL_RESULT_TAIL_CHARS: usize = 40_000;
+
 const MAX_STOP_CONTINUES: u32 = 3;
 
 pub fn message_tokens(m: &Value) -> u64 {
@@ -535,6 +551,9 @@ pub struct Live {
     pub budget_ignored: bool,
     /// The per-call warning has been said since the last request that was under its line.
     pub per_call_warned: bool,
+    /// The stage-handoff nudge (P1-3) has been said. Once per session: a refrain would be noise,
+    /// and the point is made with the numbers in hand.
+    pub handoff_nudged: bool,
     /// `/flow on`: a user prompt may plan, then execute. Review is `/flow review`, not automatic.
     /// The prompt that should plan sets `Agent::flow_once` (a user prompt, not `/review`,
     /// `/flow review`, or a sub-agent).
@@ -629,6 +648,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 budget_warned: false,
                 budget_ignored: false,
                 per_call_warned: false,
+                handoff_nudged: false,
                 flow: Default::default(),
                 discuss: false,
                 discuss_before: None,
@@ -705,6 +725,40 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             "turn_end",
             json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main":false, "modelId":model["id"]}),
         );
+    }
+
+    /// P1-1: cap one tool result on its way into the conversation.
+    ///
+    /// `TOOL_RESULT_CAP_TOKENS` (20K, ~70K chars) is the point past which a single result costs
+    /// more than it is worth: every later request re-sends it, so a 200K-token log is paid for
+    /// again and again. The tail is kept (build errors and test failures are at the end), the
+    /// head is kept short (the command and its opening context), and the middle is replaced by a
+    /// marker that says how much was dropped and how to see it — the model can re-run a narrower
+    /// command if it needs the detail, which costs one call instead of every call.
+    ///
+    /// A result under the cap is returned untouched: most results are, and this must not
+    /// reformat what the model already reads well.
+    fn trim_tool_result(&self, name: &str, content: Value) -> Value {
+        let Some(items) = content.as_array() else {
+            return content;
+        };
+        let mut out: Vec<Value> = Vec::new();
+        for item in items {
+            let text = item["text"].as_str().unwrap_or("");
+            let chars = crate::jsstr::len16(text);
+            if item["type"] != "text" || chars <= TOOL_RESULT_CAP_CHARS {
+                out.push(item.clone());
+                continue;
+            }
+            let head = crate::jsstr::slice16(text, 0, TOOL_RESULT_HEAD_CHARS);
+            let tail = crate::jsstr::slice16(text, chars - TOOL_RESULT_TAIL_CHARS, chars);
+            let dropped = chars - TOOL_RESULT_HEAD_CHARS - TOOL_RESULT_TAIL_CHARS;
+            let note = format!(
+                "\n\n[... {dropped} of {chars} characters dropped from this {name} result to keep it from being re-sent on every later request: {TOOL_RESULT_HEAD_CHARS} from the top and {TOOL_RESULT_TAIL_CHARS} from the end are kept. Re-run a narrower command for the detail.]\n\n"
+            );
+            out.push(json!({"type": "text", "text": format!("{head}{note}{tail}")}));
+        }
+        Value::Array(out)
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, SessionStore> {
@@ -1320,6 +1374,35 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         tick.stop
     }
 
+    /// The per-call warning (P0-2): before a request whose *estimate* is over `perCallCny`, say
+    /// the amount. The only cheap moment to act is before the request goes out — once it is sent,
+    /// the money is spent. Said once per over-the-line run, and never for an unpriced model (a
+    /// confident number we cannot stand behind would be worse than silence).
+    fn check_per_call(&mut self, model: &Value, on_event: &mut dyn FnMut(&Value)) {
+        let _ = on_event;
+        let (budget, warned) = {
+            let lv = self.lv();
+            (lv.budget.clone(), lv.per_call_warned)
+        };
+        if warned || budget.per_call_cny <= 0.0 || !crate::cost::priced(model) {
+            return;
+        }
+        let context = self.context_fill();
+        // the output is not known before sending; use the model's own cap, which is the honest
+        // upper bound of what this request can cost
+        let out = model["maxTokens"].as_u64().unwrap_or(8_192);
+        let usd = crate::cost::estimate(model, context, out);
+        let cny = crate::cost::usd_to_cny(usd, crate::cost::cny_rate());
+        if cny < budget.per_call_cny {
+            // under the line: allow the warning again on a later, larger request
+            self.lv().per_call_warned = false;
+            return;
+        }
+        self.lv().per_call_warned = true;
+        let zh = self.ui_language_zh();
+        self.append_wait_note(&crate::budget::per_call_notice(zh, cny, context, budget.per_call_cny));
+    }
+
     fn wait_stopped(&mut self, note: &str) -> Value {
         let msg = json!({"role":"assistant","content":[{"type":"text","text":note}],"stopReason":"stop"});
         let _ = self.st().append_message(msg.clone(), None);
@@ -1502,6 +1585,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         );
         let mut result = payload["result"].clone();
         result["content"] = self.ctx.redact(result["content"].take());
+        // P1-1: a single oversized result is trimmed before it ever enters the context. Once it is
+        // in, it is re-sent on every later request — a 5MB build log is paid for dozens of times.
+        // Trimming at the door is the only cheap moment.
+        result["content"] = self.trim_tool_result(&name, result["content"].take());
         let mut out = json!({"type":"tool_result","toolCallId":id,"content":result["content"]});
         if let Some(e) = result.get("isError").filter(|v| !v.is_null()) {
             out["isError"] = e.clone();
@@ -1657,6 +1744,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             let req = self.request();
             let model = self.model();
+            self.check_per_call(&model, on_event);
             self.emit("before_request", json!({"req": req, "model": model}));
             self.request_sample = None;
             let message = match self.stream_model_with(&req, on_event, true, None, gear.as_mut()) {
@@ -1793,6 +1881,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     last_fail.clear();
                 }
             }
+            // P1-3: a finished stage is the cheapest moment to start a fresh session. Both
+            // sessions in the cost incident ran four or more independent stages in ONE
+            // conversation, paying for every earlier stage's context on every later request.
+            // The nudge carries the numbers, and the handoff brief is what makes starting over
+            // cheap: the new session begins from a brief instead of the whole transcript.
+            self.maybe_handoff_nudge();
             let streak = nudge_due(same_fail, any_fail, repeat);
             if (still_red || streak.is_some()) && self.escalation_nudge_on() {
                 nudged = true;
@@ -1810,6 +1904,57 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
+    }
+
+    /// P1-3, the stage-handoff nudge. Fires when the session is carrying a large, expensive
+    /// context AND the work has reached a natural break: a commit just landed. Says it once,
+    /// with the numbers, and names the two levers (`/handoff` for the brief, a fresh session for
+    /// the clean slate). It is a nudge, not a gate: the user decides.
+    fn maybe_handoff_nudge(&mut self) {
+        let (already, spent_usd) = {
+            let lv = self.lv();
+            (lv.handoff_nudged, lv.total_cost_usd)
+        };
+        if already {
+            return;
+        }
+        // only at a stage boundary: the last few tool calls include a commit
+        let committed = self
+            .st()
+            .visible_entries()
+            .iter()
+            .rev()
+            .take(12)
+            .any(|e| {
+                let s = e.to_string();
+                s.contains("\"git_commit\"") || s.contains("git commit") || s.contains("git_commit")
+            });
+        if !committed {
+            return;
+        }
+        let context = self.context_fill();
+        let rate = crate::cost::cny_rate();
+        let spent = crate::cost::usd_to_cny(spent_usd, rate);
+        // the threshold: a large context AND real money already spent on it
+        if context < COST_COMPACT_TOKENS || spent < COST_COMPACT_CNY {
+            return;
+        }
+        self.lv().handoff_nudged = true;
+        let zh = self.ui_language_zh();
+        let note = if zh {
+            format!(
+                "[flow] 阶段交接提醒 · 一个阶段刚落地（有提交），而本会话已花 {}、上下文 {} token。后面的请求都会带上前面所有阶段的历史——这正是费用的大头。可以 /handoff 生成交接摘要后开新会话继续，新会话的首轮输入会小得多。",
+                crate::cost::cny(spent),
+                context
+            )
+        } else {
+            format!(
+                "[flow] stage handoff · a stage just landed (a commit), and this session has spent {} carrying {} tokens of context. Every later request re-sends all the earlier stages — that is where the money goes. `/handoff` writes a brief so a fresh session can continue from it, with a far smaller first request.",
+                crate::cost::cny(spent),
+                context
+            )
+        };
+        self.append_wait_note(&note);
     }
 
     /// The cheap end as configured — the required judge for the quiet calls. `groups.fast` through
@@ -2403,7 +2548,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         if summary.is_empty() {
             return Ok(false);
         }
-        let _ = self.st().compact(&summary, keep);
+        let _ = self.st().compact_with_trigger(&summary, keep, trigger);
         self.emit(
             "after_compact",
             json!({"trigger": trigger, "summary": summary}),
@@ -2447,14 +2592,40 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         }
     }
 
+    /// Compact when the window is filling — and, per P0-4, when the *bill* says the context is
+    /// no longer worth carrying. The window rule alone is blind to money: a session at 100K
+    /// tokens of a 1M window is "only 10% full" yet pays for that input on every single request,
+    /// which is exactly how the ¥2,198 session spent 96.95% of its money on input.
+    ///
+    /// Three triggers, first match wins, and the trigger string records which one fired so the
+    /// cost is attributable afterwards:
+    /// 1. `auto` — the window is `compact_at` full (the original rule).
+    /// 2. `cost` — the session has spent past `costCompactCny` (default ¥20) *and* carries more
+    ///    than 100K tokens: cheap enough to fix, expensive enough to be worth fixing.
+    /// 3. `turn-cost` — this round alone is estimated over ¥1 (the next request is dear).
     fn compact_if_needed(&mut self) {
-        let compact_at = self.lv().compact_at;
-        if compact_at <= 0.0 {
+        let (compact_at, spent_usd, turn_usd) = {
+            let lv = self.lv();
+            (lv.compact_at, lv.total_cost_usd, lv.turn_cost_usd)
+        };
+        let rate = crate::cost::cny_rate();
+        let context = self.context_fill();
+        let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
+        if compact_at > 0.0 && context as f64 >= window * compact_at {
+            let _ = self.compact("auto");
             return;
         }
-        let window = self.model()["contextWindow"].as_f64().unwrap_or(128_000.0);
-        if self.context_fill() as f64 >= window * compact_at {
-            let _ = self.compact("auto");
+        let spent_cny = crate::cost::usd_to_cny(spent_usd, rate);
+        let cfg = crate::config::load_config();
+        let cost_line = cfg["costCompactCny"].as_f64().unwrap_or(COST_COMPACT_CNY);
+        if cost_line > 0.0 && spent_cny >= cost_line && context > COST_COMPACT_TOKENS {
+            let _ = self.compact("cost");
+            return;
+        }
+        // a round that has already cost over ¥1 and is carrying a large context: compacting now
+        // makes the *next* request cheaper, which is the only way to bend the curve mid-round
+        if crate::cost::usd_to_cny(turn_usd, rate) >= 1.0 && context > COST_COMPACT_TOKENS {
+            let _ = self.compact("turn-cost");
         }
     }
 
@@ -4291,6 +4462,239 @@ mod budget_gate_tests {
         // two different numbers, which is the whole point of showing both
         assert!(text.contains("¥199.80"), "the session's total: {text}");
         assert!(text.contains("本轮 ¥0.00"), "and this round's own, still unspent: {text}");
+    }
+
+    /// P1-1: a huge tool result is trimmed at the door, keeping the head (the command and its
+    /// opening) and the tail (where failures live), and saying what was dropped.
+    #[test]
+    fn an_oversized_tool_result_is_trimmed_on_the_way_in() {
+        let a = agent_with(priced_model(), vec![]);
+        let big = format!("HEAD-MARKER\n{}\nTAIL-MARKER", "x".repeat(500_000));
+        let content = json!([{"type":"text","text":big}]);
+        let trimmed = a.trim_tool_result("bash", content);
+        let text = trimmed[0]["text"].as_str().unwrap();
+        assert!(text.len() < 60_000, "trimmed to well under the original: {}", text.len());
+        assert!(text.contains("HEAD-MARKER"), "keeps the head");
+        assert!(text.contains("TAIL-MARKER"), "keeps the tail, where failures are");
+        assert!(text.contains("characters dropped"), "says what it dropped: {}", &text[..200.min(text.len())]);
+        assert!(text.contains("Re-run a narrower command"), "and what to do about it");
+    }
+
+    /// A normal-sized result is passed through byte for byte: most results are, and the trim must
+    /// not reformat what the model already reads well.
+    #[test]
+    fn a_normal_tool_result_is_untouched() {
+        let a = agent_with(priced_model(), vec![]);
+        let content = json!([{"type":"text","text":"small output\nwith two lines"}]);
+        let out = a.trim_tool_result("bash", content.clone());
+        assert_eq!(out, content);
+    }
+
+    /// Non-text blocks (an image, a structured result) are never trimmed: the cap is about text.
+    #[test]
+    fn non_text_blocks_survive_the_trim() {
+        let a = agent_with(priced_model(), vec![]);
+        let content = json!([{"type":"image","data":"AAAA"}]);
+        assert_eq!(a.trim_tool_result("read", content.clone()), content);
+    }
+
+    /// P1-3: a finished stage plus a big expensive context earns one handoff nudge — and only
+    /// when there is a real stage boundary (a commit), not on every turn.
+    #[test]
+    fn a_finished_stage_with_a_big_context_nudges_once() {
+        let mut a = agent_with(priced_model(), vec![]);
+        let big = "x".repeat(200_000);
+        for _ in 0..3 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"tool_call","id":"c","name":"bash",
+                        "input":{"command":"git commit -m done"}}]}), None);
+        }
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 5.0; // ≈ ¥33, past the ¥20 line
+        }
+        a.maybe_handoff_nudge();
+        assert!(a.lv().handoff_nudged, "the nudge fired");
+        let text = a.store.lock().unwrap().messages().iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m.to_string())
+            .find(|s| s.contains("交接"))
+            .expect("the note is in the conversation");
+        assert!(text.contains("/handoff"), "names the lever: {text}");
+        // a second call must not repeat it
+        let before = a.store.lock().unwrap().messages().len();
+        a.maybe_handoff_nudge();
+        assert_eq!(a.store.lock().unwrap().messages().len(), before, "said once");
+    }
+
+    /// Without a stage boundary the nudge stays quiet: mid-stage advice to start over would be
+    /// noise, and the user cannot hand off cleanly anyway.
+    #[test]
+    fn no_handoff_nudge_without_a_finished_stage() {
+        let mut a = agent_with(priced_model(), vec![]);
+        let big = "x".repeat(200_000);
+        for _ in 0..3 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"tool_call","id":"c","name":"read",
+                        "input":{"path":"x.rs"}}]}), None);
+        }
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 5.0;
+        }
+        a.maybe_handoff_nudge();
+        assert!(!a.lv().handoff_nudged, "no commit, no nudge");
+    }
+
+    /// A cheap session with a small context is not nudged: starting over would not save anything.
+    #[test]
+    fn a_small_or_cheap_session_is_not_nudged() {
+        let mut a = agent_with(priced_model(), vec![]);
+        for _ in 0..3 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":"git commit -m x"}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 5.0; // expensive, but the context is tiny
+        }
+        a.maybe_handoff_nudge();
+        assert!(!a.lv().handoff_nudged, "small context: nothing to save");
+    }
+
+    /// P0-2: before a request whose estimate is over the per-call line, the session says the
+    /// amount — the only cheap moment to act is before it is sent.
+    #[test]
+    fn an_expensive_request_is_flagged_before_it_is_sent() {
+        let mut a = agent_with(
+            json!({"id":"m/pricey","cost":{"input":10.0,"output":50.0},"contextWindow":1_000_000,
+                   "maxTokens":8000}),
+            vec![done(json!([{"type":"text","text":"ran"}]), "stop")],
+        );
+        // a 600K-token context at $10/M ≈ ¥40 for the input alone — far over the ¥2 line
+        let big = "x".repeat(2_100_000); // ~600K tokens at the 3.5 chars/token estimate
+        for _ in 0..2 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        let _ = a.prompt("go", vec![], None, &mut |_| {});
+        let warned = a.store.lock().unwrap().messages().iter()
+            .any(|m| m["role"] == "user" && m.to_string().contains("单次提醒线"));
+        assert!(warned, "the pre-send warning went into the conversation");
+        assert!(a.lv().per_call_warned, "and is remembered as said");
+    }
+
+    /// An unpriced model gets no estimate: a confident number we cannot stand behind would be
+    /// worse than silence, and the gate must not invent one.
+    #[test]
+    fn an_unpriced_model_gets_no_per_call_estimate() {
+        let mut a = agent_with(json!({"id":"m/free","contextWindow":1_000_000}), vec![]);
+        let big = "x".repeat(2_100_000);
+        for _ in 0..2 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        a.check_per_call(&json!({"id":"m/free"}), &mut |_| {});
+        assert!(!a.lv().per_call_warned, "no warning for a model with no price table");
+        let n = a.store.lock().unwrap().messages().iter()
+            .filter(|m| m["role"] == "user" && m.to_string().contains("提醒线")).count();
+        assert_eq!(n, 0);
+    }
+
+    /// P0-4: the window rule alone is blind to money. A session past the cost line that still
+    /// carries a big context compacts *because of the cost*, and the trigger records why.
+    #[test]
+    fn a_costly_session_compacts_on_cost_not_only_on_window_fill() {
+        let mut a = agent_with(
+            json!({"id":"m/pricey","cost":{"input":10.0,"output":50.0},"contextWindow":1_000_000}),
+            vec![],
+        );
+        {
+            let mut lv = a.lv();
+            // ¥20.00 at the default rate ≈ $3.003 — past the default costCompactCny, and the
+            // window is only 1M so the fill rule would never fire at this context size
+            lv.total_cost_usd = 3.01;
+            lv.compact_at = 0.75;
+        }
+        // a context over 100K tokens, well under 75% of a 1M window, and enough messages that
+        // there is something to summarize (compact() refuses a conversation this short)
+        let big = "x".repeat(200_000);
+        for _ in 0..3 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        let before = a.context_fill();
+        assert!(before > COST_COMPACT_TOKENS, "the fixture carries a big context: {before}");
+        assert!(
+            (before as f64) < 1_000_000.0 * 0.75,
+            "and the window rule would NOT fire: {before}"
+        );
+        a.compact_if_needed();
+        // the compaction is recorded with its trigger, so the spend is attributable afterwards
+        let triggers: Vec<String> = a.store.lock().unwrap().visible_entries().iter()
+            .filter(|e| e["kind"] == "compaction")
+            .filter_map(|e| e["trigger"].as_str().map(String::from))
+            .collect();
+        assert_eq!(triggers, ["cost"], "compacted, and says why");
+    }
+
+    /// A cheap session with the same big context is left alone: the money rule must not fire
+    /// just because the context is large.
+    #[test]
+    fn a_cheap_session_is_not_compacted_by_the_cost_rule() {
+        let mut a = agent_with(
+            json!({"id":"m/cheap","cost":{"input":0.06,"output":0.24},"contextWindow":1_000_000}),
+            vec![],
+        );
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 0.01; // a fraction of a CNY
+            lv.compact_at = 0.75;
+        }
+        let big = "x".repeat(200_000);
+        for _ in 0..3 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":big.clone()}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        a.compact_if_needed();
+        let n = a.store.lock().unwrap().visible_entries().iter()
+            .filter(|e| e["kind"] == "compaction").count();
+        assert_eq!(n, 0, "no compaction on a session that has not spent anything");
+    }
+
+    /// The cost rule keeps its hands off a small context: a summary call for 5K tokens would
+    /// cost more than the input it saves.
+    #[test]
+    fn a_small_context_is_not_worth_a_cost_triggered_compaction() {
+        let mut a = agent_with(priced_model(), vec![]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 50.0; // far past the line
+            lv.compact_at = 0.75;
+        }
+        // a small conversation
+        let _ = a.store.lock().unwrap().append_message(
+            json!({"role":"user","content":[{"type":"text","text":"hi"}]}), None);
+        let _ = a.store.lock().unwrap().append_message(
+            json!({"role":"assistant","content":[{"type":"text","text":"hello"}]}), None);
+        a.compact_if_needed();
+        let n = a.store.lock().unwrap().visible_entries().iter()
+            .filter(|e| e["kind"] == "compaction").count();
+        assert_eq!(n, 0, "under COST_COMPACT_TOKENS: not worth a summary");
     }
 
     /// A round that spends as it works reports that spend, not the ¥0 it started at.

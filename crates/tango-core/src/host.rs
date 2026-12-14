@@ -1292,6 +1292,7 @@ fn run_sub(
         budget_warned: false,
         budget_ignored: false,
         per_call_warned: false,
+        handoff_nudged: false,
         flow: Default::default(),
         discuss: false,
         discuss_before: None,

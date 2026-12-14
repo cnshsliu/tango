@@ -728,9 +728,22 @@ impl SessionStore {
     }
 
     pub fn compact(&mut self, summary: &str, keep: usize) -> std::io::Result<()> {
+        self.compact_with_trigger(summary, keep, "auto")
+    }
+
+    /// The same, recording *why* the compaction happened — `auto` (the window filled), `cost`
+    /// (the session's bill), `turn-cost` (this round's). P0-4 asks for the reason to survive in
+    /// the session file so a compaction can be attributed to money rather than to window fill.
+    pub fn compact_with_trigger(
+        &mut self,
+        summary: &str,
+        keep: usize,
+        trigger: &str,
+    ) -> std::io::Result<()> {
         let total = self.message_count();
         let k = keep.min(total);
-        let mut e = json!({ "kind": "compaction", "ts": self.now(), "summary": summary, "droppedCount": total - k });
+        let mut e = json!({ "kind": "compaction", "ts": self.now(), "summary": summary,
+                            "droppedCount": total - k, "trigger": trigger });
         if k > 0 {
             e["keep"] = json!(k);
         }

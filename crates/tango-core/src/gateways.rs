@@ -205,7 +205,14 @@ pub fn catalog_specs() -> Vec<Value> {
             if gateway_model_hidden(id, &cfg) {
                 continue;
             }
-            out.push(json!({
+            // the gateway's own metadata when the pricing endpoint gave it: a real window, a real
+            // max-output, and a real price. Falling back to the old guess only when it did not.
+            let meta = c["meta"].get(id);
+            let (window, max_out) = meta
+                .map(limits_from_meta)
+                .unwrap_or((None, None));
+            let rate = crate::cost::cny_rate();
+            let mut spec = json!({
                 "id": format!("{}/{id}", g.id),
                 "provider": g.id,
                 "platform": g.label,
@@ -213,15 +220,111 @@ pub fn catalog_specs() -> Vec<Value> {
                 "api": "openai-completions",
                 "baseUrl": g.base_url,
                 "apiKey": g.key_env,
-                "contextWindow": GATEWAY_CONTEXT_WINDOW,
+                "contextWindow": window.unwrap_or(GATEWAY_CONTEXT_WINDOW),
                 "region": "gateway",
-            }));
+            });
+            if let Some(mo) = max_out {
+                spec["maxTokens"] = json!(mo);
+            }
+            if let Some(cost) = meta.and_then(|m| price_from_meta(m, rate)) {
+                spec["cost"] = cost;
+            }
+            out.push(spec);
         }
     }
     out
 }
 
 const TTL_MS: u64 = 10 * 60_000;
+
+/// The pricing endpoint's metadata, folded into a catalog row. The gateway publishes the real
+/// numbers (`meta.context_window`, `max_output_tokens`, and the price table in milli-credits per
+/// million tokens), so a gateway model no longer has to be described by the hardcoded
+/// [`GATEWAY_CONTEXT_WINDOW`] guess — which was wrong for every 1M-window model on this machine.
+///
+/// `mc` is 1e-8 CNY per million tokens: the endpoint's `deepseek-v4.1-flash` reports
+/// `input_mc` 40_000_000 for the ¥0.40/M the price list states, and `base_input_mc ×
+/// sale_discount_bp/10000` reproduces `input_mc` exactly — so the sale price is what `input_mc`
+/// already carries, and the divisor is 1e8. The `cost` table Tango reads is USD per million, so
+/// the conversion is `/ 1e8` to CNY then `/ rate` to USD.
+pub fn price_from_meta(m: &Value, rate: f64) -> Option<Value> {
+    let llm = m["type"].as_str() == Some("llm");
+    if !llm {
+        return None;
+    }
+    let per_million_usd = |mc: f64| mc / 1e8 / rate;
+    let inp = m["input_mc"].as_f64().unwrap_or(0.0);
+    let out = m["output_mc"].as_f64().unwrap_or(0.0);
+    let cr = m["cache_read_mc"].as_f64().unwrap_or(0.0);
+    let cw = m["cache_write_mc"].as_f64().unwrap_or(0.0);
+    if inp == 0.0 && out == 0.0 {
+        return None;
+    }
+    let mut c = json!({"input": per_million_usd(inp), "output": per_million_usd(out)});
+    if cr > 0.0 {
+        c["cacheRead"] = json!(per_million_usd(cr));
+    }
+    if cw > 0.0 {
+        c["cacheWrite"] = json!(per_million_usd(cw));
+    }
+    Some(c)
+}
+
+/// The window/max-output a pricing entry declares, when it does.
+pub fn limits_from_meta(m: &Value) -> (Option<u64>, Option<u64>) {
+    (
+        m["meta"]["context_window"].as_u64(),
+        m["max_output_tokens"].as_u64(),
+    )
+}
+
+/// The pricing endpoint for a gateway.
+///
+/// It does **not** sit under the OpenAI-compatible `base_url` (`…/v1/pricing` is a 404 on both
+/// hubs): it lives at the site root, `/api/v1/pricing`, beside the console that publishes it. The
+/// base URL is `https://hub.tknet.ai/v1`, so the root is the base minus its trailing `/v1`.
+/// Verified against the live endpoints: `https://hub.tknet.ai/api/v1/pricing` (26 entries) and
+/// `https://hub.ruaara.com/api/v1/pricing` (64). `tknet.ai` answers with its SPA's HTML, so that
+/// gateway simply has no metadata and keeps the fallback — which is why this is best-effort.
+fn pricing_url(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{root}/api/v1/pricing")
+}
+
+/// GET {base}/pricing: the per-model metadata, keyed by model name. Best-effort — a gateway
+/// without the endpoint (or a key without access) simply leaves the rows as they were.
+fn fetch_pricing(base_url: &str, key: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let url = pricing_url(base_url);
+    let t = std::time::Duration::from_millis(FETCH_MS);
+    let agent = crate::net::agent_for(&url, t, t).timeout(t).build();
+    let res = match agent
+        .get(&url)
+        .set("Authorization", &format!("Bearer {key}"))
+        .call()
+    {
+        Ok(r) => r,
+        Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {code}")),
+        Err(e) => {
+            return Err(if e.to_string().contains("timed out") {
+                "The operation was aborted due to timeout".into()
+            } else {
+                "fetch failed".into()
+            })
+        }
+    };
+    let body: Value = res
+        .into_json()
+        .map_err(|_| "invalid JSON".to_string())?;
+    let data = body["data"].as_array().ok_or("no data")?;
+    let mut out = serde_json::Map::new();
+    for m in data {
+        if let Some(name) = m["name"].as_str() {
+            out.insert(name.to_string(), m.clone());
+        }
+    }
+    Ok(out)
+}
 
 /// GET {base}/models with the key: the ids, or the fetch error text the TS side would show.
 fn fetch_ids(base_url: &str, key: &str) -> Result<Vec<String>, String> {
@@ -292,7 +395,10 @@ fn catalog_statuses(now: u64, fetch: bool) -> Vec<Value> {
                 if let (Some(key), false, true) = (&key, fresh, fetch) {
                     match fetch_ids(g.base_url, key) {
                         Ok(ids) => {
-                            cache.lock().unwrap()[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids });
+                            // the metadata is a separate endpoint and best-effort: losing it must
+                            // not lose the ids, which are what the picker needs to work at all
+                            let meta = fetch_pricing(g.base_url, key).unwrap_or_default();
+                            cache.lock().unwrap()[g.id] = json!({ "fetchedAt": crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(now)), "ids": ids, "meta": meta });
                             error = None;
                         }
                         Err(e) => {
@@ -341,6 +447,57 @@ pub fn skill_tokens(name: &str, description: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pricing endpoint's numbers, converted to the USD-per-million table Tango reads.
+    /// `input_mc` is milli-credits per million tokens: 40_000_000 mc = ¥0.40/M, which at the
+    /// default 6.66 rate is $0.060060.../M.
+    #[test]
+    fn pricing_metadata_becomes_a_cost_table() {
+        let m = json!({
+            "name":"deepseek-v4.1-flash","type":"llm",
+            "input_mc":40_000_000.0,"output_mc":160_000_000.0,
+            "cache_read_mc":800_000.0,"cache_write_mc":40_000_000.0,
+            "max_output_tokens":128000,
+            "meta":{"context_window":1048576,"function_call":true,"vision":true}
+        });
+        let cost = price_from_meta(&m, 6.66).expect("a price table");
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(cost["input"].as_f64().unwrap(), 0.4 / 6.66), "{cost}");
+        assert!(near(cost["output"].as_f64().unwrap(), 1.6 / 6.66), "{cost}");
+        assert!(near(cost["cacheRead"].as_f64().unwrap(), 0.008 / 6.66), "{cost}");
+        assert!(near(cost["cacheWrite"].as_f64().unwrap(), 0.4 / 6.66), "{cost}");
+        // the window and the output cap come out too — this is what replaces the 128K guess
+        let (window, max_out) = limits_from_meta(&m);
+        assert_eq!(window, Some(1_048_576));
+        assert_eq!(max_out, Some(128_000));
+    }
+
+    /// An image model, or a row with no price at all, yields no table rather than a zero one:
+    /// "unpriced" and "free" must stay distinguishable.
+    #[test]
+    fn a_non_llm_or_unpriced_row_yields_no_table() {
+        assert!(price_from_meta(&json!({"type":"image","input_mc":0.0}), 6.66).is_none());
+        assert!(price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":0.0}), 6.66).is_none());
+        assert!(price_from_meta(&json!({"type":"llm"}), 6.66).is_none());
+        // and a table with only an output price is still a table
+        assert!(price_from_meta(&json!({"type":"llm","input_mc":0.0,"output_mc":1.0}), 6.66).is_some());
+        // no metadata: no window claimed (the caller falls back)
+        let (w, mo) = limits_from_meta(&json!({"type":"llm"}));
+        assert_eq!(w, None);
+        assert_eq!(mo, None);
+    }
+
+    /// The pricing URL sits beside the models URL, for every configured gateway.
+    #[test]
+    fn the_pricing_url_is_at_the_site_root_not_under_v1() {
+        // verified live: /v1/pricing is a 404 on both hubs; /api/v1/pricing answers
+        assert_eq!(pricing_url("https://hub.tknet.ai/v1"), "https://hub.tknet.ai/api/v1/pricing");
+        assert_eq!(pricing_url("https://hub.tknet.ai/v1/"), "https://hub.tknet.ai/api/v1/pricing");
+        assert_eq!(pricing_url("https://hub.ruaara.com/v1"), "https://hub.ruaara.com/api/v1/pricing");
+        // a base without the /v1 suffix still resolves to the root form
+        assert_eq!(pricing_url("https://example.com"), "https://example.com/api/v1/pricing");
+    }
+
     #[test]
     fn legacy_cache_keys_migrate() {
         let dir = std::env::temp_dir().join(format!("tango-gw-rs-{}", std::process::id()));

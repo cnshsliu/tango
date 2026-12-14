@@ -1354,6 +1354,7 @@ impl Serve {
         let main_cost = s.main_cost;
         let sub_cost = s.sub_cost;
         drop(s);
+        let rate = crate::cost::cny_rate();
         let goal = self.goal.lock().unwrap().text.clone();
         self.ok(cmd, json!({
             "sessionId": self.st().id,
@@ -1364,6 +1365,11 @@ impl Serve {
             "totalCostUsd": jsnum(cost),
             "mainCostUsd": jsnum(main_cost),
             "subAgentCostUsd": jsnum(sub_cost),
+            "totalCostCny": jsnum(crate::cost::usd_to_cny(cost, rate)),
+            "mainCostCny": jsnum(crate::cost::usd_to_cny(main_cost, rate)),
+            "subAgentCostCny": jsnum(crate::cost::usd_to_cny(sub_cost, rate)),
+            "costPriced": crate::cost::priced(&model),
+            "cnyRate": jsnum(rate),
             "contextTokens": self.token_estimate(),
             "contextWindow": self.window(),
             "autocompact": jsnum(compact_at),
@@ -1845,6 +1851,7 @@ pub fn run(mut args: Args) -> i32 {
         budget_warned: false,
         budget_ignored: false,
         per_call_warned: false,
+        handoff_nudged: false,
         flow: Default::default(),
         discuss: false,
         discuss_before: None,
@@ -2020,6 +2027,12 @@ impl Serve {
             "effortBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["effort"].as_str()),
             "flow": flow_level.enabled(), "flowLevel": flow_level.name(),
             "totalCostUsd": jsnum(self.stats.lock().unwrap().cost), "contextTokens": ctx_tokens, "contextWindow": self.window(),
+            "totalCostCny": jsnum(crate::cost::usd_to_cny(self.stats.lock().unwrap().cost, crate::cost::cny_rate())),
+            "costPriced": crate::cost::priced(&model), "cnyRate": jsnum(crate::cost::cny_rate()),
+            "budget": json!({"warnCny": self.live.lock().unwrap().budget.warn_cny,
+                             "pauseCny": self.live.lock().unwrap().budget.pause_cny,
+                             "perCallCny": self.live.lock().unwrap().budget.per_call_cny,
+                             "hard": self.live.lock().unwrap().budget.hard}),
         });
         let o = f.as_object_mut().unwrap();
         if let Some(g) = group {
@@ -2137,6 +2150,13 @@ impl Serve {
                 // Absent on a turn_end that came from a lane without a clock.
                 f["seconds"] = p.get("seconds").cloned().unwrap_or(Value::Null);
                 f["totalCostUsd"] = jsnum(total);
+                // P0-3: the same amounts in CNY, the currency the bill is paid in, plus whether
+                // the price is known at all. `costUsd` keeps its meaning; these are added.
+                let rate = crate::cost::cny_rate();
+                f["costCny"] = jsnum(crate::cost::usd_to_cny(p["costUsd"].as_f64().unwrap_or(0.0), rate));
+                f["totalCostCny"] = jsnum(crate::cost::usd_to_cny(total, rate));
+                f["costPriced"] = json!(crate::cost::priced(&sv.model()));
+                f["cnyRate"] = jsnum(rate);
                 f["contextTokens"] = json!(if input > 0 {
                     input
                 } else {
@@ -2837,6 +2857,7 @@ const IMMEDIATE: &[&str] = &[
     "status",
     "timeline",
     "context",
+    "budget",
     "queue",
     "goal",
     "loop",

@@ -144,6 +144,22 @@ pub fn run_doctor(cwd: &str, model: &Value, config: &Value) -> Vec<Check> {
         },
     );
 
+    // P0-5: is the provider's prompt cache being hit? A collapse here means the same tokens are
+    // re-billed at full price on every request, and the two causes have opposite fixes. Read the
+    // most recent sessions' recorded usage — the same numbers the bill is made of.
+    {
+        let zh = crate::serve::interface_language(
+            config["language"].as_str().unwrap_or("auto"),
+        ) == "zh";
+        let samples = crate::cache_health::recent_samples(&crate::serve::sessions_dir(), 3);
+        let v = crate::cache_health::diagnose(&samples);
+        let ok = matches!(
+            v,
+            crate::cache_health::Verdict::Healthy { .. } | crate::cache_health::Verdict::Unknown
+        );
+        add("prompt cache", ok, crate::cache_health::advice(&v, zh));
+    }
+
     for def in crate::lsp::SERVERS {
         let found = crate::lsp::resolve_command(def, cwd);
         let detail = match (&found, crate::lsp::install_command(def)) {

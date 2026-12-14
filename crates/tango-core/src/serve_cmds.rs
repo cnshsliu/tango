@@ -722,6 +722,62 @@ impl Serve {
                 );
                 self.ok(cmd, json!({"autocompact": jsnum(v)}));
             }
+            "budget" => {
+                // /budget            — show the lines and what this session has spent
+                // /budget 30         — the pause line becomes ¥30 (warn line = half)
+                // /budget 0          — the gate off for this session
+                // /budget hard on|off — whether a headless run stops at the pause line
+                let raw = arg(cmd, "value");
+                let raw = crate::jsstr::trim(&raw).to_string();
+                if raw.is_empty() {
+                    let (b, spent_usd) = {
+                        let lv = self.live.lock().unwrap();
+                        (lv.budget.clone(), lv.total_cost_usd)
+                    };
+                    let rate = crate::cost::cny_rate();
+                    self.ok(cmd, json!({
+                        "warnCny": jsnum(b.warn_cny), "pauseCny": jsnum(b.pause_cny),
+                        "perCallCny": jsnum(b.per_call_cny), "hard": b.hard,
+                        "spentCny": jsnum(crate::cost::usd_to_cny(spent_usd, rate)),
+                        "totalCostUsd": jsnum(spent_usd), "cnyRate": jsnum(rate),
+                    }));
+                    return true;
+                }
+                let lower = raw.to_lowercase();
+                if lower.starts_with("hard") {
+                    let on = lower.contains("on") || lower.contains("true") || lower.contains("yes");
+                    let off = lower.contains("off") || lower.contains("false") || lower.contains("no");
+                    if !on && !off {
+                        self.fail(cmd, "/budget hard on|off");
+                        return true;
+                    }
+                    let hard = on && !off;
+                    self.live.lock().unwrap().budget.hard = hard;
+                    self.save_key("budgetHard", Some(json!(hard)));
+                    self.ok(cmd, json!({"hard": hard}));
+                    return true;
+                }
+                let n: f64 = match crate::jsstr::trim(&raw).parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        self.fail(cmd, "/budget [<CNY>|hard on|off] — a number is the pause line, 0 turns the gate off");
+                        return true;
+                    }
+                };
+                {
+                    let mut lv = self.live.lock().unwrap();
+                    lv.budget.pause_cny = n;
+                    lv.budget.warn_cny = n / 2.0;
+                    // a new line means a fresh chance to warn and to pause
+                    lv.budget_warned = false;
+                    lv.budget_ignored = false;
+                }
+                self.save_key(
+                    "budget",
+                    Some(json!({"warnCny": n / 2.0, "pauseCny": n})),
+                );
+                self.ok(cmd, json!({"warnCny": jsnum(n / 2.0), "pauseCny": jsnum(n)}));
+            }
             "queue" => {
                 let f = self.flow.lock().unwrap();
                 let now = now_ms();

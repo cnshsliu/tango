@@ -7,6 +7,7 @@ pub mod bash_brief;
 pub mod bgresults;
 pub mod bgtask;
 pub mod budget;
+pub mod cache_health;
 pub mod cli;
 pub mod collab;
 pub mod config;

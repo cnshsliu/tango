@@ -561,7 +561,7 @@ Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `model
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
-`shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
+`budget` (bare: the lines and what the session has spent, in CNY; `value` as a number sets the pause line and `hard on|off` the headless behavior), `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
 `rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
@@ -664,6 +664,7 @@ Every key the core reads, what it does and what sets it:
 | `gatewayHidden`, `gatewayShown` | force gateway model ids out of / back into the picker | edit |
 | `budget` | the session's cost gate, in CNY (the currency the bill is paid in). A number is the **pause line** and the warn line becomes half of it; an object sets them individually: `{"warnCny": 50, "pauseCny": 100, "perCallCny": 2, "hard": false}`. A line of 0 turns that line off. Past the warn line the session says what it spent, once; past the pause line the turn stops and asks — compact, switch model, continue anyway, or stop. Headless runs (`tango task`, `--format json`, a pipe) warn and continue unless `hard` is true. `--budget <CNY>` overrides it for one run | `/budget`, edit |
 | `cnyRate` | USD→CNY for every amount shown. Default 6.66; a value that is not a positive number falls back to it | edit |
+| `costCompactCny` | compact on money, not only on window fill: a session past this many CNY that still carries more than 100K tokens compacts, and the entry records `trigger: "cost"` so the reason survives in the session file. Default 20; 0 turns the money trigger off (the window rule is unaffected) | edit |
 
 `apiKey` is either an environment variable name or the key itself. A value made only of uppercase
 letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
@@ -772,6 +773,13 @@ finisher is charged nothing and never enters the parent's inbox. `serve status` 
 besides the combined `sessionTokens` / `totalCostUsd` it carries `mainUsage`, `subAgentUsage`,
 `mainCostUsd` and `subAgentCostUsd`.
 
+**Cost in CNY.** `turn_end`, `hello`, `status` and the headless `done` carry the same amounts in
+CNY beside the USD ones (`costCny`, `totalCostCny`, `mainCostCny`, `subAgentCostCny`) plus
+`costPriced` and `cnyRate`. `costUsd` and the `cost` tables stay the accounting unit and are
+unchanged; the CNY figures are the conversion at `cnyRate`. `costPriced: false` means the model has
+no price table — the UI must show 未定价/unpriced rather than a confident `0.00`, which is
+indistinguishable from a plan whose marginal cost really is zero.
+
 ### When a round is above its model: the 上交提醒
 
 `escalationNudge` (default on) adds at most one reminder per round. It watches for two failures
@@ -878,6 +886,40 @@ Cost control is therefore the harness's job, not the user's discipline:
 - **Every amount is shown twice**, CNY first: `¥8.22 ($1.23)`. The USD figure stays the accounting
   unit (the `cost` tables are USD per million tokens), so `costUsd` in the frames, the session log
   and the TUI's own numbers keep their meaning; CNY is the conversion at `cnyRate`.
+
+**Cache health (P0-5).** A prompt-cache read is billed at a fraction of fresh input (on the
+account behind the incident: ¥0.50/M against ¥10/M). When the hit rate collapses the same tokens
+are paid for at full price on every request, and the bill looks like the model working harder.
+`/doctor` reports the rate over the recent sessions and, more usefully, **whose fault it is**:
+
+- **Local**: Tango rewrote the front of the request. A cache is a prefix match, so anything that
+  changes ahead of the conversation — a timestamp, a dynamic system prompt, tool results injected
+  near the top — invalidates everything after it. The tell is that the prefix *changed* between
+  requests that then missed.
+- **Upstream**: the channel does not serve a cache. The tell is a *stable* prefix with zero reads:
+  requests with byte-identical prefixes all reporting `cacheRead: 0`.
+- **Partial**: the cache works but covers only a small stretch at the front while the request keeps
+  growing — a channel characteristic (a short TTL, partial-prefix caching). A code change here does
+  not help; `/compact` or a fresh session does. This is what the incident's sessions actually
+  showed: a 37.91% overall read share, with the front cached and the growing tail re-billed.
+
+The diagnosis reads the recorded `usage` of the recent sessions, so it is about the same numbers
+the invoice is made of.
+
+**Tool-result trimming (P1-1).** A single tool result larger than 20K tokens (~70K characters) is
+trimmed as it enters the conversation: a 4K-character head (the command and its opening) and a
+40K-character tail (where build errors and test failures live) are kept, the middle is replaced by
+a marker saying how much was dropped and that a narrower command will bring the detail back. Once
+a result is in the conversation it is re-sent on every later request, so a 5MB build log is paid
+for dozens of times — trimming at the door is the only cheap moment. A result under the cap is
+passed through byte for byte.
+
+**Stage handoff (P1-3).** When a stage lands (a commit is among the last tool calls) and the
+session is carrying a large, already-expensive context, the session says so once: every later
+request re-sends all the earlier stages, which is where the money goes, and `/handoff` writes a
+brief so a fresh session can continue from it with a far smaller first request. This is the
+measure that would have helped most in the incident: both sessions ran four or more independent
+stages in one conversation.
 
 What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
 boundary, with the work so far intact, and hands the decision back.

@@ -225,6 +225,24 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
 /// A preset with the same id only fills in price, context and reasoning — the
 /// fields `/models` does not send. With no cache, the presets stay so a start
 /// still has the offline default. `models.json` entries are never replaced.
+///
+/// A `models.json` row that names a gateway model keeps winning (the user meant it), but a field
+/// it does not set is now **backfilled from the gateway's row** rather than silently lost. The
+/// failure this fixes: a hand-added row missing `contextWindow` fell back to 128K, so a 1M-window
+/// model auto-compacted at ~96K; missing `cost` made every amount show 0 and hid the spend
+/// entirely. The user could not see that their own row had dropped those fields.
+/// Fields a gateway row can supply when the row that wins on id does not set them. These are the
+/// ones whose absence changes behaviour silently: a wrong window compacts too early, a missing
+/// price hides every amount, a missing `maxTokens` truncates long replies.
+pub const BACKFILL_KEYS: &[&str] = &[
+    "contextWindow",
+    "maxTokens",
+    "cost",
+    "reasoning",
+    "vision",
+    "efforts",
+];
+
 pub fn fold_live_catalog(
     base: Vec<Value>,
     user_ids: &std::collections::HashSet<String>,
@@ -264,14 +282,7 @@ pub fn fold_live_catalog(
             }
             let mut row = (*spec).clone();
             if let Some(prev) = prior.get(id) {
-                for key in [
-                    "contextWindow",
-                    "maxTokens",
-                    "cost",
-                    "reasoning",
-                    "vision",
-                    "efforts",
-                ] {
+                for key in BACKFILL_KEYS {
                     if prev.get(key).is_some_and(|v| !v.is_null()) {
                         row[key] = prev[key].clone();
                     }
@@ -286,7 +297,22 @@ pub fn fold_live_catalog(
         if by_provider.contains_key(provider) {
             emit(provider, &mut out);
             if user_ids.contains(id) {
-                out.push(m.clone());
+                // the user's own row wins, but not by dropping fields it never set
+                let mut row = m.clone();
+                if let Some(spec) = by_provider
+                    .get(provider)
+                    .into_iter()
+                    .flatten()
+                    .find(|s| s["id"].as_str() == Some(id))
+                {
+                    for key in BACKFILL_KEYS {
+                        let missing = row.get(key).is_none_or(|v| v.is_null());
+                        if missing && spec.get(key).is_some_and(|v| !v.is_null()) {
+                            row[key] = spec[key].clone();
+                        }
+                    }
+                }
+                out.push(row);
             }
             continue;
         }
@@ -666,6 +692,34 @@ mod tests {
         assert!(!reads_like_a_label("k"), "a short placeholder is a key");
         assert!(!reads_like_a_label("APIKEY_FAN_API_KEY"), "an env-var name");
         assert!(!reads_like_a_label("ghp_abcDEF123"), "an opaque key");
+    }
+
+    /// The failure this fixes: a hand-added `models.json` row that names a gateway model but
+    /// omits `contextWindow`/`cost`/`maxTokens` used to shadow the gateway row *entirely*, so a
+    /// 1M-window model silently auto-compacted at ~96K and every amount showed 0. The user's row
+    /// still wins on the fields it sets; the ones it leaves out come from the gateway.
+    #[test]
+    fn a_user_row_backfills_what_it_does_not_set_from_the_gateway_row() {
+        let base = vec![json!({
+            "id":"tkhub/claude-opus-5-5","provider":"tkhub",
+            // the user set only the price — window, maxTokens and vision are missing
+            "cost":{"input":3.46,"output":17.3}
+        })];
+        let catalog = vec![json!({
+            "id":"tkhub/claude-opus-5-5","provider":"tkhub",
+            "contextWindow":1048576,"maxTokens":128000,"vision":true,
+            "cost":{"input":9.9,"output":9.9}
+        })];
+        let user = std::collections::HashSet::from(["tkhub/claude-opus-5-5".to_string()]);
+        let folded = fold_live_catalog(base, &user, &catalog);
+        let row = folded.iter().find(|m| m["id"] == "tkhub/claude-opus-5-5").unwrap();
+        // the user's own values win where they were set
+        assert_eq!(row["cost"]["input"], 3.46, "the user's price is kept");
+        assert_eq!(row["cost"]["output"], 17.3);
+        // and the fields they never set are filled from the gateway, not left absent
+        assert_eq!(row["contextWindow"], 1048576, "the real window, not the 128K fallback");
+        assert_eq!(row["maxTokens"], 128000);
+        assert_eq!(row["vision"], true);
     }
 
     #[test]

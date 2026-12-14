@@ -432,6 +432,14 @@ pub struct TurnEnd {
     /// the model request's own wall time in seconds — the denominator of the tps readout.
     /// Absent on a turn_end that came from a lane without a per-request clock.
     pub seconds: Option<f64>,
+    /// the same amounts in CNY (the currency the bill is paid in), and whether the model's price
+    /// is known at all. `costUsd`/`totalCostUsd` keep their meaning; these are added beside them.
+    pub cost_cny: Option<f64>,
+    pub total_cost_cny: Option<f64>,
+    /// false when the model has no price table: the UI must say 未定价/unpriced, not `0.00`
+    pub cost_priced: Option<bool>,
+    /// USD→CNY used for those figures
+    pub cny_rate: Option<f64>,
 }
 
 impl TurnEnd {
@@ -446,6 +454,10 @@ impl TurnEnd {
             model_id: text(v, "modelId"),
             main: v.get("main").and_then(Value::as_bool),
             seconds: v.get("seconds").and_then(Value::as_f64),
+            cost_cny: real(v, "costCny"),
+            total_cost_cny: real(v, "totalCostCny"),
+            cost_priced: v.get("costPriced").and_then(Value::as_bool),
+            cny_rate: real(v, "cnyRate"),
         }
     }
 }
