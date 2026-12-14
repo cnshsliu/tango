@@ -722,6 +722,18 @@ impl Serve {
                 );
                 self.ok(cmd, json!({"autocompact": jsnum(v)}));
             }
+            "cache" => {
+                // P0-5: the hit-rate curve over recent requests, the totals, and the verdict that
+                // says whose fault a collapse is (ours: the prefix changed; the channel's: a
+                // stable prefix reading zero).
+                let dir = crate::serve::sessions_dir();
+                let samples = crate::cache_health::recent_samples(&dir, 3);
+                let zh = crate::serve::interface_language(
+                    self.config.lock().unwrap()["language"].as_str().unwrap_or("auto"),
+                ) == "zh";
+                let report = crate::cache_health::report(&samples, zh);
+                self.ok(cmd, json!({"report": report, "samples": samples.len()}));
+            }
             "budget" => {
                 // /budget            — show the lines and what this session has spent
                 // /budget 30         — the pause line becomes ¥30 (warn line = half)

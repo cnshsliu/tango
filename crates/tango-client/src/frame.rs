@@ -440,6 +440,10 @@ pub struct TurnEnd {
     pub cost_priced: Option<bool>,
     /// USD→CNY used for those figures
     pub cny_rate: Option<f64>,
+    /// this round's own cost (reset at the start of each prompt), so the status bar can show
+    /// the turn and the session side by side
+    pub turn_cost_usd: Option<f64>,
+    pub turn_cost_cny: Option<f64>,
 }
 
 impl TurnEnd {
@@ -458,6 +462,8 @@ impl TurnEnd {
             total_cost_cny: real(v, "totalCostCny"),
             cost_priced: v.get("costPriced").and_then(Value::as_bool),
             cny_rate: real(v, "cnyRate"),
+            turn_cost_usd: real(v, "turnCostUsd"),
+            turn_cost_cny: real(v, "turnCostCny"),
         }
     }
 }

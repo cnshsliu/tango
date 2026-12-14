@@ -2161,6 +2161,12 @@ impl Serve {
                 f["totalCostCny"] = jsnum(crate::cost::usd_to_cny(total, rate));
                 f["costPriced"] = json!(crate::cost::priced(&sv.model()));
                 f["cnyRate"] = jsnum(rate);
+                // P0-3 asks the status bar for the turn's own cost *and* the session total: the
+                // agent tracks this round's share (reset at the start of each prompt), and it
+                // has to reach the UI for the bar to show it.
+                let turn_usd = sv.live.lock().unwrap().turn_cost_usd;
+                f["turnCostUsd"] = jsnum(turn_usd);
+                f["turnCostCny"] = jsnum(crate::cost::usd_to_cny(turn_usd, rate));
                 f["contextTokens"] = json!(if input > 0 {
                     input
                 } else {
@@ -2596,6 +2602,9 @@ impl Serve {
         }
         let r = loop {
             let flow_level = self.live.lock().unwrap().flow;
+            // P1-2: read the mode per round, so a `/mode readonly` mid-session takes effect on the
+            // very next prompt (and `/mode auto` stops the batching just as promptly)
+            agent.readonly = self.perm.lock().unwrap().mode == "readonly";
             agent.flow_once = !continued && flow_level.enabled()
                 && !(flow_level == crate::session::FlowLevel::AutoModel && self.perm.lock().unwrap().plan);
             let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
@@ -2862,6 +2871,7 @@ const IMMEDIATE: &[&str] = &[
     "timeline",
     "context",
     "budget",
+    "cache",
     "queue",
     "goal",
     "loop",
@@ -3016,6 +3026,9 @@ fn run_serve(
         &cwd,
     );
     agent.live = sv.live.clone();
+    // P1-2: batch small lookups automatically in a read-only session. The mode is the live one
+    // (a `/mode readonly` mid-session counts), read here and refreshed on each prompt below.
+    agent.readonly = sv.perm.lock().unwrap().mode == "readonly";
     let level = sv.st().flow_level();
     sv.live.lock().unwrap().flow = level;
     // a resumed discussion is still a discussion, and the mode it goes back to is in the log

@@ -956,6 +956,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/status` | Session info: id, model, mode, cache hit rate |
 | `/version` | Version details: tango core and TUI versions (warns when they differ), git commit of a source checkout, Node, platform, serve protocol, model, install paths |
 | `/cost` | This session's cost and message count |
+| `/cache` | Prompt-cache health: the hit-rate curve over recent requests, the totals, and whether a collapse is local (the prefix was rewritten) or upstream (the channel serves no cache). The same diagnosis is a line in `tango doctor` |
 | `/budget [CNY\|hard on\|off]` | This session's cost gate. Bare: show the lines and what has been spent. A number sets the pause line (warn line = half); `0` turns the gate off; `hard on` makes a headless run stop at the pause line too instead of only warning |
 | `/usage` (`/stats`) | Requests and cost across all sessions, by model and by session |
 | `/insights` | Write the same data as an offline HTML report to `~/.tango/exports/` |

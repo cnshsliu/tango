@@ -562,7 +562,7 @@ Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `model
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
-`budget` (bare: the lines and what the session has spent, in CNY; `value` as a number sets the pause line and `hard on|off` the headless behavior), `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
+`budget` (bare: the lines and what the session has spent, in CNY; `value` as a number sets the pause line and `hard on|off` the headless behavior), `cache` (the prompt-cache hit-rate curve over the recent requests, the totals, and the verdict), `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
 `rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
@@ -905,8 +905,10 @@ are paid for at full price on every request, and the bill looks like the model w
   not help; `/compact` or a fresh session does. This is what the incident's sessions actually
   showed: a 37.91% overall read share, with the front cached and the growing tail re-billed.
 
-The diagnosis reads the recorded `usage` of the recent sessions, so it is about the same numbers
-the invoice is made of.
+`/cache` prints the hit-rate curve over the last requests (a sparkline, oldest first, so a cache
+that works and then degrades is visible as a shape rather than an average), the totals, and the
+same verdict. The diagnosis reads the recorded `usage` of the recent sessions, so it is about the
+same numbers the invoice is made of.
 
 **Tool-result trimming (P1-1).** A single tool result larger than 20K tokens (~70K characters) is
 trimmed as it enters the conversation: a 4K-character head (the command and its opening) and a
@@ -929,9 +931,25 @@ cheap end comes from the same resolver the quiet calls use, so the suggestion is
 actually exists here; a round that wrote anything, models priced alike, an already-cheap session
 and an unpriced session model all stay quiet.
 
-**Merge hint (P1-2).** Three or more read-only calls in one round, at least two of them `bash`,
-none of them a build or a test run: said once, because each call is a full round trip that re-sends
-the context, so combining lookups of the same kind saves a large share of the input.
+**Merge hint and read-only batching (P1-2).** Three or more read-only calls in one round, at
+least two of them `bash`, none of them a build or a test run: said once, because each call is a
+full round trip that re-sends the context, so combining lookups of the same kind saves a large
+share of the input.
+
+In **read-only mode** that advice is applied automatically: a round whose calls are all small
+read-only `bash` lookups (`ls`, `git status`, `wc -l`, …) runs them as ONE call, each output
+labeled, and the folded calls answer with a result naming the batch they went into. Exploration is
+mostly small lookups, and in a read-only run nobody is watching each one arrive, so batching is
+safe and strictly cheaper. It is deliberately narrow — a build, a test run, a write, a compound
+command, a pipeline or any non-`bash` tool keeps the round exactly as the model wrote it, and
+outside read-only mode nothing is merged at all, because a user may be watching a command's output
+as it arrives and that is worth the tokens.
+
+**The turn and the session (P0-3).** While a round runs, the status bar shows the round's own
+cost beside the session total (`本轮 ¥1.50 / 共 ¥19.98`, or `turn ¥1.50 / total ¥19.98`), so the
+figure that is growing *now* is visible without subtracting anything. A round that has not spent
+yet shows the session total alone — `本轮 ¥0.00` beside it would be noise — and an idle session
+keeps the total.
 
 **The bill (P0-3).** A one-shot run prints what it spent to stderr when it finishes (stdout stays
 the answer alone, for a pipe): the number of model calls, the four token kinds, the total in CNY,

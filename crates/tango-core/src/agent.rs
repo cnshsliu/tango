@@ -606,6 +606,10 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     /// can answer it. The TUI and an interactive serve are `Interactive`; the one-shot, piped and
     /// `tango task` paths set `Headless`.
     pub interactivity: crate::budget::Interactivity,
+    /// The session runs in read-only mode. A read-only run is exploration by definition, so P1-2's
+    /// merge rule applies to it automatically: a round whose calls are all small read-only lookups
+    /// runs them in ONE shell call instead of one round trip each.
+    pub readonly: bool,
     /// The wait guard: notes a turn that is waiting, stops one that has run too long
     /// (`crate::waitguard`). `None` turns it off.
     pub wait_guard: Option<crate::waitguard::WaitGuard>,
@@ -658,6 +662,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             ctx,
             // the interactive case is the default; the headless entry points set this explicitly
             interactivity: crate::budget::Interactivity::Interactive,
+            readonly: false,
             live: Arc::new(Mutex::new(Live {
                 chain: vec![model.clone()],
                 model,
@@ -1916,6 +1921,10 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             let mut results: Vec<Value> = Vec::new();
             let mut wait_notes: Vec<String> = Vec::new();
+            // P1-2's automatic half: a read-only run is exploration, and exploration is mostly
+            // small shell lookups. Each one is a whole round trip that re-sends the context, so
+            // they are merged into a single call here rather than merely hinted about.
+            let calls = self.merge_readonly_lookups(calls);
             for call in &calls {
                 // an interrupt ends the turn now: the calls behind the interrupted one never run
                 if self.aborted() {
@@ -1924,6 +1933,18 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                         "toolCallId": call["id"],
                         "content": [{"type": "text", "text": "aborted"}],
                         "isError": true
+                    }));
+                    continue;
+                }
+                // a call folded into the merged lookup (P1-2): its command runs inside the
+                // surviving call, so this one only needs a well-formed result for its id
+                if let Some(into) = call["_merged_into"].as_str() {
+                    results.push(json!({
+                        "type": "tool_result",
+                        "toolCallId": call["id"],
+                        "content": [{"type": "text",
+                            "text": format!("merged into the batched lookup {into}; its output is in that result, labeled")}],
+                        "isError": false
                     }));
                     continue;
                 }
@@ -2026,6 +2047,89 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
+    }
+
+    /// P1-2's automatic half: in read-only mode, several small read-only `bash` calls in one
+    /// round become one call.
+    ///
+    /// Each tool call is a full model round trip with the whole context re-sent, so four `ls`
+    /// calls cost roughly four times the input of one command that prints all four listings. In a
+    /// read-only run nobody is watching each command's output arrive — the model reads the
+    /// results together anyway — so merging is safe and strictly cheaper. It is deliberately
+    /// narrow: only `bash`, only when every call in the round is a small read-only lookup, and
+    /// never a build or a test run (those are the point of the round, and their output is the
+    /// signal). Outside read-only mode the calls are left alone: the user may be watching a
+    /// command's output as it arrives, and that is worth the tokens.
+    fn merge_readonly_lookups(&self, calls: Vec<Value>) -> Vec<Value> {
+        if !self.readonly || calls.len() < 2 {
+            return calls;
+        }
+        let mut commands: Vec<(usize, String)> = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            if c["name"].as_str() != Some("bash") {
+                return calls;
+            }
+            let cmd = c["input"]["command"].as_str().unwrap_or("");
+            if !self.is_small_lookup(cmd) {
+                return calls;
+            }
+            commands.push((i, cmd.to_string()));
+        }
+        let Some((keep_at, _)) = commands.first() else {
+            return calls;
+        };
+        // one `bash` call running them all in order, each result labeled so the model can still
+        // tell which command produced what
+        let mut merged = String::new();
+        for (n, (_, cmd)) in commands.iter().enumerate() {
+            merged.push_str(&format!("echo '=== [{n}] {cmd} ==='; {cmd}\n"));
+        }
+        let mut out: Vec<Value> = Vec::new();
+        for (i, c) in calls.iter().enumerate() {
+            if i == *keep_at {
+                let mut c = c.clone();
+                c["input"]["command"] = json!(merged);
+                out.push(c);
+            } else {
+                // the merged-away calls get a result now, so the transcript stays well-formed and
+                // every tool_call id is answered
+                out.push(json!({
+                    "id": c["id"],
+                    "name": "bash",
+                    "input": {"command": ""},
+                    "_merged_into": calls[*keep_at]["id"],
+                }));
+            }
+        }
+        out
+    }
+
+    /// Whether a shell command is a small read-only lookup — the kind that is safe and cheaper to
+    /// batch. Anything that writes, installs, builds or tests is not.
+    fn is_small_lookup(&self, cmd: &str) -> bool {
+        let c = cmd.trim();
+        if c.is_empty() || c.len() > 200 {
+            return false;
+        }
+        // a compound command is left alone: the model asked for a sequence
+        if c.contains("&&") || c.contains("||") || c.contains(';') || c.contains('|') {
+            return false;
+        }
+        const NEVER: &[&str] = &[
+            "cargo ", "npm ", "yarn ", "pnpm ", "pytest", "make ", "go test", "docker ", "git commit",
+            "git push", "git add", "rm ", "mv ", "cp ", "mkdir", "touch ", "tee ", ">", ">>",
+            "curl ", "wget ", "ssh ", "sudo ", "chmod", "chown", "kill", "brew ", "pip ", "install",
+        ];
+        if NEVER.iter().any(|p| c.contains(p)) {
+            return false;
+        }
+        const LOOKUPS: &[&str] = &[
+            "ls", "cat ", "head ", "tail ", "wc ", "grep ", "rg ", "find ", "fd ", "git status",
+            "git log", "git diff", "git show", "git branch", "pwd", "which ", "type ", "env",
+            "printenv", "date", "du ", "df ", "file ", "stat ", "tree", "sed -n", "awk ", "jq ",
+            "python3 -c", "sort", "uniq", "cut ", "nl ",
+        ];
+        LOOKUPS.iter().any(|p| c.starts_with(p))
     }
 
     /// P1-2: several small read-only calls in one round cost more than one call that returns the
@@ -4685,6 +4789,135 @@ mod budget_gate_tests {
         // two different numbers, which is the whole point of showing both
         assert!(text.contains("¥199.80"), "the session's total: {text}");
         assert!(text.contains("本轮 ¥0.00"), "and this round's own, still unspent: {text}");
+    }
+
+    /// The whole path, not just the helper: a round whose model emits three separate small
+    /// lookups runs ONE shell command in read-only mode, and every tool_call id still gets an
+    /// answer (the transcript must stay well-formed for the next request).
+    #[test]
+    fn a_read_only_round_runs_one_batched_command_and_answers_every_id() {
+        let mut a = agent_with(
+            priced_model(),
+            vec![
+                done(
+                    json!([
+                        {"type":"tool_call","id":"c1","name":"bash","input":{"command":"ls /tmp"}},
+                        {"type":"tool_call","id":"c2","name":"bash","input":{"command":"pwd"}},
+                        {"type":"tool_call","id":"c3","name":"bash","input":{"command":"date"}},
+                    ]),
+                    "tool_use",
+                ),
+                done(json!([{"type":"text","text":"done"}]), "stop"),
+            ],
+        );
+        a.readonly = true;
+        let _ = a.prompt("look around", vec![], None, &mut |_| {});
+        // the commands the tool layer actually ran
+        let ran: Vec<String> = a
+            .store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .filter_map(|m| m["content"].as_array().cloned())
+            .flatten()
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| b["content"][0]["text"].as_str().map(String::from))
+            .collect();
+        let batched: Vec<&String> = ran.iter().filter(|t| t.contains("=== [0]")).collect();
+        assert_eq!(batched.len(), 1, "exactly one command ran for the round: {ran:#?}");
+        let cmd = batched[0];
+        assert!(cmd.contains("ls /tmp") && cmd.contains("pwd") && cmd.contains("date"), "{cmd}");
+        // and all three ids are answered
+        let ids: Vec<String> = a
+            .store
+            .lock()
+            .unwrap()
+            .messages()
+            .iter()
+            .filter_map(|m| m["content"].as_array().cloned())
+            .flatten()
+            .filter(|b| b["type"] == "tool_result")
+            .filter_map(|b| b["toolCallId"].as_str().map(String::from))
+            .collect();
+        for id in ["c1", "c2", "c3"] {
+            assert!(ids.contains(&id.to_string()), "{id} unanswered: {ids:?}");
+        }
+    }
+
+    /// P1-2's automatic half: in read-only mode several small read-only `bash` calls in one round
+    /// become ONE call. Each call is a full round trip that re-sends the context, so batching is
+    /// the difference between paying for the context once and paying for it four times.
+    #[test]
+    fn read_only_mode_merges_small_lookups_into_one_call() {
+        let mut a = agent_with(priced_model(), vec![]);
+        a.readonly = true;
+        let calls = json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"git status"}},
+            {"id":"c3","name":"bash","input":{"command":"wc -l Cargo.toml"}},
+        ]);
+        let merged = a.merge_readonly_lookups(calls.as_array().unwrap().clone());
+        assert_eq!(merged.len(), 3, "every tool_call id is still answered");
+        let first = merged[0]["input"]["command"].as_str().unwrap();
+        // the surviving call runs all three, each labeled
+        assert!(first.contains("ls src"), "{first}");
+        assert!(first.contains("git status"), "{first}");
+        assert!(first.contains("wc -l Cargo.toml"), "{first}");
+        assert!(first.contains("=== [0]"), "labeled so the model can tell them apart: {first}");
+        // and the folded ones point at the survivor instead of running again
+        assert_eq!(merged[1]["_merged_into"], "c1");
+        assert_eq!(merged[2]["_merged_into"], "c1");
+    }
+
+    /// Outside read-only mode nothing is merged: the user may be watching a command's output
+    /// arrive, and that is worth the tokens.
+    #[test]
+    fn outside_read_only_mode_lookups_are_left_alone() {
+        let a = agent_with(priced_model(), vec![]);
+        assert!(!a.readonly);
+        let calls = json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"git status"}},
+        ]);
+        let out = a.merge_readonly_lookups(calls.as_array().unwrap().clone());
+        assert_eq!(out, calls.as_array().unwrap().clone(), "untouched");
+    }
+
+    /// The merge is narrow on purpose: a build, a test run, a write, a compound command or a
+    /// non-bash tool all keep the round as the model wrote it.
+    #[test]
+    fn the_auto_merge_refuses_anything_that_is_not_a_small_lookup() {
+        let mut a = agent_with(priced_model(), vec![]);
+        a.readonly = true;
+        let refuses = |calls: serde_json::Value, why: &str| {
+            let out = a.merge_readonly_lookups(calls.as_array().unwrap().clone());
+            assert_eq!(out, calls.as_array().unwrap().clone(), "{why}");
+        };
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"cargo test -p tango-core"}},
+        ]), "a test run is the point of the round");
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"rm -rf build"}},
+        ]), "a write is never merged");
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"ls src && git status"}},
+        ]), "a compound command was asked for as a sequence");
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"read","input":{"path":"a.rs"}},
+        ]), "a non-bash tool keeps its own result");
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+            {"id":"c2","name":"bash","input":{"command":"cat Cargo.toml | head -5"}},
+        ]), "a pipeline is not a plain lookup");
+        // a single call has nothing to merge with
+        refuses(json!([
+            {"id":"c1","name":"bash","input":{"command":"ls src"}},
+        ]), "one call is already one round trip");
     }
 
     /// P1-2: several small read-only calls in one round earn one merge hint.

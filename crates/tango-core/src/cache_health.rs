@@ -189,6 +189,67 @@ pub fn advice(v: &Verdict, zh: bool) -> String {
     }
 }
 
+/// The hit-rate curve over the recent requests, oldest first, as a compact sparkline plus the
+/// numbers behind it. P0-5 asks for "最近若干次的命中率曲线": a single average hides the shape —
+/// whether the cache works and then degrades, or never worked at all, or works only after the
+/// first few requests (which is normal: the first request of a conversation has nothing to hit).
+///
+/// The sparkline uses eight levels so it reads in a terminal without a font that has blocks; each
+/// level is a share of the input served from cache.
+pub fn curve(samples: &[Sample], n: usize) -> String {
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let recent: Vec<&Sample> = samples.iter().rev().take(n).collect();
+    if recent.is_empty() {
+        return String::new();
+    }
+    // oldest first, so the curve reads left to right in time
+    let mut line = String::new();
+    let mut rates: Vec<f64> = Vec::new();
+    for s in recent.iter().rev() {
+        let r = s.hit_rate().unwrap_or(0.0);
+        rates.push(r);
+        let idx = ((r * 8.0).floor() as usize).min(7);
+        line.push(LEVELS[idx]);
+    }
+    let avg = if rates.is_empty() {
+        0.0
+    } else {
+        rates.iter().sum::<f64>() / rates.len() as f64
+    };
+    format!("{line}  {:.0}% avg over {} requests", avg * 100.0, rates.len())
+}
+
+/// The `/cache` report: the curve, the totals, the verdict and what to do about it. `zh` picks
+/// the wording.
+pub fn report(samples: &[Sample], zh: bool) -> String {
+    if samples.is_empty() {
+        return if zh {
+            "还没有可看的请求：这一节统计的是已记录的 usage。".into()
+        } else {
+            "no requests to look at yet: this reads the usage already recorded.".into()
+        };
+    }
+    let v = diagnose(samples);
+    let input: u64 = samples.iter().map(|s| s.input).sum();
+    let read: u64 = samples.iter().map(|s| s.cache_read).sum();
+    let write: u64 = samples.iter().map(|s| s.cache_write).sum();
+    let mut out = String::new();
+    out.push_str(&curve(samples, 40));
+    out.push('\n');
+    let pct = if input > 0 {
+        read as f64 / input as f64 * 100.0
+    } else {
+        0.0
+    };
+    out.push_str(&if zh {
+        format!("\n累计：输入 {input} · 缓存读 {read} · 缓存写 {write} · 总体命中 {pct:.1}%\n")
+    } else {
+        format!("\ntotals: input {input} · cache read {read} · cache write {write} · overall {pct:.1}%\n")
+    });
+    out.push_str(&advice(&v, zh));
+    out
+}
+
 /// Read the samples out of a session's messages: every assistant message that carried usage.
 /// The prefix digest is over the system prompt and the first two messages, which is what a prefix
 /// cache keys on.
@@ -396,6 +457,37 @@ mod tests {
         assert_eq!(diagnose(&[s(1000, 0, 0, 1)]), Verdict::Unknown);
         // a request with no input at all is not evidence either way
         assert_eq!(diagnose(&[s(0, 0, 0, 1), s(0, 0, 0, 1)]), Verdict::Unknown);
+    }
+
+    /// The curve reads left to right in time, its height is the hit rate, and the report carries
+    /// the totals and the verdict — a single average would hide whether the cache worked and then
+    /// degraded, or never worked at all.
+    #[test]
+    fn the_curve_shows_the_shape_and_the_report_explains_it() {
+        // a conversation that starts cold and warms up: 0%, then rising
+        let mut samples = vec![s(100_000, 0, 0, 1)];
+        for i in 1..7 {
+            samples.push(s(100_000, i * 15_000, 0, 1));
+        }
+        let c = curve(&samples, 40);
+        assert!(c.contains('▁'), "the cold first request: {c}");
+        assert!(c.contains('█') || c.contains('▇'), "and the warm ones: {c}");
+        assert!(c.contains("avg over 7 requests"), "{c}");
+        let chars: Vec<char> = c.chars().take_while(|ch| *ch != ' ').collect();
+        assert_eq!(chars.len(), 7, "one column per request: {c}");
+        assert_eq!(chars[0], '▁', "oldest first: {c}");
+        assert!(chars[6] > chars[0], "rising over time: {c}");
+
+        let r = report(&samples, false);
+        assert!(r.contains("totals: input"), "{r}");
+        assert!(r.contains("overall"), "{r}");
+        // the verdict rides along
+        assert!(r.contains("cache hit rate") || r.contains("unpriced"), "{r}");
+
+        // an empty history says so rather than printing an empty curve
+        let empty = report(&[], true);
+        assert!(empty.contains("还没有"), "{empty}");
+        assert_eq!(curve(&[], 40), "");
     }
 
     #[test]

@@ -509,6 +509,8 @@ enum Pending {
     Compact,
     /// /budget: the reply carries the lines and what the session has spent
     Budget,
+    /// /cache: the reply carries the hit-rate curve and the verdict
+    Cache,
     Status,
     Skill,
     History,
@@ -1221,9 +1223,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Show or set this session's cost gate (CNY; warn ¥50 / pause ¥100 by default, the argument is the pause line) · /budget 0 turns it off",
     ),
     (
-        "/budget [CNY|hard on|off]",
-        "查看/设置本会话的费用闸门（人民币）：提醒线/暂停线，默认 ¥50/¥100；/budget 30 把暂停线设为 ¥30，0 关闭闸门",
-        "Show or set this session's cost gate in CNY (warn/pause lines, default ¥50/¥100). /budget 30 sets the pause line to ¥30; 0 turns the gate off",
+        "/cache",
+        "提示词缓存健康度：最近请求的命中率曲线、累计用量，以及掉下来的原因是本地（前缀被改写）还是上游（渠道不缓存）",
+        "Prompt-cache health: the hit-rate curve over recent requests, the totals, and whether a collapse is local (the prefix was rewritten) or upstream (the channel serves no cache)",
     ),
     (
         "/density",
@@ -3187,6 +3189,10 @@ pub struct App {
     cost_cny: Option<f64>,
     cost_priced: bool,
     cny_rate: f64,
+    /// this round's own cost (P0-3 asks for the turn beside the session total), reset when a
+    /// prompt is sent
+    turn_cost_usd: f64,
+    turn_cost_cny: Option<f64>,
     context_tokens: u64,
     context_window: u64,
     pub quit: bool,
@@ -3399,6 +3405,8 @@ impl App {
             cost_cny: None,
             cost_priced: true,
             cny_rate: 6.66,
+            turn_cost_usd: 0.0,
+            turn_cost_cny: None,
             context_tokens: 0,
             context_window: 0,
             quit: false,
@@ -3537,6 +3545,8 @@ impl App {
         self.cost = 0.0;
         self.cost_cny = None;
         self.cost_priced = true;
+        self.turn_cost_usd = 0.0;
+        self.turn_cost_cny = None;
         self.context_tokens = 0;
         self.context_window = 0;
         self.scroll_back = 0;
@@ -7991,6 +8001,10 @@ impl App {
                 let id = serve.command("budget", vec![("value", Value::String(rest.trim().into()))]);
                 self.pending.push((id, Pending::Budget));
             }
+            "/cache" => {
+                let id = serve.command("cache", vec![]);
+                self.pending.push((id, Pending::Cache));
+            }
             "/diff" => {
                 let staged = rest.split_whitespace().any(|part| part == "--staged");
                 let mut paths: Vec<Value> = rest
@@ -9781,6 +9795,9 @@ impl App {
     }
 
     fn submit_text(&mut self, serve: &mut Serve, text: String, images: Vec<String>) {
+        // a new round: its own cost starts at zero (the session total stays)
+        self.turn_cost_usd = 0.0;
+        self.turn_cost_cny = None;
         self.submit_prompt_display(serve, text, None, images);
     }
 
@@ -11791,6 +11808,12 @@ impl App {
                 if let Some(r) = te.cny_rate {
                     self.cny_rate = r;
                 }
+                if let Some(v) = te.turn_cost_usd {
+                    self.turn_cost_usd = v;
+                }
+                if let Some(v) = te.turn_cost_cny {
+                    self.turn_cost_cny = Some(v);
+                }
                 self.context_tokens = te
                     .context_tokens
                     .or(te.usage_input)
@@ -12293,6 +12316,15 @@ impl App {
                             }
                         }
                         (Pending::Budget, false) => {}
+                        (Pending::Cache, true) => {
+                            // the curve and the verdict, each non-empty line its own chat line
+                            for line in d["report"].as_str().unwrap_or("").lines() {
+                                if !line.trim().is_empty() {
+                                    self.push(line.to_string(), Tone::Muted);
+                                }
+                            }
+                        }
+                        (Pending::Cache, false) => {}
                         (Pending::Compact, true) => self.push(
                             tr!(
                                 "压缩：{} · 上下文 {} 条消息" | "compact: {} · context {} messages",
@@ -16829,9 +16861,20 @@ impl App {
         if !self.cost_priced {
             return tr!("未定价" | "unpriced");
         }
-        let cny = self
-            .cost_cny
-            .unwrap_or(self.cost * if self.cny_rate > 0.0 { self.cny_rate } else { 6.66 });
+        let rate = if self.cny_rate > 0.0 { self.cny_rate } else { 6.66 };
+        let cny = self.cost_cny.unwrap_or(self.cost * rate);
+        // P0-3 asks for the turn's own cost beside the session total while a round runs. The
+        // turn figure only appears when it is meaningful: a running round that has spent
+        // something (a fresh round starts at zero, and "本轮 ¥0.00" next to the total would be
+        // noise). Idle keeps the session total alone.
+        let turn_cny = self.turn_cost_cny.unwrap_or(self.turn_cost_usd * rate);
+        if self.busy && turn_cny > 0.0 {
+            return tr!(
+                "本轮 ¥{turn:.2} / 共 ¥{total:.2}" | "turn ¥{turn:.2} / total ¥{total:.2}",
+                turn = turn_cny,
+                total = cny
+            );
+        }
         format!("¥{cny:.2} (${:.4})", self.cost)
     }
 
@@ -25489,6 +25532,40 @@ mod tests {
     /// P0-3's acceptance criterion: a model with no price table must read 未定价/unpriced, never a
     /// confident ¥0.00 — which is indistinguishable from a subscription plan whose marginal cost
     /// really is zero, and hides the fact that cost is simply invisible.
+    /// P0-3: the status bar carries the turn's own cost beside the session total while a round
+    /// runs. A fresh round (nothing spent yet) keeps the session figure alone — "本轮 ¥0.00"
+    /// next to the total would be noise — and an idle session shows only the total.
+    #[test]
+    fn a_running_round_shows_its_own_cost_beside_the_session_total() {
+        let mut app = App::new();
+        app.cost_priced = true;
+        app.cny_rate = 6.66;
+        app.cost = 3.0;
+        app.cost_cny = Some(19.98); // ¥3.00 at 6.66
+
+        // idle: the session total alone
+        app.busy = false;
+        app.turn_cost_cny = Some(1.5);
+        assert_eq!(app.cost_text(), "¥19.98 ($3.0000)");
+
+        // running with the round having spent something: both, turn first
+        app.busy = true;
+        app.turn_cost_cny = Some(1.5);
+        let both = app.cost_text();
+        assert!(both.contains("本轮 ¥1.50") && both.contains("¥19.98"), "{both}");
+
+        // running but the round has not spent yet: the total alone, not a noisy ¥0.00
+        app.turn_cost_cny = Some(0.0);
+        app.turn_cost_usd = 0.0;
+        assert_eq!(app.cost_text(), "¥19.98 ($3.0000)");
+
+        // a frame without the CNY figures falls back to the rate
+        app.turn_cost_cny = None;
+        app.turn_cost_usd = 0.5;
+        let fallback = app.cost_text();
+        assert!(fallback.contains("¥3.33"), "0.5 × 6.66 = 3.33: {fallback}");
+    }
+
     #[test]
     fn an_unpriced_model_shows_unpriced_rather_than_a_zero() {
         let mut app = App::new();

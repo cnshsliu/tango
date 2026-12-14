@@ -1682,6 +1682,8 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         // `--format json` is a script's interface: nobody is there to answer the budget pause,
         // so the gate warns and continues (unless budget.hard asked otherwise)
         agent.interactivity = crate::budget::Interactivity::Headless;
+        // P1-2: a read-only run is exploration, so its small lookups are batched automatically
+        agent.readonly = args.readonly;
         let code = run_json(&mut agent, &input, &sid, &run);
         agent.end("exit");
         return Ok(code);
@@ -1690,6 +1692,7 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     let mut agent = o.agent;
     // a one-shot `tango "…"` run is over when it answers: there is no one to ask about the budget
     agent.interactivity = crate::budget::Interactivity::Headless;
+    agent.readonly = args.readonly;
     let input = args.input.unwrap_or_default();
     return run_once(&mut agent, &input);
     Ok(0)
