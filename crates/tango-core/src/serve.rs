@@ -3117,6 +3117,25 @@ fn run_serve(
                 Job::Warm => svw.warm(&mut agent),
                 Job::Predict => svw.predict(&mut agent),
                 Job::End(reason, id) => {
+                    // P0-3: the session's bill, so a long session ends by saying what it cost
+                    // rather than leaving the number to the provider's statement. Only when
+                    // something was actually spent, and never for an unpriced model (a confident
+                    // ¥0.00 would be a lie).
+                    if crate::cost::priced(&agent.model()) {
+                        let bill = agent.bill();
+                        if bill.total_usd > 0.0 {
+                            let zh = crate::serve::interface_language(
+                                config["language"].as_str().unwrap_or("auto"),
+                            ) == "zh";
+                            svw.out.send(json!({"type": "notice", "text": crate::budget::summary(
+                                zh,
+                                bill.calls,
+                                bill.usage,
+                                crate::cost::usd_to_cny(bill.total_usd, crate::cost::cny_rate()),
+                                &bill.priciest,
+                            )}));
+                        }
+                    }
                     agent.end(&reason);
                     cleanup();
                     if let Some(id) = id {
