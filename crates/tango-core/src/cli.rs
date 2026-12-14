@@ -99,6 +99,8 @@ pub struct Args {
     pub all: bool,
     /// `--budget <CNY>`: this run's session cap, over `config.json`'s `budget`
     pub budget: Option<f64>,
+    /// `--budget-hard`: a headless run stops at the pause line instead of only warning
+    pub budget_hard: bool,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -186,6 +188,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                 a.language = value.map(String::from);
                 i += 1;
             }
+            "--budget-hard" => a.budget_hard = true,
             "--budget" => {
                 let n = js_number(next);
                 match n {
@@ -326,6 +329,7 @@ fn open_with_tasks(
         readonly: args.readonly,
         max_tool_rounds: args.max_tool_rounds,
         budget: args.budget,
+        budget_hard: args.budget_hard,
     })?;
     let Opened {
         store,
@@ -352,6 +356,7 @@ fn open_with_tasks(
         effort,
         args.max_tool_rounds,
         args.budget,
+        args.budget_hard,
         &perm,
         &abort,
         listeners,
@@ -383,6 +388,7 @@ fn make_agent(
     effort: Option<String>,
     max_tool_rounds: Option<u32>,
     cli_budget: Option<f64>,
+    cli_hard: bool,
     perm: &Shared<PermState>,
     abort: &Arc<AtomicBool>,
     listeners: Vec<Listener>,
@@ -425,7 +431,7 @@ fn make_agent(
         compact_at: 0.75,
         total_cost_usd: 0.0,
         turn_cost_usd: 0.0,
-        budget: crate::budget::resolve(&config, cli_budget),
+        budget: crate::budget::resolve_with(&config, cli_budget, cli_hard),
         budget_warned: false,
         budget_ignored: false,
         per_call_warned: false,
@@ -683,12 +689,38 @@ pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     if !streamed && stop != "aborted" {
         eprintln!("{}", dim("[model returned no text]"));
     }
+    // P0-3: the bill. A one-shot run is the case where the cost is easiest to miss — the process
+    // exits and the terminal scrolls — so it says what it spent, in CNY, on stderr (stdout stays
+    // the answer alone, for a pipe). Silent when nothing was spent or the price is unknown.
+    if let Some(bill) = session_bill(agent) {
+        eprintln!("{}", dim(&bill));
+    }
     Ok(if stop == "aborted" {
         eprintln!("{}", dim("[interrupted]"));
         130
     } else {
         0
     })
+}
+
+/// The end-of-session bill for a headless run, in CNY: how many calls, the four token kinds, the
+/// total, and the priciest steps. `None` when the session spent nothing or the model has no price
+/// table — a confident `¥0.00` for an unpriced model would be a lie, and the caller stays silent.
+fn session_bill(agent: &A) -> Option<String> {
+    if !crate::cost::priced(&agent.model()) {
+        return None;
+    }
+    let bill = agent.bill();
+    if bill.usage.iter().all(|n| *n == 0) && bill.total_usd <= 0.0 {
+        return None;
+    }
+    Some(crate::budget::summary(
+        cli_lang_zh(),
+        bill.calls,
+        bill.usage,
+        crate::cost::usd_to_cny(bill.total_usd, crate::cost::cny_rate()),
+        &bill.priciest,
+    ))
 }
 
 /// `tango --format json "<prompt>"` (src/headless.ts): one JSON object per line on stdout.
@@ -1576,6 +1608,7 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
             readonly: args.readonly,
             max_tool_rounds: args.max_tool_rounds,
             budget: args.budget,
+            budget_hard: args.budget_hard,
         }));
     }
     if args.tui {
@@ -1635,12 +1668,17 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         }
         let sid = o.store.lock().unwrap().id.clone();
         let mut agent = o.agent;
+        // `--format json` is a script's interface: nobody is there to answer the budget pause,
+        // so the gate warns and continues (unless budget.hard asked otherwise)
+        agent.interactivity = crate::budget::Interactivity::Headless;
         let code = run_json(&mut agent, &input, &sid, &run);
         agent.end("exit");
         return Ok(code);
     }
     let o = open_cli_agent(&args, &perm, &abort)?;
     let mut agent = o.agent;
+    // a one-shot `tango "…"` run is over when it answers: there is no one to ask about the budget
+    agent.interactivity = crate::budget::Interactivity::Headless;
     let input = args.input.unwrap_or_default();
     return run_once(&mut agent, &input);
     Ok(0)
@@ -1742,6 +1780,22 @@ mod tests {
 
     /// `tango restart` and its arguments reach the CLI, not the TUI or a prompt.
     #[test]
+    /// `--budget-hard`: the explicit override that makes a headless run stop at the pause line.
+    #[test]
+    fn budget_hard_flag_parses() {
+        let a = parse_args(&["--budget-hard".into(), "hi".into()]).unwrap();
+        assert!(a.budget_hard);
+        assert_eq!(a.budget, None, "the hard flag is independent of the amount");
+        let both = parse_args(&["--budget".into(), "5".into(), "--budget-hard".into()]).unwrap();
+        assert_eq!(both.budget, Some(5.0));
+        assert!(both.budget_hard);
+        assert!(!parse_args(&["hi".into()]).unwrap().budget_hard, "off unless asked");
+        // and it reaches the resolved budget
+        let b = crate::budget::resolve_with(&serde_json::json!({}), Some(5.0), true);
+        assert!(b.hard);
+        assert_eq!(b.pause_cny, 5.0);
+    }
+
     #[test]
     fn budget_flag_parses_and_rejects_nonsense() {
         let a = parse_args(&["--budget".into(), "3".into(), "hi".into()]).unwrap();

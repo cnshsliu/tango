@@ -541,6 +541,8 @@ pub struct Args {
     pub max_tool_rounds: Option<u32>,
     /// `--budget <CNY>`: this run's session cap, over `config.json`'s `budget`
     pub budget: Option<f64>,
+    /// `--budget-hard`: a headless run stops at the pause line instead of only warning
+    pub budget_hard: bool,
 }
 
 pub(crate) struct Opened {
@@ -1838,7 +1840,7 @@ pub fn run(mut args: Args) -> i32 {
         _ => 0.75,
     };
     // the session budget: `config.json`'s `budget`, overridden by this run's `--budget`
-    let budget = crate::budget::resolve(&config, args.budget);
+    let budget = crate::budget::resolve_with(&config, args.budget, args.budget_hard);
     let live = Arc::new(Mutex::new(Live {
         model: model.clone(),
         cwd: cwd.clone(),

@@ -92,6 +92,7 @@ key, `--cwd <dir>` another directory.
 | `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
 | `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
 | `--budget <CNY>` | | this run's session cap in CNY: the pause line (warn line = half of it). Overrides `budget` in `config.json` |
+| `--budget-hard` | | a headless run (`--format json`, a pipe, `tango task`) stops at the pause line instead of only warning |
 | `--help` / `--version` | `-h` / `-V` | usage / version |
 
 ### Restarting every running session
@@ -930,6 +931,18 @@ and an unpriced session model all stay quiet.
 **Merge hint (P1-2).** Three or more read-only calls in one round, at least two of them `bash`,
 none of them a build or a test run: said once, because each call is a full round trip that re-sends
 the context, so combining lookups of the same kind saves a large share of the input.
+
+**The bill (P0-3).** A one-shot run prints what it spent to stderr when it finishes (stdout stays
+the answer alone, for a pipe): the number of model calls, the four token kinds, the total in CNY,
+and the three priciest steps. It is silent when nothing was spent or the model has no price table.
+`serve status` and the JSON `done` carry the same amounts, and the TUI's status bar shows the
+session total in CNY with USD in parentheses.
+
+**Headless runs warn, they do not block.** `tango task`, `--format json`, a piped run and a
+one-shot `tango "…"` have nobody to answer a question, so past the pause line they say what was
+spent and carry on. `budget.hard` (or `--budget-hard`) makes them stop instead. An unattended run
+that parks on an unanswerable dialog produces nothing at all, which is worse than one that
+overspends while nobody is watching.
 
 What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
 boundary, with the work so far intact, and hands the decision back.

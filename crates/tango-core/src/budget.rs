@@ -57,6 +57,11 @@ impl Default for Budget {
 ///
 /// A zero or negative line turns that line off, which is the documented way to say "never warn".
 pub fn resolve(config: &Value, cli_budget: Option<f64>) -> Budget {
+    resolve_with(config, cli_budget, false)
+}
+
+/// The same, with the CLI's `--budget-hard` folded in (it wins over the config, like `--budget`).
+pub fn resolve_with(config: &Value, cli_budget: Option<f64>, cli_hard: bool) -> Budget {
     let mut b = Budget::default();
     match config.get("budget") {
         Some(Value::Number(n)) => {
@@ -85,7 +90,29 @@ pub fn resolve(config: &Value, cli_budget: Option<f64>) -> Budget {
         b.pause_cny = v;
         b.warn_cny = v / 2.0;
     }
+    if cli_hard {
+        b.hard = true;
+    }
     b
+}
+
+/// Whether a run can ask a question at all. The pause is a question, so it only makes sense where
+/// someone can answer it: a TUI can, a one-shot run, a pipe and `tango task` cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Interactivity {
+    /// a person is there (the TUI, an interactive serve)
+    Interactive,
+    /// nobody can answer: warn and continue, unless `hard` asks for the stop anyway
+    Headless,
+}
+
+/// Whether the pause should stop the turn, given who is on the other end.
+///
+/// Headless runs warn and carry on by default — an unattended run that parks forever on an
+/// unanswerable dialog is worse than one that overspends, because it produces nothing at all and
+/// nobody is watching. `hard` is the explicit override for a run that must stop regardless.
+pub fn pause_stops(interactivity: Interactivity, b: &Budget) -> bool {
+    matches!(interactivity, Interactivity::Interactive) || b.hard
 }
 
 /// Where a session stands against its lines. Computed fresh at each decision point.
@@ -214,6 +241,23 @@ pub fn summary(zh: bool, calls: u64, usage: [u64; 4], total_cny: f64, turns: &[(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pause is a question. A TUI can ask it; a one-shot run, a pipe and `tango task` cannot,
+    /// and must not park forever on a dialog nobody will answer. `hard` is the override.
+    #[test]
+    fn headless_runs_warn_instead_of_stopping_unless_asked_to_be_hard() {
+        use Interactivity::{Headless, Interactive};
+        let soft = Budget::default();
+        assert!(pause_stops(Interactive, &soft));
+        assert!(!pause_stops(Headless, &soft), "an unattended run must not park on a question");
+        let hard = Budget { hard: true, ..Budget::default() };
+        assert!(pause_stops(Headless, &hard), "the explicit override");
+        assert!(pause_stops(Interactive, &hard));
+        // the pause line being off is a separate question from who is listening: the warn line
+        // still fires, and there is nothing to stop for
+        let off = Budget { pause_cny: 0.0, ..Budget::default() };
+        assert_eq!(verdict(1e9, &off), Verdict::Warn);
+    }
 
     #[test]
     fn defaults_are_the_documented_lines() {

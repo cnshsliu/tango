@@ -531,6 +531,19 @@ impl Inbox {
 
 pub type Shared<T> = Arc<Mutex<T>>;
 
+/// A session's cost summary: what the bill is made of. See `Agent::bill`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionBill {
+    /// model calls that reported usage
+    pub calls: u64,
+    /// input, output, cache read, cache write — summed over the session
+    pub usage: [u64; 4],
+    /// the session total in USD (the accounting unit)
+    pub total_usd: f64,
+    /// the priciest calls, `(call number, USD, model id)`, at most three
+    pub priciest: Vec<(u32, f64, String)>,
+}
+
 pub struct Live {
     pub model: Value,
     pub cwd: String,
@@ -589,6 +602,10 @@ pub struct Agent<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> {
     pub live: Shared<Live>,
     pub max_turns: u32,
     pub retries: Option<f64>,
+    /// Who is on the other end, for the budget pause: a question only makes sense where someone
+    /// can answer it. The TUI and an interactive serve are `Interactive`; the one-shot, piped and
+    /// `tango task` paths set `Headless`.
+    pub interactivity: crate::budget::Interactivity,
     /// The wait guard: notes a turn that is waiting, stops one that has run too long
     /// (`crate::waitguard`). `None` turns it off.
     pub wait_guard: Option<crate::waitguard::WaitGuard>,
@@ -639,6 +656,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             tools,
             events,
             ctx,
+            // the interactive case is the default; the headless entry points set this explicitly
+            interactivity: crate::budget::Interactivity::Interactive,
             live: Arc::new(Mutex::new(Live {
                 chain: vec![model.clone()],
                 model,
@@ -713,6 +732,58 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     pub fn total_cost_usd(&self) -> f64 {
         self.lv().total_cost_usd
     }
+    /// What the session cost, for the end-of-session bill (P0-3) and anything else that reports
+    /// a total: the four token kinds summed, the number of model calls, the total in USD, and the
+    /// three priciest turns as `(turn index, USD, model id)`.
+    ///
+    /// The totals come from the recorded per-request usage, which is the same data the invoice is
+    /// made of — so a bill from here can be checked against the provider's statement.
+    pub fn bill(&self) -> SessionBill {
+        let entries = self.st().visible_entries();
+        let mut usage = [0u64; 4];
+        let mut calls = 0u64;
+        let mut total_usd = 0.0f64;
+        let mut turns: Vec<(u32, f64, String)> = Vec::new();
+        for e in &entries {
+            let Some(m) = e["message"].as_object() else {
+                continue;
+            };
+            let Some(u) = m.get("usage").filter(|u| u.is_object()) else {
+                continue;
+            };
+            calls += 1;
+            for (i, key) in ["input", "output", "cacheRead", "cacheWrite"].iter().enumerate() {
+                usage[i] += u[*key].as_u64().unwrap_or(0);
+            }
+            // the price of that request, as it was charged
+            let spec = m
+                .get("model")
+                .and_then(|v| v.as_str())
+                .and_then(|id| {
+                    self.model_chain_for_bill()
+                        .into_iter()
+                        .find(|s| s["id"].as_str() == Some(id))
+                })
+                .unwrap_or_else(|| self.model());
+            let c = crate::cost::cost_usd(&spec, u);
+            total_usd += c;
+            if c > 0.0 {
+                turns.push((calls as u32, c, spec["id"].as_str().unwrap_or("?").to_string()));
+            }
+        }
+        turns.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        turns.truncate(3);
+        SessionBill { calls, usage, total_usd, priciest: turns }
+    }
+
+    /// The chain to look a recorded request's model up in (a session can switch models mid-way).
+    fn model_chain_for_bill(&self) -> Vec<Value> {
+        let lv = self.lv();
+        let mut v = vec![lv.model.clone()];
+        v.extend(lv.chain.iter().cloned());
+        v
+    }
+
     fn add_cost(&self, c: f64) {
         let mut lv = self.lv();
         lv.total_cost_usd += c;
@@ -1466,6 +1537,35 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 None
             }
             crate::budget::Verdict::Pause => {
+                // The pause is a question. Where nobody can answer it (a one-shot run, a pipe,
+                // `tango task`) it warns and carries on unless `hard` says to stop anyway — an
+                // unattended run that parks on an unanswerable dialog produces nothing at all.
+                if !crate::budget::pause_stops(self.interactivity, &budget) {
+                    let first = {
+                        let mut lv = self.lv();
+                        let first = !lv.budget_warned;
+                        lv.budget_warned = true;
+                        first
+                    };
+                    if first {
+                        let zh = self.ui_language_zh();
+                        let text = if zh {
+                            format!(
+                                "💰 本会话已花 {}，超过暂停线 {}；无人值守的运行只提醒不暂停（`budget.hard` 可改为暂停）。",
+                                crate::cost::cny(spent),
+                                crate::cost::cny(budget.pause_cny)
+                            )
+                        } else {
+                            format!(
+                                "💰 this session has spent {}, past the pause line {}; an unattended run warns instead of stopping (`budget.hard` makes it stop).",
+                                crate::cost::cny(spent),
+                                crate::cost::cny(budget.pause_cny)
+                            )
+                        };
+                        self.append_wait_note(&text);
+                    }
+                    return None;
+                }
                 let zh = self.ui_language_zh();
                 let turn = self.turn_cost_usd();
                 let context = self.context_fill();
@@ -4661,6 +4761,47 @@ mod budget_gate_tests {
         d.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}));
         d.maybe_cheap_model_hint(true);
         assert!(!d.lv().cheap_hint_said, "no price table, no claim");
+    }
+
+    /// The bill sums what the session actually recorded: four token kinds, one count per
+    /// priced request, and the priciest calls first. It reads the same usage the invoice is
+    /// made of, so the numbers can be checked against a provider statement.
+    #[test]
+    fn the_bill_sums_the_recorded_usage_and_names_the_priciest_calls() {
+        let mut a = agent_with(
+            json!({"id":"m/pricey","cost":{"input":10.0,"output":50.0}}),
+            vec![],
+        );
+        let mut msg = |usage: Value| {
+            json!({"role":"assistant","content":[{"type":"text","text":"x"}],
+                   "model":"m/pricey","usage":usage})
+        };
+        // a cheap call, then an expensive one
+        let _ = a.store.lock().unwrap().append_message(
+            msg(json!({"input":10_000,"output":100,"cacheRead":0,"cacheWrite":0})), None);
+        let _ = a.store.lock().unwrap().append_message(
+            msg(json!({"input":1_000_000,"output":10_000,"cacheRead":0,"cacheWrite":0})), None);
+        let bill = a.bill();
+        assert_eq!(bill.calls, 2);
+        assert_eq!(bill.usage, [1_010_000, 10_100, 0, 0]);
+        // $10/M input + $50/M output: (10k + 1M)/1e6*10 + (100+10k)/1e6*50
+        let want = 10.0 * 1.01 + 50.0 * 0.0101;
+        assert!((bill.total_usd - want).abs() < 1e-9, "{} vs {want}", bill.total_usd);
+        assert_eq!(bill.priciest.len(), 2);
+        assert_eq!(bill.priciest[0].0, 2, "the second call was the expensive one");
+        assert!(bill.priciest[0].1 > bill.priciest[1].1, "priciest first");
+        assert_eq!(bill.priciest[0].2, "m/pricey");
+    }
+
+    /// A session with nothing recorded bills nothing — and a message without usage is not a call.
+    #[test]
+    fn an_empty_session_bills_nothing() {
+        let a = agent_with(priced_model(), vec![]);
+        let bill = a.bill();
+        assert_eq!(bill.calls, 0);
+        assert_eq!(bill.usage, [0, 0, 0, 0]);
+        assert_eq!(bill.total_usd, 0.0);
+        assert!(bill.priciest.is_empty());
     }
 
     /// P1-1: a huge tool result is trimmed at the door, keeping the head (the command and its

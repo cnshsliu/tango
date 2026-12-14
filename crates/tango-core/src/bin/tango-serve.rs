@@ -8,6 +8,7 @@ fn main() {
         readonly: false,
         max_tool_rounds: None,
         budget: None,
+        budget_hard: false,
     };
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
