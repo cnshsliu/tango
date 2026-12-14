@@ -99,6 +99,35 @@ pub struct ChoiceOption {
     pub note: Option<String>,
 }
 
+/// Build the `?choice` block for a question the *harness* asks (the budget gate), from the same
+/// pieces a model writes by hand: a question line, then `?choice`, then `| preview` lines, then
+/// the numbered options.
+///
+/// `options` is an array of `{"label": …, "note": …}`; a missing or empty `note` is left out. The
+/// block is built here, next to the grammar that reads it, so the two cannot drift: a harness
+/// question is rendered by the TUI through exactly the same parser as the model's.
+///
+/// The preview lines carry the numbers the decision needs (what was spent, on what) — the caller
+/// passes them already formatted.
+pub fn choice_block(question: &str, options: &serde_json::Value) -> String {
+    let mut out = String::new();
+    out.push_str(question.trim_end());
+    out.push_str("\n\n?choice\n");
+    let mut n = 0usize;
+    for o in options.as_array().map(|a| a.as_slice()).unwrap_or(&[]).iter() {
+        let label = o["label"].as_str().unwrap_or("").trim();
+        if label.is_empty() {
+            continue;
+        }
+        n += 1;
+        out.push_str(&format!("{n}. {label}\n"));
+        if let Some(note) = o["note"].as_str().filter(|n| !n.trim().is_empty()) {
+            out.push_str(&format!("   {}\n", note.trim()));
+        }
+    }
+    out
+}
+
 /// What one line inside an open `?choice` block is.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step<'a> {
@@ -293,5 +322,75 @@ mod tests {
         let (items, next) = todos_items(&["?todos"], 0);
         assert!(items.is_empty(), "no items, nothing to add");
         assert_eq!(next, 1);
+    }
+}
+
+#[cfg(test)]
+mod choice_block_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The whole point of building the block here: what the harness writes is what the chat's
+    /// own grammar reads back — options, labels and notes included.
+    #[test]
+    fn a_built_block_parses_back_as_the_same_options() {
+        let options = json!([
+            {"label": "压缩上下文后继续", "note": "保留最近 20K 原文，其余摘要"},
+            {"label": "换个便宜模型继续"},
+            {"label": "就这样继续（本次不再提醒）"},
+            {"label": "停下，结束这一轮"},
+        ]);
+        let block = choice_block("会话已花 ¥123.45，继续吗？", &options);
+        let lines: Vec<&str> = block.lines().collect();
+        // the question comes first, then the marker alone on its line
+        assert_eq!(lines[0], "会话已花 ¥123.45，继续吗？");
+        let at = lines.iter().position(|l| *l == "?choice").expect("the marker line");
+        assert_eq!(at, 2, "question, blank, marker: {lines:?}");
+        // walk the block with the real reader
+        let mut labels: Vec<String> = Vec::new();
+        let mut notes: Vec<String> = Vec::new();
+        let mut skipped = false;
+        let mut i = at + 1;
+        while i < lines.len() {
+            let known: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            match choice_step(lines[i], skipped, &known) {
+                Step::Option(l) => {
+                    labels.push(l.to_string());
+                    skipped = false;
+                }
+                Step::Note(n) => {
+                    notes.push(n.to_string());
+                    skipped = false;
+                }
+                Step::Close => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        assert_eq!(
+            labels,
+            ["压缩上下文后继续", "换个便宜模型继续", "就这样继续（本次不再提醒）", "停下，结束这一轮"]
+        );
+        assert_eq!(notes, ["保留最近 20K 原文，其余摘要"], "only the option with a note has one");
+    }
+
+    #[test]
+    fn an_option_without_a_note_writes_no_indented_line() {
+        let block = choice_block("q", &json!([{"label": "a"}, {"label": "b", "note": ""}]));
+        assert_eq!(block, "q\n\n?choice\n1. a\n2. b\n");
+    }
+
+    #[test]
+    fn empty_labels_are_dropped_rather_than_numbered() {
+        // a blank label would read as a stray numbered line in the panel
+        let block = choice_block("q", &json!([{"label": "a"}, {"label": "  "}, {"label": "b"}]));
+        assert_eq!(block, "q\n\n?choice\n1. a\n2. b\n");
+    }
+
+    #[test]
+    fn a_non_array_of_options_still_writes_a_valid_empty_block() {
+        // never panic on a shape the caller did not mean
+        let block = choice_block("q", &json!(null));
+        assert_eq!(block, "q\n\n?choice\n");
     }
 }

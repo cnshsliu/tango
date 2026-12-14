@@ -1,5 +1,71 @@
 //! Cost in USD from a model's price table (long-input tiers, cache read/write). Mirrors registry.costUsd.
+//!
+//! Two things live here besides the arithmetic, both about *not lying to the user*:
+//!
+//! - [`priced`] tells "this model has no price table" (unknown cost) from "this model is priced at
+//!   zero" (a subscription plan, whose marginal cost really is 0). The old code returned `0.0` for
+//!   both, so an unpriced model showed `$0.00` — indistinguishable from a free one, and the user
+//!   could not tell that cost was simply invisible.
+//! - [`cny`] / [`usd_to_cny`] render the same number in CNY, the unit the bills are actually paid
+//!   in. The rate is `cnyRate` from `config.json` (default [`DEFAULT_CNY_RATE`]).
+//!
+//! The accounting unit and formula stay exactly as they were (`cost_usd`, f64 USD per the table):
+//! CNY is a *display* conversion, so `costUsd` in the frames and the session log keeps its meaning.
 use serde_json::Value;
+
+/// USD→CNY when `config.json` says nothing. The user's own reference rate (2026-11: 6.66).
+pub const DEFAULT_CNY_RATE: f64 = 6.66;
+
+/// Whether a model's price is *known*. `Some` rates means known — including all-zero, which is a
+/// priced-at-zero plan. A missing or null `cost` means the cost is unknown, and the UI must say
+/// 「未定价」/ "unpriced" rather than show a confident `0.00`.
+pub fn priced(spec: &Value) -> bool {
+    spec.get("cost").is_some_and(|c| !c.is_null())
+}
+
+/// The exchange rate to display CNY with: `cnyRate` from `config.json` when it is a positive
+/// number, else [`DEFAULT_CNY_RATE`]. A rate of 0 (or a non-number) would divide by zero or
+/// silently zero every amount, so both fall back.
+pub fn cny_rate() -> f64 {
+    let cfg = crate::config::load_config();
+    match cfg.get("cnyRate").and_then(|v| v.as_f64()) {
+        Some(r) if r > 0.0 => r,
+        _ => DEFAULT_CNY_RATE,
+    }
+}
+
+/// The same rate, from a config value already in hand (the serve reads config once per frame).
+pub fn cny_rate_from(cfg: &Value) -> f64 {
+    match cfg.get("cnyRate").and_then(|v| v.as_f64()) {
+        Some(r) if r > 0.0 => r,
+        _ => DEFAULT_CNY_RATE,
+    }
+}
+
+pub fn usd_to_cny(usd: f64, rate: f64) -> f64 {
+    usd * rate
+}
+
+/// `¥12.34` — the shape every CNY amount in the UI uses (two decimals, `¥` prefix, no thousands
+/// separator so it stays narrow in a status bar).
+pub fn cny(amount: f64) -> String {
+    format!("¥{amount:.2}")
+}
+
+/// `$0.0123` — USD keeps more precision because it is the accounting unit: a single small call is
+/// fractions of a cent, and rounding it to 2 decimals would read as `$0.00`.
+pub fn usd(amount: f64) -> String {
+    format!("${amount:.4}")
+}
+
+/// The full money label for a cost that may be unknown: `¥8.22 ($1.23)` for a priced model,
+/// 「未定价」/ "unpriced" when there is no table. `zh` picks the wording.
+pub fn label(usd_amount: f64, rate: f64, known: bool, zh: bool) -> String {
+    if !known {
+        return if zh { "未定价".into() } else { "unpriced".into() };
+    }
+    format!("{} ({})", cny(usd_to_cny(usd_amount, rate)), usd(usd_amount))
+}
 
 pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
     let Some(cost) = spec.get("cost") else {
@@ -31,6 +97,21 @@ pub fn cost_usd(spec: &Value, u: &Value) -> f64 {
         / 1_000_000.0
 }
 
+/// What one request would cost, before sending it: the session's current context as the input,
+/// an estimated output. Used by the pre-send warning (P0-2) and the budget gate (P0-1) — it reads
+/// only information already in hand, so it costs nothing.
+pub fn estimate(spec: &Value, context_tokens: u64, expected_output: u64) -> f64 {
+    cost_usd(
+        spec,
+        &serde_json::json!({
+            "input": context_tokens,
+            "output": expected_output,
+            "cacheRead": 0,
+            "cacheWrite": 0,
+        }),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,5 +124,50 @@ mod tests {
         let u2 = json!({"input":2000,"output":100,"cacheRead":500});
         assert!((cost_usd(&spec, &u2) - (1500.0 * 3.0 + 500.0 * 3.0 + 600.0) / 1e6).abs() < 1e-12);
         assert_eq!(cost_usd(&json!({}), &u), 0.0);
+    }
+
+    #[test]
+    fn unpriced_is_not_the_same_as_free() {
+        // no table at all: cost is unknown, and the UI must say so
+        assert!(!priced(&json!({"id": "m/a"})));
+        assert!(!priced(&json!({"id": "m/a", "cost": null})));
+        // a plan priced at zero: known to be free
+        assert!(priced(&json!({"id": "m/b", "cost": {"input": 0, "output": 0}})));
+        assert_eq!(
+            cost_usd(&json!({"cost": {"input": 0, "output": 0}}), &json!({"input": 9_000_000})),
+            0.0
+        );
+        // and a normal table is priced
+        assert!(priced(&json!({"cost": {"input": 1.0}})));
+    }
+
+    #[test]
+    fn money_labels() {
+        assert_eq!(cny(12.3456), "¥12.35");
+        assert_eq!(usd(0.0012345), "$0.0012");
+        // the default rate turns $1.00 into ¥6.66
+        assert_eq!(label(1.0, DEFAULT_CNY_RATE, true, true), "¥6.66 ($1.0000)");
+        assert_eq!(label(0.0, DEFAULT_CNY_RATE, false, true), "未定价");
+        assert_eq!(label(0.0, DEFAULT_CNY_RATE, false, false), "unpriced");
+    }
+
+    #[test]
+    fn a_bad_rate_falls_back() {
+        // a rate of 0 would zero every amount; a negative one would invert it
+        assert_eq!(cny_rate_from(&json!({"cnyRate": 0})), DEFAULT_CNY_RATE);
+        assert_eq!(cny_rate_from(&json!({"cnyRate": -1})), DEFAULT_CNY_RATE);
+        assert_eq!(cny_rate_from(&json!({"cnyRate": "6.66"})), DEFAULT_CNY_RATE);
+        assert_eq!(cny_rate_from(&json!({"cnyRate": 7.2})), 7.2);
+        assert_eq!(cny_rate_from(&json!({})), DEFAULT_CNY_RATE);
+    }
+
+    #[test]
+    fn the_estimate_prices_the_context_about_to_be_sent() {
+        let spec = json!({"cost": {"input": 10.0, "output": 50.0}});
+        // 600K of context at $10/M is $6, plus 8K of output at $50/M is $0.40
+        let e = estimate(&spec, 600_000, 8_192);
+        assert!((e - (6.0 + 0.4096)).abs() < 1e-9, "{e}");
+        // an unpriced model estimates 0 — callers must consult `priced` before trusting it
+        assert_eq!(estimate(&json!({"id": "x"}), 600_000, 8_192), 0.0);
     }
 }

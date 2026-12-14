@@ -91,6 +91,7 @@ key, `--cwd <dir>` another directory.
 | `--models` / `--sessions` | | list models with key status / list sessions |
 | `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
 | `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
+| `--budget <CNY>` | | this run's session cap in CNY: the pause line (warn line = half of it). Overrides `budget` in `config.json` |
 | `--help` / `--version` | `-h` / `-V` | usage / version |
 
 ### Restarting every running session
@@ -661,6 +662,8 @@ Every key the core reads, what it does and what sets it:
 | `permissions` | `{ "allow": [rules] }` (trust-gated in project files) | `/permissions add global` |
 | `extraDirs` | extra writable directories (trust-gated in project files) | `/add_dir` |
 | `gatewayHidden`, `gatewayShown` | force gateway model ids out of / back into the picker | edit |
+| `budget` | the session's cost gate, in CNY (the currency the bill is paid in). A number is the **pause line** and the warn line becomes half of it; an object sets them individually: `{"warnCny": 50, "pauseCny": 100, "perCallCny": 2, "hard": false}`. A line of 0 turns that line off. Past the warn line the session says what it spent, once; past the pause line the turn stops and asks — compact, switch model, continue anyway, or stop. Headless runs (`tango task`, `--format json`, a pipe) warn and continue unless `hard` is true. `--budget <CNY>` overrides it for one run | `/budget`, edit |
+| `cnyRate` | USD→CNY for every amount shown. Default 6.66; a value that is not a positive number falls back to it | edit |
 
 `apiKey` is either an environment variable name or the key itself. A value made only of uppercase
 letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
@@ -845,6 +848,39 @@ output is capped, and compaction summarises instead of truncating when the windo
 context-length rejection compacts and retries the request. `/context`
 shows the current breakdown. The point: a token plan lasts, and a long session behaves like a fresh
 one.
+
+## Cost control (the budget gate)
+
+Tango can spend real money quickly: on a long session the *same context* goes out with every
+request, so the input line of the bill dwarfs everything the model actually "thinks". A real case
+on this machine: ¥2,198.47 across two sessions, of which ¥2,131.52 (96.95%) was plain input, and
+one request that answered a single `ok` cost ¥1.64 because the history had grown to 182K tokens.
+Nothing warned the user; the number showed up on the provider's statement.
+
+Cost control is therefore the harness's job, not the user's discipline:
+
+- **Two lines, in CNY** (the currency the bill is paid in). Past the **warn** line (`warnCny`,
+  default ¥50) the session says what it has spent, once, and carries on. Past the **pause** line
+  (`pauseCny`, default ¥100) the turn stops and asks, with the numbers in front of the person:
+  what the session spent, what this round spent, the model, and the context size and share of the
+  window. The four answers are compact-then-continue, switch to a cheaper model, continue anyway
+  (never asked again in this session), or stop. `/budget` shows and sets them.
+- **Per-call estimate** (`perCallCny`, default ¥2): before a request whose estimated cost is over
+  the line, the session says so — the only cheap moment to act is *before* the request goes out.
+  The estimate uses the context already in hand, so it costs nothing to make.
+- **Headless runs warn, they do not block.** `tango task`, `--format json` and piped runs have
+  nobody to answer a question, so the pause line only warns there; `"hard": true` (or
+  `--budget-hard`) makes it stop instead. An unattended run must not park forever on a dialog.
+- **Unpriced is not free.** A model with no `cost` table shows 「未定价」/ "unpriced" rather than a
+  confident `0.00`, which used to be indistinguishable from a subscription plan whose marginal
+  cost really is zero. The gate cannot judge an unpriced model's spend, and says so instead of
+  inventing a number.
+- **Every amount is shown twice**, CNY first: `¥8.22 ($1.23)`. The USD figure stays the accounting
+  unit (the `cost` tables are USD per million tokens), so `costUsd` in the frames, the session log
+  and the TUI's own numbers keep their meaning; CNY is the conversion at `cnyRate`.
+
+What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
+boundary, with the work so far intact, and hands the decision back.
 
 ## Permissions rules
 

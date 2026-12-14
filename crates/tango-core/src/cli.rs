@@ -97,6 +97,8 @@ pub struct Args {
     pub bg: bool,
     /// with bg: every directory, not only the current one
     pub all: bool,
+    /// `--budget <CNY>`: this run's session cap, over `config.json`'s `budget`
+    pub budget: Option<f64>,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -182,6 +184,19 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
                     ));
                 }
                 a.language = value.map(String::from);
+                i += 1;
+            }
+            "--budget" => {
+                let n = js_number(next);
+                match n {
+                    Some(v) if v > 0.0 => a.budget = Some(v),
+                    _ => {
+                        return Err(format!(
+                            "--budget: expected a positive CNY amount, got {}",
+                            next.unwrap_or("(nothing)")
+                        ))
+                    }
+                }
                 i += 1;
             }
             other => rest.push(other),
@@ -310,6 +325,7 @@ fn open_with_tasks(
         cont: args.cont,
         readonly: args.readonly,
         max_tool_rounds: args.max_tool_rounds,
+        budget: args.budget,
     })?;
     let Opened {
         store,
@@ -335,6 +351,7 @@ fn open_with_tasks(
         group,
         effort,
         args.max_tool_rounds,
+        args.budget,
         &perm,
         &abort,
         listeners,
@@ -365,6 +382,7 @@ fn make_agent(
     group: Option<String>,
     effort: Option<String>,
     max_tool_rounds: Option<u32>,
+    cli_budget: Option<f64>,
     perm: &Shared<PermState>,
     abort: &Arc<AtomicBool>,
     listeners: Vec<Listener>,
@@ -406,6 +424,11 @@ fn make_agent(
         system_suffix: None,
         compact_at: 0.75,
         total_cost_usd: 0.0,
+        turn_cost_usd: 0.0,
+        budget: crate::budget::resolve(&config, cli_budget),
+        budget_warned: false,
+        budget_ignored: false,
+        per_call_warned: false,
         flow: store.lock().unwrap().flow_level(),
         discuss: false,
         discuss_before: None,
@@ -1546,6 +1569,7 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
             cont: args.cont,
             readonly: args.readonly,
             max_tool_rounds: args.max_tool_rounds,
+            budget: args.budget,
         }));
     }
     if args.tui {
@@ -1712,6 +1736,27 @@ mod tests {
 
     /// `tango restart` and its arguments reach the CLI, not the TUI or a prompt.
     #[test]
+    #[test]
+    fn budget_flag_parses_and_rejects_nonsense() {
+        let a = parse_args(&["--budget".into(), "3".into(), "hi".into()]).unwrap();
+        assert_eq!(a.budget, Some(3.0));
+        // the flag is the most explicit setting, so it is carried into this run
+        let a2 = parse_args(&["--budget".into(), "0.5".into()]).unwrap();
+        assert_eq!(a2.budget, Some(0.5));
+        // a bare flag, a zero, a negative and a word are all refused with a message, not a panic
+        for bad in [
+            vec!["--budget".to_string()],
+            vec!["--budget".into(), "0".into()],
+            vec!["--budget".into(), "-5".into()],
+            vec!["--budget".into(), "cheap".into()],
+        ] {
+            let e = parse_args(&bad).unwrap_err();
+            assert!(e.contains("--budget"), "{bad:?} -> {e}");
+        }
+        // and with no flag there is no override
+        assert_eq!(parse_args(&["hi".into()]).unwrap().budget, None);
+    }
+
     fn restart_args_parse_for_the_cli() {
         let a = parse_args(&["restart".into()]).unwrap();
         assert_eq!(a.restart, Some(vec![]), "none named: every running session");

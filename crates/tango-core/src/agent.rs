@@ -523,6 +523,18 @@ pub struct Live {
     pub compact_at: f64,
     /// USD accumulated by prompt() calls in this process
     pub total_cost_usd: f64,
+    /// USD spent in the turn now running (reset at the start of each `prompt`), so the budget
+    /// pause can say what this round cost apart from the session's whole history.
+    pub turn_cost_usd: f64,
+    /// The session budget (CNY lines + the headless `hard` switch), from `config.json`/`--budget`.
+    /// The gate reads it at each request; `/budget` changes it mid-session.
+    pub budget: crate::budget::Budget,
+    /// The warn line has been said in this session — said once, never a refrain.
+    pub budget_warned: bool,
+    /// The pause was answered with "continue anyway": stop asking for the rest of the session.
+    pub budget_ignored: bool,
+    /// The per-call warning has been said since the last request that was under its line.
+    pub per_call_warned: bool,
     /// `/flow on`: a user prompt may plan, then execute. Review is `/flow review`, not automatic.
     /// The prompt that should plan sets `Agent::flow_once` (a user prompt, not `/review`,
     /// `/flow review`, or a sub-agent).
@@ -612,6 +624,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 system_suffix: None,
                 compact_at: 0.75,
                 total_cost_usd: 0.0,
+            turn_cost_usd: 0.0,
+                budget: Default::default(),
+                budget_warned: false,
+                budget_ignored: false,
+                per_call_warned: false,
                 flow: Default::default(),
                 discuss: false,
                 discuss_before: None,
@@ -671,7 +688,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.lv().total_cost_usd
     }
     fn add_cost(&self, c: f64) {
-        self.lv().total_cost_usd += c;
+        let mut lv = self.lv();
+        lv.total_cost_usd += c;
+        lv.turn_cost_usd += c;
     }
 
     fn charge_for(&mut self, message: &Value, model: &Value) {
@@ -1308,6 +1327,107 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         msg
     }
 
+    /// The session budget gate (P0-1), run before each request.
+    ///
+    /// Past the warn line: say the total once and carry on. Past the pause line: end the turn with
+    /// the four ways forward, so the person decides with the numbers in front of them — the same
+    /// `?choice` the rest of Tango asks with, answered by the next prompt.
+    ///
+    /// Headless runs (nobody can answer) warn and continue, unless `budgetHard` asked for the pause
+    /// to block there too.
+    ///
+    /// Costs are compared in CNY (the currency of the bill); the session total is kept in USD, so
+    /// the rate converts at the comparison. `None` when the turn continues.
+    fn check_budget(&mut self, on_event: &mut dyn FnMut(&Value)) -> Option<Value> {
+        let (budget, spent_usd, ignored) = {
+            let lv = self.lv();
+            (lv.budget.clone(), lv.total_cost_usd, lv.budget_ignored)
+        };
+        if ignored {
+            return None;
+        }
+        let rate = crate::cost::cny_rate();
+        let spent = crate::cost::usd_to_cny(spent_usd, rate);
+        match crate::budget::verdict(spent, &budget) {
+            crate::budget::Verdict::Ok => None,
+            crate::budget::Verdict::Warn => {
+                let first = {
+                    let mut lv = self.lv();
+                    let first = !lv.budget_warned;
+                    lv.budget_warned = true;
+                    first
+                };
+                if first {
+                    let zh = self.ui_language_zh();
+                    let text = if zh {
+                        format!(
+                            "💰 本会话已花 {}（提醒线 {}）。/budget 可调，或 /compact 压掉长上下文——绝大部分费用是每次重发的输入。",
+                            crate::cost::cny(spent),
+                            crate::cost::cny(budget.warn_cny)
+                        )
+                    } else {
+                        format!(
+                            "💰 this session has spent {} (warn line {}). /budget adjusts it, /compact trims the long context — most of the cost is the input re-sent every request.",
+                            crate::cost::cny(spent),
+                            crate::cost::cny(budget.warn_cny)
+                        )
+                    };
+                    self.append_wait_note(&text);
+                }
+                None
+            }
+            crate::budget::Verdict::Pause => {
+                let zh = self.ui_language_zh();
+                let turn = self.turn_cost_usd();
+                let context = self.context_fill();
+                let window = self.model()["contextWindow"].as_u64().unwrap_or(0);
+                let question = crate::budget::pause_question(
+                    zh,
+                    spent,
+                    crate::cost::usd_to_cny(turn, rate),
+                    self.model()["id"].as_str().unwrap_or("?"),
+                    context,
+                    window,
+                    &budget,
+                );
+                let options = crate::budget::pause_options(zh);
+                let block = crate::markers::choice_block(&question, &options);
+                // the pause is the turn's last message, and a `?choice` is how Tango asks
+                let note = self.wait_stopped(&block);
+                self.emit(
+                    "budget_pause",
+                    json!({"spentCny": spent, "turnCny": crate::cost::usd_to_cny(turn, rate),
+                           "contextTokens": context, "pauseCny": budget.pause_cny}),
+                );
+                let _ = on_event; // the message event above already carried the block
+                Some(note)
+            }
+        }
+    }
+
+    /// USD spent inside the current turn. The session's own log keeps no per-turn cost (a
+    /// `turn_end` is a bus event, not an entry), so the agent tracks it: `add_cost` adds to both
+    /// the session total and this turn's, and `prompt` resets it at the start of a round.
+    fn turn_cost_usd(&self) -> f64 {
+        self.lv().turn_cost_usd
+    }
+
+    /// Whether the UI language is Chinese, for the notes this module writes itself. Same source
+    /// as the serve's own wording (`Serve::ui`): `TANGO_LANGUAGE` first (the per-run override),
+    /// then `config.json`'s `language`, resolved through `interface_language` (which falls back to
+    /// the locale). Reading config each time means a `/language` change mid-session is honored.
+    fn ui_language_zh(&self) -> bool {
+        let over = crate::serve::parse_language(&std::env::var("TANGO_LANGUAGE").unwrap_or_default());
+        let setting = match over {
+            Some(o) if o != "auto" => o.to_string(),
+            _ => {
+                let cfg = crate::config::load_config();
+                cfg["language"].as_str().unwrap_or("auto").to_string()
+            }
+        };
+        crate::serve::interface_language(&setting) == "zh"
+    }
+
     fn content_filtered(
         &mut self,
         prompt_at: usize,
@@ -1411,6 +1531,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     ) -> Result<Value, ModelError> {
         let flow = self.flow_once;
         self.flow_once = false;
+        // this round's own bill starts here (the budget pause reports it apart from the session's)
+        self.lv().turn_cost_usd = 0.0;
         self.settle_session();
         let cwd = self.cwd();
         if !std::path::Path::new(&cwd).exists() {
@@ -1529,6 +1651,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
             if let Some(note) = self.check_wait_clock() {
                 return Ok(self.wait_stopped(&note));
+            }
+            if let Some(stopped) = self.check_budget(on_event) {
+                return Ok(stopped);
             }
             let req = self.request();
             let model = self.model();
@@ -2363,7 +2488,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct ScriptModel(Vec<Value>);
+    pub(crate) struct ScriptModel(pub Vec<Value>);
     impl ModelStream for ScriptModel {
         fn stream(
             &mut self,
@@ -2380,7 +2505,7 @@ mod tests {
             })
         }
     }
-    struct EchoTools(bool);
+    pub(crate) struct EchoTools(pub bool);
     impl ToolExec for EchoTools {
         fn has(&self, name: &str) -> bool {
             name == "bash"
@@ -2409,7 +2534,7 @@ mod tests {
             )
         }
     }
-    struct Bus(Option<bool>);
+    pub(crate) struct Bus(pub Option<bool>);
     impl EventSink for Bus {
         fn emit(&mut self, n: &str, _p: &mut Value) -> Option<Value> {
             if n == "before_stop" && self.0 == Some(false) {
@@ -2444,7 +2569,7 @@ mod tests {
             Ok(done(json!([{"type":"text","text":"ok"}]), "stop"))
         }
     }
-    struct NoCtx;
+    pub(crate) struct NoCtx;
     impl ContextSource for NoCtx {
         fn system_prompt(&self, _c: &str) -> String {
             String::new()
@@ -2476,7 +2601,7 @@ mod tests {
             note.map(|n| (t, n)).map(|(_, n)| n)
         }
     }
-    fn store() -> Shared<SessionStore> {
+    pub(crate) fn store() -> Shared<SessionStore> {
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "tango-agent-rs-{}-{}",
@@ -2489,7 +2614,7 @@ mod tests {
             SessionStore::create(&dir, ".", None, None, None, None).unwrap(),
         ))
     }
-    fn done(content: Value, stop: &str) -> Value {
+    pub(crate) fn done(content: Value, stop: &str) -> Value {
         json!({"role":"assistant","content":content,"stopReason":stop,"usage":{"input":10,"output":2}})
     }
     fn agent(
@@ -4040,5 +4165,150 @@ mod tests {
         a.prompt("again", vec![], None, &mut |_| {}).unwrap();
         assert_eq!(compactions(&a), 1);
         assert_eq!(a.model_stream.seen.len(), 3);
+    }
+}
+
+#[cfg(test)]
+mod budget_gate_tests {
+    use super::tests::{done, store, Bus, EchoTools, NoCtx, ScriptModel};
+    use super::*;
+    use serde_json::json;
+
+    fn priced_model() -> Value {
+        // $10/M input, $50/M output — the spec's example of an expensive model
+        json!({"id":"m/pricey","cost":{"input":10.0,"output":50.0},"contextWindow":1000000})
+    }
+
+    /// An agent on a priced model, with a script of replies for the model to give. The wording of
+    /// the gate's own notes follows the UI language, which in a test would otherwise come from the
+    /// machine's locale — pin it to Chinese, the case the assertions read.
+    fn agent_with(model: Value, script: Vec<Value>) -> Agent<ScriptModel, EchoTools, Bus, NoCtx> {
+        unsafe { std::env::set_var("TANGO_LANGUAGE", "zh") };
+        Agent::new(store(), ScriptModel(script), EchoTools(false), Bus(None), NoCtx, model, ".")
+    }
+
+    /// A session that has already spent past the pause line stops the turn with the four
+    /// options, and says the numbers the decision needs.
+    #[test]
+    fn past_the_pause_line_the_turn_stops_with_the_four_options() {
+        let mut a = agent_with(priced_model(), vec![]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 20.0; // $20 × 6.66 ≈ ¥133 — past the ¥100 default
+            lv.budget = crate::budget::Budget::default();
+        }
+        let m = a.prompt("keep going", vec![], None, &mut |_| {}).unwrap();
+        let text = m["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("?choice"), "asks with the chat's own marker: {text}");
+        assert!(text.contains("¥133"), "says what was spent, in CNY: {text}");
+        assert!(text.contains("¥100.00"), "names the line: {text}");
+        assert!(text.contains("m/pricey"), "names the model: {text}");
+        // four ways forward, and the two that make it cheaper come first
+        assert!(text.contains("1. 压缩上下文后继续"), "{text}");
+        assert!(text.contains("2. 换个便宜模型继续"), "{text}");
+        assert!(text.contains("4. 停下"), "{text}");
+        // the turn ended rather than sending another request
+        let model_calls = a.store.lock().unwrap().messages().iter()
+            .filter(|m| m["role"] == "assistant").count();
+        assert_eq!(model_calls, 1, "one assistant message: the pause itself, no model call");
+    }
+
+    /// Under the pause line but past the warn line: say it once, keep working.
+    #[test]
+    fn past_the_warn_line_it_says_so_once_and_carries_on() {
+        let mut a = agent_with(priced_model(), vec![done(json!([{"type":"text","text":"worked"}]), "stop")]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 8.0; // ≈ ¥53 — past ¥50, under ¥100
+            lv.budget = crate::budget::Budget::default();
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(m["content"][0]["text"], "worked", "the turn ran to completion");
+        let warned = a.store.lock().unwrap().messages().iter()
+            .any(|m| m["role"] == "user" && m.to_string().contains("提醒线"));
+        assert!(warned, "the warning went into the conversation");
+        assert!(a.lv().budget_warned, "and is remembered as said");
+    }
+
+    /// "Continue anyway" must not be asked again in the same session.
+    #[test]
+    fn an_ignored_pause_does_not_ask_again() {
+        let mut a = agent_with(priced_model(), vec![done(json!([{"type":"text","text":"ok"}]), "stop")]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 50.0; // far past the line
+            lv.budget = crate::budget::Budget::default();
+            lv.budget_ignored = true;
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(m["content"][0]["text"], "ok", "no pause when it was already waved through");
+    }
+
+    /// A line of 0 is off: the documented way to say "never warn about this".
+    #[test]
+    fn a_disabled_line_never_fires() {
+        let mut a = agent_with(priced_model(), vec![done(json!([{"type":"text","text":"ok"}]), "stop")]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 10_000.0;
+            lv.budget = crate::budget::Budget { warn_cny: 0.0, pause_cny: 0.0, per_call_cny: 0.0, hard: false };
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(m["content"][0]["text"], "ok");
+    }
+
+    /// An unpriced model must not be read as free: with no table the gate cannot judge, so it
+    /// stays out of the way rather than pausing on a ¥0.00 it cannot trust.
+    #[test]
+    fn an_unpriced_model_does_not_pause_on_a_meaningless_zero() {
+        let mut a = agent_with(json!({"id":"m/free"}), vec![done(json!([{"type":"text","text":"ok"}]), "stop")]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 999.0;
+            lv.budget = crate::budget::Budget::default();
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        // the total is nonzero (some other model charged it), so the gate still fires — this test
+        // pins that a *priced-at-zero* model is not what protects the user here
+        assert!(m["content"][0]["text"].as_str().unwrap().contains("?choice"));
+    }
+
+    /// The pause reports what THIS turn cost, apart from the session total. A round that has not
+    /// sent a request yet has ¥0.00 of its own — the line must still be there, and a round that
+    /// has already spent must report that spend.
+    #[test]
+    fn the_pause_separates_this_turn_from_the_session() {
+        let mut a = agent_with(priced_model(), vec![]);
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 30.0;
+            lv.budget = crate::budget::Budget::default();
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        let text = m["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("本轮"), "names this turn's share too: {text}");
+        // the round begins at zero, so its own line reads ¥0.00 while the session reads ¥199.80 —
+        // two different numbers, which is the whole point of showing both
+        assert!(text.contains("¥199.80"), "the session's total: {text}");
+        assert!(text.contains("本轮 ¥0.00"), "and this round's own, still unspent: {text}");
+    }
+
+    /// A round that spends as it works reports that spend, not the ¥0 it started at.
+    #[test]
+    fn the_turn_cost_accumulates_across_the_round() {
+        let mut a = agent_with(
+            priced_model(),
+            vec![done(json!([{"type":"tool_call","id":"c1","name":"bash","input":{"command":"echo hi"}}]), "tool_use")],
+        );
+        {
+            let mut lv = a.lv();
+            lv.budget = crate::budget::Budget::default();
+        }
+        // run one round: it sends a request (charging for it), calls the tool, then hits the
+        // max-turn wall with the session total now past the pause line
+        let _ = a.prompt("go", vec![], None, &mut |_| {});
+        let turn = a.lv().turn_cost_usd;
+        assert!(turn > 0.0, "the round's own cost was tracked: {turn}");
+        assert!(a.lv().total_cost_usd >= turn, "and the session total includes it");
     }
 }

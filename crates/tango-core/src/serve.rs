@@ -539,6 +539,8 @@ pub struct Args {
     pub cont: bool,
     pub readonly: bool,
     pub max_tool_rounds: Option<u32>,
+    /// `--budget <CNY>`: this run's session cap, over `config.json`'s `budget`
+    pub budget: Option<f64>,
 }
 
 pub(crate) struct Opened {
@@ -1829,6 +1831,8 @@ pub fn run(mut args: Args) -> i32 {
         Value::Number(n) => n.as_f64().unwrap_or(0.75),
         _ => 0.75,
     };
+    // the session budget: `config.json`'s `budget`, overridden by this run's `--budget`
+    let budget = crate::budget::resolve(&config, args.budget);
     let live = Arc::new(Mutex::new(Live {
         model: model.clone(),
         cwd: cwd.clone(),
@@ -1836,6 +1840,11 @@ pub fn run(mut args: Args) -> i32 {
         system_suffix: None,
         compact_at,
         total_cost_usd: 0.0,
+        turn_cost_usd: 0.0,
+        budget,
+        budget_warned: false,
+        budget_ignored: false,
+        per_call_warned: false,
         flow: Default::default(),
         discuss: false,
         discuss_before: None,

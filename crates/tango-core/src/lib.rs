@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod bash_brief;
 pub mod bgresults;
 pub mod bgtask;
+pub mod budget;
 pub mod cli;
 pub mod collab;
 pub mod config;
