@@ -2,7 +2,7 @@
 //! stdout JSON (decision/additionalContext/continue), timeouts that kill the process tree.
 //! Mirrors src/core/hooks.ts.
 use crate::env_file::child_env;
-use crate::shell::{hook_stdin, kill_process_tree, shell_invocation, DETACHED};
+use crate::shell::{hook_stdin, kill_process_tree, shell_invocation};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -246,13 +246,7 @@ fn run_one(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if DETACHED {
-            command.process_group(0);
-        }
-    }
+    crate::shell::detach_from_terminal(&mut command);
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(err) => {

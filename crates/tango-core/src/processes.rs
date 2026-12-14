@@ -1,7 +1,7 @@
 //! Background shell processes (bash background: true). Mirrors src/core/processes.ts:
 //! own process group, bounded output tail, SIGTERM→3s→SIGKILL stop, at most 8 running.
 use crate::env_file::child_env;
-use crate::shell::{kill_process_tree, shell_invocation, DETACHED};
+use crate::shell::{kill_process_tree, shell_invocation};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -80,13 +80,7 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if DETACHED {
-            cmd.process_group(0);
-        }
-    }
+    crate::shell::detach_from_terminal(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     let mut seq = SEQ.lock().unwrap();

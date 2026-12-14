@@ -11,6 +11,7 @@ mod nvim;
 mod status;
 mod termbg;
 mod theme;
+mod tty;
 mod viewer;
 
 use app::{App, RestartRequest};
@@ -64,6 +65,9 @@ fn report<W: std::io::Write>(
 
 fn main() -> Result<(), Box<dyn Error>> {
     entry();
+    // A previous run may have left this terminal's foreground group pointing at a dead editor;
+    // take it before the first read, or the first keystroke stops us (SIGTTIN).
+    tty::take_foreground();
     enable_raw_mode()?;
     // before the input thread exists: the replies are read straight off stdin
     let probe = termbg::detect_once(Duration::from_millis(300));
@@ -397,6 +401,9 @@ fn run(
             } else {
                 crate::nvim::run(&request.editor, &request.viewer.text, request.read_only)
             };
+            // The editor took the foreground; without taking it back the next read of stdin
+            // raises SIGTTIN and this whole session stops with no key pressed.
+            tty::take_foreground();
             enable_raw_mode()?;
             execute!(
                 terminal.backend_mut(),

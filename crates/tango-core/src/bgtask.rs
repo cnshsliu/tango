@@ -214,13 +214,7 @@ pub fn start_bg_task(args: &StartArgs, launcher: &ServeLauncher) -> Result<Value
         .stdin(std::process::Stdio::piped())
         .stdout(log)
         .stderr(log2);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if crate::shell::DETACHED {
-            cmd.process_group(0);
-        }
-    }
+    crate::shell::detach_from_terminal(&mut cmd);
     let pid: i64 = match cmd.spawn() {
         Ok(mut child) => {
             let pid = child.id() as i64;

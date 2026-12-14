@@ -6,6 +6,42 @@ use std::time::Duration;
 pub const IS_WINDOWS: bool = cfg!(windows);
 pub const DETACHED: bool = !IS_WINDOWS;
 
+/// Keep a spawned command away from the terminal, on every platform.
+///
+/// Children used to get `process_group(0)` only. That puts them in their own *process group* but
+/// still inside Tango's *session*, so they keep the controlling terminal and can open `/dev/tty`.
+/// Any command that does job control — an interactive shell (`zsh -ic …`), `ssh`, `less`, `vim`,
+/// a pager — then calls `tcsetpgrp` on that terminal and makes **itself** the foreground group.
+/// When it exits the foreground group points at a dead group, and the TUI's next read of stdin
+/// raises SIGTTIN, which stops it (and its whole process group, `tango serve` included) with no
+/// key pressed: the shell reports `suspended (tty input)`.
+///
+/// `setsid()` starts the child in a new session with **no controlling terminal** (verified: the
+/// child then gets ENXIO from `open("/dev/tty")`), so it cannot move the terminal's foreground
+/// group no matter what it runs. Its stdin/stdout/stderr are pipes or /dev/null, so it never
+/// needed the terminal in the first place. A new session also makes the group kill
+/// (`kill(-pid, …)`) exact.
+#[cfg(unix)]
+pub fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    if DETACHED {
+        // `setsid()` alone: it puts the child in a new session *and* a new process group, with the
+        // child as leader of both — so `pgid == pid` and the group kill (`kill(-pid, …)`) still
+        // works. Do NOT also call `process_group(0)`: that makes the child a process-group leader
+        // first, and `setsid()` then fails with EPERM (a group leader may not create a session),
+        // which would leave exactly the behaviour this function exists to remove.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+}
+
+#[cfg(not(unix))]
+pub fn detach_from_terminal(_cmd: &mut std::process::Command) {}
+
 /// POSIX signal numbers (libc is a unix-only dependency; Windows uses taskkill).
 pub const SIGTERM: i32 = 15;
 

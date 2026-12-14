@@ -1,7 +1,7 @@
 //! Built-in file/search/shell tools. Mirrors src/core/tools/{fs,search,bash}.ts (foreground bash;
 //! background process management lands with M4b). Outputs are byte-identical to the TS tools.
 use crate::env_file::child_env;
-use crate::shell::{kill_process_tree, shell_invocation, DETACHED};
+use crate::shell::{kill_process_tree, shell_invocation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -411,13 +411,9 @@ pub fn bash_tool_until(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        if DETACHED {
-            cmd.process_group(0);
-        }
-    }
+    // No controlling terminal: a command that does job control (`zsh -ic`, `ssh`, `less`) must
+    // not be able to move the TUI's foreground group (see `shell::detach_from_terminal`).
+    crate::shell::detach_from_terminal(&mut cmd);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -661,6 +657,35 @@ mod tests {
         assert!(l["content"][0]["text"].as_str().unwrap().contains("sub/"));
         let _ = std::fs::remove_dir_all(&d);
     }
+    #[test]
+    fn bash_children_cannot_reach_the_terminal() {
+        // A bash-tool child must live in its own session with no controlling terminal. If it
+        // keeps the terminal, a command that does job control (`zsh -ic …`, `ssh`, `less`) can
+        // make itself the foreground group; when it exits, the TUI's next stdin read raises
+        // SIGTTIN and the whole group stops — "suspended (tty input)" with no key pressed.
+        let out = bash_tool(
+            "/tmp",
+            "python3 -c \"import os,sys\ntry:\n    fd=os.open('/dev/tty',os.O_RDWR)\n    print('TTY_REACHABLE')\n    os.close(fd)\nexcept OSError as e:\n    print('NO_TTY', e.errno)\nprint('SID', os.getsid(0), 'PID', os.getpid(), 'PGRP', os.getpgrp())\"",
+            30.0,
+        );
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("NO_TTY"),
+            "bash child reached the controlling terminal: {text}"
+        );
+        let field = |name: &str| -> String {
+            text.split(&format!("{name} "))
+                .nth(1)
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or_else(|| panic!("no {name} in output: {text}"))
+                .to_string()
+        };
+        let (sid, pid, pgrp) = (field("SID"), field("PID"), field("PGRP"));
+        // New session, and leader of its own process group, so `kill(-pid, …)` still kills the tree.
+        assert_eq!(sid, pid, "child is not a session leader: {text}");
+        assert_eq!(pgrp, pid, "child is not its own process-group leader: {text}");
+    }
+
     #[test]
     fn bash_exit_and_output() {
         let d = tmp("bash");

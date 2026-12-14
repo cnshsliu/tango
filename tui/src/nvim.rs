@@ -86,7 +86,9 @@ pub fn run_plain(program: &str, text: &str) -> io::Result<String> {
     for a in parts {
         command.arg(a);
     }
-    let result = command.arg("--").arg(&path).status();
+    // Its own process group and the terminal for as long as it runs (see `crate::tty`):
+    // a Ctrl+Z in the editor must not stop Tango with it.
+    let result = crate::tty::run_with_terminal(command.arg("--").arg(&path));
     let edited = match result {
         Err(e) => return Err(e),
         // a failed editor run must never come back as an empty draft that wipes the input
@@ -109,7 +111,9 @@ pub fn run(editor: &Neovim, text: &str, read_only: bool) -> io::Result<String> {
     if read_only {
         command.arg("-R");
     }
-    let result = command.arg("--").arg(&path).status();
+    // Its own process group and the terminal for as long as it runs (see `crate::tty`):
+    // a Ctrl+Z in the editor must not stop Tango with it.
+    let result = crate::tty::run_with_terminal(command.arg("--").arg(&path));
     let edited = match result {
         Err(e) => return Err(e),
         // a failed editor run must never come back as an empty draft that wipes the input
