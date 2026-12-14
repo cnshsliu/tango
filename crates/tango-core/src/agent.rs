@@ -5065,6 +5065,41 @@ mod budget_gate_tests {
         assert!(bill.priciest.is_empty());
     }
 
+    /// P1-3's acceptance test: the brief a handoff produces is small enough that a fresh session
+    /// starting from it stays well under the spec's 50K first-turn budget, even when the
+    /// conversation it summarizes is enormous. The brief is the whole point of the nudge — the new
+    /// session pays for the brief, not for the transcript.
+    #[test]
+    fn a_handoff_brief_from_a_huge_conversation_stays_small() {
+        let mut a = agent_with(priced_model(), vec![
+            // the summarizer answers with a dense but bounded brief
+            done(json!([{"type":"text","text":"## Goal\nfinish the thing\n\n## Next steps\n1. run the tests"}]), "stop"),
+        ]);
+        // a conversation far larger than the brief: 200K chars of transcript
+        for _ in 0..20 {
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"user","content":[{"type":"text","text":"x".repeat(10_000)}]}), None);
+            let _ = a.store.lock().unwrap().append_message(
+                json!({"role":"assistant","content":[{"type":"text","text":"ok"}]}), None);
+        }
+        let messages = a.store.lock().unwrap().messages();
+        let before: u64 = messages.iter().map(crate::agent::message_tokens).sum();
+        assert!(before > 50_000, "the conversation is big: {before} tokens");
+        let brief = a.handoff_brief(&messages, None).unwrap();
+        let brief_tokens = crate::agent::message_tokens(
+            &json!({"role":"user","content":[{"type":"text","text":brief.clone()}]}),
+        );
+        assert!(
+            brief_tokens < 50_000,
+            "the brief fits the spec's first-turn budget: {brief_tokens} tokens"
+        );
+        assert!(
+            brief_tokens * 10 < before,
+            "and is an order of magnitude smaller than what it replaces: {brief_tokens} vs {before}"
+        );
+        assert!(brief.contains("Goal"), "and is a real brief: {brief}");
+    }
+
     /// P1-1: a huge tool result is trimmed at the door, keeping the head (the command and its
     /// opening) and the tail (where failures live), and saying what was dropped.
     #[test]
@@ -5079,6 +5114,45 @@ mod budget_gate_tests {
         assert!(text.contains("TAIL-MARKER"), "keeps the tail, where failures are");
         assert!(text.contains("characters dropped"), "says what it dropped: {}", &text[..200.min(text.len())]);
         assert!(text.contains("Re-run a narrower command"), "and what to do about it");
+    }
+
+    /// P1-1's acceptance test at the size the spec names: a 5MB compile log. The token count
+    /// entering the context must drop by orders of magnitude, and the parts a person needs —
+    /// the head (the command) and the tail (where `error:` lines are) — must survive.
+    #[test]
+    fn a_five_megabyte_compile_log_is_cut_down_but_keeps_what_matters() {
+        let a = agent_with(priced_model(), vec![]);
+        // a realistic shape: mostly noise, with the failure at the end
+        let mut log = String::with_capacity(5_200_000);
+        log.push_str("$ cargo build --release\n   Compiling tango-core v0.2.0\n");
+        while log.len() < 5_000_000 {
+            log.push_str("warning: unused import `std::fmt` in crates/tango-core/src/x.rs:12:5\n");
+        }
+        log.push_str("error[E0308]: mismatched types\n  --> src/main.rs:42:9\n   = expected u32\n");
+        let chars = log.chars().count();
+        assert!(chars > 5_000_000, "a 5MB log: {chars} chars");
+
+        let before_tokens = crate::agent::message_tokens(
+            &json!({"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":log.clone()}]}]}),
+        );
+        let trimmed = a.trim_tool_result("bash", json!([{"type":"text","text":log}]));
+        let after_tokens = crate::agent::message_tokens(
+            &json!({"role":"user","content":[{"type":"tool_result","content":trimmed.clone()}]}),
+        );
+        assert!(
+            after_tokens < TOOL_RESULT_CAP_TOKENS + 2_000,
+            "the cap holds: {after_tokens} tokens (was {before_tokens})"
+        );
+        assert!(
+            before_tokens > after_tokens * 50,
+            "a drop of orders of magnitude: {before_tokens} -> {after_tokens}"
+        );
+        let text = trimmed[0]["text"].as_str().unwrap();
+        assert!(text.contains("cargo build --release"), "the command survives (the head)");
+        assert!(text.contains("error[E0308]: mismatched types"), "and the failure (the tail)");
+        assert!(text.contains("characters dropped"), "and it says what it dropped");
+        // every one of the four numbers a person checks is in the marker
+        assert!(text.contains(&chars.to_string()), "the original size: {chars}");
     }
 
     /// A normal-sized result is passed through byte for byte: most results are, and the trim must

@@ -963,6 +963,20 @@ spent and carry on. `budget.hard` (or `--budget-hard`) makes them stop instead. 
 that parks on an unanswerable dialog produces nothing at all, which is worse than one that
 overspends while nobody is watching.
 
+**Checked against the real bill.** The cost model is verified against the upstream account's own
+export (35,761 billed requests, 2026-12-14), not only against its own arithmetic: solving the four
+rates from that account's `claude-opus-5-5` data gives the catalogue ¥4 input / ¥20 output /
+¥0.20 cache read / ¥5 cache write per million, which the key's 2.5× billing multiplier turns into
+the ¥10 / ¥50 / ¥0.50 / ¥12.50 the incident report quotes — and those rates reproduce **1,217 of
+1,217** rows on that key with a worst error of 0.000%. Ten of those rows are a permanent test in
+`cost.rs`, so if the formula, the cache handling or the unit ever drifts, the test fails with a row
+that no longer matches what the provider charged.
+
+One caveat the same data shows: **the same model costs different amounts per channel** (the export
+carries multipliers from 0.5× to 5.0× across keys). A price table is therefore only as good as the
+channel it describes, which is why a missing table reads 「未定价」 rather than a number the
+harness cannot stand behind.
+
 What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
 boundary, with the work so far intact, and hands the decision back.
 

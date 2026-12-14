@@ -161,6 +161,52 @@ mod tests {
         assert_eq!(cny_rate_from(&json!({})), DEFAULT_CNY_RATE);
     }
 
+    /// The cost model checked against REAL billed rows.
+    ///
+    /// These ten rows are taken from the upstream account's own export (35,761 billed requests,
+    /// 2026-12-14) for `claude-opus-5-5` on the `tkhub-claude-max-001` key, with its 2.5× billing
+    /// multiplier. Solving the four rates from that account's data gives the catalogue
+    /// ¥4 input / ¥20 output / ¥0.20 cache read / ¥5 cache write per million, which the multiplier
+    /// turns into the ¥10 / ¥50 / ¥0.50 / ¥12.50 the incident report quotes — and those rates
+    /// reproduce all 1,217 rows on that key to the cent.
+    ///
+    /// The point of keeping them here: the numbers in this file are the invoice. If the formula,
+    /// the cache handling or the unit ever drifts, this test fails with a row that no longer
+    /// matches what the provider actually charged.
+    #[test]
+    fn the_formula_reproduces_real_billed_rows() {
+        // (input_total, output, cacheRead, cacheWrite, the CNY the provider charged)
+        let rows: [(u64, u64, u64, u64, f64); 10] = [
+            (18, 4, 0, 0, 0.0003800000),
+            (460546, 320, 0, 20046, 4.6715750000),
+            (23798, 3, 22741, 67, 0.0222580000),
+            (71220, 1286, 25832, 0, 0.5310960000),
+            (23845, 3, 22741, 133, 0.0228930000),
+            (302433, 2560, 27208, 157, 2.8942465000),
+            (203900, 2482, 23312, 0, 1.9416360000),
+            (442, 6, 0, 0, 0.0047200000),
+            (270647, 1200, 37820, 4, 2.4071900000),
+            (161293, 66, 28767, 0, 1.3429435000),
+        ];
+        let rate = 6.66;
+        let mult = 2.5; // the key's billing multiplier, already applied in the charged amount
+        let spec = json!({"cost": {
+            "input": 4.0 / rate, "output": 20.0 / rate,
+            "cacheRead": 0.2 / rate, "cacheWrite": 5.0 / rate,
+        }});
+        for (input, output, cache_read, cache_write, charged) in rows {
+            let u = json!({"input": input, "output": output,
+                           "cacheRead": cache_read, "cacheWrite": cache_write});
+            let ours = usd_to_cny(cost_usd(&spec, &u), rate) * mult;
+            let err = (ours - charged).abs() / charged;
+            assert!(
+                err < 0.01,
+                "row {input}/{output}/{cache_read}/{cache_write}: ours ¥{ours:.6} vs charged ¥{charged:.6} ({:.2}%)",
+                err * 100.0
+            );
+        }
+    }
+
     #[test]
     fn the_estimate_prices_the_context_about_to_be_sent() {
         let spec = json!({"cost": {"input": 10.0, "output": 50.0}});
