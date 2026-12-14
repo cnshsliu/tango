@@ -4763,6 +4763,34 @@ mod budget_gate_tests {
         assert!(!d.lv().cheap_hint_said, "no price table, no claim");
     }
 
+    /// P0-2's accuracy requirement: the pre-send estimate must be within 20% of the real charge.
+    /// The estimate's own arithmetic is exact (it is the same formula the charge uses), so the
+    /// only error term is the context size — and `context_fill` prefers the provider's *reported*
+    /// input tokens over a character estimate whenever it has one. This pins that preference, so
+    /// the estimate cannot silently degrade to a char-count guess.
+    #[test]
+    fn the_estimate_uses_the_reported_context_not_a_character_guess() {
+        let mut a = agent_with(priced_model(), vec![]);
+        // a conversation that is small in characters but was reported at a known input size
+        let _ = a.store.lock().unwrap().append_message(
+            json!({"role":"user","content":[{"type":"text","text":"hi"}]}), None);
+        let _ = a.store.lock().unwrap().append_message(
+            json!({"role":"assistant","content":[{"type":"text","text":"ok"}],
+                   "usage":{"input":600_000,"output":10,"cacheRead":0,"cacheWrite":0}}), None);
+        let fill = a.context_fill();
+        assert!(
+            fill >= 600_000,
+            "the reported input wins over the tiny character count: {fill}"
+        );
+        // and the estimate built on it is the real charge for that many tokens
+        let est = crate::cost::estimate(&priced_model(), fill, 8_192);
+        let real = crate::cost::cost_usd(
+            &priced_model(),
+            &json!({"input": fill, "output": 8_192, "cacheRead": 0, "cacheWrite": 0}),
+        );
+        assert!((est - real).abs() < 1e-12, "exact by construction: {est} vs {real}");
+    }
+
     /// The bill sums what the session actually recorded: four token kinds, one count per
     /// priced request, and the priciest calls first. It reads the same usage the invoice is
     /// made of, so the numbers can be checked against a provider statement.
