@@ -921,6 +921,16 @@ brief so a fresh session can continue from it with a far smaller first request. 
 measure that would have helped most in the incident: both sessions ran four or more independent
 stages in one conversation.
 
+**Model tiering (P1-4).** A round that was entirely read-only lookups, on a model whose price is
+at least 5× the configured `groups.fast` head, is told so once, naming the model to switch to. The
+cheap end comes from the same resolver the quiet calls use, so the suggestion is a model that
+actually exists here; a round that wrote anything, models priced alike, an already-cheap session
+and an unpriced session model all stay quiet.
+
+**Merge hint (P1-2).** Three or more read-only calls in one round, at least two of them `bash`,
+none of them a build or a test run: said once, because each call is a full round trip that re-sends
+the context, so combining lookups of the same kind saves a large share of the input.
+
 What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
 boundary, with the work so far intact, and hands the decision back.
 

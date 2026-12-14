@@ -1851,6 +1851,8 @@ pub fn run(mut args: Args) -> i32 {
         budget_warned: false,
         budget_ignored: false,
         per_call_warned: false,
+        cheap_hint_said: false,
+        merge_hint_said: false,
         handoff_nudged: false,
         flow: Default::default(),
         discuss: false,

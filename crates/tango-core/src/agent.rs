@@ -551,6 +551,10 @@ pub struct Live {
     pub budget_ignored: bool,
     /// The per-call warning has been said since the last request that was under its line.
     pub per_call_warned: bool,
+    /// The model-tiering hint (P1-4) has been said.
+    pub cheap_hint_said: bool,
+    /// The merge hint (P1-2) has been said.
+    pub merge_hint_said: bool,
     /// The stage-handoff nudge (P1-3) has been said. Once per session: a refrain would be noise,
     /// and the point is made with the numbers in hand.
     pub handoff_nudged: bool,
@@ -648,6 +652,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 budget_warned: false,
                 budget_ignored: false,
                 per_call_warned: false,
+                cheap_hint_said: false,
+                merge_hint_said: false,
                 handoff_nudged: false,
                 flow: Default::default(),
                 discuss: false,
@@ -1881,6 +1887,22 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                     last_fail.clear();
                 }
             }
+            // P1-4 / P1-2: the round's own shape, for the two cost hints. Both look at the
+            // calls the round just made: all read-only (a lookup round that a cheap model could
+            // have done), and how many of them were separate small queries.
+            {
+                let reads = calls
+                    .iter()
+                    .filter(|c| {
+                        c["name"]
+                            .as_str()
+                            .is_some_and(|n| crate::permissions::READ_TOOLS.contains(&n))
+                    })
+                    .count();
+                let all_read = !calls.is_empty() && reads == calls.len();
+                self.maybe_cheap_model_hint(all_read);
+                self.maybe_merge_hint(&calls);
+            }
             // P1-3: a finished stage is the cheapest moment to start a fresh session. Both
             // sessions in the cost incident ran four or more independent stages in ONE
             // conversation, paying for every earlier stage's context on every later request.
@@ -1904,6 +1926,90 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             }
         }
         Err(ModelError::Other(format!("单轮工具循环已达上限 {} 次（防失控保险丝）。进度已保存：发一句\"继续\"可接着做；长任务可在 ~/.tango/config.json 把 maxTurns 调大（1-500，默认 64），一次性运行也可用 --max-tool-rounds N", self.max_turns)))
+    }
+
+    /// P1-2: several small read-only calls in one round cost more than one call that returns the
+    /// same facts. Each call is a whole round trip — the context goes out again — so four `ls`
+    /// calls are four times the input of one command that lists all four things.
+    ///
+    /// Only a clear case is worth saying: three or more read-only calls, at least two of them
+    /// `bash`, and the hint is not repeated within a session.
+    fn maybe_merge_hint(&mut self, calls: &[Value]) {
+        if calls.len() < 3 || self.lv().merge_hint_said {
+            return;
+        }
+        let bash_calls = calls
+            .iter()
+            .filter(|c| c["name"].as_str() == Some("bash"))
+            .count();
+        let all_read = calls.iter().all(|c| {
+            c["name"]
+                .as_str()
+                .is_some_and(|n| crate::permissions::READ_TOOLS.contains(&n) || n == "bash")
+        });
+        if bash_calls < 2 || !all_read {
+            return;
+        }
+        // the commands must be the small ones, not a build or a test run
+        let all_small = calls
+            .iter()
+            .filter(|c| c["name"].as_str() == Some("bash"))
+            .all(|c| {
+                let cmd = c["input"]["command"].as_str().unwrap_or("");
+                cmd.len() < 200
+                    && !["cargo ", "npm ", "pytest", "make ", "go test", "docker "]
+                        .iter()
+                        .any(|p| cmd.contains(p))
+            });
+        if !all_small {
+            return;
+        }
+        self.lv().merge_hint_said = true;
+        let zh = self.ui_language_zh();
+        let note = if zh {
+            format!("[flow] 合并提示 · 这一轮发了 {} 次只读查询，每次都是一次完整的往返（上下文重发一遍）。同类的查询合成一次调用会省下不少输入。", calls.len())
+        } else {
+            format!("[flow] merge hint · this round sent {} read-only queries, each a full round trip that re-sends the context. Combining lookups of the same kind into one call saves a large share of the input.", calls.len())
+        };
+        self.append_wait_note(&note);
+    }
+
+    /// P1-4: a round that is only reading, listing or grepping does not need the expensive model.
+    /// Says so once, naming the fast model that is already configured — the same resolver the
+    /// quiet calls use, so the suggestion is a real, available model and not a generic hint.
+    ///
+    /// The trigger is deliberately narrow: an all-read round on a model whose price is well above
+    /// the cheap end. Hinting on every turn would be noise, and hinting on a cheap session is
+    /// pointless.
+    fn maybe_cheap_model_hint(&mut self, read_only_round: bool) {
+        if !read_only_round || self.lv().cheap_hint_said {
+            return;
+        }
+        let current = self.model();
+        if !crate::cost::priced(&current) {
+            return;
+        }
+        let cheap = self.cheap_chain();
+        let Some(head) = cheap.first() else { return };
+        if head["id"] == current["id"] {
+            return; // already on it
+        }
+        // a real multiple, not a rounding difference: the cheap end must be at least 5× cheaper
+        let one_m = 1_000_000u64;
+        let now = crate::cost::estimate(&current, one_m, one_m);
+        let alt = crate::cost::estimate(head, one_m, one_m);
+        if alt <= 0.0 || now < alt * 5.0 {
+            return;
+        }
+        self.lv().cheap_hint_said = true;
+        let zh = self.ui_language_zh();
+        let id = head["id"].as_str().unwrap_or("?");
+        let note = if zh {
+            format!("[flow] 模型分级提示 · 这一轮基本是只读查询，而当前模型 {} 的价目是 {} 的 {:.0} 倍以上。这类轮次用 /model {id} 便宜得多，需要判断时再切回来。", current["id"].as_str().unwrap_or("?"), id, now / alt)
+        } else {
+            format!("[flow] model tiering · this round was essentially read-only queries, and the current model {} costs at least {:.0}× what {} does. `/model {id}` is far cheaper for work like this; switch back when the round needs judgment.", current["id"].as_str().unwrap_or("?"), now / alt, id)
+        };
+        self.append_wait_note(&note);
     }
 
     /// P1-3, the stage-handoff nudge. Fires when the session is carrying a large, expensive
@@ -1960,8 +2066,25 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
     /// The cheap end as configured — the required judge for the quiet calls. `groups.fast` through
     /// the same resolver `/model` uses, minus the ids this process has given up on; empty means
     /// there is no fast model to ask, and the caller falls back to the session model.
-    #[cfg(not(test))]
+    /// The cheap end, for the tiering hint (P1-4) as well as the judge. In tests the seam is the
+    /// same as the decision's: `flow_decide_model` substitutes the model, so a test never depends
+    /// on this machine's `groups.fast`.
     fn cheap_chain(&self) -> Vec<Value> {
+        #[cfg(test)]
+        {
+            if let Some(m) = &self.flow_decide_model {
+                return vec![m.clone()];
+            }
+            return Vec::new();
+        }
+        #[cfg(not(test))]
+        {
+            self.cheap_chain_live()
+        }
+    }
+
+    #[cfg(not(test))]
+    fn cheap_chain_live(&self) -> Vec<Value> {
         let cfg = crate::project_config::resolve_config(&self.cwd()).0;
         let models = crate::config::load_models();
         let chain = crate::config::model_chain(&cfg["groups"]["fast"], &models, &cfg["groups"])
@@ -4462,6 +4585,82 @@ mod budget_gate_tests {
         // two different numbers, which is the whole point of showing both
         assert!(text.contains("¥199.80"), "the session's total: {text}");
         assert!(text.contains("本轮 ¥0.00"), "and this round's own, still unspent: {text}");
+    }
+
+    /// P1-2: several small read-only calls in one round earn one merge hint.
+    #[test]
+    fn several_small_read_only_calls_earn_a_merge_hint() {
+        let mut a = agent_with(priced_model(), vec![]);
+        let calls = json!([
+            {"name":"bash","input":{"command":"ls src"}},
+            {"name":"bash","input":{"command":"git status"}},
+            {"name":"read","input":{"path":"a.rs"}},
+        ]);
+        a.maybe_merge_hint(calls.as_array().unwrap());
+        assert!(a.lv().merge_hint_said, "the hint fired");
+        let text = a.store.lock().unwrap().messages().iter()
+            .map(|m| m.to_string())
+            .find(|s| s.contains("合并提示"))
+            .expect("the note is in the conversation");
+        assert!(text.contains("3 次只读查询"), "{text}");
+    }
+
+    /// A round that runs a build or a test suite is not a lookup round: merging those would be
+    /// wrong advice, so the hint stays quiet.
+    #[test]
+    fn a_round_with_a_build_or_a_test_is_not_a_merge_candidate() {
+        let mut a = agent_with(priced_model(), vec![]);
+        let calls = json!([
+            {"name":"bash","input":{"command":"cargo test -p tango-core"}},
+            {"name":"bash","input":{"command":"ls src"}},
+            {"name":"read","input":{"path":"a.rs"}},
+        ]);
+        a.maybe_merge_hint(calls.as_array().unwrap());
+        assert!(!a.lv().merge_hint_said, "a test run is real work, not a lookup to merge");
+    }
+
+    /// P1-4: an all-read round on a model far more expensive than the fast one is told so, once.
+    #[test]
+    fn a_read_only_round_on_an_expensive_model_hints_the_cheap_one() {
+        let mut a = agent_with(
+            json!({"id":"m/pricey","cost":{"input":100.0,"output":200.0}}),
+            vec![],
+        );
+        // the test seam: the fast model, 100× cheaper
+        a.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}));
+        a.maybe_cheap_model_hint(true);
+        assert!(a.lv().cheap_hint_said, "the hint fired");
+        let text = a.store.lock().unwrap().messages().iter()
+            .map(|m| m.to_string())
+            .find(|s| s.contains("模型分级"))
+            .expect("the note is in the conversation");
+        assert!(text.contains("m/cheap"), "names the model to switch to: {text}");
+    }
+
+    /// No hint when the round did real work, when the models are priced alike, or when the
+    /// session is already on the cheap one.
+    #[test]
+    fn the_tiering_hint_stays_quiet_when_it_should() {
+        // a round that wrote something
+        let mut a = agent_with(json!({"id":"m/pricey","cost":{"input":100.0,"output":200.0}}), vec![]);
+        a.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}));
+        a.maybe_cheap_model_hint(false);
+        assert!(!a.lv().cheap_hint_said, "a writing round is not a lookup round");
+        // prices too close to be worth switching
+        let mut b = agent_with(json!({"id":"m/a","cost":{"input":10.0,"output":10.0}}), vec![]);
+        b.flow_decide_model = Some(json!({"id":"m/b","cost":{"input":5.0,"output":5.0}}));
+        b.maybe_cheap_model_hint(true);
+        assert!(!b.lv().cheap_hint_said, "2× is not worth a switch");
+        // already on the cheap model
+        let mut c = agent_with(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}), vec![]);
+        c.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}));
+        c.maybe_cheap_model_hint(true);
+        assert!(!c.lv().cheap_hint_said, "nothing to switch to");
+        // an unpriced session model cannot be compared, so nothing is claimed
+        let mut d = agent_with(json!({"id":"m/unknown"}), vec![]);
+        d.flow_decide_model = Some(json!({"id":"m/cheap","cost":{"input":1.0,"output":2.0}}));
+        d.maybe_cheap_model_hint(true);
+        assert!(!d.lv().cheap_hint_said, "no price table, no claim");
     }
 
     /// P1-1: a huge tool result is trimmed at the door, keeping the head (the command and its
