@@ -139,13 +139,16 @@ fn run_legacy_hook(script: &str, payload: &Value) {
         let sh = crate::shell::shell_invocation(&script, true, true);
         let stdin = crate::shell::hook_stdin(&payload);
         let extra: BTreeMap<String, String> = stdin.env.iter().cloned().collect();
-        let child = std::process::Command::new(&sh.file)
+        let mut command = std::process::Command::new(&sh.file);
+        command
             .args(&sh.args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
-            .envs(crate::env_file::child_env(&extra))
-            .spawn();
+            .envs(crate::env_file::child_env(&extra));
+        // A hook script is arbitrary user code: keep it off the terminal like every other child.
+        crate::shell::detach_from_terminal(&mut command);
+        let child = command.spawn();
         let Ok(mut child) = child else { return };
         if let Some(mut si) = child.stdin.take() {
             use std::io::Write;

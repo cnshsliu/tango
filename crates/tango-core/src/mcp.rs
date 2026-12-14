@@ -136,6 +136,9 @@ impl McpServer {
         for (k, v) in crate::env_file::child_env(&extra) {
             c.env(k, v);
         }
+        // An MCP server is a user-configured program and speaks JSON-RPC over pipes: keep it off
+        // the terminal, so a server that does job control cannot stop the session.
+        crate::shell::detach_from_terminal(&mut c);
         let mut child = c
             .spawn()
             .map_err(|e| format!("mcp server \"{}\" failed to start: {e}", self.name))?;

@@ -359,12 +359,17 @@ impl LspClient {
         root: &str,
         cmd: &(String, Vec<String>),
     ) -> Result<Arc<LspClient>, String> {
-        let mut child = Command::new(&cmd.0)
+        let mut child = Command::new(&cmd.0);
+        child
             .args(&cmd.1)
             .current_dir(root)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        // A language server is a user-configured program and talks over pipes: keep it off the
+        // terminal, so a server that does job control cannot stop the session.
+        crate::shell::detach_from_terminal(&mut child);
+        let mut child = child
             .spawn()
             .map_err(|e| format!("{} language server: {e}", def.language))?;
         let stdin = child.stdin.take().unwrap();

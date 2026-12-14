@@ -797,15 +797,19 @@ the `~/.tango/env` values exported. Long-running commands can be backgrounded (`
 `process_logs`, `process_stop` and `process_list` read and end them; the output a backgrounded run
 prints shows up in `process_logs` and in `tango bg`.
 
-Every command the tool starts — and every hook, background process and `/bg` child — runs in its
-**own session with no controlling terminal** (`setsid`), with stdin on `/dev/null` and output on
-pipes. That isolation is what keeps the session alive: without it a command that does job control
-(`zsh -ic …`, `ssh`, `less`, `vim`, a pager) can take the terminal's foreground group for itself,
-and when it exits the group points at a dead process group — the TUI's next read of stdin then
-raises `SIGTTIN`, which stops it, and its shell reports `suspended (tty input)` with no key pressed.
-A child that cannot open `/dev/tty` at all cannot do this. The child still leads its own process
-group (`pgid == pid`), so the timeout and interrupt paths keep killing the whole tree
-(`kill(-pid, …)`), and `tango bg`'s `/stop` still ends a background child and its descendants.
+Every command the tool starts — and every hook, background process, `/bg` child, `!cmd`, and
+language server or MCP server — runs in its **own session with no controlling terminal**
+(`setsid`), with stdin on `/dev/null` and output on pipes. That isolation is what keeps the session
+alive: without it a command that does job control (`zsh -ic …`, `ssh`, `less`, `vim`, a pager) can
+take the terminal's foreground group for itself, and when it exits the group points at a dead
+process group — the TUI's next read of stdin then raises `SIGTTIN`, which stops it, and its shell
+reports `suspended (tty input)` with no key pressed. A child that cannot open `/dev/tty` at all
+cannot do this. The child still leads its own process group (`pgid == pid`), so the timeout and
+interrupt paths keep killing the whole tree (`kill(-pid, …)`), and `tango bg`'s `/stop` still ends
+a background child and its descendants. The editor is the deliberate exception: `tcsetpgrp` only
+accepts a group in the terminal's own session, so `/nvim` and `/editor` share the session, get
+their own process group (a Ctrl+Z there stops the editor alone), and Tango takes the foreground
+back when they exit.
 
 ## Background processes
 

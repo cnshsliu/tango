@@ -239,6 +239,9 @@ impl Serve {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        // `!cmd` is user-typed and can be anything, so it gets the same isolation as the bash tool:
+        // a command that does job control must not be able to move the TUI's foreground group.
+        crate::shell::detach_from_terminal(&mut c);
         let mut child = match c.spawn() {
             Ok(ch) => ch,
             Err(e) => {
