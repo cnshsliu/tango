@@ -25486,6 +25486,52 @@ mod tests {
         assert!(app.status_segments_text().starts_with(" H "));
     }
 
+    /// P0-3's acceptance criterion: a model with no price table must read 未定价/unpriced, never a
+    /// confident ¥0.00 — which is indistinguishable from a subscription plan whose marginal cost
+    /// really is zero, and hides the fact that cost is simply invisible.
+    #[test]
+    fn an_unpriced_model_shows_unpriced_rather_than_a_zero() {
+        let mut app = App::new();
+        app.cost = 0.0;
+        app.cost_cny = Some(0.0);
+        app.cost_priced = false;
+        // the wording follows the UI language (the machine's locale here), so accept either —
+        // what matters is that it says *unpriced* rather than a confident zero
+        let unpriced = app.cost_text();
+        assert!(
+            unpriced == "unpriced" || unpriced == "未定价",
+            "an unpriced model must say so, not show a number: {unpriced}"
+        );
+        assert!(!unpriced.contains('¥'), "and never a currency figure: {unpriced}");
+
+        // a priced model shows the amount, CNY first and USD beside it
+        app.cost_priced = true;
+        app.cost = 1.2345;
+        app.cost_cny = Some(8.22);
+        assert_eq!(app.cost_text(), "¥8.22 ($1.2345)");
+
+        // a zero-cost plan is priced, so it shows ¥0.00 rather than unpriced — the two are
+        // different facts and the display keeps them apart
+        app.cost = 0.0;
+        app.cost_cny = Some(0.0);
+        assert_eq!(app.cost_text(), "¥0.00 ($0.0000)");
+    }
+
+    /// The CNY figure falls back to the rate when a frame predates the field (a resumed old
+    /// session, or a client that does not send it), so the status bar never goes blank.
+    #[test]
+    fn the_cost_falls_back_to_the_rate_when_the_frame_has_no_cny() {
+        let mut app = App::new();
+        app.cost_priced = true;
+        app.cost = 1.0;
+        app.cost_cny = None;
+        app.cny_rate = 6.66;
+        assert_eq!(app.cost_text(), "¥6.66 ($1.0000)");
+        // a nonsense rate must not zero or invert the figure
+        app.cny_rate = 0.0;
+        assert_eq!(app.cost_text(), "¥6.66 ($1.0000)");
+    }
+
     #[test]
     fn a_narrow_status_bar_drops_the_history_emoji_before_the_cost() {
         let mut app = App::new();

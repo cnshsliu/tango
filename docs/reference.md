@@ -774,9 +774,10 @@ finisher is charged nothing and never enters the parent's inbox. `serve status` 
 besides the combined `sessionTokens` / `totalCostUsd` it carries `mainUsage`, `subAgentUsage`,
 `mainCostUsd` and `subAgentCostUsd`.
 
-**Cost in CNY.** `turn_end`, `hello`, `status` and the headless `done` carry the same amounts in
-CNY beside the USD ones (`costCny`, `totalCostCny`, `mainCostCny`, `subAgentCostCny`) plus
-`costPriced` and `cnyRate`. `costUsd` and the `cost` tables stay the accounting unit and are
+**Cost in CNY.** `turn_end`, `hello`, `status`, and the headless `step_finish` and `done` carry the same amounts in
+CNY beside the USD ones (`costCny`, `totalCostCny`, `mainCostCny`, `subAgentCostCny`); the
+headless `step_finish` also carries `sessionCostCny`/`sessionCostUsd`, so a script sees what the
+run has spent so far without adding up the steps. `costPriced` and `cnyRate` ride along. `costUsd` and the `cost` tables stay the accounting unit and are
 unchanged; the CNY figures are the conversion at `cnyRate`. `costPriced: false` means the model has
 no price table — the UI must show 未定价/unpriced rather than a confident `0.00`, which is
 indistinguishable from a plan whose marginal cost really is zero.

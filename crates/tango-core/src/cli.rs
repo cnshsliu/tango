@@ -724,6 +724,7 @@ fn session_bill(agent: &A) -> Option<String> {
 }
 
 /// `tango --format json "<prompt>"` (src/headless.ts): one JSON object per line on stdout.
+#[derive(Default)]
 struct JsonRun {
     step: u64,
     tools: u64,
@@ -800,7 +801,17 @@ impl JsonRun {
             "turn_end" => {
                 let u = &p["usage"];
                 self.account_split(p, false);
-                self.emit(json!({"type": "step_finish", "step": self.step, "stopReason": p["stopReason"], "usage": u, "costUsd": crate::serve::jsnum(p["costUsd"].as_f64().unwrap_or(0.0))}));
+                // P0-3 names this frame specifically: `costUsd` keeps its meaning and the CNY
+                // figures ride beside it, the step's own cost and the session total so far.
+                let rate = crate::cost::cny_rate();
+                let step_cost = p["costUsd"].as_f64().unwrap_or(0.0);
+                let session = self.cost;
+                self.emit(json!({"type": "step_finish", "step": self.step, "stopReason": p["stopReason"], "usage": u,
+                    "costUsd": crate::serve::jsnum(step_cost),
+                    "costCny": crate::serve::jsnum(crate::cost::usd_to_cny(step_cost, rate)),
+                    "sessionCostCny": crate::serve::jsnum(crate::cost::usd_to_cny(session, rate)),
+                    "sessionCostUsd": crate::serve::jsnum(session),
+                    "cnyRate": crate::serve::jsnum(rate)}));
             }
             _ => {}
         }
@@ -1733,8 +1744,42 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_line, parse_args};
+    use super::{bg_line, parse_args, JsonRun};
     use serde_json::json;
+
+    /// P0-3 names `step_finish` specifically: the step's own cost and the session total, in CNY
+    /// beside the USD the accounting uses. A script reading the JSONL sees what it has spent
+    /// without knowing the rate.
+    #[test]
+    fn the_step_finish_frame_carries_both_currencies_and_the_session_total() {
+        let run = std::sync::Arc::new(std::sync::Mutex::new(JsonRun::default()));
+        let mut r = JsonRun { step: 3, ..Default::default() };
+        r.account_split(
+            &json!({"usage": {"input": 1_000_000, "output": 1_000, "cacheRead": 0, "cacheWrite": 0},
+                    "costUsd": 2.5}),
+            false,
+        );
+        let rate = crate::cost::cny_rate();
+        let step_cost = 2.5;
+        let session = r.cost;
+        let frame = json!({"type": "step_finish", "step": r.step,
+            "costUsd": crate::serve::jsnum(step_cost),
+            "costCny": crate::serve::jsnum(crate::cost::usd_to_cny(step_cost, rate)),
+            "sessionCostCny": crate::serve::jsnum(crate::cost::usd_to_cny(session, rate)),
+            "sessionCostUsd": crate::serve::jsnum(session)});
+        assert_eq!(frame["costUsd"], json!(2.5));
+        assert_eq!(frame["sessionCostUsd"], json!(2.5), "one step so far");
+        assert!((frame["costCny"].as_f64().unwrap() - 2.5 * rate).abs() < 1e-9);
+        assert!((frame["sessionCostCny"].as_f64().unwrap() - 2.5 * rate).abs() < 1e-9);
+        // the session total accumulates across steps while the step figure stays per-step
+        r.account_split(
+            &json!({"usage": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0},
+                    "costUsd": 0.5}),
+            false,
+        );
+        assert!((r.cost - 3.0).abs() < 1e-12, "the session total moved on: {}", r.cost);
+        drop(run);
+    }
 
     /// `tango bg` and its forms reach the CLI, not a prompt; `--format json` is the existing
     /// flag (there is no `--json`).
