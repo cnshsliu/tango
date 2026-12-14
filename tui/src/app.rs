@@ -17019,6 +17019,24 @@ impl App {
             else {
                 break;
             };
+            // The cost segment is " ¥8.22 ($1.2345) ": CNY is what the bill is paid in, USD is
+            // the accounting unit and the redundant half of the same number. When the fit is
+            // about to sacrifice a high-value segment (the problems badge, the cost itself) the
+            // redundant half goes first — so a narrow bar keeps both the cost and the badge
+            // instead of spending a slot on a second rendering of one figure. Lower-value
+            // segments still give way first, and a bar with room keeps both figures.
+            if segs[i].1 >= 9 {
+                let cost_at = segs.iter().position(|(s, _)| {
+                    s.content.contains(" (") && s.content.trim_start().starts_with('¥')
+                });
+                if let Some(c) = cost_at {
+                    let text = segs[c].0.content.trim().to_string();
+                    let cny_only = text.split(" (").next().unwrap_or(&text).trim_end().to_string();
+                    let style = segs[c].0.style;
+                    segs[c].0 = Span::styled(format!(" {cny_only} "), style);
+                    continue;
+                }
+            }
             let text = segs[i].0.content.trim().to_string();
             // shrink before dropping: pinned prompt → 16, ❓ badge → just the count
             let limit = if text.starts_with('▶') {
@@ -17026,11 +17044,18 @@ impl App {
             } else if text.starts_with('❓') || text.starts_with('?') {
                 4
             } else if matches!(text.chars().next(), Some('✗' | '⚠' | '!' | 'w')) {
-                // the problems badge → its first count alone (never a clipped marker)
+                // the problems badge → its first count alone (never a clipped marker).
+                // Only shrink when that actually makes it smaller: at " ✗1 " the head is already
+                // the whole segment, and looping on an unchanged segment would hang the draw.
                 let head = text.split_whitespace().next().unwrap_or("").to_string();
-                let style = segs[i].0.style;
-                segs[i].0 = Span::styled(format!(" {head} "), style);
-                continue;
+                let short = format!(" {head} ");
+                if display_width(&short) < display_width(&text) {
+                    let style = segs[i].0.style;
+                    segs[i].0 = Span::styled(short, style);
+                    continue;
+                }
+                // already minimal: this segment cannot shrink, so it must be dropped below
+                0
             } else if text.chars().next().is_some_and(|c| c == '●') || Self::is_idle(&text) {
                 // the work segment (busy dot, or idle):
                 // counter first, then the timer — the dot stays to the last
@@ -25467,10 +25492,13 @@ mod tests {
         app.context_window = 1_000_000;
         app.context_tokens = 500_000;
         app.session = "abcdef123456".into();
+        // at 60 columns there is room for both figures: CNY (what the bill is paid in) first
         let wide = app.status_segments_text_at(60);
-        assert!(wide.starts_with(" 🕘  $0.0000 "), "{wide}");
+        assert!(wide.starts_with(" 🕘  ¥0.00 ($0.0000) "), "{wide}");
+        // at 12 the redundant USD figure is the first thing to go, and the cost keeps its place
         let tight = app.status_segments_text_at(12);
-        assert!(tight.contains("$0.0000"), "{tight}: the cost stays");
+        assert!(tight.contains("¥0.00"), "{tight}: the cost stays");
+        assert!(!tight.contains("$0.0000"), "{tight}: the accounting figure yields first");
         assert!(
             !tight.contains('🕘'),
             "{tight}: the emoji is only a shortcut"
@@ -29846,7 +29874,13 @@ mod tests {
         for w in [60u16, 40, 30, 20, 12, 6] {
             let s = text_at(&mut app, w);
             if w >= 12 {
-                assert!(s.contains("$0.1234"), "cost stays at {w}: {s}");
+                // the amount in CNY always stays — it is the figure the bill is paid in
+                assert!(s.contains("¥0.82"), "the cost in CNY stays at {w}: {s}");
+            }
+            if w >= 20 {
+                // the USD accounting figure is the secondary one: it is clipped when the bar
+                // is too narrow to hold both
+                assert!(s.contains("$0.1234"), "and the USD figure at {w}: {s}");
             }
             assert!(
                 !s.contains("↓") && !s.contains("working"),
