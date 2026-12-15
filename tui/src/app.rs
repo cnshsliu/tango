@@ -6276,11 +6276,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             i += 1;
         }
         if !choice_options.is_empty() {
-            let question = if last_text.is_empty() {
-                // no question before ?choice: a label in the conversation's language
-                Self::waiting_label(self.chat_language())
-            } else {
+            // Whether the ask came with its own question. A bare `?choice` block does not: the
+            // panel then titles itself with the standing label (「Tango 在等你选择」), which
+            // describes the UI, not the decision — so it can title a panel but must never become a
+            // to-do row.
+            let has_question = !last_text.is_empty();
+            let question = if has_question {
                 last_text
+            } else {
+                Self::waiting_label(self.chat_language())
             };
             self.choices = Some(Choices {
                 question: question.clone(),
@@ -6292,10 +6296,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 quick: false,
             });
             self.choices_collapsed = false;
-            // unanswered choices are findable forever: park one per ask in todo
+            // A real ask is findable forever: park one per ask in todo. Only when it names what
+            // it is asking — a row reading 「Tango 在等你选择」 says the model is waiting, which is
+            // not something anyone can do, and it lingers long after the panel is gone.
             let already = self.todos.iter().any(|t| matches!(&t.kind,
                 TodoKind::Choice { question: q, options: o, .. } if *q == question && *o == choice_options));
-            if !already {
+            if has_question && !already {
                 self.todos.push(TodoItem {
                     kind: TodoKind::Choice {
                         question,
@@ -28192,7 +28198,7 @@ mod tests {
     fn unrelated_submit_hides_panel_keeps_todo() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.stream = "?choice\n1. 现在就改\n2. 不改".into();
+        app.stream = "要现在就改吗？\n?choice\n1. 现在就改\n2. 不改".into();
         app.commit_stream();
         app.submit_text(&mut serve, "先做另一件事".into(), vec![]);
         assert!(app.choices.is_none(), "panel steps aside for a new prompt");
@@ -28269,6 +28275,45 @@ mod tests {
     /// The list holds explicit items only. A reply ending on a bare question mark records
     /// nothing; what the model marks itself (`?choice`, `?suggest`) and what the user wrote
     /// (`/todo <text>`) still land, and still need to be handled one by one.
+    /// A `?choice` with no question of its own still arms the panel (the standing label titles
+    /// it, which is fine for something on screen right now), but it records **no** to-do row: a
+    /// row reading 「Tango 在等你选择」 describes the interface, and nobody can do that.
+
+    #[test]
+    fn a_choice_ask_without_a_question_arms_the_panel_but_adds_no_todo() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // the bare form: the marker is the first thing in the reply
+        app.stream = "?choice\n1. 走 A 方案\n2. 走 B 方案".into();
+        app.commit_stream();
+        assert!(app.choices.is_some(), "the panel still arms, so the ask is answerable now");
+        assert!(app.todos.is_empty(), "but the filler is not a to-do");
+        assert!(
+            !app.status_segments_text().contains("❓"),
+            "no badge from a row that was never added"
+        );
+        // and it does not arrive later either: the panel is transient, the list is not
+        app.submit_text(&mut serve, "先不动".into(), vec![]);
+        assert!(app.todos.is_empty());
+    }
+
+    /// The same block **with** its question is a real ask — naming a decision the user owes — so
+    /// it parks and stays findable, exactly as before.
+    #[test]
+    fn a_choice_ask_with_a_question_still_parks() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "这两个权重目录要合并成一个吗？\n?choice\n1. 合并\n2. 保持分开".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "a named ask is worth finding again");
+        assert!(app.status_segments_text().contains("❓"));
+        let parked = match &app.todos[0].kind {
+            TodoKind::Choice { question, .. } => question.clone(),
+            other => panic!("expected a choice row, got {other:?}"),
+        };
+        assert!(parked.contains("合并成一个"), "the row carries the real question: {parked}");
+    }
+
     #[test]
     fn only_explicit_items_reach_the_list() {
         let mut app = App::new();
@@ -28279,7 +28324,7 @@ mod tests {
         assert!(app.todos.is_empty(), "and it is not a to-do either");
 
         // an explicit choice parks and survives an unrelated prompt
-        app.stream = "?choice\n1. 改\n2. 不改".into();
+        app.stream = "要按这个方案改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
         assert_eq!(app.todos.len(), 1);
         assert!(app.status_segments_text().contains("❓"), "badge via the explicit row");
@@ -29622,7 +29667,7 @@ mod tests {
     fn todo_with_text_adds_a_note_without_opening_the_manager() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.stream = "?choice\n1. 提交\n2. 再看看".into();
+        app.stream = "要现在提交吗？\n?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
         // `/todo <text>`: a note goes in ahead of the model's items, and the prompt stays
         // yours — recording is not managing
@@ -29840,7 +29885,7 @@ mod tests {
         assert!(app.todos.is_empty());
         assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
         // enter on a choice re-opens its panel and closes the dialog
-        app.stream = "?choice\n1. 提交\n2. 再看看".into();
+        app.stream = "要现在提交吗？\n?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         app.run_slash("/todo", &mut serve);
@@ -29913,7 +29958,7 @@ mod tests {
         assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
 
         // expand re-opens a parked choice's panel
-        app.stream = "?choice\n1. 提交\n2. 再看看".into();
+        app.stream = "要现在提交吗？\n?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         assert!(app.choices.is_none());

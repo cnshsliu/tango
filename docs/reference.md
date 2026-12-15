@@ -1017,16 +1017,20 @@ is code, never a directive.
 
 | marker | shape | what it does |
 |---|---|---|
-| `?choice` | marker line, then `\| preview` rows and `1. label` options (a 3-space-indented line annotates the option above it) | the panel the person answers; the picked option becomes the next prompt |
+| `?choice` | marker line, then `\| preview` rows and `1. label` options (a 3-space-indented line annotates the option above it) | the panel the person answers; the picked option becomes the next prompt. With a question of its own it also parks a `/todo` row; a bare block parks nothing (its panel title 「Tango 在等你选择」 is UI state, not a task) |
 | `?todos` | marker line, then one item per line | every **task-shaped** item is added to `/todo` without per-item confirmation; the chat previews the first five and folds the rest into a clickable line. A line phrased as a question or an offer is skipped, and the skip is announced by count — the list holds things to do |
 | `?prune` | marker line, then one **row number** per line | retires those `/todo` rows. Written in reply to `/todo update`, which is the only thing that starts a review; a `?prune` with no review pending is ignored. The TUI applies it (rows are also dropped by `x`, by `/todo rm <n>`, or by `?done` when the note itself was the task) |
 | `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item — unless it is phrased as a question or an offer, which is shown but not recorded |
 | `?done` | closes a line (`?done`, `✓ ?done`, `已补测试 ?done`) | retires the to-do the current turn is working on — judged by the work being finished, not by the Enter that sent it |
 
-The list is fed by **explicit intent only**: the user's own notes, and the markers above. A reply
-ending on a bare question mark records nothing — inferring a task from trailing punctuation was a
-guess, and it filled the panel with offers (「要不要我顺手…？」) that the user never asked to track.
-`is_not_a_task` in `tui/src/app.rs` is the single place that decides, applied to the blocks too.
+The list is fed by **explicit intent only**: the user's own notes, and the markers above — when the
+mark names an actual task. A reply ending on a bare question mark records nothing (inferring a task
+from trailing punctuation was a guess, and it filled the panel with offers the user never asked to
+track), and a `?choice` block with no question of its own records nothing either: its row would read
+「Tango 在等你选择」, which describes the interface, not a decision anyone can act on. The panel still
+arms from such a block, so the ask stays answerable; the options also remain in the chat.
+`is_not_a_task` in `tui/src/app.rs` is the single place that decides the shape, applied to the blocks
+too.
 
 ## Permissions rules
 
