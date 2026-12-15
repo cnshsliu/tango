@@ -963,6 +963,27 @@ spent and carry on. `budget.hard` (or `--budget-hard`) makes them stop instead. 
 that parks on an unanswerable dialog produces nothing at all, which is worse than one that
 overspends while nobody is watching.
 
+**Calibrated against this machine's own history.** The defaults were checked against every session
+on disk (676 with priced usage), not chosen by feel:
+
+| line | fires in | share of that session's spend already gone (median) | touches |
+|---|---:|---:|---:|
+| cost-compact ¥20 | 20 sessions | 44.6% | 3.0% of sessions |
+| warn ¥50 | 10 sessions | 27.3% | 1.5% |
+| pause ¥100 | 7 sessions | 22.6% | 1.0% |
+| per-call ¥2 | 4.08% of 48,790 requests | — | — |
+
+The three lines fire *early* — at 22–45% of a session's final spend, not after it — and they touch
+1–3% of sessions, so ordinary work never sees them (the median session costs ¥0.03, p90 ¥1.46).
+The handoff nudge fires in 70% of sessions that pass ¥20, and in the expensive ones it lands at
+2.6–16% of final spend. It stays silent in the two sessions that spent ¥20+ without ever
+committing (¥44 in total, 0.8% of the spend) — those were scratch work in a temp directory, where
+the spec's own gate ("完成一个可交付阶段") does not apply.
+
+The per-call line is the one worth watching: at ¥2 it flags 4% of requests, and the worst single
+request on record estimated ¥8.14. A context of 200K tokens on a ¥10/M model is already over it,
+which is the case it exists for.
+
 **Checked against the real bill.** The cost model is verified against the upstream account's own
 export (35,761 billed requests, 2026-12-14), not only against its own arithmetic: solving the four
 rates from that account's `claude-opus-5-5` data gives the catalogue ¥4 input / ¥20 output /
