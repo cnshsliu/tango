@@ -1018,10 +1018,15 @@ is code, never a directive.
 | marker | shape | what it does |
 |---|---|---|
 | `?choice` | marker line, then `\| preview` rows and `1. label` options (a 3-space-indented line annotates the option above it) | the panel the person answers; the picked option becomes the next prompt |
-| `?todos` | marker line, then one item per line | every item is added to `/todo` without per-item confirmation; the chat previews the first five and folds the rest into a clickable line |
+| `?todos` | marker line, then one item per line | every **task-shaped** item is added to `/todo` without per-item confirmation; the chat previews the first five and folds the rest into a clickable line. A line phrased as a question or an offer is skipped, and the skip is announced by count — the list holds things to do |
 | `?prune` | marker line, then one **row number** per line | retires those `/todo` rows. Written in reply to `/todo update`, which is the only thing that starts a review; a `?prune` with no review pending is ignored. The TUI applies it (rows are also dropped by `x`, by `/todo rm <n>`, or by `?done` when the note itself was the task) |
-| `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item |
+| `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item — unless it is phrased as a question or an offer, which is shown but not recorded |
 | `?done` | closes a line (`?done`, `✓ ?done`, `已补测试 ?done`) | retires the to-do the current turn is working on — judged by the work being finished, not by the Enter that sent it |
+
+The list is fed by **explicit intent only**: the user's own notes, and the markers above. A reply
+ending on a bare question mark records nothing — inferring a task from trailing punctuation was a
+guess, and it filled the panel with offers (「要不要我顺手…？」) that the user never asked to track.
+`is_not_a_task` in `tui/src/app.rs` is the single place that decides, applied to the blocks too.
 
 ## Permissions rules
 

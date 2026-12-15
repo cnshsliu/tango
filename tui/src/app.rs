@@ -1196,8 +1196,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/todo [text|编号|rm 编号|update|show|hide]",
-        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo rm 2 把第 2 条移出列表 · /todo update 让模型复核整份清单（哪些已在过程中做完、哪些是新增的）",
-        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo rm 2 drops row 2 · /todo update has the model review the whole list (what got solved along the way, what the work turned up)",
+        "记一条**明确的待办事项**（/todo 买菜）· /todo 2 直接去做第 2 条 · /todo rm 2 移出第 2 条 · /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
+        "Add an explicit to-do (/todo buy milk) · /todo 2 works that row · /todo rm 2 drops row 2 · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
     ),
     (
         "/problems",
@@ -1930,6 +1930,39 @@ fn is_offer_to_act(line: &str) -> bool {
     EN.iter().any(|p| loose.contains(p))
 }
 
+/// A to-do row must name **something to do**. Two shapes are not that, however they arrived:
+///
+/// - an offer to act on the user's behalf (`要不要我顺手…？`) — the answer is usually 不用了;
+/// - a question (`是否需要加一层缓存？`, `Is the token cache shared?`) — it waits on a decision or
+///   a fact, so as a row it reads like owed work that can never be completed by doing it.
+///
+/// Applied to the model's own `?todos` / `?suggest` blocks as well: the marker says *record this*,
+/// and a model that records a question has asked for the wrong thing under this rule. Skipped lines
+/// are counted out loud rather than dropped in silence.
+fn is_not_a_task(line: &str) -> bool {
+    if is_offer_to_act(line) {
+        return true;
+    }
+    let s = line
+        .trim()
+        .trim_start_matches(['-', '*', '>', '·', ' '])
+        .trim_end_matches(['*', '_', '`', ' ', '」', '』', '）', ')'])
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return false;
+    }
+    if s.ends_with('?') || s.ends_with('？') {
+        return true;
+    }
+    // a leading 是否/能不能 marks a question even when the writer dropped the mark
+    let tight: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    ["是否", "要不要", "需不需要", "能不能", "有没有", "用不用"]
+        .iter()
+        .any(|p| tight.starts_with(p))
+}
+
+
 fn note_slot(todos: &[TodoItem]) -> usize {
     todos
         .iter()
@@ -1964,11 +1997,6 @@ enum TodoKind {
         options: Vec<ChoiceOption>,
     },
     Suggest {
-        text: String,
-    },
-    /// heuristic: the reply ended on a plain question with no marker — answered by
-    /// whatever the user sends next, so it auto-retires on any prompt
-    Question {
         text: String,
     },
     /// the user's own note from `/todo <text>`; stays until done and dropped
@@ -2024,7 +2052,6 @@ enum FullAccessAction {
 enum TodoAction {
     Expand(usize), // re-open this unanswered choice's option panel
     Run(usize),    // act on a suggestion: send "执行这条建议" as the next prompt
-    Reply(usize),  // preload a heuristic question into the input box for answering
     Drop(usize),   // dismiss without acting
     Done(usize),   // a note: mark done — it leaves the list
     Work(usize),   // a note: send its text as the next prompt — go do it
@@ -4543,17 +4570,6 @@ impl App {
         true
     }
 
-    /// Answer a heuristic question: preload its text into the input box for editing.
-    fn reply_question(&mut self, idx: usize) {
-        if let Some(TodoKind::Question { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
-            self.todos.remove(idx);
-            self.input = text.chars().collect();
-            self.cursor = self.input.len();
-            self.todo_manage = false;
-            self.todo_buttons.clear();
-        }
-    }
-
     /// The user's notes live in `<tango home>/todos.json`, keyed by working directory, so they
     /// survive `/restart` and `/new`. Other todo kinds belong to the conversation.
     fn notes_file(&self) -> Option<std::path::PathBuf> {
@@ -4707,7 +4723,6 @@ impl App {
                 TodoKind::Note { .. } => "",
                 TodoKind::Choice { .. } => "  ← 待你回答的问题",
                 TodoKind::Suggest { .. } => "  ← 模型的建议",
-                TodoKind::Question { .. } => "  ← 悬着的问题",
             };
             let text = self.todo_head(i);
             list.push_str(&format!("{}. {}{}\n", i + 1, text.replace('\n', " "), kind));
@@ -4813,7 +4828,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Some(TodoKind::Note { text, .. }) => text.clone(),
             Some(TodoKind::Choice { question, .. }) => question.clone(),
             Some(TodoKind::Suggest { text }) => text.clone(),
-            Some(TodoKind::Question { text }) => text.clone(),
             None => String::new(),
         };
         s.chars().take(40).collect()
@@ -4822,7 +4836,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn todo_primary(&self, i: usize) -> TodoAction {
         match self.todos.get(i).map(|t| &t.kind) {
             Some(TodoKind::Suggest { .. }) => TodoAction::Run(i),
-            Some(TodoKind::Question { .. }) => TodoAction::Reply(i),
             Some(TodoKind::Choice { .. }) => TodoAction::Expand(i),
             _ => TodoAction::Work(i),
         }
@@ -4832,7 +4845,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         match action {
             TodoAction::Expand(i) => self.expand_choice(i),
             TodoAction::Run(i) => self.run_suggestion(serve, i),
-            TodoAction::Reply(i) => self.reply_question(i),
             TodoAction::Done(i) => {
                 // a finished note leaves the list entirely — no struck-through archive
                 if matches!(self.todos.get(i).map(|t| &t.kind), Some(TodoKind::Note { .. })) {
@@ -6166,11 +6178,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let (more, j) = markers::todos_items(&lines, i);
                 items.extend(more.into_iter().map(String::from));
                 if !items.is_empty() {
-                    let n = items.len();
-                    self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
-                    // every item lands in /todo; the chat only previews the first few so a long
-                    // block does not flood the conversation
-                    for (k, text) in items.iter().enumerate() {
+                    // a to-do names something to DO: an offer or a question is split out here and
+                    // reported, not recorded
+                    let tasks: Vec<String> = items.iter().filter(|s| !is_not_a_task(s)).cloned().collect();
+                    let skipped = items.len() - tasks.len();
+                    let n = tasks.len();
+                    if n > 0 {
+                        self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
+                    }
+                    // the chat previews the first few so a long block does not flood the conversation
+                    for (k, text) in tasks.iter().enumerate() {
                         if k < TODOS_RENDER_CAP {
                             self.push(format!("  {}. {}", k + 1, text), Tone::Muted);
                         }
@@ -6186,6 +6203,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         let rest = n - TODOS_RENDER_CAP;
                         self.push(
                             tr!("  … 其余 {rest} 项已入待办 · /todo 查看" | "  … {rest} more in /todo"),
+                            Tone::Muted,
+                        );
+                    }
+                    if skipped > 0 {
+                        self.push(
+                            tr!("  （{skipped} 条是提问或提议，不是待办，未记入）" | "  ({skipped} were a question or an offer, not a to-do: skipped)"),
                             Tone::Muted,
                         );
                     }
@@ -6214,9 +6237,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if !rest.is_empty() {
                     let suggestion = rest.to_string();
                     self.push(suggestion.clone(), Tone::Muted);
-                    if !self.todos.iter().any(
-                        |t| matches!(&t.kind, TodoKind::Suggest { text } if *text == suggestion),
-                    ) {
+                    if is_not_a_task(&suggestion) {
+                        // shown as the model wrote it, but it is a question/offer, not a task
+                        self.push(
+                            t("（上面这条是提问或提议，未记入待办）", "（that line is a question or an offer, so it is not on the to-do list）"),
+                            Tone::Muted,
+                        );
+                    } else if !self.todos.iter()
+                        .any(|t| matches!(&t.kind, TodoKind::Suggest { text } if *text == suggestion))
+                    {
                         self.todos.push(TodoItem {
                             kind: TodoKind::Suggest { text: suggestion },
                         });
@@ -6275,23 +6304,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     },
                 });
             }
-        } else if s.trim_end().ends_with('？') || s.trim_end().ends_with('?') {
-            // plain question, no marker — heuristic: park it as an answerable todo row
-            // (any next prompt counts as the answer, so it can never go stale)
-            let text = s.trim_end().lines().last().unwrap_or("").trim().to_string();
-            // an offer to do something extra is not a to-do the user owes (see `is_offer_to_act`)
-            if !text.is_empty()
-                && !is_offer_to_act(&text)
-                && !self
-                    .todos
-                    .iter()
-                    .any(|t| matches!(&t.kind, TodoKind::Question { text: q } if *q == text))
-            {
-                self.todos.push(TodoItem {
-                    kind: TodoKind::Question { text },
-                });
-            }
         }
+        // A reply that merely ends on a question mark is NOT recorded. The list holds explicit
+        // to-do items only: the user's own notes (`/todo <text>`, todos.json) and what the model
+        // marks itself (`?choice`, `?suggest`, `?todos`). Inferring a task from trailing
+        // punctuation was a guess, and it was wrong often enough to be noise — a closing
+        // 要不要我顺手…？ is an offer, and a question about the work is a question, not a task.
     }
 
     /// Keep a markdown table as `| cell | cell |` rows. Column widths depend on the
@@ -10061,11 +10079,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.turn_chars = 0;
         self.last_output = self.turn_started;
         // a new prompt answers whatever was on screen; an unanswered choice stays
-        // parked in todo for explicit handling, but heuristic trailing questions
-        // count any prompt as their answer
+        // parked in todo for explicit handling
         self.choices = None;
-        self.todos
-            .retain(|t| !matches!(t.kind, TodoKind::Question { .. }));
         // a queued own answer (Tab or the own-answer line while a turn ran) settles its ask
         // like one sent at once, and the model gets the words alone, lead-in or not
         let text = match Self::split_tab_lead(text.trim_start()) {
@@ -15989,14 +16004,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         TodoAction::Run(i),
                         TodoAction::Drop(i),
                     ),
-                    TodoKind::Question { text } => (
-                        "？",
-                        text.clone(),
-                        t("[答复]", "[Answer]"),
-                        t("[忽略]", "[Dismiss]"),
-                        TodoAction::Reply(i),
-                        TodoAction::Drop(i),
-                    ),
                     TodoKind::Note { text, done } => (
                         if ascii {
                             if *done { "x" } else if self.working_todo.as_deref() == Some(text.as_str()) { "~" } else { "o" }
@@ -16310,7 +16317,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let (badge, text) = match &item.kind {
                     TodoKind::Choice { question, .. } => (if ascii { "?" } else { "❓" }, question.clone()),
                     TodoKind::Suggest { text } => (if ascii { "*" } else { "💡" }, text.clone()),
-                    TodoKind::Question { text } => ("？", text.clone()),
                     TodoKind::Note { text, done } => (
                         if ascii { if *done { "x" } else { "o" } } else if *done { "☑" } else { "☐" },
                         text.clone(),
@@ -28229,16 +28235,20 @@ mod tests {
         }
     }
 
-    /// A question the model genuinely needs answered still parks: it is blocking, and any next
-    /// prompt retires it, so the row is real memory rather than noise.
+    /// A question — even one the model genuinely needs answered — is not a to-do. It waits on the
+    /// user, and a row in that panel reads as owed work that no action can complete.
     #[test]
-    fn a_genuine_question_still_parks() {
+    fn a_plain_question_is_not_recorded() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.stream = "这台机器上的权重目录是哪个，或者你想让我用默认路径？".into();
+        app.stream = "这台机器上的权重目录是哪个？".into();
         app.commit_stream();
-        assert_eq!(app.todos.len(), 1, "a question about facts still parks");
-        assert!(matches!(&app.todos[0].kind, TodoKind::Question { .. }));
+        assert!(app.todos.is_empty(), "a question never becomes a row");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("权重目录")),
+            "but it is still readable in the chat"
+        );
+        assert!(!app.status_segments_text().contains("❓"), "no badge from a question");
     }
 
     /// The classifier is narrow on purpose: a sentence about what the WORK requires is not an
@@ -28256,70 +28266,104 @@ mod tests {
         assert!(!is_offer_to_act(""));
     }
 
+    /// The list holds explicit items only. A reply ending on a bare question mark records
+    /// nothing; what the model marks itself (`?choice`, `?suggest`) and what the user wrote
+    /// (`/todo <text>`) still land, and still need to be handled one by one.
     #[test]
-    fn trailing_question_lands_in_todo_and_retires_on_any_reply() {
+    fn only_explicit_items_reach_the_list() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.stream = "所以要把这个修掉吗？".into();
         app.commit_stream();
         assert!(app.choices.is_none(), "a plain question is not a ?choice");
-        assert!(app.status_segments_text().contains("❓"), "badge via todo");
-        assert!(matches!(
-            &app.todos[0].kind,
-            TodoKind::Question { text } if text == "所以要把这个修掉吗？"
-        ));
-        // a heuristic question is answered by whatever the user sends next…
-        app.submit_text(&mut serve, "修吧".into(), vec![]);
-        assert!(
-            app.todos.is_empty(),
-            "any reply answers a trailing question"
-        );
-        // …while strict items (choice/suggest) still need per-item handling
+        assert!(app.todos.is_empty(), "and it is not a to-do either");
+
+        // an explicit choice parks and survives an unrelated prompt
         app.stream = "?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
+        assert!(app.status_segments_text().contains("❓"), "badge via the explicit row");
+        // an explicit suggestion parks too
         app.stream = "另外 ?suggest 补个测试".into();
         app.commit_stream();
+        assert_eq!(app.todos.len(), 2);
+        // and a new prompt answers the on-screen panel without clearing the list
         app.submit_text(&mut serve, "别的事".into(), vec![]);
         assert_eq!(
             app.todos.len(),
             2,
-            "strict markers survive an unrelated prompt"
+            "explicit items need per-item handling, not any prompt"
         );
     }
 
+    /// The shape rule applies to the model's own blocks too: `?todos` says *record this*, and a
+    /// recorded question or offer is the wrong thing under this rule. Skipped lines are counted out
+    /// loud, so nothing vanishes without a trace.
     #[test]
-    fn todo_manage_reply_button_loads_question_into_input() {
-        use ratatui::{Terminal, backend::TestBackend};
+    fn a_todos_block_records_tasks_and_skips_questions_and_offers() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.stream = "要继续吗？".into();
+        app.stream = "?todos\n- 预下载 DINOv3 权重\n- 是否需要把 ltx-2 也预先拉一遍？\n- 要不要我顺手清掉旧快照？\n- 补冷启动回归测试\n".into();
         app.commit_stream();
-        app.run_slash("/todo", &mut serve);
-        {
-            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
-            terminal.draw(|f| app.draw(f)).unwrap();
-        }
-        let (reply, _): (Rect, TodoAction) = app
-            .todo_buttons
+        let kept: Vec<String> = app
+            .todos
             .iter()
-            .find(|(_, act)| matches!(act, TodoAction::Reply(_)))
-            .cloned()
-            .unwrap();
-        app.handle(
-            Event::Mouse(crossterm::event::MouseEvent {
-                kind: crossterm::event::MouseEventKind::Down(MouseButton::Left),
-                column: reply.x + 2,
-                row: reply.y,
-                modifiers: KeyModifiers::NONE,
-            }),
-            &mut serve,
-        );
-        let typed: String = app.input.iter().collect();
+            .filter_map(|x| match &x.kind {
+                TodoKind::Suggest { text } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            typed, "要继续吗？",
-            "reply preloads the question for editing"
+            kept,
+            vec!["预下载 DINOv3 权重", "补冷启动回归测试"],
+            "only the two real tasks: {kept:?}"
         );
-        assert!(app.todos.is_empty(), "replying retires the question");
+        let lines = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(lines.contains("已记入待办 2 项"), "{lines}");
+        assert!(lines.contains("2 条是提问或提议"), "the skip is announced: {lines}");
+    }
+
+    /// A `?suggest` phrased as a question is shown but not parked.
+    #[test]
+    fn a_question_shaped_suggestion_is_not_parked() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "?suggest 是否应该把权重目录改到外置盘？".into();
+        app.commit_stream();
+        assert!(app.todos.is_empty(), "the question shape wins over the marker");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("未记入待办")),
+            "and the reason is said"
+        );
+        // a real suggestion still records
+        app.stream = "?suggest 把权重目录改到外置盘".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
+    }
+
+    /// The shape classifier: what counts as a task.
+    #[test]
+    fn a_task_is_an_action_not_a_question() {
+        for ask in [
+            "要不要我顺手把权重也下载好？",
+            "是否需要加一层缓存？",
+            "Is the token cache shared?",
+            "能不能先跑一遍测试？",
+            "**要不要**我清掉旧快照？",
+            "- 需不需要补测试？",
+        ] {
+            assert!(is_not_a_task(ask), "read as a task, but is not: {ask}");
+        }
+        for task in [
+            "预下载 DINOv3 权重",
+            "把权重目录改到外置盘",
+            "补冷启动回归测试",
+            "Fix the tokenizer path",
+            "这个字段要必填吗，先按必填处理",
+        ] {
+            assert!(!is_not_a_task(task), "a real task was skipped: {task}");
+        }
+        assert!(!is_not_a_task(""));
     }
 
     #[test]
