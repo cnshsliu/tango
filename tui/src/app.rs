@@ -1195,9 +1195,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Ask a side question about the current context; it is not written to the session",
     ),
     (
-        "/todo [text|编号|show|hide]",
-        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · 待办和备查默认常驻输入框上方，/todo hide 关掉",
-        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · the list and /someday notes stand above the input by default (/todo hide closes it)",
+        "/todo [text|编号|rm 编号|show|hide]",
+        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo rm 2 把第 2 条移出列表 · 待办和备查默认常驻输入框上方，/todo hide 关掉",
+        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo rm 2 drops row 2 · the list and /someday notes stand above the input by default (/todo hide closes it)",
     ),
     (
         "/problems",
@@ -4627,6 +4627,18 @@ impl App {
     /// A /todo row button (click or key): expand / run / reply, or drop.
     /// What "go do this row" means for each kind of entry: a note is worked, a suggestion is
     /// run, a question is answered, a choice is expanded.
+    /// The one-line label of the i-th row, for a message that names what it removed.
+    fn todo_head(&self, i: usize) -> String {
+        let s = match self.todos.get(i).map(|t| &t.kind) {
+            Some(TodoKind::Note { text, .. }) => text.clone(),
+            Some(TodoKind::Choice { question, .. }) => question.clone(),
+            Some(TodoKind::Suggest { text }) => text.clone(),
+            Some(TodoKind::Question { text }) => text.clone(),
+            None => String::new(),
+        };
+        s.chars().take(40).collect()
+    }
+
     fn todo_primary(&self, i: usize) -> TodoAction {
         match self.todos.get(i).map(|t| &t.kind) {
             Some(TodoKind::Suggest { .. }) => TodoAction::Run(i),
@@ -7262,6 +7274,43 @@ impl App {
                     self.todo_persist = false;
                     self.save_panel_flag(false);
                     self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
+                } else if note.eq_ignore_ascii_case("rm") || note == "删除" {
+                    // bare `rm` with no number: a usage line, not a to-do called "rm". (The
+                    // space-taking form below cannot catch it, and falling through would add
+                    // the word itself as a note.)
+                    let n = self.todos.len();
+                    self.push(
+                        tr!("用法：/todo rm <编号>（当前 {n} 条）· /todo 查看" | "Usage: /todo rm <number> ({n} on the list) · /todo shows them"),
+                        Tone::Warning,
+                    );
+                } else if let Some(num) = note
+                    .strip_prefix("rm ")
+                    .or_else(|| note.strip_prefix("RM "))
+                    .or_else(|| note.strip_prefix("删除 "))
+                {
+                    // `/todo rm <num>` drops that row, whatever kind it is — the other actions
+                    // *use* a row (work it, answer it, expand it), so removing one had no way in
+                    // short of marking a note done.
+                    match num.trim().parse::<usize>() {
+                        Ok(idx) if idx >= 1 && idx <= self.todos.len() => {
+                            let head = self.todo_head(idx - 1);
+                            self.todos.remove(idx - 1);
+                            // the notes are the persisted half; the rest live only in this session
+                            self.save_notes();
+                            self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
+                            self.push(
+                                tr!("已移出待办：{head}" | "Removed from the to-do list: {head}"),
+                                Tone::Muted,
+                            );
+                        }
+                        _ => {
+                            let n = self.todos.len();
+                            self.push(
+                                tr!("用法：/todo rm <编号>（当前 {n} 条）· /todo 查看" | "Usage: /todo rm <number> ({n} on the list) · /todo shows them"),
+                                Tone::Warning,
+                            );
+                        }
+                    }
                 } else if let Ok(idx) = note.parse::<usize>() {
                     let n = self.todos.len();
                     if idx == 0 || idx > n {
@@ -21349,6 +21398,81 @@ mod tests {
     }
 
     #[test]
+    /// `/todo rm <num>` drops that row by number. The other actions *use* a row (work it,
+    /// answer it, expand it), so before this there was no way to get rid of one except marking
+    /// a note done — which is a lie for a row you simply do not want.
+    #[test]
+    fn todo_rm_drops_the_numbered_row_and_saves() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-rm-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 第一条", &mut serve);
+        app.run_slash("/todo 第二条", &mut serve);
+        app.run_slash("/todo 第三条", &mut serve);
+        assert_eq!(app.todos.len(), 3);
+
+        app.run_slash("/todo rm 2", &mut serve);
+        assert_eq!(app.todos.len(), 2, "one row gone");
+        let texts: Vec<String> = app
+            .todos
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TodoKind::Note { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["第一条", "第三条"], "the SECOND one went: {texts:?}");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("第二条") && l.text.contains("已移出")),
+            "and the chat says which one"
+        );
+        // the file follows: a reload sees two notes
+        let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
+        assert!(!saved.contains("第二条"), "the removed note is gone from the file: {saved}");
+        assert!(saved.contains("第一条") && saved.contains("第三条"));
+
+        // out-of-range and malformed are refused, not panics, and change nothing
+        let before = app.todos.len();
+        for bad in ["/todo rm 0", "/todo rm 9", "/todo rm", "/todo rm x"] {
+            app.run_slash(bad, &mut serve);
+            assert_eq!(app.todos.len(), before, "{bad} changed the list");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Removing a model row works too — a `?choice`, a `?suggest` or a heuristic question is
+    /// not a note, and `x` ([完成]) only ever handled notes.
+    #[test]
+    fn todo_rm_drops_a_model_row_as_well_as_a_note() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "换掉这个索引".into() } });
+        app.todos.push(TodoItem::note("我自己的笔记"));
+        assert_eq!(app.todos.len(), 2);
+        app.run_slash("/todo rm 1", &mut serve);
+        assert_eq!(app.todos.len(), 1, "the suggestion went");
+        assert!(matches!(&app.todos[0].kind, TodoKind::Note { text, .. } if text == "我自己的笔记"));
+    }
+
+    /// `rm` must not shadow a plain number: `/todo 2` still *works* row 2.
+    #[test]
+    fn todo_rm_does_not_break_the_plain_number_form() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-num-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 只此一条", &mut serve);
+        app.run_slash("/todo 1", &mut serve);
+        assert_eq!(app.todos.len(), 1, "working a row does not remove it");
+        assert!(app.working_todo.is_some(), "and it is being worked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn the_todo_manager_is_inside_the_input_box_and_carries_the_kept_ideas() {
         use ratatui::{Terminal, backend::TestBackend};
         let dir = std::env::temp_dir().join(format!("tango-todo-mgr-{}", std::process::id()));
