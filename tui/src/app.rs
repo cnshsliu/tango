@@ -12351,14 +12351,39 @@ impl App {
                             } else {
                                 String::new()
                             };
+                            // The cost in CNY first (the currency the bill is paid in), USD beside
+                            // it (the accounting unit), or 未定价/unpriced when the model has no
+                            // price table — never a confident $0.0000 for a price we do not know.
+                            let usd = d["totalCostUsd"].as_f64().unwrap_or(0.0);
+                            let priced = d["costPriced"].as_bool().unwrap_or(true);
+                            let rate = d["cnyRate"].as_f64().filter(|r| *r > 0.0).unwrap_or(6.66);
+                            let money = if !priced {
+                                tr!("未定价" | "unpriced")
+                            } else {
+                                let cny = d["totalCostCny"].as_f64().unwrap_or(usd * rate);
+                                format!("¥{cny:.2} (${usd:.4})")
+                            };
+                            // the main/sub split, when a sub-agent actually spent something
+                            let sub = d["subAgentCostUsd"].as_f64().unwrap_or(0.0);
+                            let split = if sub > 0.0 && priced {
+                                let sub_cny = d["subAgentCostCny"]
+                                    .as_f64()
+                                    .unwrap_or(sub * rate);
+                                tr!(
+                                    " · 子代理 ¥{:.2}" | " · sub-agents ¥{:.2}",
+                                    sub_cny
+                                )
+                            } else {
+                                String::new()
+                            };
                             self.push(
                                 tr!(
-                                    "session {} · {} · {} · {} msgs · ${:.4} · tokens 入{} 出{}{cache_note} · {}" | "session {} · {} · {} · {} msgs · ${:.4} · tokens in {} out {}{cache_note} · {}",
+                                    "session {} · {} · {} · {} msgs · {} · tokens 入{} 出{}{cache_note}{split} · {}" | "session {} · {} · {} · {} msgs · {} · tokens in {} out {}{cache_note}{split} · {}",
                                     d["sessionId"].as_str().unwrap_or("?"),
                                     d["model"].as_str().unwrap_or("?"),
                                     d["mode"].as_str().unwrap_or("?"),
                                     d["contextMessages"].as_u64().unwrap_or(0),
-                                    d["totalCostUsd"].as_f64().unwrap_or(0.0),
+                                    money,
                                     tin,
                                     tout,
                                     d["cwd"].as_str().unwrap_or("?"),
@@ -25564,6 +25589,58 @@ mod tests {
         app.turn_cost_usd = 0.5;
         let fallback = app.cost_text();
         assert!(fallback.contains("¥3.33"), "0.5 × 6.66 = 3.33: {fallback}");
+    }
+
+    /// `/cost` (the status reply) shows the cost the way the rest of the UI does: CNY first with
+    /// USD beside it, 未定价/unpriced when there is no price table, and the sub-agent share only
+    /// when a sub-agent actually spent something.
+    #[test]
+    fn the_cost_command_shows_cny_and_the_unpriced_state() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.pending.push((1, Pending::Status));
+        app.frame(json!({"type": "result", "id": 1, "ok": true, "data": {
+            "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
+            "contextMessages": 7,
+            "totalCostUsd": 1.2345, "totalCostCny": 8.22, "costPriced": true, "cnyRate": 6.66,
+            "subAgentCostUsd": 0.5, "subAgentCostCny": 3.33,
+            "sessionTokens": {"input": 1000, "output": 200, "cacheRead": 400}
+        }}), &mut serve);
+        let text = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("¥8.22"), "CNY first: {text}");
+        assert!(text.contains("$1.2345"), "USD beside it: {text}");
+        assert!(text.contains("¥3.33"), "the sub-agent share: {text}");
+
+        // an unpriced model says so rather than showing a confident ¥0.00
+        let mut app2 = App::new();
+        let mut serve2 = Serve::mock();
+        app2.pending.push((2, Pending::Status));
+        app2.frame(json!({"type": "result", "id": 2, "ok": true, "data": {
+            "sessionId": "abc12345", "model": "m/free", "mode": "ask", "cwd": "/tmp",
+            "contextMessages": 3,
+            "totalCostUsd": 0.0, "totalCostCny": 0.0, "costPriced": false, "cnyRate": 6.66,
+            "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
+        }}), &mut serve2);
+        let text2 = app2.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(
+            text2.contains("未定价") || text2.contains("unpriced"),
+            "an unpriced model must say so: {text2}"
+        );
+        assert!(!text2.contains("¥0.00"), "and never a confident zero: {text2}");
+
+        // no sub-agent spend: no sub-agent clause
+        let mut app3 = App::new();
+        let mut serve3 = Serve::mock();
+        app3.pending.push((3, Pending::Status));
+        app3.frame(json!({"type": "result", "id": 3, "ok": true, "data": {
+            "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
+            "contextMessages": 3,
+            "totalCostUsd": 1.0, "totalCostCny": 6.66, "costPriced": true, "cnyRate": 6.66,
+            "subAgentCostUsd": 0.0, "subAgentCostCny": 0.0,
+            "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
+        }}), &mut serve3);
+        let text3 = app3.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(!text3.contains("子代理") && !text3.contains("sub-agent"), "{text3}");
     }
 
     #[test]

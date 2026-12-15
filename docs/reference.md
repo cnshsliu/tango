@@ -945,6 +945,12 @@ command, a pipeline or any non-`bash` tool keeps the round exactly as the model 
 outside read-only mode nothing is merged at all, because a user may be watching a command's output
 as it arrives and that is worth the tokens.
 
+**Where the amounts show up (P0-3).** Four places, all in CNY with USD beside it: the status bar
+(the session total while idle, the round's own cost and the total while a round runs), `/cost`
+(which also names a sub-agent's share when one has spent something), the end-of-session bill, and
+the frames a client reads. A model with no price table reads 「未定价」/"unpriced" in all of them
+rather than a confident `0.00` — a zero and an unknown price are different facts.
+
 **The turn and the session (P0-3).** While a round runs, the status bar shows the round's own
 cost beside the session total (`本轮 ¥1.50 / 共 ¥19.98`, or `turn ¥1.50 / total ¥19.98`), so the
 figure that is growing *now* is visible without subtracting anything. A round that has not spent
