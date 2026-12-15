@@ -1195,9 +1195,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Ask a side question about the current context; it is not written to the session",
     ),
     (
-        "/todo [text|编号|rm 编号|update|show|hide]",
-        "记一条**明确的待办事项**（/todo 买菜）· /todo 2 直接去做第 2 条 · /todo rm 2 移出第 2 条 · /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
-        "Add an explicit to-do (/todo buy milk) · /todo 2 works that row · /todo rm 2 drops row 2 · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
+        "/todo [text|编号|rm 编号|clear|update|show|hide]",
+        "记一条**明确的待办事项**（/todo 买菜）· /todo 2 直接去做第 2 条 · /todo rm 2 移出第 2 条 · /todo clear 清空全部（再发一次确认）· /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
+        "Add an explicit to-do (/todo buy milk) · /todo 2 works that row · /todo rm 2 drops row 2 · /todo clear empties the list (send it twice) · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
     ),
     (
         "/problems",
@@ -1533,11 +1533,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Edit the draft in external Neovim · ctrl+e edits the current draft",
     ),
     ("/quit", "退出", "Exit"),
-    (
-        "/restart",
-        "退出并重启 TUI 与 serve（载入新构建），续在当前会话；会话还没有内容时开新会话",
-        "Quit and restart the TUI and serve (loads a new build), continuing this session — or a new one when nothing was said in it yet",
-    ),
+        (
+            "/restart [now]",
+            "退出并重启 TUI 与 serve（载入新构建），续在当前会话；回合进行中会被拒绝 · /restart now 先取消当前回合再立刻重启",
+            "Quit and restart the TUI and serve (loads a new build), continuing this session · refused while a turn runs; /restart now cancels the round and restarts at once",
+        ),
     ("/resume", "切换到历史会话，打开列表", "Switch to an earlier session; opens the list"),
     ("/sessions", "打开历史会话列表（切换会话）", "Open the list of earlier sessions (switch between them)"),
     ("/back", "回到切换前的会话（像浏览器后退）", "Back to the session you switched from (like a browser's back)"),
@@ -3199,6 +3199,10 @@ pub struct App {
     /// alt+e armed: the destructive confirm (interrupt + code rollback) waits
     /// for a second press
     editlast_armed: bool,
+    /// `/todo clear` is a two-press action: this holds the row count the confirmation spoke of,
+    /// and 0 means not armed. Keeping the count (rather than a bool) means a list that changed in
+    /// between cannot be cleared on the strength of a notice about a different list.
+    todo_clear_armed: usize,
     /// first Ctrl+C on an empty, idle input: a second one within EXIT_WINDOW quits
     exit_armed: Option<std::time::Instant>,
     /// the prompt menu (click a user bubble): anchored line index
@@ -3444,6 +3448,7 @@ impl App {
             perm_area: Rect::default(),
             ack_area: Rect::default(),
             editlast_armed: false,
+            todo_clear_armed: 0,
             exit_armed: None,
             prompt_menu: None,
             prompt_menu_at: (0, 0),
@@ -7252,11 +7257,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         match head.as_str() {
             "/exit" | "/quit" | ":q" => self.quit = true,
             "/restart" => {
-                if self.busy {
-                    self.push(t("回合进行中 · 先 esc 中断再 /restart", "A turn is running · esc to interrupt it, then /restart"), Tone::Error);
+                // `/restart now` is the one-keystroke version of "esc, then /restart": it cancels
+                // the running round and restarts on the new binary without waiting for the turn to
+                // finish. Plain /restart still waits, because a turn mid-flight is usually work the
+                // user meant to keep.
+                let now = matches!(rest.trim().to_lowercase().as_str(), "now" | "立即" | "马上" | "force");
+                if self.busy && !now {
+                    self.push(t("回合进行中 · 先 esc 中断再 /restart（或直接 /restart now）", "A turn is running · esc to interrupt it, then /restart — or just /restart now"), Tone::Error);
                 } else if self.session_full.is_empty() {
                     self.push(t("serve 还没就绪，没有可续的会话", "serve is not up yet; there is no session to continue"), Tone::Error);
                 } else {
+                    if self.busy {
+                        // the same notify esc sends, so the model call stops now rather than
+                        // running to the end of the round
+                        serve.notify(json!({ "cmd": "interrupt" }));
+                        self.note_interrupt_requested();
+                        self.push(
+                            t("↻ 已取消当前回合，正在重启 …（排队中的提示不会执行）", "↻ Cancelled the current round, restarting … (queued prompts will not run)"),
+                            Tone::Warning,
+                        );
+                    }
                     self.request_restart();
                 }
             }
@@ -7492,6 +7512,50 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.todo_persist = false;
                     self.save_panel_flag(false);
                     self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
+                } else if note.eq_ignore_ascii_case("clear") || note == "清空" {
+                    let n = self.todos.len();
+                    if n == 0 {
+                        self.push(t("待办已经是空的", "the to-do list is already empty"), Tone::Muted);
+                        self.todo_clear_armed = 0;
+                    } else if self.todo_clear_armed == n {
+                        // second press, list unchanged: clear every row and the saved notes with it
+                        let notes = self
+                            .todos
+                            .iter()
+                            .filter(|t| matches!(t.kind, TodoKind::Note { .. }))
+                            .count();
+                        self.todos.clear();
+                        self.todo_clear_armed = 0;
+                        self.todo_sel = 0;
+                        self.save_notes();
+                        self.todo_manage = false;
+                        self.todo_buttons.clear();
+                        self.push(
+                            tr!("🧹 已清空 {n} 条待办（其中 {notes} 条笔记已从文件移除）" | "🧹 Cleared {n} to-dos ({notes} notes removed from the file)"),
+                            Tone::Success,
+                        );
+                    } else {
+                        self.todo_clear_armed = n;
+                        let notes = self
+                            .todos
+                            .iter()
+                            .filter(|t| matches!(t.kind, TodoKind::Note { .. }))
+                            .count();
+                        let asks = self
+                            .todos
+                            .iter()
+                            .filter(|t| matches!(t.kind, TodoKind::Choice { .. }))
+                            .count();
+                        let sugg = self
+                            .todos
+                            .iter()
+                            .filter(|t| matches!(t.kind, TodoKind::Suggest { .. }))
+                            .count();
+                        self.push(
+                            tr!("⚠ 将清空全部 {n} 条待办（{notes} 条你自己的笔记 · {asks} 个待答问题 · {sugg} 条建议），笔记会同时从 todos.json 删掉 · 再发一次 /todo clear 执行" | "⚠ This clears all {n} to-dos ({notes} of your own notes · {asks} pending asks · {sugg} suggestions), and the notes go with it from todos.json · send /todo clear again to do it", notes = notes, asks = asks, sugg = sugg),
+                            Tone::Warning,
+                        );
+                    }
                 } else if note.eq_ignore_ascii_case("update") || note == "更新" {
                     self.todo_update(serve);
                 } else if note.eq_ignore_ascii_case("rm") || note == "删除" {
@@ -10998,6 +11062,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         if self.keys.matches(Action::Interrupt, k) || self.keys.matches(Action::ClearInput, k) {
             self.editlast_armed = false; // esc backs out of the armed confirm too
+            self.todo_clear_armed = 0; // …and the same for /todo clear
             if self.history_nav.is_some() {
                 // esc while browsing history: back to the draft, not wiping it
                 self.exit_history_nav();
@@ -28278,6 +28343,147 @@ mod tests {
     /// A `?choice` with no question of its own still arms the panel (the standing label titles
     /// it, which is fine for something on screen right now), but it records **no** to-do row: a
     /// row reading 「Tango 在等你选择」 describes the interface, and nobody can do that.
+
+    /// `/todo clear` is destructive and touches the saved file, so it takes two sends. The armed
+    /// state is the row count: a list that changed in between re-arms rather than clearing on the
+    /// strength of a notice about a different list.
+    #[test]
+    fn todo_clear_needs_two_sends_and_clears_the_file_too() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-clear-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo 补回归测试", &mut serve);
+        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "改用连接池".into() } });
+        assert_eq!(app.todos.len(), 3);
+
+        // first send: nothing is cleared, the notice names what would go
+        app.run_slash("/todo clear", &mut serve);
+        assert_eq!(app.todos.len(), 3, "the first send only arms");
+        assert_eq!(app.todo_clear_armed, 3);
+        let said = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(said.contains("再发一次"), "the notice asks to confirm: {said}");
+        assert!(said.contains("2 条你自己的笔记"), "it counts the notes: {said}");
+        let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
+        assert!(saved.contains("修登录 bug"), "the file is untouched while only armed");
+
+        // second send: everything goes, notes and all
+        app.run_slash("/todo clear", &mut serve);
+        assert!(app.todos.is_empty(), "the second send clears");
+        assert_eq!(app.todo_clear_armed, 0, "and disarms");
+        assert!(!app.todo_manage, "the manager closes with nothing left to show");
+        let saved = std::fs::read_to_string(app.notes_file().unwrap());
+        // an empty note set may drop the file's key entirely, so "no file" is also cleared
+        let gone = match &saved {
+            Ok(s) => !s.contains("修登录 bug") && !s.contains("补回归测试"),
+            Err(_) => true,
+        };
+        assert!(gone, "the saved notes are cleared too: {saved:?}");
+
+        // an empty list is said, not armed
+        let mut app2 = App::new();
+        app2.run_slash("/todo clear", &mut Serve::mock());
+        assert_eq!(app2.todo_clear_armed, 0);
+        assert!(app2.lines.iter().any(|l| l.text.contains("已经是空的")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The count-based arm: if the list changed after the warning, the second send does not fire.
+    #[test]
+    fn todo_clear_rearms_when_the_list_changed_after_the_warning() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-rearm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        for text in ["甲", "乙", "丙"] {
+            app.run_slash(&format!("/todo {text}"), &mut serve);
+        }
+        app.run_slash("/todo clear", &mut serve);
+        assert_eq!(app.todo_clear_armed, 3);
+        // the list changed underneath (a row was completed elsewhere): the old confirmation is void
+        app.todos.remove(0);
+        app.run_slash("/todo clear", &mut serve);
+        assert_eq!(app.todos.len(), 2, "it re-armed instead of clearing on stale consent");
+        assert_eq!(app.todo_clear_armed, 2);
+        // and now it goes
+        app.run_slash("/todo clear", &mut serve);
+        assert!(app.todos.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// esc cancels the armed clear, the same rule as /editlast.
+    #[test]
+    fn todo_clear_arm_is_cancelled_by_esc() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem::note("一条笔记"));
+        app.run_slash("/todo clear", &mut serve);
+        assert_eq!(app.todo_clear_armed, 1);
+        app.key(
+            crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+            &mut serve,
+        );
+        assert_eq!(app.todo_clear_armed, 0, "esc backs out of the armed confirm");
+        app.run_slash("/todo clear", &mut serve);
+        assert_eq!(app.todos.len(), 1, "so the next send is a fresh warning, not a clear");
+    }
+
+    /// `/restart now` is the one-keystroke form of "esc, then /restart": it interrupts the running
+    /// round and asks for the restart in the same breath. Plain `/restart` still refuses mid-turn.
+    #[test]
+    fn restart_now_cancels_the_round_and_restarts() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.session_full = "1d587483-0000-0000-0000-000000000000".into();
+        app.session_holds_content = true;
+        app.busy = true;
+
+        // plain /restart: refused, nothing asked
+        app.run_slash("/restart", &mut serve);
+        assert!(app.restart.is_none(), "plain /restart waits for the turn");
+        assert!(!app.quit);
+
+        // /restart now: an interrupt goes out and the restart is requested
+        app.run_slash("/restart now", &mut serve);
+        let sent = serve.sent.join("\n");
+        assert!(sent.contains("\"cmd\":\"interrupt\""), "the round is cancelled: {sent}");
+        assert!(app.restart.is_some(), "and the restart is queued");
+        assert!(app.quit, "which ends this process so a new binary takes over");
+        assert_eq!(
+            app.restart.as_ref().unwrap().resume.as_deref(),
+            Some("1d587483-0000-0000-0000-000000000000"),
+            "still the same session"
+        );
+        let said = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        assert!(said.contains("已取消当前回合"), "and it says so: {said}");
+    }
+
+    /// Idle, `now` is just accepted — no interrupt needed, no double meaning.
+    #[test]
+    fn restart_now_while_idle_restarts_without_an_interrupt() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.session_full = "1d587483-0000-0000-0000-000000000000".into();
+        app.prompt_sent = true;
+        app.run_slash("/restart NOW", &mut serve);
+        assert!(app.restart.is_some(), "case-insensitive");
+        assert!(!serve.sent.iter().any(|s| s.contains("interrupt")), "nothing to cancel");
+    }
+
+    /// Neither form restarts before serve is up: there would be no session to continue.
+    #[test]
+    fn restart_without_a_session_says_so() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.run_slash("/restart now", &mut serve);
+        assert!(app.restart.is_none(), "no session, no restart");
+    }
 
     #[test]
     fn a_choice_ask_without_a_question_arms_the_panel_but_adds_no_todo() {

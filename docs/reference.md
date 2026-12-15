@@ -99,6 +99,7 @@ key, `--cwd <dir>` another directory.
 
 `tango restart` asks the tango sessions running now to restart themselves on the binary in `PATH`
 — the same thing as typing `/restart` in each window, from one terminal, a script or another
+(`**/restart now**` inside a window skips that rule: it interrupts the running round and restarts at once)
 session. No session named: all of them; names narrow it to those (an id, prefix, or the id's last
 `-` part); `--except <id>` leaves one alone, typically the one you are typing in. A request is a
 file under `~/.tango/restart/`; each TUI looks for its own on its idle tick, and restarts only when
