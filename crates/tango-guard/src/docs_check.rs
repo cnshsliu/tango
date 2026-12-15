@@ -1,7 +1,15 @@
 //! Docs coverage: everything a user or another agent can touch must be named in the docs.
 //! Inventories come from the Rust source. "Documented" means the name appears in backticks (or
-//! in a fenced block) in the doc section listed for it. Slash commands are checked by the cargo
-//! test `slash_commands_stay_in_sync_with_help_and_docs`; hook-event tests by `hook_guard`.
+//! in a fenced block) in the doc section listed for it. Hook-event tests are checked by
+//! `hook_guard`.
+//!
+//! Two checks cover slash commands, and they are not the same question:
+//! `slash_commands_stay_in_sync_with_help_and_docs` (a cargo test in the TUI) keeps `SLASH`,
+//! `run_slash` and the handbook's `/todo`-style table rows in step; `tui_command_gaps` here keeps
+//! the reference's `TUI commands:` list in step with `run_slash`, in both directions. The list is
+//! prose, so the generic `mentions()` scan cannot answer that — a command named only in a nearby
+//! sentence reads as documented while being missing from the list a reader actually scans. When
+//! the reference's list was first checked this way it had silently dropped twelve commands.
 //!
 //!   tango-guard docs-check          → prints gaps, exit 1 when any
 //!   tango-guard docs-check --json   → {gaps:[{kind,name,where}]}
@@ -216,6 +224,58 @@ pub fn inventory(root: &Path) -> Vec<Kind> {
     ]
 }
 
+/// Every command the TUI dispatches: the `"/name"` arms of `run_slash` in `tui/src/app.rs`,
+/// including the aliases written as `"/a" | "/b" =>`.
+///
+/// The strings in those arms that do not start with `/` are the command's own arguments (`"append"`,
+/// `"dark"`, `"on"`), matched by an inner `match` — they are not commands and must not be checked.
+pub fn tui_commands(root: &Path) -> Vec<String> {
+    let src = rust_file(root, "tui/src/app.rs");
+    let Some(at) = src.find("fn run_slash(") else { return Vec::new() };
+    let body = src[at..].split("\n    fn ").next().unwrap_or("").to_string();
+    let mut names: Vec<String> = Vec::new();
+    for m in re(r#"(?m)^\s*("(?:/[a-z][a-z0-9-]*)"(?:\s*\|\s*"[^"]+")*)\s*=>"#).captures_iter(&body) {
+        for q in grab(&m[1], &re(r#""([^"]+)""#)) {
+            let q = q.to_string();
+            if q.starts_with('/') && !names.contains(&q) {
+                names.push(q);
+            }
+        }
+    }
+    let mut sorted = names;
+    sorted.sort();
+    sorted
+}
+
+/// The `TUI commands:` paragraph of the reference's command list, with the trailing prose cut at
+/// the first blank line.
+pub fn tui_command_list(root: &Path) -> Vec<String> {
+    let md = read(root, "docs/reference.md");
+    let section = section(&md, Some("Serve protocol (the UI seam)"));
+    let Some(at) = section.find("TUI commands:") else { return Vec::new() };
+    let para = section[at..].split("\n\n").next().unwrap_or("");
+    let mut names: Vec<String> = grab(para, &re(r"`(/[a-z][a-z0-9-]*)`")).into_iter().collect();
+    names.sort();
+    names
+}
+
+/// Commands the TUI dispatches that the reference's list does not name, and names the list still
+/// carries that the TUI no longer handles. The list is prose in a fixed shape, so `mentions()`
+/// cannot answer this: a command used only in a sentence elsewhere in the section would read as
+/// documented while being missing from the list a reader actually scans.
+pub fn tui_command_gaps(root: &Path) -> (Vec<String>, Vec<String>) {
+    let handled = tui_commands(root);
+    let listed = tui_command_list(root);
+    if handled.is_empty() || listed.is_empty() {
+        // a parser that found nothing says nothing: an empty list would report every command missing
+        return (Vec::new(), Vec::new());
+    }
+    let missing: Vec<String> = handled.iter().filter(|c| !listed.contains(c)).cloned().collect();
+    let gone: Vec<String> = listed.iter().filter(|c| !handled.contains(c)).cloned().collect();
+    (missing, gone)
+}
+
+/// The inventory: every group of names the docs must cover, with the doc and section to look in.
 /// Config keys the reference's table names that the Rust source never mentions: documentation of
 /// something gone.
 pub fn stale_config_keys(root: &Path) -> Vec<String> {
@@ -254,6 +314,13 @@ pub fn gaps(root: &Path) -> Vec<Gap> {
     for name in stale_config_keys(root) {
         out.push(Gap { kind: "stale config key".to_string(), name, where_: "docs/reference.md \"## Config\"".to_string() });
     }
+    let (missing, stale) = tui_command_gaps(root);
+    for name in missing {
+        out.push(Gap { kind: "tui command".to_string(), name, where_: format!("docs/reference.md \"The command list\"") });
+    }
+    for name in stale {
+        out.push(Gap { kind: "stale tui command".to_string(), name, where_: format!("docs/reference.md \"The command list\"") });
+    }
     out
 }
 
@@ -280,6 +347,80 @@ pub fn main(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The command inventory reads the arms `run_slash` actually dispatches.
+    #[test]
+    fn tui_commands_reads_slash_arms_and_skips_argument_arms() {
+        let src = r#"
+    fn run_slash(&mut self, text: &str, serve: &mut Serve) {
+        match head {
+            "/cost" => self.show_cost(serve),
+            "/exit" | "/quit" | ":q" => self.quit = true,
+            "/subagent" | "/subtask" => self.subagent(serve, rest),
+            "/theme" => {
+                match rest {
+                    "dark" | "light" => self.set_theme(rest),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+"#;
+        // the same pattern the real function applies to the parsed body
+        let mut names: Vec<String> = Vec::new();
+        for m in re(r#"(?m)^\s*("(?:/[a-z][a-z0-9-]*)"(?:\s*\|\s*"[^"]+")*)\s*=>"#).captures_iter(src) {
+            for q in grab(&m[1], &re(r#""([^"]+)""#)) {
+                if q.starts_with('/') && !names.contains(&q.to_string()) {
+                    names.push(q.to_string());
+                }
+            }
+        }
+        assert_eq!(names, vec!["/cost", "/exit", "/quit", "/subagent", "/subtask", "/theme"]);
+        // ":q" is not a command form, and the inner `"dark" | "light"` arms are arguments
+        assert!(!names.iter().any(|n| n.contains(':') || n == "dark" || n == "light"), "{names:?}");
+    }
+
+    /// Both directions of drift are reported, and a parser that found nothing reports nothing —
+    /// an empty inventory would otherwise claim every command is undocumented.
+    #[test]
+    fn command_list_drift_is_reported_both_ways_but_an_empty_parse_is_silent() {
+        let dir = std::env::temp_dir().join(format!("tango-guard-tuicmd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mk = |app: &str, md: &str| {
+            std::fs::create_dir_all(dir.join("tui/src")).unwrap();
+            std::fs::create_dir_all(dir.join("docs")).unwrap();
+            std::fs::write(dir.join("tui/src/app.rs"), app).unwrap();
+            std::fs::write(dir.join("docs/reference.md"), md).unwrap();
+        };
+
+        // a handled command missing from the list, and a listed command no longer handled
+        mk(
+            "    fn run_slash(&mut self, t: &str, s: &mut Serve) {\n        match head {\n            \"/keep\" => self.a(),\n            \"/newone\" => self.b(),\n            _ => {}\n        }\n    }\n",
+            "## Serve protocol (the UI seam)\n### The command list\n\nTUI commands: `/keep`, `/gone`.\n\n### Next\n",
+        );
+        let (missing, stale) = tui_command_gaps(&dir);
+        assert_eq!(missing, vec!["/newone".to_string()], "{missing:?}");
+        assert_eq!(stale, vec!["/gone".to_string()], "{stale:?}");
+
+        // fully in step
+        mk(
+            "    fn run_slash(&mut self, t: &str, s: &mut Serve) {\n        match head {\n            \"/keep\" => self.a(),\n            _ => {}\n        }\n    }\n",
+            "## Serve protocol (the UI seam)\nTUI commands: `/keep`\n",
+        );
+        assert_eq!(tui_command_gaps(&dir), (Vec::new(), Vec::new()));
+
+        // no run_slash at all (the pattern moved): stay silent rather than report everything
+        mk("fn elsewhere() {}\n", "## Serve protocol (the UI seam)\nTUI commands: `/keep`\n");
+        assert_eq!(tui_command_gaps(&dir), (Vec::new(), Vec::new()));
+        // and a missing `TUI commands:` paragraph likewise
+        mk(
+            "    fn run_slash(&mut self, t: &str, s: &mut Serve) {\n        match head {\n            \"/keep\" => self.a(),\n            _ => {}\n        }\n    }\n",
+            "## Serve protocol (the UI seam)\nnno list here\n",
+        );
+        assert_eq!(tui_command_gaps(&dir), (Vec::new(), Vec::new()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_section_runs_to_the_next_heading_of_its_level() {

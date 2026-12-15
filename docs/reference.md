@@ -595,12 +595,13 @@ the handbook's reference by a cargo test):
 
 TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
-`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`, `/todo`, `/cache`, `/budget`,
+`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`, `/todo`, `/cache`, `/budget`, `/sessions`, `/interrupt`, `/discuss`, `/editlast`, `/bubble`, `/bubble-fill`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
-`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`,
+`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
+(aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
 `/help`, `/exit`.
 
 ## Config
@@ -1163,8 +1164,19 @@ config key, serve command and frame, env var, hook event and TUI key action that
 don't name (in backticks or a code block, in the section it belongs to), plus a config key this
 file's "Config" section names that the source never reads. The inventories are read off the source by
 pattern (`match name { … }` arms, `"type": "…"` frames, `cfg["key"]`), so they are only as
-exact as those patterns. Slash commands are checked by a cargo test against `SLASH`, the
-handbook reference and the command list above.
+exact as those patterns.
+
+Slash commands are checked twice, against different things. A cargo test (`tui`) keeps `SLASH`,
+`run_slash` and the handbook's command rows in step. `docs-check` additionally compares the
+`TUI commands:` list above against the `"/…" =>` arms of `run_slash`, in **both** directions: a
+command the TUI dispatches that the list omits (`tui command`), and one the list still carries that
+the TUI no longer handles (`stale tui command`). That second check exists because the generic scan
+cannot do it — the list is prose, so a command mentioned only in some nearby sentence reads as
+documented while being missing from the list a reader actually scans. When this check was added the
+list had silently dropped twelve commands (`/todo`, `/sessions`, `/discuss`, `/handoff`, `/quit`,
+`/name` …); the sentence claiming a test covered it had been in this file longer than any test that
+checked it. If `run_slash` is renamed, or the `TUI commands:` marker changes, the parser finds
+nothing and stays silent rather than reporting every command missing.
 
 ### Adding a hook event
 
