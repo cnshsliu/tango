@@ -1883,6 +1883,53 @@ const TIPS: &[(&str, &str)] = &[
 ];
 
 /// Where a new open note goes: after the existing open notes, before done notes and the rest.
+/// Whether a reply's closing question is the model **offering to do something** — 「要不要我顺手
+/// 把权重预先下载好？」, "Shall I also pre-download the weights?" — rather than asking for a fact
+/// or a decision it needs before it can go on.
+///
+/// An offer is not a task the user owes an answer to: the usual reply is 不用了, and a row in the
+/// to-do panel reads as work to be done, so a stream of polite offers quietly fills the list with
+/// things nobody asked for. These are skipped. A genuine question (missing information, which
+/// approach to take) still parks, because that one really does block the work.
+///
+/// Deliberately narrow — it matches the offer's own first person ("我", "I"), not every sentence
+/// that mentions 要 or 需要, so "这个字段要必填吗？" stays on the list.
+fn is_offer_to_act(line: &str) -> bool {
+    // markdown emphasis and bullet/quote prefixes are decoration around the sentence
+    let clean: String = line
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '~'))
+        .collect();
+    let clean = clean.trim();
+    let clean = clean
+        .strip_prefix("- ")
+        .or_else(|| clean.strip_prefix("* "))
+        .or_else(|| clean.strip_prefix("> "))
+        .unwrap_or(clean)
+        .trim();
+    // Chinese patterns are matched with the spaces gone: a line may wrap or use a full-width space
+    let tight: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
+    const ZH: &[&str] = &[
+        "要不要", "需不需要", "用不用", "想不想", "是否需要我", "需要我", "要我帮", "要我先", "要不要顺",
+    ];
+    if ZH.iter().any(|p| tight.contains(p)) {
+        return true;
+    }
+    let loose = clean.to_lowercase();
+    const EN: &[&str] = &[
+        "shall i",
+        "should i",
+        "do you want me to",
+        "want me to",
+        "would you like me to",
+        "need me to",
+        "want i to",
+        "if you'd like, i can",
+        "if you want, i can",
+    ];
+    EN.iter().any(|p| loose.contains(p))
+}
+
 fn note_slot(todos: &[TodoItem]) -> usize {
     todos
         .iter()
@@ -6232,7 +6279,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // plain question, no marker — heuristic: park it as an answerable todo row
             // (any next prompt counts as the answer, so it can never go stale)
             let text = s.trim_end().lines().last().unwrap_or("").trim().to_string();
+            // an offer to do something extra is not a to-do the user owes (see `is_offer_to_act`)
             if !text.is_empty()
+                && !is_offer_to_act(&text)
                 && !self
                     .todos
                     .iter()
@@ -28146,6 +28195,65 @@ mod tests {
             1,
             "unanswered choice stays in todo until explicitly handled"
         );
+    }
+
+    /// 「要不要我顺手把权重预先下载好？」 is the model offering, not asking. A to-do row reads as
+    /// work the user owes, so these offers never reach the list — the reply still shows them.
+    #[test]
+    fn an_offer_to_do_something_extra_is_not_parked_as_a_todo() {
+        let cases = [
+            // the shape from the reported screenshots
+            "要不要我顺手把 DINOv3 的权重也预先下载好，避免首次真实使用时再等一次？",
+            "需要我现在就把这段改成只读吗？",
+            "需不需要我补一个回归测试？",
+            "**要不要**我顺便把快照也清一下？",
+            "- 要不要我先跑一遍测试？",
+            "Shall I also pre-download the weights?",
+            "Do you want me to add a regression test for this?",
+        ];
+        for ask in cases {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            app.stream = ask.to_string();
+            app.commit_stream();
+            assert!(app.todos.is_empty(), "an offer was parked: {ask}");
+            // skipping the row must not swallow the sentence: it is still there to read,
+            // minus the markdown emphasis the renderer strips
+            let needle: String = ask.chars().filter(|c| *c != '*' && *c != '`' && *c != '_').collect();
+            let needle = needle.trim_start_matches("- ").trim_start_matches("* ").to_string();
+            assert!(
+                app.lines.iter().any(|l| l.text.contains(&needle)),
+                "the reply itself must stay visible: {ask} / lines: {:?}",
+                app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// A question the model genuinely needs answered still parks: it is blocking, and any next
+    /// prompt retires it, so the row is real memory rather than noise.
+    #[test]
+    fn a_genuine_question_still_parks() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "这台机器上的权重目录是哪个，或者你想让我用默认路径？".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "a question about facts still parks");
+        assert!(matches!(&app.todos[0].kind, TodoKind::Question { .. }));
+    }
+
+    /// The classifier is narrow on purpose: a sentence about what the WORK requires is not an
+    /// offer by the model, so it must not be swallowed by the same words.
+    #[test]
+    fn an_offer_is_told_apart_from_a_question_about_the_work() {
+        assert!(is_offer_to_act("要不要我顺手把权重也下载好？"));
+        assert!(is_offer_to_act("Shall I pre-download it?"));
+        assert!(is_offer_to_act("**需不需要我**加个开关？"));
+        // about the task, not an offer to act on the user's behalf
+        assert!(!is_offer_to_act("这个字段要必填吗？"));
+        assert!(!is_offer_to_act("所以要把这个修掉吗？"));
+        assert!(!is_offer_to_act("缓存命中率低是因为前缀变了还是渠道不缓存？"));
+        assert!(!is_offer_to_act("Which tokenizer does this model use?"));
+        assert!(!is_offer_to_act(""));
     }
 
     #[test]
