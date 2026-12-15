@@ -2502,6 +2502,54 @@ impl Serve {
         format!("{}\n\n{}", discuss_directive(zh), text)
     }
 
+    /// Read the budget pause's answers off the person's next message (P0-1).
+    ///
+    /// The pause ends the turn with a `?choice`, so the answer arrives as an ordinary prompt. Two
+    /// of the four options are commands the person types anyway (`/compact`, `/model …`) and the
+    /// harness sees them as such; "停下" is simply not sending anything. "Continue anyway" is the
+    /// one that has to be recorded, or the very next round pauses again — which is exactly the
+    /// nagging the option promises to stop.
+    ///
+    /// Matching is on the option's own label (and its English form), case- and space-insensitive:
+    /// a `?choice` answer is the label text, and nothing else in the conversation looks like it.
+    fn note_budget_answer(&self, text: &str) {
+        let t = crate::jsstr::trim(text).to_lowercase();
+        // The labels the pause itself offers, taken from the one place that builds them so the
+        // option and the recognition cannot drift apart. The *third* option is the one that means
+        // "keep going": the first two are `/compact` and `/model`, which the person types as
+        // commands and which must NOT be read as an answer here — matching on the word 继续 would
+        // swallow "压缩上下文后继续" as well.
+        let continues: Vec<String> = [true, false]
+            .iter()
+            .filter_map(|zh| {
+                // `get(2)`, not `["2"]`: serde_json's string index does NOT address an array by
+                // string number — `opts["2"]` on a JSON array is null, which silently made this
+                // candidate list empty and the answer unrecognizable.
+                crate::budget::pause_options(*zh)
+                    .get(2)
+                    .and_then(|o| o["label"].as_str())
+                    .map(|l| l.to_lowercase())
+            })
+            .collect();
+        if !continues.iter().any(|c| t == c.to_lowercase()) {
+            return;
+        }
+        let mut lv = self.live.lock().unwrap();
+        lv.budget_ignored = true;
+        // and say so, so the person knows the choice took effect
+        let spent = crate::cost::usd_to_cny(lv.total_cost_usd, crate::cost::cny_rate());
+        let pause = lv.budget.pause_cny;
+        drop(lv);
+        let zh = crate::serve::interface_language(
+            self.config.lock().unwrap()["language"].as_str().unwrap_or("auto"),
+        ) == "zh";
+        self.out.send(json!({"type": "notice", "text": if zh {
+            format!("费用闸门：本轮继续（已花 {}，暂停线 {}）· 本次会话不再暂停；/budget <金额> 可重设", crate::cost::cny(spent), crate::cost::cny(pause))
+        } else {
+            format!("cost gate: continuing ({} spent, pause line {}) · no further pauses this session; /budget <amount> resets", crate::cost::cny(spent), crate::cost::cny(pause))
+        }}));
+    }
+
     fn prompt(self: &Arc<Self>, agent: &mut A, cmd: &Value) {
         let text = cmd["text"].as_str().unwrap_or("").to_string();
         let paths: Vec<String> = cmd["images"]
@@ -2519,6 +2567,11 @@ impl Serve {
         if crate::jsstr::trim(&text).is_empty() && paths.is_empty() {
             return self.fail(cmd, "prompt: empty text");
         }
+        // The budget pause's own answers (P0-1). The pause ends the turn with a `?choice`, so the
+        // person answers it the way they answer any other: with their next message. Three of the
+        // four answers are things they do themselves (`/compact`, `/model`, stop); "continue
+        // anyway" is the one the harness has to honor, and honoring it means remembering it.
+        self.note_budget_answer(&text);
         // /discuss rewrites what the model is asked (the person's words stay the display):
         // a discussion turn while it is on, an execution turn on the confirm line
         let text = self.discuss_rewrite(text);

@@ -356,6 +356,59 @@ mod tests {
         assert!(!s.contains("#1"), "the cheapest is not in the top three: {s}");
     }
 
+    /// `pause_options` is indexed **positionally** by the recognition code, so the array's order
+    /// is part of the contract. A `["2"]` on a serde_json array is null (string indices do not
+    /// address arrays), which silently emptied the candidate list and made the answer
+    /// unrecognizable — the pause then re-fired on every round despite the promise not to.
+    #[test]
+    fn the_option_array_is_reachable_by_position() {
+        let opts = pause_options(true);
+        // get(n) works; ["n"] does not (this is the trap the recognition code fell into)
+        assert!(opts.get(2).is_some(), "get(2) addresses the third option");
+        assert_eq!(opts.get(2).and_then(|o| o["label"].as_str()),
+                   Some("就这样继续（本次不再提醒）"));
+        assert!(opts["2"].is_null(), "serde_json's string index is NOT an array index");
+        // every position the recognition code needs resolves
+        for i in 0..4 {
+            assert!(opts.get(i).and_then(|o| o["label"].as_str()).is_some(), "position {i}");
+        }
+        assert!(opts.get(4).is_none(), "and past the end is None, not a panic");
+    }
+
+    /// The pause's "continue anyway" option and the recognition of that answer must not drift:
+    /// the label the panel shows is the text the person sends back, and a label the harness does
+    /// not recognize is a dead end that pauses again on the next round.
+    #[test]
+    fn the_continue_option_is_recognizable_by_its_own_label() {
+        // the recognition in `serve::note_budget_answer` filters the options on these words
+        for zh in [true, false] {
+            let opts = pause_options(zh);
+            let labels: Vec<&str> = opts
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["label"].as_str())
+                .collect();
+            assert_eq!(labels.len(), 4);
+            // the third option (compact, model, continue, stop) is the one that means
+            // "keep going" — and it is the ONLY one whose label contains 不再提醒 / "do not ask
+            // again", which is what the recognition keys on. The first two also contain 继续
+            // (they are /compact and /model), so a looser match would swallow them.
+            let expected = if zh { "就这样继续（本次不再提醒）" } else { "Continue anyway (do not ask again this session)" };
+            assert_eq!(labels[2], expected, "{labels:?}");
+            let distinct: Vec<&&str> = labels
+                .iter()
+                .filter(|l| l.contains("不再提醒") || l.contains("do not ask again"))
+                .collect();
+            assert_eq!(
+                distinct.len(),
+                1,
+                "exactly one option promises to stop asking ({zh}): {labels:?}"
+            );
+            assert_eq!(labels[2], *distinct[0], "{labels:?}");
+        }
+    }
+
     #[test]
     fn the_options_are_four_and_localized() {
         let zh = pause_options(true);
