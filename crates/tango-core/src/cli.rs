@@ -447,6 +447,7 @@ fn make_agent(
         skipped: Arc::new(Mutex::new(Vec::new())),
     }));
     let inbox: Shared<Inbox> = Default::default();
+    let max_turns = crate::host::resolve_max_turns(max_tool_rounds, &config);
     let sub = {
         let cfg = config.clone();
         let perm = perm.clone();
@@ -467,6 +468,7 @@ fn make_agent(
             seq: Default::default(),
             running: Default::default(),
             emit: task_events,
+            max_turns,
         })
     };
     let tools = Toolset {
@@ -500,12 +502,7 @@ fn make_agent(
     agent.live = live;
     agent.inbox = inbox;
     agent.abort = abort;
-    let max_turns = max_tool_rounds
-        .map(|n| n as f64)
-        .or_else(|| config["maxTurns"].as_f64());
-    if let Some(n) = max_turns.filter(|n| (1.0..=500.0).contains(n)) {
-        agent.max_turns = n.floor() as u32;
-    }
+    agent.max_turns = max_turns;
     if let Some(r) = config["retries"].as_f64() {
         agent.retries = Some(r.floor().clamp(0.0, 10.0));
     }

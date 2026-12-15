@@ -1044,9 +1044,8 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.stream_model_with(req, on_event, true, None, None)
     }
 
-    /// The same, for a request the user did not ask for (the next-message prediction, session
-    /// warming, the flow yes/no decision): its retries are not news, and a failure does not
-    /// walk the model chain.
+    /// The same, for a request the user did not ask for (session warming): its retries are not
+    /// news, and a failure does not walk the model chain.
     pub(crate) fn stream_model_quiet(
         &mut self,
         req: &Value,
@@ -2374,17 +2373,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 
     /// One quiet harness question on the cheap end: tried on the cheap group's head first, then
     /// retried once on the session model when the cheap call itself fails, and always leaving the
-    /// session model in place afterwards. `flow_decide` and the next-reply prediction use it. The
-    /// warm keep-alive, the goal's done-check and the compaction summary deliberately do not: each
-    /// reason is written where the call is made.
-    pub(crate) fn stream_model_quiet_cheap(
-        &mut self,
-        purpose: &str,
-        req: &Value,
-    ) -> Result<Value, ModelError> {
-        self.judge_request(purpose, req, false)
-    }
-
+    /// session model in place afterwards. `flow_decide` uses it. The warm keep-alive, the goal's
+    /// done-check and the compaction summary deliberately do not: each reason is written where
+    /// the call is made.
     fn judge_request(&mut self, purpose: &str, req: &Value, auto: bool) -> Result<Value, ModelError> {
         let choose_model = auto && self.lv().flow == crate::session::FlowLevel::AutoModel;
         // Model routing is a single vote: do not pay for a second classification on
@@ -3245,7 +3236,7 @@ mod tests {
         assert!(text_of(&m).contains("continue"));
     }
 
-    /// A prediction or a keep-alive is not the user's turn: when it retries, nothing is said.
+    /// A keep-alive is not the user's turn: when it retries, nothing is said.
     /// A turn's own request still says so — a retry line is how a slow or failing provider is
     /// explained.
     #[test]
@@ -3889,7 +3880,7 @@ mod tests {
         for (fast, route) in [(None, "no_fast"), (Some(json!({"id":"m/a"})), "session_fast")] {
             let mut a = chain_agent(vec![Ok(done(json!([]), "stop"))]);
             a.flow_decide_model = fast;
-            a.stream_model_quiet_cheap("predict", &json!({})).unwrap();
+            a.judge_request("flow", &json!({}), false).unwrap();
             assert_eq!(a.st().entries().last().unwrap()["route"], route);
             assert_eq!(a.model_stream.seen, ["m/a"]);
         }
@@ -3912,7 +3903,7 @@ mod tests {
         assert_eq!(a.total_cost_usd(), expected);
     }
 
-    /// The same helper the prediction job calls: the cheap end answers, the round is untouched,
+    /// The helper the flow decision uses: the cheap end answers, the round is untouched,
     /// and a model that was never asked stays unskipped.
     #[test]
     fn a_quiet_harness_question_goes_to_the_cheap_end() {
@@ -3922,19 +3913,20 @@ mod tests {
         ))]);
         a.flow_decide_model = Some(json!({"id": "m/cheap"}));
         let req = json!({"system":"s","messages":[],"tools":[],"maxTokens":64});
-        let m = a.stream_model_quiet_cheap("predict", &req).unwrap();
+        let m = a.judge_request("flow", &req, false).unwrap();
         let st = a.st();
         let disk = SessionStore::open(&st.dir, &st.id).unwrap();
         drop(st);
         let entry = disk.entries().last().unwrap();
         assert_eq!(entry["kind"], "judge");
-        assert_eq!(entry["purpose"], "predict");
+        assert_eq!(entry["purpose"], "flow");
         assert_eq!(entry["route"], "fast");
         assert_eq!(entry["modelId"], "m/cheap");
         assert_eq!(entry["outputTokens"], 2);
         assert_eq!(entry["thinkingChars"], 0);
         assert_eq!(entry["stopReason"], "stop");
-        assert!(entry.get("plan").is_none() && entry.get("effort").is_none());
+        assert_eq!(entry["plan"], "no");
+        assert!(entry.get("effort").is_none());
         assert!(!entry.to_string().contains("go on"));
         assert!(req.get("flowJudge").is_none());
         assert!(disk.messages().is_empty());

@@ -418,9 +418,9 @@ fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` an
 re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
 because tango would have to throw away the text it already showed.
 
-Work you did not ask for is quiet about all of this: the next-message prediction, session
-warming and a goal's done-check retry on their own without a retry line in the conversation —
-they are not your turn, and their failures are not news.
+Work you did not ask for is quiet about all of this: session warming and a goal's done-check
+retry on their own without a retry line in the conversation — they are not your turn, and their
+failures are not news.
 
 One connection serves one endpoint for the life of the process: the connection (and its TLS
 handshake) is kept and reused, so a provider is not being reconnected on every request — that
@@ -467,7 +467,9 @@ gateway, ask it for the code points of `A<B>C`: the answer should be `65 60 66 6
 to read the result, add `--format json`: every stdout line is then a JSON event (start, each model
 step, each tool call with its output and duration, token usage and cost, errors) and the last line
 is always a `done` summary. `--max-tool-rounds N` caps how many model→tool rounds the run may take,
-so a stuck task fails fast instead of using the default 64. One-shot runs cannot answer permission
+overriding `maxTurns` in config (1–500; default 64). Each foreground or background `task` worker
+gets the same limit and counts its own rounds. Restart Tango after changing the setting.
+One-shot runs cannot answer permission
 asks, so risky calls are refused unless you add `-y`. The reference's "Headless JSON" section lists
 every event field.
 
@@ -922,7 +924,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/review [paths]` | Code review of the working-tree diff. *Waits for the turn* |
 | `/security-review` | Security review of the working-tree diff. *Waits for the turn* |
 | `/next` | Ask the model what's next: one concrete suggested action from where the work stands, the rest in one line, or "nothing left" with what is worth tidying up. The idle rule's 下一步 label opens these quick replies in the choices panel, this being its first row |
-| Predicted next reply | After each turn the cheap end of your setup (`groups.fast`, or the session model when it already sits there — so a strong session model is not billed for a guess) guesses what you will type next. Like the flow classifier, it requests thinking off where supported, without changing your `/effort` setting. If the reply closes with a suggestion such as “我建议先跑测试”, **Go ahead with your suggestion** is always the first predicted reply. It is sent only when you pick it. Specific replies related to the last message rank above generic acknowledgments, and common variations of the same acknowledgment are combined. The guesses show as rows of the choices panel — the same panel, same place, same look as a `?choice`: rows inside the input box, under a title on the box's top-left corner, wrapped never cut; hover or ↑↓ lights one, Enter or a number + Enter sends it, Esc hides it. With no question open the panel is the guesses (one guess included), titled **Likely next replies**; with a `?choice` panel open the guesses join it as extra rows and a guess that repeats an option is dropped, so there is never a second panel. The guess never enters the context and costs one small extra request per turn; `"predictNext": false` in config turns it off |
+| Predicted next reply | After each turn, Likely next replies are derived locally from the assistant's final message by rules only — no model or judge request, no fallback model, no extra cost. If the reply closes with a suggestion such as “我建议先跑测试”, **Go ahead with your suggestion** is always the first predicted reply; it is sent only when you pick it. Offers become direct acceptances (for example “要不要我顺手补个回归测试？” → “好，顺手补个回归测试”, “Shall I run the tests?” → “Yes, run the tests”) and clear next steps or testing suggestions become action rows; an explicit `?choice` block adds no predicted rows, and quoted or code examples are ignored. The guesses show as rows of the choices panel — the same panel, same place, same look as a `?choice`: rows inside the input box, under a title on the box's top-left corner, wrapped never cut; hover or ↑↓ lights one, Enter or a number + Enter sends it, Esc hides it. With no question open the panel is the guesses (one guess included), titled **Likely next replies**; with a `?choice` panel open the guesses join it as extra rows and a guess that repeats an option is dropped, so there is never a second panel. The guess never enters the context; `"predictNext": false` in config turns it off |
 | 上交提醒 | Once per round, tango can suggest a second opinion after repeated tool failures, repeated command/output prefixes, or the same named test failing again after an edit. It can suggest a configured read-only `reasoner` on a stronger model. It never switches models or delegates automatically. Set `escalationNudge: false` to silence it. |
 | `/commit [message]` | Bare: the model looks at the diff, writes the commit message itself and commits (the idle rule's actions button → commit does this; the input box's draft is untouched). When that turn finds nothing of this work to commit, the actions button hides until the working tree changes or there is something to push. With a message: instant git plumbing — `git add -A` then `git commit`, no model turn, the message is yours |
 | `/commit-push` | Ask the model to commit this piece of work and push the current branch. During a turn it queues like a prompt. The commit message follows the repository's existing commits (language and style). `git push` still goes through the permission dialog in ask mode |

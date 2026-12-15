@@ -1120,6 +1120,22 @@ pub struct SubCtx {
     pub emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
     pub seq: std::sync::atomic::AtomicU64,
     pub running: std::sync::atomic::AtomicUsize,
+    /// The resolved model→tool round cap shared with every sub-agent worker (parent's
+    /// `--max-tool-rounds` / `maxTurns`, validated to 1-500; default 64).
+    pub max_turns: u32,
+}
+
+/// Resolve the model→tool round cap the same way the parent CLI/serve agent does:
+/// `--max-tool-rounds` wins over `maxTurns`, accepted only as a number in 1-500 (floor),
+/// otherwise the Agent::new default 64.
+pub fn resolve_max_turns(max_tool_rounds: Option<u32>, cfg: &Value) -> u32 {
+    let max_turns = max_tool_rounds
+        .map(|n| n as f64)
+        .or_else(|| cfg["maxTurns"].as_f64());
+    max_turns
+        .filter(|n| (1.0..=500.0).contains(n))
+        .map(|n| n.floor() as u32)
+        .unwrap_or(64)
 }
 
 pub const MAX_BG_TASKS: usize = 4;
@@ -1359,6 +1375,8 @@ fn run_sub(
     );
     agent.live = live;
     agent.inbox = inbox;
+    // The parent's resolved round cap (--max-tool-rounds / maxTurns); default 64.
+    agent.max_turns = ctx.max_turns;
     // The same flag the parent uses. The bus already has it, so the next tool is refused,
     // but the model call only watches Agent::abort. Without this, Ctrl+C during a review
     // blocks the next tool and then waits out the thinking that is already in flight.

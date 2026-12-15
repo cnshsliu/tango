@@ -143,11 +143,7 @@ fn fake_model_counting(hits: Arc<AtomicUsize>) -> String {
                 std::thread::sleep(Duration::from_secs(3));
             }
             // the goal's done-check: not yet — so a finished turn continues on its own
-            let answer = if last_user.contains("Predict my next message now") {
-                if body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
-                    "prediction-without-thinking"
-                } else { "prediction-default" }
-            } else if last_user.contains("route-probe") {
+            let answer = if last_user.contains("route-probe") {
                 if body.contains("# Flow decide") && body.contains("model: fast|smart|keep")
                     && body.contains("\"enable_thinking\":false") && !body.contains("\"thinking_budget\":") {
                     "plan: no\neffort: up\nmodel: smart"
@@ -197,7 +193,7 @@ fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
 }
 
 #[test]
-fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
+fn judge_log_matches_only_flow_and_local_prediction_uses_no_mock_hits() {
     let session_hits = Arc::new(AtomicUsize::new(0));
     let fast_hits = Arc::new(AtomicUsize::new(0));
     let h = home_counting("judge", session_hits.clone());
@@ -228,21 +224,19 @@ fn judge_log_matches_the_endpoints_that_received_flow_and_prediction() {
     let result = s.wait(|v| v["type"] == "result" && v["id"] == s.next, "prompt result");
     assert_eq!(result["ok"], true);
     let prediction = s.wait(|v| v["type"] == "predict", "prediction");
-    assert_eq!(prediction["options"][0], "Go ahead with your suggestion");
-    assert_eq!(prediction["options"][1], "prediction-without-thinking");
+    assert_eq!(prediction["options"], json!(["Go ahead with your suggestion"]));
     s.shutdown();
-    assert_eq!(fast_hits.load(Ordering::SeqCst), 2);
-    assert_eq!(session_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(fast_hits.load(Ordering::SeqCst), 1, "only the flow classifier uses fast");
+    assert_eq!(session_hits.load(Ordering::SeqCst), 1, "only the main turn uses the session model");
     let judges: Vec<Value> = std::fs::read_to_string(log).unwrap().lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .filter(|e| e["kind"] == "judge").collect();
-    assert_eq!(judges.len(), 2);
-    for (entry, purpose) in judges.iter().zip(["flow", "predict"]) {
-        assert_eq!(entry["purpose"], purpose);
-        assert_eq!(entry["modelId"], "mock/fast");
-        assert_eq!(entry["route"], "fast");
-        assert_eq!(entry["status"], "ok");
-    }
+    assert_eq!(judges.len(), 1, "only the flow check logs a judge; local prediction makes no request");
+    assert_eq!(judges[0]["purpose"], "flow");
+    assert_eq!(judges[0]["modelId"], "mock/fast");
+    assert_eq!(judges[0]["route"], "fast");
+    assert_eq!(judges[0]["status"], "ok");
+    assert!(!judges.iter().any(|e| e["purpose"] == "predict"));
     let _ = std::fs::remove_dir_all(h);
 }
 

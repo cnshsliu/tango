@@ -3023,6 +3023,7 @@ fn run_serve(
         .as_ref()
         .and_then(|p| p["root"].as_str().map(String::from));
     sv.perm.lock().unwrap().ask = Some(sv.ask_fn());
+    let max_turns = crate::host::resolve_max_turns(args.max_tool_rounds, &config);
     let sub = {
         let svc = sv.clone();
         Arc::new(crate::host::SubCtx {
@@ -3036,6 +3037,7 @@ fn run_serve(
             seq: Default::default(),
             running: Default::default(),
             emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
+            max_turns,
         })
     };
     let tools = crate::host::Toolset {
@@ -3112,13 +3114,7 @@ fn run_serve(
     }
     agent.inbox = sv.inbox.clone();
     agent.abort = sv.abort.clone();
-    let max_turns = args
-        .max_tool_rounds
-        .map(|n| n as f64)
-        .or(config["maxTurns"].as_f64());
-    if let Some(n) = max_turns.filter(|n| *n >= 1.0 && *n <= 500.0) {
-        agent.max_turns = n.floor() as u32;
-    }
+    agent.max_turns = max_turns;
     if let Some(r) = config["retries"].as_f64() {
         agent.retries = Some(r.floor().clamp(0.0, 10.0));
     }
@@ -3181,7 +3177,7 @@ fn run_serve(
                     let _ = tx.send(());
                 }
                 Job::Warm => svw.warm(&mut agent),
-                Job::Predict => svw.predict(&mut agent),
+                Job::Predict => svw.predict(),
                 Job::End(reason, id) => {
                     // P0-3: the session's bill, so a long session ends by saying what it cost
                     // rather than leaving the number to the provider's statement. Only when

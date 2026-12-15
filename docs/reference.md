@@ -483,24 +483,25 @@ event needs one (see "Adding a hook event" below).
 
 ### Likely next replies
 
-With `predictNext` enabled, a closing suggestion (for example `我建议先跑测试`, `我的建议是…`,
-`I suggest…`, `I recommend…` or a `?suggest` line) pins **Go ahead with your suggestion** as the
-first predicted reply. Tango checks the last 300 characters of the latest assistant reply's prose
-before truncating the predictor input, ignoring fenced code and block quotes. The pinned row takes
-one of four slots, without an extra model request. Explicit choice rows keep their numbers.
-Nothing is approved or sent until the user picks a reply.
-
-The predictor sees both ends of long final replies. It is asked to stick to the current task,
-answer explicit alternatives and avoid invented problems or skipped checks. Local ranking favors
-specific replies sharing topic words with the assistant over generic continuations and thanks.
-Common English and Chinese acknowledgments and approvals are grouped by intent; replies with
-different identifiers, negations or question marks are not merged just for sharing words. The
-four-row limit applies after filtering. These heuristics add no model call and cannot verify facts.
+With `predictNext` enabled (the default; `false` turns it off), Likely next replies are derived
+locally from the assistant's latest final message by rules only: no model or judge request, no
+network call, and no fallback model. A closing suggestion (for example `我建议先跑测试`,
+`我的建议是…`, `I suggest…`, `I recommend…` or a `?suggest` line) pins **Go ahead with your
+suggestion** as the first predicted reply; Tango checks the last 300 characters of the reply's
+prose, ignoring fenced code, block quotes and inline-code examples. Offers become direct
+acceptances (for example `要不要我顺手补个回归测试？` → `好，顺手补个回归测试`, `Shall I run the
+tests?` → `Yes, run the tests`), and a clear next step or testing suggestion (`下一步：运行测试`,
+`Next step: run cargo test`, a `Next steps:` list, `You can run the tests to verify`) becomes a
+row with the action text. Replies with an explicit `?choice` block get no additions — the choice
+panel owns those rows. At most four rows are kept, deduplicated after filtering, and nothing is
+approved or sent until the user picks a reply. These rules add no model call, cost nothing, and
+cannot verify facts; the suggested replies never enter the context.
 
 ### Checking which model answered a judgment
 
 The session JSONL records one `judge` entry per completed model attempt for the `/flow` plan
-check (`purpose: flow`) and Likely next replies (`purpose: predict`). Inspect the log directly:
+check (`purpose: flow`). Likely next replies are local and record no `judge` entry. Inspect the
+log directly:
 
 ```sh
 jq -c 'select(.kind == "judge")' "${TANGO_HOME:-$HOME/.tango}/sessions/<session-id>.jsonl"
@@ -512,9 +513,8 @@ failed fast call). `status` is `ok`, `error`, `blocked` or `aborted`; `ok` means
 back, not that the answer parsed. A retry has its own entry. Successful `flow` attempts include
 `plan` (`yes` or `no`, defaulting to `no` for unrecognized text). In `/flow auto` they also include
 `effort` (`up`, `down`, `keep`, or `invalid` for a missing, malformed or incomplete response).
-Both the `/flow` classifier and Likely next replies (`purpose: predict`) request non-thinking
-output, including on a session-model fallback. Successful prediction attempts also log
-`stopReason`, `outputTokens`, `textChars` and `thinkingChars`, never the suggested replies.
+The `/flow` classifier requests non-thinking output, including on a session-model fallback.
+Successful `flow` attempts also log `stopReason`, `outputTokens`, `textChars` and `thinkingChars`.
 Chat Completions uses `enable_thinking: false` on Qwen, `thinking.type: disabled` on GLM and
 DeepSeek, `reasoning.enabled: false` on OpenRouter, or `reasoning_effort: none` when the model
 explicitly lists `none` in `efforts`. Other Chat Completions models retain provider defaults.
@@ -526,7 +526,7 @@ execution model still receives its normal context. `stopReason`, `outputTokens`,
 `thinkingChars` help distinguish truncation (`length`) from malformed text (`stop` with `invalid`);
 character counts measure returned blocks, not unreported internal reasoning.
 This is the judge's decision **before** clamping to supported levels: a `gear` entry records an
-actual change. Prediction and failed attempts have no verdict fields. The records contain no raw
+actual change. Failed attempts have no verdict fields. The records contain no raw
 prompts, answers, error bodies or credentials. They neither enter chat history nor select a model on resume.
 
 ## Serve protocol (the UI seam)
@@ -653,7 +653,7 @@ Every key the core reads, what it does and what sets it:
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
 | `warming` | idle keep-alives that keep the provider's prompt cache warm. They ride the **session model** on purpose: the cache being kept is that model's, so a cheap-end keep-alive would warm a cache no round hits | edit |
 | `escalationNudge` | the once-per-round 上交提醒 after repeated tool failures (default on; `false` keeps the transcript free of it) | edit |
-| `predictNext` | guess the human's next message after a turn (default on; `false` turns it off). The guess is answered by **fast**, as a rule: `groups.fast` (the session model when it is already one of its usable ids, that group's head otherwise), falling back to the session model only when no fast model can be asked — a wrong guess only costs an ignored chip | edit |
+| `predictNext` | show Likely next replies after a turn, derived locally from the assistant's final message by rules only — no model or judge request and no fallback (default on; `false` turns it off). A closing suggestion pins **Go ahead with your suggestion**, offers and clear next steps become rows, and explicit `?choice` blocks get no additions | edit |
 | `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
@@ -668,6 +668,7 @@ Every key the core reads, what it does and what sets it:
 | `budget` | the session's cost gate, in CNY (the currency the bill is paid in). A number is the **pause line** and the warn line becomes half of it; an object sets them individually: `{"warnCny": 50, "pauseCny": 100, "perCallCny": 2, "hard": false}`. A line of 0 turns that line off. Past the warn line the session says what it spent, once; past the pause line the turn stops and asks — compact, switch model, continue anyway, or stop. Headless runs (`tango task`, `--format json`, a pipe) warn and continue unless `hard` is true. `--budget <CNY>` overrides it for one run | `/budget`, edit |
 | `cnyRate` | USD→CNY for every amount shown. Default 6.66; a value that is not a positive number falls back to it | edit |
 | `costCompactCny` | compact on money, not only on window fill: a session past this many CNY that still carries more than 100K tokens compacts, and the entry records `trigger: "cost"` so the reason survives in the session file. Default 20; 0 turns the money trigger off (the window rule is unaffected) | edit |
+| `maxTurns` | Model→tool rounds per prompt (1–500; default 64). CLI and serve apply the same resolved limit independently to the parent and each foreground or background `task` worker. `--max-tool-rounds <n>` overrides it for one run. 主会话与子代理分别计数，重启后生效。 | edit |
 
 `apiKey` is either an environment variable name or the key itself. A value made only of uppercase
 letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variable; anything else is
