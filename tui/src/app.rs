@@ -1195,9 +1195,9 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Ask a side question about the current context; it is not written to the session",
     ),
     (
-        "/todo [text|编号|rm 编号|show|hide]",
-        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo rm 2 把第 2 条移出列表 · 待办和备查默认常驻输入框上方，/todo hide 关掉",
-        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo rm 2 drops row 2 · the list and /someday notes stand above the input by default (/todo hide closes it)",
+        "/todo [text|编号|rm 编号|update|show|hide]",
+        "记一条待办（/todo 买菜）并打开列表 · /todo 2 直接去做第 2 条 · /todo rm 2 把第 2 条移出列表 · /todo update 让模型复核整份清单（哪些已在过程中做完、哪些是新增的）",
+        "Add a to-do (/todo buy milk) and open the list · /todo 2 works that row · /todo rm 2 drops row 2 · /todo update has the model review the whole list (what got solved along the way, what the work turned up)",
     ),
     (
         "/problems",
@@ -2977,6 +2977,10 @@ pub struct App {
     queue_sel: usize,
     /// the /todo dialog's selected row (keyboard)
     todo_sel: usize,
+    /// The to-do list as numbered by the last `/todo update` review prompt, so a `?prune` block's
+    /// numbers can be resolved against the rows the model was actually shown. Cleared once applied,
+    /// which is also what makes a replayed `?prune` harmless (see `prune_todos`).
+    todo_review: Vec<TodoItem>,
     /// the IME we switched away from for a single-key dialog (macOS macism)
     ime_restore: Option<String>,
     /// clickable button rects, rebuilt every draw
@@ -3309,6 +3313,7 @@ impl App {
             queue_manage: false,
             queue_sel: 0,
             todo_sel: 0,
+            todo_review: Vec::new(),
             choices: None,
             choices_collapsed: false,
             choice_rows: Vec::new(),
@@ -4627,6 +4632,134 @@ impl App {
     /// A /todo row button (click or key): expand / run / reply, or drop.
     /// What "go do this row" means for each kind of entry: a note is worked, a suggestion is
     /// run, a question is answered, a choice is expanded.
+    /// `/todo update`: ask the model to review the standing list against what actually happened
+    /// during the work, and to retire the rows that are done or moot (`?prune`) while adding the
+    /// ones the work surfaced (`?todos`).
+    ///
+    /// Why a review at all: a to-do list goes stale in the middle of a session. A note gets
+    /// solved as a side effect of something else, an `?suggest` the model made an hour ago is now
+    /// irrelevant, and the work turns up new steps nobody wrote down. Nothing notices that, so the
+    /// panel fills up with rows that mean nothing.
+    ///
+    /// The list is sent **numbered**, in the order the panel shows it, because a number points at
+    /// the row the person is looking at; row text can drift (edited, truncated, repeated) and then
+    /// a text match would delete the wrong thing. The reply is applied by row identity resolved
+    /// through those numbers, so a list that changed underneath cannot shift a deletion onto
+    /// another row.
+    fn todo_update(&mut self, serve: &mut Serve) {
+        if self.todos.is_empty() {
+            self.push(
+                t("待办是空的 · /todo <内容> 先记一条", "nothing on the list · /todo <text> adds one"),
+                Tone::Muted,
+            );
+            return;
+        }
+        let mut list = String::new();
+        for (i, item) in self.todos.iter().enumerate() {
+            let kind = match &item.kind {
+                TodoKind::Note { .. } => "",
+                TodoKind::Choice { .. } => "  ← 待你回答的问题",
+                TodoKind::Suggest { .. } => "  ← 模型的建议",
+                TodoKind::Question { .. } => "  ← 悬着的问题",
+            };
+            let text = self.todo_head(i);
+            list.push_str(&format!("{}. {}{}\n", i + 1, text.replace('\n', " "), kind));
+        }
+        let prompt = tr!(
+            "请复核下面这份待办清单，对照我们到目前为止实际做过的事，判断每一条的状态。
+
+{list}
+判断标准：
+- 已经完成、或者因为后续工作而不再需要的 —— 收进 `?prune` 块，每行写一个**编号**。
+- 做完的工作又暴露出来的新步骤 —— 收进 `?todos` 块，每行一条，写清楚要做什么。
+- 其余的保持原样，不要写进任何块里。
+
+然后简短说明你为什么这么判断（哪几条其实已经在过程中解决了、是怎么解决的）。
+两个块都是单独一行的标记，下面紧跟条目；没有要移出的就不要输出 `?prune`，没有要新增的就不要输出 `?todos`。" |
+            "Review this to-do list against what we have actually done so far in this session, and judge each row.
+
+{list}
+How to judge:
+- Already finished, or made unnecessary by work since — put those rows in a `?prune` block, one **number** per line.
+- New steps the work itself revealed — put those in a `?todos` block, one clear action per line.
+- Leave the rest alone; do not mention them in either block.
+
+Then say briefly why you decided that way (which rows were already solved along the way, and how).
+Both blocks are a marker alone on its line followed by its entries; emit `?prune` only if something should go, and `?todos` only if something should be added."
+        );
+        self.todo_review = self.todos.clone();
+        self.commit_prompt(serve, &prompt, Some(t("更新待办", "update to-dos").to_string()));
+    }
+
+    /// Apply a `?prune` block: retire the rows the review named.
+    ///
+    /// Numbers name the list **as the review prompt sent it**, so they are resolved against that
+    /// snapshot (`todo_review`) and then removed by identity, not by index. Both halves matter:
+    /// sending any prompt retires the heuristic question rows, so the live list can be shorter
+    /// than the one the model saw (index-based removal would then delete shifted rows), and a list
+    /// that changed underneath must not move a deletion onto an innocent row.
+    ///
+    /// The snapshot is cleared here, which is also what makes a replay harmless: `/resume` re-parses
+    /// a stored reply through this same code, and without it a second `?prune 3` would delete
+    /// whatever happens to sit at position 3 now. A `?prune` with no review pending is therefore
+    /// ignored rather than obeyed — deleting rows the user never asked to review is the worse error.
+    fn prune_todos(&mut self, nums: &[usize]) {
+        if self.todo_review.is_empty() {
+            self.push(
+                t("跳过 ?prune：没有待复核的清单（/todo update 才会生成）", "ignored ?prune: no review is pending (/todo update starts one)"),
+                Tone::Muted,
+            );
+            return;
+        }
+        let mut doomed: Vec<TodoItem> = Vec::new();
+        let mut missed = 0usize;
+        for &n in nums {
+            match self.todo_review.get(n.saturating_sub(1)) {
+                Some(item) if !doomed.iter().any(|d| d.kind == item.kind) => doomed.push(item.clone()),
+                Some(_) => {}
+                None => missed += 1,
+            }
+        }
+        self.todo_review.clear();
+        if doomed.is_empty() {
+            let n = nums.len();
+            self.push(
+                tr!("`?prune` 里的编号都不在那份清单里（{n} 个编号）" | "none of the `?prune` numbers were on that list ({n} numbers)"),
+                Tone::Warning,
+            );
+            return;
+        }
+        let mut gone: Vec<String> = Vec::new();
+        for item in &doomed {
+            // first unconsumed row matching that snapshot row, so duplicate text still removes
+            // exactly as many rows as the review named
+            if let Some(pos) = self.todos.iter().position(|t| t.kind == item.kind) {
+                gone.push(self.todo_head(pos));
+                self.todos.remove(pos);
+            }
+        }
+        self.save_notes();
+        self.todo_sel = self.todo_sel.min(self.todos.len().saturating_sub(1));
+        if self.todos.is_empty() {
+            self.todo_manage = false;
+            self.todo_buttons.clear();
+        }
+        let count = gone.len();
+        self.push(
+            tr!("🧹 复核后移出 {count} 条待办" | "🧹 Removed {count} to-dos after the review"),
+            Tone::Success,
+        );
+        for (k, head) in gone.iter().take(TODOS_RENDER_CAP).enumerate() {
+            self.push(format!("  {}. {}", k + 1, head), Tone::Muted);
+        }
+        if missed > 0 {
+            self.push(
+                tr!("  （{missed} 个编号不在清单上，已忽略）" | "  ({missed} numbers were off the list and ignored)"),
+                Tone::Muted,
+            );
+        }
+    }
+
     /// The one-line label of the i-th row, for a message that names what it removed.
     fn todo_head(&self, i: usize) -> String {
         let s = match self.todos.get(i).map(|t| &t.kind) {
@@ -6013,6 +6146,18 @@ impl App {
                 i = j;
                 continue;
             }
+            if let Some(pos) = markers::directive_pos(line, "?prune", true) {
+                let before = line[..pos].trim_end();
+                if !before.is_empty() {
+                    self.push(before.to_string(), Tone::Text);
+                }
+                let (nums, j) = markers::prune_items(&lines, i);
+                if !nums.is_empty() {
+                    self.prune_todos(&nums);
+                }
+                i = j;
+                continue;
+            }
             if let Some(pos) = markers::directive_pos(line, "?suggest", false) {
                 let before = line[..pos].trim_end();
                 let rest = line[pos + "?suggest".len()..].trim();
@@ -7274,6 +7419,8 @@ impl App {
                     self.todo_persist = false;
                     self.save_panel_flag(false);
                     self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
+                } else if note.eq_ignore_ascii_case("update") || note == "更新" {
+                    self.todo_update(serve);
                 } else if note.eq_ignore_ascii_case("rm") || note == "删除" {
                     // bare `rm` with no number: a usage line, not a to-do called "rm". (The
                     // space-taking form below cannot catch it, and falling through would add
@@ -23258,6 +23405,134 @@ mod tests {
         );
         assert_eq!(app.cursor, app.input.len());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// `/todo update` hands the model the list **as numbered**, so its verdict can name rows the
+    /// person can see, and asks for `?prune` (retire) plus `?todos` (the work turned up more).
+    #[test]
+    fn todo_update_sends_a_numbered_review_prompt() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        app.run_slash("/todo 修登录 bug", &mut serve);
+        app.run_slash("/todo 补回归测试", &mut serve);
+        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "改用连接池".into() } });
+        let before = serve.sent.len();
+        app.run_slash("/todo update", &mut serve);
+        assert_eq!(serve.sent.len(), before + 1, "one prompt went out");
+        let sent: Value = serde_json::from_str(&serve.sent[before]).unwrap();
+        let text = sent["text"].as_str().unwrap();
+        assert!(text.contains("1. 修登录 bug"), "{text}");
+        assert!(text.contains("2. 补回归测试"), "{text}");
+        assert!(text.contains("3. 改用连接池"), "model rows are numbered too: {text}");
+        assert!(text.contains("?prune") && text.contains("?todos"), "both blocks asked for");
+        // the chat shows the short label, not the whole review instruction
+        assert!(app.lines.iter().any(|l| l.text.contains("更新待办")), "{:?}", app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty list has nothing to review: no prompt, no turn.
+    #[test]
+    fn todo_update_on_an_empty_list_sends_nothing() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let before = serve.sent.len();
+        app.run_slash("/todo update", &mut serve);
+        assert_eq!(serve.sent.len(), before, "no turn was started");
+        assert!(app.lines.iter().any(|l| l.text.contains("待办是空的")));
+    }
+
+    /// A `?prune` block retires exactly the rows it names. The numbering refers to the snapshot,
+    /// so rows that vanished in between (a new prompt retires the heuristic questions) cannot
+    /// shift a deletion onto an innocent row.
+    #[test]
+    fn prune_block_removes_the_named_rows_and_survives_a_shifted_list() {
+        let dir = std::env::temp_dir().join(format!("tango-todo-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.notes_home = Some(dir.clone());
+        for text in ["一", "二", "三", "四", "五"] {
+            app.todos.push(TodoItem::note(text));
+        }
+        app.todo_review = app.todos.clone();
+        // row 2 (二) turned out to be a heuristic question that has since left the list: the live
+        // list is one shorter than the snapshot the model was shown
+        app.todos.remove(1);
+        assert_eq!(app.todos.len(), 4);
+
+        app.stream = "?prune\n1\n4\n".into();
+        app.commit_stream();
+        let left: Vec<String> = app
+            .todos
+            .iter()
+            .map(|t| match &t.kind {
+                TodoKind::Note { text, .. } => text.clone(),
+                _ => "?".into(),
+            })
+            .collect();
+        // named 1 (一) and 4 (四) of the snapshot — not 1 and 3 of the shifted live list
+        assert_eq!(left, vec!["三", "五"], "resolved by snapshot identity: {left:?}");
+        assert!(app.lines.iter().any(|l| l.text.contains("移出 2 条")));
+        assert!(!app.lines.iter().any(|l| l.text.contains("?prune")), "the marker never shows raw");
+        // the file follows
+        let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
+        assert!(!saved.contains("一") && !saved.contains("四") && saved.contains("三"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `?prune` and `?todos` in one reply: retire what the work finished, add what it revealed.
+    #[test]
+    fn prune_and_todos_apply_together_in_one_reply() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem::note("修冷启动挂起"));
+        app.todos.push(TodoItem::note("补回归测试"));
+        app.todo_review = app.todos.clone();
+        app.stream = "两件事已经在改别的地方时顺手做掉了。\n?prune\n1\n2\n?todos\n- 查 decode 变慢\n".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "both notes retired, one suggestion added");
+        assert!(matches!(&app.todos[0].kind, TodoKind::Suggest { text } if text == "查 decode 变慢"));
+    }
+
+    /// A replayed reply must not prune twice. `/resume` re-parses stored assistant text through
+    /// this same code, and a second pass that obeyed the numbers would delete whatever now sits at
+    /// those positions — rows the review never mentioned.
+    #[test]
+    fn a_replayed_prune_block_deletes_nothing() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem::note("真待办"));
+        app.todos.push(TodoItem::note("还有一条"));
+        app.todo_review = app.todos.clone();
+        app.stream = "?prune\n1\n".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "the first pass retired row 1");
+        // now the same stored text is parsed again (a /resume redraw) against a list that has
+        // changed since: row 1 is a different item, and must survive
+        app.todos.push(TodoItem::note("新加的"));
+        app.stream = "?prune\n1\n".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 2, "the replay changed nothing");
+        assert!(app.lines.iter().any(|l| l.text.contains("跳过 ?prune")));
+    }
+
+    /// Numbers that were not on the reviewed list are skipped, and a reply naming only bad ones
+    /// leaves the list untouched with a warning.
+    #[test]
+    fn prune_numbers_off_the_list_are_skipped() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.todos.push(TodoItem::note("甲"));
+        app.todo_review = app.todos.clone();
+        app.stream = "?prune\n9\n".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1, "row 9 never existed");
+        assert!(app.lines.iter().any(|l| l.text.contains("都不在那份清单")));
     }
 
     #[test]

@@ -186,6 +186,7 @@ pub fn todos_items<'a>(lines: &'a [&'a str], i: usize) -> (Vec<&'a str>, usize) 
             || directive_pos(l, "?choice", true).is_some()
             || directive_pos(l, "?suggest", false).is_some()
             || directive_pos(l, "?todos", true).is_some()
+            || directive_pos(l, "?prune", true).is_some()
             || directive_pos(l, "?done", true).is_some()
         {
             break;
@@ -209,6 +210,28 @@ pub fn todos_items<'a>(lines: &'a [&'a str], i: usize) -> (Vec<&'a str>, usize) 
         j += 1;
     }
     (items, j)
+}
+
+/// The row numbers of a `?prune` directive at `lines[i]`: one per following line, read the same
+/// way [`todos_items`] reads a `?todos` block (bullets and list numbers stripped, stopping at a
+/// blank line, another marker, or the end), then reduced to the leading integer of each line.
+///
+/// `?prune` is how the model retires to-do rows it judged finished or moot during the work —
+/// `/todo update` asks for it by number, because a number refers to a row the person can see,
+/// while the row's text can drift (edited, truncated, or duplicated). A line with no number is
+/// skipped rather than guessed at.
+pub fn prune_items(lines: &[&str], i: usize) -> (Vec<usize>, usize) {
+    let (items, j) = todos_items(lines, i);
+    let mut out: Vec<usize> = Vec::new();
+    for text in items {
+        let digits: String = text.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(n) = digits.parse::<usize>() {
+            if n >= 1 && !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    (out, j)
 }
 
 #[cfg(test)]
@@ -293,6 +316,42 @@ mod tests {
         );
         assert_eq!(choice_step("some prose", false, &[]), Await, "nothing to choose yet: still open");
         assert_eq!(choice_step("some prose", false, &["x"]), Close, "the first real line closes it");
+    }
+
+    /// `?prune` is a block of row numbers, and it is a distinct directive from `?todos`:
+    /// one adds rows, the other retires them.
+    #[test]
+    fn a_prune_block_reads_row_numbers_and_skips_noise() {
+        let lines = ["?prune", "2", "- 5", "3.", "not a number", "7"];
+        let (nums, next) = prune_items(&lines, 0);
+        assert_eq!(nums, [2, 5, 3, 7], "the text line is skipped, not guessed at");
+        assert_eq!(next, lines.len());
+
+        // a blank line or another marker ends it
+        let lines = ["?prune", "1", "2", "", "?todos", "新事项"];
+        let (nums, next) = prune_items(&lines, 0);
+        assert_eq!(nums, [1, 2]);
+        assert_eq!(next, 3, "the blank line closes the block");
+
+        // duplicates collapse: the same row cannot be removed twice
+        let (nums, _) = prune_items(&["?prune", "4", "4"], 0);
+        assert_eq!(nums, [4]);
+
+        // and a `?prune` mentioned mid-sentence is prose about the marker, not a directive
+        assert_eq!(directive_pos("我用 ?prune 标记了这些", "?prune", true), None);
+        assert_eq!(directive_pos("?prune 2 和 5", "?prune", true), None);
+        assert_eq!(directive_pos("?prune", "?prune", true), Some(0));
+    }
+
+    /// A `?todos` block followed by a `?prune` block must not swallow the prune lines as items.
+    #[test]
+    fn a_todos_block_stops_where_a_prune_block_starts() {
+        let lines = ["?todos", "补测试", "查缓存", "?prune", "1", "2"];
+        let (items, next) = todos_items(&lines, 0);
+        assert_eq!(items, ["补测试", "查缓存"], "the prune marker ends the todos block");
+        assert_eq!(next, 3);
+        let (nums, _) = prune_items(&lines, next);
+        assert_eq!(nums, [1, 2]);
     }
 
     #[test]

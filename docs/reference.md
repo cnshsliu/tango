@@ -595,7 +595,7 @@ the handbook's reference by a cargo test):
 
 TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
-`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`,
+`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`, `/todo`, `/cache`, `/budget`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
@@ -1006,6 +1006,21 @@ harness cannot stand behind.
 
 What the gate is *not*: a hard ceiling that kills a turn mid-sentence. It stops at a request
 boundary, with the work so far intact, and hands the decision back.
+
+## The chat's protocol markers
+
+A reply is prose plus these markers; the grammar lives in `crates/tango-core/src/markers.rs` so
+every face reads them the same way. A block marker is a directive only when it stands alone on its
+line — words after it mean the model is talking *about* the marker — and anything inside backticks
+is code, never a directive.
+
+| marker | shape | what it does |
+|---|---|---|
+| `?choice` | marker line, then `\| preview` rows and `1. label` options (a 3-space-indented line annotates the option above it) | the panel the person answers; the picked option becomes the next prompt |
+| `?todos` | marker line, then one item per line | every item is added to `/todo` without per-item confirmation; the chat previews the first five and folds the rest into a clickable line |
+| `?prune` | marker line, then one **row number** per line | retires those `/todo` rows. Written in reply to `/todo update`, which is the only thing that starts a review; a `?prune` with no review pending is ignored. The TUI applies it (rows are also dropped by `x`, by `/todo rm <n>`, or by `?done` when the note itself was the task) |
+| `?suggest` | may sit inline: `?suggest <text>` | a side suggestion parked in `/todo`, acted on per item |
+| `?done` | closes a line (`?done`, `✓ ?done`, `已补测试 ?done`) | retires the to-do the current turn is working on — judged by the work being finished, not by the Enter that sent it |
 
 ## Permissions rules
 
