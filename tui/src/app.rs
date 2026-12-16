@@ -1378,9 +1378,24 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     ("/interrupt", "停止当前回合", "Stop the current turn"),
     (
-        "/model <id>",
-        "切换模型（存为默认），裸 /model 打开列表",
-        "Switch model (saved as the default) · bare /model opens the list",
+        "/model <id> [提示词]",
+        "切换模型（存为默认），裸 /model 打开列表 · /model <id> <提示词> 仅这一句用该模型",
+        "Switch model (saved as the default) · bare /model opens the list · /model <id> <prompt> uses it for that one prompt only",
+    ),
+    (
+        "/smart <提示词>",
+        "仅这一句用 config 的 smart 组模型（单次，之后回到会话模型）",
+        "Run just this prompt on the config `smart` group model (one round, then the session model returns)",
+    ),
+    (
+        "/fast <提示词>",
+        "仅这一句用 config 的 fast 组模型（单次，之后回到会话模型）",
+        "Run just this prompt on the config `fast` group model (one round, then the session model returns)",
+    ),
+    (
+        "/lastmodel <提示词>",
+        "仅这一句用上一次单次切换的模型（记住跨 /restart）",
+        "Run just this prompt on the last one-shot model (remembered across /restart)",
     ),
     (
         "/name [name]",
@@ -3246,6 +3261,8 @@ pub struct App {
     model_home: String,
     /// group name when the setting is a list, shown after the working model
     model_group: Option<String>,
+    /// the model the last one-shot switch used (`/lastmodel`), from serve's hello/notice
+    last_one_shot_model: String,
     /// `↯` stays on the working model until this instant
     model_flash_until: Option<std::time::Instant>,
     /// reasoning effort level in use ("off" = the endpoint's default), and the levels /effort may
@@ -3476,6 +3493,7 @@ impl App {
             model: "…".into(),
             model_home: String::new(),
             model_group: None,
+            last_one_shot_model: String::new(),
             model_flash_until: None,
             effort: "off".into(),
             // until serve says what the model takes (hello): the commonest levels
@@ -8406,6 +8424,39 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     }
                 }
             }
+            "/smart" | "/fast" | "/lastmodel" => {
+                if rest.is_empty() {
+                    self.push(
+                        t(
+                            "用法：/smart <提示词> · /fast <提示词> · /lastmodel <提示词>",
+                            "usage: /smart <prompt> · /fast <prompt> · /lastmodel <prompt>",
+                        ),
+                        Tone::Muted,
+                    );
+                } else {
+                    let sel = if head == "/lastmodel" {
+                        Some(self.last_one_shot_model.clone()).filter(|m| !m.is_empty())
+                    } else {
+                        Some(head.trim_start_matches('/').to_string())
+                    };
+                    let hist = format!("{head} {rest}");
+                    match sel {
+                        Some(s) => {
+                            self.send_prompt_now(serve, rest.to_string(), Vec::new(), Some(s), hist);
+                        }
+                        None => {
+                            self.push(
+                                t(
+                                    "还没有单次切换过的模型 · 这句用当前模型",
+                                    "no one-shot model remembered yet · this prompt uses the current model",
+                                ),
+                                Tone::Warning,
+                            );
+                            self.send_prompt_now(serve, rest.to_string(), Vec::new(), None, hist);
+                        }
+                    }
+                }
+            }
             "/trust" => match rest {
                 "" => {
                     let id = serve.command("trust_status", vec![]);
@@ -11709,13 +11760,42 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // the answer settles the ask it quotes — Tab's, or the panel's own-answer line
             self.retire_answered_ask(head, &bare);
         }
-        let text = if led { bare } else { text };
+        let mut text = if led { bare } else { text };
         if text.trim().is_empty() && images.is_empty() {
             return;
         }
         // sending from a recalled entry: the unsent draft returns to the box after
         let draft = self.take_history_draft();
         self.clear_input();
+        let typed = text.clone();
+        let trimmed = text.trim().to_string();
+        if matches!(trimmed.as_str(), "/smart" | "/fast" | "/lastmodel") {
+            self.push(
+                t(
+                    "用法：/smart <提示词> · /fast <提示词> · /lastmodel <提示词>",
+                    "usage: /smart <prompt> · /fast <prompt> · /lastmodel <prompt>",
+                ),
+                Tone::Muted,
+            );
+            self.restore_draft(draft);
+            return;
+        }
+        // one-shot model switch: the prompt after the prefix runs on that model for this
+        // round only; the session's own model is what the next prompt uses again
+        let mut one_shot: Option<String> = None;
+        if let Some((sel, prompt)) = self.parse_one_shot(&trimmed) {
+            match sel {
+                Some(s) => one_shot = Some(s),
+                None => self.push(
+                    t(
+                        "还没有单次切换过的模型 · 这句用当前模型",
+                        "no one-shot model remembered yet · this prompt uses the current model",
+                    ),
+                    Tone::Warning,
+                ),
+            }
+            text = prompt;
+        }
         if text.trim().starts_with('/') || text.trim() == ":q" {
             self.run_slash(&text, serve);
             self.restore_draft(draft);
@@ -11733,8 +11813,79 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.restore_draft(draft);
             return;
         }
-        if self.prompt_history.last() != Some(&text) {
-            self.prompt_history.push(text.clone());
+        self.send_prompt_now(serve, text, images, one_shot, typed);
+        self.restore_draft(draft);
+    }
+
+    /// `/model <id> <prompt>`, `/smart <prompt>` and `/fast <prompt>` prefix a prompt with a
+    /// model switch that lasts one round; `/lastmodel <prompt>` reuses the last one-shot model.
+    /// Returns the selector and the prompt text (None for `/lastmodel` when none was used yet).
+    fn parse_one_shot(&self, head: &str) -> Option<(Option<String>, String)> {
+        let (cmd, rest) = head.split_once(char::is_whitespace)?;
+        let cmd = cmd.to_lowercase();
+        let rest = rest.trim();
+        if rest.is_empty() {
+            return None;
+        }
+        match cmd.as_str() {
+            "/smart" | "/fast" => {
+                Some((Some(cmd.trim_start_matches('/').to_string()), rest.to_string()))
+            }
+            "/lastmodel" => Some((
+                Some(self.last_one_shot_model.clone()).filter(|m| !m.is_empty()),
+                rest.to_string(),
+            )),
+            "/model" => {
+                let (name, prompt) = rest.split_once(char::is_whitespace)?;
+                let prompt = prompt.trim();
+                if prompt.is_empty() {
+                    return None;
+                }
+                // leave the existing `/model <fuzzy words> [effort]` switch alone: a one-shot
+                // names an explicit id (`provider/name`) or a known group
+                let known = name.contains('/')
+                    || matches!(name, "smart" | "fast")
+                    || self.arg_groups.iter().any(|g| g == name)
+                    || self.arg_models.iter().any(|m| m == name);
+                if !known {
+                    return None;
+                }
+                let only_switch = prompt.split_whitespace().all(|w| {
+                    matches!(
+                        w,
+                        "--session"
+                            | "-s"
+                            | "off"
+                            | "none"
+                            | "minimal"
+                            | "low"
+                            | "medium"
+                            | "high"
+                            | "xhigh"
+                            | "max"
+                    )
+                });
+                if only_switch {
+                    return None;
+                }
+                Some((Some(name.to_string()), prompt.to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Send a prompt now. `one_shot` names the model (or group) for this one round only;
+    /// `history` is what up-arrow keeps (the typed line, prefix included).
+    fn send_prompt_now(
+        &mut self,
+        serve: &mut Serve,
+        text: String,
+        images: Vec<String>,
+        one_shot: Option<String>,
+        history: String,
+    ) {
+        if self.prompt_history.last() != Some(&history) {
+            self.prompt_history.push(history);
         }
         let (expanded, warns) = Self::expand_at(&text, self.serve_cwd.as_deref());
         for w in warns {
@@ -11751,11 +11902,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.last_output = self.turn_started;
         self.turn_begun();
         self.prompt_sent = true;
-        self.prompt_id = serve.command("prompt", prompt_extras(expanded, images));
+        let mut extras = prompt_extras(expanded, images);
+        if let Some(sel) = one_shot {
+            extras.push(("oneShotModel", Value::String(sel)));
+        }
+        self.prompt_id = serve.command("prompt", extras);
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Running);
         }
-        self.restore_draft(draft);
     }
 
     /// A frame as raw JSON, for tests: the protocol's own model (`tango-client`) reads it, so
@@ -11800,6 +11954,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.model = h.model.unwrap_or_else(|| "?".into());
                 self.model_home = h.model_home.unwrap_or_else(|| self.model.clone());
                 self.model_group = h.model_group.filter(|g| !g.is_empty());
+                self.last_one_shot_model = h.last_one_shot_model.unwrap_or_default();
                 // what the session is already doing (a resume included): the badges say so
                 self.flow_on = h.flow.unwrap_or(false);
                 self.flow_auto = h.flow_level.as_deref() == Some("auto");
@@ -12019,6 +12174,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.show_predictions(p.options);
             }
             ServeFrame::Notice(n) => {
+                if let Some(id) = n.one_shot_model.filter(|id| !id.is_empty()) {
+                    self.last_one_shot_model = id;
+                }
                 if let Some(id) = n.model.filter(|id| !id.is_empty()) {
                     self.display_model(id);
                     self.model_flash_until =
@@ -32316,5 +32474,76 @@ mod tests {
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第四问")], "stays queued");
         assert_eq!(input_text(&app), "还在写");
+    }
+
+    #[test]
+    fn one_shot_model_prefixes_send_only_that_prompt_with_the_model() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.arg_groups = vec!["smart".into(), "fast".into()];
+        app.arg_models = vec!["ruaara/qwen4-35b-a3b".into()];
+
+        let send = |app: &mut App, serve: &mut Serve, line: &str| -> Value {
+            app.input = line.chars().collect();
+            app.cursor = app.input.len();
+            app.send_prompt(serve);
+            serde_json::from_str(serve.sent.last().unwrap()).unwrap()
+        };
+
+        // /model <id> <prompt>: one round on that model; the prompt is what reaches serve
+        let sent = send(&mut app, &mut serve, "/model ruaara/qwen4-35b-a3b fix the tests");
+        assert_eq!(sent["cmd"], "prompt");
+        assert_eq!(sent["text"], "fix the tests");
+        assert_eq!(sent["oneShotModel"], "ruaara/qwen4-35b-a3b");
+        assert_eq!(app.prompt_history.last().unwrap(), "/model ruaara/qwen4-35b-a3b fix the tests");
+
+        // /smart and /fast name their config groups
+        let sent = send(&mut app, &mut serve, "/smart think hard");
+        assert_eq!(sent["text"], "think hard");
+        assert_eq!(sent["oneShotModel"], "smart");
+        let sent = send(&mut app, &mut serve, "/fast quick one");
+        assert_eq!(sent["text"], "quick one");
+        assert_eq!(sent["oneShotModel"], "fast");
+
+        // /lastmodel before any one-shot ran: warn, and the prompt uses the session model
+        let before = serve.sent.len();
+        let sent = send(&mut app, &mut serve, "/lastmodel hello");
+        assert_eq!(sent["text"], "hello");
+        assert!(sent.get("oneShotModel").is_none());
+        assert!(serve.sent.len() > before);
+        assert!(app.lines.iter().any(|l| l.text.contains(t(
+            "还没有单次切换过的模型",
+            "no one-shot model remembered"
+        ))));
+
+        // a notice from serve remembers the resolved model; /lastmodel reuses it
+        app.frame(json!({"type": "notice", "text": "one-shot", "oneShotModel": "mock/b"}), &mut serve);
+        assert_eq!(app.last_one_shot_model, "mock/b");
+        let sent = send(&mut app, &mut serve, "/lastmodel again");
+        assert_eq!(sent["text"], "again");
+        assert_eq!(sent["oneShotModel"], "mock/b");
+
+        // hello restores the remembered model after /restart
+        let mut fresh = App::new();
+        fresh.frame(json!({"type": "hello", "model": "mock/a", "lastOneShotModel": "mock/c"}), &mut serve);
+        assert_eq!(fresh.last_one_shot_model, "mock/c");
+
+        // the existing switches stay switches, not one-shot prompts
+        let sent = send(&mut app, &mut serve, "/model ruaara/qwen4-35b-a3b high");
+        assert_eq!(sent["cmd"], "set_model");
+        assert_eq!(sent["modelId"], "ruaara/qwen4-35b-a3b");
+        assert_eq!(sent["effort"], "high");
+        let sent = send(&mut app, &mut serve, "/model zhi glm 5.4");
+        assert_eq!(sent["cmd"], "set_model");
+
+        // a bare shortcut says how to use it
+        let n = app.lines.len();
+        app.input = "/smart".chars().collect();
+        app.cursor = app.input.len();
+        app.send_prompt(&mut serve);
+        assert!(app.lines.len() > n);
+        assert!(app.lines.iter().any(|l| l.text.contains("/smart")));
+        let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_ne!(last["cmd"], "prompt", "nothing was sent as a prompt");
     }
 }

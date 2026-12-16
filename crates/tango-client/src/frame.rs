@@ -128,6 +128,8 @@ pub struct Hello {
     pub model_home: Option<String>,
     /// the group name when the session walks a list
     pub model_group: Option<String>,
+    /// the model the last one-shot switch used (`/lastmodel`), remembered across restarts
+    pub last_one_shot_model: Option<String>,
     pub effort: Option<String>,
     /// the effort levels the model takes
     pub efforts: Vec<String>,
@@ -181,6 +183,7 @@ impl Hello {
             model: text(v, "model"),
             model_home: text(v, "modelHome"),
             model_group: text(v, "modelGroup"),
+            last_one_shot_model: text(v, "lastOneShotModel"),
             effort: text(v, "effort"),
             efforts: strings(v, "efforts"),
             mode: text(v, "mode"),
@@ -334,6 +337,9 @@ pub struct Notice {
     pub text: Option<String>,
     /// set when a failover moved the model that will answer
     pub model: Option<String>,
+    /// set when a one-shot model switch was applied to this prompt: the resolved model id,
+    /// which the client remembers for `/lastmodel`
+    pub one_shot_model: Option<String>,
 }
 
 impl Notice {
@@ -341,6 +347,7 @@ impl Notice {
         Notice {
             text: text(v, "text"),
             model: text(v, "model"),
+            one_shot_model: text(v, "oneShotModel"),
         }
     }
 }
@@ -711,7 +718,8 @@ mod tests {
             f,
             Frame::Notice(Notice {
                 text: Some("t".into()),
-                model: None
+                model: None,
+                one_shot_model: None
             })
         );
     }

@@ -542,8 +542,7 @@ state. Its reply retains boolean `on` and adds `level` (`off`, `on`, `auto`, `au
 boolean `flow` and adds `flowLevel`. All enabled levels read as true to old clients. Sessions
 without a level restore from the old boolean. Automatic effort changes use a `notice` frame.
 
-Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`,
-`staleSnapshots`, …) →
+Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`, `lastOneShotModel`, `staleSnapshots`, …) →
 `stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
 `task_progress`, whose `model` is the resolved model id the child runs on — sent once at start with
 `tool: "start"`, again on every step, and with the new id after a `model_switch` failover) →
@@ -558,7 +557,7 @@ history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagno
 keeps the work already done, and that sentence is the next user message. `steer` stops the
 running model call so the sentence is handled now.
 
-Commands (stdin): `prompt`, `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
+Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
@@ -594,7 +593,7 @@ config file names): `send` (send the box as it is, in Vim mode too; queues while
 The full command list the TUI offers (kept in step with `SLASH` in `tui/src/app.rs`, `/help` and
 the handbook's reference by a cargo test):
 
-TUI commands: `/model`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
+TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/diff`, `/todo`, `/cache`, `/budget`, `/sessions`, `/interrupt`, `/discuss`, `/editlast`, `/bubble`, `/bubble-fill`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
@@ -633,6 +632,7 @@ Every key the core reads, what it does and what sets it:
 | key | what it does | set by |
 | --- | --- | --- |
 | `model` | default model id | `/model <id>` |
+| `lastOneShotModel` | the model id used by the last one-shot prompt switch (`/model <id> <prompt>`, `/smart`, `/fast`), read by `/lastmodel`; written without touching `model` | automatic (one-shot prompt) |
 | `groups` | named ordered model lists for failover (a role, `model`, `/model` or `-m` may name one). `/model ` always offers the suggested names `fast` and `smart`; until `groups` defines one it comes back in the `models` reply under `groupsMissing`, and choosing it keeps the current model: the failed reply carries the explanation as `data.help` (the TUI shows it as a panel on the input box, Esc to close; the desktop window as a line in its chat). A model that rereads one file region five times is skipped for the process and the next member continues. The repeats are left out of later requests even when the model stays (a pinned model continues once; a second run stops the turn) | edit |
 | `roles` | models for `driver`, `subagent`, `longContext`, `plan` (an id, a group, or an array) | `/agents` |
 | `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |

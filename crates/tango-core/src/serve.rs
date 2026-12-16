@@ -112,6 +112,20 @@ pub struct Serve {
     warming: Shared<tools2::Warming>,
     /// how the last finished turn stopped (a prediction follows only a clean one)
     last_stop: Mutex<String>,
+    /// the model switch one prompt borrowed (`/model <id> <prompt>`, `/smart`, `/fast`,
+    /// `/lastmodel`): restored when that turn ends, so the session's own model is untouched
+    one_shot: Mutex<Option<OneShotRun>>,
+}
+
+/// What one prompt's model switch saved from the session, and the model the session would
+/// have used for it (what the next prompt starts on once the turn is over).
+struct OneShotRun {
+    saved_model: Value,
+    saved_chain: Vec<Value>,
+    saved_group: Option<String>,
+    saved_effort: Option<String>,
+    saved_skipped: Vec<String>,
+    home: String,
 }
 
 pub fn parse_language(value: &str) -> Option<&'static str> {
@@ -1968,6 +1982,7 @@ pub fn run(mut args: Args) -> i32 {
         checking_subtasks: AtomicBool::new(false),
         warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
         last_stop: Mutex::new(String::new()),
+        one_shot: Mutex::new(None),
     });
     run_serve(sv, args, config, mcp, moved_from, model_note, lock_file)
 }
@@ -2043,6 +2058,9 @@ impl Serve {
             o.insert("modelGroup".into(), json!(g));
         }
         let opt = |k: &str| cfg.get(k).filter(|v| !v.is_null()).cloned();
+        if let Some(last) = opt("lastOneShotModel") {
+            o.insert("lastOneShotModel".into(), last);
+        }
         if let Some(v) = opt("theme") {
             o.insert("theme".into(), v);
         }
@@ -2173,7 +2191,17 @@ impl Serve {
                     sv.token_estimate()
                 });
                 f["contextWindow"] = sv.window();
-                f["model"] = if p["routed"] == true { p["modelId"].clone() } else { json!(sv.settle_model()) };
+                // A one-shot model switch lasts this prompt only: the next prompt starts on
+                // the session's own model, so `model` carries that one, not the borrowed id
+                // (`modelId` above is what actually produced the turn).
+                let one_shot_home = sv.one_shot.lock().unwrap().as_ref().map(|r| r.home.clone());
+                f["model"] = if p["routed"] == true {
+                    p["modelId"].clone()
+                } else if let Some(home) = one_shot_home {
+                    json!(home)
+                } else {
+                    json!(sv.settle_model())
+                };
                 sv.out.send(f);
             }
             "after_tool" => {
@@ -2578,7 +2606,23 @@ impl Serve {
         self.merge_inbox();
         self.receive_mail();
         self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
+        let mut one_shot_applied = false;
+        if let Some(sel) = cmd["oneShotModel"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            match self.begin_one_shot(sel) {
+                Ok(_) => one_shot_applied = true,
+                Err(e) => {
+                    let text = self.ui(
+                        &format!("这一轮切不到模型「{sel}」：{e} · 本轮用当前模型"),
+                        &format!("cannot switch to model \"{sel}\" for this prompt: {e} · this round uses the current model"),
+                    );
+                    self.notice(text);
+                }
+            }
+        }
         self.prompt_body(agent, cmd, text, paths);
+        if one_shot_applied {
+            self.end_one_shot();
+        }
         // finally: an auto-started turn reports back; the next queued prompt is promoted
         let auto_turn = self.autorun.lock().unwrap().turn.take();
         if let Some(a) = auto_turn {
@@ -2614,6 +2658,91 @@ impl Serve {
             self.maybe_continue_goal(agent);
         }
         self.pump_auto();
+    }
+
+    /// Switch the session onto `selector` for one prompt: a model id, or a `groups` name
+    /// (the whole list, in order). The state it replaced is kept until `end_one_shot` puts
+    /// it back, and the resolved model is remembered as the last one-shot model for
+    /// `/lastmodel` (persisted, so it survives `/restart`).
+    fn begin_one_shot(&self, selector: &str) -> Result<String, String> {
+        let q = selector.trim();
+        if q.is_empty() {
+            return Err("empty model name".into());
+        }
+        let models = crate::config::load_models();
+        let groups = self.effective().0["groups"].clone();
+        let cfg = json!({"groups": groups.clone()});
+        let (model, chain, group) = if !q.contains('/') {
+            match crate::config::model_chain(&json!(q), &models, &groups) {
+                Ok(chain) => {
+                    let m0 = chain[0].clone();
+                    (m0, chain, Some(q.to_string()))
+                }
+                Err(_) => {
+                    let m = crate::config::pick_model(&models, &cfg, Some(q))?;
+                    let chain = vec![m.clone()];
+                    (m, chain, None)
+                }
+            }
+        } else {
+            let m = crate::config::pick_model(&models, &cfg, Some(q))?;
+            let chain = vec![m.clone()];
+            (m, chain, None)
+        };
+        let id = model["id"].as_str().unwrap_or("").to_string();
+        if id.is_empty() {
+            return Err("model has no id".into());
+        }
+        let home = self.settle_model();
+        let efforts = crate::reasoning::efforts_for(&model);
+        let mut live = self.live.lock().unwrap();
+        let saved_model = live.model.clone();
+        let saved_chain = live.chain.clone();
+        let saved_group = live.group.clone();
+        let saved_effort = live.effort.clone();
+        let saved_skipped = live.skipped.lock().unwrap().clone();
+        let effort = saved_effort.clone().filter(|e| efforts.contains(e));
+        live.model = model;
+        live.chain = chain;
+        live.group = group;
+        live.effort = effort;
+        live.skipped.lock().unwrap().clear();
+        drop(live);
+        *self.one_shot.lock().unwrap() = Some(OneShotRun {
+            saved_model,
+            saved_chain,
+            saved_group,
+            saved_effort,
+            saved_skipped,
+            home,
+        });
+        let _ = crate::config::update_config(|m| {
+            m.insert("lastOneShotModel".into(), json!(id));
+        });
+        self.out.send(json!({
+            "type": "notice",
+            "text": self.ui(
+                &format!("↯ 单次模型 → {id}（仅本轮，下一句回到会话模型）"),
+                &format!("↯ one-shot model → {id} (this round only; the next prompt returns to the session model)"),
+            ),
+            "oneShotModel": id,
+        }));
+        Ok(id)
+    }
+
+    /// Put back what `begin_one_shot` borrowed. The session's own model, its group, effort
+    /// and skipped list are exactly what they were before the prompt ran.
+    fn end_one_shot(&self) {
+        let run = { self.one_shot.lock().unwrap().take() };
+        let Some(run) = run else {
+            return;
+        };
+        let mut live = self.live.lock().unwrap();
+        live.model = run.saved_model;
+        live.chain = run.saved_chain;
+        live.group = run.saved_group;
+        live.effort = run.saved_effort;
+        *live.skipped.lock().unwrap() = run.saved_skipped;
     }
 
     fn prompt_body(&self, agent: &mut A, cmd: &Value, text: String, paths: Vec<String>) {
