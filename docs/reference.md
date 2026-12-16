@@ -492,7 +492,11 @@ prose, ignoring fenced code, block quotes and inline-code examples. Offers becom
 acceptances (for example `要不要我顺手补个回归测试？` → `好，顺手补个回归测试`, `Shall I run the
 tests?` → `Yes, run the tests`), and a clear next step or testing suggestion (`下一步：运行测试`,
 `Next step: run cargo test`, a `Next steps:` list, `You can run the tests to verify`) becomes a
-row with the action text. Replies with an explicit `?choice` block get no additions — the choice
+row with the action text. Recaps of finished work never become rows: a bare action verb whose
+sentence carries a colon or em-dash right after it (`验证：…通过`, `确认无误：`,
+`提交**：两个 commit 都已在…`) is a report of what already happened, not something to do next —
+a colon on a `下一步`/`Next step` cue is still a next step. Replies with an explicit `?choice`
+block get no additions — the choice
 panel owns those rows. At most four rows are kept, deduplicated after filtering, and nothing is
 approved or sent until the user picks a reply. These rules add no model call, cost nothing, and
 cannot verify facts; the suggested replies never enter the context.

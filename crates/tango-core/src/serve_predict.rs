@@ -387,6 +387,13 @@ fn next_step_action(orig: &str, masked: &str) -> Option<String> {
     } else {
         return None;
     };
+    // A colon or em-dash after the bare verb opens a report — "验证：…通过", "确认无误：",
+    // "提交**：两个 commit 都已在…" — a recap of finished work, not an instruction. A cue
+    // like 下一步 legitimately carries its own colon ("下一步：运行测试"), so only the
+    // bare-verb branch is checked. Checked on the raw text, before trim_action strips it.
+    if start == 0 && (m.contains('：') || m.contains(':') || m.contains("——")) {
+        return None;
+    }
     let action = trim_action(&o[start.min(o.len())..]);
     if action.is_empty() || looks_completed(&action) {
         return None;
@@ -595,9 +602,24 @@ mod tests {
     }
 
     #[test]
+    fn recaps_of_finished_work_are_not_next_steps() {
+        // Real false positives from a closing recap turn: the action verb leads a heading or
+        // list item whose body reports what already happened. None is something to do next.
+        assert!(local_options("**验证**：").is_empty());
+        assert!(local_options("验证：`tango-guard docs-check` 通过（docs coverage ok），已提交 `9aa1adf9` 并推送到 `origin/main`。").is_empty());
+        assert!(
+            local_options("提交**：两个 commit 都已在 `origin/main` 上——`ec23b343` 和 `9aa1adf9`。").is_empty()
+        );
+        assert!(local_options("确认无误：").is_empty());
+        // The colon-headed form is still a next step when its body names the action.
+        assert_eq!(local_options("下一步：验证一下测试。"), ["验证一下测试"]);
+    }
+
+    #[test]
     fn options_are_capped_and_deduplicated() {
         let reply = "要不要我补 A？\n要不要我补 B？\n要不要我补 C？\n要不要我补 D？\n要不要我补 E？";
         assert_eq!(local_options(reply), ["好，补 A", "好，补 B", "好，补 C", "好，补 D"]);
         assert_eq!(local_options("下一步：运行测试。\n运行测试。"), ["运行测试"]);
     }
 }
+
