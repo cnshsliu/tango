@@ -7253,12 +7253,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.picker = Some(Picker::new(PickerKind::Trust, items));
     }
 
+    /// Commands worth keeping in the ↑/↓ input-box history: not exits, context resets or
+    /// restarts (nothing to recall afterwards), and not usage errors — a command typed with no
+    /// arguments whose bare form only prints a usage line (/model, /effort, /smart …)
+    fn slash_worth_recording(head: &str, rest: &str) -> bool {
+        !matches!(
+            head,
+            "/exit" | "/quit" | ":q" | "/clear" | "/restart" | "/help" | "/?"
+        ) && !(rest.is_empty()
+            && matches!(
+                head,
+                "/model" | "/effort" | "/smart" | "/fast" | "/lastmodel"
+            ))
+    }
+
     fn run_slash(&mut self, text: &str, serve: &mut Serve) {
         let trimmed = text.trim();
         let (head, rest) = match trimmed.split_once(' ') {
-            Some((h, r)) => (h.to_lowercase(), r.trim()),
-            None => (trimmed.to_lowercase(), ""),
+            Some((h, r)) => (h, r.trim()),
+            None => (trimmed, ""),
         };
+        let head_lower = head.to_lowercase();
+        let head = head_lower.as_str();
+        // sent commands join the ↑/↓ input-box history (dedup against the last entry),
+        // minus the noise: exits and context resets, and usage errors that change nothing
+        if Self::slash_worth_recording(head, rest)
+            && self.prompt_history.last().map(String::as_str) != Some(trimmed)
+        {
+            self.prompt_history.push(trimmed.to_string());
+        }
         // serve runs these only once the running turn is over: while one runs, say so and keep
         // the command — it goes out, in the order typed, when the turn ends
         if self.busy && waits_for_turn(&head, &rest) {
@@ -7272,7 +7295,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.deferred.push(trimmed.to_string());
             return;
         }
-        match head.as_str() {
+        match head {
             "/exit" | "/quit" | ":q" => self.quit = true,
             "/restart" => {
                 // `/restart now` is the one-keystroke version of "esc, then /restart": it cancels
@@ -11006,6 +11029,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     p.cycling = false; // the next Tab inserts the row moved to
                     return;
                 }
+                // the input's ↑/↓ walk the sent-prompt history, but they must not
+                // reach through an open list: the history popup clamps at its
+                // oldest row and the slash/File pickers ignore the arrows at their
+                // edges — the input box would otherwise start its own recall under
+                // the popup and swap it out
+                KeyCode::Up if p.kind == PopKind::History => return,
                 KeyCode::Down => {
                     p.sel = min(p.sel + 1, p.items.len().saturating_sub(1));
                     p.cycling = false;
@@ -21391,6 +21420,31 @@ mod tests {
     }
 
     #[test]
+    fn sent_slash_commands_join_the_history_but_noise_does_not() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // a real command: recorded, with arguments kept as typed
+        app.input = "/model gpt-5".chars().collect();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        // the same command again: deduped against the last entry
+        app.input = "/model gpt-5".chars().collect();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        // usage error: bare /model only prints the usage line, nothing changes
+        app.input = "/model".chars().collect();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        // exits and context resets: never recalled
+        for cmd in ["/help", "/clear"] {
+            app.input = cmd.chars().collect();
+            app.key(KeyCode::Enter.into(), &mut serve);
+        }
+        assert_eq!(app.prompt_history, vec!["/model gpt-5"]);
+        // …and ↑ recalls it into the box like any prompt
+        let up = |app: &mut App| app.history_up();
+        assert!(up(&mut app));
+        assert_eq!(app.input.iter().collect::<String>(), "/model gpt-5");
+    }
+
+    #[test]
     fn up_down_in_a_multiline_input_move_the_cursor_until_the_edge() {
         let mut app = App::new();
         let mut serve = Serve::mock();
@@ -26163,11 +26217,13 @@ mod tests {
 
         let key = |app: &mut App, serve: &mut Serve, c: KeyCode| app.key(c.into(), serve);
         // ↑ ×4: to the oldest, and no further
+        // ↑ ×4: to the oldest, and no further — and the list stays open (a fall-through
+        // would let the input box's ↑ start its own prompt history over it)
         for _ in 0..5 {
             key(&mut app, &mut serve, KeyCode::Up);
         }
         assert_eq!(
-            app.popup.as_ref().unwrap().sel,
+            app.popup.as_ref().expect("the list is still open").sel,
             0,
             "↑ moves to older prompts, not past the first"
         );
