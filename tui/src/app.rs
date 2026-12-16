@@ -1209,7 +1209,7 @@ const SLASH: &[(&str, &str, &str)] = &[
         "本次对话里你输入过的提示词，新的在下 · ↑↓ 选择，回车跳到那一处",
         "The prompts you typed in this conversation, newest last · ↑↓ select, Enter jumps to it",
     ),
-    ("/clear", "清空屏幕（上下文保留）", "Clear the screen (the context stays)"),
+    ("/clear", "开始新会话并清空上下文", "Start a new session with cleared context"),
     ("/compact", "压缩较早的上下文", "Compact the earlier context"),
     (
         "/autocompact [N%|0.N|off]",
@@ -7295,12 +7295,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 );
             }
             "/clear" => {
-                self.lines.clear();
-                self.turn_secs.clear();
-                self.folded_turns.clear();
-                self.open_runs.clear();
-                self.open_turn = None;
-                self.closed_runs.clear();
+                // Match mainstream coding CLIs: /clear starts a fresh context, not merely
+                // hides the old transcript. switch_session/respawn_into creates the new
+                // serve session and clears all visual and model-side run state.
+                self.push(t("↻ 新会话（已清空上下文）…", "↻ new session (context cleared)…"), Tone::Muted);
+                self.switch_session(None);
             }
             "/focus" => {
                 self.focus = !self.focus;
@@ -20071,6 +20070,28 @@ mod tests {
         app.run_slash("/branch", &mut serve);
         let sent3: Value = serde_json::from_str(&serve.sent[2]).unwrap();
         assert_eq!(sent3["cmd"], "branch");
+    }
+
+    #[test]
+    fn clear_starts_a_fresh_session_and_keeps_the_back_path() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.session_full = "old-0001".into();
+        app.push("old context", Tone::Muted);
+
+        app.run_slash("/clear", &mut serve);
+
+        // `/clear` uses the real new-session switch, so the serve process starts a
+        // fresh session instead of merely hiding the old model transcript.
+        assert_eq!(app.respawn, Some(None));
+        assert_eq!(app.nav_back, vec!["old-0001".to_string()]);
+        assert!(app.nav_forward.is_empty());
+        assert!(app.lines.iter().all(|line| !line.text.contains("old context")));
+        assert!(app.lines.iter().any(|line| line.text.contains("context cleared") || line.text.contains("上下文")));
+
+        app.session_full = "new-0002".into();
+        app.run_slash("/back", &mut serve);
+        assert_eq!(app.respawn, Some(Some("old-0001".into())));
     }
 
     #[test]
