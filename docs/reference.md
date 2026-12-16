@@ -587,8 +587,10 @@ config file names): `send` (send the box as it is, in Vim mode too; queues while
 `newline` (Shift+Enter), `editLast`, `expandTools`, `interrupt`, `clearInput`, `scrollUp`,
 `scrollDown`, `pageUp`, `pageDown`, `promptPrev`, `promptNext`, `foldTurn`, `foldRun` and
 `stash` (park the draft; press again to bring it back). Plain ↑/↓ in the input box walk the
-sent history — prompts and sent slash commands alike (exits, context resets and usage errors
-are left out); the unsent draft is stashed and returns with ↓ past the newest.
+sent history — prompts and sent slash commands alike (left out: exits and context resets
+`/exit` `/quit` `:q` `/clear` `/restart` `/help` `/?`, and usage errors that change nothing —
+a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`); the unsent draft is stashed and
+returns with ↓ past the newest.
 
 ### The command list
 
