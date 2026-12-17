@@ -842,7 +842,7 @@ prints shows up in `process_logs` and in `tango bg`.
 
 Every command the tool starts — and every hook, background process, `/bg` child, `!cmd`, and
 language server or MCP server — runs in its **own session with no controlling terminal**
-(`setsid`), with stdin on `/dev/null` and output on pipes. That isolation is what keeps the session
+(`setsid` on Unix, `CREATE_NO_WINDOW` on Windows), with stdin on `/dev/null` and output on pipes. That isolation is what keeps the session
 alive: without it a command that does job control (`zsh -ic …`, `ssh`, `less`, `vim`, a pager) can
 take the terminal's foreground group for itself, and when it exits the group points at a dead
 process group — the TUI's next read of stdin then raises `SIGTTIN`, which stops it, and its shell

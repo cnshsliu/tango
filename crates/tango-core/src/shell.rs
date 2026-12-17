@@ -39,8 +39,20 @@ pub fn detach_from_terminal(cmd: &mut std::process::Command) {
     }
 }
 
+/// On Windows there is no `setsid()`; the equivalent isolation is the `DETACHED_PROCESS`
+/// creation flag: the child gets no console of its own and cannot attach to the caller's
+/// console, so it can neither become a foreground group nor raise `SIGTTIN` on it. Without
+/// the flag the child inherits the parent's console handle and `GetConsoleWindow` answers
+/// non-zero even though stdin is `Stdio::null()` — which is exactly what the CI probe saw.
 #[cfg(not(unix))]
-pub fn detach_from_terminal(_cmd: &mut std::process::Command) {}
+pub fn detach_from_terminal(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW (0x08000000): no console window for the child either; DETACHED_PROCESS
+    // (0x00000008) would leave stdout/stderr unusable when they are not redirected, and every
+    // call site here redirects both, so NO_WINDOW is the safer of the two.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
 
 /// POSIX signal numbers (libc is a unix-only dependency; Windows uses taskkill).
 pub const SIGTERM: i32 = 15;

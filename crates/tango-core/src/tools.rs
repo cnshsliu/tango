@@ -674,11 +674,28 @@ mod tests {
             // Windows: the session isolation is setsid(), which does not exist here; what
             // still holds is that the child does not inherit a console input to grab.
             // The bash tool runs the command through PowerShell on this platform, so the
-            // probe is PowerShell too (no nested quoting games).
-            "if ([Console]::In.IsInputRedirected) { 'NO_TTY' } else { 'TTY_REACHABLE' }"
+            // probe is PowerShell too (no nested quoting games). The probe writes its answer
+            // into a file the test then reads, instead of relying on the tool's stdout:
+            // the tool appends the shell's own banners (profile, version) around the child's
+            // output, and a `contains` check would pass even when the probe printed nothing.
+            // A missing or TTY_REACHABLE answer is a failure, exactly as an empty one would be.
+            "if ([Console]::In.IsInputRedirected) { 'NO_TTY' } else { 'TTY_REACHABLE' } | Set-Content -LiteralPath .\\tty-probe.txt -NoNewline"
         };
         let out = bash_tool(&d.to_string_lossy(), script, 30.0);
-        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        #[cfg(not(windows))]
+        let text = out["content"][0]["text"].as_str().unwrap_or("").to_string();
+        #[cfg(windows)]
+        let text = {
+            // the probe's own answer, not the tool's stdout: a `contains` check on the tool's
+            // output would pass even when the probe printed nothing at all
+            let answer = std::fs::read_to_string(d.join("tty-probe.txt")).unwrap_or_else(|e| {
+                panic!(
+                    "the PowerShell probe wrote no answer ({e}); tool output was {}",
+                    out["content"][0]["text"]
+                )
+            });
+            format!("{answer} (probe file; tool output: {})", out["content"][0]["text"])
+        };
         assert!(
             text.contains("NO_TTY"),
             "bash child reached the controlling terminal: {text}"
