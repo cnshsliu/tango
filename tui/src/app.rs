@@ -14631,7 +14631,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             // a model request failed before any output; serve retries it with backoff. One
             // line on screen: the newest attempt replaces the previous one, so a run of
-            // retries reads "第 5/10 次重试" instead of a stack of five lines.
+            // retries reads "第 3/3 次重试" instead of a stack of three lines.
             ServeFrame::Retry(rt) => {
                 self.last_retry = Some((
                     std::time::Instant::now(),

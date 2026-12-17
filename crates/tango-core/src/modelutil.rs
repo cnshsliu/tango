@@ -16,7 +16,10 @@ pub fn key_env_name(spec: &Value) -> Option<String> {
     }
 }
 
-pub const DEFAULT_RETRIES: u64 = 10;
+pub const DEFAULT_RETRIES: u64 = 3;
+/// The ceiling on `"retries"` in config, model specs and requests: a longer wait on a failing
+/// provider is a slow failure, not resilience. The default is 3; anyone who wants more sets it.
+pub const MAX_RETRIES: u64 = 10;
 pub const RETRY_BASE_MS: u64 = 1000;
 pub const RETRY_MAX_MS: u64 = 15_000;
 pub const UNCLASSIFIED_RETRIES: u64 = 3;
@@ -24,19 +27,19 @@ pub const STREAM_IDLE_MS: u64 = 180_000;
 
 const RETRY_STATUS: &[u64] = &[408, 409, 425, 429, 500, 502, 503, 504, 529];
 
-/// Resolve the retry count: request > model spec > default, clamped to 0-10.
+/// Resolve the retry count: request > model spec > default, clamped to 0-MAX_RETRIES.
 pub fn retry_count(spec: &Value, requested: Option<f64>) -> u64 {
     let n = requested
         .or_else(|| spec.get("retries").and_then(Value::as_f64))
         .unwrap_or(DEFAULT_RETRIES as f64);
     if n.is_finite() {
-        (n.floor().max(0.0).min(10.0)) as u64
+        (n.floor().max(0.0).min(MAX_RETRIES as f64)) as u64
     } else {
         DEFAULT_RETRIES
     }
 }
 
-/// The line shown before a retry, e.g. "⟳ 请求失败（HTTP 503），2 秒后第 1/10 次重试…".
+/// The line shown before a retry, e.g. "⟳ 请求失败（HTTP 503），2 秒后第 1/3 次重试…".
 pub fn retry_text(attempt: u64, max: u64, reason: &str, delay_ms: f64) -> String {
     let secs = (delay_ms / 1000.0).round().max(1.0) as u64;
     format!("⟳ 请求失败（{reason}），{secs} 秒后第 {attempt}/{max} 次重试…")
@@ -318,6 +321,26 @@ pub fn text_only_notice(zh: bool) -> String {
 #[cfg(test)]
 mod switch_tests {
     use super::*;
+
+    #[test]
+    fn retries_default_to_three_and_config_may_raise_them_to_ten() {
+        let none = serde_json::json!({});
+        // nothing set anywhere: the default is 3, not the old 10
+        assert_eq!(retry_count(&none, None), 3);
+        // config or the model spec raise it, up to the ceiling of 10
+        assert_eq!(retry_count(&none, Some(5.0)), 5);
+        assert_eq!(retry_count(&serde_json::json!({"retries": 7.0}), None), 7);
+        assert_eq!(retry_count(&none, Some(99.0)), MAX_RETRIES);
+        assert_eq!(retry_count(&serde_json::json!({"retries": 99.0}), None), MAX_RETRIES);
+        // 0 turns retries off; a request beats the model spec
+        assert_eq!(retry_count(&none, Some(0.0)), 0);
+        assert_eq!(retry_count(&serde_json::json!({"retries": 8.0}), Some(2.0)), 2);
+        // a non-numeric value falls back to the default
+        assert_eq!(
+            retry_count(&serde_json::json!({"retries": "many"}), None),
+            DEFAULT_RETRIES
+        );
+    }
 
     #[test]
     fn failures_sort_into_stop_next_and_skip() {

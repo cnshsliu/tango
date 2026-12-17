@@ -750,7 +750,7 @@ request (fresh + cache read + cache write tokens; for Anthropic-style endpoints 
 input count at all gets tango's own estimate of the history). The work text on the rule above the
 input says what the turn is doing — `connecting`, `thinking`, `responding`, `calling bash`,
 `running bash` (an MCP call reads `running github.create_issue`, a `task` reads
-`running sub-agent`), `waiting`, `silent 12s`, `waiting for you`, `retrying 2/10` — and follows
+`running sub-agent`), `waiting`, `silent 12s`, `waiting for you`, `retrying 2/3` — and follows
 `/language`. `/cost` is this session's spend, `/usage` (`/stats`) aggregates requests and cost by
 model and by session across sessions, `/insights` writes an offline HTML report, `/context` breaks
 the current context down by part, `/problems` lists language-server diagnostics, `/doctor`

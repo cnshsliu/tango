@@ -95,7 +95,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Copy over SSH or inside tmux | Works by default: over SSH tango copies through the terminal (OSC 52). In tmux set `set -g set-clipboard on`; if it still fails, try `/clipboard osc52` |
 | Emoji show as boxes or misalign | `/ascii on` draws them (and the thinking robot) as plain ASCII |
 | Screen tears or flickers while streaming | Use a terminal with synchronized output (iTerm2, Kitty, WezTerm, Ghostty, Alacritty, Windows Terminal, recent tmux); tango sends each frame as one update |
-| Check whether it's still working | The input's top rule: `idle`, — and while a `?choice` or a permission request is up, that same rule carries its title (`❓ Tango 在等你选择`, `⚠ bash · 需要确认`) and its keys instead | or a `●` with what the turn is doing, the elapsed time and the received characters — `connecting` (waiting for the first token), `thinking`, `responding`, `calling bash`, `running bash` / `running github.create_issue` / `running sub-agent` (a tool in flight, several as `running bash +1`), `waiting`, `silent 12s`, `waiting for you` (a permission dialog), `retrying 2/10`; the words follow `/language` (`空闲`, `连接中`, `思考中`, `回复中`, `调用 bash`, `运行 bash`, `等待中`, `12秒无输出`, `等你确认`, `重试 2/10` — a tool's name is not translated); a cyan band of light runs along the rule while the model's output arrives, drifts slowly while it waits between tokens, and turns a subdued violet while a command, an MCP call or a sub-agent is doing the work — for as long as it runs. Only when nothing arrives and nothing runs for 10s does the band stop and the rule dim |
+| Check whether it's still working | The input's top rule: `idle`, — and while a `?choice` or a permission request is up, that same rule carries its title (`❓ Tango 在等你选择`, `⚠ bash · 需要确认`) and its keys instead | or a `●` with what the turn is doing, the elapsed time and the received characters — `connecting` (waiting for the first token), `thinking`, `responding`, `calling bash`, `running bash` / `running github.create_issue` / `running sub-agent` (a tool in flight, several as `running bash +1`), `waiting`, `silent 12s`, `waiting for you` (a permission dialog), `retrying 2/3`; the words follow `/language` (`空闲`, `连接中`, `思考中`, `回复中`, `调用 bash`, `运行 bash`, `等待中`, `12秒无输出`, `等你确认`, `重试 2/3` — a tool's name is not translated); a cyan band of light runs along the rule while the model's output arrives, drifts slowly while it waits between tokens, and turns a subdued violet while a command, an MCP call or a sub-agent is doing the work — for as long as it runs. Only when nothing arrives and nothing runs for 10s does the band stop and the rule dim |
 | Find the logo | An empty session shows the centered TANGO wordmark (block letters, cyan gradient + twinkle) with the dancer and a hint. Your first message ends the dancer and hint but keeps the wordmark at the top of the chat, with your first message at the bottom: screenshot-friendly. It scrolls away as the chat grows, is not saved with the session, and is skipped on terminals under 20 rows or 30 columns |
 | Get back to the prompt you're reading about | Scrolled up, the dim top row shows that prompt; click it to jump there |
 | Hop between your prompts | `alt+↑` / `alt+↓` walk to the previous / next prompt, landing it at the top of the view; the last `alt+↓` returns to the bottom |
@@ -423,11 +423,11 @@ shows how the proxy is being handled in the line `proxy`.
 
 A request that fails before the model sends anything (connection reset, DNS failure, timeout, rate
 limit 429, gateway 502/503/504) is retried automatically. The chat shows
-`⟳ 请求失败（connection reset [ECONNRESET]），1 秒后第 1/10 次重试…` while it waits 1s,
-2s, 4s, 8s, then 15s each — one line, which the next attempt replaces, so only the newest attempt
+`⟳ 请求失败（connection reset [ECONNRESET]），1 秒后第 1/3 次重试…` while it waits 1s,
+2s, 4s — one line, which the next attempt replaces, so only the newest attempt
 stays on screen. Press Esc to stop waiting. After the last retry the error is shown as
-before, with "gave up after 10 retries". Set the count with `"retries": 5` in `~/.tango/config.json` (0-10,
-default 10; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
+before, with "gave up after 3 retries". The count is configurable: `"retries": 5` in `~/.tango/config.json` (0-10,
+default 3; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
 fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` and send again: the file is
 re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
 because tango would have to throw away the text it already showed.
@@ -450,8 +450,8 @@ The same covers a gateway that answers HTTP 200 and then fails before its first 
 `code: 429`), a body that ends before its first event (`the connection closed mid-answer` — the
 request is sent again, since nothing was shown), or a stream that stays silent for 3 minutes.
 The retries are **one budget for the whole request**: the headers and the body draw on the same
-count, so the line counts `1/10`, `2/10`, … rather than starting over. The retry line names the reason, e.g.
-`⟳ 请求失败（upstream_error: Upstream request failed），1 秒后第 1/10 次重试…`. An `error`
+count, so the line counts `1/3`, `2/3`, … rather than starting over. The retry line names the reason, e.g.
+`⟳ 请求失败（upstream_error: Upstream request failed），1 秒后第 1/3 次重试…`. An `error`
 event tango cannot classify gets at most 3 retries; one that says the request, key, model or
 balance is wrong (an `invalid_request_error`, a 4xx code, "insufficient balance") is not retried.
 

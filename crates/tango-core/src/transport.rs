@@ -41,7 +41,7 @@ fn read_lines<R: std::io::Read + Send + 'static>(
     rx
 }
 
-pub const DEFAULT_RETRIES: u64 = 10;
+pub const DEFAULT_RETRIES: u64 = 3;
 const RETRY_BASE_MS: u64 = 1000;
 const RETRY_MAX_MS: u64 = 15_000;
 const UNCLASSIFIED_RETRIES: u64 = 3;
