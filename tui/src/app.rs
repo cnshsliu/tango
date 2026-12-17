@@ -18106,6 +18106,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         continue; // keep walking: an older substantive prompt wins
                     }
                     found = Some((row.line, g));
+                    if Self::is_filler_prompt(&text) {
+                        // the newest prompt is filler and it's all there is: stop here,
+                        // the view is at the bottom and this prompt is what the user
+                        // just typed — an older one further up is not what they want
+                        break;
+                    }
                 }
             }
         }
@@ -18160,6 +18166,45 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// per chat-line tones for row-walking helpers
     fn tone_rows(&self) -> Vec<Tone> {
         self.chat_lines().iter().map(|l| l.tone).collect()
+    }
+
+    /// While following the bottom (scroll_back = 0): the newest prompt the view has
+    /// scrolled past — its first row is above the visible window — and the scroll_back
+    /// that puts it just under the header row. `None` while the prompt is still on
+    /// screen: the header would be noise over a prompt the user can already read.
+    fn newest_prompt_out_of_sight(&self, chat_h: usize) -> Option<(usize, usize)> {
+        if chat_h == 0 || self.scroll_back > 0 {
+            return None;
+        }
+        let total = self.chat_rows.len();
+        let offset = total.saturating_sub(chat_h);
+        let tones = self.tone_rows();
+        // the newest prompt whose first row sits at or above the view's top; a bare
+        // "继续" doesn't hide the substantive prompt below it — the header names the
+        // last one with real content, the same rule prompt_above follows
+        let mut found: Option<(usize, usize)> = None;
+        let mut prev_line = usize::MAX;
+        for (g, row) in self.chat_rows.iter().enumerate().take(offset) {
+            if row.line != prev_line {
+                prev_line = row.line;
+                if tones.get(row.line) == Some(&Tone::User) {
+                    let Some(text) = self
+                        .chat_lines()
+                        .get(row.line)
+                        .and_then(|l| Self::prompt_header_text(&l.text))
+                    else {
+                        continue; // a collapsed paste: nothing to name
+                    };
+                    if Self::is_filler_prompt(&text) && found.is_some() {
+                        continue;
+                    }
+                    found = Some((row.line, g));
+                }
+            }
+        }
+        let (line, first) = found?;
+        let back = total.saturating_sub(chat_h + first.saturating_sub(1)).max(1);
+        Some((line, back))
     }
 
     pub fn draw(&mut self, f: &mut Frame) {
@@ -18786,9 +18831,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         f.render_widget(Paragraph::new(Text::from(shown)), chat_a);
         self.prompt_header = None;
-        if self.scroll_back > 0
-            && chat_a.height > 1
-            && let Some((text, back)) = self.prompt_above(offset, &tones, chat_h)
+        // The header names the prompt the view has scrolled past. It shows while
+        // scrolled back (as before) — and, following the bottom, when the turn's own
+        // answer has grown past the prompt that started it: the prompt is out of
+        // sight and the header is what brings it back (one click, no scroll hunt).
+        let header_shown = if self.scroll_back > 0 {
+            self.prompt_above(offset, &tones, chat_h)
+        } else {
+            self.newest_prompt_out_of_sight(chat_h).map(|(line, back)| {
+                let text = Self::prompt_header_text(&self.chat_lines()[line].text)
+                    .unwrap_or_default();
+                (text, back)
+            })
+        };
+        if chat_a.height > 1
+            && let Some((text, back)) = header_shown
         {
             let area = Rect {
                 height: 1,
@@ -39073,12 +39130,27 @@ mod tests {
         };
 
         terminal.draw(|f| app.draw(f)).unwrap();
+        // following the bottom with the second prompt out of view: the header names it
+        // anyway — that is the "long reply pushed the prompt away" case
+        let top = &screen(&terminal)[app.chat_area.y as usize];
         assert!(
-            app.prompt_header.is_none(),
-            "following the bottom: no header"
+            top.contains("second question"),
+            "following the bottom, out-of-sight prompt still gets the header: {top}"
         );
 
-        // scroll into answer two: header names the second prompt
+        // with the prompt still in view (short conversation): no header — it would
+        // only cover the first row of the chat for nothing
+        let mut short = App::new();
+        short.push_user("hello there");
+        short.push("reply line one", Tone::Text);
+        let mut t2 = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        t2.draw(|f| short.draw(f)).unwrap();
+        assert!(
+            short.prompt_header.is_none(),
+            "prompt on screen: no header"
+        );
+
+        // scroll into answer two: header still names the second prompt
         app.scroll_back = 10;
         terminal.draw(|f| app.draw(f)).unwrap();
         let top = &screen(&terminal)[app.chat_area.y as usize];
@@ -39146,9 +39218,18 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         terminal.draw(|f| app.draw(f)).unwrap();
+        // following the bottom: the newest prompt is "继续" — filler — and it is out of
+        // view; the header names the substantive prompt instead, without any scrolling
+        // (CJK glyphs render spaced in the test buffer, so match on the spaced form)
+        let top = &screen(&terminal)[app.chat_area.y as usize];
+        let tight: String = top.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            tight.contains("重构"),
+            "header names the real prompt at the bottom: {top}"
+        );
+        assert!(!tight.contains("继续"), "{top}");
         // scrolled into answer two: the newest prompt above the view is "继续" — filler —
-        // so the header names the substantive prompt instead (CJK glyphs render spaced
-        // in the test buffer, so match on the spaced form)
+        // so the header names the substantive prompt instead
         app.scroll_back = 10;
         terminal.draw(|f| app.draw(f)).unwrap();
         let top = &screen(&terminal)[app.chat_area.y as usize];
@@ -39165,6 +39246,21 @@ mod tests {
         let top = &screen(&terminal)[app.chat_area.y as usize];
         let tight: String = top.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(tight.contains("重构"), "{top}");
+        // click the header while following the bottom (scroll_back = 0): the view
+        // jumps to the prompt it names
+        app.scroll_back = 0;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let (area, back) = app.prompt_header.expect("header at the bottom");
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: area.x + 2,
+                row: area.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut Serve::mock(),
+        );
+        assert_eq!(app.scroll_back, back, "click jumps to the named prompt");
     }
 
     #[test]
