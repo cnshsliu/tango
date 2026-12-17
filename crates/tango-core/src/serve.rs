@@ -3245,7 +3245,7 @@ fn run_serve(
     agent.abort = sv.abort.clone();
     agent.max_turns = max_turns;
     if let Some(r) = config["retries"].as_f64() {
-        agent.retries = Some(r.floor().clamp(0.0, 10.0));
+        agent.retries = Some(r.floor().clamp(0.0, crate::modelutil::MAX_RETRIES as f64));
     }
     agent.wait_guard = crate::waitguard::WaitGuard::from_config(&config);
     let schemas = crate::agent::ToolExec::schemas(&agent.tools);
