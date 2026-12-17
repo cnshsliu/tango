@@ -599,7 +599,9 @@ The named actions the TUI's keys resolve to (what `/keymap` shows and rebinds, a
 config file names): `send` (send the box as it is, in Vim mode too; queues while a turn runs),
 `newline` (Shift+Enter), `editLast`, `expandTools`, `interrupt`, `clearInput`, `scrollUp`,
 `scrollDown`, `pageUp`, `pageDown`, `promptPrev`, `promptNext`, `foldTurn`, `foldRun` and
-`stash` (park the draft; press again to bring it back). Plain ↑/↓ in the input box walk the
+`stash` (Ctrl+S: push a non-empty draft onto the session-local stack; with an empty box, pop the
+newest one. Each entry keeps its cursor, collapsed pastes and image chips; the stack is not persisted).
+Plain ↑/↓ in the input box walk the
 sent history — prompts and sent slash commands alike (left out: exits and context resets
 `/exit` `/quit` `:q` `/clear` `/restart` `/help` `/?`, and usage errors that change nothing —
 a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`); the unsent draft is stashed and

@@ -3323,7 +3323,9 @@ pub struct App {
     images: Vec<ImageAttachment>,
     next_image: usize,
     prompt_history: Vec<String>,
-    stashed_draft: Option<InputDraft>,
+    /// Session-local draft stack: Ctrl+S pushes a non-empty box and pops the newest draft
+    /// into an empty box. Each entry owns its cursor, paste chips and image markers.
+    stashed_drafts: Vec<InputDraft>,
     /// up/down history navigation: index into prompt_history of the shown
     /// entry, with the unsent draft stashed aside until sent or left
     history_nav: Option<usize>,
@@ -3724,7 +3726,7 @@ impl App {
             images: Vec::new(),
             next_image: 1,
             prompt_history: Vec::new(),
-            stashed_draft: None,
+            stashed_drafts: Vec::new(),
             history_nav: None,
             history_draft: None,
             popup: None,
@@ -5828,29 +5830,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     /// Edit a queued prompt: it leaves the queue and its text and images are back in the
-    /// input box to be changed and sent. A half-written draft goes to the stash first (so
-    /// nothing typed is lost); when the stash is taken too, the edit waits instead.
+    /// input box to be changed and sent. A half-written draft goes onto the stash stack first,
+    /// so repeated edits never overwrite an earlier parked draft.
     fn edit_queued(&mut self, idx: usize) {
         let Some(q) = self.local_queue.get(idx).cloned() else {
             return;
         };
-        if !self.input.is_empty() && self.stashed_draft.is_some() {
-            self.push(
-                t("输入框和暂存区都有内容 — 先发送或清空输入框，再编辑排队提示", "Both the input box and the stash hold text — send or clear the box before editing a queued prompt"),
-                Tone::Muted,
-            );
-            return;
-        }
-        if !self.input.is_empty() {
-            self.stashed_draft = Some(InputDraft {
-                input: std::mem::take(&mut self.input),
-                cursor: self.cursor,
-                pastes: std::mem::take(&mut self.pastes),
-            });
+        if self.push_current_draft() {
             self.push(
                 t(
-                    "草稿已暂存 · ctrl+s 恢复",
-                    "Draft stashed · ctrl+s brings it back",
+                    "草稿已压入暂存栈 · ctrl+s 恢复最近一条",
+                    "Draft pushed · ctrl+s pops the latest",
                 ),
                 Tone::Muted,
             );
@@ -8035,31 +8025,53 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
     }
 
+    /// Push the complete composer state onto the session-local stack. Nothing is written to disk.
+    fn push_current_draft(&mut self) -> bool {
+        if self.input.is_empty() {
+            return false;
+        }
+        self.stashed_drafts.push(InputDraft {
+            input: std::mem::take(&mut self.input),
+            cursor: self.cursor,
+            pastes: std::mem::take(&mut self.pastes),
+        });
+        self.cursor = 0;
+        self.popup = None;
+        true
+    }
+
     fn toggle_draft_stash(&mut self) {
         if self.history_nav.is_some() {
             self.exit_history_nav(); // never stash a recalled entry as the draft
         }
-        if !self.input.is_empty() {
-            self.stashed_draft = Some(InputDraft {
-                input: std::mem::take(&mut self.input),
-                cursor: self.cursor,
-                pastes: std::mem::take(&mut self.pastes),
-            });
-            self.cursor = 0;
-            self.popup = None;
+        if self.push_current_draft() {
+            let depth = self.stashed_drafts.len();
             self.push(
-                t(
-                    "草稿已暂存 · ctrl+s 恢复",
-                    "Draft stashed · ctrl+s brings it back",
+                tr!(
+                    "草稿已暂存（{} 条） · ctrl+s 恢复最近一条"
+                        | "Draft stashed ({} in stack) · ctrl+s pops the latest",
+                    depth
                 ),
                 Tone::Muted,
             );
-        } else if let Some(draft) = self.stashed_draft.take() {
+        } else if let Some(draft) = self.stashed_drafts.pop() {
             self.input = draft.input;
             self.cursor = draft.cursor;
             self.pastes = draft.pastes;
             self.popup = None;
-            self.push(t("草稿已恢复", "Draft restored"), Tone::Muted);
+            let remaining = self.stashed_drafts.len();
+            if remaining == 0 {
+                self.push(t("草稿已恢复", "Draft restored"), Tone::Muted);
+            } else {
+                self.push(
+                    tr!(
+                        "草稿已恢复 · 暂存栈还有 {} 条"
+                            | "Draft restored · {} still stashed",
+                        remaining
+                    ),
+                    Tone::Muted,
+                );
+            }
         }
     }
 
@@ -23430,7 +23442,7 @@ mod tests {
         app.input = "half-written".chars().collect();
         app.key(ctrl_s(), &mut serve);
         assert!(app.input.is_empty());
-        assert!(app.stashed_draft.is_some());
+        assert_eq!(app.stashed_drafts.len(), 1);
         assert!(serve.sent.is_empty(), "Ctrl+S no longer sends");
         app.key(alt_s(), &mut serve);
         assert!(serve.sent.is_empty(), "an empty box has nothing to send");
@@ -23683,7 +23695,7 @@ mod tests {
         );
         assert!(app.input.is_empty());
         assert!(app.pastes.is_empty());
-        assert!(app.stashed_draft.is_some());
+        assert_eq!(app.stashed_drafts.len(), 1);
 
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
@@ -23692,8 +23704,29 @@ mod tests {
         assert_eq!(app.input, original);
         assert_eq!(app.cursor, original_cursor);
         assert_eq!(app.rendered_input().text, original_rendered);
-        assert!(app.stashed_draft.is_none());
+        assert!(app.stashed_drafts.is_empty());
         assert!(serve.sent.is_empty());
+    }
+
+    #[test]
+    fn draft_stash_is_a_lifo_stack() {
+        let mut app = App::new();
+        for text in ["first draft", "second draft", "third draft"] {
+            app.input = text.chars().collect();
+            app.cursor = app.input.len();
+            app.toggle_draft_stash();
+            assert!(app.input.is_empty(), "pushing clears the box");
+        }
+
+        for expected in ["third draft", "second draft", "first draft"] {
+            app.toggle_draft_stash();
+            assert_eq!(app.input.iter().collect::<String>(), expected);
+            assert_eq!(app.cursor, app.input.len());
+            // Sending or clearing the restored draft leaves the box empty for the next pop.
+            app.clear_input();
+        }
+        app.toggle_draft_stash();
+        assert!(app.input.is_empty(), "an exhausted stack stays empty");
     }
 
     #[test]
@@ -40283,7 +40316,7 @@ mod tests {
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第三问")]);
         assert_eq!(input_text(&app), "第一问");
-        let stashed: String = app.stashed_draft.as_ref().unwrap().input.iter().collect();
+        let stashed: String = app.stashed_drafts.last().unwrap().input.iter().collect();
         assert_eq!(stashed, "写到一半", "the draft went to the stash");
         assert!(serve.sent.is_empty(), "edit does not send");
         assert!(
@@ -40317,19 +40350,24 @@ mod tests {
         );
         assert_eq!(input_text(&app), "第三问");
 
-        // nothing is lost when both the box and the stash hold text: the edit is refused
+        // With one draft already stashed, another non-empty box simply adds a stack entry;
+        // editing the queued prompt is no longer blocked.
         app.local_queue = vec![QueuedPrompt::text_only("第四问")];
         app.input = "还在写".chars().collect();
         app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
         let edit0 = btn(&app, QueueAction::Edit(0));
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
-        assert_eq!(
-            app.local_queue,
-            vec![QueuedPrompt::text_only("第四问")],
-            "stays queued"
-        );
-        assert_eq!(input_text(&app), "还在写");
+        assert!(app.local_queue.is_empty());
+        assert_eq!(input_text(&app), "第四问");
+        assert_eq!(app.stashed_drafts.len(), 2);
+
+        app.clear_input();
+        app.toggle_draft_stash();
+        assert_eq!(input_text(&app), "还在写", "the newest draft pops first");
+        app.clear_input();
+        app.toggle_draft_stash();
+        assert_eq!(input_text(&app), "写到一半", "the older draft is still intact");
     }
 
     #[test]

@@ -80,7 +80,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Search earlier prompts | Ctrl+R |
 | Recall an earlier prompt in the input box | ↑ in the input box walks the sent history — prompts **and sent slash commands** (`/model gpt-5`), minus the noise: exits and resets (`/exit` `/quit` `:q` `/clear` `/restart` `/help` `/?`) and usage errors that change nothing (a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`). The unsent draft is stashed aside and returns with ↓ past the newest; inside a multi-line entry ↑/↓ move the cursor by line first. Ctrl+R instead searches the same history in a picker |
 | Jump to an earlier prompt in the chat | `/history`, or click the 🕘 at the left end of the status bar (`H` in ASCII mode). This conversation's prompts are listed where slash completion appears, oldest at the top and the newest selected; ↑↓ picks one, Enter (or a click on the row) scrolls the chat to that prompt, Esc closes without moving. Ctrl+R instead puts an old prompt back into the input |
-| Park a half-written draft | Ctrl+S (press again to restore) |
+| Park half-written drafts | Ctrl+S pushes a non-empty draft onto a session-local stack and clears the box; on an empty box it pops the newest draft. Stash A, then B, then restore B before A. Each entry restores its own cursor, collapsed pastes and image chips; the stack is not written to disk |
 | Edit a draft in Neovim | Ctrl+E, or `/nvim` |
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
 | See what a still-running tool is doing | Its `⚙` line shows the command as soon as the model has finished writing it (a long `bash` no longer reads as `bash …` for minutes); double-click the line to open the whole command while it runs. The elapsed time is on the idle rule |
@@ -155,8 +155,8 @@ text — no filled white chips (the status bar's badges are the only filled bloc
 wrote stays in the chat and in the conversation including file edits, and that sentence is
 handled next as the next user message (with no turn running it goes out as a prompt of its
 own). `/undo` still rewinds by hand. `[改]` takes the prompt out of the queue and back into the
-input box — text and image chips — to change and send it; what you were typing goes to the
-Ctrl+S stash first (if the stash is taken as well, the edit waits and tells you). `[删]` drops
+input box — text and image chips — to change and send it; what you were typing is pushed onto the
+Ctrl+S stash stack, so repeated edits never overwrite an older parked draft. `[删]` drops
 it and sends nothing. It works without a mouse too: ↑↓ (or `j`/`k`, `1`–`9`) picks a row, Enter
 steers it, `e` edits it, `d` deletes it, `a` steers all (one next message, so the call stops
 once), `c` clears, Esc closes, and `/` steps it aside so a command still reaches the input box.

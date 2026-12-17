@@ -16,7 +16,7 @@ pub enum Action {
     PromptNext,
     FoldTurn,
     FoldRun,
-    /// park the draft in the stash (press again to bring it back): Ctrl+S
+    /// push the draft onto the stash stack, or pop the newest into an empty box: Ctrl+S
     Stash,
     /// send the box as it is, in Vim mode too; while a turn runs it queues: Alt+S
     Send,
