@@ -373,13 +373,15 @@ jobs:
             echo "smoke: $*"
             echo "--- ls /usr/bin/tango*"; ls -l /usr/bin/tango* || true
             echo "--- dpkg -L tango"; dpkg -L tango || true
-            echo "--- rpm -qlp"; rpm -qlp desktop/dist/Tango_*.rpm || true
+            echo "--- rpm -qlp"; rpm -qlp desktop/dist/Tango*.rpm || true
             exit 1
           }
           test -x /usr/bin/tango-desktop || fail "the installed desktop binary is not /usr/bin/tango-desktop"
           dpkg -s tango | grep -q 'Status: install ok installed' || fail "dpkg does not report tango installed"
-          # the rpm is a well-formed package that names the same files
-          rpm -qlp desktop/dist/Tango_*.rpm | grep -qx /usr/bin/tango || fail "the rpm does not name /usr/bin/tango"
+          # the rpm is a well-formed package that names the same files (the rpm bundler
+          # names it Tango-<version>-1.<arch>.rpm, with a hyphen — not Tango_*.rpm)
+          rpm_file=$(ls desktop/dist/Tango*.rpm)
+          rpm -qlp "$rpm_file" | grep -qx /usr/bin/tango || fail "the rpm does not name /usr/bin/tango ($rpm_file)"
           # the AppImage unpacks to a tree whose sidecar runs
           app=$(ls desktop/dist/Tango_*.AppImage)
           chmod +x "$app"
@@ -436,16 +438,19 @@ jobs:
         run: |
           cd out
           sha256sum tango-*.tar.gz tango-*.zip > SHA256SUMS
-          # the desktop packages, when this run made them
-          ls Tango_* 2>/dev/null | xargs -r sha256sum >> SHA256SUMS
+          # the desktop packages, when this run made them. Glob Tango*: the rpm
+          # (Tango-<version>-1.<arch>.rpm) and the macOS zip (Tango-<version>-macos-<arch>.zip)
+          # use a hyphen, the deb/AppImage/exe/msi use an underscore.
+          ls Tango* 2>/dev/null | xargs -r sha256sum >> SHA256SUMS
           cat SHA256SUMS
       - name: GitHub release
         run: |
           version="${GITHUB_REF_NAME#v}"
           notes="docs/releases/${GITHUB_REF_NAME}.md"
           assets=(out/tango-*.tar.gz out/tango-*.zip out/SHA256SUMS)
-          # the desktop installers, when this run made them
-          for f in out/Tango_*; do [ -e "$f" ] && assets+=("$f"); done
+          # the desktop installers, when this run made them (Tango* covers the hyphenated
+          # rpm and macOS zip as well as the underscore-named deb/AppImage/exe/msi)
+          for f in out/Tango*; do [ -e "$f" ] && assets+=("$f"); done
           if [ -f "$notes" ]; then
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --title "tango $version" --notes-file "$notes"
           else
