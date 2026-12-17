@@ -482,10 +482,6 @@ struct ChatLine {
 
 /// The content window of an inline sub-agent log panel, in rows (the frame adds two).
 const TASK_LOG_LINES: usize = 10;
-/// The most log entries kept per task; the oldest drop off past this.
-const TASK_LOG_MAX_ENTRIES: usize = 400;
-/// A single tool output shows this many lines in the panel before a "… N more" line.
-const TASK_LOG_OUTPUT_LINES: usize = 8;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TaskLogKind {
@@ -3733,6 +3729,10 @@ impl App {
     fn respawn_into(&mut self, target: Option<String>) {
         let keep: Vec<ChatLine> = self.lines.drain(..).last().into_iter().collect();
         self.lines = keep; // the "resuming…/new session" notice just pushed
+        // The next serve can reuse task ids, starting at t1.
+        self.task_logs.clear();
+        self.task_log_open.clear();
+        self.task_log_areas.clear();
         self.turn_secs.clear();
         self.folded_turns.clear();
         self.open_runs.clear();
@@ -15479,10 +15479,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 log.scroll_up += Self::task_log_entry_rows(&entry, width, self.ascii).len();
             }
             log.entries.push(entry);
-            let n = log.entries.len();
-            if n > TASK_LOG_MAX_ENTRIES {
-                log.entries.drain(..n - TASK_LOG_MAX_ENTRIES);
-            }
         } else {
             let mut log = TaskLog { agent, ..Default::default() };
             log.entries.push(entry);
@@ -15490,24 +15486,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
     }
 
-    /// One log entry rendered to (text, tone) lines at `width`: the tool call keeps the
-    /// whole command, an output block caps at a few lines, public text reads on its own.
+    /// One log entry rendered to (text, tone) lines at `width`. The panel viewport, rather
+    /// than an entry-level line cap, controls how much is visible at once.
     /// `text` has already been through [`clean_task_log_text`].
     fn task_log_entry_rows(entry: &TaskLogEntry, width: usize, ascii: bool) -> Vec<(String, Tone)> {
         let w = width.max(4);
-        let (glyph, tone, body, cap) = match entry.kind {
+        let (glyph, tone, body) = match entry.kind {
             TaskLogKind::Start => {
                 let start = tr!("启动" | "starting");
                 let body = if entry.text.is_empty() { start } else { format!("{start} · {}", entry.text) };
-                ("▶ ", Tone::Muted, body, None)
+                ("▶ ", Tone::Muted, body)
             }
             TaskLogKind::Step => {
                 let sep = if entry.tool.is_empty() { "" } else { " " };
-                ("▸ ", Tone::Text, format!("{}{sep}{}", entry.tool, entry.text), None)
+                ("▸ ", Tone::Text, format!("{}{sep}{}", entry.tool, entry.text))
             }
-            TaskLogKind::Output => ("  │ ", Tone::Muted, entry.text.clone(), Some(TASK_LOG_OUTPUT_LINES)),
-            TaskLogKind::Text => ("✎ ", Tone::Subagent, entry.text.clone(), None),
-            TaskLogKind::Model => ("↻ ", Tone::Muted, entry.text.clone(), None),
+            TaskLogKind::Output => ("  │ ", Tone::Muted, entry.text.clone()),
+            TaskLogKind::Text => ("✎ ", Tone::Subagent, entry.text.clone()),
+            TaskLogKind::Model => ("↻ ", Tone::Muted, entry.text.clone()),
         };
         let prefix = if ascii {
             match entry.kind {
@@ -15521,12 +15517,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let pw = display_width(prefix);
         let body_w = w.saturating_sub(pw).max(4);
         let cont = " ".repeat(pw);
-        let logical: Vec<&str> = body.split('\n').collect();
-        let total = logical.len();
-        let shown = cap.map_or(total, |c| total.min(c));
         let mut out: Vec<(String, Tone)> = Vec::new();
-        for (i, line) in logical.iter().take(shown).enumerate() {
-            let wrapped: Vec<String> = wrap_chat_rows(&[(*line).to_string()], body_w)
+        for (i, line) in body.split('\n').enumerate() {
+            let wrapped: Vec<String> = wrap_chat_rows(&[line.to_string()], body_w)
                 .into_iter()
                 .map(|r| r.text)
                 .collect();
@@ -15535,12 +15528,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let lead = if i == 0 && j == 0 { prefix } else { cont.as_str() };
                 out.push((format!("{lead}{piece}"), tone));
             }
-        }
-        if total > shown {
-            out.push((
-                format!("{cont}{}", tr!("… 还有 {} 行" | "… {} more lines", total - shown)),
-                Tone::Muted,
-            ));
         }
         out
     }
@@ -19265,10 +19252,28 @@ mod tests {
         mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
         let screen = input_screen(&mut app, 40, 12);
         assert!(screen.iter().any(|l| l.contains("out-line-")), "output visible: {screen:#?}");
-        // the raw log never spills a 30-line output into the chat: at most 8 lines + a count
-        let shown_out = screen.iter().filter(|l| l.contains("out-line-")).count();
-        assert!(shown_out <= 8, "output capped, got {shown_out}: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains("more lines") || l.contains("还剩") || l.contains("行")), "overflow hint: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains("out-line-30")), "tail: {screen:#?}");
+        let screen = input_screen(&mut app, 80, 30);
+        assert_eq!(screen.iter().filter(|l| l.contains("out-line-")).count(), 10);
+        let rect = app.task_log_areas[0].1;
+        for _ in 0..12 {
+            mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, rect.x + 1, rect.y + 1);
+        }
+        assert!(input_screen(&mut app, 80, 30).iter().any(|l| l.contains("out-line-01")));
+    }
+
+    #[test]
+    fn task_log_history_is_complete_and_session_local() {
+        let mut app = App::new();
+        for step in 0..501 {
+            app.push_task_log("t1", "general".into(), TaskLogEntry {
+                kind: TaskLogKind::Output, step, tool: "bash".into(), text: step.to_string(),
+            });
+        }
+        assert_eq!(app.task_logs["t1"].entries.len(), 501);
+        app.toggle_task_log("t1");
+        app.respawn_into(None);
+        assert!(app.task_logs.is_empty() && app.task_log_open.is_empty());
     }
 
     #[test]

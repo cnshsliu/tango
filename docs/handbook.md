@@ -254,11 +254,9 @@ stops the sub-agent too, including a model call already in flight. The model sti
 the sub-agent had found so far.
 
 Click a running (or finished) `⚙ task …` line — any wrapped row of it — to expand a 10-line
-inline window right under that row with the sub-agent's live log: its starting model, every
-full tool call, tool output (up to 8 lines per result, then `… N more lines`), and the child's
-public replies. Click the same line again to fold the window away; the history is recorded from
-the first progress event, so expanding late still shows everything from the start, and folding
-never discards it. Rolling the mouse wheel over an open window scrolls that task's log on its
+inline window showing the starting model, commands, tool output and public replies.
+Click again to collapse it. Tango records activity from the first progress event, even when
+the window is closed. Scroll back through long results without leaving the conversation. Rolling the mouse wheel over an open window scrolls that task's log on its
 own, without moving the chat: scrolling up pauses tail-following (`N lines up · paused`) while
 new events keep arriving, and scrolling back to the bottom resumes following (`following`).
 Re-opening a folded window always starts at the tail. Concurrent sub-agents — including two

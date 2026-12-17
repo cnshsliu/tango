@@ -443,17 +443,17 @@ fn take_chars(s: &str, n: usize) -> String {
     crate::jsstr::take16(s, n)
 }
 
-/// Longest log text one `task_progress` frame carries: the whole command, one tool
-/// result, or the child's public text.
-pub const TASK_LOG_CHARS: usize = 4000;
-
-/// A sub-agent log step: the tool name and the whole call description (never the
-/// 120-char gist the live line shows).
+/// Long log text is redacted before it leaves the host; the TUI owns the visible 10-line window.
 fn task_log_step(p: &Value) -> (String, String) {
     let call = &p["call"];
     let tool = call["name"].as_str().unwrap_or("?").to_string();
-    let text = crate::tool_brief::call_summary(&call["input"]).text;
-    (tool, take_chars(&text, TASK_LOG_CHARS))
+    let input = &call["input"];
+    let text = ["command", "path", "url", "query", "pattern"]
+        .iter()
+        .find_map(|k| input[*k].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::tool_brief::call_summary(input).text);
+    (tool, text)
 }
 
 /// A tool result's public text: text blocks joined per line (images and structured
@@ -469,7 +469,7 @@ fn task_log_result(result: &Value) -> Option<String> {
     if text.trim().is_empty() {
         None
     } else {
-        Some(take_chars(&text, TASK_LOG_CHARS))
+        Some(text)
     }
 }
 
@@ -489,18 +489,13 @@ fn task_log_message(msg: &Value) -> Option<String> {
     if text.trim().is_empty() {
         None
     } else {
-        Some(take_chars(&text, TASK_LOG_CHARS))
+        Some(text)
     }
 }
 
-/// A log string with the known secrets replaced and the frame cap applied.
+/// A log string with the known secrets replaced before it reaches a client.
 fn redact_log(text: &str, secrets: &[crate::redact::Secret]) -> String {
-    let redacted = if secrets.is_empty() {
-        text.to_string()
-    } else {
-        crate::redact::redact_text(text, secrets)
-    };
-    take_chars(&redacted, TASK_LOG_CHARS)
+    crate::redact::redact_text(text, secrets)
 }
 
 impl HostBus {
@@ -1767,10 +1762,19 @@ mod task_log_tests {
         assert!(task_log_message(&json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "only thinking"}]})).is_none());
     }
 
-    /// Every log string goes through the same secret replacement as tool output, and a
-    /// giant result is capped so one log entry can never blow up the frame.
     #[test]
-    fn subagent_log_text_is_redacted_and_capped() {
+    fn subagent_log_preserves_long_events() {
+        let long = format!("{} END", "x".repeat(8000));
+        let msg = json!({"role":"assistant", "content":[{"type":"text", "text":long}]});
+        let call = json!({"call":{"name":"bash","input":{"command":long}}});
+        assert!(task_log_step(&call).1 == long);
+        assert!(task_log_result(&msg).unwrap() == long);
+        assert!(task_log_message(&msg).unwrap() == long);
+        assert!(redact_log(&long, &[]) == long);
+    }
+
+    #[test]
+    fn subagent_log_text_is_redacted() {
         let secrets = vec![crate::redact::Secret {
             name: "API_KEY".into(),
             value: "sk-abcdef0123456789abcdef".into(),
@@ -1778,7 +1782,7 @@ mod task_log_tests {
         let text = redact_log("curl -H 'key: sk-abcdef0123456789abcdef' https://x", &secrets);
         assert!(!text.contains("sk-abcdef0123456789abcdef"), "secret removed: {text}");
         assert!(text.contains("[REDACTED API_KEY]"), "named replacement: {text}");
-        let huge = "y".repeat(TASK_LOG_CHARS * 2);
-        assert_eq!(redact_log(&huge, &[]).chars().count(), TASK_LOG_CHARS);
+        let long = "y".repeat(8000);
+        assert_eq!(redact_log(&long, &[]).chars().count(), 8000);
     }
 }
