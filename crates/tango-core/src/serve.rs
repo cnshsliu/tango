@@ -1285,6 +1285,57 @@ impl Serve {
         Ok(data)
     }
 
+    /// Start model context at one visible user message without deleting chat or code.
+    fn cut_context(&self, cmd: &Value) {
+        if self.flow.lock().unwrap().in_flight {
+            return self.fail(&cmd, self.ui("回合正在运行 — 先中断它再截断上下文", "a turn is running — interrupt it before cutting context"));
+        }
+        let at = cmd["entryIndex"].as_u64().map(|n| n as usize);
+        let Some(target) = at else {
+            return self.fail(cmd, "cut_context: entryIndex is required");
+        };
+        let list = self.turns();
+        let Some(turn) = list.iter().find(|t| t.entry_index == target) else {
+            return self.fail(cmd, format!("cut_context: no user message at entry {target}"));
+        };
+        let vis = self.visible_fn();
+        if !vis(turn.entry_index) {
+            return self.fail(cmd, "cut_context: that message is not in the current conversation");
+        }
+        let mut st = self.st();
+        let ids = st.visible_indices();
+        let entries = st.entries();
+        let last_compaction = ids
+            .iter()
+            .rev()
+            .find(|&&i| entries[i]["kind"] == "compaction")
+            .copied();
+        if last_compaction.is_some_and(|c| target < c) {
+            return self.fail(cmd, "cut_context: that message is already before the latest summary");
+        }
+        if let Some(prev) = st.context_cut_target() {
+            if target < prev {
+                return self.fail(cmd, "cut_context: context already starts at a later message");
+            }
+        }
+        let before = st.message_count();
+        if let Err(e) = st.context_cut(target) {
+            return self.fail(cmd, e.to_string());
+        }
+        let after = st.message_count();
+        drop(st);
+        self.ok(
+            cmd,
+            json!({
+                "entryIndex": target,
+                "droppedCount": before.saturating_sub(after),
+                "contextMessages": after,
+                "contextTokens": self.token_estimate(),
+                "contextWindow": self.window(),
+            }),
+        );
+    }
+
     fn time_travel(&self, cmd: &Value) {
         if self.flow.lock().unwrap().in_flight {
             return self.fail(cmd, "a turn is running — interrupt it first");
@@ -3025,6 +3076,7 @@ impl Serve {
             "hygiene" => self.hygiene(cmd),
             "hygiene_snooze" => self.hygiene_snooze(cmd),
             "rewind" | "undo" | "redo" | "timeline" => self.time_travel(cmd),
+            "cut_context" => self.cut_context(cmd),
             "version" => self.version(cmd),
             "usage" | "stats" | "insights" => self.usage(cmd),
             "set_mode" => {
@@ -3718,6 +3770,7 @@ impl Serve {
                 "export",
                 "transcript",
                 "rename",
+                "cut_context",
             ]
             .contains(&n) =>
             {

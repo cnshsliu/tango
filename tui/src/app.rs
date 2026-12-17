@@ -618,6 +618,13 @@ struct Permission {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+enum PromptTimelineAction {
+    Edit,
+    Rewind,
+    CutContext,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 enum Pending {
     SessionPreview,
     /// /login, /logout: the reply carries the outcome
@@ -628,6 +635,7 @@ enum Pending {
     Alias,
     EditLast,
     TimelineMenu,
+    CutContext,
     Model,
     Models,
     Sessions,
@@ -2153,6 +2161,7 @@ enum Manager {
 /// A clickable action in the /queue manager (inside the input box).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum QueueAction {
+    Header,            // click the queue header: focus keyboard actions
     Supplement(usize), // hand this queued item to the running turn now
     Remove(usize),     // drop this queued item
     Edit(usize),       // the item goes back to the input box
@@ -3612,7 +3621,7 @@ pub struct App {
     /// the first line of the turn targeted by 编辑重发 / 回滚到这里 (timeline matching)
     edit_target_head: Option<String>,
     /// 回滚到这里 was the pending action: the timeline reply rewinds instead of editlast
-    prompt_rewind_pending: bool,
+    prompt_timeline_action: PromptTimelineAction,
     /// /queue auto append: busy-Enter supplements the running turn instead of
     /// queueing a new prompt
     queue_auto_append: bool,
@@ -3857,7 +3866,7 @@ impl App {
             prompt_menu_buttons: Vec::new(),
             prompt_menu_sel: 0,
             edit_target_head: None,
-            prompt_rewind_pending: false,
+            prompt_timeline_action: PromptTimelineAction::Edit,
             queue_auto_append: false,
             ime_restore: None,
             queue_buttons: Vec::new(),
@@ -4322,7 +4331,7 @@ impl App {
                 .take(40)
                 .collect();
             self.edit_target_head = Some(head);
-            self.prompt_rewind_pending = false;
+            self.prompt_timeline_action = PromptTimelineAction::Edit;
             let id = serve.command("timeline", vec![]);
             self.pending.push((id, Pending::TimelineMenu));
             self.push(t("⟲ 定位该回合中 …", "⟲ Locating that turn …"), Tone::Muted);
@@ -4376,10 +4385,31 @@ impl App {
                 .take(40)
                 .collect();
             self.edit_target_head = Some(head);
-            self.prompt_rewind_pending = true;
+            self.prompt_timeline_action = PromptTimelineAction::Rewind;
             let id = serve.command("timeline", vec![]);
             self.pending.push((id, Pending::TimelineMenu));
             self.push(t("⟲ 定位该回合中 …", "⟲ Locating that turn …"), Tone::Muted);
+        }
+        self.prompt_menu = None;
+    }
+
+    /// 5 截断此前上下文：模型只看这条消息及其后的上下文，聊天记录和代码不动。
+    fn prompt_menu_cut_context(&mut self, serve: &mut Serve) {
+        if self.prompt_original().is_some() {
+            let head: String = self
+                .prompt_original()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            self.edit_target_head = Some(head);
+            self.prompt_timeline_action = PromptTimelineAction::CutContext;
+            let id = serve.command("timeline", vec![]);
+            self.pending.push((id, Pending::TimelineMenu));
+            self.push(t("✂ 定位该消息中 …", "✂ Locating that message …"), Tone::Muted);
         }
         self.prompt_menu = None;
     }
@@ -5681,6 +5711,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// merge the WHOLE queue into the running turn (clickable [全部并入当前])
     fn queue_action(&mut self, serve: &mut Serve, action: QueueAction) {
         match action {
+            // Header click focuses the keyboard manager inside the box; the standing block
+            // above remains the always-visible list.
+            QueueAction::Header => {
+                self.queue_manage = true;
+                self.queue_sel = 0;
+                self.close_other_managers(Manager::Queue);
+                return;
+            }
             // [并入] is the queue line's Steer: into the running turn if there still is
             // one, out as a prompt of its own if the turn ended while the prompt waited
             QueueAction::Supplement(i) => self.steer_queued(serve, i),
@@ -5896,28 +5934,161 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         );
     }
 
-    /// The standing queue line above the input: one row, shown only while the queue is not
-    /// being managed — the manager inside the box already lists the same prompts, and a
-    /// second copy above it would only repeat it. 0 when nothing is queued.
-    /// Ask serve what git holds (uncommitted changes, unpushed commits) for the idle rule.
+    /// Draw the always-expanded queue block above the input. Rows are clickable: the header
+    /// opens keyboard selection, each item has [改][并入][删], and the bulk row has
+    /// [全部并入][清空]. A separator line sits between the queue and the input rule.
+    fn draw_queue_block(
+        &mut self,
+        f: &mut Frame,
+        queue_a: Rect,
+        area_w: u16,
+        manage_h: u16,
+    ) {
+        self.queue_buttons.clear();
+        if self.local_queue.is_empty() || queue_a.height == 0 {
+            return;
+        }
+        let n = self.local_queue.len();
+        let inner_x = INPUT_X;
+        let inner_w = queue_a.width.saturating_sub(INPUT_X + 2).max(2);
+        let inner_y = queue_a.y + 1;
+        let rows_cap = queue_a.height.saturating_sub(3) as usize;
+
+        // header row: title on the left, count and where it acts on the right
+        let header = tr!(
+            "⏳ 已排队 {n} · 回合结束依次发出 · 点这里或 /queue 管理"
+                | "⏳ Queued {n} · sent in order when the turn ends · click here or /queue to manage"
+        );
+        f.render_widget(
+            Paragraph::new(header).style(self.theme.style(Tone::Muted)),
+            Rect {
+                x: inner_x,
+                y: queue_a.y,
+                width: inner_w.saturating_sub(2).max(2),
+                height: 1,
+            },
+        );
+        // clicking the header focuses the keyboard manager inside the box (legacy actions)
+        let head_rect = Rect {
+            x: inner_x,
+            y: queue_a.y,
+            width: inner_w,
+            height: 1,
+        };
+        self.queue_buttons.push((head_rect, QueueAction::Header));
+
+        let btn_style = self.theme.style(Tone::Button);
+        let del_style = self.theme.style(Tone::Warning);
+        let row_w = inner_w as usize;
+        let highlight = if self.queue_manage { self.queue_sel } else { usize::MAX };
+        for (i, q) in self.local_queue.iter().enumerate().take(rows_cap) {
+            let y = inner_y + i as u16;
+            let shown = q
+                .label
+                .clone()
+                .unwrap_or_else(|| q.text.lines().next().unwrap_or("").to_string());
+            let head: String = shown.chars().take(row_w.saturating_sub(22)).collect();
+            let (marker, style) = if i == highlight {
+                ("❯", self.theme.style(Tone::Badge))
+            } else {
+                (" ", Style::default())
+            };
+            f.render_widget(
+                Paragraph::new(format!("{marker}{}. {head}", i + 1)).style(style),
+                Rect {
+                    x: inner_x,
+                    y,
+                    width: inner_w.saturating_sub(21),
+                    height: 1,
+                },
+            );
+            let b0 = Rect {
+                x: inner_x + inner_w.saturating_sub(20),
+                y,
+                width: 6,
+                height: 1,
+            };
+            let b1 = Rect {
+                x: inner_x + inner_w.saturating_sub(14),
+                y,
+                width: 7,
+                height: 1,
+            };
+            let b2 = Rect {
+                x: inner_x + inner_w.saturating_sub(7),
+                y,
+                width: 7,
+                height: 1,
+            };
+            f.render_widget(Paragraph::new(t("[改]", "[Edit]")).style(btn_style), b0);
+            f.render_widget(Paragraph::new(t("[并入]", "[Add]")).style(btn_style), b1);
+            f.render_widget(Paragraph::new(t("[删]", "[Del]")).style(del_style), b2);
+            self.queue_buttons.push((b0, QueueAction::Edit(i)));
+            self.queue_buttons.push((b1, QueueAction::Supplement(i)));
+            self.queue_buttons.push((b2, QueueAction::Remove(i)));
+        }
+
+        // bulk row at the bottom of the queue block
+        let fy = queue_a.y + queue_a.height.saturating_sub(2);
+        let fb1 = Rect {
+            x: inner_x,
+            y: fy,
+            width: 11,
+            height: 1,
+        };
+        let fb2 = Rect {
+            x: inner_x + 12,
+            y: fy,
+            width: 8,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(t("[全部并入]", "[Add all]")).style(btn_style),
+            fb1,
+        );
+        f.render_widget(Paragraph::new(t("[清空]", "[Clear]")).style(del_style), fb2);
+        self.queue_buttons
+            .push((fb1, QueueAction::SupplementAll));
+        self.queue_buttons.push((fb2, QueueAction::ClearAll));
+
+        // separate line between the queue block and the input's own rule
+        let sep_y = queue_a.y + queue_a.height.saturating_sub(1);
+        let sep_style = self.theme.style(Tone::Muted);
+        let sep: String = (0..area_w).map(|_| "─").collect();
+        f.render_widget(
+            Paragraph::new(sep).style(sep_style),
+            Rect {
+                x: 0,
+                y: sep_y,
+                width: area_w,
+                height: 1,
+            },
+        );
+        let _ = manage_h;
+    }
+
+    /// The standing queue line above the input: how many are waiting, and where to
+    /// manage them. Information only — a click opens the manager inside the box, but
+    /// nothing up here acts on a prompt by itself.
+    fn queue_panel_height(&self, term_h: u16) -> u16 {
+        if self.local_queue.is_empty() {
+            return 0;
+        }
+        ((self.local_queue.len() as u16) + 3)
+            .min(term_h / 3)
+            .max(3)
+    }
+
     fn refresh_git_state(&mut self, serve: &mut Serve) {
         let id = serve.command("git_state", vec![]);
         self.pending.push((id, Pending::GitState));
     }
 
-    fn queue_panel_height(&self) -> u16 {
-        u16::from(!self.local_queue.is_empty() && !self.queue_manage)
-    }
-
-    /// Rows the /queue manager takes inside the input box: one per queued prompt, ten at
-    /// most, never more than a third of the screen.
-    fn queue_manage_height(&self, term_h: u16) -> u16 {
-        if !self.queue_manage {
-            return 0;
-        }
-        (self.local_queue.len().min(10) as u16 + 1)
-            .min(term_h / 3)
-            .max(3)
+    /// The queue block above the input is always expanded with its own header, rows and
+    /// separator; the keyboard manager inside the box (legacy /queue mode) draws no frame
+    /// of its own, so the box's rule stays the input rule.
+    fn queue_manage_height(&self, _term_h: u16) -> u16 {
+        0
     }
 
     /// Rows the /problems manager takes inside the input box: one per diagnostic (twelve
@@ -10614,9 +10785,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         return false;
                     }
                 }
-                // the /queue manager's buttons: [改] [并入] [删] on the row they belong to
-                if self.queue_manage
-                    && let MouseEventKind::Down(MouseButton::Left) = m.kind
+                // the always-expanded queue block above the input: row buttons, header focus,
+                // and item-row selection are handled here even while the box holds a draft
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind
+                    && !self.local_queue.is_empty()
+                    && self.queue_area.contains(Position::new(m.column, m.row))
                 {
                     let pos = Position::new(m.column, m.row);
                     if let Some((_, action)) = self
@@ -10628,27 +10801,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.queue_action(serve, action);
                         return false;
                     }
-                    // a click on a row's text picks it — the same ❯ the arrows move
-                    if pos.y > self.manage_area.y
-                        && (pos.y - self.manage_area.y - 1) < self.local_queue.len() as u16
-                    {
-                        self.queue_sel = (pos.y - self.manage_area.y - 1) as usize;
+                    // a click on an item row picks it for the keyboard actions
+                    let inner_y = self.queue_area.y + 1;
+                    if pos.y >= inner_y && (pos.y - inner_y) < self.local_queue.len() as u16 {
+                        self.queue_sel = (pos.y - inner_y) as usize;
+                        self.queue_manage = true;
+                        self.close_other_managers(Manager::Queue);
                         return false;
                     }
-                    // anywhere else steps aside: the box goes back to the draft
-                    self.queue_manage = false;
-                    self.queue_buttons.clear();
-                    return false;
-                }
-                // the count line above the input: clicking it opens the manager. The line
-                // itself has no buttons — acting on a queued prompt happens inside the box.
-                if let MouseEventKind::Down(MouseButton::Left) = m.kind
-                    && !self.local_queue.is_empty()
-                    && self.queue_area.contains(Position::new(m.column, m.row))
-                {
-                    self.queue_manage = true;
-                    self.queue_sel = 0;
-                    self.close_other_managers(Manager::Queue);
                     return false;
                 }
                 // the prompt menu: hover lights the row under the mouse (pointer follows)
@@ -10680,6 +10840,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             2 => self.prompt_menu_edit(serve),
                             3 => self.prompt_menu_resend(serve),
                             4 => self.prompt_menu_quote(),
+                            5 => self.prompt_menu_cut_context(serve),
                             _ => self.prompt_menu_rewind(serve),
                         }
                         return false;
@@ -12200,7 +12361,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return;
                 }
                 KeyCode::Down => {
-                    self.prompt_menu_sel = (self.prompt_menu_sel + 1).min(4);
+                    self.prompt_menu_sel = (self.prompt_menu_sel + 1).min(5);
                     return;
                 }
                 KeyCode::Enter => {
@@ -12209,6 +12370,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         1 => self.prompt_menu_edit(serve),
                         2 => self.prompt_menu_resend(serve),
                         3 => self.prompt_menu_quote(),
+                        4 => self.prompt_menu_cut_context(serve),
                         _ => self.prompt_menu_rewind(serve),
                     }
                     return;
@@ -12230,6 +12392,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return;
                 }
                 KeyCode::Char('5') => {
+                    self.prompt_menu_cut_context(serve);
+                    return;
+                }
+                KeyCode::Char('6') => {
                     self.prompt_menu_rewind(serve);
                     return;
                 }
@@ -14565,7 +14731,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::TimelineMenu, true) => {
                             // locate the clicked bubble's turn by its first line,
                             // then editlast (编辑重发) or rewind (回滚到这里) to that entry
-                            let rewind = self.prompt_rewind_pending;
+                            let action = self.prompt_timeline_action;
                             let head = self.edit_target_head.clone().unwrap_or_default();
                             let hhead: String = head.trim().chars().take(8).collect();
                             let hit = d["nodes"].as_array().and_then(|nodes| {
@@ -14581,7 +14747,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 })
                             });
                             match hit {
-                                Some(entry) if rewind => {
+                                Some(entry) if action == PromptTimelineAction::CutContext => {
+                                    let id = serve.command(
+                                        "cut_context",
+                                        vec![("entryIndex", Value::from(entry))],
+                                    );
+                                    self.pending.push((id, Pending::CutContext));
+                                    self.push(t("✂ 截断之前上下文中 …", "✂ Cutting earlier context …"), Tone::Muted);
+                                }
+                                Some(entry) if action == PromptTimelineAction::Rewind => {
                                     let id = serve.command(
                                         "rewind",
                                         vec![("entryIndex", Value::from(entry))],
@@ -14603,8 +14777,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     );
                                 }
                             }
-                            self.prompt_rewind_pending = false;
+                            self.prompt_timeline_action = PromptTimelineAction::Edit;
                         }
+                        (Pending::CutContext, true) => {
+                            let dropped = d["droppedCount"].as_u64().unwrap_or(0);
+                            let messages = d["contextMessages"].as_u64().unwrap_or(0);
+                            self.push(
+                                tr!(
+                                    "✂ 已截断之前上下文 · 模型从这里继续读 · 聊天记录完整保留 · 丢弃 {dropped} 条 / 当前 {messages} 条" |
+                                    "✂ Earlier context cut · the model starts here · chat stays intact · dropped {dropped} / now {messages} messages"
+                                ),
+                                Tone::Success,
+                            );
+                        }
+                        (Pending::CutContext, false) => {}
                         (Pending::EditLast, true) => {
                             if let Some(prompt) = d["prompt"].as_str() {
                                 self.input = prompt.chars().collect();
@@ -18317,7 +18503,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         // the queue's one information row, above the input; the standing to-do panel
         // (/todo show) likewise, and the choices panel is the top of the input box itself
-        let queue_h = self.queue_panel_height();
+        let queue_h = self.queue_panel_height(area.height);
         let todo_h = self.todo_panel_height(area.height);
         let manage_h = if perm_h == 0 && ack_h == 0 {
             self.manage_height(area.height)
@@ -19048,116 +19234,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             );
         }
 
-        // the /queue manager: inside the input box (its rule, its spines), one row per
-        // queued prompt with its three buttons; the bulk actions ride the rule's keys
-        if self.queue_manage && manage_h > 0 {
-            let inner = Rect {
-                x: INPUT_X,
-                y: manage_a.y + 1,
-                width: area.width.saturating_sub(INPUT_X + 2).max(2),
-                height: manage_h,
-            };
-            self.input_spines(
-                f,
-                Rect {
-                    x: 0,
-                    y: inner.y,
-                    width: area.width,
-                    height: manage_h,
-                },
-            );
-            let n = self.local_queue.len();
-            self.queue_buttons.clear();
-            let sel = self.queue_sel.min(n.saturating_sub(1));
-            let iw = inner.width as usize;
-            let btn_style = self.theme.style(Tone::Button);
-            let del_style = self.theme.style(Tone::Warning);
-            let mut y = inner.y;
-            for (i, q) in self.local_queue.iter().enumerate() {
-                if y >= inner.y + inner.height {
-                    break;
-                }
-                let shown = q
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| q.text.lines().next().unwrap_or("").to_string());
-                let head: String = shown.chars().take(iw.saturating_sub(22)).collect();
-                let (marker, row_style) = if i == sel {
-                    ("❯", self.theme.style(Tone::Badge))
-                } else {
-                    (" ", Style::default())
-                };
-                f.render_widget(
-                    Paragraph::new(format!("{marker}{}. {head}", i + 1)).style(row_style),
-                    Rect {
-                        x: inner.x,
-                        y,
-                        width: inner.width.saturating_sub(21),
-                        height: 1,
-                    },
-                );
-                // [改] [并入] [删]: the row's three keys, clickable. Seven columns each, so
-                // the Chinese (4–6 wide) and the English (5–6) labels both sit without gaps
-                let b0 = Rect {
-                    x: inner.x + inner.width.saturating_sub(20),
-                    y,
-                    width: 6,
-                    height: 1,
-                };
-                let b1 = Rect {
-                    x: inner.x + inner.width.saturating_sub(14),
-                    y,
-                    width: 7,
-                    height: 1,
-                };
-                let b2 = Rect {
-                    x: inner.x + inner.width.saturating_sub(7),
-                    y,
-                    width: 7,
-                    height: 1,
-                };
-                f.render_widget(Paragraph::new(t("[改]", "[Edit]")).style(btn_style), b0);
-                f.render_widget(Paragraph::new(t("[并入]", "[Add]")).style(btn_style), b1);
-                f.render_widget(Paragraph::new(t("[删]", "[Del]")).style(del_style), b2);
-                self.queue_buttons.push((b0, QueueAction::Edit(i)));
-                self.queue_buttons.push((b1, QueueAction::Supplement(i)));
-                self.queue_buttons.push((b2, QueueAction::Remove(i)));
-                y += 1;
-            }
-            if n == 0 {
-                f.render_widget(
-                    Paragraph::new(t(
-                        "（队列为空 · 忙碌时按回车排队）",
-                        "(the queue is empty · Enter while busy queues a prompt)",
-                    )),
-                    inner,
-                );
-            } else if inner.height > 1 {
-                // the bulk actions, on the manager's last row: same two keys, clickable
-                let fy = inner.y + inner.height - 1;
-                let fb1 = Rect {
-                    x: inner.x,
-                    y: fy,
-                    width: 11,
-                    height: 1,
-                };
-                let fb2 = Rect {
-                    x: inner.x + 12,
-                    y: fy,
-                    width: 8,
-                    height: 1,
-                };
-                f.render_widget(
-                    Paragraph::new(t("[全部并入]", "[Add all]")).style(btn_style),
-                    fb1,
-                );
-                f.render_widget(Paragraph::new(t("[清空]", "[Clear]")).style(del_style), fb2);
-                self.queue_buttons.push((fb1, QueueAction::SupplementAll));
-                self.queue_buttons.push((fb2, QueueAction::ClearAll));
-            }
-        } else {
-            self.queue_buttons.clear();
-        }
+        // the queue's always-expanded block: drawn above the input by draw_queue_block,
+        // which owns queue_buttons (per-item [改][并入][删], bulk actions, header click)
 
         // the /problems manager: inside the input box, one row per diagnostic the language
         // servers reported for files tango edited; [填入] writes that file's fix request into
@@ -19430,7 +19508,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let w = dialog_width(area.width)
                 .min(46)
                 .min(area.width.saturating_sub(2));
-            let h = 6 + HINT_ROWS;
+            let h = 7 + HINT_ROWS;
             let (cx, cy) = self.prompt_menu_at;
             // one column left of the click, and below it; flipped up when the box would run
             // past the input, clamped so it never leaves the screen
@@ -19481,7 +19559,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 ),
                 (3u8, t("原样重发", "Resend as it was")),
                 (4u8, t("引用到输入框", "Quote into the input box")),
-                (5u8, t("回滚到这里（代码+对话）", "Rewind to here (code + conversation)")),
+                (
+                    5u8,
+                    t(
+                        "截断此前上下文（保留聊天）",
+                        "Cut context before here (keep chat)",
+                    ),
+                ),
+                (
+                    6u8,
+                    t(
+                        "回滚到这里（代码+对话）",
+                        "Rewind to here (code + conversation)",
+                    ),
+                ),
             ]
             .into_iter()
             .enumerate()
@@ -19766,24 +19857,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
         }
 
-        // the standing queue line above the input: how many are waiting, and where to
-        // manage them. Information only — a click opens the manager inside the box, but
-        // nothing up here acts on a prompt by itself.
-        if queue_h > 0 && !self.local_queue.is_empty() {
-            let n = self.local_queue.len();
-            let label = tr!("⏳ 已排队 {n} · 回合结束依次发出 · 点这里或 /queue 管理"
-                | "⏳ Queued {n} · sent in order when the turn ends · click here or /queue to manage");
-            f.render_widget(
-                Paragraph::new(label).style(self.theme.style(Tone::Muted)),
-                Rect {
-                    x: INPUT_X,
-                    y: queue_a.y,
-                    width: queue_a.width.saturating_sub(INPUT_X).max(2),
-                    height: 1,
-                },
-            );
-        }
-        // completion popup, glued above the input rule (above the Queued panel when it shows)
+        // the always-expanded queue block above the input: header, rows, bulk actions and a
+        // separator line between the queue and the input rule
+        self.draw_queue_block(f, queue_a, area.width, manage_h);
+
+        // the choices panel: a reserved layout row between chat and input (the
         if let Some(p) = &self.popup {
             let ph = (p.items.len().min(6) + 2) as u16 + HINT_ROWS;
             let pop = Rect {
@@ -27217,7 +27295,8 @@ mod tests {
             QueuedPrompt::text_only("第三问"),
         ];
 
-        // /queue opens the manager: the top of the input box, not a dialog over the chat
+        // /queue focuses the keyboard actions but the always-expanded block remains above the
+        // input; no duplicate manager frame is drawn inside the box.
         app.run_slash("/queue", &mut serve);
         assert!(app.queue_manage);
         {
@@ -27229,19 +27308,10 @@ mod tests {
             app.queue_buttons.len() >= 11,
             "3 buttons per item + the two bulk actions"
         );
-        let top = app.manage_area;
-        assert!(top.height >= 4, "the manager holds its rows: {top:?}");
-        assert_eq!(
-            top.y + top.height,
-            app.input_area.y,
-            "it is the top of the input box"
-        );
+        assert_eq!(app.manage_area.height, 0, "no duplicate manager inside the box");
+        assert!(app.queue_area.height >= 5, "the expanded block is still above");
         assert!(app.modal_rect.is_none(), "no scrim, nothing centered");
-        assert_eq!(
-            app.queue_area.height, 0,
-            "the count line steps aside while it is managed"
-        );
-        // one manager owns the box's rule: /todo and /queue never hold it at once
+        // one manager owns the keyboard: /todo and /queue never both active
         app.run_slash("/todo 记一条", &mut serve);
         app.run_slash("/todo", &mut serve);
         assert!(
@@ -27253,23 +27323,11 @@ mod tests {
             app.queue_manage && !app.todo_manage,
             "and the other way round"
         );
-        let rule: String = {
+        {
             use ratatui::{Terminal, backend::TestBackend};
-            let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
-            term.draw(|f| app.draw(f)).unwrap();
-            (0..100u16)
-                .map(|x| term.backend().buffer()[(x, top.y)].symbol().to_string())
-                .collect::<String>()
-                .replace(' ', "")
-        };
-        assert!(
-            rule.contains("已排队(3)"),
-            "the title sits where 空闲 does: {rule}"
-        );
-        assert!(
-            rule.contains("esc退出"),
-            "and the keys at the rule's right end: {rule}"
-        );
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
 
         // click [删] on item 1 (find its Remove(0) rect)
         let (del0, _): (Rect, QueueAction) = app
@@ -27383,7 +27441,7 @@ mod tests {
         assert!(app.local_queue.is_empty());
         assert!(!app.queue_manage, "clearing closes it too");
 
-        // Esc closes while items remain
+        // Esc closes while items remain; the standing queue block still lists them
         app.local_queue = vec![QueuedPrompt::text_only("y")];
         app.run_slash("/queue", &mut serve);
         assert!(app.queue_manage);
@@ -27392,6 +27450,12 @@ mod tests {
             &mut serve,
         );
         assert!(!app.queue_manage);
+        {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut terminal = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
+        assert!(app.queue_area.height >= 3, "items stay visible above the input");
     }
     #[test]
     fn a_new_arrival_while_busy_opens_the_expanded_queue_manager() {
@@ -27403,7 +27467,8 @@ mod tests {
             !app.queue_manage,
             "an idle session keeps the collapsed state"
         );
-        // while a turn runs, a queued prompt shows the expanded list immediately
+        // while a turn runs, a queued prompt is always visible in the expanded block above
+        // the input; the keyboard manager inside the box opens on arrival as before
         app.busy = true;
         app.queue_manage = false;
         app.enqueue_prompt("二".into(), vec![], None);
@@ -27413,15 +27478,11 @@ mod tests {
             app.local_queue.len() - 1,
             "the selection follows the newest"
         );
-        // the busy-Enter path goes through the same door
+        // clicking the header focuses the keyboard actions
         app.queue_manage = false;
-        app.input = "三".chars().collect();
-        app.key(
-            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            &mut serve,
-        );
-        assert!(app.queue_manage, "busy Enter also opens the manager");
-        // a permission request keeps the box's rule: the queue does not force itself open
+        app.queue_action(&mut serve, QueueAction::Header);
+        assert!(app.queue_manage);
+        // a permission request keeps the box's rule; the standing queue block stays visible
         app.queue_manage = false;
         app.permission = Some(Permission {
             request: 1,
@@ -27433,15 +27494,18 @@ mod tests {
         });
         app.enqueue_prompt("四".into(), vec![], None);
         assert!(!app.queue_manage, "the permission request owns the box");
-        // typing while the manager is open steps it aside: the draft wins over the row keys
+        // typing never collapses the standing queue block; the draft still reaches the box
         app.permission = None;
         app.queue_manage = true;
-        app.input = vec!['a']; // one char typed while the manager is up
+        app.input = vec!['a'];
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
             &mut serve,
         );
-        assert!(!app.queue_manage, "typing steps the manager aside");
+        assert!(
+            !app.local_queue.is_empty(),
+            "the queue remains listed while typing"
+        );
         assert_eq!(
             String::from_iter(app.input.iter()),
             "ba",
@@ -27450,7 +27514,7 @@ mod tests {
     }
 
     #[test]
-    fn the_queue_line_above_the_input_is_read_only_and_clicking_it_opens_the_manager() {
+    fn the_queue_is_an_always_expanded_block_above_the_input() {
         use ratatui::{
             Terminal,
             backend::{Backend, TestBackend},
@@ -27458,9 +27522,9 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        // nothing queued: no line, the input where it always is
+        // nothing queued: no block, the input where it always is
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 0, "no line for an empty queue");
+        assert_eq!(app.queue_area.height, 0, "no block for an empty queue");
         let (input_y, chat_h) = (app.input_area.y, app.chat_area.height);
         app.local_queue = vec![
             QueuedPrompt::text_only("请部署"),
@@ -27468,8 +27532,8 @@ mod tests {
         ];
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(
-            app.queue_area.height, 1,
-            "one row of information, whatever the queue holds"
+            app.queue_area.height, 5,
+            "header + two items + bulk row + separator"
         );
         assert_eq!(
             app.queue_area.bottom(),
@@ -27479,44 +27543,34 @@ mod tests {
         assert_eq!(app.input_area.y, input_y, "the input stays where it is");
         assert_eq!(
             app.chat_area.height,
-            chat_h - 1,
-            "the chat gives up that one row"
-        );
-        assert!(
-            app.queue_buttons.is_empty(),
-            "above the input nothing is actionable"
-        );
-        let on_line = |app: &App| {
-            app.hint_buttons
-                .iter()
-                .filter(|(r, _)| app.queue_area.intersects(*r))
-                .count()
-        };
-        assert_eq!(
-            on_line(&app),
-            0,
-            "the line above the input carries no buttons"
+            chat_h - 5,
+            "the chat gives up the expanded block's rows"
         );
         let buffer = terminal.backend().buffer();
-        let line: String = (0..80)
-            .map(|x| buffer[(x, app.queue_area.y)].symbol())
-            .collect::<String>()
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
-        assert!(line.contains("已排队2"), "the line counts them: {line}");
-        assert!(line.contains("管理"), "and says where to act: {line}");
-        // nine more: the line stays one row (the list belongs to the manager)
-        for i in 3..=9 {
-            app.local_queue
-                .push(QueuedPrompt::text_only(&format!("第 {i} 条")));
-        }
-        terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(
-            app.queue_area.height, 1,
-            "a long queue is still one line above"
+        let row = |y: u16| -> String {
+            (0..80)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect()
+        };
+        assert!(row(app.queue_area.y).contains("已排队2"), "header counts them");
+        assert!(row(app.queue_area.y + 1).contains("请部署"), "item one shown");
+        assert!(row(app.queue_area.y + 2).contains("部署完后测试"), "item two shown");
+        assert!(row(app.queue_area.y + 4).contains("────"), "separator line before input");
+        assert!(
+            app.queue_buttons
+                .iter()
+                .any(|(_, a)| *a == QueueAction::Edit(0)),
+            "each item row carries its buttons"
         );
-        // clicking it opens the manager inside the box, which is where the buttons are
+        // a manager never replaces or collapses the expanded block (no duplicate rows)
+        app.run_slash("/queue", &mut serve);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.queue_area.height, 5, "the block stays expanded");
+        assert_eq!(app.manage_area.height, 0, "no duplicate inside the box");
+        // clicking the header focuses the keyboard actions, the rows stay
         let q = app.queue_area;
         mouse(
             &mut app,
@@ -27525,22 +27579,22 @@ mod tests {
             q.x + 4,
             q.y,
         );
-        assert!(app.queue_manage, "the line opens the manager");
+        assert!(app.queue_manage);
+        // more queued items make the block taller, not collapsed
+        for i in 3..=9 {
+            app.local_queue
+                .push(QueuedPrompt::text_only(&format!("第 {i} 条")));
+        }
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 0, "and the line steps aside");
-        assert_eq!(app.manage_area.y + app.manage_area.height, app.input_area.y);
+        assert!(app.queue_area.height > 5, "a longer queue grows the block");
         assert!(
-            app.queue_buttons
-                .iter()
-                .any(|(_, a)| *a == QueueAction::Supplement(0)),
-            "the rows carry their buttons"
+            app.queue_area.height <= 24 / 3,
+            "bounded by a third of the terminal"
         );
-        // the queue emptying takes the line with it
-        app.queue_manage = false;
+        // the queue emptying removes the block and gives the rows back
         app.local_queue.clear();
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.queue_area.height, 0);
-        assert_eq!(app.input_area.y, input_y, "the input is back where it was");
     }
 
     #[test]
@@ -27567,8 +27621,11 @@ mod tests {
         });
         let mut term = Terminal::new(TestBackend::new(100, 26)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
-        assert!(!app.queue_manage, "the queue yielded the rule");
-        assert_eq!(app.queue_area.height, 1, "it is back to the count line");
+        assert!(!app.queue_manage, "the queue yielded keyboard focus");
+        assert!(
+            app.queue_area.height >= 4,
+            "the expanded queue block stays visible above the input"
+        );
         let rule: String = (0..100u16)
             .map(|x| {
                 term.backend().buffer()[(x, app.perm_area.y)]
@@ -27712,8 +27769,8 @@ mod tests {
         app.queue_manage = true;
         app.queue_sel = 1;
         terminal.draw(|f| app.draw(f)).unwrap();
-        let top = app.manage_area;
-        // the first prompt row is the one under the manager's rule
+        let top = app.queue_area;
+        // the first prompt row sits under the expanded block's header
         mouse(
             &mut app,
             &mut serve,
@@ -33191,7 +33248,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(80, 19)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
         }
-        assert_eq!(app.prompt_menu_buttons.len(), 5, "five clickable menu rows");
+        assert_eq!(app.prompt_menu_buttons.len(), 6, "six clickable menu rows");
         let _ = serve;
     }
 
@@ -33205,7 +33262,7 @@ mod tests {
         app.prompt_menu_sel = 0;
         let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.prompt_menu_buttons.len(), 5);
+        assert_eq!(app.prompt_menu_buttons.len(), 6);
         // hover lights the row under the mouse and moves the pointer
         let row2 = app.prompt_menu_buttons[2].0;
         mouse(
@@ -33456,6 +33513,21 @@ mod tests {
         let typed: String = app.input.iter().collect();
         assert!(typed.starts_with("关于「第一行"), "{typed}");
         assert!(app.prompt_menu.is_none(), "actions close the menu");
+        // 5 截断此前上下文 asks the timeline first, then cut_context — not a rewind
+        app.prompt_menu = Some(0);
+        app.prompt_menu_cut_context(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "timeline");
+        let cut_tid = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": cut_tid, "ok": true, "data": {"nodes": [
+                {"entryIndex": 3, "ts": "t", "firstLine": "第一行第二行", "hasSnapshot": false, "orphaned": false}
+            ]}}),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "cut_context", "{sent}");
+        assert_eq!(sent["entryIndex"], 3);
         // 2 编辑重发 asks the timeline first, then editlast with that entry
         app.prompt_menu = Some(0);
         app.prompt_menu_edit(&mut serve);
@@ -33482,6 +33554,36 @@ mod tests {
         );
         let typed: String = app.input.iter().collect();
         assert_eq!(typed, "第一行\n第二行");
+    }
+
+    #[test]
+    fn prompt_menu_cut_context_sends_cut_context_not_rewind() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("新的起点\n第二行");
+        app.prompt_menu = Some(0);
+        app.prompt_menu_at = (40, 6);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('5'), KeyModifiers::NONE),
+            &mut serve,
+        );
+        let timeline: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(timeline["cmd"], "timeline");
+        let tid = timeline["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": tid, "ok": true, "data": {"nodes": [
+                {"entryIndex": 7, "ts": "t", "firstLine": "新的起点第二行", "hasSnapshot": false, "orphaned": false}
+            ]}}),
+            &mut serve,
+        );
+        let cut: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(cut["cmd"], "cut_context", "{cut}");
+        assert_eq!(cut["entryIndex"], 7);
+        assert_eq!(
+            serve.sent.iter().filter(|s| s.contains("\"cut_context\"")).count(),
+            1,
+            "one cut request, no rewind"
+        );
     }
 
     #[test]

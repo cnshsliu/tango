@@ -193,6 +193,30 @@ fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
 }
 
 #[test]
+fn cut_context_starts_the_next_request_after_the_selected_message() {
+    let h = home_counting("cut-context", Arc::new(AtomicUsize::new(0)));
+    let mut s = start(&h, None);
+    writeln!(s.stdin, "{}", json!({"id": 101, "cmd": "prompt", "text": "old context"})).unwrap();
+    assert_eq!(s.wait(|v| v["type"] == "result" && v["id"] == json!(101), "prompt result")["ok"], true);
+    writeln!(s.stdin, "{}", json!({"id": 102, "cmd": "prompt", "text": "keep this"})).unwrap();
+    assert_eq!(s.wait(|v| v["type"] == "result" && v["id"] == json!(102), "prompt result")["ok"], true);
+    let keep = {
+        let r = s.cmd(json!({"cmd":"timeline"}));
+        r["data"]["nodes"].as_array().unwrap().iter()
+            .find(|n| n["firstLine"] == "keep this").unwrap()["entryIndex"].as_u64().unwrap()
+    };
+    let cut = s.cmd(json!({"cmd":"cut_context", "entryIndex": keep}));
+    assert_eq!(cut["ok"], true, "{cut}");
+    assert!(cut["data"]["droppedCount"].as_u64().unwrap() >= 2, "{cut}");
+    assert_eq!(cut["data"]["entryIndex"].as_u64(), Some(keep));
+    let log = std::fs::read_to_string(h.join("sessions").join(format!("{}.jsonl", s.session))).unwrap();
+    assert!(log.contains("\"kind\":\"context_cut\"") && log.contains("old context"), "{log}");
+    writeln!(s.stdin, "{}", json!({"id": 103, "cmd": "prompt", "text": "after cut"})).unwrap();
+    assert_eq!(s.wait(|v| v["type"] == "result" && v["id"] == json!(103), "prompt result")["ok"], true);
+    s.shutdown();
+}
+
+#[test]
 fn accepting_a_discussion_restores_and_announces_the_live_permission() {
     let h = home_counting("discuss", Arc::new(AtomicUsize::new(0)));
     let mut s = start(&h, None);

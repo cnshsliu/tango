@@ -585,7 +585,8 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `import`, `init`, `memory`, `remember`, `skills`, `preset_save`/`preset_get`/`preset_list`,
 `someday` (`text` lists or adds; `rm <n>` by number; `addText` stores the words verbatim; `removeId` deletes by uuid), `session_preview`, `session_rename`, `session_alias`, `session_resolve`, `trust_status`,
 `git_state`, `git_commit`, `git_push`, `hygiene`, `hygiene_set`, `hygiene_close_all`,
-`hygiene_snooze`, `timeline`, `editlast`, `status`, `version`, `on`, `off`, `true`, `false`.
+`hygiene_snooze`, `timeline`, `cut_context` (starts the model's context at a user message; the
+chat history, JSONL log and files stay), `editlast`, `status`, `version`, `on`, `off`, `true`, `false`.
 
 The per-frame field tables and the per-command result tables are long; the shapes are typed in the
 client (`crates/tango-client/src/frame.rs`), emitted in `crates/tango-core/src/serve*.rs`, and
@@ -1093,8 +1094,11 @@ checkpoints and restores one (code and/or conversation), `/undo` and `/redo` ste
 back and forward through abandoned futures, `/fork` continues a point as a new session, `/branch`
 cuts a git branch at it. Double-clicking a prompt bubble and picking「回滚到这里」in the「这条消息」
 menu rewinds code, conversation and context to before that prompt in one step — a clean rewind
-that leaves the input box alone, unlike edit & resend. The session log is append-only: nothing is
-lost by going back.
+that leaves the input box alone, unlike edit & resend. **「截断此前上下文」** (Cut context before
+here) is the lighter move: the model's context starts at that user message, while the chat
+history, the JSONL log and the files stay as they are; earlier messages are simply never sent
+again. The cut is durable (survives resume) and waits for a running turn to finish if needed.
+The session log is append-only: nothing is lost by going back.
 
 ## Session warming
 

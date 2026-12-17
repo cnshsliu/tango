@@ -637,6 +637,43 @@ impl SessionStore {
             .any(|&(from, mark)| abs >= from && abs < mark)
     }
 
+    /// Explicit context cut: model context starts at this visible user-message entry. The log
+    /// keeps every earlier line and the chat transcript is untouched. Only the model projection
+    /// changes; later messages append normally.
+    pub fn context_cut(&mut self, entry_index: usize) -> std::io::Result<()> {
+        self.append(json!({
+            "kind": "context_cut",
+            "ts": self.now(),
+            "entryIndex": entry_index
+        }))
+    }
+
+    /// Absolute entry index a visible `context_cut` starts the model context at. Missing or
+    /// rewound-away targets do not apply.
+    pub fn context_cut_target(&self) -> Option<usize> {
+        let ids = self.visible_indices();
+        let visible = self.visible_entries();
+        visible.iter().rev().find_map(|e| {
+            (e["kind"] == "context_cut").then(|| {
+                let target = e["entryIndex"].as_u64()? as usize;
+                ids.contains(&target).then_some(target)
+            })?
+        })
+    }
+
+    fn context_floor(&self, idxs: &[usize], visible: &[Value]) -> usize {
+        visible
+            .iter()
+            .rev()
+            .find_map(|e| {
+                (e["kind"] == "context_cut").then(|| {
+                    let target = e["entryIndex"].as_u64()? as usize;
+                    idxs.iter().position(|&abs| abs == target)
+                })?
+            })
+            .unwrap_or(0)
+    }
+
     /// The elide spans in one pass, for callers that test many indices: `elided` per index
     /// would rebuild the span list (and a full visible-indices scan) each time.
     pub fn elide_spans_public(&self) -> Vec<(usize, usize)> {
@@ -656,11 +693,11 @@ impl SessionStore {
         let is_hidden = |abs: usize| hidden.iter().any(|&(from, mark)| abs >= from && abs < mark);
         let visible = self.visible_entries();
         let cut = visible.iter().rposition(|e| e["kind"] == "omit_images");
-        let start = visible
-            .iter()
-            .rposition(|e| e["kind"] == "compaction")
-            .map(|i| i as i64)
-            .unwrap_or(-1);
+        let floor = self.context_floor(&idxs, &visible);
+        let compaction_pos = visible.iter().rposition(|e| e["kind"] == "compaction");
+        // A context cut before the latest compaction makes that compaction obsolete: everything
+        // before the selected message is gone by explicit choice, including old summaries.
+        let start = compaction_pos.filter(|&i| i >= floor).map(|i| i as i64).unwrap_or(-1);
         let mut out: Vec<Value> = Vec::new();
         if start >= 0 {
             let e = &visible[start as usize];
@@ -672,7 +709,7 @@ impl SessionStore {
             let mut budget: i64 = i64::MAX;
             let mut kept: Vec<Value> = Vec::new();
             let mut i = start - 1;
-            while i >= 0 && want > 0 && budget > 0 {
+            while i >= floor as i64 && want > 0 && budget > 0 {
                 let prev = &visible[i as usize];
                 if prev["kind"] == "compaction" {
                     budget = budget.min(prev["keep"].as_u64().unwrap_or(0) as i64);
@@ -694,7 +731,11 @@ impl SessionStore {
             }
             out.extend(kept);
         }
-        for (idx, e) in visible.iter().enumerate().skip((start + 1).max(0) as usize) {
+        for (idx, e) in visible
+            .iter()
+            .enumerate()
+            .skip((start + 1).max(floor as i64) as usize)
+        {
             if is_hidden(idxs[idx]) {
                 continue;
             }
@@ -1140,6 +1181,43 @@ mod tests {
         assert!(serde_json::to_string(&re.visible_entries()).unwrap().contains("three"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn a_context_cut_drops_earlier_model_context_and_keeps_the_log() {
+        let dir = tmp("cut-context");
+        let mut s = SessionStore::create(&dir, "/w", None, None, None, None).unwrap();
+        for text in ["one", "two", "three", "four"] {
+            s.append_message(
+                json!({"role": if text == "two" || text == "four" { "assistant" } else { "user" },
+                       "content":[{"type":"text","text":text}]}),
+                None,
+            )
+            .unwrap();
+        }
+        let three = s
+            .entries()
+            .iter()
+            .position(|e| e["message"]["content"][0]["text"] == "three")
+            .unwrap();
+        s.context_cut(three).unwrap();
+        let sent = serde_json::to_string(&s.messages()).unwrap();
+        assert!(!sent.contains("one") && !sent.contains("two"), "{sent}");
+        assert!(sent.contains("three") && sent.contains("four"), "{sent}");
+        let stored = serde_json::to_string(&s.visible_entries()).unwrap();
+        assert!(stored.contains("one") && stored.contains("two"), "the log keeps the cut context");
+        s.append_message(
+            json!({"role":"user","content":[{"type":"text","text":"five"}]}),
+            None,
+        )
+        .unwrap();
+        let sent = serde_json::to_string(&s.messages()).unwrap();
+        assert!(sent.contains("three") && sent.contains("four") && sent.contains("five"), "{sent}");
+        assert!(!sent.contains("one") && !sent.contains("two"), "{sent}");
+        let re = SessionStore::open(&dir, &s.id).unwrap();
+        assert!(serde_json::to_string(&re.messages()).unwrap().contains("five"));
+        assert!(!serde_json::to_string(&re.messages()).unwrap().contains("one"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn repeated_reads_already_in_the_log_are_left_out_of_messages() {
         let dir = tmp("reread");

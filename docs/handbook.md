@@ -81,6 +81,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | Recall an earlier prompt in the input box | ↑ in the input box walks the sent history — prompts **and sent slash commands** (`/model gpt-5`), minus the noise: exits and resets (`/exit` `/quit` `:q` `/clear` `/restart` `/help` `/?`) and usage errors that change nothing (a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`). The unsent draft is stashed aside and returns with ↓ past the newest; inside a multi-line entry ↑/↓ move the cursor by line first. Ctrl+R instead searches the same history in a picker |
 | Jump to an earlier prompt in the chat | `/history`, or click the 🕘 at the left end of the status bar (`H` in ASCII mode). This conversation's prompts are listed where slash completion appears, oldest at the top and the newest selected; ↑↓ picks one, Enter (or a click on the row) scrolls the chat to that prompt, Esc closes without moving. Ctrl+R instead puts an old prompt back into the input |
 | Park half-written drafts | Ctrl+S pushes a non-empty draft onto a session-local stack and clears the box; on an empty box it pops the newest draft. Stash A, then B, then restore B before A. Each entry restores its own cursor, collapsed pastes and image chips; the stack is not written to disk |
+| Cut context before a message | Double-click a prompt bubble →「这条消息」→ **5 截断此前上下文** (Cut context before here). The model's context starts at that user message; earlier messages stay in the chat and JSONL but are never sent again. The menu's 6 回滚到这里 also rewinds code and conversation. The cut takes effect between turns and survives restart/resume; busy turns queue it safely |
 | Edit a draft in Neovim | Ctrl+E, or `/nvim` |
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
 | See what a still-running tool is doing | Its `⚙` line shows the command as soon as the model has finished writing it (a long `bash` no longer reads as `bash …` for minutes); double-click the line to open the whole command while it runs. The elapsed time is on the idle rule |
@@ -143,13 +144,12 @@ While a turn runs, Enter queues your next prompt instead of interrupting. Queued
 are sent in order when the turn ends. A prompt that arrives while a turn runs **opens the
 manager right away** — the expanded list you see the moment something is queued — unless a
 permission request, the full-access card, a picker or a pending question owns the box's rule.
-Otherwise one line sits above the input —
-`⏳ 已排队 2 · 点这里或 /queue 管理`. That line is **information only**: one row, no buttons,
-however long the queue is. Acting on a prompt happens in the **manager, which is the top of the
-input box** (`/queue`, or click the line): its rule reads `已排队 (N)` where `空闲` otherwise
-sits and carries the keys at its right end, and each row between the box's spines has
-`[并入] [改] [删]`, with `[全部并入] [清空]` on the last row. The buttons are bold accent-coloured
-text — no filled white chips (the status bar's badges are the only filled blocks left).
+Otherwise the queue is **always expanded** above the input — a header, one row per queued
+prompt with `[改] [并入] [删]`, a `[全部并入] [清空]` row, and a separate rule line between the
+queue and the input box. It never collapses to one count line while items wait, and typing in
+the input does not hide it. `/queue` still focuses the keyboard actions (`↑↓`, Enter, e, d, a, c,
+esc) on the same rows. The buttons are bold accent-coloured text — no filled white chips (the
+status bar's badges are the only filled blocks left).
 
 `[并入]` (or Enter on a row) steers: the running model call stops at once, what it already
 wrote stays in the chat and in the conversation including file edits, and that sentence is
