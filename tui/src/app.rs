@@ -14011,6 +14011,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if let Some(id) = n.one_shot_model.filter(|id| !id.is_empty()) {
                     self.last_one_shot_model = id;
                 }
+                // Accepting /discuss is a prompt, not a Discuss command result. Serve sends the
+                // restored session state on this notice before the implementation turn begins.
+                if let Some(on) = n.discuss {
+                    self.discuss_on = on;
+                    if !on {
+                        self.discuss_model_before = None;
+                        self.discuss_effort_before = None;
+                    }
+                }
+                if let Some(mode) = n.mode.filter(|mode| !mode.is_empty()) {
+                    self.mode = mode;
+                }
+                if let Some(effort) = n.effort {
+                    self.effort = effort;
+                    self.remember_effort();
+                }
+                if let Some(efforts) = n.efforts {
+                    self.efforts = efforts;
+                }
                 if let Some(id) = n.model.filter(|id| !id.is_empty()) {
                     self.display_model(id);
                     self.model_flash_until =
@@ -30818,6 +30837,37 @@ mod tests {
             "the original model's effort is restored"
         );
         assert_eq!(app.efforts, vec!["high", "max"]);
+        assert!(
+            !app.status_spans(200)
+                .iter()
+                .any(|s| s.content.contains("discuss"))
+        );
+    }
+
+    #[test]
+    fn accepting_a_discussion_syncs_the_restored_permission_and_model() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.discuss_on = true;
+        app.mode = "readonly".into();
+        app.model = "borrowed/model".into();
+        app.effort = "low".into();
+        app.efforts = vec!["low".into()];
+
+        // Confirming is a prompt, not a /discuss off command. Serve therefore reports the
+        // restored state in a notice before it starts the implementation turn.
+        app.frame(
+            json!({"type": "notice", "text": "discussion over", "discuss": false,
+                "mode": "auto", "model": "home/model", "effort": "high",
+                "efforts": ["low", "high"]}),
+            &mut serve,
+        );
+
+        assert!(!app.discuss_on, "the discussion badge is gone");
+        assert_eq!(app.mode, "auto", "accepting leaves read-only");
+        assert_eq!(app.model, "home/model");
+        assert_eq!(app.effort, "high");
+        assert_eq!(app.efforts, vec!["low", "high"]);
         assert!(
             !app.status_spans(200)
                 .iter()

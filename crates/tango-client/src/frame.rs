@@ -352,6 +352,12 @@ pub struct Notice {
     /// set when a one-shot model switch was applied to this prompt: the resolved model id,
     /// which the client remembers for `/lastmodel`
     pub one_shot_model: Option<String>,
+    /// state restored by accepting a discussion: its confirm row is a prompt, so the change
+    /// arrives as a notice rather than a `/discuss off` command result
+    pub mode: Option<String>,
+    pub discuss: Option<bool>,
+    pub effort: Option<String>,
+    pub efforts: Option<Vec<String>>,
 }
 
 impl Notice {
@@ -360,6 +366,10 @@ impl Notice {
             text: text(v, "text"),
             model: text(v, "model"),
             one_shot_model: text(v, "oneShotModel"),
+            mode: text(v, "mode"),
+            discuss: v["discuss"].as_bool(),
+            effort: text(v, "effort"),
+            efforts: v["efforts"].as_array().map(|_| strings(v, "efforts")),
         }
     }
 }
@@ -736,7 +746,11 @@ mod tests {
             Frame::Notice(Notice {
                 text: Some("t".into()),
                 model: None,
-                one_shot_model: None
+                one_shot_model: None,
+                mode: None,
+                discuss: None,
+                effort: None,
+                efforts: None,
             })
         );
     }

@@ -563,7 +563,10 @@ harness call on a borrowed lane — `seconds`, that model request's own wall tim
 tokens-per-second readout: the speed of one main-turn request, never of the whole turn (tool time
 between requests is not the model's). `task_done` carries the same `model`. Side questions use request-id-tagged `btw_stream` frames and never enter session
 history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
-`trust_request`, `cwd_missing`. A `steered` frame's `text` is the new sentence alone: the turn
+`trust_request`, `cwd_missing`. Accepting a discussion is an ordinary `prompt`, not a `discuss off`
+command, so its successful hand-back first emits a `notice` with `discuss: false` and the restored
+`mode`, `model`, `effort` and `efforts`; clients leave read-only and clear the discussion badge before
+the implementation turn starts. A `steered` frame's `text` is the new sentence alone: the turn
 keeps the work already done, and that sentence is the next user message. `steer` stops the
 running model call so the sentence is handled now.
 

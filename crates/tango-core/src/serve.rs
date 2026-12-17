@@ -2507,17 +2507,33 @@ impl Serve {
             let decision = ended.as_ref().map(|_| ()).map_err(|e| e.clone());
             let (run, prompt) = discuss_confirmed_prompt(zh, decision);
             return if run {
-                // The route and effort are restored before returning this brief to prompt_body.
+                // Confirming is a prompt, so there is no Pending::Discuss command result to
+                // update the client's badges. Publish the same restored state that /discuss off
+                // returns, before prompt_body dispatches the first implementation request.
                 if let Ok(v) = &ended {
-                    if let Some(back) = v["modelBack"].as_str().filter(|back| !back.is_empty() && *back != borrowed) {
-                        self.model_notice(
-                            self.ui(
-                                &format!("· 讨论结束，这几轮的结论交给 {back} 执行"),
-                                &format!("· discussion over — {back} now carries out what was agreed"),
-                            ),
-                            back,
-                        );
-                    }
+                    let back = v["modelBack"].as_str().unwrap_or("");
+                    let changed = !back.is_empty() && back != borrowed;
+                    let text = if changed {
+                        self.ui(
+                            &format!("· 讨论结束，这几轮的结论交给 {back} 执行"),
+                            &format!("· discussion over — {back} now carries out what was agreed"),
+                        )
+                    } else {
+                        let mode = v["mode"].as_str().unwrap_or("?");
+                        self.ui(
+                            &format!("· 讨论结束，权限回到 {mode}，开始执行"),
+                            &format!("· discussion over — permission back to {mode}; acting on what was agreed"),
+                        )
+                    };
+                    self.out.send(json!({
+                        "type": "notice",
+                        "text": text,
+                        "discuss": false,
+                        "mode": v["mode"],
+                        "model": v["model"],
+                        "effort": v["effort"],
+                        "efforts": v["efforts"],
+                    }));
                 }
                 prompt
             } else {

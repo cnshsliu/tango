@@ -193,6 +193,33 @@ fn home_counting(tag: &str, hits: Arc<AtomicUsize>) -> PathBuf {
 }
 
 #[test]
+fn accepting_a_discussion_restores_and_announces_the_live_permission() {
+    let h = home_counting("discuss", Arc::new(AtomicUsize::new(0)));
+    let mut s = start(&h, None);
+    let on = s.cmd(json!({"cmd":"discuss", "on":"on", "text":"discuss the change"}));
+    assert_eq!(on["data"]["mode"], "readonly");
+    assert_eq!(on["data"]["modeBefore"], "auto");
+    assert_eq!(s.cmd(json!({"cmd":"prompt", "text":"discuss the change"}))["ok"], true);
+
+    // The confirm row is an ordinary prompt. Its state notice must arrive before the execution
+    // turn's result so every client can leave read-only and clear the discussion badge.
+    s.next += 1;
+    let id = s.next;
+    writeln!(s.stdin, "{}", json!({"id":id, "cmd":"prompt", "text":"Understood — go ahead"})).unwrap();
+    let notice = s.wait(
+        |v| v["type"] == "notice" && v["discuss"] == json!(false),
+        "discussion-end state notice",
+    );
+    assert_eq!(notice["mode"], "auto");
+    assert_eq!(notice["model"], "mock/mock");
+    assert_eq!(notice["effort"], "off");
+    assert_eq!(s.wait(|v| v["type"] == "result" && v["id"] == json!(id), "execution result")["ok"], true);
+    let status = s.cmd(json!({"cmd":"status"}));
+    assert_eq!(status["data"]["mode"], "auto", "the execution permission really was restored");
+    s.shutdown();
+}
+
+#[test]
 fn judge_log_matches_only_flow_and_local_prediction_uses_no_mock_hits() {
     let session_hits = Arc::new(AtomicUsize::new(0));
     let fast_hits = Arc::new(AtomicUsize::new(0));
