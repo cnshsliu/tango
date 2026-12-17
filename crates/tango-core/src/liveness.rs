@@ -116,7 +116,7 @@ pub fn process_starts(pids: &[u32]) -> BTreeMap<u32, f64> {
                     }
                 }
             }
-        };
+        }
         ask(&want, &mut out);
         let missing: Vec<u32> = want
             .iter()

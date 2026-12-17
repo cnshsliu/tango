@@ -94,14 +94,6 @@ impl McpServer {
         }
     }
 
-    fn reject_all(&self, why: &str) {
-        let mut s = self.state.lock().unwrap();
-        s.connected = false;
-        for (_, tx) in s.pending.drain() {
-            let _ = tx.send(Err(why.to_string()));
-        }
-    }
-
     /// Spawn + handshake; a failure leaves a disconnected server with last_error.
     pub fn start(self: &Arc<Self>) -> Result<(), String> {
         self.stop();

@@ -3,7 +3,6 @@
 //! serve, --help, pipes) is handed to the Node CLI by exec, so no idle
 //! launcher process stays behind in either case.
 
-use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use crate::lang::t;
 

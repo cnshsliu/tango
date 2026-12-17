@@ -115,10 +115,6 @@ pub fn short_id(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-fn iso_now() -> String {
-    iso_of(SystemTime::now())
-}
-
 pub fn iso_of(t: SystemTime) -> String {
     let ms = t
         .duration_since(UNIX_EPOCH)

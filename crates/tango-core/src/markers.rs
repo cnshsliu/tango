@@ -43,12 +43,11 @@ pub fn done_marker_at(line: &str) -> Option<usize> {
 /// anything after them on the same line means the model was talking *about* the marker.
 /// ?suggest keeps its inline form (the suggestion text follows it on the same line).
 pub fn directive_pos(line: &str, marker: &str, block: bool) -> Option<usize> {
-    let mut in_code = false;
     let mut pos = 0usize;
     while let Some(at) = line[pos..].find(marker) {
         let at = pos + at;
         // backtick span state up to this occurrence
-        in_code = line[..at].chars().filter(|&c| c == '`').count() % 2 == 1;
+        let in_code = line[..at].chars().filter(|&c| c == '`').count() % 2 == 1;
         let rest = line[at + marker.len()..].trim();
         if !in_code && (!block || rest.is_empty()) {
             return Some(at);

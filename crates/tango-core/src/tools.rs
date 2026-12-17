@@ -167,7 +167,7 @@ pub fn edit_tool(cwd: &str, path: &str, old: &str, new: &str) -> Value {
     }
 }
 
-struct RunOut {
+pub struct RunOut {
     out: String,
     err: String,
     code: Option<i32>,

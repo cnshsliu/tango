@@ -2,7 +2,7 @@
 //! echo) and legacy HTTP+SSE (GET stream whose first `endpoint` event names the POST target),
 //! with the spec's auto fallback on a 4xx initialize.
 use serde_json::{json, Value};
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 

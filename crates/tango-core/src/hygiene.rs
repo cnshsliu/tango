@@ -1,7 +1,7 @@
 //! Context hygiene usage tracking: last use / first sight per skill and MCP server.
 //! Mirrors src/core/hygiene.ts.
 use crate::paths::tango_dir;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub fn usage_file() -> PathBuf {

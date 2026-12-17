@@ -2,7 +2,7 @@
 //! MCP bridges, `task`), and the event bus with its listeners — lifecycle hooks, the permission
 //! gate, checkpoints, project diagnostics — plus whatever the serve adds (frames out).
 use crate::agent::{
-    Agent, ContextSource, EventSink, Inbox, LiveContext, ModelError, ModelStream, Shared, ToolExec,
+    Agent, EventSink, Inbox, ModelError, ModelStream, Shared, ToolExec,
 };
 use crate::hooks::{run_hooks, HookCommand};
 use crate::permissions::{decide, parse_rule, AllowRule, Decision};

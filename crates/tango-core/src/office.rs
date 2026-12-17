@@ -14,7 +14,6 @@ struct Entry {
     flags: u16,
     offset: u64,
     comp_size: u64,
-    size: u64,
 }
 
 pub struct Zip {
@@ -57,7 +56,8 @@ impl Zip {
             let flags = u16le(&buf, p + 8);
             let method = u16le(&buf, p + 10);
             let mut comp_size = u32le(&buf, p + 20);
-            let mut size = u32le(&buf, p + 24);
+            let mut size = u32le(&buf, p + 24); // uncompressed size: parsed for the
+            // zip64 walk, not stored — decompression bounds by comp_size + MAX_ENTRY_BYTES
             let name_len = u16le(&buf, p + 28) as usize;
             let extra_len = u16le(&buf, p + 30) as usize;
             let comment_len = u16le(&buf, p + 32) as usize;
@@ -94,7 +94,6 @@ impl Zip {
                     flags,
                     offset,
                     comp_size,
-                    size,
                 },
             );
             p += 46 + name_len + extra_len + comment_len;

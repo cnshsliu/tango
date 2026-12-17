@@ -4,7 +4,7 @@
 //! channel with the same timeouts as the TS promises.
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

@@ -120,8 +120,8 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
             }
             v
         };
-        let so = child.stdout.take();
-        let se = child.stderr.take();
+        let _so = child.stdout.take();
+        let _se = child.stderr.take();
         // interleave by polling both pipes (arrival order, like the TS data events)
         #[cfg(unix)]
         {

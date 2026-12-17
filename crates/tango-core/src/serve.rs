@@ -1776,7 +1776,7 @@ fn connect_mcp(
 }
 
 /// Jobs for the worker thread (the serial queue).
-enum Job {
+pub enum Job {
     Cmd(Value, u64, bool),
     /// close: SessionEnd hooks, then (for `shutdown`) answer and exit
     End(String, Option<Value>),
@@ -3765,7 +3765,7 @@ mod signal {
         }
         WRITE_FD.store(fds[1], Ordering::SeqCst);
         unsafe {
-            libc::signal(libc::SIGTERM, on_term as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t);
         }
         std::thread::spawn(move || {
             let mut b = [0u8; 1];

@@ -722,7 +722,7 @@ fn session_bill(agent: &A) -> Option<String> {
 
 /// `tango --format json "<prompt>"` (src/headless.ts): one JSON object per line on stdout.
 #[derive(Default)]
-struct JsonRun {
+pub struct JsonRun {
     step: u64,
     tools: u64,
     total: [u64; 4],
@@ -841,7 +841,7 @@ pub fn run_json(agent: &mut A, input: &str, session_id: &str, run: &Arc<Mutex<Js
         }
     }
     {
-        let mut r = run.lock().unwrap();
+        let r = run.lock().unwrap();
         // P0-3: the bill, in CNY beside the USD the accounting uses, so a headless run reports
         // what it cost without the caller having to know the rate.
         let rate = crate::cost::cny_rate();
@@ -1352,8 +1352,8 @@ fn daemon_signals(stop: &Arc<AtomicBool>) {
         }
     }
     unsafe {
-        libc::signal(libc::SIGINT, on_signal as libc::sighandler_t);
-        libc::signal(libc::SIGTERM, on_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 }
 
@@ -1691,8 +1691,7 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
     agent.interactivity = crate::budget::Interactivity::Headless;
     agent.readonly = args.readonly;
     let input = args.input.unwrap_or_default();
-    return run_once(&mut agent, &input);
-    Ok(0)
+    run_once(&mut agent, &input)
 }
 
 /// `tango login [grok]`: no argument shows the status.

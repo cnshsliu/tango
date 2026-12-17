@@ -4,12 +4,6 @@
 use crate::websearch::decode_entities;
 use serde_json::Value;
 
-fn ci_find(hay: &str, needle: &str, from: usize) -> Option<usize> {
-    let h = hay.to_lowercase();
-    let n = needle.to_lowercase();
-    h[from..].find(&n).map(|i| from + i)
-}
-
 fn word_boundary(b: &[u8], i: usize) -> bool {
     // \b after the tag name: next char must not be a word char
     match b.get(i) {

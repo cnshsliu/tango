@@ -45,8 +45,10 @@ pub fn give_foreground(pid: u32) {
 }
 
 /// Whether this process's group is the terminal's foreground group. `None` when there is no
-/// terminal, where the question does not apply.
+/// terminal, where the question does not apply. No production caller yet — the tests assert
+/// with it that a foreground-taking child leaves the terminal where it found it.
 #[cfg(unix)]
+#[allow(dead_code)]
 pub fn is_foreground() -> Option<bool> {
     unsafe {
         let fg = libc::tcgetpgrp(0);
@@ -129,6 +131,7 @@ pub fn take_foreground() {}
 pub fn give_foreground(_pid: u32) {}
 
 #[cfg(not(unix))]
+#[allow(dead_code)]
 pub fn is_foreground() -> Option<bool> {
     None
 }

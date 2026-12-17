@@ -15141,7 +15141,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 total
             ));
         }
-        let key_rows = keys.len();
+        let _key_rows = keys.len(); // kept for the shape of the tuple below
         let title = format!("⚠ {} · {}", p.name, t("需要确认", "needs your ok"));
         let rule_keys = t("y 允许 · n 拒绝 · esc 取消", "y allow · n deny · esc cancel").to_string();
         Some((title, rule_keys, body, keys, inner_w))
@@ -15169,7 +15169,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return 0;
         }
         // while a question is on screen, the panel would only repeat it: the panel waits
-        if self.choices.as_ref().is_some_and(|c| !self.choices_collapsed) {
+        if self.choices.as_ref().is_some_and(|_c| !self.choices_collapsed) {
             return 0;
         }
         // an empty panel would only eat rows: it appears with its first entry
@@ -16738,7 +16738,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         height: 1,
                     };
                     f.render_widget(
-                        Paragraph::new(fill.clone()).style(self.theme.style(Tone::Badge)),
+                        Paragraph::new(fill).style(self.theme.style(Tone::Badge)),
                         b,
                     );
                     self.problems_fill_buttons.push((b, i));
@@ -17263,7 +17263,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // idle: the git labels (when there is work in them) and always 下一步
             let label = self.theme.style(Tone::Success);
             let mut items: Vec<Span<'static>> = Vec::new();
-            let mut sep = |items: &mut Vec<Span<'static>>| {
+            let sep = |items: &mut Vec<Span<'static>>| {
                 if !items.is_empty() {
                     items.push(Span::styled(" · ", dash));
                 }
@@ -17514,7 +17514,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let (win_rows, _, _, hint_rows, _) = self
                 .picker_metrics(area.width, area.height)
                 .unwrap_or((14, query_rows, pagination, 0, 14));
-            let mut shown = win_rows;
+            let shown = win_rows;
             let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
             let w = dialog_width(area.width);
             let pop = if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
@@ -18765,7 +18765,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // tags: 0 mode, 1 model, 2 reasoning level, 3 separator — draw() turns them into rects
         let mut segs: Vec<(u8, usize)> = Vec::new();
         let mut total = 0usize;
-        let mut sep = |spans: &mut Vec<Span<'static>>, segs: &mut Vec<(u8, usize)>, total: &mut usize, room: usize| {
+        let sep = |spans: &mut Vec<Span<'static>>, segs: &mut Vec<(u8, usize)>, total: &mut usize, room: usize| {
             if *total > 0 && *total + 3 <= room {
                 spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
                 segs.push((3, 3));
