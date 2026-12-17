@@ -458,6 +458,9 @@ struct ChatLine {
     /// live tool-call id while this ⚙ line's tool is still running (drives the
     /// gear's animated color); the result line clears it by id
     tool_id: Option<String>,
+    /// the sub-agent task this ⚙ line stands for (taskId / callId / agent): clicking
+    /// the line toggles its inline log panel, and the log is kept under this key
+    task_id: Option<String>,
     source_index: usize,
     /// pushed from a serve `notice` frame (system status, not conversation): the
     /// empty-session splash keeps showing and lists these under the wordmark
@@ -475,6 +478,97 @@ struct ChatLine {
     wordmark: bool,
     /// set on the rows chat_lines() adds for a fold (a turn's header, a run's summary)
     fold: Option<FoldRow>,
+}
+
+/// The content window of an inline sub-agent log panel, in rows (the frame adds two).
+const TASK_LOG_LINES: usize = 10;
+/// The most log entries kept per task; the oldest drop off past this.
+const TASK_LOG_MAX_ENTRIES: usize = 400;
+/// A single tool output shows this many lines in the panel before a "… N more" line.
+const TASK_LOG_OUTPUT_LINES: usize = 8;
+
+#[derive(Clone, Copy, PartialEq)]
+enum TaskLogKind {
+    Start,
+    Step,
+    Output,
+    Text,
+    Model,
+}
+
+#[derive(Clone)]
+struct TaskLogEntry {
+    kind: TaskLogKind,
+    tool: String,
+    step: u64,
+    text: String,
+}
+
+/// Strip terminal escape sequences (CSI / OSC) and stray carriage returns from sub-agent
+/// log text, expand tabs and drop other control chars, so wrapping and width math see only
+/// what the panel actually draws.
+fn clean_task_log_text(raw: &str) -> String {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::with_capacity(normalized.len());
+    let mut chars = normalized.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+        } else if c == '\n' {
+            out.push(c);
+        } else if c == '\t' {
+            out.push_str("    ");
+        } else if !c.is_control() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl TaskLogEntry {
+    /// A stable identity: the same event delivered twice (a resent frame) is kept once.
+    fn same(&self, other: &TaskLogEntry) -> bool {
+        self.kind == other.kind
+            && self.tool == other.tool
+            && self.step == other.step
+            && self.text == other.text
+    }
+}
+
+/// One sub-agent's inline log: every step, its output and the child's public text.
+#[derive(Default)]
+struct TaskLog {
+    agent: String,
+    entries: Vec<TaskLogEntry>,
+    /// lines scrolled up from the tail: 0 follows the newest activity
+    scroll_up: usize,
+    /// the last drawn maximum scroll (wrapped lines minus the window), for clamping
+    max_scroll: usize,
 }
 
 struct Permission {
@@ -2186,6 +2280,9 @@ struct ChatRow {
     border: bool,
     /// one row of the wordmark: drawn from the gradient, never wrapped or selected
     wordmark: bool,
+    /// a row of an inline sub-agent log panel, with the tone it draws in: decoration of
+    /// its task line (carries that line's index), never a click target or folded row
+    panel: Option<Tone>,
 }
 
 /// Right-position the rows of user lines into one bg bubble per line: all rows of
@@ -2408,6 +2505,7 @@ fn layout_user_bubbles(rows: &mut Vec<ChatRow>, is_user: &[bool], width: usize, 
                     user: true,
                     border: true,
                     wordmark: false,
+                    panel: None,
                 };
                 let bottom = ChatRow {
                     think: false,
@@ -2475,6 +2573,7 @@ fn wrap_chat_rows_mixed(
                     think: false,
                     border: false,
                     wordmark: false,
+                    panel: None,
                 });
             }
             line += n;
@@ -2754,6 +2853,7 @@ fn wrap_chat_rows_flagged(texts: &[String], width: usize, think: &[bool]) -> Vec
                 think,
                 border: false,
                 wordmark: false,
+                panel: None,
             });
             continue;
         }
@@ -2794,6 +2894,7 @@ fn wrap_segment(
             think,
             border: false,
             wordmark: false,
+            panel: None,
         });
         return;
     }
@@ -2856,6 +2957,7 @@ fn wrap_segment(
                 think,
                 border: false,
                 wordmark: false,
+                panel: None,
             });
             cs = next;
             idx = next;
@@ -3036,6 +3138,13 @@ pub struct App {
     chat_rows: Vec<ChatRow>,
     chat_scroll_offset: usize,
     chat_inner_w: u16,
+    /// per-task inline logs of `task` sub-agents, keyed by the task id on their ⚙ line;
+    /// accumulated from the first task_progress frame, so a log survives the panel closing
+    task_logs: std::collections::HashMap<String, TaskLog>,
+    /// task keys whose inline log window is open under their ⚙ row
+    task_log_open: Vec<String>,
+    /// screen rects of the log panels drawn this frame: the wheel over one scrolls its log
+    task_log_areas: Vec<(String, Rect)>,
     /// selection anchor/end as (terminal row, column) pairs — char-exact
     sel_anchor_pos: Option<(u16, u16)>,
     sel_end_pos: Option<(u16, u16)>,
@@ -3395,6 +3504,9 @@ impl App {
             chat_rows: Vec::new(),
             chat_scroll_offset: 0,
             chat_inner_w: 0,
+            task_logs: std::collections::HashMap::new(),
+            task_log_open: Vec::new(),
+            task_log_areas: Vec::new(),
             sel_anchor_pos: None,
             sel_end_pos: None,
             input_sel: None,
@@ -3767,15 +3879,16 @@ impl App {
     /// keeps the index in sync with what is on screen.
     fn chat_line_hit(&self, row: u16, column: u16, chat_y: u16) -> Option<(usize, String, usize)> {
         let g = self.global_row(row, chat_y)?;
-        // the wordmark is decoration: a click or double-click on it does nothing
-        if self.chat_rows.get(g).is_some_and(|r| r.wordmark) {
+        // the wordmark and inline log rows are decoration: a click on them does nothing
+        let hit_row = self.chat_rows.get(g)?;
+        if hit_row.wordmark || hit_row.panel.is_some() {
             return None;
         }
-        let li = self.chat_rows.get(g).map(|r| r.line)?;
+        let li = hit_row.line;
         let mut full = String::new();
         let mut click_idx = 0usize;
         for (i, r) in self.chat_rows.iter().enumerate() {
-            if r.line != li {
+            if r.line != li || r.panel.is_some() {
                 continue;
             }
             if i < g {
@@ -4005,6 +4118,12 @@ impl App {
         self.sel_anchor_pos = None;
         self.sel_end_pos = None;
         if clicked {
+            // a click on a ⚙ sub-agent task row toggles its inline log window
+            if let Some(key) = self.task_row_key_at(row, chat_y) {
+                self.toggle_task_log(&key);
+                self.chat_last_click = None;
+                return;
+            }
             let now = std::time::Instant::now();
             let double = self.chat_last_click.is_some_and(|(t, r)| {
                 r == row && now.duration_since(t).as_millis() < 400
@@ -5525,6 +5644,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 output: None,
                 prompt_state: None,
                 tool_id: None,
+                task_id: None,
                 source_index: usize::MAX,
                 notice: false,
                 expanded: false,
@@ -5557,6 +5677,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             output,
             prompt_state: None,
             tool_id: None,
+            task_id: None,
             source_index: usize::MAX,
             notice: false,
             expanded: false,
@@ -9715,11 +9836,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.chat_area.contains(pos) && self.todos_fold_area.contains(pos);
                         }
                         MouseEventKind::ScrollUp => {
+                            // the wheel over an inline sub-agent log scrolls that log, not the chat
+                            if let Some(key) =
+                                self.task_log_area_at(Position::new(m.column, m.row))
+                            {
+                                self.scroll_task_log(&key, true);
+                                return false;
+                            }
                             self.sel_send = None; // the text under it scrolled away
                             self.prompt_menu = None; // and so did the bubble its menu named
                             self.scroll_back += 3
                         }
                         MouseEventKind::ScrollDown => {
+                            if let Some(key) =
+                                self.task_log_area_at(Position::new(m.column, m.row))
+                            {
+                                self.scroll_task_log(&key, false);
+                                return false;
+                            }
                             self.sel_send = None;
                             self.prompt_menu = None;
                             self.scroll_chat_down(3)
@@ -12125,41 +12259,116 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // (`⚙ task explore · 第3步 grep 英智`); the result line replaces it when it ends
             ServeFrame::TaskProgress(tp) => {
                 self.last_output = Some(std::time::Instant::now());
-                let id = tp.call_id.unwrap_or_default();
-                let agent = tp.agent.as_deref().unwrap_or("?");
-                let detail: String = tp.detail.unwrap_or_default().chars().take(80).collect();
+                let id = tp.call_id.clone().unwrap_or_default();
+                let agent = tp.agent.clone().unwrap_or_else(|| "?".to_string());
+                let detail: String = tp.detail.clone().unwrap_or_default().chars().take(80).collect();
                 // The resolved model id, not the group it was picked from. Shown on every step so
                 // a failover mid-run changes what the line says without waiting for the result.
-                let model = tp.model.as_deref().unwrap_or("").trim();
+                let model = tp.model.as_deref().unwrap_or("").trim().to_string();
                 let on = if model.is_empty() {
                     String::new()
                 } else {
                     format!(" · {model}")
                 };
-                let text = if tp.tool.as_deref() == Some("start") {
-                    // the first frame: the child is about to run, no step yet
-                    tr!(
-                        "⚙ task {agent}{on} · 启动" | "⚙ task {agent}{on} · starting"
-                    )
-                } else {
-                    tr!(
-                        "⚙ task {agent}{on} · 第{}步 {} {}" | "⚙ task {agent}{on} · step {} {} {}",
-                        tp.step.unwrap_or(0),
-                        tp.tool.as_deref().unwrap_or("?"),
-                        detail
-                    )
+                let tool = tp.tool.clone().unwrap_or_else(|| "?".to_string());
+                // what this frame adds to the task's log; an older server sends only the line
+                // updates, whose `tool` ("start" / "model" / a tool name) says the same
+                let kind = match tp.kind.as_deref() {
+                    Some("start") => TaskLogKind::Start,
+                    Some("step") => TaskLogKind::Step,
+                    Some("output") => TaskLogKind::Output,
+                    Some("text") => TaskLogKind::Text,
+                    Some("model") => TaskLogKind::Model,
+                    _ => match tool.as_str() {
+                        "start" => TaskLogKind::Start,
+                        "model" => TaskLogKind::Model,
+                        "output" => TaskLogKind::Output,
+                        "text" => TaskLogKind::Text,
+                        _ => TaskLogKind::Step,
+                    },
                 };
-                let line = self.lines.iter_mut().rev().find(|l| {
+                // the task's log key: its host-assigned id (concurrent tasks of one agent stay
+                // apart), else the tool call id, else the agent name
+                let key = tp
+                    .task_id
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| (!id.is_empty()).then(|| id.clone()))
+                    .unwrap_or_else(|| format!("agent:{agent}"));
+                let step = tp.step.unwrap_or(0);
+                let text = match kind {
+                    TaskLogKind::Start => model.clone(),
+                    TaskLogKind::Model => {
+                        let d = tp.detail.clone().unwrap_or_default();
+                        if d.is_empty() { model.clone() } else { d }
+                    }
+                    TaskLogKind::Step => {
+                        tp.log.clone().unwrap_or_else(|| tp.detail.clone().unwrap_or_default())
+                    }
+                    TaskLogKind::Output | TaskLogKind::Text => tp.log.clone().unwrap_or_default(),
+                };
+                let text = clean_task_log_text(&text);
+                let meaningful = match kind {
+                    TaskLogKind::Start | TaskLogKind::Model => true,
+                    _ => !text.trim().is_empty(),
+                };
+                if meaningful {
+                    let entry = TaskLogEntry {
+                        kind,
+                        tool: if kind == TaskLogKind::Text { "text".to_string() } else { tool.clone() },
+                        step,
+                        text,
+                    };
+                    self.push_task_log(&key, agent.clone(), entry);
+                }
+                // the ⚙ line every task runs on: by tool call id when the host sends it,
+                // else an unclaimed ⚙ row for that agent (or the one already bound to this
+                // task), so two concurrent runs of one agent never share a row
+                let matches = |l: &ChatLine| {
                     if !id.is_empty() {
                         l.tool_id.as_deref() == Some(id.as_str())
                     } else {
-                        // serve's task frames carry no tool call id (the sub-agent runs inside the
-                        // executor, which never sees it), so the agent name on the line is the key
-                        l.text.starts_with(&format!("⚙ task {agent}"))
+                        let matches_agent = l.text == "⚙ task …"
+                            || l.text.starts_with(&format!("⚙ task {agent}"));
+                        matches_agent
+                            && (tp.task_id.is_none()
+                                || l.task_id.is_none()
+                                || l.task_id.as_deref() == Some(key.as_str()))
                     }
-                });
-                if let Some(line) = line {
-                    line.text = text.trim_end().to_string();
+                };
+                // Without callId, pending `⚙ task …` rows in this turn are claimed in call
+                // order (oldest first); an already-named agent row is claimed newest-first.
+                let turn_start = self.lines.iter().rposition(|l| l.prompt_state.is_some()).unwrap_or(0);
+                let at = if id.is_empty() && tp.task_id.is_some() {
+                    self.lines
+                        .iter()
+                        .enumerate()
+                        .skip(turn_start)
+                        .find(|(_, l)| l.text == "⚙ task …" && matches(l))
+                        .map(|(i, _)| i)
+                        .or_else(|| self.lines.iter().enumerate().rev().find(|(_, l)| matches(l)).map(|(i, _)| i))
+                } else {
+                    self.lines.iter().enumerate().rev().find(|(_, l)| matches(l)).map(|(i, _)| i)
+                };
+                if let Some(line) = at.and_then(|i| self.lines.get_mut(i)) {
+                    if line.task_id.is_none() {
+                        line.task_id = Some(key);
+                    }
+                    // output/text frames only grow the log: the live line keeps showing steps
+                    if kind != TaskLogKind::Output && kind != TaskLogKind::Text {
+                        let text = if kind == TaskLogKind::Start {
+                            // the first frame: the child is about to run, no step yet
+                            tr!("⚙ task {agent}{on} · 启动" | "⚙ task {agent}{on} · starting")
+                        } else {
+                            tr!(
+                                "⚙ task {agent}{on} · 第{}步 {} {}" | "⚙ task {agent}{on} · step {} {} {}",
+                                step,
+                                tool,
+                                detail
+                            )
+                        };
+                        line.text = text.trim_end().to_string();
+                    }
                 }
             }
             // chat-line notices from serve (warnings, goal/subtask status) — never part of a stream
@@ -15097,6 +15306,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             output: None,
             prompt_state: None,
             tool_id: None,
+            task_id: None,
             source_index: u,
             notice: false,
             expanded: false,
@@ -15117,6 +15327,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             output: None,
             prompt_state: None,
             tool_id: None,
+            task_id: None,
             source_index: usize::MAX,
             notice: false,
             expanded: false,
@@ -15202,6 +15413,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             output: None,
             prompt_state: None,
             tool_id: None,
+            task_id: None,
             source_index: first,
             notice: false,
             expanded: false,
@@ -15242,6 +15454,215 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let set = if watched { &mut self.closed_runs } else { &mut self.open_runs };
         if !set.insert(first) {
             set.remove(&first);
+        }
+    }
+
+    /// The width a task-log panel's content wraps to (the chat width less the frame).
+    fn task_log_content_width(&self) -> usize {
+        let chat_w = if self.chat_inner_w > 0 { self.chat_inner_w as usize } else { 80 };
+        chat_w.saturating_sub(4).max(8)
+    }
+
+    /// Append one entry to a task's inline log (created on first sight). Repeated identical
+    /// frames collapse; while the panel is scrolled up, `scroll_up` grows by the lines the
+    /// new entry adds so the paused view stays on the same content.
+    fn push_task_log(&mut self, key: &str, agent: String, entry: TaskLogEntry) {
+        let width = self.task_log_content_width();
+        if let Some(log) = self.task_logs.get_mut(key) {
+            if log.agent.is_empty() {
+                log.agent = agent;
+            }
+            if log.entries.iter().rev().take(4).any(|e| e.same(&entry)) {
+                return;
+            }
+            if log.scroll_up > 0 {
+                log.scroll_up += Self::task_log_entry_rows(&entry, width, self.ascii).len();
+            }
+            log.entries.push(entry);
+            let n = log.entries.len();
+            if n > TASK_LOG_MAX_ENTRIES {
+                log.entries.drain(..n - TASK_LOG_MAX_ENTRIES);
+            }
+        } else {
+            let mut log = TaskLog { agent, ..Default::default() };
+            log.entries.push(entry);
+            self.task_logs.insert(key.to_string(), log);
+        }
+    }
+
+    /// One log entry rendered to (text, tone) lines at `width`: the tool call keeps the
+    /// whole command, an output block caps at a few lines, public text reads on its own.
+    /// `text` has already been through [`clean_task_log_text`].
+    fn task_log_entry_rows(entry: &TaskLogEntry, width: usize, ascii: bool) -> Vec<(String, Tone)> {
+        let w = width.max(4);
+        let (glyph, tone, body, cap) = match entry.kind {
+            TaskLogKind::Start => {
+                let start = tr!("启动" | "starting");
+                let body = if entry.text.is_empty() { start } else { format!("{start} · {}", entry.text) };
+                ("▶ ", Tone::Muted, body, None)
+            }
+            TaskLogKind::Step => {
+                let sep = if entry.tool.is_empty() { "" } else { " " };
+                ("▸ ", Tone::Text, format!("{}{sep}{}", entry.tool, entry.text), None)
+            }
+            TaskLogKind::Output => ("  │ ", Tone::Muted, entry.text.clone(), Some(TASK_LOG_OUTPUT_LINES)),
+            TaskLogKind::Text => ("✎ ", Tone::Subagent, entry.text.clone(), None),
+            TaskLogKind::Model => ("↻ ", Tone::Muted, entry.text.clone(), None),
+        };
+        let prefix = if ascii {
+            match entry.kind {
+                TaskLogKind::Start | TaskLogKind::Step | TaskLogKind::Text => "> ",
+                TaskLogKind::Output => "  | ",
+                TaskLogKind::Model => "~ ",
+            }
+        } else {
+            glyph
+        };
+        let pw = display_width(prefix);
+        let body_w = w.saturating_sub(pw).max(4);
+        let cont = " ".repeat(pw);
+        let logical: Vec<&str> = body.split('\n').collect();
+        let total = logical.len();
+        let shown = cap.map_or(total, |c| total.min(c));
+        let mut out: Vec<(String, Tone)> = Vec::new();
+        for (i, line) in logical.iter().take(shown).enumerate() {
+            let wrapped: Vec<String> = wrap_chat_rows(&[(*line).to_string()], body_w)
+                .into_iter()
+                .map(|r| r.text)
+                .collect();
+            let wrapped = if wrapped.is_empty() { vec![String::new()] } else { wrapped };
+            for (j, piece) in wrapped.into_iter().enumerate() {
+                let lead = if i == 0 && j == 0 { prefix } else { cont.as_str() };
+                out.push((format!("{lead}{piece}"), tone));
+            }
+        }
+        if total > shown {
+            out.push((
+                format!("{cont}{}", tr!("… 还有 {} 行" | "… {} more lines", total - shown)),
+                Tone::Muted,
+            ));
+        }
+        out
+    }
+
+    /// The inline log window drawn under a task's ⚙ row: a framed slice of its log,
+    /// tail-following unless the wheel scrolled it up. Clamps the stored scroll to what
+    /// was drawn and returns the rows to splice into the chat.
+    fn task_log_panel_rows(&mut self, key: &str, li: usize, width: usize, window: usize) -> Vec<ChatRow> {
+        let w = width.max(1);
+        let cw = w.saturating_sub(4).max(4);
+        let ascii = self.ascii;
+        let (agent, mut lines, steps, outputs) = {
+            let Some(log) = self.task_logs.get(key) else { return Vec::new() };
+            let mut out: Vec<(String, Tone)> = Vec::new();
+            for e in &log.entries {
+                out.extend(Self::task_log_entry_rows(e, cw, ascii));
+            }
+            let steps = log.entries.iter().filter(|e| e.kind == TaskLogKind::Step).count();
+            let outputs = log.entries.iter().filter(|e| e.kind == TaskLogKind::Output).count();
+            (log.agent.clone(), out, steps, outputs)
+        };
+        if lines.is_empty() {
+            lines.push((
+                t("（还没有子任务活动）", "(no sub-agent activity yet)").to_string(),
+                Tone::Muted,
+            ));
+        }
+        let window = window.max(1);
+        let max_scroll = lines.len().saturating_sub(window);
+        let sc = if let Some(log) = self.task_logs.get_mut(key) {
+            log.max_scroll = max_scroll;
+            log.scroll_up = log.scroll_up.min(max_scroll);
+            log.scroll_up
+        } else {
+            0
+        };
+        let end = lines.len() - sc;
+        let start = end.saturating_sub(window);
+        let body: Vec<(String, Tone)> = lines[start..end].to_vec();
+        let follow = if sc == 0 {
+            t("跟随末尾", "following").to_string()
+        } else {
+            tr!("上滚 {sc} 行 · 已暂停" | "{sc} lines up · paused")
+        };
+        let title = tr!(
+            " ⚙ {agent} · {steps} 步 · {outputs} 输出 · {follow} "
+            | " ⚙ {agent} · {steps} steps · {outputs} outputs · {follow} "
+        );
+        let mut rows: Vec<ChatRow> = Vec::new();
+        let row = |text: String, tone: Tone| ChatRow {
+            line: li,
+            cs: 0,
+            ce: 0,
+            text,
+            x: 0,
+            user: false,
+            think: false,
+            border: false,
+            wordmark: false,
+            panel: Some(tone),
+        };
+        if w < 8 {
+            for (text, tone) in body {
+                rows.push(row(clip_to_width(text.trim_end(), w), tone));
+            }
+            return rows;
+        }
+        let (tl, bl, tr_, br, hz, vl) = if ascii {
+            ("+", "+", "+", "+", "-", "|")
+        } else {
+            ("╭", "╰", "╮", "╯", "─", "│")
+        };
+        let fill = w.saturating_sub(2);
+        let head = clip_to_width(&format!("{hz}{title}"), fill);
+        let rest = fill.saturating_sub(display_width(&head));
+        rows.push(row(format!("{tl}{head}{}{tr_}", hz.repeat(rest)), Tone::Muted));
+        for (text, tone) in body {
+            let inner = clip_to_width(text.trim_end(), cw);
+            rows.push(row(format!("{vl} {inner} {vl}"), tone));
+        }
+        rows.push(row(format!("{bl}{}{br}", hz.repeat(fill)), Tone::Muted));
+        rows
+    }
+
+    /// The task key of the ⚙ row under a terminal position (if it is a sub-agent task row).
+    fn task_row_key_at(&self, row: u16, chat_y: u16) -> Option<String> {
+        let g = self.global_row(row, chat_y)?;
+        let r = self.chat_rows.get(g)?;
+        if r.panel.is_some() || r.wordmark || r.border || r.user {
+            return None;
+        }
+        self.chat_lines().get(r.line).and_then(|l| l.task_id.clone())
+    }
+
+    /// Open or fold one task's inline log window; opening starts at the tail.
+    fn toggle_task_log(&mut self, key: &str) {
+        if let Some(pos) = self.task_log_open.iter().position(|k| k == key) {
+            self.task_log_open.remove(pos);
+            return;
+        }
+        self.task_log_open.push(key.to_string());
+        if let Some(log) = self.task_logs.get_mut(key) {
+            log.scroll_up = 0;
+        }
+    }
+
+    /// The open log panel under a terminal position, if the pointer is over one.
+    fn task_log_area_at(&self, pos: Position) -> Option<String> {
+        self.task_log_areas
+            .iter()
+            .find(|(_, r)| r.contains(pos))
+            .map(|(k, _)| k.clone())
+    }
+
+    /// Wheel over a log panel: up pauses tail-following, down back to the bottom resumes it.
+    fn scroll_task_log(&mut self, key: &str, up: bool) {
+        if let Some(log) = self.task_logs.get_mut(key) {
+            if up {
+                log.scroll_up = (log.scroll_up + 3).min(log.max_scroll);
+            } else {
+                log.scroll_up = log.scroll_up.saturating_sub(3);
+            }
         }
     }
 
@@ -15344,6 +15765,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     output: line.output.clone(),
                     prompt_state: line.prompt_state,
                     tool_id: line.tool_id.clone(),
+                    task_id: line.task_id.clone(),
                     source_index,
                     notice: line.notice,
                     expanded: line.expanded,
@@ -15372,6 +15794,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     output: None,
                     prompt_state: None,
                     tool_id: None,
+                    task_id: None,
                     source_index: usize::MAX,
                     notice: false,
                     expanded: false,
@@ -15723,6 +16146,27 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.user_bubble,
         );
         layout_user_bubbles(&mut all_rows, &user_flags, inner_w, self.user_bubble);
+        // inline sub-agent logs: each open task's window sits right under its ⚙ row,
+        // inside the chat flow, so it scrolls with the conversation and makes room for itself
+        self.task_log_areas.clear();
+        let mut panel_ranges: Vec<(String, usize, usize)> = Vec::new();
+        let panel_window = TASK_LOG_LINES.min(chat_h.saturating_sub(2).max(3));
+        for key in self.task_log_open.clone() {
+            let Some(li) = chat_lines.iter().position(|l| l.task_id.as_deref() == Some(key.as_str())) else {
+                continue;
+            };
+            let Some(at) = all_rows.iter().rposition(|r| r.line == li && r.panel.is_none()) else {
+                continue;
+            };
+            let rows = self.task_log_panel_rows(&key, li, inner_w, panel_window);
+            if rows.is_empty() {
+                continue;
+            }
+            let start = at + 1;
+            let len = rows.len();
+            all_rows.splice(start..start, rows);
+            panel_ranges.push((key, start, len));
+        }
         // The chat is bottom-anchored: a short conversation sits at the bottom of the
         // area. Pad under the wordmark instead, so it stays at the top with the first
         // message right under it; the pad shrinks as the conversation grows and is gone
@@ -15752,6 +16196,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let offset = total.saturating_sub(chat_h + self.scroll_back);
         self.chat_rows = all_rows;
         self.chat_scroll_offset = offset;
+        // the visible part of each open panel: the wheel over it scrolls that task's log
+        for (key, start, len) in panel_ranges {
+            let vis_start = start.max(offset);
+            let vis_end = (start + len).min(offset + chat_h as usize);
+            if vis_start < vis_end {
+                self.task_log_areas.push((
+                    key,
+                    Rect {
+                        x: chat_a.x,
+                        y: chat_a.y + (vis_start - offset) as u16,
+                        width: chat_a.width,
+                        height: (vis_end - vis_start) as u16,
+                    },
+                ));
+            }
+        }
 
         // the LAST thinking block, but only if it belongs to the running turn
         // (its rows sit after the newest user prompt): older blocks stay dim.
@@ -15792,6 +16252,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let Some(row) = self.chat_rows.get(g) else {
                 continue;
             };
+            // an inline sub-agent log row draws in its own tone; decoration of its task line
+            if let Some(tone) = row.panel {
+                shown.push(Line::from(Span::styled(row.text.clone(), self.theme.style(tone))));
+                continue;
+            }
             // the ?todos fold line is a button: clicking it opens /todo, hover lights it
             let is_fold = row.text.contains("项已入待办") || row.text.contains("more in /todo");
             if is_fold {
@@ -18636,6 +19101,307 @@ mod tests {
         );
         // other tools keep their usual summary
         assert_eq!(s(serde_json::json!({"path": "a.ts"})), "a.ts");
+    }
+
+    /// Click the ⚙ task row showing `needle` (screen row), press + release on one cell.
+    fn click_task_row(app: &mut App, serve: &mut Serve, screen: &[String], needle: &str) {
+        let y = screen
+            .iter()
+            .position(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("row {needle} not on screen: {screen:#?}")) as u16;
+        mouse(app, serve, MouseEventKind::Down(MouseButton::Left), 4, y);
+        mouse(app, serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+    }
+
+    #[test]
+    fn clicking_a_task_row_toggles_its_inline_log() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c9","name":"task"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","taskId":"t1","agent":"explore","step":0,"tool":"start","kind":"start","detail":"","model":"m1"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"step","detail":"ls","model":"m1","log":"ls -la /tmp/sub-dir"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"output","detail":"","model":"m1","log":"total 0\ndrwxr-xr-x 2"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c9","taskId":"t1","agent":"explore","step":1,"tool":"text","kind":"text","detail":"","model":"m1","log":"public summary text"}),
+            &mut serve,
+        );
+        // the log is kept from the first frame on, whether or not the panel is open
+        assert_eq!(app.task_logs.get("t1").map(|l| l.entries.len()), Some(4));
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("task explore")), "live line: {screen:#?}");
+        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "hidden while closed");
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("ls -la /tmp/sub-dir")), "step: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains("total 0")), "output: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains("public summary text")), "text: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains('╭')), "framed panel: {screen:#?}");
+        // clicking the row again folds the window away; the log stays for the next open
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "closed: {screen:#?}");
+        assert!(app.task_logs.get("t1").is_some_and(|l| l.entries.len() == 4));
+    }
+
+    #[test]
+    fn task_log_scroll_pauses_on_scroll_up_and_resumes_at_the_tail() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"step","detail":"x","model":"m","log":"step-01"}),
+            &mut serve,
+        );
+        for i in 2..=25 {
+            app.frame(
+                json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":i,"tool":"bash","kind":"step","detail":"x","model":"m","log":format!("step-{i:02}")}),
+                &mut serve,
+            );
+        }
+        let screen = input_screen(&mut app, 100, 30);
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("step-25")), "follows the newest: {screen:#?}");
+        assert!(screen.iter().all(|l| !l.contains("step-01")), "10-line window hides the oldest");
+        assert_eq!(app.task_logs["t1"].scroll_up, 0);
+        // the wheel over the panel scrolls its own lines, not the chat
+        let (_, rect) = app.task_log_areas.first().cloned().expect("panel drawn");
+        let (px, py) = (rect.x + 6, rect.y + 2);
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, px, py);
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().all(|l| !l.contains("step-25")), "tail left: {screen:#?}");
+        assert!(app.task_logs["t1"].scroll_up > 0, "following paused");
+        // new activity while paused leaves the view where it is
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":26,"tool":"bash","kind":"step","detail":"x","model":"m","log":"step-26"}),
+            &mut serve,
+        );
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().all(|l| !l.contains("step-26")), "paused view holds: {screen:#?}");
+        // scrolling back down to the bottom resumes following the tail
+        let (_, rect) = app.task_log_areas.first().cloned().expect("panel drawn");
+        for _ in 0..12 {
+            mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, rect.x + 6, rect.y + 2);
+        }
+        let screen = input_screen(&mut app, 100, 30);
+        assert_eq!(app.task_logs["t1"].scroll_up, 0, "back at the tail");
+        assert!(screen.iter().any(|l| l.contains("step-26")), "tail resumed: {screen:#?}");
+    }
+
+    #[test]
+    fn concurrent_task_logs_open_under_their_own_rows() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for id in ["c1", "c2"] {
+            app.frame(
+                json!({"type":"stream","event":{"type":"tool_call_start","id":id,"name":"task"}}),
+                &mut serve,
+            );
+        }
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"step","detail":"a","model":"m","log":"explore-only-line"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c2","taskId":"t2","agent":"general","step":1,"tool":"read","kind":"step","detail":"b","model":"m","log":"general-only-line"}),
+            &mut serve,
+        );
+        let screen = input_screen(&mut app, 100, 30);
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("explore-only-line")), "first open: {screen:#?}");
+        assert!(screen.iter().all(|l| !l.contains("general-only-line")), "second stays closed");
+        click_task_row(&mut app, &mut serve, &screen, "task general");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("explore-only-line")), "first stays open");
+        assert!(screen.iter().any(|l| l.contains("general-only-line")), "second open too: {screen:#?}");
+        // closing one leaves the other open
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().all(|l| !l.contains("explore-only-line")), "first closed");
+        assert!(screen.iter().any(|l| l.contains("general-only-line")), "second untouched");
+    }
+
+    #[test]
+    fn task_log_panel_fits_multiline_output_on_a_short_terminal() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        let output: String = (1..=30).map(|i| format!("out-line-{i:02}")).collect::<Vec<_>>().join("\n");
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"step","detail":"x","model":"m","log":"a very long command line that wraps across the narrow chat window when drawn"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"output","detail":"","model":"m","log":output}),
+            &mut serve,
+        );
+        // a short terminal must still draw without panicking
+        let screen = input_screen(&mut app, 40, 12);
+        let y = screen
+            .iter()
+            .position(|l| l.contains("explore"))
+            .or_else(|| screen.iter().position(|l| l.contains("task")))
+            .unwrap_or(0) as u16;
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
+        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+        let screen = input_screen(&mut app, 40, 12);
+        assert!(screen.iter().any(|l| l.contains("out-line-")), "output visible: {screen:#?}");
+        // the raw log never spills a 30-line output into the chat: at most 8 lines + a count
+        let shown_out = screen.iter().filter(|l| l.contains("out-line-")).count();
+        assert!(shown_out <= 8, "output capped, got {shown_out}: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains("more lines") || l.contains("还剩") || l.contains("行")), "overflow hint: {screen:#?}");
+    }
+
+    #[test]
+    fn concurrent_runs_of_the_same_agent_bind_to_their_own_task_rows() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for id in ["c1", "c2"] {
+            app.frame(
+                json!({"type":"stream","event":{"type":"tool_call_start","id":id,"name":"task"}}),
+                &mut serve,
+            );
+        }
+        // two concurrent `explore` runs: the second starts before the first finishes
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":0,"tool":"start","kind":"start","detail":"","model":"m1"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c2","taskId":"t2","agent":"explore","step":0,"tool":"start","kind":"start","detail":"","model":"m2"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"grep","kind":"step","detail":"alpha","model":"m1","log":"first-run-command"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c2","taskId":"t2","agent":"explore","step":1,"tool":"read","kind":"step","detail":"beta","model":"m2","log":"second-run-command"}),
+            &mut serve,
+        );
+        // both live rows exist, each bound to its own task id
+        let bound: Vec<Option<&str>> = app.lines.iter().filter(|l| l.text.starts_with("⚙ task explore")).map(|l| l.task_id.as_deref()).collect();
+        assert_eq!(bound, vec![Some("t1"), Some("t2")]);
+        let screen = input_screen(&mut app, 100, 30);
+        assert_eq!(screen.iter().filter(|l| l.contains("⚙ task explore")).count(), 2, "two live rows: {screen:#?}");
+        for (model, needle, other) in [("m1", "first-run-command", "second-run-command"), ("m2", "second-run-command", "first-run-command")] {
+            // re-locate the row each time: opening or folding a panel shifts the rows below it
+            let screen = input_screen(&mut app, 100, 30);
+            let y = screen.iter().position(|l| l.contains(&format!("⚙ task explore · {model} "))).expect("live row") as u16;
+            mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
+            mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+            let screen = input_screen(&mut app, 100, 30);
+            assert!(screen.iter().any(|l| l.contains(needle)), "own log opens: {screen:#?}");
+            assert!(screen.iter().all(|l| !l.contains(other)), "sibling log stays out: {screen:#?}");
+            // bottom-anchoring moves the row up when its panel opens: re-locate before closing
+            let y = screen.iter().position(|l| l.contains(&format!("⚙ task explore · {model} "))).expect("live row still visible") as u16;
+            mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
+            mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+            let screen = input_screen(&mut app, 100, 30);
+            assert!(screen.iter().all(|l| !l.contains(needle)), "closed again: {screen:#?}");
+        }
+    }
+
+    #[test]
+    fn legacy_task_frames_without_call_id_do_not_share_one_row() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for _ in 0..2 {
+            app.frame(
+                json!({"type":"stream","event":{"type":"tool_call_start","name":"task"}}),
+                &mut serve,
+            );
+        }
+        for (task, log) in [("t1", "legacy-first"), ("t2", "legacy-second")] {
+            app.frame(
+                json!({"type":"task_progress","taskId":task,"agent":"explore","step":1,"tool":"bash","kind":"step","detail":"x","model":"m","log":log}),
+                &mut serve,
+            );
+        }
+        let bound: Vec<Option<&str>> = app.lines.iter().filter(|l| l.text.starts_with("⚙ task explore")).map(|l| l.task_id.as_deref()).collect();
+        assert_eq!(bound, vec![Some("t1"), Some("t2")]);
+    }
+
+    #[test]
+    fn wrapped_task_row_toggles_from_its_second_row_and_scrubs_ansi() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"general","step":3,"tool":"bash","kind":"step","detail":"cargo test --workspace --all-targets -- --nocapture wrapped row click target","model":"deepseek-flash","log":"\u{1b}[32mok\u{1b}[0m\r\n\tcol\u{7}umn"}),
+            &mut serve,
+        );
+        let screen = input_screen(&mut app, 48, 24);
+        let first = screen.iter().position(|l| l.contains("⚙ task general")).expect("first wrapped row") as u16;
+        assert!(screen[first as usize + 1].contains("wrapped") || screen[first as usize + 1].contains("row") || !screen[first as usize + 1].contains("⚙"),
+            "the long task line wraps onto a second row: {screen:#?}");
+        assert!(app.task_logs["t1"].entries.iter().all(|e| !e.text.contains('\x1b') && !e.text.contains('\r') && !e.text.contains('\x07')));
+        assert_eq!(app.task_logs["t1"].entries[0].text, "ok\n    column");
+        // click the SECOND row of the wrapped ⚙ task line, not its first row
+        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 6, first + 1);
+        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 6, first + 1);
+        let screen = input_screen(&mut app, 48, 24);
+        assert!(app.task_log_open.iter().any(|k| k == "t1"), "clicking a wrapped row opens the panel: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains("ok")), "clean log drawn: {screen:#?}");
+        assert!(screen.iter().all(|l| !l.contains('\x1b')), "no raw escape reaches the screen");
+    }
+
+    #[test]
+    fn wheels_scroll_only_the_panel_under_the_pointer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        for (id, task, agent) in [("c1", "t1", "explore"), ("c2", "t2", "general")] {
+            app.frame(
+                json!({"type":"stream","event":{"type":"tool_call_start","id":id,"name":"task"}}),
+                &mut serve,
+            );
+            for i in 1..=20 {
+                app.frame(
+                    json!({"type":"task_progress","callId":id,"taskId":task,"agent":agent,"step":i,"tool":"bash","kind":"step","detail":"x","model":"m","log":format!("{task}-step-{i:02}")}),
+                    &mut serve,
+                );
+            }
+        }
+        let screen = input_screen(&mut app, 100, 40);
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 40);
+        click_task_row(&mut app, &mut serve, &screen, "task general");
+        let screen = input_screen(&mut app, 100, 40);
+        assert_eq!(app.task_log_areas.len(), 2, "both panels visible: {screen:#?}");
+        let (first_key, r1) = app.task_log_areas[0].clone();
+        let (second_key, _) = app.task_log_areas[1].clone();
+        assert_ne!(first_key, second_key);
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, r1.x + 5, r1.y + 2);
+        let screen = input_screen(&mut app, 100, 40);
+        assert!(app.task_logs[&first_key].scroll_up > 0, "hovered panel scrolled");
+        assert_eq!(app.task_logs[&second_key].scroll_up, 0, "other panel still follows its tail");
+        assert!(screen.iter().any(|l| l.contains("t2-step-20")), "second tail still visible: {screen:#?}");
+        // wheel outside any panel scrolls the chat, not either log
+        let before = app.task_logs[&first_key].scroll_up;
+        mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, 2, 0);
+        assert_eq!(app.task_logs[&first_key].scroll_up, before, "chat wheel leaves logs alone");
     }
 
     #[test]
@@ -21497,6 +22263,7 @@ mod tests {
             think: true,
             border: false,
             wordmark: false,
+            panel: None,
         }];
         assert_eq!(app.chat_line_hit(0, 1, 0).map(|(_, _, i)| i), Some(0), "gutter clamps to 0");
         assert_eq!(app.chat_line_hit(0, 2, 0).map(|(_, _, i)| i), Some(0), "text starts at col 2");
@@ -29634,6 +30401,7 @@ mod tests {
             user: true,
             border: false,
             wordmark: false,
+            panel: None,
         }];
         // bubble interior starts at x+2 (│ + pad); column 34 → char 2 ('c')
         assert_eq!(app.chat_line_hit(0, 34, 0).map(|(_, _, i)| i), Some(2));
@@ -29654,6 +30422,7 @@ mod tests {
             user: true,
             border: false,
             wordmark: false,
+            panel: None,
         }];
         // interior starts at col 32 (x=30 + │ + pad); 汉 spans 32-33, 字 spans 34-35
         app.sel_anchor_pos = Some((0, 32));
@@ -29670,6 +30439,7 @@ mod tests {
             border: false,
                 think: false,
                 wordmark: false,
+                panel: None,
         };
         app.sel_anchor_pos = Some((0, 1));
         app.sel_end_pos = Some((0, 3));

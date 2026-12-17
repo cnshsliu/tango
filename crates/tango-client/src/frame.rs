@@ -256,23 +256,35 @@ impl Stream {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskProgress {
     pub call_id: Option<String>,
+    /// the host's id for this sub-agent run (`t1`, `t2`, …): a client files the task's
+    /// inline log under it, so two concurrent tasks of one agent never share a log
+    pub task_id: Option<String>,
     pub agent: Option<String>,
     pub step: Option<u64>,
     pub tool: Option<String>,
     pub detail: Option<String>,
     /// the resolved model id the sub-agent runs on — at start, after a failover, and on every step
     pub model: Option<String>,
+    /// what this frame adds to the task's inline log: `start`, `step` (a tool call),
+    /// `output` (its result), `text` (the child's public words) or `model` (a failover)
+    pub kind: Option<String>,
+    /// the full, already-redacted log text for this event — the whole command, the tool
+    /// output, or the child's public text; `detail` stays the short one-line gist
+    pub log: Option<String>,
 }
 
 impl TaskProgress {
     fn read(v: &Value) -> TaskProgress {
         TaskProgress {
             call_id: text(v, "callId"),
+            task_id: text(v, "taskId"),
             agent: text(v, "agent"),
             step: num(v, "step"),
             tool: text(v, "tool"),
             detail: text(v, "detail"),
             model: text(v, "model"),
+            kind: text(v, "kind"),
+            log: text(v, "log"),
         }
     }
 }
@@ -637,6 +649,11 @@ mod tests {
 
         let Frame::TaskProgress(tp) = Frame::from_json(json!({"type":"task_progress","callId":"c","agent":"explore","step":3,"tool":"grep","detail":"find it"})) else { panic!() };
         assert_eq!((tp.step, tp.agent.as_deref(), tp.tool.as_deref()), (Some(3), Some("explore"), Some("grep")));
+        assert_eq!((tp.task_id.as_deref(), tp.kind.as_deref(), tp.log.as_deref()), (None, None, None));
+        let Frame::TaskProgress(tp) = Frame::from_json(json!({"type":"task_progress","callId":"c","taskId":"t2","agent":"explore","step":4,"tool":"bash","detail":"ls","kind":"output","log":"a\nb"})) else { panic!() };
+        assert_eq!(tp.task_id.as_deref(), Some("t2"));
+        assert_eq!(tp.kind.as_deref(), Some("output"));
+        assert_eq!(tp.log.as_deref(), Some("a\nb"));
 
         let Frame::TrustRequest(tr) = Frame::from_json(json!({"type":"trust_request","root":"/p","keys":["a","b"],"files":["x"]})) else { panic!() };
         assert_eq!(tr.root.as_deref(), Some("/p"));

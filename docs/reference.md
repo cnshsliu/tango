@@ -549,7 +549,15 @@ without a level restore from the old boolean. Automatic effort changes use a `no
 Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flow`, `discuss`, `modelBefore`, `lastOneShotModel`, `staleSnapshots`, …) →
 `stream` (token deltas) → `tool_result` / `permission_request` (a running `task` call also sends
 `task_progress`, whose `model` is the resolved model id the child runs on — sent once at start with
-`tool: "start"`, again on every step, and with the new id after a `model_switch` failover) →
+`tool: "start"`, again on every step, and with the new id after a `model_switch` failover.
+Every `task_progress` carries `taskId` (the host's per-run id, `t1`, `t2`, …) and `callId` (the
+parent's `task` tool-call id), plus `kind`: `start`, `step` (a tool call, `tool` = tool name),
+`output` (that call's text result), `text` (the child's public assistant text) or `model` (a
+failover, `detail` = `from → to`). `log` holds the full redacted text of a `step`, `output` or
+`text` event, capped at 4000 chars per event; `detail` stays the short one-line gist (also
+redacted). `output` and `text` events only append to the TUI's inline log — they never replace
+the live `⚙ task` step line. Private reasoning (`thinking` / `reasoning_content`), `tool_use`
+blocks and non-text tool payloads (images, structured data) are never emitted in `task_progress`) →
 `message` → `turn_end` (usage, context window/tokens, running cost, plus `main` — false for a quiet
 harness call on a borrowed lane — `seconds`, that model request's own wall time, and `modelId`) →
 `result`
@@ -772,6 +780,15 @@ afterwards and not just inferable from the definition. The built-in
 (`driver`, `subagent`, `longContext`, `plan`) and `/flow`'s plan call on models of their own, and
 `/agents` shows or switches them. A model group name works there too: the sub-agent fails over down
 the group like any other call.
+
+In the TUI, clicking a `⚙ task …` row (any wrapped row of it) toggles a framed 10-line inline log
+window directly beneath that row, keyed by `taskId` so concurrent runs of one agent stay separate.
+History accumulates from the first `task_progress` frame whether the window is open or closed, and
+folding keeps it. The wheel over an open window scrolls only that task's log: scrolling up pauses
+tail-following (new lines adjust the offset so the paused view holds still) and scrolling back to
+the bottom resumes it; re-opening a window resets it to the tail. Tool outputs show at most 8 lines
+per result (`… N more lines` beyond that), ANSI/control sequences are stripped, and every `log` and
+`detail` string is scrubbed of known secrets (`[REDACTED <name>]`) on the host before emission.
 
 A configured read-only `reasoner` always runs in the foreground, even with `background:true`.
 The next parent model request receives the report as the `task` result, not a launch receipt.

@@ -446,6 +446,21 @@ pub trait ToolExec: Send {
         abort: &Arc<AtomicBool>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Value, String>;
+    /// [`ToolExec::execute`] with the model's tool-call id, for tools (`task`) whose progress
+    /// frames bind back to the parent's call row. Implementors that don't need it keep `execute`.
+    fn execute_call(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+        cwd: &str,
+        session_id: &str,
+        abort: &Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Value, String> {
+        let _ = call_id;
+        self.execute(name, input, cwd, session_id, abort, deadline)
+    }
 }
 /// The event bus: returns a veto ({block, reason}) when a listener blocks the event. Listeners
 /// may rewrite `payload` in place (after_tool: hooks append to the result).
@@ -1677,7 +1692,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         let deadline = self.wait_guard.as_ref().and_then(|g| g.deadline());
         let mut result = match self
             .tools
-            .execute(&name, &call["input"], &self.cwd(), &sid, &abort, deadline)
+            .execute_call(call["id"].as_str().unwrap_or(""), &name, &call["input"], &self.cwd(), &sid, &abort, deadline)
         {
             Ok(r) => r,
             Err(e) => {

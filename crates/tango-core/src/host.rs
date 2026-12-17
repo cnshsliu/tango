@@ -274,9 +274,21 @@ impl ToolExec for Toolset {
         abort: &Arc<AtomicBool>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Value, String> {
+        self.execute_call("", name, input, cwd, session_id, abort, deadline)
+    }
+    fn execute_call(
+        &mut self,
+        call_id: &str,
+        name: &str,
+        input: &Value,
+        cwd: &str,
+        session_id: &str,
+        abort: &Arc<AtomicBool>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Value, String> {
         if name == "task" {
             if let Some(run) = &self.task {
-                return Ok(run_task(run, &self.sub_agents, input, abort));
+                return Ok(run_task(run, &self.sub_agents, input, call_id, abort));
             }
         }
         if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort), deadline) {
@@ -309,6 +321,7 @@ impl ToolExec for Toolset {
 struct RunnerDeps<'a> {
     run: &'a TaskRunner,
     subs: &'a [Value],
+    call_id: &'a str,
     abort: &'a Arc<AtomicBool>,
 }
 impl crate::task::TaskDeps for RunnerDeps<'_> {
@@ -319,7 +332,7 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
         // Only start() can set the internal thread flag. Tool input is not trusted.
         let mut foreground = input.clone();
         foreground["__background"] = json!(false);
-        let r = (self.run)(def, &foreground, "", self.abort);
+        let r = (self.run)(def, &foreground, self.call_id, self.abort);
         crate::task::TaskRunResult {
             text: r["text"].as_str().unwrap_or("").to_string(),
             session_id: r["sessionId"].as_str().unwrap_or("").to_string(),
@@ -330,7 +343,7 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
     fn start(&self, def: &crate::task::SubAgentDef, input: &Value) -> Result<String, String> {
         let mut i = input.clone();
         i["__background"] = json!(true);
-        let r = (self.run)(def, &i, "", self.abort);
+        let r = (self.run)(def, &i, self.call_id, self.abort);
         match r["error"].as_str() {
             Some(e) => Err(e.to_string()),
             None => Ok(r["id"].as_str().unwrap_or("").to_string()),
@@ -338,8 +351,8 @@ impl crate::task::TaskDeps for RunnerDeps<'_> {
     }
 }
 
-fn run_task(run: &TaskRunner, subs: &[Value], input: &Value, abort: &Arc<AtomicBool>) -> Value {
-    crate::task::execute(&RunnerDeps { run, subs, abort }, input)
+fn run_task(run: &TaskRunner, subs: &[Value], input: &Value, call_id: &str, abort: &Arc<AtomicBool>) -> Value {
+    crate::task::execute(&RunnerDeps { run, subs, call_id, abort }, input)
 }
 
 // ---------- permission state ----------
@@ -428,6 +441,66 @@ fn result_text(result: &Value) -> String {
 }
 fn take_chars(s: &str, n: usize) -> String {
     crate::jsstr::take16(s, n)
+}
+
+/// Longest log text one `task_progress` frame carries: the whole command, one tool
+/// result, or the child's public text.
+pub const TASK_LOG_CHARS: usize = 4000;
+
+/// A sub-agent log step: the tool name and the whole call description (never the
+/// 120-char gist the live line shows).
+fn task_log_step(p: &Value) -> (String, String) {
+    let call = &p["call"];
+    let tool = call["name"].as_str().unwrap_or("?").to_string();
+    let text = crate::tool_brief::call_summary(&call["input"]).text;
+    (tool, take_chars(&text, TASK_LOG_CHARS))
+}
+
+/// A tool result's public text: text blocks joined per line (images and structured
+/// payloads are left out).
+fn task_log_result(result: &Value) -> Option<String> {
+    let blocks = result["content"].as_array()?;
+    let text = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(take_chars(&text, TASK_LOG_CHARS))
+    }
+}
+
+/// A child message's public text: `type: "text"` blocks only — private reasoning
+/// (`thinking`/`reasoning`), tool_use and tool results are never logged.
+fn task_log_message(msg: &Value) -> Option<String> {
+    if msg["role"] != "assistant" {
+        return None;
+    }
+    let blocks = msg["content"].as_array()?;
+    let text = blocks
+        .iter()
+        .filter(|b| b["type"] == "text")
+        .filter_map(|b| b["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(take_chars(&text, TASK_LOG_CHARS))
+    }
+}
+
+/// A log string with the known secrets replaced and the frame cap applied.
+fn redact_log(text: &str, secrets: &[crate::redact::Secret]) -> String {
+    let redacted = if secrets.is_empty() {
+        text.to_string()
+    } else {
+        crate::redact::redact_text(text, secrets)
+    };
+    take_chars(&redacted, TASK_LOG_CHARS)
 }
 
 impl HostBus {
@@ -1201,6 +1274,7 @@ fn run_sub(
     ctx: &Arc<SubCtx>,
     def: &crate::task::SubAgentDef,
     input: &Value,
+    call_id: &str,
     abort: Arc<AtomicBool>,
     id: &str,
     background: bool,
@@ -1282,7 +1356,7 @@ fn run_sub(
     if !model_id.is_empty() {
         (ctx.emit)(
             "task_progress",
-            json!({"agent": def.name, "id": id, "step": 0, "tool": "start", "detail": "", "model": model_id.clone()}),
+            json!({"agent": def.name, "id": id, "taskId": id, "callId": call_id, "step": 0, "tool": "start", "kind": "start", "detail": "", "model": model_id.clone()}),
         );
     }
     let tools = Toolset {
@@ -1351,17 +1425,57 @@ fn run_sub(
     if !background {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
         let mut step = 0u64;
-        let started_on = model_id.clone();
-        bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| {
-            if ev == "before_tool" {
+        let current_model = Arc::new(Mutex::new(model_id.clone()));
+        // the run's stable ids: clients file the inline log under `taskId` and bind it to the
+        // parent's ⚙ row by `callId`, so concurrent tasks of one agent keep separate logs
+        let task_key = id.to_string();
+        let call_key = call_id.to_string();
+        // known secrets are fixed for the run; every log string goes through them before it
+        // leaves the host (the tool result was already redacted by the agent)
+        let secrets = crate::redact::known_secrets();
+        bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| match ev {
+            "before_tool" => {
                 step += 1;
-                emit("task_progress", json!({"agent": name, "step": step, "tool": p["call"]["name"], "detail": call_gist(&p["call"]["input"]), "model": started_on}));
-            } else if ev == "model_switch" {
+                let (tool, full) = task_log_step(p);
+                let model = current_model.lock().unwrap().clone();
+                emit("task_progress", json!({
+                    "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "step",
+                    "tool": tool, "detail": redact_log(&call_gist(&p["call"]["input"]), &secrets),
+                    "model": model, "log": redact_log(&full, &secrets)
+                }));
+            }
+            "after_tool" => {
+                if let Some(text) = task_log_result(&p["result"]) {
+                    let model = current_model.lock().unwrap().clone();
+                    emit("task_progress", json!({
+                        "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "output",
+                        "tool": p["call"]["name"], "detail": "", "model": model,
+                        "log": redact_log(&text, &secrets)
+                    }));
+                }
+            }
+            // the child's public words: text blocks only, never its private reasoning
+            "message" => {
+                if let Some(text) = task_log_message(&p["message"]) {
+                    let model = current_model.lock().unwrap().clone();
+                    emit("task_progress", json!({
+                        "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "text",
+                        "tool": "text", "detail": "", "model": model,
+                        "log": redact_log(&text, &secrets)
+                    }));
+                }
+            }
+            "model_switch" => {
                 let from = p["from"].as_str().unwrap_or("");
                 let to = p["to"].as_str().unwrap_or("");
                 // the failover's new model is the one to show from now on, not the one we started on
-                emit("task_progress", json!({"agent": name, "step": step, "tool": "model", "detail": format!("{from} → {to}"), "model": to}));
+                *current_model.lock().unwrap() = to.to_string();
+                emit("task_progress", json!({
+                    "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "model",
+                    "tool": "model", "detail": format!("{from} → {to}"), "model": to
+                }));
             }
+            _ => {}
         }));
     }
     let mut agent = Agent::new(
@@ -1457,7 +1571,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
     Arc::new(
         move |def: &crate::task::SubAgentDef,
               input: &Value,
-              _call: &str,
+              call_id: &str,
               abort: &Arc<AtomicBool>| {
             use std::sync::atomic::Ordering::SeqCst;
             if input["__background"] == json!(true) {
@@ -1467,10 +1581,11 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                 let id = format!("t{}", ctx.seq.fetch_add(1, SeqCst) + 1);
                 ctx.running.fetch_add(1, SeqCst);
                 let (c, d, i, tid) = (ctx.clone(), def.clone(), input.clone(), id.clone());
+                let cid = call_id.to_string();
                 let cu: Shared<Value> = Default::default();
                 std::thread::spawn(move || {
                     let (text, ok, sid, done) =
-                        run_sub(&c, &d, &i, Arc::new(AtomicBool::new(false)), &tid, true, &cu);
+                        run_sub(&c, &d, &i, &cid, Arc::new(AtomicBool::new(false)), &tid, true, &cu);
                     // Background tasks have no waiter: this thread is the single accounting
                     // owner and charges its own child once, through the shared finish lane.
                     finish_child(&c, &done);
@@ -1524,10 +1639,11 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                 let child_usage: Shared<Value> = Arc::new(Mutex::new(json!({"usage": {"input":0,"output":0,"cacheRead":0,"cacheWrite":0}, "costUsd": 0.0})));
                 std::thread::spawn({
                     let (c, d, i, ca, tid, cu) = (ctx.clone(), def.clone(), input.clone(), child_abort.clone(), id.clone(), child_usage.clone());
+                    let cid = call_id.to_string();
                     move || {
                         // Best-effort: if the parent already left (timeout/abort) this send
                         // fails and the thread simply drops its result; it never charges.
-                        let r = run_sub(&c, &d, &i, ca, &tid, false, &cu);
+                        let r = run_sub(&c, &d, &i, &cid, ca, &tid, false, &cu);
                         if tx.send(r).is_err() {
                             return;
                         }
@@ -1592,7 +1708,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
             // Other foreground sub-agents run inline; this lane is their single accounting
             // owner and charges the child once, through the shared finish lane.
             let cu: Shared<Value> = Default::default();
-            let (text, ok, sid, done) = run_sub(&ctx, def, input, abort.clone(), &id, false, &cu);
+            let (text, ok, sid, done) = run_sub(&ctx, def, input, call_id, abort.clone(), &id, false, &cu);
             finish_child(&ctx, &done);
             json!({"text": text, "ok": ok, "sessionId": sid, "model": done["model"]})
         },
@@ -1605,5 +1721,64 @@ pub struct SharedBus(pub Arc<std::sync::Mutex<HostBus>>);
 impl EventSink for SharedBus {
     fn emit(&mut self, name: &str, payload: &mut Value) -> Option<Value> {
         self.0.lock().unwrap().emit(name, payload)
+    }
+}
+
+#[cfg(test)]
+mod task_log_tests {
+    use super::*;
+
+    /// The inline log keeps the whole command, never the 120-char gist the live line shows.
+    #[test]
+    fn subagent_log_step_keeps_the_whole_command() {
+        let long = format!("echo {}", "x".repeat(500));
+        let p = json!({"call": {"name": "bash", "input": {"command": long}}});
+        let (tool, text) = task_log_step(&p);
+        assert_eq!(tool, "bash");
+        assert!(text.contains(&"x".repeat(500)), "whole command: {text}");
+        assert!(text.chars().count() > 120, "longer than the live gist");
+        let (tool, text) = task_log_step(&json!({"call": {"name": "grep", "input": {"pattern": "fn main"}}}));
+        assert_eq!((tool.as_str(), text.as_str()), ("grep", "fn main"));
+    }
+
+    /// Output is the text blocks joined per line — images/structured payloads stay out.
+    #[test]
+    fn subagent_log_result_reads_text_blocks_only() {
+        let r = json!({"content": [
+            {"type": "text", "text": "line one"},
+            {"type": "image", "data": "AAAA"},
+            {"type": "text", "text": "line two"}
+        ]});
+        assert_eq!(task_log_result(&r).as_deref(), Some("line one\nline two"));
+        assert_eq!(task_log_result(&json!({"content": []})), None);
+        assert_eq!(task_log_result(&json!({"content": [{"type": "text", "text": "   \n"}]})), None);
+    }
+
+    /// The child's public text only: thinking/reasoning and tool_use blocks are never logged.
+    #[test]
+    fn subagent_log_message_skips_private_reasoning() {
+        let msg = json!({"role": "assistant", "content": [
+            {"type": "thinking", "thinking": "SECRET PRIVATE REASONING"},
+            {"type": "text", "text": "public words"},
+            {"type": "tool_use", "id": "x", "name": "bash", "input": {"command": "ls"}}
+        ]});
+        assert_eq!(task_log_message(&msg).as_deref(), Some("public words"));
+        assert!(task_log_message(&json!({"role": "user", "content": [{"type": "text", "text": "hi"}]})).is_none());
+        assert!(task_log_message(&json!({"role": "assistant", "content": [{"type": "thinking", "thinking": "only thinking"}]})).is_none());
+    }
+
+    /// Every log string goes through the same secret replacement as tool output, and a
+    /// giant result is capped so one log entry can never blow up the frame.
+    #[test]
+    fn subagent_log_text_is_redacted_and_capped() {
+        let secrets = vec![crate::redact::Secret {
+            name: "API_KEY".into(),
+            value: "sk-abcdef0123456789abcdef".into(),
+        }];
+        let text = redact_log("curl -H 'key: sk-abcdef0123456789abcdef' https://x", &secrets);
+        assert!(!text.contains("sk-abcdef0123456789abcdef"), "secret removed: {text}");
+        assert!(text.contains("[REDACTED API_KEY]"), "named replacement: {text}");
+        let huge = "y".repeat(TASK_LOG_CHARS * 2);
+        assert_eq!(redact_log(&huge, &[]).chars().count(), TASK_LOG_CHARS);
     }
 }
