@@ -122,6 +122,10 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
         };
         let _so = child.stdout.take();
         let _se = child.stderr.take();
+        // the Windows reader below owns the pipes it needs; on Unix both stay as-is so
+        // as_raw_fd() below can poll them (taking them first would leave None there)
+        #[cfg(not(unix))]
+        let (so, se) = (_so, _se);
         // interleave by polling both pipes (arrival order, like the TS data events)
         #[cfg(unix)]
         {
