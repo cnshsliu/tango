@@ -148,7 +148,8 @@ Otherwise one line sits above the input —
 however long the queue is. Acting on a prompt happens in the **manager, which is the top of the
 input box** (`/queue`, or click the line): its rule reads `已排队 (N)` where `空闲` otherwise
 sits and carries the keys at its right end, and each row between the box's spines has
-`[并入] [改] [删]`, with `[全部并入] [清空]` on the last row.
+`[并入] [改] [删]`, with `[全部并入] [清空]` on the last row. The buttons are bold accent-coloured
+text — no filled white chips (the status bar's badges are the only filled blocks left).
 
 `[并入]` (or Enter on a row) steers: the running model call stops at once, what it already
 wrote stays in the chat and in the conversation including file edits, and that sentence is

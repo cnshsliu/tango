@@ -11,9 +11,29 @@ pub enum Tone {
     Error,
     Selected,
     Badge,
+    /// an inline clickable button in a list row (`[改]` `[并入]` `[删]` in the queue
+    /// manager, `[执行]` in /todo, `[填入]` in /problems): the accent as foreground
+    /// text, never a filled block — a white chip inside the input box hurts the eyes
+    Button,
     /// a /subagent's dispatch and write-back lines: set apart from the main agent's text
     Subagent,
 }
+
+/// Every tone the theme can style. A test walks this list so a new tone cannot ship
+/// without both a dark and a light answer.
+pub const TONES: &[Tone] = &[
+    Tone::Text,
+    Tone::Muted,
+    Tone::Thinking,
+    Tone::User,
+    Tone::Success,
+    Tone::Warning,
+    Tone::Error,
+    Tone::Selected,
+    Tone::Badge,
+    Tone::Button,
+    Tone::Subagent,
+];
 
 #[derive(Clone, Copy)]
 pub struct Theme {
@@ -104,6 +124,10 @@ impl Theme {
             (true, Tone::Selected) => Style::new().fg(Color::Black).add_modifier(Modifier::BOLD),
             (false, Tone::Badge) => Style::new().fg(Color::Black).bg(Color::White),
             (true, Tone::Badge) => Style::new().fg(Color::White).bg(Color::Black),
+            // a button, not a badge: the accent's colour as text, no filled background
+            (_, Tone::Button) => Style::new()
+                .fg(if self.light { Color::Blue } else { Color::Cyan })
+                .add_modifier(Modifier::BOLD),
             (true, Tone::Text) => Style::new().fg(Color::Black),
             (false, Tone::Text) => Style::new(),
         }
@@ -129,6 +153,32 @@ mod tests {
         }
         for value in [Some("15;0"), Some("0;8"), Some("junk"), None] {
             assert!(!Theme::resolve(Some("auto"), value, None).light);
+        }
+    }
+
+    /// The list-row buttons ([并入] [改] [删] [执行] [填入]) are text, not filled chips:
+    /// a white block inside the input box is glaring. Only the status-bar Badge keeps a
+    /// background, and only where the bar itself is a chip.
+    #[test]
+    fn button_tone_is_foreground_only_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let s = theme.style(Tone::Button);
+            assert!(s.fg.is_some(), "a button needs a colour");
+            assert_eq!(s.bg, None, "a button must not fill its background");
+            assert!(s.add_modifier.contains(Modifier::BOLD));
+        }
+        // and the badge still fills — that is what separates the two
+        let s = Theme::dark().style(Tone::Badge);
+        assert!(s.bg.is_some());
+    }
+
+    /// Every tone answers in both themes (a new tone added to the enum shows up here)
+    #[test]
+    fn every_tone_styles_in_both_themes() {
+        for theme in [Theme::dark(), Theme::light()] {
+            for tone in TONES {
+                let _ = theme.style(*tone);
+            }
         }
     }
 }

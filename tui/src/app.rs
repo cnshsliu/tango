@@ -19039,7 +19039,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.queue_buttons.clear();
             let sel = self.queue_sel.min(n.saturating_sub(1));
             let iw = inner.width as usize;
-            let btn_style = self.theme.style(Tone::Badge);
+            let btn_style = self.theme.style(Tone::Button);
             let del_style = self.theme.style(Tone::Warning);
             let mut y = inner.y;
             for (i, q) in self.local_queue.iter().enumerate() {
@@ -19196,7 +19196,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         width: fill_w,
                         height: 1,
                     };
-                    f.render_widget(Paragraph::new(fill).style(self.theme.style(Tone::Badge)), b);
+                    f.render_widget(Paragraph::new(fill).style(self.theme.style(Tone::Button)), b);
                     self.problems_fill_buttons.push((b, i));
                 }
                 // the bulk actions live on the rule's keys (`y 复制 · x 清空`), which are
@@ -19227,7 +19227,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             );
             let n = self.todos.len();
             self.todo_buttons.clear();
-            let btn_style = self.theme.style(Tone::Badge);
+            let btn_style = self.theme.style(Tone::Button);
             let del_style = self.theme.style(Tone::Warning);
             let iw = inner.width as usize;
             let mut y = inner.y;

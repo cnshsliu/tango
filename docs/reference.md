@@ -653,7 +653,7 @@ Every key the core reads, what it does and what sets it:
 | `roles` | models for `driver`, `subagent`, `longContext`, `plan` (an id, a group, or an array) | `/agents` |
 | `efforts` | reasoning level remembered per model id, restored on start so `/restart` keeps it in force | `/effort <level>` |
 | `feishuWebhook` | Feishu/Lark bot webhook for `notify` and scheduled tasks (global file only) | edit |
-| `theme` | `dark`, `light` or `auto` (terminal background via OSC 11, then `COLORFGBG`) | `/theme` |
+| `theme` | `dark`, `light` or `auto` (terminal background via OSC 11, then `COLORFGBG`). Inline list-row buttons (`[并入]` `[改]` `[删]` `[执行]` `[填入]`) draw as bold accent-coloured text in both themes, never a filled white block — only the status bar's badges keep a filled background | `/theme` |
 | `language` | the TUI's own text: `zh`, `en`, or `auto` | `/language` |
 | `mouse` | mouse capture; `false` keeps native selection (default `true`) | `/mouse` |
 | `animations` | busy-rule, thinking and splash motion (default `true`) | `/animations` |
