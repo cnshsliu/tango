@@ -666,27 +666,37 @@ mod tests {
         // The cwd is this test's own directory, not /tmp: Windows runners have no /tmp and
         // the child reports "cwd does not exist" there.
         let d = tmp("tty-child");
-        let out = bash_tool(
-            &d.to_string_lossy(),
-            "python3 -c \"import os,sys\ntry:\n    fd=os.open('/dev/tty',os.O_RDWR)\n    print('TTY_REACHABLE')\n    os.close(fd)\nexcept OSError as e:\n    print('NO_TTY', e.errno)\nprint('SID', os.getsid(0), 'PID', os.getpid(), 'PGRP', os.getpgrp())\"",
-            30.0,
-        );
+        let script = if cfg!(unix) {
+            // the session/leader check is Unix: the child must be a session and process-group
+            // leader, and Python on Windows has neither os.getsid nor a meaningful getsid
+            "python3 -c \"import os,sys\ntry:\n    fd=os.open('/dev/tty',os.O_RDWR)\n    print('TTY_REACHABLE')\n    os.close(fd)\nexcept OSError as e:\n    print('NO_TTY', e.errno)\nprint('SID', os.getsid(0), 'PID', os.getpid(), 'PGRP', os.getpgrp())\""
+        } else {
+            // Windows: the session isolation is setsid(), which does not exist here; what
+            // still holds is that the child does not inherit a console input to grab.
+            // The bash tool runs the command through PowerShell on this platform, so the
+            // probe is PowerShell too (no nested quoting games).
+            "if ([Console]::In.IsInputRedirected) { 'NO_TTY' } else { 'TTY_REACHABLE' }"
+        };
+        let out = bash_tool(&d.to_string_lossy(), script, 30.0);
         let text = out["content"][0]["text"].as_str().unwrap_or("");
         assert!(
             text.contains("NO_TTY"),
             "bash child reached the controlling terminal: {text}"
         );
-        let field = |name: &str| -> String {
-            text.split(&format!("{name} "))
-                .nth(1)
-                .and_then(|s| s.split_whitespace().next())
-                .unwrap_or_else(|| panic!("no {name} in output: {text}"))
-                .to_string()
-        };
-        let (sid, pid, pgrp) = (field("SID"), field("PID"), field("PGRP"));
-        // New session, and leader of its own process group, so `kill(-pid, …)` still kills the tree.
-        assert_eq!(sid, pid, "child is not a session leader: {text}");
-        assert_eq!(pgrp, pid, "child is not its own process-group leader: {text}");
+        #[cfg(unix)]
+        {
+            let field = |name: &str| -> String {
+                text.split(&format!("{name} "))
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .unwrap_or_else(|| panic!("no {name} in output: {text}"))
+                    .to_string()
+            };
+            let (sid, pid, pgrp) = (field("SID"), field("PID"), field("PGRP"));
+            // New session, and leader of its own process group, so `kill(-pid, …)` still kills the tree.
+            assert_eq!(sid, pid, "child is not a session leader: {text}");
+            assert_eq!(pgrp, pid, "child is not its own process-group leader: {text}");
+        }
     }
 
     #[test]
