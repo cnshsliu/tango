@@ -226,21 +226,9 @@ fn zh_next() -> &'static regex::Regex {
     RE.get_or_init(|| regex::Regex::new(r"^(?:下一步|接下来|随后|接着|然后)(?:是|可以|需要|要|就)?[\s:：，,-]*").unwrap())
 }
 
-fn zh_modal() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| regex::Regex::new(r"^(?:你|我们|咱们)?(?:可以|需要|应该|不妨|最好|请)[\s:：，,]*").unwrap())
-}
-
 fn en_next() -> &'static regex::Regex {
     static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     RE.get_or_init(|| regex::Regex::new(r"(?i)^(?:next\s+steps?|next|then|after that)(?:\s+is)?[\s:：,-]+").unwrap())
-}
-
-fn en_modal() -> &'static regex::Regex {
-    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    RE.get_or_init(|| {
-        regex::Regex::new(r"(?i)^(?:let's|you can(?:\s+now)?|you should|you need to|we should|please)\s+").unwrap()
-    })
 }
 
 fn zh_action() -> &'static regex::Regex {
@@ -378,22 +366,12 @@ fn next_step_action(orig: &str, masked: &str) -> Option<String> {
         r.end()
     } else if let Some(r) = en_next().find(m) {
         r.end()
-    } else if let Some(r) = en_modal().find(m) {
-        r.end()
-    } else if let Some(r) = zh_modal().find(m) {
-        r.end()
-    } else if en_action().is_match(m) || zh_action().is_match(m) {
-        0
     } else {
+        // A bare imperative ("Run the tests") or general advice ("You can run…") is not
+        // necessarily a reply the user wants to send. Only an explicit next-step cue earns
+        // an action row; otherwise a routine closing summary would always grow filler.
         return None;
     };
-    // A colon or em-dash after the bare verb opens a report — "验证：…通过", "确认无误：",
-    // "提交**：两个 commit 都已在…" — a recap of finished work, not an instruction. A cue
-    // like 下一步 legitimately carries its own colon ("下一步：运行测试"), so only the
-    // bare-verb branch is checked. Checked on the raw text, before trim_action strips it.
-    if start == 0 && (m.contains('：') || m.contains(':') || m.contains("——")) {
-        return None;
-    }
     let action = trim_action(&o[start.min(o.len())..]);
     if action.is_empty() || looks_completed(&action) {
         return None;
@@ -580,17 +558,15 @@ mod tests {
     }
 
     #[test]
-    fn clear_next_steps_and_testing_are_extracted() {
+    fn clear_next_steps_are_extracted() {
         assert_eq!(local_options("下一步：运行回归测试。"), ["运行回归测试"]);
         assert_eq!(local_options("接下来先跑测试。"), ["先跑测试"]);
         assert_eq!(local_options("检查完成。\n下一步先跑测试。"), ["先跑测试"]);
         assert_eq!(local_options("Next step: run `cargo test`"), ["run cargo test"]);
-        assert_eq!(local_options("You can run the tests to verify."), ["run the tests to verify"]);
         assert_eq!(
             local_options("Next steps:\n- Run the tests\n- Update documentation"),
             ["Run the tests", "Update documentation"]
         );
-        assert_eq!(local_options("检查完成，需要运行测试。"), ["运行测试"]);
     }
 
     #[test]
@@ -599,6 +575,19 @@ mod tests {
         assert!(local_options("好的。").is_empty());
         assert!(local_options("已完成，测试全部通过。").is_empty());
         assert!(local_options("I ran the tests and they all passed.").is_empty());
+    }
+
+    #[test]
+    fn plain_imperatives_and_general_advice_do_not_fill_the_panel() {
+        // A finished turn is allowed to have no predicted reply. These are descriptions or
+        // general advice, not an explicit next-step cue, and must not become filler rows.
+        assert!(local_options("Run the tests before committing.").is_empty());
+        assert!(local_options("You can run the tests to verify.").is_empty());
+        assert!(local_options("Please review the release page.").is_empty());
+        assert!(local_options("检查完成，需要运行测试。").is_empty());
+        assert!(local_options("你可以再检查一下发布页。").is_empty());
+        assert_eq!(local_options("Next step: run the tests"), ["run the tests"]);
+        assert_eq!(local_options("下一步：检查发布页。"), ["检查发布页"]);
     }
 
     #[test]
