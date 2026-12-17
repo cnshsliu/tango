@@ -1,6 +1,6 @@
 [package]
 name = "tango-core"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Tango core leaf modules (Rust port, M1): paths, env file, liveness, fs retry, shell brief, message types"
