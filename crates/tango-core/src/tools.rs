@@ -663,8 +663,11 @@ mod tests {
         // keeps the terminal, a command that does job control (`zsh -ic …`, `ssh`, `less`) can
         // make itself the foreground group; when it exits, the TUI's next stdin read raises
         // SIGTTIN and the whole group stops — "suspended (tty input)" with no key pressed.
+        // The cwd is this test's own directory, not /tmp: Windows runners have no /tmp and
+        // the child reports "cwd does not exist" there.
+        let d = tmp("tty-child");
         let out = bash_tool(
-            "/tmp",
+            &d.to_string_lossy(),
             "python3 -c \"import os,sys\ntry:\n    fd=os.open('/dev/tty',os.O_RDWR)\n    print('TTY_REACHABLE')\n    os.close(fd)\nexcept OSError as e:\n    print('NO_TTY', e.errno)\nprint('SID', os.getsid(0), 'PID', os.getpid(), 'PGRP', os.getpgrp())\"",
             30.0,
         );
