@@ -5200,6 +5200,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if self.local_queue.is_empty() {
             self.queue_manage = false;
             self.queue_buttons.clear();
+        // the queue still holds items: the expanded list stays up (a fresh queueing shows
+        // it again on arrival), so the user keeps seeing what is left waiting
+        } else if !self.input.is_empty() {
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+        } else {
+            self.open_queue_on_arrival();
         }
     }
 
@@ -9076,6 +9083,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     fn insert_char(&mut self, c: char) {
+        // typing into an empty box steps the open /queue manager aside: its row keys
+        // (d/e/a/c…) must not eat a draft, and the collapsed count line is the state a
+        // draft-in-progress implies
+        if self.queue_manage && self.input.is_empty() {
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+        }
         // a separator (space/newline) after a just-typed existing-image path collapses
         // that token into an attachment chip — covers terminals without bracketed paste
         if (c == ' ' || c == '\n')
@@ -10303,7 +10317,37 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// A prompt joins the local queue: sent in order when the running turn finishes
     fn enqueue_prompt(&mut self, text: String, images: Vec<String>, label: Option<String>) {
         self.local_queue.push(QueuedPrompt { text, images, label });
-        // no chat line: the Queued panel above the input already lists it (count + Steer)
+        // a new arrival opens the manager (the expanded list inside the box) unless a more
+        // urgent surface owns the box's rule; otherwise no chat line — the count above the
+        // input already says something is waiting
+        self.open_queue_on_arrival();
+    }
+
+    /// While a turn runs the queue is the surface to watch: a freshly queued prompt shows
+    /// the expanded list (the manager inside the input box), not the collapsed count line.
+    /// A permission request, a picker or a pending question keeps the box's rule (the queue
+    /// steps aside when they appear), so nothing forces it open over them.
+    ///
+    /// Typing takes precedence: a draft in the box closes the manager, because its row keys
+    /// (enter steers, d deletes…) must not eat what is being written. The box is cleared on
+    /// every queueing path, so it holds only fresh input from here on.
+    fn open_queue_on_arrival(&mut self) {
+        if !self.busy {
+            return;
+        }
+        if !self.input.is_empty() {
+            // fresh typing: the draft wins, the list steps aside
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+            return;
+        }
+        if self.queue_manage || self.permission.is_some() || self.picker.is_some() || self.choices_pending() {
+            return;
+        }
+        self.queue_manage = true;
+        // the manager's keyboard selection follows the newest arrival, not a clamped row
+        self.queue_sel = self.local_queue.len().saturating_sub(1);
+        self.close_other_managers(Manager::Queue);
     }
 
     /// Slash commands kept while a turn ran (WAITS_FOR_TURN) go out now, in the order typed;
@@ -10707,6 +10751,41 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             return;
         }
+        // typing wins over the manager: the manager holds the keys only while the box is
+        // empty and the turn is not running (a queueing Enter sends from the box, and a
+        // mid-turn Enter queues — neither may be eaten). Otherwise: q esc, d/e/a/c, j/k,
+        // m act on rows, 1–9 jump, arrows pick; every other character — or anything with
+        // a draft already in the box — closes it and reaches the box, so a draft can be
+        // started while the queue list is open. insert_char / backspace_input step it
+        // aside for whatever reaches them.
+        let busy_enter_queues = self.busy && !self.input.is_empty();
+        if self.queue_manage
+            && !ctrl
+            && k.modifiers.is_empty()
+            && (!self.input.is_empty()
+                || busy_enter_queues
+                || !matches!(
+                    k.code,
+                    KeyCode::Char('q')
+                        | KeyCode::Char('d')
+                        | KeyCode::Char('e')
+                        | KeyCode::Char('a')
+                        | KeyCode::Char('c')
+                        | KeyCode::Char('j')
+                        | KeyCode::Char('k')
+                        | KeyCode::Char('m')
+                        | KeyCode::Char('1'..='9')
+                        | KeyCode::Enter
+                        | KeyCode::Esc
+                        | KeyCode::Up
+                        | KeyCode::Down
+                        | KeyCode::Delete
+                        | KeyCode::Backspace
+                ))
+        {
+            self.queue_manage = false;
+            self.queue_buttons.clear();
+        }
         if self.queue_manage && !ctrl && self.queue_key(serve, k) {
             // the manager holds the keys while it is up (`/` is the exception)
             return;
@@ -10870,7 +10949,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     label: None,
                 });
                 self.restore_draft(draft);
-                // the Queued panel is the only queue surface; no redundant chat line
+                // a new arrival shows the expanded list, like every other queueing path
+                self.open_queue_on_arrival();
+                // the manager is the queue surface; no redundant chat line
             } else if self.busy {
                 self.push(t("输入为空 — 没有可排队的内容", "The input is empty — nothing to queue"), Tone::Muted);
             } else {
@@ -23245,6 +23326,45 @@ mod tests {
         assert!(!app.queue_manage);
     }
     #[test]
+    fn a_new_arrival_while_busy_opens_the_expanded_queue_manager() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // an idle queueing must NOT open the manager — there is nothing running to watch
+        app.enqueue_prompt("一".into(), vec![], None);
+        assert!(!app.queue_manage, "an idle session keeps the collapsed state");
+        // while a turn runs, a queued prompt shows the expanded list immediately
+        app.busy = true;
+        app.queue_manage = false;
+        app.enqueue_prompt("二".into(), vec![], None);
+        assert!(app.queue_manage, "a new arrival opens the manager");
+        assert_eq!(app.queue_sel, app.local_queue.len() - 1, "the selection follows the newest");
+        // the busy-Enter path goes through the same door
+        app.queue_manage = false;
+        app.input = "三".chars().collect();
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        assert!(app.queue_manage, "busy Enter also opens the manager");
+        // a permission request keeps the box's rule: the queue does not force itself open
+        app.queue_manage = false;
+        app.permission = Some(Permission {
+            request: 1,
+            name: "bash".into(),
+            detail: "ls".into(),
+            reason: "check".into(),
+            brief: String::new(),
+            rules: Vec::new(),
+        });
+        app.enqueue_prompt("四".into(), vec![], None);
+        assert!(!app.queue_manage, "the permission request owns the box");
+        // typing while the manager is open steps it aside: the draft wins over the row keys
+        app.permission = None;
+        app.queue_manage = true;
+        app.input = vec!['a']; // one char typed while the manager is up
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), &mut serve);
+        assert!(!app.queue_manage, "typing steps the manager aside");
+        assert_eq!(String::from_iter(app.input.iter()), "ba", "the key typed into the box (inserts at the cursor, which sits before the draft char)");
+    }
+
+    #[test]
     fn the_queue_line_above_the_input_is_read_only_and_clicking_it_opens_the_manager() {
         use ratatui::{
             Terminal,
@@ -30972,7 +31092,12 @@ mod tests {
         app.commit_stream();
         assert_eq!(app.todos.len(), 1, "no ?done → still on the list");
         assert_eq!(app.working_todo.as_deref(), Some("写回归测试"));
-        // x completes a note manually (a fallback, local, sends nothing) and removes it
+        // x completes a note manually (a fallback, local, sends nothing) and removes it —
+        // but only while the /todo manager is open; with the queue manager up (busy Enter
+        // opened it over the to-do list) x is a keystroke for the box, and esc first
+        // closes whatever list is open
+        app.key(KeyCode::Esc.into(), &mut serve);
+        app.run_slash("/todo", &mut serve);
         let before = serve.sent.len();
         app.key(KeyCode::Char('x').into(), &mut serve);
         assert_eq!(serve.sent.len(), before, "x is local");
