@@ -140,7 +140,10 @@ turn runs, that bar's color scrolls down the newest thinking block (in 256 color
 terminals without 24-bit color; once idle, or with `/animations off`, it is a flat dim bar).
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
-are sent in order when the turn ends. While anything waits, one line sits above the input —
+are sent in order when the turn ends. A prompt that arrives while a turn runs **opens the
+manager right away** — the expanded list you see the moment something is queued — unless a
+permission request, the full-access card, a picker or a pending question owns the box's rule.
+Otherwise one line sits above the input —
 `⏳ 已排队 2 · 点这里或 /queue 管理`. That line is **information only**: one row, no buttons,
 however long the queue is. Acting on a prompt happens in the **manager, which is the top of the
 input box** (`/queue`, or click the line): its rule reads `已排队 (N)` where `空闲` otherwise
@@ -159,7 +162,8 @@ once), `c` clears, Esc closes, and `/` steps it aside so a command still reaches
 The manager is the lowest claimant of the box's rule: a permission request, the full-access
 card, a picker or a pending question takes it and the queue collapses back to its line rather
 than drawing a second frame — and `/todo` and `/queue` never hold it at the same time. Once the
-queue is empty the manager closes on its own. Alt+Enter does the same for what you're typing: the running model call
+queue is empty the manager closes on its own. Typing while it is open steps it aside — the
+draft wins, and the keys go to the box instead of acting on rows. Alt+Enter does the same for what you're typing: the running model call
 stops and your text is handled next. If no prompt of yours is running (it just ended, or an
 automatic goal or loop turn runs), the words wait at the front of the queue instead. Ctrl+C (or Esc) stops the current
 reply and keeps the queue. A steer sent after that interrupt, while the turn is still stopping, still continues with the steered text. Interrupting again before that continuation begins cancels a steer already accepted.
