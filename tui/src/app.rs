@@ -16,11 +16,11 @@ use serde_json::{Value, json};
 // the serve protocol's frames; `ratatui::Frame` is the drawn one
 use tango_client::frame::Frame as ServeFrame;
 // the chat's marker grammar (?choice / ?todos / ?suggest / ?done), shared with the other faces
-use tango_core::markers;
 use std::cmp::min;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use tango_core::markers;
 
 /// Recognize a pasted image: terminals drop a clipboard image to a temp file and paste
 /// its path (e.g. `/var/folders/…/orca-paste-….png`). A single-line paste that names an
@@ -55,7 +55,10 @@ fn fuzzy_files(query: &str, files: &[String]) -> Vec<String> {
         })
         .collect();
     hits.sort();
-    hits.into_iter().take(12).map(|(_, _, f)| f.clone()).collect()
+    hits.into_iter()
+        .take(12)
+        .map(|(_, _, f)| f.clone())
+        .collect()
 }
 
 fn image_path_from_paste(text: &str) -> Option<String> {
@@ -91,7 +94,11 @@ fn image_path_from_paste(text: &str) -> Option<String> {
 fn leading_path(text: &str) -> Option<(String, bool, String)> {
     let t = text.trim_start();
     let word = t.split_whitespace().next().unwrap_or("").to_lowercase();
-    if word == ":q" || SLASH.iter().any(|(c, _, _)| c.split(' ').next() == Some(word.as_str())) {
+    if word == ":q"
+        || SLASH
+            .iter()
+            .any(|(c, _, _)| c.split(' ').next() == Some(word.as_str()))
+    {
         return None;
     }
     let unquoted = t.trim_start_matches(['\'', '"']);
@@ -111,7 +118,11 @@ fn leading_path(text: &str) -> Option<(String, bool, String)> {
             // drag and drop escapes spaces and shell characters: `My\ File.md` — but a
             // backslash is a separator on Windows, never an escape there
             #[cfg(not(windows))]
-            path.push(if c == '\\' { chars.next().unwrap_or('\\') } else { c });
+            path.push(if c == '\\' {
+                chars.next().unwrap_or('\\')
+            } else {
+                c
+            });
             #[cfg(windows)]
             path.push(c);
         }
@@ -159,12 +170,18 @@ fn home_dir() -> Option<String> {
 /// and when nothing else was written, ask for what a bare path almost always means.
 fn file_prompt(text: &str) -> Option<String> {
     let (path, is_dir, rest) = leading_path(text)?;
-    let label = if is_dir { t("目录", "Directory") } else { t("文件", "File") };
+    let label = if is_dir {
+        t("目录", "Directory")
+    } else {
+        t("文件", "File")
+    };
     Some(if rest.is_empty() {
         if is_dir {
-            tr!("{label}：{path}\n请查看这个目录，了解里面有什么。" | "{label}: {path}\nPlease look through this directory to see what is in it.")
+            tr!("{label}：{path}\n请查看这个目录，了解里面有什么。"
+                | "{label}: {path}\nPlease look through this directory to see what is in it.")
         } else {
-            tr!("{label}：{path}\n请阅读这个文件，理解它的内容。" | "{label}: {path}\nPlease read this file and understand what it says.")
+            tr!("{label}：{path}\n请阅读这个文件，理解它的内容。"
+                | "{label}: {path}\nPlease read this file and understand what it says.")
         }
     } else {
         format!("{label}：{path}\n{rest}")
@@ -198,7 +215,11 @@ const BRIEF_CHARS: usize = 160;
 /// with `…` when it is too wide, plus `（共 N 行）` when the call has more lines.
 fn fit_call(call: &str, avail: usize) -> String {
     let n = call.lines().count();
-    let more = if n > 1 { tr!("（共 {n} 行）" | " ({n} lines)") } else { String::new() };
+    let more = if n > 1 {
+        tr!("（共 {n} 行）" | " ({n} lines)")
+    } else {
+        String::new()
+    };
     tango_core::tool_brief::fit_call(call, avail, &more)
 }
 
@@ -219,7 +240,9 @@ const INPUT_X: u16 = 2;
 const CHOICE_DIALOG_W: u16 = 100;
 fn dialog_width(term_w: u16) -> u16 {
     let margin = (term_w / 12).clamp(2, 12);
-    (term_w.saturating_sub(margin * 2)).max(CHOICE_DIALOG_W.min(term_w)).min(term_w)
+    (term_w.saturating_sub(margin * 2))
+        .max(CHOICE_DIALOG_W.min(term_w))
+        .min(term_w)
 }
 /// ASCII mode's thinking icon.
 const THINK_ICON_ASCII: &str = "*";
@@ -272,9 +295,13 @@ fn thinking_view(text: &str, expanded: bool, teach: bool) -> String {
     let preview: String = preview.chars().take(THINK_PREVIEW_CHARS).collect();
     let hidden = chars.saturating_sub(preview.chars().count());
     if teach {
-        tr!("{preview} … 双击展开思考（还有 {hidden} 字 · 共 {lines} 行）" | "{preview} … Double-click to expand the thinking ({hidden} more characters · {lines} lines)")
+        tr!(
+            "{preview} … 双击展开思考（还有 {hidden} 字 · 共 {lines} 行）"
+                | "{preview} … Double-click to expand the thinking ({hidden} more characters · {lines} lines)"
+        )
     } else {
-        tr!("{preview} …（还有 {hidden} 字 · 共 {lines} 行）" | "{preview} … ({hidden} more characters · {lines} lines)")
+        tr!("{preview} …（还有 {hidden} 字 · 共 {lines} 行）"
+            | "{preview} … ({hidden} more characters · {lines} lines)")
     }
 }
 
@@ -297,7 +324,9 @@ fn dialog_frame(
 fn short_session(id: &str) -> &str {
     match id.rsplit_once('-') {
         Some((_, tail))
-            if id.len() == 36 && tail.len() == 12 && tail.bytes().all(|b| b.is_ascii_hexdigit()) =>
+            if id.len() == 36
+                && tail.len() == 12
+                && tail.bytes().all(|b| b.is_ascii_hexdigit()) =>
         {
             tail
         }
@@ -355,9 +384,11 @@ impl ChatLang {
         for c in text.chars() {
             match c {
                 // CJK ideographs (Chinese, or kanji — kana below decide Japanese)
-                '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}' => cjk = true,
+                '\u{4e00}'..='\u{9fff}' | '\u{3400}'..='\u{4dbf}' | '\u{f900}'..='\u{faff}' => {
+                    cjk = true
+                }
                 '\u{3040}'..='\u{30ff}' | '\u{31f0}'..='\u{31ff}' | '\u{ff66}'..='\u{ff9d}' => {
-                    return Some(ChatLang::Ja)
+                    return Some(ChatLang::Ja);
                 }
                 '\u{ac00}'..='\u{d7a3}' | '\u{1100}'..='\u{11ff}' => return Some(ChatLang::Ko),
                 c if c.is_alphabetic() && !('\u{3000}'..='\u{303f}').contains(&c) => {
@@ -805,12 +836,24 @@ impl Picker {
     /// `←`/`→` on a model row: off → its first level → … → its last (`→` stays there), and
     /// `←` from the first goes back to off. A model without levels does nothing.
     fn step_effort(&mut self, forward: bool) {
-        let Some(id) = self.selected_item().map(|item| item.id) else { return };
-        let Some(levels) = self.efforts.get(&id).filter(|l| !l.is_empty()).cloned() else { return };
+        let Some(id) = self.selected_item().map(|item| item.id) else {
+            return;
+        };
+        let Some(levels) = self.efforts.get(&id).filter(|l| !l.is_empty()).cloned() else {
+            return;
+        };
         let menu: Vec<String> = std::iter::once("off".to_string()).chain(levels).collect();
-        let cur = self.effort_pick.get(&id).cloned().unwrap_or_else(|| "off".to_string());
+        let cur = self
+            .effort_pick
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| "off".to_string());
         let at = menu.iter().position(|l| *l == cur).unwrap_or(0);
-        let next = if forward { (at + 1).min(menu.len() - 1) } else { at.saturating_sub(1) };
+        let next = if forward {
+            (at + 1).min(menu.len() - 1)
+        } else {
+            at.saturating_sub(1)
+        };
         if next == 0 {
             self.effort_pick.remove(&id);
         } else {
@@ -854,7 +897,9 @@ impl Picker {
     fn filtered_items(&self) -> Vec<&PickItem> {
         // a typed path is not a filter: keep every remembered directory visible
         let raw = self.query.trim();
-        if self.kind == PickerKind::Cwd && (starts_path(raw) || raw.starts_with('~') || raw.starts_with('.')) {
+        if self.kind == PickerKind::Cwd
+            && (starts_path(raw) || raw.starts_with('~') || raw.starts_with('.'))
+        {
             return self.items.iter().collect();
         }
         let query = raw.to_lowercase();
@@ -1093,8 +1138,8 @@ const WAITS_FOR_TURN: &[&str] = &[
 /// start now, in autopilot, toward the goal just set — the context says what it is about
 fn goal_kickoff(goal: &str) -> String {
     tr!(
-        "目标：{goal}\n现在就从当前进度开始推进它。全程 autopilot：不要停下来询问或等待确认，一直做到目标达成；完成后明确说明。用用户使用的语言回复。" |
-        "Goal set: {goal}\nStart working toward it now, from where this conversation stands. Work in autopilot: do not stop to ask or wait for confirmation; keep going until the goal is met, then say clearly that it is done. Reply in the language the user writes in."
+        "目标：{goal}\n现在就从当前进度开始推进它。全程 autopilot：不要停下来询问或等待确认，一直做到目标达成；完成后明确说明。用用户使用的语言回复。"
+            | "Goal set: {goal}\nStart working toward it now, from where this conversation stands. Work in autopilot: do not stop to ask or wait for confirmation; keep going until the goal is met, then say clearly that it is done. Reply in the language the user writes in."
     )
 }
 
@@ -1116,7 +1161,11 @@ fn waits_for_turn(head: &str, rest: &str) -> bool {
     }
     // /share list and /share cancel only read or trim the brief queue: those go out at once
     // …and /share --full copies the transcript as it stands, no model call to wait for
-    !(matches!(head, "/share" | "/handoff") && matches!(rest.split_whitespace().next(), Some("list" | "cancel" | "--full")))
+    !(matches!(head, "/share" | "/handoff")
+        && matches!(
+            rest.split_whitespace().next(),
+            Some("list" | "cancel" | "--full")
+        ))
 }
 
 /// "922M", "1.1G" — bytes at the precision a size line needs (fmtBytes in git-snapshot.ts).
@@ -1171,7 +1220,10 @@ fn head_line(s: &str, max: usize) -> String {
 fn snapshot_text(d: &Value) -> String {
     let dir = d["dir"].as_str().unwrap_or("?");
     if let Some(sessions) = d["sessions"].as_array() {
-        let total: u64 = sessions.iter().map(|s| s["bytes"].as_u64().unwrap_or(0)).sum();
+        let total: u64 = sessions
+            .iter()
+            .map(|s| s["bytes"].as_u64().unwrap_or(0))
+            .sum();
         let mut text = tr!(
             "快照 · {} · {} 个会话 · {dir}\n\n" | "Snapshots · {} · {} sessions · {dir}\n\n",
             fmt_bytes(total),
@@ -1188,7 +1240,11 @@ fn snapshot_text(d: &Value) -> String {
         for s in sessions {
             let id = snapshot_id(s["id"].as_str().unwrap_or("?"));
             let files = s["files"].as_u64().unwrap_or(0);
-            let idle = if files == 0 { "\u{2014}".to_string() } else { idle_label(s["idleMs"].as_u64().unwrap_or(0)) };
+            let idle = if files == 0 {
+                "\u{2014}".to_string()
+            } else {
+                idle_label(s["idleMs"].as_u64().unwrap_or(0))
+            };
             let head = s["name"]
                 .as_str()
                 .filter(|n| !n.is_empty())
@@ -1223,7 +1279,8 @@ fn snapshot_text(d: &Value) -> String {
     );
     if removed.is_empty() {
         text.push_str(&tr!(
-            "没有可清理的（\u{2265} {days} 天没动的会话）\n\n" | "Nothing to prune (sessions idle {days}+ days)\n\n",
+            "没有可清理的（\u{2265} {days} 天没动的会话）\n\n"
+                | "Nothing to prune (sessions idle {days}+ days)\n\n",
             days = days
         ));
     }
@@ -1238,7 +1295,10 @@ fn snapshot_text(d: &Value) -> String {
     for k in kept {
         let why = match k["reason"].as_str().unwrap_or("") {
             "current" => t("当前会话", "current session").to_string(),
-            _ if days > 0 => tr!("{days} 天内有活动" | "active within {days} days", days = days),
+            _ if days > 0 => tr!(
+                "{days} 天内有活动" | "active within {days} days",
+                days = days
+            ),
             _ => String::new(),
         };
         text.push_str(&format!(
@@ -1264,14 +1324,27 @@ fn version_text(d: &Value) -> String {
     let tui = env!("CARGO_PKG_VERSION");
     out.push_str(&format!("\n  TUI       {tui}"));
     if tui != s("version") {
-        out.push_str(&t("（与核心版本不一致，重编 tui 后 /restart）", " (differs from the core; rebuild tui, then /restart)"));
+        out.push_str(&t(
+            "（与核心版本不一致，重编 tui 后 /restart）",
+            " (differs from the core; rebuild tui, then /restart)",
+        ));
     }
     if let Some(c) = d["commit"].as_str() {
-        let dirty = if d["dirty"].as_bool() == Some(true) { t(" +未提交改动", " +uncommitted changes") } else { "" };
+        let dirty = if d["dirty"].as_bool() == Some(true) {
+            t(" +未提交改动", " +uncommitted changes")
+        } else {
+            ""
+        };
         out.push_str(&format!("\n  commit    {c}{dirty}"));
     }
     out.push_str(&format!("\n  platform  {}", s("platform")));
-    out.push_str(&format!("\n  protocol  {}", d["protocol"].as_u64().map(|p| p.to_string()).unwrap_or("?".into())));
+    out.push_str(&format!(
+        "\n  protocol  {}",
+        d["protocol"]
+            .as_u64()
+            .map(|p| p.to_string())
+            .unwrap_or("?".into())
+    ));
     out.push_str(&format!("\n  model     {}", s("model")));
     out.push_str(&format!("\n  core      {}", s("root")));
     if let Ok(exe) = std::env::current_exe() {
@@ -1306,14 +1379,26 @@ const SLASH: &[(&str, &str, &str)] = &[
         "本次对话里你输入过的提示词，新的在下 · ↑↓ 选择，回车跳到那一处",
         "The prompts you typed in this conversation, newest last · ↑↓ select, Enter jumps to it",
     ),
-    ("/clear", "开始新会话并清空上下文", "Start a new session with cleared context"),
-    ("/compact", "压缩较早的上下文", "Compact the earlier context"),
+    (
+        "/clear",
+        "开始新会话并清空上下文",
+        "Start a new session with cleared context",
+    ),
+    (
+        "/compact",
+        "压缩较早的上下文",
+        "Compact the earlier context",
+    ),
     (
         "/autocompact [N%|0.N|off]",
         "查看/设置自动压缩阈值（默认 75%，持久化）",
         "Show or set the autocompact threshold (default 75%, persisted)",
     ),
-    ("/cost", "本会话花费与上下文条数", "This session's cost and context size"),
+    (
+        "/cost",
+        "本会话花费与上下文条数",
+        "This session's cost and context size",
+    ),
     (
         "/budget [CNY|hard on|off]",
         "查看/设置本会话的费用闸门（人民币；提醒线默认 ¥50、暂停线 ¥100，暂停线 = 参数值）· /budget 0 关掉",
@@ -1365,7 +1450,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "安静模式：隐藏成功工具与思考，保留错误",
         "Quiet mode: hides successful tools and thinking, keeps errors",
     ),
-    ("/usage", "跨会话聚合：按模型/会话的请求与花费", "Across sessions: requests and cost by model and by session"),
+    (
+        "/usage",
+        "跨会话聚合：按模型/会话的请求与花费",
+        "Across sessions: requests and cost by model and by session",
+    ),
     ("/stats", "同 /usage", "Same as /usage"),
     (
         "/fork <name>",
@@ -1392,8 +1481,16 @@ const SLASH: &[(&str, &str, &str)] = &[
         "查看排队中的摘要/记录 / 撤回一条（未并入的 7 天后过期丢弃）",
         "List the briefs/transcripts waiting / withdraw one (one nobody merged expires after 7 days)",
     ),
-    ("/hygiene", "上下文卫生：列出 ≥14 天未用的技能/MCP 及其占用，可一键关闭（可逆）或不再提醒", "Context hygiene: skills/MCP idle ≥14d and their cost; close all (reversible) or snooze"),
-    ("/bubble-fill [on|off]", "用户气泡底色开关（缺省 off：只留圆角边框）", "User-bubble background fill (default off: rounded border only)"),
+    (
+        "/hygiene",
+        "上下文卫生：列出 ≥14 天未用的技能/MCP 及其占用，可一键关闭（可逆）或不再提醒",
+        "Context hygiene: skills/MCP idle ≥14d and their cost; close all (reversible) or snooze",
+    ),
+    (
+        "/bubble-fill [on|off]",
+        "用户气泡底色开关（缺省 off：只留圆角边框）",
+        "User-bubble background fill (default off: rounded border only)",
+    ),
     ("/handoff", "同 /share（旧名）", "Same as /share (old name)"),
     (
         "/autorun [auto|ask|off]",
@@ -1441,8 +1538,16 @@ const SLASH: &[(&str, &str, &str)] = &[
         "后台任务：独立 worktree + 独立会话跑完（--long 用 longContext）",
         "A background task: done in its own worktree and session (--long uses longContext)",
     ),
-    ("/tasks", "后台任务列表：状态与会话", "Background tasks: status and session"),
-    ("/stop <id>", "停止一个后台任务（id 或名字见 /tasks）", "Stop a background task (id or name, see /tasks)"),
+    (
+        "/tasks",
+        "后台任务列表：状态与会话",
+        "Background tasks: status and session",
+    ),
+    (
+        "/stop <id>",
+        "停止一个后台任务（id 或名字见 /tasks）",
+        "Stop a background task (id or name, see /tasks)",
+    ),
     (
         "/import claude-code|grok|codex",
         "导入其他代理的允许列表为 /permissions 规则（报告无法转换的条目）",
@@ -1453,13 +1558,21 @@ const SLASH: &[(&str, &str, &str)] = &[
         "生成 AGENTS.md 项目说明脚手架（--force 追加）",
         "Write an AGENTS.md skeleton for the project (--force appends)",
     ),
-    ("/doctor", "环境体检：git/key/目录/版本", "Environment check: git/key/directories/versions"),
+    (
+        "/doctor",
+        "环境体检：git/key/目录/版本",
+        "Environment check: git/key/directories/versions",
+    ),
     (
         "/snapshot [size|prune [...]]",
         "快照目录按会话看大小（默认 size）；prune [7d|<N>d|all|<id>] 清理，当前会话不动",
         "Snapshot dir per session (size by default); prune [7d|<N>d|all|<id>] cleans up, the current session stays",
     ),
-    ("/config", "查看当前配置（config.json）", "Show the current config (config.json)"),
+    (
+        "/config",
+        "查看当前配置（config.json）",
+        "Show the current config (config.json)",
+    ),
     (
         "/debug-zip",
         "打包诊断信息 zip 到工作目录（webhook 已脱敏）",
@@ -1467,7 +1580,11 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     ("/feedback", "同 /debug-zip", "Same as /debug-zip"),
     ("/help", "命令列表", "The command list"),
-    ("/insights", "生成 HTML 使用报告（离线可读）", "Write an HTML usage report (readable offline)"),
+    (
+        "/insights",
+        "生成 HTML 使用报告（离线可读）",
+        "Write an HTML usage report (readable offline)",
+    ),
     (
         "/keymap",
         "显示当前按键映射（在 config.json 的 keys 里自定义）",
@@ -1534,7 +1651,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "MCP 服务器与桥接工具状态 · /mcp add 添加常用远程服务器",
         "MCP servers and their bridged tools · /mcp add adds a common remote server",
     ),
-    ("/plugins", "本地插件列表（~/.tango/plugins）", "Local plugins (~/.tango/plugins)"),
+    (
+        "/plugins",
+        "本地插件列表（~/.tango/plugins）",
+        "Local plugins (~/.tango/plugins)",
+    ),
     (
         "/memory",
         "查看长期记忆（全局 AGENTS.md，ctrl+e 编辑）",
@@ -1545,7 +1666,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "记住一条偏好 → 全局记忆，所有会话生效",
         "Remember a preference → the global memory, in effect for every session",
     ),
-    ("/mouse", "切换鼠标捕获 · /mouse on|off", "Toggle mouse capture · /mouse on|off"),
+    (
+        "/mouse",
+        "切换鼠标捕获 · /mouse on|off",
+        "Toggle mouse capture · /mouse on|off",
+    ),
     (
         "/animations",
         "动画开关 · /animations on|off（off：静态颜色，文字不变）",
@@ -1582,7 +1707,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "一行总结当前对话（不写入会话）",
         "A one-line summary of the conversation so far (not written to the session)",
     ),
-    ("/rename <name>", "重命名当前会话", "Rename the current session"),
+    (
+        "/rename <name>",
+        "重命名当前会话",
+        "Rename the current session",
+    ),
     (
         "/login [grok]",
         "在浏览器里登录 Grok：会话写入 ~/.grok/auth.json，与 Grok CLI 共用；/logout 退出",
@@ -1608,7 +1737,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "对工作区 diff 做代码评审 · /security-review 安全评审",
         "Review the working-tree diff · /security-review for a security review",
     ),
-    ("/security-review", "对工作区 diff 做安全评审", "Security-review the working-tree diff"),
+    (
+        "/security-review",
+        "对工作区 diff 做安全评审",
+        "Security-review the working-tree diff",
+    ),
     (
         "/commit-push",
         "提交本次改动并推送当前分支（提交信息跟随仓库语言）",
@@ -1645,42 +1778,78 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Edit the draft in external Neovim · ctrl+e edits the current draft",
     ),
     ("/quit", "退出", "Exit"),
-        (
-            "/restart [now]",
-            "退出并重启 TUI 与 serve（载入新构建），续在当前会话；回合进行中会被拒绝 · /restart now 先取消当前回合再立刻重启",
-            "Quit and restart the TUI and serve (loads a new build), continuing this session · refused while a turn runs; /restart now cancels the round and restarts at once",
-        ),
-    ("/resume", "切换到历史会话，打开列表", "Switch to an earlier session; opens the list"),
-    ("/sessions", "打开历史会话列表（切换会话）", "Open the list of earlier sessions (switch between them)"),
-    ("/back", "回到切换前的会话（像浏览器后退）", "Back to the session you switched from (like a browser's back)"),
-    ("/forward", "撤销 /back，前进到刚离开的会话", "Undo /back: forward to the session you just left"),
+    (
+        "/restart [now]",
+        "退出并重启 TUI 与 serve（载入新构建），续在当前会话；回合进行中会被拒绝 · /restart now 先取消当前回合再立刻重启",
+        "Quit and restart the TUI and serve (loads a new build), continuing this session · refused while a turn runs; /restart now cancels the round and restarts at once",
+    ),
+    (
+        "/resume",
+        "切换到历史会话，打开列表",
+        "Switch to an earlier session; opens the list",
+    ),
+    (
+        "/sessions",
+        "打开历史会话列表（切换会话）",
+        "Open the list of earlier sessions (switch between them)",
+    ),
+    (
+        "/back",
+        "回到切换前的会话（像浏览器后退）",
+        "Back to the session you switched from (like a browser's back)",
+    ),
+    (
+        "/forward",
+        "撤销 /back，前进到刚离开的会话",
+        "Undo /back: forward to the session you just left",
+    ),
     (
         "/skill [title]",
         "把本会话存成技能草稿 · /skill finish <file> 定稿",
         "Save this session as a skill draft · /skill finish <file> finalizes it",
     ),
     ("/save-as-skill", "同 /skill", "Same as /skill"),
-    ("/skills", "列出全局/项目技能", "List global and project skills"),
+    (
+        "/skills",
+        "列出全局/项目技能",
+        "List global and project skills",
+    ),
     ("/status", "会话信息", "Session information"),
-    ("/version", "版本详情：tango/TUI/Node/平台/提交/安装位置", "Version details: tango, TUI, Node, platform, commit, install location"),
+    (
+        "/version",
+        "版本详情：tango/TUI/Node/平台/提交/安装位置",
+        "Version details: tango, TUI, Node, platform, commit, install location",
+    ),
     (
         "/commit [message]",
         "让模型总结并提交当前改动；带 <message> 则用你的信息直接提交（git add -A）",
         "The model summarizes and commits the changes; with a <message>, commits it directly (git add -A)",
     ),
-    ("/next", "问模型：下一步做什么？", "Ask the model: what's next?"),
+    (
+        "/next",
+        "问模型：下一步做什么？",
+        "Ask the model: what's next?",
+    ),
     (
         "/subagent <task>",
         "派子代理在独立 worktree 干活，完成后摘要写回本会话",
         "Send a sub-agent to work in its own worktree; its summary is written back here when it is done",
     ),
-    ("/subtask", "同 /subagent（旧名）", "Same as /subagent (old name)"),
+    (
+        "/subtask",
+        "同 /subagent（旧名）",
+        "Same as /subagent (old name)",
+    ),
     (
         "/statusline [tpl|off]",
         "自定义状态栏模板：{model} {mode} {cost} {ctx} {pct} {session} {tps}",
         "A custom status-bar template: {model} {mode} {cost} {cny} {ctx} {pct} {session} {tps}",
     ),
-    ("/theme", "选择并实时应用 dark/light/auto 主题", "Pick and apply a dark/light/auto theme at once"),
+    (
+        "/theme",
+        "选择并实时应用 dark/light/auto 主题",
+        "Pick and apply a dark/light/auto theme at once",
+    ),
     (
         "/language [zh|en|auto]",
         "界面语言：中文 / English / auto（读 LANG 等环境变量）· 保存到配置",
@@ -1706,10 +1875,22 @@ const SLASH: &[(&str, &str, &str)] = &[
         "上下文构成：system/skills/工具/历史各占多少 token",
         "What the context holds: how many tokens system/skills/tools/history take",
     ),
-    ("/copy [N]", "复制最近（或倒数第 N 个）助手回复", "Copy the latest (or the N-th latest) assistant reply"),
+    (
+        "/copy [N]",
+        "复制最近（或倒数第 N 个）助手回复",
+        "Copy the latest (or the N-th latest) assistant reply",
+    ),
     ("/tree", "查看会话分叉树", "View the session fork tree"),
-    ("/undo", "回退一个回合（/redo 前进一步）", "Step back one turn (/redo steps forward)"),
-    ("/redo", "前进一个回合（撤销 /undo）", "Step forward one turn (undoes /undo)"),
+    (
+        "/undo",
+        "回退一个回合（/redo 前进一步）",
+        "Step back one turn (/redo steps forward)",
+    ),
+    (
+        "/redo",
+        "前进一个回合（撤销 /undo）",
+        "Step forward one turn (undoes /undo)",
+    ),
     (
         "/vim",
         "切换 Vim 编辑 · alt+s 发送 · :wq/:wqa 发送",
@@ -1853,7 +2034,6 @@ report the link the remote printed for creating the pull request and stop.
 Report briefly, in the language the user writes in: the branch, the commit and the pull request \
 URL, or why you stopped. Never merge the pull request yourself.";
 
-
 /// Local UTC offset in seconds, from libc's mktime/localtime (no hardcoded timezone).
 fn local_utc_offset_seconds() -> i64 {
     #[cfg(unix)]
@@ -1910,9 +2090,20 @@ fn ime_should_switch(current: &str) -> bool {
 /// elsewhere in the line is not a click target.
 fn find_existing_file_path(text: &str, click_idx: usize) -> Option<String> {
     let bytes: Vec<char> = text.chars().collect();
-    let starts: Vec<&[char]> = vec![&['/'], &['.', '/'], &['.', '.', '/'], &['~', '/'], &['\\', '\\']];
+    let starts: Vec<&[char]> = vec![
+        &['/'],
+        &['.', '/'],
+        &['.', '.', '/'],
+        &['~', '/'],
+        &['\\', '\\'],
+    ];
     // a drive letter: `C:\…` or `C:/…`
-    let drive = |cs: &[char]| cs.len() >= 3 && cs[0].is_ascii_alphabetic() && cs[1] == ':' && (cs[2] == '\\' || cs[2] == '/');
+    let drive = |cs: &[char]| {
+        cs.len() >= 3
+            && cs[0].is_ascii_alphabetic()
+            && cs[1] == ':'
+            && (cs[2] == '\\' || cs[2] == '/')
+    };
     let mut best: Option<String> = None;
     let mut i = 0;
     while i < bytes.len() {
@@ -1971,9 +2162,18 @@ enum QueueAction {
 
 /// Shortcut tips rotated on the input rule while a turn runs (20s per tip).
 const TIPS: &[(&str, &str)] = &[
-    ("ctrl+v 粘贴剪贴板图片，自动变成 [图片] chip", "ctrl+v pastes an image from the clipboard as an [image] chip"),
-    ("alt+enter 让进行中的回合立刻接着处理你刚打的这句", "alt+enter stops the model call and continues with what you typed"),
-    ("忙碌时回车自动排队 · /queue 管理队列", "Enter while busy queues the prompt · /queue manages the queue"),
+    (
+        "ctrl+v 粘贴剪贴板图片，自动变成 [图片] chip",
+        "ctrl+v pastes an image from the clipboard as an [image] chip",
+    ),
+    (
+        "alt+enter 让进行中的回合立刻接着处理你刚打的这句",
+        "alt+enter stops the model call and continues with what you typed",
+    ),
+    (
+        "忙碌时回车自动排队 · /queue 管理队列",
+        "Enter while busy queues the prompt · /queue manages the queue",
+    ),
     (
         "/todo <内容> 记待办 · /todo <编号> 去做那条 · /todo show 常驻（❓、?suggest、?todos 也收在这里）",
         "/todo <text> adds a to-do · /todo <number> works it · /todo show keeps the list up (❓, ?suggest and ?todos land here too)",
@@ -1982,12 +2182,18 @@ const TIPS: &[(&str, &str)] = &[
         "选项面板最后一行可直接写自己的回答，enter 发送 · esc 只收起面板",
         "The last line of a choice panel takes your own answer — Enter sends it · esc only hides the panel",
     ),
-    ("ctrl+o 展开最近工具输出 · /focus 安静模式", "ctrl+o expands the latest tool output · /focus for quiet mode"),
+    (
+        "ctrl+o 展开最近工具输出 · /focus 安静模式",
+        "ctrl+o expands the latest tool output · /focus for quiet mode",
+    ),
     (
         "ctrl+r 历史提示 · ctrl+p 命令面板 · ctrl+e 编辑草稿",
         "ctrl+r prompt history · ctrl+p command palette · ctrl+e edit the draft",
     ),
-    ("alt+↑/alt+↓ 在历史提示之间逐条跳转", "alt+↑/alt+↓ steps through earlier prompts one by one"),
+    (
+        "alt+↑/alt+↓ 在历史提示之间逐条跳转",
+        "alt+↑/alt+↓ steps through earlier prompts one by one",
+    ),
     (
         "/rewind 时间轴回滚代码+对话 · /export 导出会话",
         "/rewind rewinds code and conversation on a timeline · /export exports the session",
@@ -2022,7 +2228,15 @@ fn is_offer_to_act(line: &str) -> bool {
     // Chinese patterns are matched with the spaces gone: a line may wrap or use a full-width space
     let tight: String = clean.chars().filter(|c| !c.is_whitespace()).collect();
     const ZH: &[&str] = &[
-        "要不要", "需不需要", "用不用", "想不想", "是否需要我", "需要我", "要我帮", "要我先", "要不要顺",
+        "要不要",
+        "需不需要",
+        "用不用",
+        "想不想",
+        "是否需要我",
+        "需要我",
+        "要我帮",
+        "要我先",
+        "要不要顺",
     ];
     if ZH.iter().any(|p| tight.contains(p)) {
         return true;
@@ -2074,7 +2288,6 @@ fn is_not_a_task(line: &str) -> bool {
         .any(|p| tight.starts_with(p))
 }
 
-
 fn note_slot(todos: &[TodoItem]) -> usize {
     todos
         .iter()
@@ -2112,12 +2325,20 @@ enum TodoKind {
         text: String,
     },
     /// the user's own note from `/todo <text>`; stays until done and dropped
-    Note { text: String, done: bool },
+    Note {
+        text: String,
+        done: bool,
+    },
 }
 
 impl TodoItem {
     fn note(text: impl Into<String>) -> Self {
-        Self { kind: TodoKind::Note { text: text.into(), done: false } }
+        Self {
+            kind: TodoKind::Note {
+                text: text.into(),
+                done: false,
+            },
+        }
     }
 }
 
@@ -2162,12 +2383,12 @@ enum FullAccessAction {
 /// A click target in the /todo dialog.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum TodoAction {
-    Expand(usize), // re-open this unanswered choice's option panel
-    Run(usize),    // act on a suggestion: send "执行这条建议" as the next prompt
-    Drop(usize),   // dismiss without acting
-    Done(usize),   // a note: mark done — it leaves the list
-    Work(usize),   // a note: send its text as the next prompt — go do it
-    SomedayUp(usize),  // a kept idea: make it a to-do and drop it from someday
+    Expand(usize),      // re-open this unanswered choice's option panel
+    Run(usize),         // act on a suggestion: send "执行这条建议" as the next prompt
+    Drop(usize),        // dismiss without acting
+    Done(usize),        // a note: mark done — it leaves the list
+    Work(usize),        // a note: send its text as the next prompt — go do it
+    SomedayUp(usize),   // a kept idea: make it a to-do and drop it from someday
     SomedayDrop(usize), // a kept idea: remove it (it was never going to happen)
 }
 
@@ -2337,7 +2558,11 @@ const DOT_SHAPE_FRAMES: u128 = 2;
 
 /// The thinking wave this terminal can show: 24-bit, or the 256-color cube.
 fn think_wave() -> &'static [Color; 8] {
-    if supports_truecolor() { &THINK_WAVE } else { &THINK_WAVE_256 }
+    if supports_truecolor() {
+        &THINK_WAVE
+    } else {
+        &THINK_WAVE_256
+    }
 }
 
 /// Color of the thinking bar cell at global row `g` on animation frame `frame`
@@ -2456,9 +2681,17 @@ fn gear_color(frame: u128, animate: bool) -> Color {
         Color::Rgb(24, 84, 104),
     ];
     // the same steps in the 256-color cube (the thinking wave's stand-ins)
-    const GEAR_WAVE_256: [Color; 4] =
-        [Color::Indexed(123), Color::Indexed(38), Color::Indexed(31), Color::Indexed(24)];
-    let wave = if supports_truecolor() { &GEAR_WAVE } else { &GEAR_WAVE_256 };
+    const GEAR_WAVE_256: [Color; 4] = [
+        Color::Indexed(123),
+        Color::Indexed(38),
+        Color::Indexed(31),
+        Color::Indexed(24),
+    ];
+    let wave = if supports_truecolor() {
+        &GEAR_WAVE
+    } else {
+        &GEAR_WAVE_256
+    };
     wave[(frame / 2 % 4) as usize]
 }
 
@@ -2467,7 +2700,9 @@ fn gear_color(frame: u128, animate: bool) -> Color {
 fn supports_truecolor() -> bool {
     static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
-        let colorterm = std::env::var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
+        let colorterm = std::env::var("COLORTERM")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let term = std::env::var("TERM").unwrap_or_default();
         colorterm.contains("truecolor") || colorterm.contains("24bit") || term.ends_with("direct")
     })
@@ -2645,7 +2880,11 @@ fn is_separator_cells(core: &str) -> bool {
 }
 
 fn clean_cell(cell: &str) -> String {
-    cell.trim().replace("**", "").replace('`', "").trim().to_string()
+    cell.trim()
+        .replace("**", "")
+        .replace('`', "")
+        .trim()
+        .to_string()
 }
 
 /// How many leading lines form one markdown table (at least two real rows).
@@ -2685,7 +2924,11 @@ fn wrap_cell(text: &str, width: u16) -> Vec<String> {
     let height = (text.chars().count() as u16).saturating_add(1).max(1);
     let area = Rect::new(0, 0, width, height);
     let mut buf = Buffer::empty(area);
-    Widget::render(Paragraph::new(text).wrap(Wrap { trim: false }), area, &mut buf);
+    Widget::render(
+        Paragraph::new(text).wrap(Wrap { trim: false }),
+        area,
+        &mut buf,
+    );
     let mut lines = buffer_lines(&buf);
     while lines.len() > 1 && lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
@@ -2754,7 +2997,9 @@ fn render_markdown_table(texts: &[String], width: usize) -> Vec<(usize, String)>
         return Vec::new();
     }
     let gutter = timestamp_prefix(&texts[0]).map(|p| (p.to_string(), display_width(p)));
-    let inner = width.saturating_sub(gutter.as_ref().map(|(_, g)| *g).unwrap_or(0)).max(1);
+    let inner = width
+        .saturating_sub(gutter.as_ref().map(|(_, g)| *g).unwrap_or(0))
+        .max(1);
     let cols = rows.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
     if cols == 0 {
         return Vec::new();
@@ -2798,7 +3043,13 @@ fn render_markdown_table(texts: &[String], width: usize) -> Vec<(usize, String)>
         .map(|cells| {
             let h = cells.iter().map(|c| c.len()).max().unwrap_or(1).max(1) as u16;
             body_h = body_h.saturating_add(h);
-            Row::new(cells.iter().map(|lines| lines.join("\n")).collect::<Vec<_>>()).height(h)
+            Row::new(
+                cells
+                    .iter()
+                    .map(|lines| lines.join("\n"))
+                    .collect::<Vec<_>>(),
+            )
+            .height(h)
         })
         .collect();
     let total_h = header_h.saturating_add(body_h).max(1);
@@ -2848,7 +3099,10 @@ fn wrap_chat_rows_flagged(texts: &[String], width: usize, think: &[bool]) -> Vec
     let mut rows = Vec::new();
     for (line, text) in texts.iter().enumerate() {
         let think = think.get(line).copied().unwrap_or(false);
-        let w = width.max(1).saturating_sub(if think { 2 } else { 0 }).max(1);
+        let w = width
+            .max(1)
+            .saturating_sub(if think { 2 } else { 0 })
+            .max(1);
         let chars: Vec<char> = text.chars().collect();
         if chars.is_empty() {
             rows.push(ChatRow {
@@ -2934,9 +3188,14 @@ fn wrap_segment(
             let next_word = last_space.map(|s| {
                 let word = &chars[s + 1..];
                 let until = word.iter().position(|&c| c == ' ').unwrap_or(word.len());
-                let (cols, wide) = word[..until].iter().fold((0usize, false), |(cols, wide), c| {
-                    (cols + display_width(&c.to_string()), wide || display_width(&c.to_string()) == 2)
-                });
+                let (cols, wide) = word[..until]
+                    .iter()
+                    .fold((0usize, false), |(cols, wide), c| {
+                        (
+                            cols + display_width(&c.to_string()),
+                            wide || display_width(&c.to_string()) == 2,
+                        )
+                    });
                 (cols, wide)
             });
             let long_cjk = next_word.is_some_and(|(word_w, wide)| word_w > w / 2 && wide);
@@ -3618,7 +3877,10 @@ impl App {
             model_flash_until: None,
             effort: "off".into(),
             // until serve says what the model takes (hello): the commonest levels
-            efforts: ["low", "medium", "high"].iter().map(|s| s.to_string()).collect(),
+            efforts: ["low", "medium", "high"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
             effort_memory: std::collections::HashMap::new(),
             language: crate::lang::Language::Auto,
             language_pinned: false,
@@ -3662,7 +3924,9 @@ impl App {
     }
 
     fn tps_text(&self) -> String {
-        self.last_tps.map(|v| format!("{v:.1} tok/s")).unwrap_or_default()
+        self.last_tps
+            .map(|v| format!("{v:.1} tok/s"))
+            .unwrap_or_default()
     }
 
     pub fn mouse_enabled(&self) -> bool {
@@ -3709,7 +3973,9 @@ impl App {
     /// a user-driven switch (/resume, picker, /new, /fork): remember where we came from
     fn switch_session(&mut self, target: Option<String>) {
         let cur = self.session_full.clone();
-        let same = target.as_deref().is_some_and(|t| !t.is_empty() && cur.starts_with(t));
+        let same = target
+            .as_deref()
+            .is_some_and(|t| !t.is_empty() && cur.starts_with(t));
         if !cur.is_empty() && !same {
             self.nav_back.push(cur);
             self.nav_forward.clear();
@@ -3725,7 +3991,11 @@ impl App {
             (&mut self.nav_back, &mut self.nav_forward)
         };
         let Some(id) = from.pop() else {
-            let msg = if forward { t("没有可前进的会话", "No session to go forward to") } else { t("没有可返回的会话", "No session to go back to") };
+            let msg = if forward {
+                t("没有可前进的会话", "No session to go forward to")
+            } else {
+                t("没有可返回的会话", "No session to go back to")
+            };
             self.push(msg, Tone::Muted);
             return;
         };
@@ -3734,7 +4004,10 @@ impl App {
         }
         let arrow = if forward { "→" } else { "←" };
         let short = short_session(&id).to_string();
-        self.push(tr!("{arrow} 切换到会话 {short} …" | "{arrow} switching to session {short} …"), Tone::Muted);
+        self.push(
+            tr!("{arrow} 切换到会话 {short} …" | "{arrow} switching to session {short} …"),
+            Tone::Muted,
+        );
         self.respawn_into(Some(id));
     }
 
@@ -3790,15 +4063,38 @@ impl App {
     }
 
     /// Send /handoff (`HandoffTarget`) or /takeover (`TakeoverSource`) for `session`.
-    fn send_transfer(&mut self, purpose: PickerKind, session: &str, note: &str, full: bool, run: bool, serve: &mut Serve) {
+    fn send_transfer(
+        &mut self,
+        purpose: PickerKind,
+        session: &str,
+        note: &str,
+        full: bool,
+        run: bool,
+        serve: &mut Serve,
+    ) {
         let full = full && purpose == PickerKind::HandoffTarget;
         let run = run && purpose == PickerKind::HandoffTarget;
         let (cmd, pending, msg) = if full {
-            ("handoff", Pending::Handoff, t("⇢ 正在复制完整对话记录…", "⇢ Copying the full transcript…"))
+            (
+                "handoff",
+                Pending::Handoff,
+                t("⇢ 正在复制完整对话记录…", "⇢ Copying the full transcript…"),
+            )
         } else if purpose == PickerKind::HandoffTarget {
-            ("handoff", Pending::Handoff, t("⇢ 正在生成进展摘要…", "⇢ Writing the brief…"))
+            (
+                "handoff",
+                Pending::Handoff,
+                t("⇢ 正在生成进展摘要…", "⇢ Writing the brief…"),
+            )
         } else {
-            ("takeover", Pending::Takeover, t("⇠ 正在读取并总结该会话…", "⇠ Reading and summarizing that session…"))
+            (
+                "takeover",
+                Pending::Takeover,
+                t(
+                    "⇠ 正在读取并总结该会话…",
+                    "⇠ Reading and summarizing that session…",
+                ),
+            )
         };
         let mut extra = vec![("session", Value::String(session.to_string()))];
         if !note.is_empty() {
@@ -3972,7 +4268,11 @@ impl App {
             // re-walked the rows with a naive wrap that ignored bubble borders, drifted
             // several lines below the click, and opened whatever output-bearing line
             // happened to sit there; plain prose and notices must do nothing.)
-            if let Some(l) = self.chat_lines().get(li).filter(|l| l.output.is_some() || l.call.is_some()) {
+            if let Some(l) = self
+                .chat_lines()
+                .get(li)
+                .filter(|l| l.output.is_some() || l.call.is_some())
+            {
                 self.open_line_viewer_quiet(l.source_index);
             }
         }
@@ -4027,7 +4327,13 @@ impl App {
     /// 3 原样重发
     fn prompt_menu_resend(&mut self, serve: &mut Serve) {
         if let Some(original) = self.prompt_original() {
-            self.push(t("↻ 原样重发（忙碌时自动排队）", "↻ Resent as it was (queued while busy)"), Tone::Muted);
+            self.push(
+                t(
+                    "↻ 原样重发（忙碌时自动排队）",
+                    "↻ Resent as it was (queued while busy)",
+                ),
+                Tone::Muted,
+            );
             self.submit_text(serve, original, vec![]);
         }
         self.prompt_menu = None;
@@ -4146,9 +4452,9 @@ impl App {
                 return;
             }
             let now = std::time::Instant::now();
-            let double = self.chat_last_click.is_some_and(|(t, r)| {
-                r == row && now.duration_since(t).as_millis() < 400
-            });
+            let double = self
+                .chat_last_click
+                .is_some_and(|(t, r)| r == row && now.duration_since(t).as_millis() < 400);
             self.chat_last_click = Some((now, row));
             if double {
                 self.chat_click(row, column, chat_y);
@@ -4159,7 +4465,9 @@ impl App {
             match self.copy_to_clipboard(&text) {
                 Ok(()) => {
                     let n = text.chars().filter(|c| *c != '\n').count();
-                    self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
+                    self.toast(tr!(
+                        "已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"
+                    ));
                 }
                 Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
             }
@@ -4168,13 +4476,23 @@ impl App {
             let label = t("发送到输入框", "Send to input");
             let w = (display_width(label) + 4) as u16; // "[ " + label + " ]"
             let right = self.chat_area.x + self.chat_area.width.saturating_sub(w);
-            let x = column.saturating_add(1).clamp(self.chat_area.x, right.max(self.chat_area.x));
+            let x = column
+                .saturating_add(1)
+                .clamp(self.chat_area.x, right.max(self.chat_area.x));
             let y = if row + 1 < self.chat_area.bottom() {
                 row + 1
             } else {
                 row.saturating_sub(1)
             };
-            self.sel_send = Some((text, Rect { x, y, width: w, height: 1 }));
+            self.sel_send = Some((
+                text,
+                Rect {
+                    x,
+                    y,
+                    width: w,
+                    height: 1,
+                },
+            ));
         }
     }
 
@@ -4258,7 +4576,11 @@ impl App {
 
     /// The toast still on screen, if any (expired ones are dropped).
     fn live_toast(&mut self) -> Option<&str> {
-        if self.toast.as_ref().is_some_and(|(_, at)| at.elapsed().as_millis() >= TOAST_MS) {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|(_, at)| at.elapsed().as_millis() >= TOAST_MS)
+        {
             self.toast = None;
         }
         self.toast.as_ref().map(|(t, _)| t.as_str())
@@ -4268,7 +4590,9 @@ impl App {
         match self.copy_to_clipboard(text) {
             Ok(()) => {
                 let n = text.chars().filter(|c| *c != '\n').count();
-                self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
+                self.toast(tr!(
+                    "已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"
+                ));
             }
             Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
         }
@@ -4289,9 +4613,9 @@ impl App {
     /// The collapsed text paste the cursor rests on (pastes are atomic, so the leading
     /// edge counts as "on" it): Enter expands it and the preview box shows it.
     fn cursor_paste(&self) -> Option<usize> {
-        self.pastes
-            .iter()
-            .position(|p| p.image.is_none() && !p.expanded && self.cursor >= p.start && self.cursor < p.end)
+        self.pastes.iter().position(|p| {
+            p.image.is_none() && !p.expanded && self.cursor >= p.start && self.cursor < p.end
+        })
     }
 
     /// Which paste gets the hover/cursor preview box: the cursor's first, else the mouse's.
@@ -4299,8 +4623,11 @@ impl App {
         if let Some(i) = self.cursor_paste() {
             return Some(i);
         }
-        self.paste_hover
-            .filter(|&i| self.pastes.get(i).is_some_and(|p| p.image.is_none() && !p.expanded))
+        self.paste_hover.filter(|&i| {
+            self.pastes
+                .get(i)
+                .is_some_and(|p| p.image.is_none() && !p.expanded)
+        })
     }
 
     fn input_press(&mut self, row: u16, column: u16) {
@@ -4372,7 +4699,9 @@ impl App {
         let mut kept: Vec<String> = Vec::new();
         for o in options {
             if !markers::option_says_something(&o)
-                || kept.iter().any(|k| markers::option_key(k) == markers::option_key(&o))
+                || kept
+                    .iter()
+                    .any(|k| markers::option_key(k) == markers::option_key(&o))
             {
                 continue;
             }
@@ -4382,7 +4711,12 @@ impl App {
             return;
         }
         if let Some(c) = self.choices.as_mut() {
-            let norm = |x: &str| x.trim().trim_end_matches(['?', '？', '.', '。', '!', '！']).trim().to_lowercase();
+            let norm = |x: &str| {
+                x.trim()
+                    .trim_end_matches(['?', '？', '.', '。', '!', '！'])
+                    .trim()
+                    .to_lowercase()
+            };
             for o in kept {
                 if c.options.len() >= 9 {
                     break;
@@ -4391,15 +4725,30 @@ impl App {
                     norm(&opt.label) == norm(&o)
                         || markers::option_key(&opt.label) == markers::option_key(&o)
                 }) {
-                    c.options.push(ChoiceOption { label: o, note: None, act: None });
+                    c.options.push(ChoiceOption {
+                        label: o,
+                        note: None,
+                        act: None,
+                    });
                 }
             }
             return;
         }
         self.choices = Some(Choices {
-            question: t("可能的下一句 · 选一条即发送", "Likely next replies · picking one sends it").to_string(),
+            question: t(
+                "可能的下一句 · 选一条即发送",
+                "Likely next replies · picking one sends it",
+            )
+            .to_string(),
             preview: Vec::new(),
-            options: kept.into_iter().map(|label| ChoiceOption { label, note: None, act: None }).collect(),
+            options: kept
+                .into_iter()
+                .map(|label| ChoiceOption {
+                    label,
+                    note: None,
+                    act: None,
+                })
+                .collect(),
             sel: 0,
             suggest: None,
             predicted: true,
@@ -4421,7 +4770,8 @@ impl App {
                 .map(|(i, o)| format!("{}. {}", i + 1, o.label))
                 .collect();
             let prompt = tr!(
-                "请逐项详细解释这组选项：\n{}\n对每一项说明：它具体会做什么、做了之后发生什么（含风险与代价）、什么情况下该选它。解释完成后，把同一组选项再用 ?choice 块原样给出（若解释让你发现某项表述有误导，可修正措辞后给出完整选项组），不要引入新选项。" | "Explain each of these options in detail:\n{}\nFor each one say: what it concretely does, what happens afterwards (including risks and costs), and when to choose it. When the explanation is done, give the same set of options again, unchanged, as a ?choice block (if writing the explanation shows that an option is misleading, fix its wording and then give the complete set); do not introduce new options.",
+                "请逐项详细解释这组选项：\n{}\n对每一项说明：它具体会做什么、做了之后发生什么（含风险与代价）、什么情况下该选它。解释完成后，把同一组选项再用 ?choice 块原样给出（若解释让你发现某项表述有误导，可修正措辞后给出完整选项组），不要引入新选项。"
+                    | "Explain each of these options in detail:\n{}\nFor each one say: what it concretely does, what happens afterwards (including risks and costs), and when to choose it. When the explanation is done, give the same set of options again, unchanged, as a ?choice block (if writing the explanation shows that an option is misleading, fix its wording and then give the complete set); do not introduce new options.",
                 numbered.join("\n")
             );
             self.submit_text(serve, prompt, vec![]);
@@ -4439,7 +4789,11 @@ impl App {
         if let Some(text) = &c.suggest {
             self.retire_panel_item(&c);
             if pick.label == t("接受", "Accept") {
-                self.submit_text(serve, tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"), vec![]);
+                self.submit_text(
+                    serve,
+                    tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
+                    vec![],
+                );
             } else {
                 self.arm_pending_panel();
             }
@@ -4472,9 +4826,15 @@ impl App {
     /// turn that answered it. The lead-in is matched against the panel on screen first, then
     /// against every parked ask, so a panel replaced since Tab is still retired.
     fn retire_answered_ask(&mut self, sent: &str, bare: &str) {
-        let Some(lead) = sent.strip_suffix(bare) else { return };
+        let Some(lead) = sent.strip_suffix(bare) else {
+            return;
+        };
         let lead = lead.trim_end();
-        let quotes = |q: &str| ChatLang::ALL.iter().any(|&l| Self::amend_lead(q, l).trim_end() == lead);
+        let quotes = |q: &str| {
+            ChatLang::ALL
+                .iter()
+                .any(|&l| Self::amend_lead(q, l).trim_end() == lead)
+        };
         if let Some(c) = self.choices.clone()
             && quotes(&c.question)
         {
@@ -4495,7 +4855,12 @@ impl App {
     /// 接受/忽略 pair — suggestions get the same immediate affordance as choices.
     fn arm_pending_panel(&mut self) {
         // a predictions panel steps aside for a suggestion: it is a guess, not an ask
-        if self.busy || self.choices.as_ref().is_some_and(|c| !c.predicted && !c.quick) {
+        if self.busy
+            || self
+                .choices
+                .as_ref()
+                .is_some_and(|c| !c.predicted && !c.quick)
+        {
             return;
         }
         if let Some(text) = self.todos.iter().find_map(|t| match &t.kind {
@@ -4508,10 +4873,14 @@ impl App {
                 options: vec![
                     ChoiceOption {
                         label: t("接受", "Accept").into(),
-                        note: None, act: None },
+                        note: None,
+                        act: None,
+                    },
                     ChoiceOption {
                         label: t("忽略", "Dismiss").into(),
-                        note: None, act: None },
+                        note: None,
+                        act: None,
+                    },
                 ],
                 sel: 0,
                 suggest: Some(text),
@@ -4557,7 +4926,10 @@ impl App {
                 self.todos.remove(i);
                 self.save_notes();
                 let head: String = text.chars().take(40).collect();
-                self.push(tr!("✓ 待办完成：{head}" | "✓ To-do done: {head}"), Tone::Success);
+                self.push(
+                    tr!("✓ 待办完成：{head}" | "✓ To-do done: {head}"),
+                    Tone::Success,
+                );
             }
         }
     }
@@ -4565,7 +4937,11 @@ impl App {
     fn run_suggestion(&mut self, serve: &mut Serve, idx: usize) {
         if let Some(TodoKind::Suggest { text }) = self.todos.get(idx).map(|t| t.kind.clone()) {
             self.todos.remove(idx);
-            self.submit_text(serve, tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"), vec![]);
+            self.submit_text(
+                serve,
+                tr!("请执行这条建议：{text}" | "Please carry out this suggestion: {text}"),
+                vec![],
+            );
         }
     }
 
@@ -4698,9 +5074,14 @@ impl App {
                 }
             }
             KeyCode::Enter if n > 0 => {
-                let text = self
-                    .problem_at(sel)
-                    .map(|(f, p)| tr!("请修复 @{}#{}：{}" | "Please fix @{}#{}: {}", f.file, p.line, p.message));
+                let text = self.problem_at(sel).map(|(f, p)| {
+                    tr!(
+                        "请修复 @{}#{}：{}" | "Please fix @{}#{}: {}",
+                        f.file,
+                        p.line,
+                        p.message
+                    )
+                });
                 if let Some(text) = text {
                     self.close_problems();
                     self.input = text.chars().collect();
@@ -4761,7 +5142,9 @@ impl App {
     }
 
     fn save_notes(&self) {
-        let Some(file) = self.notes_file() else { return };
+        let Some(file) = self.notes_file() else {
+            return;
+        };
         let notes: Vec<(String, bool)> = self
             .todos
             .iter()
@@ -4779,10 +5162,18 @@ impl App {
         } else {
             all.insert(
                 self.notes_key(),
-                Value::Array(notes.into_iter().map(|(t, d)| json!({ "text": t, "done": d })).collect()),
+                Value::Array(
+                    notes
+                        .into_iter()
+                        .map(|(t, d)| json!({ "text": t, "done": d }))
+                        .collect(),
+                ),
             );
         }
-        let _ = fs::write(&file, serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default());
+        let _ = fs::write(
+            &file,
+            serde_json::to_string_pretty(&Value::Object(all)).unwrap_or_default(),
+        );
     }
 
     /// Load this directory's saved notes (once, when the serve cwd is first known).
@@ -4808,7 +5199,9 @@ impl App {
     }
 
     fn save_panel_flag(&self, on: bool) {
-        let Some(file) = self.notes_file() else { return };
+        let Some(file) = self.notes_file() else {
+            return;
+        };
         let mut all: serde_json::Map<String, Value> = fs::read_to_string(&file)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -4817,11 +5210,16 @@ impl App {
         if let Some(dir) = file.parent() {
             let _ = fs::create_dir_all(dir);
         }
-        let _ = fs::write(&file, serde_json::to_string(&Value::Object(all)).unwrap_or_default());
+        let _ = fs::write(
+            &file,
+            serde_json::to_string(&Value::Object(all)).unwrap_or_default(),
+        );
     }
 
     fn load_notes(&mut self) {
-        let Some(file) = self.notes_file() else { return };
+        let Some(file) = self.notes_file() else {
+            return;
+        };
         if self.notes_loaded {
             return;
         }
@@ -4833,7 +5231,9 @@ impl App {
         if let Some(on) = all.get("panel").and_then(|v| v["on"].as_bool()) {
             self.todo_persist = on;
         }
-        let Some(list) = all.get(&self.notes_key()).and_then(|v| v.as_array()) else { return };
+        let Some(list) = all.get(&self.notes_key()).and_then(|v| v.as_array()) else {
+            return;
+        };
         let mut at = note_slot(&self.todos);
         let mut purged = false;
         for n in list {
@@ -4845,7 +5245,12 @@ impl App {
                 }
                 self.todos.insert(
                     at,
-                    TodoItem { kind: TodoKind::Note { text: text.to_string(), done } },
+                    TodoItem {
+                        kind: TodoKind::Note {
+                            text: text.to_string(),
+                            done,
+                        },
+                    },
                 );
                 at += 1;
             }
@@ -4875,7 +5280,10 @@ impl App {
     fn todo_update(&mut self, serve: &mut Serve) {
         if self.todos.is_empty() {
             self.push(
-                t("待办是空的 · /todo <内容> 先记一条", "nothing on the list · /todo <text> adds one"),
+                t(
+                    "待办是空的 · /todo <内容> 先记一条",
+                    "nothing on the list · /todo <text> adds one",
+                ),
                 Tone::Muted,
             );
             return;
@@ -4913,7 +5321,11 @@ Then say briefly why you decided that way (which rows were already solved along 
 Both blocks are a marker alone on its line followed by its entries; emit `?prune` only if something should go, and `?todos` only if something should be added."
         );
         self.todo_review = self.todos.clone();
-        self.commit_prompt(serve, &prompt, Some(t("更新待办", "update to-dos").to_string()));
+        self.commit_prompt(
+            serve,
+            &prompt,
+            Some(t("更新待办", "update to-dos").to_string()),
+        );
     }
 
     /// Apply a `?prune` block: retire the rows the review named.
@@ -4931,7 +5343,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn prune_todos(&mut self, nums: &[usize]) {
         if self.todo_review.is_empty() {
             self.push(
-                t("跳过 ?prune：没有待复核的清单（/todo update 才会生成）", "ignored ?prune: no review is pending (/todo update starts one)"),
+                t(
+                    "跳过 ?prune：没有待复核的清单（/todo update 才会生成）",
+                    "ignored ?prune: no review is pending (/todo update starts one)",
+                ),
                 Tone::Muted,
             );
             return;
@@ -4940,7 +5355,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let mut missed = 0usize;
         for &n in nums {
             match self.todo_review.get(n.saturating_sub(1)) {
-                Some(item) if !doomed.iter().any(|d| d.kind == item.kind) => doomed.push(item.clone()),
+                Some(item) if !doomed.iter().any(|d| d.kind == item.kind) => {
+                    doomed.push(item.clone())
+                }
                 Some(_) => {}
                 None => missed += 1,
             }
@@ -4949,7 +5366,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if doomed.is_empty() {
             let n = nums.len();
             self.push(
-                tr!("`?prune` 里的编号都不在那份清单里（{n} 个编号）" | "none of the `?prune` numbers were on that list ({n} numbers)"),
+                tr!("`?prune` 里的编号都不在那份清单里（{n} 个编号）"
+                    | "none of the `?prune` numbers were on that list ({n} numbers)"),
                 Tone::Warning,
             );
             return;
@@ -4979,7 +5397,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         if missed > 0 {
             self.push(
-                tr!("  （{missed} 个编号不在清单上，已忽略）" | "  ({missed} numbers were off the list and ignored)"),
+                tr!("  （{missed} 个编号不在清单上，已忽略）"
+                    | "  ({missed} numbers were off the list and ignored)"),
                 Tone::Muted,
             );
         }
@@ -5010,46 +5429,65 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             TodoAction::Run(i) => self.run_suggestion(serve, i),
             TodoAction::Done(i) => {
                 // a finished note leaves the list entirely — no struck-through archive
-                if matches!(self.todos.get(i).map(|t| &t.kind), Some(TodoKind::Note { .. })) {
+                if matches!(
+                    self.todos.get(i).map(|t| &t.kind),
+                    Some(TodoKind::Note { .. })
+                ) {
                     let head: String = match &self.todos[i].kind {
                         TodoKind::Note { text, .. } => text.chars().take(40).collect(),
                         _ => String::new(),
                     };
                     self.todos.remove(i);
                     self.save_notes();
-                    self.push(tr!("✓ 待办完成，已移出列表：{head}" | "✓ To-do done, removed from the list: {head}"), Tone::Success);
+                    self.push(
+                        tr!("✓ 待办完成，已移出列表：{head}"
+                            | "✓ To-do done, removed from the list: {head}"),
+                        Tone::Success,
+                    );
                 }
             }
             TodoAction::Work(i) => {
                 // go do it: the note's words become the next prompt, but it STAYS in the list
                 // while it is worked — the model marks it done (?done) when the work is
                 // actually finished, not the Enter that sent it
-                if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone()) {
+                if let Some(TodoKind::Note { text, .. }) = self.todos.get(i).map(|t| t.kind.clone())
+                {
                     self.working_todo = Some(text.clone());
                     // the ?done instruction rides to the model only: the chat, the queue and
                     // the history redraw after /restart or /resume show the note as written
                     let prompt = tr!(
-                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾输出 ?done —— 单独一行或放在句子末尾都行；未完成不要输出。）" |
-                        "{text}\n\n(To-do task: actually complete it; when it is done, put `?done` at the end of your reply — on its own line or closing a sentence; do not emit it if it is not done.)"
+                        "{text}\n\n（待办任务：请实际完成它；完成后在回复末尾输出 ?done —— 单独一行或放在句子末尾都行；未完成不要输出。）"
+                            | "{text}\n\n(To-do task: actually complete it; when it is done, put `?done` at the end of your reply — on its own line or closing a sentence; do not emit it if it is not done.)"
                     );
                     self.commit_prompt(serve, &prompt, Some(text));
                 }
             }
             TodoAction::SomedayUp(i) => {
-                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else { return };
+                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else {
+                    return;
+                };
                 // it becomes a note here and is removed from the global list; the note is
                 // saved with this directory's others, so the idea is not lost in the move
-                self.todos.insert(note_slot(&self.todos), TodoItem::note(&text));
+                self.todos
+                    .insert(note_slot(&self.todos), TodoItem::note(&text));
                 self.save_notes();
                 let id2 = serve.command("someday", vec![("removeId", Value::String(id))]);
                 self.pending.push((id2, Pending::Someday));
-                self.push(tr!("已转入待办：{text}" | "Moved to the to-do list: {text}"), Tone::Success);
+                self.push(
+                    tr!("已转入待办：{text}" | "Moved to the to-do list: {text}"),
+                    Tone::Success,
+                );
             }
             TodoAction::SomedayDrop(i) => {
-                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else { return };
+                let Some((_, id, _, text)) = self.someday_items.get(i).cloned() else {
+                    return;
+                };
                 let id2 = serve.command("someday", vec![("removeId", Value::String(id))]);
                 self.pending.push((id2, Pending::Someday));
-                self.push(tr!("已移除备查：{text}" | "Removed from the kept list: {text}"), Tone::Muted);
+                self.push(
+                    tr!("已移除备查：{text}" | "Removed from the kept list: {text}"),
+                    Tone::Muted,
+                );
             }
             TodoAction::Drop(i) => {
                 if i < self.todos.len() {
@@ -5151,11 +5589,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if let Some(list) = d["servers"].as_array() {
             for s in list {
                 let connected = s["connected"].as_bool().unwrap_or(false);
-                let target = s["target"].as_str().unwrap_or("").chars().take(90).collect::<String>();
+                let target = s["target"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take(90)
+                    .collect::<String>();
                 text.push_str(&format!(
                     "  {} {}\n",
                     s["name"].as_str().unwrap_or("?"),
-                    if connected { t("· 已连接", "· connected") } else { t("· 未连接", "· not connected") }
+                    if connected {
+                        t("· 已连接", "· connected")
+                    } else {
+                        t("· 未连接", "· not connected")
+                    }
                 ));
                 if !target.is_empty() {
                     text.push_str(&format!("      {target}\n"));
@@ -5169,7 +5616,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if d["servers"].as_array().is_none_or(|a| a.is_empty()) {
             text.push_str(t("  （无）\n", "  (none)\n"));
         }
-        text.push_str(t("\n工具以 mcp_<server>_<tool> 形式出现在模型工具表里\n", "\nTools appear in the model's tool list as mcp_<server>_<tool>\n"));
+        text.push_str(t(
+            "\n工具以 mcp_<server>_<tool> 形式出现在模型工具表里\n",
+            "\nTools appear in the model's tool list as mcp_<server>_<tool>\n",
+        ));
         if let Some(list) = d["catalog"].as_array()
             && !list.is_empty()
         {
@@ -5182,11 +5632,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "  {:<10} {}{}\n",
                     format!("/mcp add {}", c["id"].as_str().unwrap_or("?")),
                     c["description"].as_str().unwrap_or(""),
-                    if added { t("  ✓ 已添加", "  ✓ added") } else { "" }
+                    if added {
+                        t("  ✓ 已添加", "  ✓ added")
+                    } else {
+                        ""
+                    }
                 ));
                 let auth = c["auth"].as_str().unwrap_or("none");
                 if auth != "none" {
-                    text.push_str(&tr!("              需要：{auth}\n" | "              needs: {auth}\n"));
+                    text.push_str(&tr!(
+                        "              需要：{auth}\n" | "              needs: {auth}\n"
+                    ));
                 }
             }
         }
@@ -5202,9 +5658,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             QueueAction::Remove(i) => {
                 if let Some(q) = self.local_queue.get(i).cloned() {
                     self.local_queue.remove(i);
-                    let head: String =
-                        q.text.lines().next().unwrap_or("").chars().take(40).collect();
-                    self.push(tr!("已移除排队 #{}：{head}" | "Removed queued #{}: {head}", i + 1), Tone::Muted);
+                    let head: String = q
+                        .text
+                        .lines()
+                        .next()
+                        .unwrap_or("")
+                        .chars()
+                        .take(40)
+                        .collect();
+                    self.push(
+                        tr!(
+                            "已移除排队 #{}：{head}" | "Removed queued #{}: {head}",
+                            i + 1
+                        ),
+                        Tone::Muted,
+                    );
                 }
             }
             QueueAction::Edit(i) => self.edit_queued(i),
@@ -5212,7 +5680,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             QueueAction::ClearAll => {
                 let n = self.local_queue.len();
                 self.local_queue.clear();
-                self.push(tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"), Tone::Muted);
+                self.push(
+                    tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"),
+                    Tone::Muted,
+                );
             }
         }
         self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
@@ -5274,7 +5745,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn queue_supplement_all(&mut self, serve: &mut Serve) {
         if !self.busy {
             self.push(
-                t("当前没有进行中的回合 — 排队会在回合结束后依次发送", "No turn is running — the queue is sent in order after the turn ends"),
+                t(
+                    "当前没有进行中的回合 — 排队会在回合结束后依次发送",
+                    "No turn is running — the queue is sent in order after the turn ends",
+                ),
                 Tone::Muted,
             );
             return;
@@ -5285,7 +5759,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         // one steer carrying them all, in order: one next message, not n stops
         let all = std::mem::take(&mut self.local_queue);
-        let text = all.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n\n");
+        let text = all
+            .iter()
+            .map(|q| q.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
         let images = all.iter().flat_map(|q| q.images.clone()).collect();
         let id = serve.command("steer", prompt_extras(text, images));
         self.pending.push((id, Pending::Steer));
@@ -5342,7 +5820,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 cursor: self.cursor,
                 pastes: std::mem::take(&mut self.pastes),
             });
-            self.push(t("草稿已暂存 · ctrl+s 恢复", "Draft stashed · ctrl+s brings it back"), Tone::Muted);
+            self.push(
+                t(
+                    "草稿已暂存 · ctrl+s 恢复",
+                    "Draft stashed · ctrl+s brings it back",
+                ),
+                Tone::Muted,
+            );
         }
         self.local_queue.remove(idx);
         self.clear_input();
@@ -5350,10 +5834,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // each marker becomes its path again, in order, and the path becomes its chip
         let mut text: String = q.text.clone();
         for (n, path) in q.images.iter().enumerate() {
-            let markers = [
-                format!("[图片 #{}]", n + 1),
-                format!("[Image #{}]", n + 1),
-            ];
+            let markers = [format!("[图片 #{}]", n + 1), format!("[Image #{}]", n + 1)];
             for m in markers {
                 if let Some(i) = text.find(&m) {
                     text.replace_range(i..i + m.len(), path);
@@ -5380,9 +5861,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         self.cursor = self.input.len();
         self.queue_sel = self.queue_sel.min(self.local_queue.len().saturating_sub(1));
-        let head: String = q.text.lines().next().unwrap_or("").chars().take(40).collect();
+        let head: String = q
+            .text
+            .lines()
+            .next()
+            .unwrap_or("")
+            .chars()
+            .take(40)
+            .collect();
         self.push(
-            tr!("✎ 排队 #{} 已取回输入框：{head} · 改完再发送" | "✎ Queued #{} is back in the input box: {head} · edit, then send", idx + 1),
+            tr!(
+                "✎ 排队 #{} 已取回输入框：{head} · 改完再发送"
+                    | "✎ Queued #{} is back in the input box: {head} · edit, then send",
+                idx + 1
+            ),
             Tone::Muted,
         );
     }
@@ -5406,7 +5898,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.queue_manage {
             return 0;
         }
-        (self.local_queue.len().min(10) as u16 + 1).min(term_h / 3).max(3)
+        (self.local_queue.len().min(10) as u16 + 1)
+            .min(term_h / 3)
+            .max(3)
     }
 
     /// Rows the /problems manager takes inside the input box: one per diagnostic (twelve
@@ -5415,7 +5909,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.problems_manage {
             return 0;
         }
-        (self.problem_count().min(12) as u16 + 1).min(term_h / 3).max(3)
+        (self.problem_count().min(12) as u16 + 1)
+            .min(term_h / 3)
+            .max(3)
     }
 
     /// Only one manager fits the box's rule: `/todo`, `/queue` and `/problems` are mutually
@@ -5480,7 +5976,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// A question is on screen (the panel holds the box's rule): other panels step aside.
     fn choices_pending(&self) -> bool {
-        self.choices.as_ref().is_some_and(|_| !self.choices_collapsed)
+        self.choices
+            .as_ref()
+            .is_some_and(|_| !self.choices_collapsed)
     }
 
     /// Rows the input's note takes: as many as its text wraps to, within what the screen
@@ -5503,7 +6001,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // longer than that is scrolled, not squeezed in
         let h = want.min(term_h / 2).max(4);
         note.visible = h.saturating_sub(2) as usize;
-        note.scroll = note.scroll.min(note.rows.len().saturating_sub(note.visible));
+        note.scroll = note
+            .scroll
+            .min(note.rows.len().saturating_sub(note.visible));
         h
     }
 
@@ -5511,7 +6011,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// chip; clicking it is the deliberate "let me see it" gesture.
     fn open_image(&mut self, path: &str) {
         if cfg!(test) {
-            self.push(tr!("▣ 打开图片 {path}" | "▣ Opening image {path}"), Tone::Muted);
+            self.push(
+                tr!("▣ 打开图片 {path}" | "▣ Opening image {path}"),
+                Tone::Muted,
+            );
             return;
         }
         #[cfg(target_os = "macos")]
@@ -5525,8 +6028,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_) => self.push(tr!("▣ 已用系统查看器打开图片：{path}" | "▣ Opened the image in the system viewer: {path}"), Tone::Muted),
-            Err(e) => self.push(tr!("无法打开图片 {path}：{e}" | "Cannot open image {path}: {e}"), Tone::Error),
+            Ok(_) => self.push(
+                tr!("▣ 已用系统查看器打开图片：{path}"
+                    | "▣ Opened the image in the system viewer: {path}"),
+                Tone::Muted,
+            ),
+            Err(e) => self.push(
+                tr!("无法打开图片 {path}：{e}" | "Cannot open image {path}: {e}"),
+                Tone::Error,
+            ),
         }
     }
 
@@ -5534,7 +6044,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// Windows, xdg-open elsewhere.
     fn open_dir(&mut self, path: &str) {
         if cfg!(test) {
-            self.push(tr!("📂 打开目录 {path}" | "📂 Opening directory {path}"), Tone::Muted);
+            self.push(
+                tr!("📂 打开目录 {path}" | "📂 Opening directory {path}"),
+                Tone::Muted,
+            );
             return;
         }
         #[cfg(target_os = "macos")]
@@ -5550,8 +6063,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .stderr(Stdio::null())
             .spawn()
         {
-            Ok(_) => self.push(tr!("📂 已在文件管理器打开：{path}" | "📂 Opened in the file manager: {path}"), Tone::Muted),
-            Err(e) => self.push(tr!("无法打开目录 {path}：{e}" | "Cannot open directory {path}: {e}"), Tone::Error),
+            Ok(_) => self.push(
+                tr!("📂 已在文件管理器打开：{path}" | "📂 Opened in the file manager: {path}"),
+                Tone::Muted,
+            ),
+            Err(e) => self.push(
+                tr!("无法打开目录 {path}：{e}" | "Cannot open directory {path}: {e}"),
+                Tone::Error,
+            ),
         }
     }
 
@@ -5578,15 +6097,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Ok(body) => {
                 let capped = if body.len() > 200_000 {
                     tr!(
-                        "{}\n…[文件过大，仅显示前 200KB]" | "{}\n…[file too large, only the first 200 KB are shown]",
+                        "{}\n…[文件过大，仅显示前 200KB]"
+                            | "{}\n…[file too large, only the first 200 KB are shown]",
                         body.chars().take(200_000).collect::<String>()
                     )
                 } else {
                     body
                 };
-                self.viewer = Some(Viewer::read_only(tr!("文件 · {target}" | "File · {target}"), capped));
+                self.viewer = Some(Viewer::read_only(
+                    tr!("文件 · {target}" | "File · {target}"),
+                    capped,
+                ));
             }
-            Err(e) => self.push(tr!("无法读取 {target}：{e}" | "Cannot read {target}: {e}"), Tone::Error),
+            Err(e) => self.push(
+                tr!("无法读取 {target}：{e}" | "Cannot read {target}: {e}"),
+                Tone::Error,
+            ),
         }
     }
 
@@ -5646,7 +6172,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return;
         }
         let line = tr!(
-            "排队保留 {} 条（中断后自动继续）· /queue clear 全清" | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
+            "排队保留 {} 条（中断后自动继续）· /queue clear 全清"
+                | "{} prompts stay queued (they continue after an interrupt) · /queue clear empties the queue",
             self.local_queue.len()
         );
         let said = self.lines.last().is_some_and(|l| l.text == line);
@@ -5741,7 +6268,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if first.starts_with(t("❯ [粘贴", "❯ [Pasted")) {
             t("粘贴上下文", "Pasted context").into()
         } else if let Some(tool) = first.strip_prefix("⚙ ") {
-            tr!("工具输出 · {}" | "Tool output · {}", tool.chars().take(48).collect::<String>())
+            tr!(
+                "工具输出 · {}" | "Tool output · {}",
+                tool.chars().take(48).collect::<String>()
+            )
         } else {
             first.chars().take(64).collect()
         }
@@ -5769,10 +6299,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.picker = Some(Picker::new(
                     PickerKind::NvimBackend,
                     vec![
-                        item("once", t("仅此次使用 Neovim 只读", "View once in Neovim, read-only"), t("本次打开，下次仍询问", "Opens it this time; asks again next time")),
-                        item("always", t("以后都使用 Neovim 只读", "Always view in Neovim, read-only"), t("保存到配置", "Saved in the config")),
-                        item("edit", t("本次使用 Neovim 编辑", "Edit in Neovim this time"), t("保存后选择如何处理修改", "After saving, choose what to do with the changes")),
-                        item("internal", t("以后都用内置查看器", "Always use the built-in viewer"), t("存到配置，不启动外部编辑器", "Saved in the config; no external editor is started")),
+                        item(
+                            "once",
+                            t("仅此次使用 Neovim 只读", "View once in Neovim, read-only"),
+                            t(
+                                "本次打开，下次仍询问",
+                                "Opens it this time; asks again next time",
+                            ),
+                        ),
+                        item(
+                            "always",
+                            t("以后都使用 Neovim 只读", "Always view in Neovim, read-only"),
+                            t("保存到配置", "Saved in the config"),
+                        ),
+                        item(
+                            "edit",
+                            t("本次使用 Neovim 编辑", "Edit in Neovim this time"),
+                            t(
+                                "保存后选择如何处理修改",
+                                "After saving, choose what to do with the changes",
+                            ),
+                        ),
+                        item(
+                            "internal",
+                            t("以后都用内置查看器", "Always use the built-in viewer"),
+                            t(
+                                "存到配置，不启动外部编辑器",
+                                "Saved in the config; no external editor is started",
+                            ),
+                        ),
                     ],
                 ));
             }
@@ -5801,7 +6356,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .filter(|p| !p.trim().is_empty());
         let Some(program) = program else {
             self.push(
-                t("未设置 $EDITOR/$VISUAL · 设置后重试（/nvim 始终可用）", "$EDITOR/$VISUAL is not set · set one and retry (/nvim always works)"),
+                t(
+                    "未设置 $EDITOR/$VISUAL · 设置后重试（/nvim 始终可用）",
+                    "$EDITOR/$VISUAL is not set · set one and retry (/nvim always works)",
+                ),
                 Tone::Muted,
             );
             return;
@@ -5822,7 +6380,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn edit_draft(&mut self) {
         let Some(editor) = self.detect_nvim() else {
-            self.push(t("未检测到 Neovim，草稿已保留", "Neovim not found; the draft is kept"), Tone::Muted);
+            self.push(
+                t(
+                    "未检测到 Neovim，草稿已保留",
+                    "Neovim not found; the draft is kept",
+                ),
+                Tone::Muted,
+            );
             return;
         };
         let draft: String = self.input.iter().collect();
@@ -5849,7 +6413,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             if original == edited {
                 t("草稿未修改", "Draft unchanged")
             } else {
-                t("Neovim 草稿已更新 · 尚未发送", "Neovim updated the draft · not sent yet")
+                t(
+                    "Neovim 草稿已更新 · 尚未发送",
+                    "Neovim updated the draft · not sent yet",
+                )
             },
             Tone::Muted,
         );
@@ -5860,7 +6427,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let end = self.input.len();
         self.replace_input_range(0, end, &replacement);
         self.cursor = self.input.len();
-        self.push(tr!("Neovim 启动失败：{error}；草稿已保留" | "Neovim failed to start: {error}; the draft is kept"), Tone::Error);
+        self.push(
+            tr!("Neovim 启动失败：{error}；草稿已保留"
+                | "Neovim failed to start: {error}; the draft is kept"),
+            Tone::Error,
+        );
     }
 
     pub fn finish_nvim(&mut self, viewer: Viewer, edited: String, read_only: bool) {
@@ -5873,9 +6444,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return;
         }
         let notice = match viewer.prompt_state {
-            Some(PromptState::Running) => t("原内容已提交且仍在处理；选择后将打断当前回合", "The original was submitted and is still being processed; choosing interrupts the current turn"),
-            Some(PromptState::Completed) => t("原内容已经处理完成；请选择修改后的处理方式", "The original has been processed; choose what to do with the edited version"),
-            _ => t("内容已修改；请选择后续处理方式", "The content was modified; choose what happens next"),
+            Some(PromptState::Running) => t(
+                "原内容已提交且仍在处理；选择后将打断当前回合",
+                "The original was submitted and is still being processed; choosing interrupts the current turn",
+            ),
+            Some(PromptState::Completed) => t(
+                "原内容已经处理完成；请选择修改后的处理方式",
+                "The original has been processed; choose what to do with the edited version",
+            ),
+            _ => t(
+                "内容已修改；请选择后续处理方式",
+                "The content was modified; choose what happens next",
+            ),
         };
         self.push(notice, Tone::Warning);
         self.edited = Some((viewer, edited));
@@ -5890,9 +6470,27 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.picker = Some(Picker::new(
             PickerKind::EditResolution,
             vec![
-                item("new", t("作为全新处理", "Process as new"), t("发送修改后的完整内容", "Send the full edited content")),
-                item("reprocess", t("重新处理", "Process again"), t("用完整修改稿重做原请求", "Redo the original request with the full edited text")),
-                item("correct", t("修正前面的处理", "Correct the earlier result"), t("只发送原始内容与修改稿的 diff", "Send only the diff between the original and the edited text")),
+                item(
+                    "new",
+                    t("作为全新处理", "Process as new"),
+                    t("发送修改后的完整内容", "Send the full edited content"),
+                ),
+                item(
+                    "reprocess",
+                    t("重新处理", "Process again"),
+                    t(
+                        "用完整修改稿重做原请求",
+                        "Redo the original request with the full edited text",
+                    ),
+                ),
+                item(
+                    "correct",
+                    t("修正前面的处理", "Correct the earlier result"),
+                    t(
+                        "只发送原始内容与修改稿的 diff",
+                        "Send only the diff between the original and the edited text",
+                    ),
+                ),
             ],
         ));
     }
@@ -5900,7 +6498,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     pub fn nvim_error(&mut self, viewer: Viewer, error: String) {
         self.viewer = Some(viewer);
         self.push(
-            tr!("Neovim 启动失败：{error}；已回退内置查看器" | "Neovim failed to start: {error}; fell back to the built-in viewer"),
+            tr!("Neovim 启动失败：{error}；已回退内置查看器"
+                | "Neovim failed to start: {error}; fell back to the built-in viewer"),
             Tone::Error,
         );
     }
@@ -5912,14 +6511,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .enumerate()
             .rev()
             .find_map(|(index, line)| {
-                Self::line_viewer_text(line).map(|output| {
-                    (
-                        Self::viewer_title(line),
-                        output,
-                        index,
-                        line.prompt_state,
-                    )
-                })
+                Self::line_viewer_text(line)
+                    .map(|output| (Self::viewer_title(line), output, index, line.prompt_state))
             });
         if let Some((title, text, index, state)) = found {
             self.viewer = Some(Viewer::with_source(title, text, index, state));
@@ -6009,7 +6602,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn string_array(v: &Value) -> Vec<String> {
         v.as_array()
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -6054,7 +6651,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// The choice panel's title, in the conversation's language.
     fn choice_title(&self) -> String {
         if let Some(c) = self.choices.as_ref().filter(|c| c.predicted || c.quick) {
-            let label = if c.quick { t("下一步 · 选中即发送", "Next step · picking one sends it") } else { t("可能的下一句", "Likely next replies") };
+            let label = if c.quick {
+                t("下一步 · 选中即发送", "Next step · picking one sends it")
+            } else {
+                t("可能的下一句", "Likely next replies")
+            };
             return format!("⚡ {label}");
         }
         let label = Self::waiting_label(self.chat_language());
@@ -6076,7 +6677,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let empty = self.input.is_empty();
         let (text, cursor_col) = if empty {
             (
-                tr!("其他：直接写你的回答，enter 发送" | "Or write your own answer — enter sends it"),
+                tr!("其他：直接写你的回答，enter 发送"
+                    | "Or write your own answer — enter sends it"),
                 0,
             )
         } else {
@@ -6087,7 +6689,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 row.width.saturating_sub(pen_w).max(1) as usize,
             )
         };
-        let style = if empty { muted } else { self.theme.style(Tone::Text) };
+        let style = if empty {
+            muted
+        } else {
+            self.theme.style(Tone::Text)
+        };
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::styled(pen, muted),
@@ -6228,7 +6834,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // the whole block is kept; chat_lines shows a collapsed preview until
             // a double-click expands it
             let t = std::mem::take(&mut self.thinking);
-            self.push_tool(format!("{THINK_ICON} {}", t.trim_end()), Tone::Thinking, None);
+            self.push_tool(
+                format!("{THINK_ICON} {}", t.trim_end()),
+                Tone::Thinking,
+                None,
+            );
         }
         if self.stream.is_empty() {
             return;
@@ -6283,7 +6893,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         skipped_option = false;
                         choice_options.push(ChoiceOption {
                             label: rest.to_string(),
-                            note: None, act: None });
+                            note: None,
+                            act: None,
+                        });
                         i += 1;
                         continue;
                     }
@@ -6325,8 +6937,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             if let Some(pos) = markers::done_marker_at(line) {
                 let before: String = {
                     let cs: Vec<char> = line[..pos].chars().collect();
-                    let deco = cs.iter().rev().take_while(|c| markers::is_done_decoration(**c)).count();
-                    cs[..cs.len() - deco].iter().collect::<String>().trim_end().to_string()
+                    let deco = cs
+                        .iter()
+                        .rev()
+                        .take_while(|c| markers::is_done_decoration(**c))
+                        .count();
+                    cs[..cs.len() - deco]
+                        .iter()
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
                 };
                 if !before.is_empty() {
                     self.push(before, Tone::Text);
@@ -6352,11 +6972,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if !items.is_empty() {
                     // a to-do names something to DO: an offer or a question is split out here and
                     // reported, not recorded
-                    let tasks: Vec<String> = items.iter().filter(|s| !is_not_a_task(s)).cloned().collect();
+                    let tasks: Vec<String> = items
+                        .iter()
+                        .filter(|s| !is_not_a_task(s))
+                        .cloned()
+                        .collect();
                     let skipped = items.len() - tasks.len();
                     let n = tasks.len();
                     if n > 0 {
-                        self.push(tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"), Tone::Success);
+                        self.push(
+                            tr!("📋 已记入待办 {n} 项" | "📋 Added {n} to-dos"),
+                            Tone::Success,
+                        );
                     }
                     // the chat previews the first few so a long block does not flood the conversation
                     for (k, text) in tasks.iter().enumerate() {
@@ -6368,13 +6995,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             .iter()
                             .any(|t| matches!(&t.kind, TodoKind::Suggest { text: s } if s == text))
                         {
-                            self.todos.push(TodoItem { kind: TodoKind::Suggest { text: text.clone() } });
+                            self.todos.push(TodoItem {
+                                kind: TodoKind::Suggest { text: text.clone() },
+                            });
                         }
                     }
                     if n > TODOS_RENDER_CAP {
                         let rest = n - TODOS_RENDER_CAP;
                         self.push(
-                            tr!("  … 其余 {rest} 项已入待办 · /todo 查看" | "  … {rest} more in /todo"),
+                            tr!("  … 其余 {rest} 项已入待办 · /todo 查看"
+                                | "  … {rest} more in /todo"),
                             Tone::Muted,
                         );
                     }
@@ -6415,9 +7045,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             t("（上面这条是提问或提议，未记入待办）", "（that line is a question or an offer, so it is not on the to-do list）"),
                             Tone::Muted,
                         );
-                    } else if !self.todos.iter()
-                        .any(|t| matches!(&t.kind, TodoKind::Suggest { text } if *text == suggestion))
-                    {
+                    } else if !self.todos.iter().any(
+                        |t| matches!(&t.kind, TodoKind::Suggest { text } if *text == suggestion),
+                    ) {
                         self.todos.push(TodoItem {
                             kind: TodoKind::Suggest { text: suggestion },
                         });
@@ -6621,7 +7251,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn model_ids(d: &Value) -> Vec<String> {
         d["models"]
             .as_array()
-            .map(|a| a.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|m| m["id"].as_str().map(String::from))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -6633,7 +7267,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if head != "/model" && !head.starts_with("/model ") {
             return;
         }
-        if self.pending.iter().any(|(_, k)| matches!(k, Pending::ArgModels | Pending::Models)) {
+        if self
+            .pending
+            .iter()
+            .any(|(_, k)| matches!(k, Pending::ArgModels | Pending::Models))
+        {
             return;
         }
         let id = serve.command("models", vec![]);
@@ -6653,7 +7291,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// True while the open menu is `/worktree`'s list of subcommands.
     fn worktree_sub_menu(&self) -> bool {
-        self.popup.as_ref().is_some_and(|p| p.kind == PopKind::Arg && p.items.first().is_some_and(|i| i == "new"))
+        self.popup
+            .as_ref()
+            .is_some_and(|p| p.kind == PopKind::Arg && p.items.first().is_some_and(|i| i == "new"))
     }
 
     /// `/worktree` + Tab: the subcommands. `/worktree <sub>` + Tab: the managed
@@ -6674,7 +7314,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.popup = Some(pop);
             return true;
         }
-        if !self.arg_worktrees_fetched && !self.pending.iter().any(|(_, k)| matches!(k, Pending::ArgWorktrees)) {
+        if !self.arg_worktrees_fetched
+            && !self
+                .pending
+                .iter()
+                .any(|(_, k)| matches!(k, Pending::ArgWorktrees))
+        {
             let id = serve.command("worktree_list", vec![]);
             self.pending.push((id, Pending::ArgWorktrees));
         }
@@ -6709,7 +7354,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// A worktree path as a key for "is the session here": `~` expanded, no trailing slash.
     fn worktree_key(path: &str) -> String {
         let mut p = match path.strip_prefix("~/") {
-            Some(rest) => home_dir().map(|h| format!("{h}/{rest}")).unwrap_or_else(|| path.to_string()),
+            Some(rest) => home_dir()
+                .map(|h| format!("{h}/{rest}"))
+                .unwrap_or_else(|| path.to_string()),
             None => path.to_string(),
         };
         while p.len() > 1 && p.ends_with('/') {
@@ -6720,7 +7367,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// An ISO timestamp as `3h`, `2d`, `刚刚`/`just now` — how long ago a worktree was made.
     fn ago_text(iso: &str) -> String {
-        let Some(secs) = tango_core::liveness::parse_iso_ms(iso).map(|ms| (ms / 1000.0) as u64) else {
+        let Some(secs) = tango_core::liveness::parse_iso_ms(iso).map(|ms| (ms / 1000.0) as u64)
+        else {
             return String::new();
         };
         let now = std::time::SystemTime::now()
@@ -6853,7 +7501,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let needle = arg.to_lowercase();
         // /model "zhi glm 5.4" : each word is its own subsequence of the id, so the
         // spaces do not have to occur in "zhipu-plan/glm-5.4"
-        let words: Vec<&str> = if cmd == "/model" { needle.split_whitespace().collect() } else { vec![needle.as_str()] };
+        let words: Vec<&str> = if cmd == "/model" {
+            needle.split_whitespace().collect()
+        } else {
+            vec![needle.as_str()]
+        };
         let subseq = |hay: &str| {
             words.iter().all(|word| {
                 let mut it = word.chars().peekable();
@@ -6865,8 +7517,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 it.peek().is_none()
             })
         };
-        let mut hits: Vec<&(String, String, String)> =
-            all.iter().filter(|(s, _, _)| s.to_lowercase().starts_with(&needle)).collect();
+        let mut hits: Vec<&(String, String, String)> = all
+            .iter()
+            .filter(|(s, _, _)| s.to_lowercase().starts_with(&needle))
+            .collect();
         if hits.is_empty() {
             hits = all
                 .iter()
@@ -6875,7 +7529,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         // nothing to offer, or the argument is already exactly the only candidate (a
         // worktree's name still gets its menu: Tab then completes the typed prefix)
-        if hits.is_empty() || (cmd != "/worktree-name" && hits.len() == 1 && hits[0].2.trim_end() == arg) {
+        if hits.is_empty()
+            || (cmd != "/worktree-name" && hits.len() == 1 && hits[0].2.trim_end() == arg)
+        {
             return None;
         }
         Some(Popup {
@@ -6909,7 +7565,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let start = if p.arg_start > 0 {
             p.arg_start
         } else {
-            text.split_once(' ').map_or(0, |(c, _)| c.chars().count() + 1)
+            text.split_once(' ')
+                .map_or(0, |(c, _)| c.chars().count() + 1)
         };
         let end = self.input.len();
         self.replace_input_range(start, end, &ins);
@@ -6921,8 +7578,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// tracked + untracked-but-not-ignored files of serve_cwd, cached for 30 s; empty outside git
     fn repo_files(&mut self) -> &[String] {
-        let dir = self.serve_cwd.clone().unwrap_or_else(|| std::path::PathBuf::from("."));
-        let fresh = matches!(&self.file_index, Some((d, t, _)) if *d == dir && t.elapsed().as_secs() < 30);
+        let dir = self
+            .serve_cwd
+            .clone()
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let fresh =
+            matches!(&self.file_index, Some((d, t, _)) if *d == dir && t.elapsed().as_secs() < 30);
         if !fresh {
             let files = Command::new("git")
                 .args(["ls-files", "-co", "--exclude-standard"])
@@ -7055,20 +7716,44 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // /share <session> + Tab: the argument list (--full / --run); /share <partial> + Tab
         // completes the session id. Inserts keep the session so cycling replaces only the tail.
         if self.pastes.is_empty() && self.cursor == self.input.len() && self.popup.is_none() {
-            if let Some(rest) = text.strip_prefix("/share ").or_else(|| text.strip_prefix("/handoff ")) {
-                if rest.ends_with(' ') && !rest.trim().is_empty() && !rest.trim_end().contains(char::is_whitespace) {
+            if let Some(rest) = text
+                .strip_prefix("/share ")
+                .or_else(|| text.strip_prefix("/handoff "))
+            {
+                if rest.ends_with(' ')
+                    && !rest.trim().is_empty()
+                    && !rest.trim_end().contains(char::is_whitespace)
+                {
                     let session = rest.trim_end().to_string();
                     let rows: [(&str, &str); 3] = [
-                        ("--full", t("完整对话记录（不含工具输出）", "the full transcript (tool output left out)")),
-                        ("--run", t("请求对方自动开工并反馈", "ask the target to auto-start and feedback")),
-                        ("--full --run", t("完整记录 + 自动开工", "full transcript + auto-start")),
+                        (
+                            "--full",
+                            t(
+                                "完整对话记录（不含工具输出）",
+                                "the full transcript (tool output left out)",
+                            ),
+                        ),
+                        (
+                            "--run",
+                            t(
+                                "请求对方自动开工并反馈",
+                                "ask the target to auto-start and feedback",
+                            ),
+                        ),
+                        (
+                            "--full --run",
+                            t("完整记录 + 自动开工", "full transcript + auto-start"),
+                        ),
                     ];
                     self.popup = Some(Popup {
                         items: rows.iter().map(|(f, _)| f.to_string()).collect(),
                         descs: rows.iter().map(|(_, d)| d.to_string()).collect(),
                         sel: 0,
                         kind: PopKind::Arg,
-                        inserts: rows.iter().map(|(f, _)| format!("{session} {f} ")).collect(),
+                        inserts: rows
+                            .iter()
+                            .map(|(f, _)| format!("{session} {f} "))
+                            .collect(),
                         cycling: false,
                         arg_start: 0,
                         lines: Vec::new(),
@@ -7176,7 +7861,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 Tone::Success,
             );
         } else if was_vim {
-            self.push(t("Vim 已关闭 · Enter 发送", "Vim is off · Enter sends"), Tone::Muted);
+            self.push(
+                t("Vim 已关闭 · Enter 发送", "Vim is off · Enter sends"),
+                Tone::Muted,
+            );
         }
     }
 
@@ -7332,7 +8020,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             });
             self.cursor = 0;
             self.popup = None;
-            self.push(t("草稿已暂存 · ctrl+s 恢复", "Draft stashed · ctrl+s brings it back"), Tone::Muted);
+            self.push(
+                t(
+                    "草稿已暂存 · ctrl+s 恢复",
+                    "Draft stashed · ctrl+s brings it back",
+                ),
+                Tone::Muted,
+            );
         } else if let Some(draft) = self.stashed_draft.take() {
             self.input = draft.input;
             self.cursor = draft.cursor;
@@ -7346,7 +8040,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn ask_snapshot_prune(&mut self, sessions: u64, bytes: u64, days: u64) {
         self.push(
             tr!(
-                "快照 · {sessions} 个会话 ≥{days} 天没动 · {}" | "Snapshots · {sessions} sessions idle {days}+ days · {}",
+                "快照 · {sessions} 个会话 ≥{days} 天没动 · {}"
+                    | "Snapshots · {sessions} sessions idle {days}+ days · {}",
                 fmt_bytes(bytes)
             ),
             Tone::Selected,
@@ -7367,16 +8062,40 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             current: false,
         };
         let items = vec![
-            item("prune", t("清理", "Prune"), t("= /snapshot prune，只删 ≥ 这么多天没动的", "= /snapshot prune: only the ones idle this long")),
-            item("keep", t("保留", "Keep"), t("这次不动，/snapshot 随时可清", "Not now; /snapshot prune any time")),
-            item("never", t("不再询问", "Don't ask again"), t("记住选择：config.json 写 snapshotAsk false，/snapshot 仍可用", "Remembers it: config.json gets snapshotAsk false; /snapshot still works")),
+            item(
+                "prune",
+                t("清理", "Prune"),
+                t(
+                    "= /snapshot prune，只删 ≥ 这么多天没动的",
+                    "= /snapshot prune: only the ones idle this long",
+                ),
+            ),
+            item(
+                "keep",
+                t("保留", "Keep"),
+                t(
+                    "这次不动，/snapshot 随时可清",
+                    "Not now; /snapshot prune any time",
+                ),
+            ),
+            item(
+                "never",
+                t("不再询问", "Don't ask again"),
+                t(
+                    "记住选择：config.json 写 snapshotAsk false，/snapshot 仍可用",
+                    "Remembers it: config.json gets snapshotAsk false; /snapshot still works",
+                ),
+            ),
         ];
         self.picker = Some(Picker::new(PickerKind::SnapshotPrune, items));
     }
 
     /// Explain what a project's config wants to switch on, then ask yes/no.
     fn ask_trust(&mut self, root: &str, keys: &[String], files: &[String]) {
-        self.push(tr!("项目配置 · {root}" | "Project config · {root}"), Tone::Selected);
+        self.push(
+            tr!("项目配置 · {root}" | "Project config · {root}"),
+            Tone::Selected,
+        );
         for f in files {
             self.push(format!("  {f}"), Tone::Muted);
         }
@@ -7396,8 +8115,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             current: false,
         };
         let items = vec![
-            item("yes", t("信任", "Trust"), t("启用这些配置并重启 serve（会话保留）", "Enables them and restarts serve (the session is kept)")),
-            item("no", t("不信任", "Don't trust"), t("记住选择，以后不再询问", "Remembers the choice; never asks again")),
+            item(
+                "yes",
+                t("信任", "Trust"),
+                t(
+                    "启用这些配置并重启 serve（会话保留）",
+                    "Enables them and restarts serve (the session is kept)",
+                ),
+            ),
+            item(
+                "no",
+                t("不信任", "Don't trust"),
+                t(
+                    "记住选择，以后不再询问",
+                    "Remembers the choice; never asks again",
+                ),
+            ),
         ];
         self.picker = Some(Picker::new(PickerKind::Trust, items));
     }
@@ -7451,11 +8184,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // the running round and restarts on the new binary without waiting for the turn to
                 // finish. Plain /restart still waits, because a turn mid-flight is usually work the
                 // user meant to keep.
-                let now = matches!(rest.trim().to_lowercase().as_str(), "now" | "立即" | "马上" | "force");
+                let now = matches!(
+                    rest.trim().to_lowercase().as_str(),
+                    "now" | "立即" | "马上" | "force"
+                );
                 if self.busy && !now {
                     self.push(t("回合进行中 · 先 esc 中断再 /restart（或直接 /restart now）", "A turn is running · esc to interrupt it, then /restart — or just /restart now"), Tone::Error);
                 } else if self.session_full.is_empty() {
-                    self.push(t("serve 还没就绪，没有可续的会话", "serve is not up yet; there is no session to continue"), Tone::Error);
+                    self.push(
+                        t(
+                            "serve 还没就绪，没有可续的会话",
+                            "serve is not up yet; there is no session to continue",
+                        ),
+                        Tone::Error,
+                    );
                 } else {
                     if self.busy {
                         // the same notify esc sends, so the model call stops now rather than
@@ -7476,7 +8218,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.push(format!("  {c:<14} {d}"), Tone::Muted);
                 }
                 self.push(
-                    t("  @path         把文件或目录清单附进下一条提示", "  @path         inline a file or dir listing into the next prompt"),
+                    t(
+                        "  @path         把文件或目录清单附进下一条提示",
+                        "  @path         inline a file or dir listing into the next prompt",
+                    ),
                     Tone::Muted,
                 );
                 self.push(
@@ -7488,7 +8233,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // Match mainstream coding CLIs: /clear starts a fresh context, not merely
                 // hides the old transcript. switch_session/respawn_into creates the new
                 // serve session and clears all visual and model-side run state.
-                self.push(t("↻ 新会话（已清空上下文）…", "↻ new session (context cleared)…"), Tone::Muted);
+                self.push(
+                    t(
+                        "↻ 新会话（已清空上下文）…",
+                        "↻ new session (context cleared)…",
+                    ),
+                    Tone::Muted,
+                );
                 self.switch_session(None);
             }
             "/focus" => {
@@ -7497,9 +8248,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.jump_to_bottom();
                 self.push(
                     if self.focus {
-                        t("focus 已开启 · 仅保留对话与错误", "focus is on · only the conversation and errors are shown")
+                        t(
+                            "focus 已开启 · 仅保留对话与错误",
+                            "focus is on · only the conversation and errors are shown",
+                        )
                     } else {
-                        t("focus 已关闭 · 显示全部工具活动", "focus is off · all tool activity is shown")
+                        t(
+                            "focus 已关闭 · 显示全部工具活动",
+                            "focus is off · all tool activity is shown",
+                        )
                     },
                     Tone::Muted,
                 );
@@ -7551,11 +8308,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.pending.push((id, Pending::Sessions));
                     self.session_pick = Some(PickerKind::SendTarget);
                 } else {
-                    let (session, text) = rest
-                        .split_once(char::is_whitespace)
-                        .unwrap_or((rest, ""));
+                    let (session, text) =
+                        rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
                     if text.trim().is_empty() {
-                        self.push(t("用法：/send <会话> <消息>", "usage: /send <session> <message>"), Tone::Muted);
+                        self.push(
+                            t(
+                                "用法：/send <会话> <消息>",
+                                "usage: /send <session> <message>",
+                            ),
+                            Tone::Muted,
+                        );
                     } else {
                         let mut extra = vec![
                             ("session", Value::String(session.into())),
@@ -7631,7 +8393,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.transfer_full = full;
                 self.transfer_run = run;
                 // session ids are hex UUIDs, so "list"/"cancel" never collide with a prefix
-                let (sub, sub_arg) = rest.split_once(char::is_whitespace).unwrap_or((rest.as_str(), ""));
+                let (sub, sub_arg) = rest
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((rest.as_str(), ""));
                 if head != "/takeover" && sub == "list" {
                     let id = serve.command("handoff_list", vec![]);
                     self.pending.push((id, Pending::HandoffList));
@@ -7639,7 +8403,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let q = sub_arg.trim();
                     if q.is_empty() {
                         self.push(
-                            t("用法：/share cancel <queue id> · /share list 查看", "usage: /share cancel <queue id> · /share list to see them"),
+                            t(
+                                "用法：/share cancel <queue id> · /share list 查看",
+                                "usage: /share cancel <queue id> · /share list to see them",
+                            ),
                             Tone::Warning,
                         );
                     } else {
@@ -7653,8 +8420,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.pending.push((id, Pending::Sessions));
                     self.session_pick = Some(purpose);
                 } else {
-                    let (session, note) =
-                        rest.split_once(char::is_whitespace).unwrap_or((rest.as_str(), ""));
+                    let (session, note) = rest
+                        .split_once(char::is_whitespace)
+                        .unwrap_or((rest.as_str(), ""));
                     self.transfer_full = false;
                     self.transfer_run = false;
                     self.send_transfer(purpose, session, note.trim(), full, run, serve);
@@ -7694,17 +8462,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let id = serve.command("someday", vec![("text", Value::String(String::new()))]);
                     self.pending.push((id, Pending::Someday));
                     self.push(
-                        t("待办和备查会一直显示在输入框上方 · /todo hide 关掉", "To-dos and kept notes stay above the input · /todo hide closes it"),
+                        t(
+                            "待办和备查会一直显示在输入框上方 · /todo hide 关掉",
+                            "To-dos and kept notes stay above the input · /todo hide closes it",
+                        ),
                         Tone::Success,
                     );
                 } else if note.eq_ignore_ascii_case("hide") {
                     self.todo_persist = false;
                     self.save_panel_flag(false);
-                    self.push(t("已停止常驻显示", "the standing panel is off"), Tone::Muted);
+                    self.push(
+                        t("已停止常驻显示", "the standing panel is off"),
+                        Tone::Muted,
+                    );
                 } else if note.eq_ignore_ascii_case("clear") || note == "清空" {
                     let n = self.todos.len();
                     if n == 0 {
-                        self.push(t("待办已经是空的", "the to-do list is already empty"), Tone::Muted);
+                        self.push(
+                            t("待办已经是空的", "the to-do list is already empty"),
+                            Tone::Muted,
+                        );
                         self.todo_clear_armed = 0;
                     } else if self.todo_clear_armed == n {
                         // second press, list unchanged: clear every row and the saved notes with it
@@ -7720,7 +8497,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.todo_manage = false;
                         self.todo_buttons.clear();
                         self.push(
-                            tr!("🧹 已清空 {n} 条待办（其中 {notes} 条笔记已从文件移除）" | "🧹 Cleared {n} to-dos ({notes} notes removed from the file)"),
+                            tr!("🧹 已清空 {n} 条待办（其中 {notes} 条笔记已从文件移除）"
+                                | "🧹 Cleared {n} to-dos ({notes} notes removed from the file)"),
                             Tone::Success,
                         );
                     } else {
@@ -7753,7 +8531,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // the word itself as a note.)
                     let n = self.todos.len();
                     self.push(
-                        tr!("用法：/todo rm <编号>（当前 {n} 条）· /todo 查看" | "Usage: /todo rm <number> ({n} on the list) · /todo shows them"),
+                        tr!("用法：/todo rm <编号>（当前 {n} 条）· /todo 查看"
+                            | "Usage: /todo rm <number> ({n} on the list) · /todo shows them"),
                         Tone::Warning,
                     );
                 } else if let Some(num) = note
@@ -7788,7 +8567,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let n = self.todos.len();
                     if idx == 0 || idx > n {
                         self.push(
-                            tr!("待办里没有第 {idx} 条（当前 {n} 条）· /todo 查看" | "no to-do number {idx} ({n} on the list) · /todo shows them"),
+                            tr!("待办里没有第 {idx} 条（当前 {n} 条）· /todo 查看"
+                                | "no to-do number {idx} ({n} on the list) · /todo shows them"),
                             Tone::Warning,
                         );
                     } else {
@@ -7797,11 +8577,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.todo_action(serve, act);
                     }
                 } else if !note.is_empty() {
-                    if let Some(i) = self.todos.iter().position(|t| matches!(&t.kind, TodoKind::Note { text, done: false } if text == note)) {
-                        self.push(tr!("已在待办里：{note}" | "Already on the to-do list: {note}"), Tone::Muted);
+                    if let Some(i) = self.todos.iter().position(
+                        |t| matches!(&t.kind, TodoKind::Note { text, done: false } if text == note),
+                    ) {
+                        self.push(
+                            tr!("已在待办里：{note}" | "Already on the to-do list: {note}"),
+                            Tone::Muted,
+                        );
                         self.todo_sel = i;
                     } else {
-                        self.todos.insert(note_slot(&self.todos), TodoItem::note(note));
+                        self.todos
+                            .insert(note_slot(&self.todos), TodoItem::note(note));
                         self.todo_sel = note_slot(&self.todos) - 1;
                         self.save_notes();
                         self.push(tr!("已记下：{note}" | "Noted: {note}"), Tone::Success);
@@ -7809,8 +8595,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // recording is not managing: the note goes on the standing list and the
                     // prompt stays yours — /todo (bare) is how you open the manager
                     self.maybe_announce_panel();
-                } else if !self.todo_manage && self.todos.is_empty() && self.someday_items.is_empty() {
-                    self.push(t("暂无待办或备查 · /todo <内容> 记一条", "No to-dos or kept ideas · /todo <text> adds one"), Tone::Muted);
+                } else if !self.todo_manage
+                    && self.todos.is_empty()
+                    && self.someday_items.is_empty()
+                {
+                    self.push(
+                        t(
+                            "暂无待办或备查 · /todo <内容> 记一条",
+                            "No to-dos or kept ideas · /todo <text> adds one",
+                        ),
+                        Tone::Muted,
+                    );
                 } else {
                     self.todo_manage = !self.todo_manage;
                     if self.todo_manage {
@@ -7828,7 +8623,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if arg == "clear" {
                     let n = self.local_queue.len();
                     self.local_queue.clear();
-                    self.push(tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"), Tone::Muted);
+                    self.push(
+                        tr!("已清空 {n} 条排队提示" | "Cleared {n} queued prompts"),
+                        Tone::Muted,
+                    );
                 } else if let Some(num) = arg.strip_prefix("rm ") {
                     match num.trim().parse::<usize>() {
                         Ok(idx) if idx >= 1 && idx <= self.local_queue.len() => {
@@ -7841,9 +8639,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .chars()
                                 .take(40)
                                 .collect();
-                            self.push(tr!("已移除排队 #{idx}：{head}" | "Removed queued #{idx}: {head}"), Tone::Muted);
+                            self.push(
+                                tr!("已移除排队 #{idx}：{head}" | "Removed queued #{idx}: {head}"),
+                                Tone::Muted,
+                            );
                         }
-                        _ => self.push(t("用法：/queue rm <编号>（/queue 里看编号）", "usage: /queue rm <number> (the numbers are listed in /queue)"), Tone::Muted),
+                        _ => self.push(
+                            t(
+                                "用法：/queue rm <编号>（/queue 里看编号）",
+                                "usage: /queue rm <number> (the numbers are listed in /queue)",
+                            ),
+                            Tone::Muted,
+                        ),
                     }
                 } else if arg.starts_with("auto") {
                     match rest.trim().strip_prefix("auto").unwrap_or("").trim() {
@@ -7856,7 +8663,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         "off" | "queue" => {
                             self.queue_auto_append = false;
-                            self.push(t("queue auto append 已关闭：忙碌时回车恢复排队", "queue auto append is off: Enter while busy queues again"), Tone::Muted);
+                            self.push(
+                                t(
+                                    "queue auto append 已关闭：忙碌时回车恢复排队",
+                                    "queue auto append is off: Enter while busy queues again",
+                                ),
+                                Tone::Muted,
+                            );
                         }
                         "" => {
                             let state = if self.queue_auto_append {
@@ -7872,7 +8685,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             );
                         }
                         other => self.push(
-                            tr!("用法：/queue auto append|off（收到 {other}）" | "usage: /queue auto append|off (got {other})"),
+                            tr!("用法：/queue auto append|off（收到 {other}）"
+                                | "usage: /queue auto append|off (got {other})"),
                             Tone::Muted,
                         ),
                     }
@@ -7898,7 +8712,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.pending.push((id, Pending::ConfigShow));
             }
             "/keymap" => {
-                let mut text = t("当前按键映射（config.json 的 keys 可自定义）：\n\n", "Current key bindings (config.json's keys can change them):\n\n").to_string();
+                let mut text = t(
+                    "当前按键映射（config.json 的 keys 可自定义）：\n\n",
+                    "Current key bindings (config.json's keys can change them):\n\n",
+                )
+                .to_string();
                 for (name, key) in self.keys.summary() {
                     text.push_str(&format!("  {name:<14} {key}\n"));
                 }
@@ -7972,9 +8790,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into()));
                 } else {
                     // a typed message is the user's own wording: instant git plumbing, no turn
-                    let id = serve.command("git_commit", vec![("message", Value::String(rest.trim().into()))]);
+                    let id = serve.command(
+                        "git_commit",
+                        vec![("message", Value::String(rest.trim().into()))],
+                    );
                     self.pending.push((id, Pending::GitCommit));
-                    self.push(t("⎇ git commit 提交中 …", "⎇ git commit running …"), Tone::Muted);
+                    self.push(
+                        t("⎇ git commit 提交中 …", "⎇ git commit running …"),
+                        Tone::Muted,
+                    );
                 }
             }
             "/pwd" => {
@@ -7991,7 +8815,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/add_dir" => {
                 if rest.is_empty() {
-                    self.push(t("用法：/add_dir <dir>", "usage: /add_dir <dir>"), Tone::Muted);
+                    self.push(
+                        t("用法：/add_dir <dir>", "usage: /add_dir <dir>"),
+                        Tone::Muted,
+                    );
                 } else {
                     let id =
                         serve.command("add_dir", vec![("dir", Value::String(rest.trim().into()))]);
@@ -8011,7 +8838,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/bg" => {
                 if rest.is_empty() {
-                    self.push(t("用法：/bg <任务描述>", "usage: /bg <what to do>"), Tone::Muted);
+                    self.push(
+                        t("用法：/bg <任务描述>", "usage: /bg <what to do>"),
+                        Tone::Muted,
+                    );
                 } else {
                     let long = rest.starts_with("--long");
                     let prompt = if long {
@@ -8042,7 +8872,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.pending.push((id, Pending::AgentsSet));
                 } else {
                     self.push(
-                        t("用法：/agents [driver|subagent|longContext|plan] <model>", "usage: /agents [driver|subagent|longContext|plan] <model>"),
+                        t(
+                            "用法：/agents [driver|subagent|longContext|plan] <model>",
+                            "usage: /agents [driver|subagent|longContext|plan] <model>",
+                        ),
                         Tone::Muted,
                     );
                 }
@@ -8065,10 +8898,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             "/mcp" => {
                 // `/mcp add <name>`: a catalog server into the global config
                 if let Some(name) = rest.trim().strip_prefix("add ") {
-                    let id = serve.command("mcp_add", vec![("name", Value::String(name.trim().into()))]);
+                    let id =
+                        serve.command("mcp_add", vec![("name", Value::String(name.trim().into()))]);
                     self.pending.push((id, Pending::McpAdd));
                 } else if rest.trim() == "add" {
-                    self.push(t("用法：/mcp add <名字>（/mcp 里列出可添加的）", "usage: /mcp add <name> (/mcp lists the ones that can be added)"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/mcp add <名字>（/mcp 里列出可添加的）",
+                            "usage: /mcp add <name> (/mcp lists the ones that can be added)",
+                        ),
+                        Tone::Muted,
+                    );
                 } else {
                     let id = serve.command("mcp_list", vec![]);
                     self.pending.push((id, Pending::McpList));
@@ -8080,7 +8920,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/stop" => {
                 if rest.is_empty() {
-                    self.push(t("用法：/stop <任务id或名字>（/tasks 里看）", "usage: /stop <task id or name> (see /tasks)"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/stop <任务id或名字>（/tasks 里看）",
+                            "usage: /stop <task id or name> (see /tasks)",
+                        ),
+                        Tone::Muted,
+                    );
                 } else {
                     let id =
                         // the task id rides under "task": "id" is the request's own, which the reply carries back
@@ -8095,11 +8941,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if matches!(arg, "new" | "rm" | "remove" | "merge") {
                     let what = match arg {
                         "new" => t("new <名字>", "new <name>"),
-                        "merge" => t("merge <名字>（主工作区需干净）", "merge <name> (the main worktree must be clean)"),
+                        "merge" => t(
+                            "merge <名字>（主工作区需干净）",
+                            "merge <name> (the main worktree must be clean)",
+                        ),
                         _ => t("rm <名字>", "rm <name>"),
                     };
                     self.push(
-                        tr!("用法：/worktree {what} · /worktree 看列表" | "usage: /worktree {what} · bare /worktree lists them"),
+                        tr!("用法：/worktree {what} · /worktree 看列表"
+                            | "usage: /worktree {what} · bare /worktree lists them"),
                         Tone::Muted,
                     );
                 } else if let Some(name) = arg.strip_prefix("new ") {
@@ -8166,7 +9016,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         ),
                     }
                 } else {
-                    self.push(t("用法：/loop <10s|5m|1h> <prompt> · /loop off", "usage: /loop <10s|5m|1h> <prompt> · /loop off"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/loop <10s|5m|1h> <prompt> · /loop off",
+                            "usage: /loop <10s|5m|1h> <prompt> · /loop off",
+                        ),
+                        Tone::Muted,
+                    );
                 }
             }
             "/goal" => {
@@ -8175,8 +9031,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // bare /goal shows it, off/pause/resume/max N adjust it; only a new goal starts work
                 let sub = arg.is_empty()
                     || matches!(arg, "off" | "pause" | "resume")
-                    || arg.strip_prefix("max ").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-                self.pending.push((id, if sub { Pending::Goal } else { Pending::GoalSet }));
+                    || arg
+                        .strip_prefix("max ")
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+                self.pending
+                    .push((id, if sub { Pending::Goal } else { Pending::GoalSet }));
             }
             "/skills" => {
                 let id = serve.command("skills", vec![]);
@@ -8188,7 +9047,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/remember" => {
                 if rest.is_empty() {
-                    self.push(t("用法：/remember <一句话>", "usage: /remember <one sentence>"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/remember <一句话>",
+                            "usage: /remember <one sentence>",
+                        ),
+                        Tone::Muted,
+                    );
                 } else {
                     let id = serve.command("remember", vec![("text", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Remember));
@@ -8196,8 +9061,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             // preset prompts (grok's /commit-push, /commit-pr): the model runs git with its
             // usual tools, so the permission mode still gates `git push`
-            "/commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into())),
-            "/commit-push-test" => self.commit_prompt(serve, COMMIT_PUSH_TEST_PROMPT, Some("/commit-push-test".into())),
+            "/commit-push" => {
+                self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into()))
+            }
+            "/commit-push-test" => self.commit_prompt(
+                serve,
+                COMMIT_PUSH_TEST_PROMPT,
+                Some("/commit-push-test".into()),
+            ),
             "/test" => self.commit_prompt(serve, TEST_PROMPT, Some("/test".into())),
             "/commit-pr" => self.commit_prompt(serve, COMMIT_PR_PROMPT, Some("/commit-pr".into())),
             "/review" | "/security-review" => {
@@ -8246,9 +9117,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // the reviewer can think for minutes: same busy lifecycle as /review
                     self.prompt_id = id;
                     self.busy = true;
-                } else if !matches!(want, "" | "on" | "off" | "auto" | "auto effort" | "auto model") {
+                } else if !matches!(
+                    want,
+                    "" | "on" | "off" | "auto" | "auto effort" | "auto model"
+                ) {
                     self.push(
-                        t("用法：/flow [on|off|auto|auto effort|auto model|review]", "usage: /flow [on|off|auto|auto effort|auto model|review]"),
+                        t(
+                            "用法：/flow [on|off|auto|auto effort|auto model|review]",
+                            "usage: /flow [on|off|auto|auto effort|auto model|review]",
+                        ),
                         Tone::Muted,
                     );
                 } else {
@@ -8280,9 +9157,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if let Some((global, rule)) = scope("add ") {
                     let id = serve.command("permissions_add", kv(rule, global));
                     self.pending.push((id, Pending::PermissionsAdd));
-                } else if let Some((global, rule)) =
-                    scope("rm ").or_else(|| scope("remove "))
-                {
+                } else if let Some((global, rule)) = scope("rm ").or_else(|| scope("remove ")) {
                     let id = serve.command("permissions_remove", kv(rule, global));
                     self.pending.push((id, Pending::PermissionsRemove));
                 } else {
@@ -8303,7 +9178,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.pending.push((id, Pending::Import));
                     }
                     _ => self.push(
-                        t("用法：/import claude-code|grok|codex [config.toml]", "usage: /import claude-code|grok|codex [config.toml]"),
+                        t(
+                            "用法：/import claude-code|grok|codex [config.toml]",
+                            "usage: /import claude-code|grok|codex [config.toml]",
+                        ),
                         Tone::Muted,
                     ),
                 }
@@ -8312,7 +9190,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let arg = rest.trim();
                 if rest.trim() == "save" || rest.trim() == "save " {
                     self.push(
-                        t("用法：/preset save <name>（保存当前输入框内容）", "usage: /preset save <name> (saves what is in the input box)"),
+                        t(
+                            "用法：/preset save <name>（保存当前输入框内容）",
+                            "usage: /preset save <name> (saves what is in the input box)",
+                        ),
                         Tone::Muted,
                     );
                 } else if let Some(name) = arg.strip_prefix("save ") {
@@ -8374,7 +9255,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             "/timestamps" => {
                 self.timestamps = !self.timestamps;
                 self.push(
-                    tr!("时间戳 {}" | "Timestamps {}", if self.timestamps { t("开", "on") } else { t("关", "off") }),
+                    tr!(
+                        "时间戳 {}" | "Timestamps {}",
+                        if self.timestamps {
+                            t("开", "on")
+                        } else {
+                            t("关", "off")
+                        }
+                    ),
                     Tone::Muted,
                 );
             }
@@ -8387,10 +9275,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 };
                 let name = match self.density {
                     0 => t("0 紧凑（仅工具名）", "0 compact (tool names only)"),
-                    2 => t("2 完整（成功工具也显示输出）", "2 full (successful tools show their output too)"),
-                    _ => t("1 默认（每次调用一行，出错的也是）", "1 default (one line per call; failures too)"),
+                    2 => t(
+                        "2 完整（成功工具也显示输出）",
+                        "2 full (successful tools show their output too)",
+                    ),
+                    _ => t(
+                        "1 默认（每次调用一行，出错的也是）",
+                        "1 default (one line per call; failures too)",
+                    ),
                 };
-                self.push(tr!("工具详情密度 → {name}" | "Tool detail → {name}"), Tone::Muted);
+                self.push(
+                    tr!("工具详情密度 → {name}" | "Tool detail → {name}"),
+                    Tone::Muted,
+                );
             }
             "/find" => {
                 if rest.is_empty() {
@@ -8415,7 +9312,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.editlast_armed = false;
                     let id = serve.command("editlast", vec![]);
                     self.pending.push((id, Pending::EditLast));
-                    self.push(t("⟲ 打断并回滚上一句中 …", "⟲ Interrupting and rewinding to before your last prompt …"), Tone::Muted);
+                    self.push(
+                        t(
+                            "⟲ 打断并回滚上一句中 …",
+                            "⟲ Interrupting and rewinding to before your last prompt …",
+                        ),
+                        Tone::Muted,
+                    );
                 } else {
                     self.editlast_armed = true;
                     self.push(
@@ -8427,18 +9330,40 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/login" => {
                 let provider = rest.trim();
-                let who = if provider.is_empty() { "grok" } else { provider };
+                let who = if provider.is_empty() {
+                    "grok"
+                } else {
+                    provider
+                };
                 self.push(tr!("登录 {who}：浏览器里完成，这里会显示结果（/logout 退出）" | "Logging in to {who}: finish it in the browser; the result shows here (/logout leaves)"), Tone::Muted);
-                let id = serve.command("login", if provider.is_empty() { vec![] } else { vec![("provider", Value::String(provider.to_string()))] });
+                let id = serve.command(
+                    "login",
+                    if provider.is_empty() {
+                        vec![]
+                    } else {
+                        vec![("provider", Value::String(provider.to_string()))]
+                    },
+                );
                 self.pending.push((id, Pending::Login));
             }
             "/logout" => {
-                let id = serve.command("logout", vec![("provider", Value::String(if rest.trim().is_empty() { "grok".into() } else { rest.trim().into() }))]);
+                let id = serve.command(
+                    "logout",
+                    vec![(
+                        "provider",
+                        Value::String(if rest.trim().is_empty() {
+                            "grok".into()
+                        } else {
+                            rest.trim().into()
+                        }),
+                    )],
+                );
                 self.pending.push((id, Pending::Login));
             }
             "/someday" => {
                 // kept for reference only: never in the context, never picked up by the model
-                let id = serve.command("someday", vec![("text", Value::String(rest.trim().into()))]);
+                let id =
+                    serve.command("someday", vec![("text", Value::String(rest.trim().into()))]);
                 self.pending.push((id, Pending::Someday));
             }
             "/alias" => {
@@ -8447,18 +9372,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let first = parts.next().unwrap_or("").to_string();
                 let target = parts.next().map(String::from);
                 let shown = if self.session_alias.is_empty() {
-                    if self.session_name.is_empty() { self.session.clone() } else { self.session_name.clone() }
+                    if self.session_name.is_empty() {
+                        self.session.clone()
+                    } else {
+                        self.session_name.clone()
+                    }
                 } else {
                     self.session_alias.clone()
                 };
                 if first.is_empty() {
-                    let cur = if self.session_alias.is_empty() { tr!("无" | "none") } else { self.session_alias.clone() };
+                    let cur = if self.session_alias.is_empty() {
+                        tr!("无" | "none")
+                    } else {
+                        self.session_alias.clone()
+                    };
                     self.push(
                         tr!("当前会话：{shown} · 别名：{cur} · /alias <别名> [<会话 id>] 设置 · /alias - [<会话 id>] 清除" | "Current session: {shown} · alias: {cur} · /alias <alias> [<session id>] sets it · /alias - [<session id>] clears it"),
                         Tone::Muted,
                     );
                 } else {
-                    let (alias, target) = if first == "-" { (String::new(), target) } else { (first, target) };
+                    let (alias, target) = if first == "-" {
+                        (String::new(), target)
+                    } else {
+                        (first, target)
+                    };
                     let mut kv = vec![("alias", Value::String(alias))];
                     if let Some(t) = target {
                         kv.push(("session", Value::String(t)));
@@ -8482,7 +9419,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let id = serve.command("rename", vec![("name", Value::String(rest.into()))]);
                     self.session_name = rest.trim().chars().take(32).collect();
                     self.push(
-                        tr!("✓ 会话已重命名：{}" | "✓ Session renamed: {}", self.session_name),
+                        tr!(
+                            "✓ 会话已重命名：{}" | "✓ Session renamed: {}",
+                            self.session_name
+                        ),
                         Tone::Success,
                     );
                     self.pending.push((id, Pending::Rename));
@@ -8508,11 +9448,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if let Some(text) = pick {
                     let text = text.clone();
                     match self.copy_to_clipboard(&text) {
-                        Ok(()) => self.toast(tr!("已复制助手回复（{n}）" | "Copied the assistant reply ({n})")),
-                        Err(error) => self.push(tr!("复制失败：{error}" | "Copy failed: {error}"), Tone::Error),
+                        Ok(()) => self.toast(tr!(
+                            "已复制助手回复（{n}）" | "Copied the assistant reply ({n})"
+                        )),
+                        Err(error) => self.push(
+                            tr!("复制失败：{error}" | "Copy failed: {error}"),
+                            Tone::Error,
+                        ),
                     }
                 } else {
-                    self.push(t("没有可复制的助手回复", "No assistant reply to copy"), Tone::Muted);
+                    self.push(
+                        t("没有可复制的助手回复", "No assistant reply to copy"),
+                        Tone::Muted,
+                    );
                 }
             }
             "/cost" => {
@@ -8520,7 +9468,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.pending.push((id, Pending::Status));
             }
             "/budget" => {
-                let id = serve.command("budget", vec![("value", Value::String(rest.trim().into()))]);
+                let id =
+                    serve.command("budget", vec![("value", Value::String(rest.trim().into()))]);
                 self.pending.push((id, Pending::Budget));
             }
             "/cache" => {
@@ -8572,7 +9521,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     });
                     let mut effort: Option<&str> = None;
                     if let Some(&last) = tokens.last() {
-                        if matches!(last, "off" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max") {
+                        if matches!(
+                            last,
+                            "off"
+                                | "none"
+                                | "minimal"
+                                | "low"
+                                | "medium"
+                                | "high"
+                                | "xhigh"
+                                | "max"
+                        ) {
                             effort = Some(last);
                             tokens.pop();
                         }
@@ -8580,7 +9539,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let model_id = tokens.join(" ");
                     if model_id.is_empty() {
                         self.push(
-                            t("用法：/model <模型> [力度] [--session]", "usage: /model <model> [effort] [--session]"),
+                            t(
+                                "用法：/model <模型> [力度] [--session]",
+                                "usage: /model <model> [effort] [--session]",
+                            ),
                             Tone::Muted,
                         );
                     } else {
@@ -8614,7 +9576,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     let hist = format!("{head} {rest}");
                     match sel {
                         Some(s) => {
-                            self.send_prompt_now(serve, rest.to_string(), Vec::new(), Some(s), hist);
+                            self.send_prompt_now(
+                                serve,
+                                rest.to_string(),
+                                Vec::new(),
+                                Some(s),
+                                hist,
+                            );
                         }
                         None => {
                             self.push(
@@ -8639,7 +9607,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         serve.command("set_trust", vec![("trusted", Value::Bool(rest == "yes"))]);
                     self.pending.push((id, Pending::Trust));
                 }
-                _ => self.push(t("用法：/trust [yes|no]", "usage: /trust [yes|no]"), Tone::Muted),
+                _ => self.push(
+                    t("用法：/trust [yes|no]", "usage: /trust [yes|no]"),
+                    Tone::Muted,
+                ),
             },
             "/language" => {
                 let arg = rest.trim();
@@ -8675,7 +9646,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     );
                     self.pending.push((id, Pending::Language));
                 } else {
-                    self.push(t("用法：/language [zh|en|auto]", "usage: /language [zh|en|auto]"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/language [zh|en|auto]",
+                            "usage: /language [zh|en|auto]",
+                        ),
+                        Tone::Muted,
+                    );
                 }
             }
             "/theme" => {
@@ -8689,7 +9666,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             note: match theme {
                                 "dark" => t("深色背景", "Dark background"),
                                 "light" => t("浅色背景", "Light background"),
-                                _ => t("跟随终端背景色（OSC 11，退回 COLORFGBG）", "Follows the terminal background (OSC 11, else COLORFGBG)"),
+                                _ => t(
+                                    "跟随终端背景色（OSC 11，退回 COLORFGBG）",
+                                    "Follows the terminal background (OSC 11, else COLORFGBG)",
+                                ),
                             }
                             .into(),
                             warn: false,
@@ -8702,7 +9682,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         serve.command("set_theme", vec![("theme", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Theme));
                 } else {
-                    self.push(t("用法：/theme [dark|light|auto]", "usage: /theme [dark|light|auto]"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/theme [dark|light|auto]",
+                            "usage: /theme [dark|light|auto]",
+                        ),
+                        Tone::Muted,
+                    );
                 }
             }
             "/mouse" => {
@@ -8711,7 +9697,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push(t("用法：/mouse [on|off]", "usage: /mouse [on|off]"), Tone::Muted);
+                        self.push(
+                            t("用法：/mouse [on|off]", "usage: /mouse [on|off]"),
+                            Tone::Muted,
+                        );
                         return;
                     }
                 };
@@ -8748,7 +9737,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     if enabled {
                         t("用户消息：靠右气泡", "Your messages: right-aligned bubble")
                     } else {
-                        t("用户消息：全宽靠左（Claude Code 式）", "Your messages: full width, left-aligned (Claude Code style)")
+                        t(
+                            "用户消息：全宽靠左（Claude Code 式）",
+                            "Your messages: full width, left-aligned (Claude Code style)",
+                        )
                     }
                     .to_string(),
                     Tone::Muted,
@@ -8760,7 +9752,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push(t("用法：/animations [on|off]", "usage: /animations [on|off]"), Tone::Muted);
+                        self.push(
+                            t("用法：/animations [on|off]", "usage: /animations [on|off]"),
+                            Tone::Muted,
+                        );
                         return;
                     }
                 };
@@ -8768,7 +9763,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // serve persists it, like /bubble
                 let _ = serve.command("set_animations", vec![("animations", Value::Bool(enabled))]);
                 self.push(
-                    if enabled { t("动画：开", "Animations: on") } else { t("动画：关（静态颜色）", "Animations: off (static colors)") }.to_string(),
+                    if enabled {
+                        t("动画：开", "Animations: on")
+                    } else {
+                        t("动画：关（静态颜色）", "Animations: off (static colors)")
+                    }
+                    .to_string(),
                     Tone::Muted,
                 );
             }
@@ -8785,11 +9785,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return;
                 }
                 let Some(m) = Mode::parse(rest) else {
-                    self.push(t("用法：/clipboard [auto|osc52|native]", "usage: /clipboard [auto|osc52|native]"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/clipboard [auto|osc52|native]",
+                            "usage: /clipboard [auto|osc52|native]",
+                        ),
+                        Tone::Muted,
+                    );
                     return;
                 };
                 set_mode(m);
-                let _ = serve.command("set_clipboard", vec![("clipboard", Value::String(m.name().into()))]);
+                let _ = serve.command(
+                    "set_clipboard",
+                    vec![("clipboard", Value::String(m.name().into()))],
+                );
                 self.push(tr!("剪贴板：{}" | "Clipboard: {}", m.name()), Tone::Muted);
             }
             "/ascii" => {
@@ -8798,7 +9807,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push(t("用法：/ascii [on|off]", "usage: /ascii [on|off]"), Tone::Muted);
+                        self.push(
+                            t("用法：/ascii [on|off]", "usage: /ascii [on|off]"),
+                            Tone::Muted,
+                        );
                         return;
                     }
                 };
@@ -8821,7 +9833,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "on" => true,
                     "off" => false,
                     _ => {
-                        self.push(t("用法：/vim [on|off]", "usage: /vim [on|off]"), Tone::Muted);
+                        self.push(
+                            t("用法：/vim [on|off]", "usage: /vim [on|off]"),
+                            Tone::Muted,
+                        );
                         return;
                     }
                 };
@@ -8855,7 +9870,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.full_access = Some(false);
                     }
                 } else {
-                    self.push(t("用法：/auto（不带参数）", "usage: /auto (it takes no argument)"), Tone::Muted);
+                    self.push(
+                        t(
+                            "用法：/auto（不带参数）",
+                            "usage: /auto (it takes no argument)",
+                        ),
+                        Tone::Muted,
+                    );
                 }
             }
             "/mode" => {
@@ -8871,12 +9892,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             "/btw" => {
                 if rest.is_empty() {
-                    self.push(t("用法：/btw <question>", "usage: /btw <question>"), Tone::Muted);
+                    self.push(
+                        t("用法：/btw <question>", "usage: /btw <question>"),
+                        Tone::Muted,
+                    );
                 } else {
                     let id = serve.command("btw", vec![("text", Value::String(rest.into()))]);
                     self.pending.push((id, Pending::Btw));
                     self.btw_id = Some(id);
-                    let title = tr!("临时提问 · {}" | "By the way · {}", rest.chars().take(40).collect::<String>());
+                    let title = tr!(
+                        "临时提问 · {}" | "By the way · {}",
+                        rest.chars().take(40).collect::<String>()
+                    );
                     self.btw_title = Some(title.clone());
                     self.viewer = Some(Viewer::read_only(title, ""));
                     self.busy = true; // ctrl+c must be able to abort a slow side question
@@ -8908,12 +9935,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             other if other.starts_with('/') && other.chars().skip(1).any(|c| c == '/') => {
                 // looks like a path, but nothing exists there
                 self.push(
-                    tr!("找不到文件或目录：{} · 命令见 /help" | "No such file or directory: {} · the commands are listed in /help", trimmed),
+                    tr!(
+                        "找不到文件或目录：{} · 命令见 /help"
+                            | "No such file or directory: {} · the commands are listed in /help",
+                        trimmed
+                    ),
                     Tone::Error,
                 );
             }
             other => {
-                self.push(tr!("未知命令 {other} · /help" | "unknown command {other} · /help"), Tone::Error);
+                self.push(
+                    tr!("未知命令 {other} · /help" | "unknown command {other} · /help"),
+                    Tone::Error,
+                );
             }
         }
     }
@@ -8993,7 +10027,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         let lines: Vec<&str> = body.lines().collect();
                         if first > lines.len() {
                             warns.push(tr!(
-                                "@{token}：第 {first} 行超出文件长度 {}" | "@{token}: line {first} exceeds file length {}",
+                                "@{token}：第 {first} 行超出文件长度 {}"
+                                    | "@{token}: line {first} exceeds file length {}",
                                 lines.len()
                             ));
                             out.extend(chars[start..end].iter());
@@ -9376,7 +10411,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let label = if let Some(id) = paste.image {
                 tr!("[图片 #{id}]" | "[Image #{id}]")
             } else if paste.extra_lines > 0 {
-                tr!("[粘贴文本 #{} · 另 {} 行]" | "[Pasted text #{} +{} lines]", paste.id, paste.extra_lines)
+                tr!(
+                    "[粘贴文本 #{} · 另 {} 行]" | "[Pasted text #{} +{} lines]",
+                    paste.id,
+                    paste.extra_lines
+                )
             } else {
                 tr!("[粘贴文本 #{}]" | "[Pasted text #{}]", paste.id)
             };
@@ -9505,8 +10544,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // key press, routed exactly as typing it (the topmost dialog is drawn last)
                 if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                     let pos = Position::new(m.column, m.row);
-                    if let Some((_, key)) =
-                        self.hint_buttons.iter().rev().find(|(r, _)| r.contains(pos)).copied()
+                    if let Some((_, key)) = self
+                        .hint_buttons
+                        .iter()
+                        .rev()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
                     {
                         self.key(key, serve);
                         return false;
@@ -9517,9 +10560,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     && let MouseEventKind::Down(MouseButton::Left) = m.kind
                 {
                     let pos = Position::new(m.column, m.row);
-                    if let Some((_, action)) = self.full_access_buttons.iter().find(|(r, _)| r.contains(pos)).copied() {
+                    if let Some((_, action)) = self
+                        .full_access_buttons
+                        .iter()
+                        .find(|(r, _)| r.contains(pos))
+                        .copied()
+                    {
                         match action {
-                            FullAccessAction::Toggle => self.full_access = self.full_access.map(|v| !v),
+                            FullAccessAction::Toggle => {
+                                self.full_access = self.full_access.map(|v| !v)
+                            }
                             FullAccessAction::Enable => self.key(KeyCode::Enter.into(), serve),
                         }
                         return false;
@@ -9872,8 +10922,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         MouseEventKind::ScrollUp => {
                             // the wheel over an inline sub-agent log scrolls that log, not the chat
-                            if let Some(key) =
-                                self.task_log_area_at(Position::new(m.column, m.row))
+                            if let Some(key) = self.task_log_area_at(Position::new(m.column, m.row))
                             {
                                 self.scroll_task_log(&key, true);
                                 return false;
@@ -9883,8 +10932,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.scroll_back += 3
                         }
                         MouseEventKind::ScrollDown => {
-                            if let Some(key) =
-                                self.task_log_area_at(Position::new(m.column, m.row))
+                            if let Some(key) = self.task_log_area_at(Position::new(m.column, m.row))
                             {
                                 self.scroll_task_log(&key, false);
                                 return false;
@@ -9922,10 +10970,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             {
                                 let id = self.session_full.clone();
                                 match self.copy_to_clipboard(&id) {
-                                    Ok(()) => {
-                                        self.toast(tr!("已复制会话 id：{id}" | "Copied the session id: {id}"))
-                                    }
-                                    Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
+                                    Ok(()) => self.toast(tr!(
+                                        "已复制会话 id：{id}" | "Copied the session id: {id}"
+                                    )),
+                                    Err(e) => self.push(
+                                        tr!("复制失败：{e}" | "Copy failed: {e}"),
+                                        Tone::Error,
+                                    ),
                                 }
                                 return false;
                             }
@@ -9949,7 +11000,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             // the input rule's git labels (idle only): commit preloads
                             // `/commit <message>` for typing, push runs git push at once
                             if m.row == self.input_area.y && !self.rule_label_areas.is_empty() {
-                                let hit = self.rule_label_areas.iter().find(|(_, r)| r.contains(pos));
+                                let hit =
+                                    self.rule_label_areas.iter().find(|(_, r)| r.contains(pos));
                                 if let Some((label, _)) = hit.copied() {
                                     match label {
                                         RuleLabel::Actions => {
@@ -10056,7 +11108,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             group: String::new(),
             id: "__input__".into(),
             label: t("自己输入路径", "Type a path").into(),
-            note: t("回车后在输入框里写 /路径 或 ~/路径", "Enter, then type /path or ~/path in the input box").into(),
+            note: t(
+                "回车后在输入框里写 /路径 或 ~/路径",
+                "Enter, then type /path or ~/path in the input box",
+            )
+            .into(),
             warn: false,
             current: false,
         });
@@ -10080,7 +11136,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .as_ref()
             .filter(|p| p.kind == PickerKind::Model)
             .and_then(|p| p.selected_item())
-            .and_then(|item| self.picker.as_ref().and_then(|p| p.effort_pick.get(&item.id).cloned()));
+            .and_then(|item| {
+                self.picker
+                    .as_ref()
+                    .and_then(|p| p.effort_pick.get(&item.id).cloned())
+            });
         self.picker = None;
         // a path typed in the cwd picker is the directory, not a filter
         if cwd_pick && (starts_path(&query) || query.starts_with('~') || query.starts_with('.')) {
@@ -10095,7 +11155,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     }
                     if item.warn {
                         self.push(
-                            tr!("! {} 没有配置 api key" | "! {} has no api key configured", item.id),
+                            tr!(
+                                "! {} 没有配置 api key" | "! {} has no api key configured",
+                                item.id
+                            ),
                             Tone::Muted,
                         );
                     }
@@ -10127,7 +11190,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let pid = serve.command("set_plan", vec![("on", Value::Bool(false))]);
                             self.pending.push((pid, Pending::Plan));
                         }
-                        let mid = serve.command("set_mode", vec![("mode", Value::String(id.into()))]);
+                        let mid =
+                            serve.command("set_mode", vec![("mode", Value::String(id.into()))]);
                         self.pending.push((mid, Pending::Mode));
                     }
                 },
@@ -10189,16 +11253,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "push" => {
                         let id = serve.command("git_push", vec![]);
                         self.pending.push((id, Pending::GitPush));
-                        self.push(t("⇧ git push 推送中 …", "⇧ git push running …"), Tone::Muted);
+                        self.push(
+                            t("⇧ git push 推送中 …", "⇧ git push running …"),
+                            Tone::Muted,
+                        );
                     }
-                    "commit-push" => self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into())),
-                    "commit-push-test" => self.commit_prompt(serve, COMMIT_PUSH_TEST_PROMPT, Some("/commit-push-test".into())),
+                    "commit-push" => {
+                        self.commit_prompt(serve, COMMIT_PUSH_PROMPT, Some("/commit-push".into()))
+                    }
+                    "commit-push-test" => self.commit_prompt(
+                        serve,
+                        COMMIT_PUSH_TEST_PROMPT,
+                        Some("/commit-push-test".into()),
+                    ),
                     "test" => self.commit_prompt(serve, TEST_PROMPT, Some("/test".into())),
                     "review" => self.run_slash("/review", serve),
                     _ => self.commit_prompt(serve, COMMIT_PR_PROMPT, Some("/commit-pr".into())),
                 },
                 PickerKind::Session => {
-                    self.push(tr!("↻ 恢复会话 {} …" | "↻ resuming session {} …", item.id), Tone::Muted);
+                    self.push(
+                        tr!("↻ 恢复会话 {} …" | "↻ resuming session {} …", item.id),
+                        Tone::Muted,
+                    );
                     self.switch_session(Some(item.id));
                 }
                 PickerKind::Timeline => {
@@ -10214,7 +11290,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 PickerKind::Skills => {
                     self.push(
-                        tr!("技能位于 {} · 打开即可阅读/编辑" | "The skill is at {} · open it to read or edit", item.id),
+                        tr!(
+                            "技能位于 {} · 打开即可阅读/编辑"
+                                | "The skill is at {} · open it to read or edit",
+                            item.id
+                        ),
                         Tone::Muted,
                     );
                 }
@@ -10225,7 +11305,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 PickerKind::Permissions => {
                     // selecting a rule shows how to remove it; no accidental action
                     self.push(
-                        tr!("如需移除：/permissions rm {}" | "To remove it: /permissions rm {}", item.id),
+                        tr!(
+                            "如需移除：/permissions rm {}" | "To remove it: /permissions rm {}",
+                            item.id
+                        ),
                         Tone::Muted,
                     );
                 }
@@ -10244,10 +11327,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     ],
                                 );
                                 self.pending.push((id, Pending::Rewind));
-                                self.push(t("⟲ 恢复到命中位置 …", "⟲ Restoring to that hit …"), Tone::Muted);
+                                self.push(
+                                    t("⟲ 恢复到命中位置 …", "⟲ Restoring to that hit …"),
+                                    Tone::Muted,
+                                );
                             }
                         } else {
-                            self.push(tr!("↻ 恢复会话 {sid} …" | "↻ resuming session {sid} …"), Tone::Muted);
+                            self.push(
+                                tr!("↻ 恢复会话 {sid} …" | "↻ resuming session {sid} …"),
+                                Tone::Muted,
+                            );
                             self.switch_session(Some(sid.to_string()));
                         }
                     }
@@ -10273,10 +11362,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "prune" => self.run_slash("/snapshot prune", serve),
                     "never" => {
                         // like /trust's "don't trust": the choice is written, never asked again
-                        let id = serve.command("set_snapshot_ask", vec![("snapshotAsk", Value::Bool(false))]);
+                        let id = serve.command(
+                            "set_snapshot_ask",
+                            vec![("snapshotAsk", Value::Bool(false))],
+                        );
                         self.pending.push((id, Pending::SnapshotAsk));
                     }
-                    _ => self.push(tr!("已保留 · /snapshot 随时可清" | "Kept · /snapshot prune any time"), Tone::Muted),
+                    _ => self.push(
+                        tr!("已保留 · /snapshot 随时可清" | "Kept · /snapshot prune any time"),
+                        Tone::Muted,
+                    ),
                 },
                 PickerKind::History => {
                     if let Ok(index) = item.id.parse::<usize>()
@@ -10337,7 +11432,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// A prompt joins the local queue: sent in order when the running turn finishes
     fn enqueue_prompt(&mut self, text: String, images: Vec<String>, label: Option<String>) {
-        self.local_queue.push(QueuedPrompt { text, images, label });
+        self.local_queue.push(QueuedPrompt {
+            text,
+            images,
+            label,
+        });
         // a new arrival opens the manager (the expanded list inside the box) unless a more
         // urgent surface owns the box's rule; otherwise no chat line — the count above the
         // input already says something is waiting
@@ -10362,7 +11461,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.queue_buttons.clear();
             return;
         }
-        if self.queue_manage || self.permission.is_some() || self.picker.is_some() || self.choices_pending() {
+        if self.queue_manage
+            || self.permission.is_some()
+            || self.picker.is_some()
+            || self.choices_pending()
+        {
             return;
         }
         self.queue_manage = true;
@@ -10442,7 +11545,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // a commit-family turn remembers the tree it started from: ending with that tree
         // unchanged means the model found nothing of this work to commit, and the idle
         // rule's commit label retires until the tree changes again
-        if matches!(display.as_deref(), Some("/commit" | "/commit-push" | "/commit-pr" | "/commit-push-test")) {
+        if matches!(
+            display.as_deref(),
+            Some("/commit" | "/commit-push" | "/commit-pr" | "/commit-push-test")
+        ) {
             self.commit_turn_sig = self.git_sig.clone();
         }
         let chat_row = display.clone().unwrap_or_else(|| text.clone());
@@ -10581,7 +11687,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     "wq" | "wqa" => true,
                     _ => {
                         self.push(
-                            tr!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 alt+s" | "Unsupported Vim command :{command} · use :wq, :wqa or alt+s"),
+                            tr!("不支持的 Vim 命令 :{command} · 使用 :wq、:wqa 或 alt+s"
+                                | "Unsupported Vim command :{command} · use :wq, :wqa or alt+s"),
                             Tone::Error,
                         );
                         false
@@ -10618,7 +11725,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if let Some(editor) = self.detect_nvim() {
                     self.launch_nvim(editor, viewer, false);
                 } else {
-                    self.push(t("未检测到 Neovim，继续使用内置查看器", "Neovim not found; the built-in viewer stays"), Tone::Muted);
+                    self.push(
+                        t(
+                            "未检测到 Neovim，继续使用内置查看器",
+                            "Neovim not found; the built-in viewer stays",
+                        ),
+                        Tone::Muted,
+                    );
                 }
                 return;
             }
@@ -10643,9 +11756,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 match result {
                     Ok(()) => {
                         let n = text.chars().count();
-                        self.toast(tr!("已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"));
+                        self.toast(tr!(
+                            "已复制 {n} 个字符到剪贴板" | "Copied {n} characters to the clipboard"
+                        ));
                     }
-                    Err(error) => self.push(tr!("复制失败：{error}" | "Copy failed: {error}"), Tone::Error),
+                    Err(error) => self.push(
+                        tr!("复制失败：{error}" | "Copy failed: {error}"),
+                        Tone::Error,
+                    ),
                 }
                 return;
             }
@@ -10685,10 +11803,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 KeyCode::Enter => {
                     if self.full_access == Some(true) {
                         self.full_access = None;
-                        let id = serve.command("set_mode", vec![("mode", Value::String("auto".into()))]);
+                        let id =
+                            serve.command("set_mode", vec![("mode", Value::String("auto".into()))]);
                         self.pending.push((id, Pending::Mode));
                     } else {
-                        self.toast(t("先按空格勾选「我已了解风险」", "Tick “I understand the risks” with space first"));
+                        self.toast(t(
+                            "先按空格勾选「我已了解风险」",
+                            "Tick “I understand the risks” with space first",
+                        ));
                     }
                 }
                 KeyCode::Esc => self.full_access = None,
@@ -10734,7 +11856,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             "permissions_add",
                             vec![("rule", Value::String(rule.clone()))],
                         );
-                        self.pending.push((id, if rule == &rules[0] { Pending::PermissionsAdd } else { Pending::PermissionsAddQuiet }));
+                        self.pending.push((
+                            id,
+                            if rule == &rules[0] {
+                                Pending::PermissionsAdd
+                            } else {
+                                Pending::PermissionsAddQuiet
+                            },
+                        ));
                     }
                     self.answer(serve, true);
                 }
@@ -10754,7 +11883,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 ("scope", Value::String("global".into())),
                             ],
                         );
-                        self.pending.push((id, if rule == &rules[0] { Pending::PermissionsAddGlobal } else { Pending::PermissionsAddQuiet }));
+                        self.pending.push((
+                            id,
+                            if rule == &rules[0] {
+                                Pending::PermissionsAddGlobal
+                            } else {
+                                Pending::PermissionsAddQuiet
+                            },
+                        ));
                     }
                     self.answer(serve, true);
                 }
@@ -10763,8 +11899,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     if let Some(p) = self.permission.as_ref() {
                         let text = format!("{} {}", p.name, p.detail);
                         match self.copy_to_clipboard(&text) {
-                            Ok(()) => self.toast(t("命令已复制（y/n/a 待选）", "Command copied (y/n/a still waiting)")),
-                            Err(e) => self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error),
+                            Ok(()) => self.toast(t(
+                                "命令已复制（y/n/a 待选）",
+                                "Command copied (y/n/a still waiting)",
+                            )),
+                            Err(e) => {
+                                self.push(tr!("复制失败：{e}" | "Copy failed: {e}"), Tone::Error)
+                            }
                         }
                     }
                 }
@@ -10896,7 +12037,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .parse::<usize>()
         {
             // the built-in explain row is one past the model's options (not on suggest panels)
-            let rows = c.options.len() + usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
+            let rows =
+                c.options.len() + usize::from(c.suggest.is_none() && !c.predicted && !c.quick);
             if (1..=rows).contains(&n) {
                 self.clear_input();
                 self.pick_choice(serve, n - 1);
@@ -10974,7 +12116,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.open_queue_on_arrival();
                 // the manager is the queue surface; no redundant chat line
             } else if self.busy {
-                self.push(t("输入为空 — 没有可排队的内容", "The input is empty — nothing to queue"), Tone::Muted);
+                self.push(
+                    t(
+                        "输入为空 — 没有可排队的内容",
+                        "The input is empty — nothing to queue",
+                    ),
+                    Tone::Muted,
+                );
             } else {
                 self.send_prompt(serve);
             }
@@ -10985,7 +12133,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !ctrl && let Some(send) = self.vim_command_key(k.code) {
             if send {
                 if self.busy {
-                    self.push(t("[已排队 — ctrl+c 中断]", "[queued — ctrl+c interrupts]"), Tone::Muted);
+                    self.push(
+                        t("[已排队 — ctrl+c 中断]", "[queued — ctrl+c interrupts]"),
+                        Tone::Muted,
+                    );
                 } else {
                     self.send_prompt(serve);
                 }
@@ -11061,7 +12212,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.editlast_armed = false;
                 let id = serve.command("editlast", vec![]);
                 self.pending.push((id, Pending::EditLast));
-                self.push(t("⟲ 打断并回滚上一句中 …", "⟲ Interrupting and rewinding to before your last prompt …"), Tone::Muted);
+                self.push(
+                    t(
+                        "⟲ 打断并回滚上一句中 …",
+                        "⟲ Interrupting and rewinding to before your last prompt …",
+                    ),
+                    Tone::Muted,
+                );
             } else {
                 self.editlast_armed = true;
                 self.push(
@@ -11075,8 +12232,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // ctrl+c is two-stage: a non-empty input is cleared first; only an empty
         // input lets it (or Esc) interrupt the running turn
         // an open picker or popup takes Esc first (closing it); Ctrl+C still interrupts
-        let interrupt_key = (k.code == KeyCode::Esc && self.picker.is_none() && self.popup.is_none())
-            || (self.keys.matches(Action::Interrupt, k) && self.input.is_empty());
+        let interrupt_key =
+            (k.code == KeyCode::Esc && self.picker.is_none() && self.popup.is_none())
+                || (self.keys.matches(Action::Interrupt, k) && self.input.is_empty());
         if self.busy && interrupt_key {
             serve.notify(json!({ "cmd": "interrupt" }));
             self.note_queue_kept();
@@ -11136,7 +12294,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // a new one (the command is prefilled: the name is yours to type)
                 KeyCode::Char('m') | KeyCode::Char('d') | KeyCode::Char('n')
                     if !ctrl
-                        && self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Worktree) =>
+                        && self
+                            .picker
+                            .as_ref()
+                            .is_some_and(|p| p.kind == PickerKind::Worktree) =>
                 {
                     let (kind, id) = self
                         .picker
@@ -11150,13 +12311,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         return;
                     }
                     self.picker = None;
-                    let sub = if kind == KeyCode::Char('m') { "merge" } else { "rm" };
+                    let sub = if kind == KeyCode::Char('m') {
+                        "merge"
+                    } else {
+                        "rm"
+                    };
                     self.run_slash(&format!("/worktree {sub} {id}"), serve);
                     return;
                 }
                 // grok's model picker: ←→ step the reasoning level of the highlighted model
                 KeyCode::Left | KeyCode::Right
-                    if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Model) =>
+                    if self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|p| p.kind == PickerKind::Model) =>
                 {
                     if let Some(p) = self.picker.as_mut() {
                         p.step_effort(k.code == KeyCode::Right);
@@ -11211,7 +12379,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     ("name", Value::String(name.clone())),
                                 ],
                             );
-                            self.push(tr!("✓ 会话已重命名：{name}" | "✓ Session renamed: {name}"), Tone::Success);
+                            self.push(
+                                tr!("✓ 会话已重命名：{name}" | "✓ Session renamed: {name}"),
+                                Tone::Success,
+                            );
                         }
                         return;
                     }
@@ -11250,14 +12421,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && self.pastes.is_empty()
             && self.cursor == self.input.len()
             && self.popup.as_ref().is_none_or(|p| p.kind != PopKind::Arg)
-            && self.input.iter().collect::<String>().trim_start().starts_with("/worktree")
+            && self
+                .input
+                .iter()
+                .collect::<String>()
+                .trim_start()
+                .starts_with("/worktree")
         {
             self.worktree_popup(serve);
             return;
         }
         // popup grabs navigation keys while it is open
         // /effort and /mode: Enter picks the highlighted row rather than running what is typed
-        let arg_runs = self.popup.as_ref().is_some_and(|p| p.kind == PopKind::Arg) && self.arg_row_runs();
+        let arg_runs =
+            self.popup.as_ref().is_some_and(|p| p.kind == PopKind::Arg) && self.arg_row_runs();
         if let Some(p) = &mut self.popup {
             match k.code {
                 KeyCode::Up if p.sel > 0 => {
@@ -11281,7 +12458,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // `/worktree`'s subcommand menu is one-shot: once a subcommand is in
                     // the input it closes, and the next Tab completes the name
                     if self.worktree_sub_menu()
-                        && self.input.iter().collect::<String>().trim_end().split_whitespace().count() >= 2
+                        && self
+                            .input
+                            .iter()
+                            .collect::<String>()
+                            .trim_end()
+                            .split_whitespace()
+                            .count()
+                            >= 2
                     {
                         self.popup = None;
                     }
@@ -11433,7 +12617,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         {
             let (text, images) = self.take_submission();
             self.clear_input();
-            self.steer_prompt(serve, QueuedPrompt { text, images, label: None });
+            self.steer_prompt(
+                serve,
+                QueuedPrompt {
+                    text,
+                    images,
+                    label: None,
+                },
+            );
             return;
         }
         if self.keys.matches(Action::Newline, k) {
@@ -11479,7 +12670,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // /queue auto append: ride the running turn instead of queueing
                 let (text, images) = self.take_submission();
                 self.clear_input();
-                self.steer_prompt(serve, QueuedPrompt { text, images, label: None });
+                self.steer_prompt(
+                    serve,
+                    QueuedPrompt {
+                        text,
+                        images,
+                        label: None,
+                    },
+                );
             }
             KeyCode::Enter if !self.input.is_empty() => {
                 // actually queue it: sent in order when the running turn finishes;
@@ -11500,7 +12698,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if c == ' ' {
                     let t: String = self.input.iter().collect();
                     if (t == "/send " || t == "/resume ")
-                        && !self.pending.iter().any(|(_, k)| matches!(k, Pending::ArgSessions))
+                        && !self
+                            .pending
+                            .iter()
+                            .any(|(_, k)| matches!(k, Pending::ArgSessions))
                     {
                         let id = serve.command("sessions", vec![]);
                         self.pending.push((id, Pending::ArgSessions));
@@ -11528,7 +12729,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let tt = t.trim();
                 let share_head = tt == "/share" || tt == "/handoff";
                 let share_flags = (tt.starts_with("/share ") || tt.starts_with("/handoff "))
-                    && tt.split_whitespace().skip(1).all(|w| w == "--full" || w == "--run");
+                    && tt
+                        .split_whitespace()
+                        .skip(1)
+                        .all(|w| w == "--full" || w == "--run");
                 if tt == "/cd" {
                     self.run_slash("/cd", serve);
                 } else if share_head || share_flags {
@@ -11547,16 +12751,39 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// quote fragments are not commands (`for …; do echo` remembers `echo` only).
     fn bash_segment_rule(seg: &str) -> Option<String> {
         const SUBCOMMAND_TOOLS: &[&str] = &[
-            "git", "npm", "pnpm", "yarn", "bun", "npx", "pip", "pip3", "uv", "brew", "cargo", "go",
-            "docker", "kubectl", "helm", "apt", "apt-get", "dnf", "yum", "systemctl", "service",
-            "gh", "tango",
+            "git",
+            "npm",
+            "pnpm",
+            "yarn",
+            "bun",
+            "npx",
+            "pip",
+            "pip3",
+            "uv",
+            "brew",
+            "cargo",
+            "go",
+            "docker",
+            "kubectl",
+            "helm",
+            "apt",
+            "apt-get",
+            "dnf",
+            "yum",
+            "systemctl",
+            "service",
+            "gh",
+            "tango",
         ];
         const KEYWORDS: &[&str] = &[
-            "for", "in", "do", "done", "while", "until", "if", "then", "else", "elif", "fi", "case",
-            "esac", "select", "function", "time", "!", "{", "}", "(", ")", "((", "))", "[[", "]]",
-            "&",
+            "for", "in", "do", "done", "while", "until", "if", "then", "else", "elif", "fi",
+            "case", "esac", "select", "function", "time", "!", "{", "}", "(", ")", "((", "))",
+            "[[", "]]", "&",
         ];
-        let trimmed = seg.trim().trim_start_matches(['(', '{']).trim_end_matches([')', '}']);
+        let trimmed = seg
+            .trim()
+            .trim_start_matches(['(', '{'])
+            .trim_end_matches([')', '}']);
         let mut toks = trimmed.split_whitespace();
         // leading `NAME=value` assignments are settings, not the command
         // (`F="a.docx" && python3 …` is a python3 segment, not an `F=` one)
@@ -11566,15 +12793,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 return None;
             }
             let name = t.split('=').next().unwrap_or("");
-            if t.contains('=') && !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if t.contains('=')
+                && !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
                 continue;
             }
             if KEYWORDS.contains(&t) || t.starts_with(['(', '{', ')']) {
                 continue;
             }
             // a flag, a quote fragment or a `2>&1` leftover is not a program
-            let ok = t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '+' | '_'))
-                && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '+' | '_' | '@' | ':' | '-'));
+            let ok = t.chars().next().is_some_and(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '~' | '+' | '_')
+            }) && t.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '.' | '/' | '~' | '+' | '_' | '@' | ':' | '-')
+            });
             if !ok {
                 return None;
             }
@@ -11584,8 +12818,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if SUBCOMMAND_TOOLS.contains(&cmd) {
             if let Some(sub) = toks.next().filter(|t| {
                 !t.starts_with('-')
-                    && t.chars().next().is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                    && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+                    && t.chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && t.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
             }) {
                 rule = format!("{cmd} {sub}");
             }
@@ -11783,16 +13020,68 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn open_quick_picker(&mut self) {
         let rows: [(QuickAct, &str, &str, &str); 6] = [
-            (QuickAct::Next, t("下一步", "next"), t("下一步做什么？给一个具体建议", "What should happen next? One concrete suggestion"), NEXT_PROMPT),
-            (QuickAct::Go, t("去做", "go ahead"), t("同意上一条提议，现在就做", "Approve the last proposal, do it now"), GO_AHEAD_PROMPT),
-            (QuickAct::Finish, t("做完为止", "all the way"), t("不用中途确认，做完再汇报", "No checkpoint questions; report when it is done"), KEEP_GOING_PROMPT),
-            (QuickAct::Retry, t("重试", "retry"), t("再试一次；再失败就换办法", "Try again; a different way if it fails again"), RETRY_PROMPT),
-            (QuickAct::Plan, t("先讲计划", "plan first"), t("先给计划，批准后再动手", "The plan first; act after I approve it"), PLAN_FIRST_PROMPT),
-            (QuickAct::Discuss, t("先讨论", "discuss"), t("先谈清楚再动手；你确认后我才执行（填入 /discuss）", "Talk it through first; I act once you confirm (fills /discuss)"), ""),
+            (
+                QuickAct::Next,
+                t("下一步", "next"),
+                t(
+                    "下一步做什么？给一个具体建议",
+                    "What should happen next? One concrete suggestion",
+                ),
+                NEXT_PROMPT,
+            ),
+            (
+                QuickAct::Go,
+                t("去做", "go ahead"),
+                t(
+                    "同意上一条提议，现在就做",
+                    "Approve the last proposal, do it now",
+                ),
+                GO_AHEAD_PROMPT,
+            ),
+            (
+                QuickAct::Finish,
+                t("做完为止", "all the way"),
+                t(
+                    "不用中途确认，做完再汇报",
+                    "No checkpoint questions; report when it is done",
+                ),
+                KEEP_GOING_PROMPT,
+            ),
+            (
+                QuickAct::Retry,
+                t("重试", "retry"),
+                t(
+                    "再试一次；再失败就换办法",
+                    "Try again; a different way if it fails again",
+                ),
+                RETRY_PROMPT,
+            ),
+            (
+                QuickAct::Plan,
+                t("先讲计划", "plan first"),
+                t(
+                    "先给计划，批准后再动手",
+                    "The plan first; act after I approve it",
+                ),
+                PLAN_FIRST_PROMPT,
+            ),
+            (
+                QuickAct::Discuss,
+                t("先讨论", "discuss"),
+                t(
+                    "先谈清楚再动手；你确认后我才执行（填入 /discuss）",
+                    "Talk it through first; I act once you confirm (fills /discuss)",
+                ),
+                "",
+            ),
         ];
         let mut options: Vec<ChoiceOption> = rows
             .iter()
-            .map(|(act, label, note, _)| ChoiceOption { label: label.to_string(), note: Some(note.to_string()), act: Some(*act) })
+            .map(|(act, label, note, _)| ChoiceOption {
+                label: label.to_string(),
+                note: Some(note.to_string()),
+                act: Some(*act),
+            })
             .collect();
         // take the next task from the todo list and go do it: the note previews the first
         // open note, so the row says what will be worked before it is picked
@@ -11805,7 +13094,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         };
         options.insert(
             1,
-            ChoiceOption { label: t("下个待办", "next todo").to_string(), note: Some(todo_note), act: Some(QuickAct::Todo) },
+            ChoiceOption {
+                label: t("下个待办", "next todo").to_string(),
+                note: Some(todo_note),
+                act: Some(QuickAct::Todo),
+            },
         );
         self.choices = Some(Choices {
             question: t("下一步做什么？", "What next?").to_string(),
@@ -11824,11 +13117,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if act == QuickAct::Todo {
             // take the first open note and go do it — the same as Enter on it in
             // /todo: its text becomes the next prompt and it leaves the list
-            if let Some(i) = self.todos.iter().position(|t| matches!(t.kind, TodoKind::Note { done: false, .. })) {
+            if let Some(i) = self
+                .todos
+                .iter()
+                .position(|t| matches!(t.kind, TodoKind::Note { done: false, .. }))
+            {
                 self.todo_action(serve, TodoAction::Work(i));
             } else {
                 self.push(
-                    t("没有未完成的待办 · /todo <内容> 记一条", "No open todo · /todo <text> adds one"),
+                    t(
+                        "没有未完成的待办 · /todo <内容> 记一条",
+                        "No open todo · /todo <text> adds one",
+                    ),
                     Tone::Muted,
                 );
             }
@@ -11855,11 +13155,46 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// command (arguments then complete exactly as for that command).
     fn open_orch_picker(&mut self, partial: &str) {
         let rows: [(&str, &str, &str); 5] = [
-            ("share", t("分享进展摘要", "share a brief"), t("/share <会话> · 模型写摘要递给对方，自己继续", "/share <session> · a model-written brief; you keep working")),
-            ("share --full", t("分享完整记录", "share full transcript"), t("/share --full <会话> · 整段对话复制过去，不含工具输出", "/share --full <session> · the whole conversation, tool output left out")),
-            ("send", t("一句话通知", "send a note"), t("/send <会话> <消息> · 轻量协调，不打断对方回合", "/send <session> <text> · light coordination, never interrupts")),
-            ("takeover", t("拉取对方进展", "take over"), t("/takeover <会话> · 把对方的摘要并入自己", "/takeover <session> · pull that session's brief into this one")),
-            ("fork", t("复制到新会话", "fork"), t("/fork [名字] · 完整复制到新会话，原会话不变", "/fork [name] · copy into a new session; the original stays")),
+            (
+                "share",
+                t("分享进展摘要", "share a brief"),
+                t(
+                    "/share <会话> · 模型写摘要递给对方，自己继续",
+                    "/share <session> · a model-written brief; you keep working",
+                ),
+            ),
+            (
+                "share --full",
+                t("分享完整记录", "share full transcript"),
+                t(
+                    "/share --full <会话> · 整段对话复制过去，不含工具输出",
+                    "/share --full <session> · the whole conversation, tool output left out",
+                ),
+            ),
+            (
+                "send",
+                t("一句话通知", "send a note"),
+                t(
+                    "/send <会话> <消息> · 轻量协调，不打断对方回合",
+                    "/send <session> <text> · light coordination, never interrupts",
+                ),
+            ),
+            (
+                "takeover",
+                t("拉取对方进展", "take over"),
+                t(
+                    "/takeover <会话> · 把对方的摘要并入自己",
+                    "/takeover <session> · pull that session's brief into this one",
+                ),
+            ),
+            (
+                "fork",
+                t("复制到新会话", "fork"),
+                t(
+                    "/fork [名字] · 完整复制到新会话，原会话不变",
+                    "/fork [name] · copy into a new session; the original stays",
+                ),
+            ),
         ];
         let items: Vec<PickItem> = rows
             .into_iter()
@@ -11874,7 +13209,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .collect();
         let mut picker = Picker::new(PickerKind::Orch, items);
         if !partial.is_empty() {
-            if let Some(i) = picker.items.iter().position(|it| it.id.starts_with(partial)) {
+            if let Some(i) = picker
+                .items
+                .iter()
+                .position(|it| it.id.starts_with(partial))
+            {
                 picker.sel = i;
             }
         }
@@ -11898,7 +13237,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let d = it["days"].as_u64().unwrap_or(0);
             let tok = it["tokens"].as_u64().unwrap_or(0);
             let note = if enabled {
-                tr!("{kind} · {d} 天未用 · ~{tok} token · 点击关闭" | "{kind} · {d}d idle · ~{tok} tok · click to close")
+                tr!("{kind} · {d} 天未用 · ~{tok} token · 点击关闭"
+                    | "{kind} · {d}d idle · ~{tok} tok · click to close")
             } else {
                 tr!("{kind} · 已关闭 · 点击重新启用" | "{kind} · closed · click to reopen")
             };
@@ -11924,7 +13264,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             group: String::new(),
             id: "snooze".into(),
             label: t("不再提醒", "don't remind again").into(),
-            note: tr!("阈值 {days} 天 · /hygiene 仍可查看" | "threshold {days}d · /hygiene still lists"),
+            note: tr!(
+                "阈值 {days} 天 · /hygiene 仍可查看" | "threshold {days}d · /hygiene still lists"
+            ),
             warn: false,
             current: false,
         });
@@ -11933,13 +13275,46 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn open_idle_actions_picker(&mut self) {
         let rows: [(&str, &str, &str); 7] = [
-            ("commit", t("提交", "commit"), t("/commit · 模型总结并写提交信息", "/commit · the model writes the message")),
-            ("push", t("推送", "push"), t("git push · 立即推送当前分支", "git push · push the branch now")),
-            ("commit-push", t("提交并推送", "commit + push"), t("/commit-push", "/commit-push")),
-            ("commit-push-test", t("提交·推送·验收", "commit + push + accept"), t("/commit-push-test · 先验收刚做的改动再提交推送", "/commit-push-test · verify first")),
-            ("test", t("跑测试与检查", "run tests"), t("/test · 只跑不提交", "/test · run only, no commit")),
+            (
+                "commit",
+                t("提交", "commit"),
+                t(
+                    "/commit · 模型总结并写提交信息",
+                    "/commit · the model writes the message",
+                ),
+            ),
+            (
+                "push",
+                t("推送", "push"),
+                t(
+                    "git push · 立即推送当前分支",
+                    "git push · push the branch now",
+                ),
+            ),
+            (
+                "commit-push",
+                t("提交并推送", "commit + push"),
+                t("/commit-push", "/commit-push"),
+            ),
+            (
+                "commit-push-test",
+                t("提交·推送·验收", "commit + push + accept"),
+                t(
+                    "/commit-push-test · 先验收刚做的改动再提交推送",
+                    "/commit-push-test · verify first",
+                ),
+            ),
+            (
+                "test",
+                t("跑测试与检查", "run tests"),
+                t("/test · 只跑不提交", "/test · run only, no commit"),
+            ),
             ("review", t("审查改动", "review"), t("/review", "/review")),
-            ("pr", t("提交并开 PR", "commit + PR"), t("/commit-pr", "/commit-pr")),
+            (
+                "pr",
+                t("提交并开 PR", "commit + PR"),
+                t("/commit-pr", "/commit-pr"),
+            ),
         ];
         let items: Vec<PickItem> = rows
             .into_iter()
@@ -11957,11 +13332,46 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn open_mode_picker(&mut self) {
         let modes: [(&str, &str, &str); 5] = [
-            ("plan", t("💡 只出计划", "💡 Plan only"), t("只研究、写计划，不改文件也不跑命令", "Research and write a plan; no file changes, no commands")),
-            ("confirm", t("✋ 每步确认", "✋ Confirm each step"), t("改文件、跑命令前都先问", "Asks before changing files and running commands")),
-            ("ask", t("🛡 风险确认（默认）", "🛡 Confirm risks (default)"), t("项目内的改动直接做，高风险操作先问", "Changes inside the project go through, risky operations ask first")),
-            ("auto", t("⚠ 完全放行", "⚠ Full access"), t("不再确认，全部直接执行", "No more confirmations, everything runs")),
-            ("readonly", t("🚫 只读", "🚫 Read-only"), t("只看不改，写入和命令都拒绝", "Look, don't touch: writes and commands are refused")),
+            (
+                "plan",
+                t("💡 只出计划", "💡 Plan only"),
+                t(
+                    "只研究、写计划，不改文件也不跑命令",
+                    "Research and write a plan; no file changes, no commands",
+                ),
+            ),
+            (
+                "confirm",
+                t("✋ 每步确认", "✋ Confirm each step"),
+                t(
+                    "改文件、跑命令前都先问",
+                    "Asks before changing files and running commands",
+                ),
+            ),
+            (
+                "ask",
+                t("🛡 风险确认（默认）", "🛡 Confirm risks (default)"),
+                t(
+                    "项目内的改动直接做，高风险操作先问",
+                    "Changes inside the project go through, risky operations ask first",
+                ),
+            ),
+            (
+                "auto",
+                t("⚠ 完全放行", "⚠ Full access"),
+                t(
+                    "不再确认，全部直接执行",
+                    "No more confirmations, everything runs",
+                ),
+            ),
+            (
+                "readonly",
+                t("🚫 只读", "🚫 Read-only"),
+                t(
+                    "只看不改，写入和命令都拒绝",
+                    "Look, don't touch: writes and commands are refused",
+                ),
+            ),
         ];
         let items = modes
             .into_iter()
@@ -11988,7 +13398,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// `MODE_CYCLE` right away. The local state moves at once, so quick presses keep stepping
     /// instead of all starting from the same mode; serve's replies then confirm it.
     fn cycle_mode(&mut self, serve: &mut Serve) {
-        let now = if self.plan_mode { "plan" } else { self.mode.as_str() };
+        let now = if self.plan_mode {
+            "plan"
+        } else {
+            self.mode.as_str()
+        };
         let at = Self::MODE_CYCLE.iter().position(|m| *m == now).unwrap_or(0);
         let next = Self::MODE_CYCLE[(at + 1) % Self::MODE_CYCLE.len()];
         if next == "plan" {
@@ -12018,7 +13432,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             _ => (text.clone(), false),
         };
         if led && bare.is_empty() && images.is_empty() {
-            self.toast(t("请写下你的回答，或直接选一个选项", "Type your answer, or pick an option"));
+            self.toast(t(
+                "请写下你的回答，或直接选一个选项",
+                "Type your answer, or pick an option",
+            ));
             return;
         }
         if led {
@@ -12093,9 +13510,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return None;
         }
         match cmd.as_str() {
-            "/smart" | "/fast" => {
-                Some((Some(cmd.trim_start_matches('/').to_string()), rest.to_string()))
-            }
+            "/smart" | "/fast" => Some((
+                Some(cmd.trim_start_matches('/').to_string()),
+                rest.to_string(),
+            )),
             "/lastmodel" => Some((
                 Some(self.last_one_shot_model.clone()).filter(|m| !m.is_empty()),
                 rest.to_string(),
@@ -12266,7 +13684,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 );
                 if let Some(prev) = self.nav_back.last() {
                     let short = short_session(prev).to_string();
-                    self.push(tr!("← /back 返回会话 {short}" | "← /back returns to session {short}"), Tone::Muted);
+                    self.push(
+                        tr!("← /back 返回会话 {short}" | "← /back returns to session {short}"),
+                        Tone::Muted,
+                    );
                 }
                 // once per launch: hello says how many other sessions' tar snapshots sit idle for
                 // 7+ days — ask whether to prune (git-snapshot.ts keeps that policy line);
@@ -12337,16 +13758,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .lines
                                 .iter()
                                 .rposition(|l| l.tool_id.as_deref() == Some(id.as_str()))
-                                .and_then(|i| self.lines[i].text.split(' ').nth(1).map(String::from))
+                                .and_then(|i| {
+                                    self.lines[i].text.split(' ').nth(1).map(String::from)
+                                })
                                 .unwrap_or_default();
-                            if let Some(line) = self.lines.iter_mut().rfind(|l| l.tool_id.as_deref() == Some(id.as_str())) {
+                            if let Some(line) = self
+                                .lines
+                                .iter_mut()
+                                .rfind(|l| l.tool_id.as_deref() == Some(id.as_str()))
+                            {
                                 line.call = Some(args.clone());
                                 if let Ok(input) = serde_json::from_str::<Value>(&args) {
                                     if input.is_object() {
                                         // whole once parseable: the viewer shows the command, not JSON
                                         let full = Self::call_summary(&input);
                                         line.call = Some(full.clone());
-                                        line.text = format!("⚙ {name} {}", fit_call(&full, BRIEF_CHARS));
+                                        line.text =
+                                            format!("⚙ {name} {}", fit_call(&full, BRIEF_CHARS));
                                     }
                                 }
                             }
@@ -12363,7 +13791,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.last_output = Some(std::time::Instant::now());
                 let id = tp.call_id.clone().unwrap_or_default();
                 let agent = tp.agent.clone().unwrap_or_else(|| "?".to_string());
-                let detail: String = tp.detail.clone().unwrap_or_default().chars().take(80).collect();
+                let detail: String = tp
+                    .detail
+                    .clone()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect();
                 // The resolved model id, not the group it was picked from. Shown on every step so
                 // a failover mid-run changes what the line says without waiting for the result.
                 let model = tp.model.as_deref().unwrap_or("").trim().to_string();
@@ -12404,9 +13838,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         let d = tp.detail.clone().unwrap_or_default();
                         if d.is_empty() { model.clone() } else { d }
                     }
-                    TaskLogKind::Step => {
-                        tp.log.clone().unwrap_or_else(|| tp.detail.clone().unwrap_or_default())
-                    }
+                    TaskLogKind::Step => tp
+                        .log
+                        .clone()
+                        .unwrap_or_else(|| tp.detail.clone().unwrap_or_default()),
                     TaskLogKind::Output | TaskLogKind::Text => tp.log.clone().unwrap_or_default(),
                 };
                 let text = clean_task_log_text(&text);
@@ -12417,7 +13852,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if meaningful {
                     let entry = TaskLogEntry {
                         kind,
-                        tool: if kind == TaskLogKind::Text { "text".to_string() } else { tool.clone() },
+                        tool: if kind == TaskLogKind::Text {
+                            "text".to_string()
+                        } else {
+                            tool.clone()
+                        },
                         step,
                         text,
                     };
@@ -12430,8 +13869,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     if !id.is_empty() {
                         l.tool_id.as_deref() == Some(id.as_str())
                     } else {
-                        let matches_agent = l.text == "⚙ task …"
-                            || l.text.starts_with(&format!("⚙ task {agent}"));
+                        let matches_agent =
+                            l.text == "⚙ task …" || l.text.starts_with(&format!("⚙ task {agent}"));
                         matches_agent
                             && (tp.task_id.is_none()
                                 || l.task_id.is_none()
@@ -12440,7 +13879,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 };
                 // Without callId, pending `⚙ task …` rows in this turn are claimed in call
                 // order (oldest first); an already-named agent row is claimed newest-first.
-                let turn_start = self.lines.iter().rposition(|l| l.prompt_state.is_some()).unwrap_or(0);
+                let turn_start = self
+                    .lines
+                    .iter()
+                    .rposition(|l| l.prompt_state.is_some())
+                    .unwrap_or(0);
                 let at = if id.is_empty() && tp.task_id.is_some() {
                     self.lines
                         .iter()
@@ -12448,9 +13891,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         .skip(turn_start)
                         .find(|(_, l)| l.text == "⚙ task …" && matches(l))
                         .map(|(i, _)| i)
-                        .or_else(|| self.lines.iter().enumerate().rev().find(|(_, l)| matches(l)).map(|(i, _)| i))
+                        .or_else(|| {
+                            self.lines
+                                .iter()
+                                .enumerate()
+                                .rev()
+                                .find(|(_, l)| matches(l))
+                                .map(|(i, _)| i)
+                        })
                 } else {
-                    self.lines.iter().enumerate().rev().find(|(_, l)| matches(l)).map(|(i, _)| i)
+                    self.lines
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .find(|(_, l)| matches(l))
+                        .map(|(i, _)| i)
                 };
                 if let Some(line) = at.and_then(|i| self.lines.get_mut(i)) {
                     if line.task_id.is_none() {
@@ -12463,7 +13918,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             tr!("⚙ task {agent}{on} · 启动" | "⚙ task {agent}{on} · starting")
                         } else {
                             tr!(
-                                "⚙ task {agent}{on} · 第{}步 {} {}" | "⚙ task {agent}{on} · step {} {} {}",
+                                "⚙ task {agent}{on} · 第{}步 {} {}"
+                                    | "⚙ task {agent}{on} · step {} {} {}",
                                 step,
                                 tool,
                                 detail
@@ -12478,14 +13934,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ServeFrame::TrustRequest(tr) => {
                 let root = tr.root.unwrap_or_else(|| "?".into());
                 // trust matters more than the launch-time snapshot question: that one steps aside
-                if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::SnapshotPrune) {
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|p| p.kind == PickerKind::SnapshotPrune)
+                {
                     self.picker = None;
                 }
                 if self.picker.is_none() {
                     self.ask_trust(&root, &tr.keys, &tr.files);
                 } else {
                     self.push(
-                        tr!("项目 {root} 的配置待信任 · /trust 处理" | "The config of {root} is waiting to be trusted · /trust"),
+                        tr!("项目 {root} 的配置待信任 · /trust 处理"
+                            | "The config of {root} is waiting to be trusted · /trust"),
                         Tone::Muted,
                     );
                 }
@@ -12524,7 +13985,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 if let Some(text) = n.text {
                     let from = self.lines.len();
-                    let tone = if text.starts_with("⑂ subagent ") { Tone::Subagent } else { Tone::Muted };
+                    let tone = if text.starts_with("⑂ subagent ") {
+                        Tone::Subagent
+                    } else {
+                        Tone::Muted
+                    };
                     self.push(text, tone);
                     for line in &mut self.lines[from..] {
                         line.notice = true;
@@ -12617,8 +14082,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 // A fallback may have produced the answer while the footer already shows
                 // the home model. Quiet calls and untimed frames are not new samples.
-                if te.main == Some(true) && let Some(seconds) = te.seconds {
-                    self.last_tps = te.usage_output
+                if te.main == Some(true)
+                    && let Some(seconds) = te.seconds
+                {
+                    self.last_tps = te
+                        .usage_output
                         .filter(|&n| n > 0 && seconds.is_finite() && seconds > 0.0)
                         .filter(|_| te.model_id.as_deref() == Some(self.model.as_str()))
                         .map(|n| n as f64 / seconds)
@@ -12655,7 +14123,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     && let Some(viewer) = self.viewer.as_mut()
                     && btw_title.as_deref() == Some(viewer.title.as_str())
                 {
-                    viewer.text.push_str(bs.event.delta.as_deref().unwrap_or(""));
+                    viewer
+                        .text
+                        .push_str(bs.event.delta.as_deref().unwrap_or(""));
                 }
             }
             ServeFrame::Result(r) => {
@@ -12680,9 +14150,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         .as_str()
                         .map(|s| s == "fixed")
                         .unwrap_or(true);
-                    if recap
-                        && let Some(last) = self.assistant_replies.last()
-                    {
+                    if recap && let Some(last) = self.assistant_replies.last() {
                         let first = last.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                         let head = first.trim();
                         if !head.is_empty() {
@@ -12729,7 +14197,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if !blocked {
                                 self.push(msg, Tone::Error);
                             } else {
-                                self.push(r.error.as_deref().unwrap_or("?").to_string(), Tone::Error);
+                                self.push(
+                                    r.error.as_deref().unwrap_or("?").to_string(),
+                                    Tone::Error,
+                                );
                             }
                         }
                     }
@@ -12783,13 +14254,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                 let id = s["id"].as_str()?.to_string();
                                                 let name = s["name"].as_str().unwrap_or("");
                                                 let topic = s["topic"].as_str().unwrap_or("");
-                                                let what = if name.is_empty() { topic.to_string() } else { name.to_string() };
-                                                let what = match s["alias"].as_str().filter(|a| !a.is_empty()) {
+                                                let what = if name.is_empty() {
+                                                    topic.to_string()
+                                                } else {
+                                                    name.to_string()
+                                                };
+                                                let what = match s["alias"]
+                                                    .as_str()
+                                                    .filter(|a| !a.is_empty())
+                                                {
                                                     Some(a) if what.is_empty() => a.to_string(),
                                                     Some(a) => format!("{a} · {what}"),
                                                     None => what,
                                                 };
-                                                let what = match s["alias"].as_str().filter(|a| !a.is_empty()) {
+                                                let what = match s["alias"]
+                                                    .as_str()
+                                                    .filter(|a| !a.is_empty())
+                                                {
                                                     // an alias leads: it is what the user typed to get here
                                                     Some(a) if what.is_empty() => a.to_string(),
                                                     Some(a) => format!("{a} · {what}"),
@@ -12800,7 +14281,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                     s["ago"].as_str().unwrap_or(""),
                                                     what.chars().take(40).collect::<String>()
                                                 );
-                                                Some((id, label, s["current"].as_bool().unwrap_or(false)))
+                                                Some((
+                                                    id,
+                                                    label,
+                                                    s["current"].as_bool().unwrap_or(false),
+                                                ))
                                             })
                                             .collect()
                                     })
@@ -12813,7 +14298,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let cur = d["current"].as_str().unwrap_or("").to_string();
                             self.arg_groups = Self::string_array(&d["groups"]);
                             self.arg_groups_missing = Self::string_array(&d["groupsMissing"]);
-                            let missing = |name: &str| self.arg_groups_missing.iter().any(|m| m == name);
+                            let missing =
+                                |name: &str| self.arg_groups_missing.iter().any(|m| m == name);
                             let mut items: Vec<PickItem> = self
                                 .arg_groups
                                 .iter()
@@ -12822,7 +14308,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     id: name.clone(),
                                     label: name.clone(),
                                     note: if missing(name) {
-                                        t("尚未配置 · 选它会说明怎么配", "not set up · choosing it says how").into()
+                                        t(
+                                            "尚未配置 · 选它会说明怎么配",
+                                            "not set up · choosing it says how",
+                                        )
+                                        .into()
                                     } else {
                                         t("按顺序切换", "in order").into()
                                     },
@@ -12875,7 +14365,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .map(|a| {
                                     a.iter()
                                         .filter_map(|m| {
-                                            Some((m["id"].as_str()?.to_string(), Self::string_array(&m["efforts"])))
+                                            Some((
+                                                m["id"].as_str()?.to_string(),
+                                                Self::string_array(&m["efforts"]),
+                                            ))
                                         })
                                         .collect()
                                 })
@@ -12883,7 +14376,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             // what was chosen before: the level in use now, and the ones kept for other models
                             picker.effort_pick = self.effort_memory.clone();
                             if self.effort != "off" {
-                                picker.effort_pick.insert(self.model.clone(), self.effort.clone());
+                                picker
+                                    .effort_pick
+                                    .insert(self.model.clone(), self.effort.clone());
                             }
                             self.picker = Some(picker);
                         }
@@ -12967,7 +14462,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     items.into_iter().filter(|i| !i.current).collect()
                                 };
                                 if items.is_empty() {
-                                    self.push(t("没有其他正在运行的会话 · /resume 可看历史会话", "no other live session · /resume lists history"), Tone::Muted);
+                                    self.push(
+                                        t(
+                                            "没有其他正在运行的会话 · /resume 可看历史会话",
+                                            "no other live session · /resume lists history",
+                                        ),
+                                        Tone::Muted,
+                                    );
                                 } else {
                                     let mut picker = Picker::new(kind, items);
                                     picker.cwd = self
@@ -13039,12 +14540,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     Tone::Success,
                                 );
                             } else {
-                                self.push(t("editlast: 没有可编辑的回合", "editlast: there is no turn to edit"), Tone::Muted);
+                                self.push(
+                                    t(
+                                        "editlast: 没有可编辑的回合",
+                                        "editlast: there is no turn to edit",
+                                    ),
+                                    Tone::Muted,
+                                );
                             }
                         }
                         (Pending::ResumeResolve, true) => {
                             if let Some(full) = d["id"].as_str() {
-                                self.push(tr!("↻ 恢复会话 {full} …" | "↻ resuming session {full} …"), Tone::Muted);
+                                self.push(
+                                    tr!("↻ 恢复会话 {full} …" | "↻ resuming session {full} …"),
+                                    Tone::Muted,
+                                );
                                 self.switch_session(Some(full.to_string()));
                             }
                         }
@@ -13075,7 +14585,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     Tone::Error,
                                 );
                             } else {
-                                self.input_note = Some(InputNote { text: help, ..Default::default() });
+                                self.input_note = Some(InputNote {
+                                    text: help,
+                                    ..Default::default()
+                                });
                             }
                         }
                         (Pending::Model, true) => {
@@ -13096,9 +14609,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let saved = d["saved"].as_bool().unwrap_or(true);
                             self.push(
                                 if saved {
-                                    tr!("模型 → {}（已存为默认）" | "model → {} (saved as default)", self.model)
+                                    tr!(
+                                        "模型 → {}（已存为默认）" | "model → {} (saved as default)",
+                                        self.model
+                                    )
                                 } else {
-                                    tr!("模型 → {}（仅本会话）" | "model → {} (this session only)", self.model)
+                                    tr!(
+                                        "模型 → {}（仅本会话）" | "model → {} (this session only)",
+                                        self.model
+                                    )
                                 },
                                 Tone::Muted,
                             );
@@ -13127,8 +14646,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let g = |k: &str| d[k].as_f64().unwrap_or(0.0);
                             if g("pauseCny") <= 0.0 {
                                 self.push(
-                                    tr!("费用闸门：已关闭 · 本会话 {}" | "cost gate: off · this session {}",
-                                        format!("¥{:.2}", g("spentCny"))),
+                                    tr!(
+                                        "费用闸门：已关闭 · 本会话 {}"
+                                            | "cost gate: off · this session {}",
+                                        format!("¥{:.2}", g("spentCny"))
+                                    ),
                                     Tone::Muted,
                                 );
                             } else {
@@ -13175,7 +14697,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 t["cacheRead"].as_u64().unwrap_or(0),
                             );
                             let cache_note = if tin + tcache > 0 {
-                                tr!(" · 缓存命中 {}%" | " · cache hit {}%", tcache * 100 / (tin + tcache))
+                                tr!(
+                                    " · 缓存命中 {}%" | " · cache hit {}%",
+                                    tcache * 100 / (tin + tcache)
+                                )
                             } else {
                                 String::new()
                             };
@@ -13194,13 +14719,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             // the main/sub split, when a sub-agent actually spent something
                             let sub = d["subAgentCostUsd"].as_f64().unwrap_or(0.0);
                             let split = if sub > 0.0 && priced {
-                                let sub_cny = d["subAgentCostCny"]
-                                    .as_f64()
-                                    .unwrap_or(sub * rate);
-                                tr!(
-                                    " · 子代理 ¥{:.2}" | " · sub-agents ¥{:.2}",
-                                    sub_cny
-                                )
+                                let sub_cny = d["subAgentCostCny"].as_f64().unwrap_or(sub * rate);
+                                tr!(" · 子代理 ¥{:.2}" | " · sub-agents ¥{:.2}", sub_cny)
                             } else {
                                 String::new()
                             };
@@ -13226,13 +14746,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if let Some(f) = d["draft"].as_str() {
                                 self.push(tr!("草稿 → {f}" | "draft → {f}"), Tone::Muted);
                                 self.push(
-                                    t("编辑它的描述和步骤，然后：/skill finish <file>", "edit its description + steps, then: /skill finish <file>"),
+                                    t(
+                                        "编辑它的描述和步骤，然后：/skill finish <file>",
+                                        "edit its description + steps, then: /skill finish <file>",
+                                    ),
                                     Tone::Muted,
                                 );
                             } else if let Some(f) = d["skill"].as_str() {
                                 self.push(tr!("技能 → {f}" | "skill → {f}"), Tone::Success);
                             } else if let Some(list) = d["drafts"].as_array() {
-                                self.push(t("用法：/skill finish <draft file>", "usage: /skill finish <draft file>"), Tone::Muted);
+                                self.push(
+                                    t(
+                                        "用法：/skill finish <draft file>",
+                                        "usage: /skill finish <draft file>",
+                                    ),
+                                    Tone::Muted,
+                                );
                                 for f in list.iter().filter_map(|x| x.as_str()) {
                                     self.push(format!("  {f}"), Tone::Muted);
                                 }
@@ -13248,7 +14777,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             };
                             self.viewer = Some(Viewer::read_only(
                                 title,
-                                d["diff"].as_str().unwrap_or(t("干净 — 没有改动", "clean — nothing changed")),
+                                d["diff"]
+                                    .as_str()
+                                    .unwrap_or(t("干净 — 没有改动", "clean — nothing changed")),
                             ));
                         }
                         (Pending::Btw, true) => {
@@ -13295,7 +14826,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                 note: if snap {
                                                     t("✓ 代码快照", "✓ Code snapshot").into()
                                                 } else {
-                                                    t("无代码快照（仅对话）", "No code snapshot (conversation only)").into()
+                                                    t(
+                                                        "无代码快照（仅对话）",
+                                                        "No code snapshot (conversation only)",
+                                                    )
+                                                    .into()
                                                 },
                                                 warn: false,
                                                 current: false,
@@ -13358,7 +14893,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::Fork, true) => {
                             if let Some(id) = d["sessionId"].as_str() {
-                                self.push(tr!("⑂ 分叉 → {id} …" | "⑂ fork → {id} …"), Tone::Success);
+                                self.push(
+                                    tr!("⑂ 分叉 → {id} …" | "⑂ fork → {id} …"),
+                                    Tone::Success,
+                                );
                                 self.switch_session(Some(id.to_string()));
                             }
                         }
@@ -13401,7 +14939,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 );
                             }
                             self.push(
-                                tr!("  撤回：/share cancel {q} · 查看：/share list" | "  Withdraw: /share cancel {q} · list: /share list"),
+                                tr!("  撤回：/share cancel {q} · 查看：/share list"
+                                    | "  Withdraw: /share cancel {q} · list: /share list"),
                                 Tone::Muted,
                             );
                         }
@@ -13413,14 +14952,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::HygieneAck, true) => {
                             if d["snoozed"].as_bool().unwrap_or(false) {
                                 self.picker = None;
-                                self.push(t("🧹 已不再自动提醒 · /hygiene 仍可查看", "🧹 Reminders off · /hygiene still lists"), Tone::Success);
+                                self.push(
+                                    t(
+                                        "🧹 已不再自动提醒 · /hygiene 仍可查看",
+                                        "🧹 Reminders off · /hygiene still lists",
+                                    ),
+                                    Tone::Success,
+                                );
                             } else {
                                 let closed = d["closed"].as_u64().unwrap_or(0);
                                 if closed > 0 {
-                                    self.push(tr!("🧹 已关闭 {closed} 项闲置技能/MCP" | "🧹 Closed {closed} idle skill(s)/MCP"), Tone::Success);
+                                    self.push(
+                                        tr!("🧹 已关闭 {closed} 项闲置技能/MCP"
+                                            | "🧹 Closed {closed} idle skill(s)/MCP"),
+                                        Tone::Success,
+                                    );
                                 }
                                 if d["restart"].as_bool().unwrap_or(false) {
-                                    self.push(t("  MCP 的关闭/重开在 /restart 后生效", "  MCP close/reopen takes effect after /restart"), Tone::Muted);
+                                    self.push(
+                                        t(
+                                            "  MCP 的关闭/重开在 /restart 后生效",
+                                            "  MCP close/reopen takes effect after /restart",
+                                        ),
+                                        Tone::Muted,
+                                    );
                                 }
                                 let id = serve.command("hygiene", vec![]);
                                 self.pending.push((id, Pending::Hygiene));
@@ -13430,9 +14985,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.bubble_fill = d["fill"].as_bool().unwrap_or(false);
                             self.push(
                                 if self.bubble_fill {
-                                    t("用户气泡：圆角边框 + 底色", "User bubble: rounded border + tinted background")
+                                    t(
+                                        "用户气泡：圆角边框 + 底色",
+                                        "User bubble: rounded border + tinted background",
+                                    )
                                 } else {
-                                    t("用户气泡：只留圆角边框，无底色", "User bubble: rounded border only, no background")
+                                    t(
+                                        "用户气泡：只留圆角边框，无底色",
+                                        "User bubble: rounded border only, no background",
+                                    )
                                 },
                                 Tone::Success,
                             );
@@ -13454,16 +15015,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.remember_effort();
                             }
                             if let Some(efforts) = d["efforts"].as_array() {
-                                self.efforts = efforts.iter().filter_map(|e| e.as_str().map(String::from)).collect();
+                                self.efforts = efforts
+                                    .iter()
+                                    .filter_map(|e| e.as_str().map(String::from))
+                                    .collect();
                             }
                             let borrowed = d["model"].as_str().unwrap_or("");
                             let returns = d["modelBefore"]
                                 .as_str()
                                 .or(d["modelBack"].as_str())
                                 .unwrap_or("");
-                            let topic = self.discuss_draft.take().and_then(|_| {
-                                d["topic"].as_str().map(|t| t.to_string())
-                            });
+                            let topic = self
+                                .discuss_draft
+                                .take()
+                                .and_then(|_| d["topic"].as_str().map(|t| t.to_string()));
                             self.push(
                                 if self.discuss_on {
                                     if borrowed.is_empty() || borrowed == returns {
@@ -13518,7 +15083,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::HandoffList, true) => {
                             let list = d["handoffs"].as_array().cloned().unwrap_or_default();
                             if list.is_empty() {
-                                self.push(t("没有排队中的摘要或记录", "No briefs or transcripts are waiting"), Tone::Muted);
+                                self.push(
+                                    t(
+                                        "没有排队中的摘要或记录",
+                                        "No briefs or transcripts are waiting",
+                                    ),
+                                    Tone::Muted,
+                                );
                             }
                             for h in &list {
                                 let short = |k: &str| -> String {
@@ -13535,7 +15106,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     tag.push_str(t(" · 完整记录", " · full transcript"));
                                 }
                                 if h["expired"].as_bool().unwrap_or(false) {
-                                    tag.push_str(t(" · 已过期（打开时丢弃）", " · expired (dropped when opened)"));
+                                    tag.push_str(t(
+                                        " · 已过期（打开时丢弃）",
+                                        " · expired (dropped when opened)",
+                                    ));
                                 }
                                 self.push(
                                     format!(
@@ -13561,7 +15135,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 }
                             }
                             if !list.is_empty() {
-                                self.push(t("  撤回：/share cancel <queue id>", "  Withdraw: /share cancel <queue id>"), Tone::Muted);
+                                self.push(
+                                    t(
+                                        "  撤回：/share cancel <queue id>",
+                                        "  Withdraw: /share cancel <queue id>",
+                                    ),
+                                    Tone::Muted,
+                                );
                             }
                         }
                         (Pending::HandoffCancel, true) => {
@@ -13573,7 +15153,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .collect();
                             self.push(
                                 tr!(
-                                    "✕ 已撤回 {}（目标会话 {target}）" | "✕ Brief {} withdrawn (target session {target})",
+                                    "✕ 已撤回 {}（目标会话 {target}）"
+                                        | "✕ Brief {} withdrawn (target session {target})",
                                     d["queueId"].as_str().unwrap_or("?")
                                 ),
                                 Tone::Success,
@@ -13582,7 +15163,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::Takeover, true) => {
                             let from: String =
                                 short_session(d["from"].as_str().unwrap_or("?")).to_string();
-                            self.push(tr!("⇠ 已接管会话 {from} · 摘要：" | "⇠ Took over session {from} · brief:"), Tone::Success);
+                            self.push(
+                                tr!("⇠ 已接管会话 {from} · 摘要："
+                                    | "⇠ Took over session {from} · brief:"),
+                                Tone::Success,
+                            );
                             if let Some(pid) = d["sourceLive"]["pid"].as_u64() {
                                 self.push(
                                     tr!("  ⚠ 会话 {from} 仍在另一个窗口打开（pid {pid}）· 摘要只是此刻的快照，那边的后续进展不会同步" | "  ⚠ Session {from} is still open in another window (pid {pid}) · the brief is a snapshot of now; what happens there afterwards is not synced"),
@@ -13619,11 +15204,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     } else {
                                         format!("{name} · {id}")
                                     };
-                                    let current = if depth == 0 { t("（根）", "(root)") } else { "" };
+                                    let current = if depth == 0 {
+                                        t("（根）", "(root)")
+                                    } else {
+                                        ""
+                                    };
                                     text.push_str(&format!("{indent}{title}{current}\n"));
                                 }
                             }
-                            self.viewer = Some(Viewer::read_only(t("会话分叉树", "Session fork tree"), text));
+                            self.viewer = Some(Viewer::read_only(
+                                t("会话分叉树", "Session fork tree"),
+                                text,
+                            ));
                         }
                         (Pending::Find, true) => {
                             // the full id when serve handshook; `session` alone in old tests
@@ -13653,9 +15245,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                 .chars()
                                                 .take(60)
                                                 .collect();
-                                            let tag = if orphaned { t("⟲被放弃 ", "⟲abandoned ") } else { "" };
-                                            let which =
-                                                if is_current { t("本会话", "this session") } else { t("他会话", "other session") };
+                                            let tag = if orphaned {
+                                                t("⟲被放弃 ", "⟲abandoned ")
+                                            } else {
+                                                ""
+                                            };
+                                            let which = if is_current {
+                                                t("本会话", "this session")
+                                            } else {
+                                                t("他会话", "other session")
+                                            };
                                             Some(PickItem {
                                                 group: String::new(),
                                                 label: format!("[{which}] {tag}{first}"),
@@ -13680,32 +15279,56 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::Export, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
                             let format = d["format"].as_str().unwrap_or("md");
-                            self.push(tr!("已导出 {format} → {path}" | "Exported {format} → {path}"), Tone::Success);
+                            self.push(
+                                tr!("已导出 {format} → {path}" | "Exported {format} → {path}"),
+                                Tone::Success,
+                            );
                         }
                         (Pending::Transcript, true) => {
                             let text = d["text"].as_str().unwrap_or("").to_string();
-                            self.viewer =
-                                Some(Viewer::read_only(t("完整 transcript · ⟲=被放弃的未来", "Full transcript · ⟲ = an abandoned future"), text));
+                            self.viewer = Some(Viewer::read_only(
+                                t(
+                                    "完整 transcript · ⟲=被放弃的未来",
+                                    "Full transcript · ⟲ = an abandoned future",
+                                ),
+                                text,
+                            ));
                         }
                         (Pending::Login, ok) => {
                             if !ok {
-                                self.push(format!("登录：{}", r.error.as_deref().unwrap_or("failed")), Tone::Warning);
+                                self.push(
+                                    format!("登录：{}", r.error.as_deref().unwrap_or("failed")),
+                                    Tone::Warning,
+                                );
                             } else if d["loggedIn"] == Value::Bool(false) {
                                 self.push(t("已退出登录", "Logged out"), Tone::Success);
                             } else {
-                                self.push(tr!("✓ 已登录 {}：{}" | "✓ Logged in to {}: {}", d["provider"].as_str().unwrap_or(""), d["email"].as_str().unwrap_or("")), Tone::Success);
+                                self.push(
+                                    tr!(
+                                        "✓ 已登录 {}：{}" | "✓ Logged in to {}: {}",
+                                        d["provider"].as_str().unwrap_or(""),
+                                        d["email"].as_str().unwrap_or("")
+                                    ),
+                                    Tone::Success,
+                                );
                             }
                         }
                         (Pending::Someday, ok) => {
                             if !ok {
-                                self.push(t("someday：读写失败", "someday: could not read the list"), Tone::Warning);
+                                self.push(
+                                    t("someday：读写失败", "someday: could not read the list"),
+                                    Tone::Warning,
+                                );
                             } else if let Some(a) = d["added"].as_str() {
                                 self.push(tr!("✓ 已记下备查（不进上下文）：{a} · /someday 查看" | "✓ Kept for reference (never in the context): {a} · /someday lists them"), Tone::Success);
                             } else if let Some(r) = d["removed"].as_str() {
                                 self.push(tr!("✓ 已移除：{r}" | "✓ Removed: {r}"), Tone::Success);
                             }
                             if ok {
-                                let items: Vec<&Value> = d["items"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                                let items: Vec<&Value> = d["items"]
+                                    .as_array()
+                                    .map(|a| a.iter().collect())
+                                    .unwrap_or_default();
                                 // kept for the standing panel too
                                 self.someday_items = items
                                     .iter()
@@ -13713,7 +15336,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                         (
                                             it["n"].as_u64().unwrap_or(0),
                                             it["id"].as_str().unwrap_or("").to_string(),
-                                            it["createdAt"].as_str().unwrap_or("").chars().take(10).collect(),
+                                            it["createdAt"]
+                                                .as_str()
+                                                .unwrap_or("")
+                                                .chars()
+                                                .take(10)
+                                                .collect(),
                                             it["text"].as_str().unwrap_or("").to_string(),
                                         )
                                     })
@@ -13721,17 +15349,31 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.maybe_announce_panel();
                                 // the chat list is what a bare /someday asks for; after an add
                                 // or a move the panel above the input already shows it
-                                let bare = d["added"].as_str().is_none() && d["removed"].as_str().is_none();
+                                let bare = d["added"].as_str().is_none()
+                                    && d["removed"].as_str().is_none();
                                 if bare {
                                     if items.is_empty() {
                                         self.push(t("备查清单为空 · /someday <想法> 记一条（只是存着，模型看不到）", "Nothing kept yet · /someday <idea> adds one (stored only; the model never sees it)"), Tone::Muted);
                                     }
                                     for it in items.iter().rev().take(30) {
-                                        let when = it["createdAt"].as_str().unwrap_or("").chars().take(10).collect::<String>();
+                                        let when = it["createdAt"]
+                                            .as_str()
+                                            .unwrap_or("")
+                                            .chars()
+                                            .take(10)
+                                            .collect::<String>();
                                         let cwd = it["cwd"].as_str().unwrap_or("");
                                         let folder = cwd.rsplit('/').next().unwrap_or(cwd);
                                         self.push(
-                                            tr!("{}. [{}] {}  · {}  · /someday rm {}" | "{}. [{}] {}  · {}  · /someday rm {}", it["n"].as_u64().unwrap_or(0), when, it["text"].as_str().unwrap_or(""), folder, it["n"].as_u64().unwrap_or(0)),
+                                            tr!(
+                                                "{}. [{}] {}  · {}  · /someday rm {}"
+                                                    | "{}. [{}] {}  · {}  · /someday rm {}",
+                                                it["n"].as_u64().unwrap_or(0),
+                                                when,
+                                                it["text"].as_str().unwrap_or(""),
+                                                folder,
+                                                it["n"].as_u64().unwrap_or(0)
+                                            ),
                                             Tone::Muted,
                                         );
                                     }
@@ -13742,7 +15384,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let a = d["alias"].as_str().unwrap_or("").to_string();
                             self.session_alias = a.clone();
                             if d["cleared"] == Value::Bool(true) {
-                                self.push(t("会话别名已清除", "Session alias cleared"), Tone::Success);
+                                self.push(
+                                    t("会话别名已清除", "Session alias cleared"),
+                                    Tone::Success,
+                                );
                             } else {
                                 self.push(tr!("✓ 会话别名：{a}（/share 等命令里可直接用它）" | "✓ Session alias: {a} (every command taking a session id accepts it)"), Tone::Success);
                             }
@@ -13796,19 +15441,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 total,
                                 window,
                                 if pct >= 80 {
-                                    t("⚠ 已超 80%，建议 /compact", "⚠ Over 80%; /compact is advised")
+                                    t(
+                                        "⚠ 已超 80%，建议 /compact",
+                                        "⚠ Over 80%; /compact is advised",
+                                    )
                                 } else if pct >= 60 {
                                     t("⚠ 已超 60%", "⚠ Over 60%")
                                 } else {
                                     ""
                                 }
                             );
-                            self.viewer = Some(Viewer::read_only(t("上下文构成", "What the context holds"), text));
+                            self.viewer = Some(Viewer::read_only(
+                                t("上下文构成", "What the context holds"),
+                                text,
+                            ));
                         }
                         (Pending::Usage, true) => {
                             let tt = &d["totalTokens"];
                             let mut text = tr!(
-                                "总花费 ${:.4} · tokens 入 {} · 出 {}\n\n按模型：\n" | "Total cost ${:.4} · tokens in {} · out {}\n\nBy model:\n",
+                                "总花费 ${:.4} · tokens 入 {} · 出 {}\n\n按模型：\n"
+                                    | "Total cost ${:.4} · tokens in {} · out {}\n\nBy model:\n",
                                 d["totalCostUsd"].as_f64().unwrap_or(0.0),
                                 tt["input"].as_u64().unwrap_or(0),
                                 tt["output"].as_u64().unwrap_or(0),
@@ -13830,7 +15482,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 for x in sessions {
                                     let name = x["name"].as_str().unwrap_or("");
                                     text.push_str(&tr!(
-                                        "  {} {} · 消息 {:>4} · ${:.4}\n" | "  {} {} · messages {:>4} · ${:.4}\n",
+                                        "  {} {} · 消息 {:>4} · ${:.4}\n"
+                                            | "  {} {} · messages {:>4} · ${:.4}\n",
                                         x["id"]
                                             .as_str()
                                             .unwrap_or("?")
@@ -13854,10 +15507,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let desc = if v <= 0.0 {
                                 t("已关闭", "Off").to_string()
                             } else {
-                                tr!("上下文达窗口 {:.0}% 时触发" | "Triggers when the context reaches {:.0}% of the window", v * 100.0)
+                                tr!(
+                                    "上下文达窗口 {:.0}% 时触发"
+                                        | "Triggers when the context reaches {:.0}% of the window",
+                                    v * 100.0
+                                )
                             };
                             self.push(
-                                tr!("自动压缩：{desc} · /autocompact <N%|0.N|off>" | "Autocompact: {desc} · /autocompact <N%|0.N|off>"),
+                                tr!("自动压缩：{desc} · /autocompact <N%|0.N|off>"
+                                    | "Autocompact: {desc} · /autocompact <N%|0.N|off>"),
                                 Tone::Muted,
                             );
                         }
@@ -13865,7 +15523,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let v = d["autocompact"].as_f64().unwrap_or(0.0);
                             if v > 0.0 {
                                 self.push(
-                                    tr!("自动压缩阈值 → {:.0}%" | "Autocompact threshold → {:.0}%", v * 100.0),
+                                    tr!(
+                                        "自动压缩阈值 → {:.0}%" | "Autocompact threshold → {:.0}%",
+                                        v * 100.0
+                                    ),
                                     Tone::Success,
                                 );
                             } else {
@@ -13875,10 +15536,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::Statusline, true) => {
                             if let Some(t) = d["template"].as_str() {
                                 self.statusline = Some(t.to_string());
-                                self.push(tr!("状态栏模板已保存并应用" | "Status-bar template saved and applied"), Tone::Success);
+                                self.push(
+                                    tr!("状态栏模板已保存并应用"
+                                        | "Status-bar template saved and applied"),
+                                    Tone::Success,
+                                );
                             } else {
                                 self.statusline = None;
-                                self.push(t("状态栏已恢复默认", "Status bar back to its default"), Tone::Muted);
+                                self.push(
+                                    t("状态栏已恢复默认", "Status bar back to its default"),
+                                    Tone::Muted,
+                                );
                             }
                         }
                         (Pending::PresetSave, true) => {
@@ -13960,7 +15628,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::PermissionsAdd, true) => {
                             self.push(
                                 tr!(
-                                    "规则已添加并生效（共 {} 条）→ {}" | "Rule added and in effect ({} in all) → {}",
+                                    "规则已添加并生效（共 {} 条）→ {}"
+                                        | "Rule added and in effect ({} in all) → {}",
                                     d["allow"].as_array().map(|a| a.len()).unwrap_or(0),
                                     d["path"].as_str().unwrap_or("config.json")
                                 ),
@@ -13970,7 +15639,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::PermissionsAddGlobal, true) => {
                             self.push(
                                 tr!(
-                                    "规则已加入全局配置，所有项目生效 → {}" | "Rule added globally, in effect in every project → {}",
+                                    "规则已加入全局配置，所有项目生效 → {}"
+                                        | "Rule added globally, in effect in every project → {}",
                                     d["path"].as_str().unwrap_or("config.json")
                                 ),
                                 Tone::Success,
@@ -13984,13 +15654,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .as_array()
                                 .map(|a| a.iter().filter_map(Value::as_str).collect())
                                 .unwrap_or_default();
-                            let mut text = tr!("已导入 {} 条允许规则" | "Imported {} allow rules", imported.len());
+                            let mut text = tr!(
+                                "已导入 {} 条允许规则" | "Imported {} allow rules",
+                                imported.len()
+                            );
                             for r in &imported {
                                 text.push_str(&format!("\n  + {r}"));
                             }
                             let skipped = d["skipped"].as_array().cloned().unwrap_or_default();
                             if !skipped.is_empty() {
-                                text.push_str(&tr!("\n未能转换 {} 条：" | "\nCould not convert {}:", skipped.len()));
+                                text.push_str(&tr!(
+                                    "\n未能转换 {} 条：" | "\nCould not convert {}:",
+                                    skipped.len()
+                                ));
                                 for s in &skipped {
                                     text.push_str(&format!(
                                         "\n  - {} （{}）",
@@ -14026,14 +15702,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if d["reload"].as_bool().unwrap_or(false) {
                                 // hooks / MCP / rules are wired at startup: respawn serve, same session
                                 if self.busy || self.session_full.is_empty() {
-                                    self.push(t("回合结束后 /restart 生效", "Takes effect on /restart, after the turn ends"), Tone::Muted);
+                                    self.push(
+                                        t(
+                                            "回合结束后 /restart 生效",
+                                            "Takes effect on /restart, after the turn ends",
+                                        ),
+                                        Tone::Muted,
+                                    );
                                 } else {
                                     self.request_restart();
                                 }
                             }
                         }
                         (Pending::TrustStatus, true) => {
-                            self.push(d["line"].as_str().unwrap_or(t("配置：?", "Config: ?")), Tone::Muted);
+                            self.push(
+                                d["line"].as_str().unwrap_or(t("配置：?", "Config: ?")),
+                                Tone::Muted,
+                            );
                             let gated: Vec<String> = d["gated"]
                                 .as_array()
                                 .map(|a| {
@@ -14083,7 +15768,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.viewer = Some(Viewer::read_only(
                                 t("配置", "Config"),
                                 tr!(
-                                    "{head}\n合并结果：\n{cfg}\n\n（全局 {path}；项目共享 .tango/config.json 随仓库提交，个人 .tango/config.local.json 不进 git）" | "{head}\nMerged result:\n{cfg}\n\n(global {path}; the shared project .tango/config.json is committed with the repo, the personal .tango/config.local.json stays out of git)"
+                                    "{head}\n合并结果：\n{cfg}\n\n（全局 {path}；项目共享 .tango/config.json 随仓库提交，个人 .tango/config.local.json 不进 git）"
+                                        | "{head}\nMerged result:\n{cfg}\n\n(global {path}; the shared project .tango/config.json is committed with the repo, the personal .tango/config.local.json stays out of git)"
                                 ),
                             ));
                         }
@@ -14110,17 +15796,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if ok {
                                 let short = d["short"].as_str().unwrap_or("");
                                 let message = d["message"].as_str().unwrap_or("");
-                                self.push(tr!("✓ 已提交 {short}：{message}" | "✓ committed {short}: {message}"), Tone::Success);
+                                self.push(
+                                    tr!("✓ 已提交 {short}：{message}"
+                                        | "✓ committed {short}: {message}"),
+                                    Tone::Success,
+                                );
                             } else {
-                                self.push(format!("commit: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
+                                self.push(
+                                    format!("commit: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
                             }
                             self.refresh_git_state(serve);
                         }
                         (Pending::GitPush, ok) => {
                             if ok {
-                                self.push(t("✓ 已推送到远端", "✓ pushed to the remote"), Tone::Success);
+                                self.push(
+                                    t("✓ 已推送到远端", "✓ pushed to the remote"),
+                                    Tone::Success,
+                                );
                             } else {
-                                self.push(format!("push: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
+                                self.push(
+                                    format!("push: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
                             }
                             self.refresh_git_state(serve);
                         }
@@ -14128,20 +15827,29 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if ok {
                                 let output = d["output"].as_str().unwrap_or("").to_string();
                                 let code = d["code"].as_i64().unwrap_or(0);
-                                let tone = if code == 0 { Tone::Muted } else { Tone::Warning };
+                                let tone = if code == 0 {
+                                    Tone::Muted
+                                } else {
+                                    Tone::Warning
+                                };
                                 let lines = output.lines().filter(|l| !l.trim().is_empty()).count();
-                                let head = output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                                let head =
+                                    output.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
                                 let summary = if output.trim().is_empty() {
                                     tr!("（无输出 · 退出码 {code}）" | "(no output · exit {code})")
                                 } else if lines > 1 {
                                     let more = lines - 1;
-                                    tr!("{head} …（还有 {more} 行 · 双击查看 · 退出码 {code}）" | "{head} … ({more} more lines · double-click · exit {code})")
+                                    tr!("{head} …（还有 {more} 行 · 双击查看 · 退出码 {code}）"
+                                        | "{head} … ({more} more lines · double-click · exit {code})")
                                 } else {
                                     format!("{head}  (exit {code})")
                                 };
                                 self.push_tool(summary, tone, Some(output));
                             } else {
-                                self.push(format!("shell: {}", r.error.as_deref().unwrap_or("?")), Tone::Error);
+                                self.push(
+                                    format!("shell: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
                             }
                         }
                         (Pending::Pwd, true) => {
@@ -14182,24 +15890,37 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let n = d["extraDirs"].as_array().map(|a| a.len()).unwrap_or(0);
                             let path = d["path"].as_str().unwrap_or("config.json");
                             self.push(
-                                tr!("额外可写目录已保存（共 {n} 个）→ {path}" | "Extra writable directories saved ({n} in all) → {path}"),
+                                tr!("额外可写目录已保存（共 {n} 个）→ {path}"
+                                    | "Extra writable directories saved ({n} in all) → {path}"),
                                 Tone::Success,
                             );
                         }
                         (Pending::Init, true) => {
                             let path = d["path"].as_str().unwrap_or("AGENTS.md");
-                            self.push(tr!("已生成 {path} · 编辑补全后自动生效" | "Wrote {path} · takes effect as you edit it"), Tone::Success);
+                            self.push(
+                                tr!("已生成 {path} · 编辑补全后自动生效"
+                                    | "Wrote {path} · takes effect as you edit it"),
+                                Tone::Success,
+                            );
                         }
                         (Pending::Doctor, true) => {
-                            let mut text = t("环境体检：\n\n", "Environment check:\n\n").to_string();
+                            let mut text =
+                                t("环境体检：\n\n", "Environment check:\n\n").to_string();
                             if let Some(checks) = d["checks"].as_array() {
                                 for c in checks {
                                     let ok = c["ok"].as_bool().unwrap_or(false);
                                     let mark = if ok { "✓" } else { "✗" };
                                     let name = c["name"].as_str().unwrap_or("?");
                                     // a multi-line finding (the no-key how-to) keeps its lines, indented under the first
-                                    let width = name.chars().map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 }).sum::<usize>() + 6;
-                                    let detail = c["detail"].as_str().unwrap_or("").replace('\n', &format!("\n{}", " ".repeat(width)));
+                                    let width = name
+                                        .chars()
+                                        .map(|ch| if ch as u32 > 0x2e7f { 2 } else { 1 })
+                                        .sum::<usize>()
+                                        + 6;
+                                    let detail = c["detail"]
+                                        .as_str()
+                                        .unwrap_or("")
+                                        .replace('\n', &format!("\n{}", " ".repeat(width)));
                                     text.push_str(&format!("  {mark} {name}  {detail}\n"));
                                 }
                             }
@@ -14218,7 +15939,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::DebugZip, true) => {
                             let path = d["path"].as_str().unwrap_or("?");
-                            self.push(tr!("诊断包 → {path}（不含密钥）" | "Diagnostics bundle → {path} (no secrets inside)"), Tone::Success);
+                            self.push(
+                                tr!("诊断包 → {path}（不含密钥）"
+                                    | "Diagnostics bundle → {path} (no secrets inside)"),
+                                Tone::Success,
+                            );
                         }
                         (Pending::Plan, true) => {
                             self.plan_mode = d["plan"].as_bool().unwrap_or(false);
@@ -14273,7 +15998,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     Tone::Muted,
                                 );
                             } else {
-                                self.push(tr!("推理力度 → {}" | "Reasoning effort → {}", self.effort), Tone::Muted);
+                                self.push(
+                                    tr!("推理力度 → {}" | "Reasoning effort → {}", self.effort),
+                                    Tone::Muted,
+                                );
                             }
                         }
                         (Pending::Memory, true) => {
@@ -14281,18 +16009,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let path = d["path"].as_str().unwrap_or("AGENTS.md");
                             let body = if text.trim().is_empty() {
                                 tr!(
-                                    "（空）\n\n用 /remember <一句话> 添加，或 ctrl+e 直接编辑 {path}" | "(empty)\n\nAdd with /remember <one sentence>, or edit {path} directly with ctrl+e"
+                                    "（空）\n\n用 /remember <一句话> 添加，或 ctrl+e 直接编辑 {path}"
+                                        | "(empty)\n\nAdd with /remember <one sentence>, or edit {path} directly with ctrl+e"
                                 )
                             } else {
                                 text.to_string()
                             };
-                            let mut viewer = Viewer::new(tr!("长期记忆 · {path}" | "Long-term memory · {path}"), body);
+                            let mut viewer = Viewer::new(
+                                tr!("长期记忆 · {path}" | "Long-term memory · {path}"),
+                                body,
+                            );
                             viewer.prompt_state = None;
                             self.viewer = Some(viewer);
                         }
                         (Pending::Remember, true) => {
                             let line = d["remembered"].as_str().unwrap_or("");
-                            self.push(tr!("已记住：{line}（全部会话生效）" | "Remembered: {line} (applies to every session)"), Tone::Success);
+                            self.push(
+                                tr!("已记住：{line}（全部会话生效）"
+                                    | "Remembered: {line} (applies to every session)"),
+                                Tone::Success,
+                            );
                         }
                         (Pending::Skills, true) => {
                             let items: Vec<PickItem> = d["skills"]
@@ -14330,10 +16066,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             if qs.is_empty() {
                             } else if ok && d["steered"] == json!(true) {
                                 let head: String = match qs.as_slice() {
-                                    [q] => q.label.clone().unwrap_or(q.text.clone()).lines().next().unwrap_or("").chars().take(40).collect(),
+                                    [q] => q
+                                        .label
+                                        .clone()
+                                        .unwrap_or(q.text.clone())
+                                        .lines()
+                                        .next()
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(40)
+                                        .collect(),
                                     many => tr!("{} 条排队" | "{} queued prompts", many.len()),
                                 };
-                                self.push(tr!("↳ 已插进来，接着处理：{head}" | "↳ Steered in; continuing with it: {head}"), Tone::Success);
+                                self.push(
+                                    tr!("↳ 已插进来，接着处理：{head}"
+                                        | "↳ Steered in; continuing with it: {head}"),
+                                    Tone::Success,
+                                );
                             } else {
                                 // no prompt to steer after all (it just ended, or it was an
                                 // auto-started turn): the words wait in the queue, first in line,
@@ -14346,32 +16095,38 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 }
                             }
                         }
-                        (k @ (Pending::Goal | Pending::GoalSet), true) => match d["goal"].as_str() {
-                            Some(g) if !g.is_empty() => {
-                                self.goal_text = Some(g.to_string());
-                                let g = g.to_string();
-                                if matches!(k, Pending::GoalSet) {
-                                    // the context already holds the goal's why; one prompt sets it going
-                                    self.commit_prompt(serve, &goal_kickoff(&g), Some(tr!("开始：{g}" | "Go: {g}")));
-                                }
-                                let max = d["maxRounds"].as_u64().unwrap_or(20);
-                                if max == 0 {
-                                    self.push(
+                        (k @ (Pending::Goal | Pending::GoalSet), true) => {
+                            match d["goal"].as_str() {
+                                Some(g) if !g.is_empty() => {
+                                    self.goal_text = Some(g.to_string());
+                                    let g = g.to_string();
+                                    if matches!(k, Pending::GoalSet) {
+                                        // the context already holds the goal's why; one prompt sets it going
+                                        self.commit_prompt(
+                                            serve,
+                                            &goal_kickoff(&g),
+                                            Some(tr!("开始：{g}" | "Go: {g}")),
+                                        );
+                                    }
+                                    let max = d["maxRounds"].as_u64().unwrap_or(20);
+                                    if max == 0 {
+                                        self.push(
                                         tr!("● goal：{g} · 自动继续不限轮数 · /goal off 停止" | "● goal: {g} · unlimited auto-continuations · /goal off stops it"),
                                         Tone::Success,
                                     );
-                                } else {
-                                    self.push(
+                                    } else {
+                                        self.push(
                                         tr!("● goal：{g} · 自动继续上限 {max} 轮 · /goal off 停止" | "● goal: {g} · up to {max} automatic continuations · /goal off stops it"),
                                         Tone::Success,
                                     );
+                                    }
+                                }
+                                _ => {
+                                    self.goal_text = None;
+                                    self.push(t("goal 已清除", "goal cleared"), Tone::Muted);
                                 }
                             }
-                            _ => {
-                                self.goal_text = None;
-                                self.push(t("goal 已清除", "goal cleared"), Tone::Muted);
-                            }
-                        },
+                        }
                         (Pending::Loop, true) => {
                             if let Some(p) = d["loop"].as_str() {
                                 let every = d["everySec"].as_u64().unwrap_or(0);
@@ -14383,7 +16138,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     format!("{every}s")
                                 };
                                 self.push(
-                                    tr!("● loop 每 {nice}：{p} · /loop off 停" | "● loop every {nice}: {p} · /loop off stops it"),
+                                    tr!("● loop 每 {nice}：{p} · /loop off 停"
+                                        | "● loop every {nice}: {p} · /loop off stops it"),
                                     Tone::Success,
                                 );
                             } else {
@@ -14392,7 +16148,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::Worktree, true) => {
                             if let Some(list) = d["worktrees"].as_array() {
-                                let here = self.serve_cwd.as_ref().map(|c| Self::worktree_key(&c.to_string_lossy()));
+                                let here = self
+                                    .serve_cwd
+                                    .as_ref()
+                                    .map(|c| Self::worktree_key(&c.to_string_lossy()));
                                 let items: Vec<PickItem> = list
                                     .iter()
                                     .filter_map(|w| {
@@ -14414,18 +16173,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                 w["name"].as_str()?,
                                                 w["branch"].as_str().unwrap_or("?"),
                                                 state,
-                                                Self::ago_text(w["createdAt"].as_str().unwrap_or(""))
+                                                Self::ago_text(
+                                                    w["createdAt"].as_str().unwrap_or("")
+                                                )
                                             ),
                                             note: path.to_string(),
                                             warn: dirty > 0,
-                                            current: here.as_deref() == Some(Self::worktree_key(path)).as_deref(),
+                                            current: here.as_deref()
+                                                == Some(Self::worktree_key(path)).as_deref(),
                                             id: w["name"].as_str()?.to_string(),
                                         })
                                     })
                                     .collect();
                                 if items.is_empty() {
                                     self.push(
-                                        t("暂无 worktree · /worktree new <name> 创建", "No worktrees yet · /worktree new <name> creates one"),
+                                        t(
+                                            "暂无 worktree · /worktree new <name> 创建",
+                                            "No worktrees yet · /worktree new <name> creates one",
+                                        ),
                                         Tone::Muted,
                                     );
                                 } else {
@@ -14435,7 +16200,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 let ok = d["merged"].as_bool().unwrap_or(false);
                                 self.push(
                                     if ok {
-                                        t("已合并回主工作区", "Merged back into the main worktree").to_string()
+                                        t("已合并回主工作区", "Merged back into the main worktree")
+                                            .to_string()
                                     } else {
                                         tr!(
                                             "合并输出：{}" | "Merge output: {}",
@@ -14452,7 +16218,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             } else if d.get("removed").is_some() {
                                 self.push(t("worktree 已删除", "worktree removed"), Tone::Muted);
                             } else if let Some(p) = d["path"].as_str() {
-                                self.push(tr!("worktree 已创建 → {p}" | "worktree created → {p}"), Tone::Success);
+                                self.push(
+                                    tr!("worktree 已创建 → {p}" | "worktree created → {p}"),
+                                    Tone::Success,
+                                );
                                 // a fresh worktree is where the work happens: move the
                                 // session into it (the footer follows via /cd)
                                 self.cd_to(p, serve);
@@ -14498,15 +16267,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 }
                             }
                             if text.trim() == t("后台任务：", "Background tasks:") {
-                                text.push_str(t("  （空）· /bg <描述> 启动一个", "  (none) · /bg <what to do> starts one"));
+                                text.push_str(t(
+                                    "  （空）· /bg <描述> 启动一个",
+                                    "  (none) · /bg <what to do> starts one",
+                                ));
                             }
-                            self.viewer = Some(Viewer::read_only(t("后台任务", "Background tasks"), text));
+                            self.viewer =
+                                Some(Viewer::read_only(t("后台任务", "Background tasks"), text));
                         }
                         (Pending::StopTask, true) => {
                             self.push(t("后台任务已停止", "Background task stopped"), Tone::Muted);
                         }
                         (Pending::AgentsShow, true) => {
-                            let mut text = t("角色模型路由：\n\n", "Model per role:\n\n").to_string();
+                            let mut text =
+                                t("角色模型路由：\n\n", "Model per role:\n\n").to_string();
                             let driver = d["driver"].as_str().unwrap_or("?");
                             let get = |k: &str| -> String {
                                 let v = &d["roles"][k];
@@ -14526,10 +16300,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 driver.to_string()
                             };
                             for (role, note) in [
-                                ("driver", t("主会话（立即生效）", "The main session (at once)")),
-                                ("subagent", t("/subagent、/bg 与 task 工具默认", "Default for /subagent, /bg and the task tool")),
-                                ("longContext", t("/bg --long 长上下文", "/bg --long (long context)")),
-                                ("plan", t("plan 模式期间切换到它，退出后换回", "Used while plan mode is on; the previous one comes back after")),
+                                (
+                                    "driver",
+                                    t("主会话（立即生效）", "The main session (at once)"),
+                                ),
+                                (
+                                    "subagent",
+                                    t(
+                                        "/subagent、/bg 与 task 工具默认",
+                                        "Default for /subagent, /bg and the task tool",
+                                    ),
+                                ),
+                                (
+                                    "longContext",
+                                    t("/bg --long 长上下文", "/bg --long (long context)"),
+                                ),
+                                (
+                                    "plan",
+                                    t(
+                                        "plan 模式期间切换到它，退出后换回",
+                                        "Used while plan mode is on; the previous one comes back after",
+                                    ),
+                                ),
                             ] {
                                 text.push_str(&format!("  {role:<12} {} · {note}\n", get(role)));
                             }
@@ -14557,12 +16349,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 text.push_str(&format!(
                                     "  {:<12} {}{} · {}\n",
                                     a["name"].as_str().unwrap_or("?"),
-                                    if a["readonly"].as_bool() == Some(true) { t("只读", "read-only") } else { t("可写", "writable") },
+                                    if a["readonly"].as_bool() == Some(true) {
+                                        t("只读", "read-only")
+                                    } else {
+                                        t("可写", "writable")
+                                    },
                                     model.map(|m| format!(" · {m}")).unwrap_or_default(),
                                     a["description"].as_str().unwrap_or("")
                                 ));
                             }
-                            text.push_str(t("\nconfig.json 的 subAgents 可自定义", "\nconfig.json's subAgents can change them"));
+                            text.push_str(t(
+                                "\nconfig.json 的 subAgents 可自定义",
+                                "\nconfig.json's subAgents can change them",
+                            ));
                             self.viewer = Some(Viewer::read_only("agents", text));
                         }
                         (Pending::AgentsSet, true) => {
@@ -14585,11 +16384,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let auth = d["auth"].as_str().unwrap_or("none");
                             let id = d["added"].as_str().unwrap_or("?");
                             if auth != "none" {
-                                self.push(tr!("已添加 MCP {id} · 还需要：{auth}" | "Added MCP {id} · still needed: {auth}"), Tone::Warning);
+                                self.push(
+                                    tr!("已添加 MCP {id} · 还需要：{auth}"
+                                        | "Added MCP {id} · still needed: {auth}"),
+                                    Tone::Warning,
+                                );
                             } else {
                                 self.push(tr!("已添加 MCP {id}" | "Added MCP {id}"), Tone::Success);
                             }
-                            self.push(t("/restart 后连接并加载工具", "It connects and loads its tools after /restart").to_string(), Tone::Muted);
+                            self.push(
+                                t(
+                                    "/restart 后连接并加载工具",
+                                    "It connects and loads its tools after /restart",
+                                )
+                                .to_string(),
+                                Tone::Muted,
+                            );
                         }
                         (Pending::PluginsList, true) => {
                             let mut text = t("本地插件：\n\n", "Local plugins:\n\n").to_string();
@@ -14603,13 +16413,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                         if enabled {
                                             t("启用", "enabled")
                                         } else {
-                                            t("停用（plugin.json enabled:false）", "disabled (plugin.json enabled:false)")
+                                            t(
+                                                "停用（plugin.json enabled:false）",
+                                                "disabled (plugin.json enabled:false)",
+                                            )
                                         }
                                     ));
                                 }
                             }
                             if text.trim() == t("本地插件：", "Local plugins:") {
-                                text.push_str(t("  （无）· 放 ~/.tango/plugins/<名>/plugin.json", "  (none) · put one at ~/.tango/plugins/<name>/plugin.json"));
+                                text.push_str(t(
+                                    "  （无）· 放 ~/.tango/plugins/<名>/plugin.json",
+                                    "  (none) · put one at ~/.tango/plugins/<name>/plugin.json",
+                                ));
                             }
                             self.viewer = Some(Viewer::read_only("plugins", text));
                         }
@@ -14627,10 +16443,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 match self.language {
                                     crate::lang::Language::Auto => tr!(
                                         "界面语言 → auto · 当前 {}" | "Language → auto · now {}",
-                                        if crate::lang::is_zh() { "中文" } else { "English" }
+                                        if crate::lang::is_zh() {
+                                            "中文"
+                                        } else {
+                                            "English"
+                                        }
                                     ),
-                                    crate::lang::Language::Zh => tr!("界面语言 → 中文" | "Language → 中文"),
-                                    crate::lang::Language::En => tr!("界面语言 → English" | "Language → English"),
+                                    crate::lang::Language::Zh => {
+                                        tr!("界面语言 → 中文" | "Language → 中文")
+                                    }
+                                    crate::lang::Language::En => {
+                                        tr!("界面语言 → English" | "Language → English")
+                                    }
                                 },
                                 Tone::Muted,
                             );
@@ -14642,7 +16466,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 crate::termbg::detected(),
                             );
                             self.push(
-                                tr!("主题 → {}" | "theme → {}", d["theme"].as_str().unwrap_or("auto")),
+                                tr!(
+                                    "主题 → {}" | "theme → {}",
+                                    d["theme"].as_str().unwrap_or("auto")
+                                ),
                                 Tone::Muted,
                             );
                         }
@@ -14655,7 +16482,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::NvimViewer, true) => {
                             self.nvim_preference = d["nvimViewer"].as_str().unwrap_or("ask").into();
-                            self.push(t("Neovim 只读偏好已保存", "Neovim read-only preference saved"), Tone::Muted);
+                            self.push(
+                                t("Neovim 只读偏好已保存", "Neovim read-only preference saved"),
+                                Tone::Muted,
+                            );
                         }
                         (Pending::Discuss, false) => {
                             // nothing was opened and nothing was sent: the half-typed line goes
@@ -14665,7 +16495,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.cursor = self.input.len();
                             }
                             if let Some(help) = d["help"].as_str().filter(|help| !help.is_empty()) {
-                                self.input_note = Some(InputNote { text: help.to_string(), ..Default::default() });
+                                self.input_note = Some(InputNote {
+                                    text: help.to_string(),
+                                    ..Default::default()
+                                });
                             } else {
                                 self.push(
                                     format!("{}", r.error.as_deref().unwrap_or("?")),
@@ -14689,7 +16522,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.btw_title = None;
                             self.busy = false;
                             self.push(
-                                tr!("摘要出错：{}" | "recap error: {}", r.error.as_deref().unwrap_or("?")),
+                                tr!(
+                                    "摘要出错：{}" | "recap error: {}",
+                                    r.error.as_deref().unwrap_or("?")
+                                ),
                                 Tone::Error,
                             );
                         }
@@ -14706,13 +16542,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.viewer = None; // close the empty side-question dialog
                             }
                             self.push(
-                                tr!("临时提问出错：{}" | "btw error: {}", r.error.as_deref().unwrap_or("?")),
+                                tr!(
+                                    "临时提问出错：{}" | "btw error: {}",
+                                    r.error.as_deref().unwrap_or("?")
+                                ),
                                 Tone::Error,
                             );
                         }
                         (Pending::ResumeResolve, false) => self.push(
                             tr!(
-                                "resume: {} · 当前会话不变" | "resume: {} · the current session stays",
+                                "resume: {} · 当前会话不变"
+                                    | "resume: {} · the current session stays",
                                 r.error.as_deref().unwrap_or("?")
                             ),
                             Tone::Error,
@@ -14784,7 +16624,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ServeFrame::CwdMissing(cm) => {
                 let cwd = cm.cwd.as_deref().unwrap_or("");
                 let msg = tr!(
-                    "error: 工作目录不存在：{cwd}。请选择用过的目录，或输入 /路径（也可 /cd <目录>）。" | "error: the working directory does not exist: {cwd}. Pick one you used before, or type /path (/cd <dir> works too)."
+                    "error: 工作目录不存在：{cwd}。请选择用过的目录，或输入 /路径（也可 /cd <目录>）。"
+                        | "error: the working directory does not exist: {cwd}. Pick one you used before, or type /path (/cd <dir> works too)."
                 );
                 if self.lines.last().map(|l| l.text.as_str()) != Some(msg.as_str()) {
                     self.push(msg, Tone::Error);
@@ -14809,7 +16650,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         };
         if total > items.len() {
             self.push(
-                tr!("… 另有 {} 条未显示" | "… {} earlier items not shown", total - items.len()),
+                tr!(
+                    "… 另有 {} 条未显示" | "… {} earlier items not shown",
+                    total - items.len()
+                ),
                 Tone::Muted,
             );
         }
@@ -14846,7 +16690,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 Some("mail") => {
                     let short: String =
                         short_session(it["from"].as_str().unwrap_or("?")).to_string();
-                    self.push(tr!("✉ 来自会话 {short} 的消息：" | "✉ Message from session {short}:"), Tone::Muted);
+                    self.push(
+                        tr!("✉ 来自会话 {short} 的消息：" | "✉ Message from session {short}:"),
+                        Tone::Muted,
+                    );
                     self.stream = it["text"].as_str().unwrap_or("").to_string();
                     self.commit_stream();
                 }
@@ -14864,7 +16711,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         continue;
                     }
                     let head = if it["via"] == "takeover" {
-                        tr!("⇠ 已接管会话 {short} · 摘要：" | "⇠ Took over session {short} · brief:")
+                        tr!("⇠ 已接管会话 {short} · 摘要："
+                            | "⇠ Took over session {short} · brief:")
                     } else {
                         tr!("⇠ 收到会话 {short} 的进展摘要：" | "⇠ Brief from session {short}:")
                     };
@@ -14906,7 +16754,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if self.own_answer_focused() {
             return 2;
         }
-        let text = self.input_layout(Self::input_text_w(width)).lines.len().min(8) as u16;
+        let text = self
+            .input_layout(Self::input_text_w(width))
+            .lines
+            .len()
+            .min(8) as u16;
         text + 2
     }
 
@@ -14953,34 +16805,73 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let hint_rows = crate::dialog::hint_block_rows(&self.picker_hint(), iw).min(2) as usize;
         let rows = window.min(line_count);
         let total = (rows + pagination + query_rows + hint_rows) as u16;
-        Some((window, query_rows, pagination, hint_rows, total.min(term_h / 2).max(3)))
+        Some((
+            window,
+            query_rows,
+            pagination,
+            hint_rows,
+            total.min(term_h / 2).max(3),
+        ))
     }
 
     /// The picker's key hint, as rows inside the box (the rule only carries the short form).
     fn picker_hint(&self) -> &'static str {
-        let p = match self.picker.as_ref() { Some(p) => p, None => return "" };
+        let p = match self.picker.as_ref() {
+            Some(p) => p,
+            None => return "",
+        };
         if p.kind == PickerKind::Cwd {
-                t("输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消", "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel")
-            } else if p.kind == PickerKind::Model {
-                t("输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消", "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel")
-            } else if p.kind == PickerKind::Worktree {
-                t("enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭", "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close")
-            } else if p.filterable() {
-                t("输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消", "Type to filter · ↑↓/wheel select · enter confirm · esc cancel")
-            } else {
-                match p.kind {
-                    PickerKind::NvimBackend => t("↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器", "↑↓/wheel select · enter confirm · esc use the built-in viewer"),
-                    PickerKind::EditResolution => t("↑↓ 选择 · enter 提交 · esc 取消", "↑↓ select · enter submit · esc cancel"),
-                    PickerKind::Trust => t("↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）", "↑↓ select · enter confirm · esc later (off for now; /trust asks again)"),
-                    PickerKind::SnapshotPrune => t("↑↓ 选择 · enter 确认 · esc 稍后（/snapshot 再处理）", "↑↓ select · enter confirm · esc later (/snapshot)"),
-                    _ => t("↑↓ 选择 · enter 确认 · esc 取消", "↑↓ select · enter confirm · esc cancel"),
-                }
+            t(
+                "输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消",
+                "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel",
+            )
+        } else if p.kind == PickerKind::Model {
+            t(
+                "输入 过滤 · ↑↓/滚轮 选模型 · ←→ 推理力度（随回车一起生效）· enter 确认 · esc 取消",
+                "Type to filter · ↑↓/wheel pick a model · ←→ reasoning effort (applied with Enter) · enter confirm · esc cancel",
+            )
+        } else if p.kind == PickerKind::Worktree {
+            t(
+                "enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭",
+                "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close",
+            )
+        } else if p.filterable() {
+            t(
+                "输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消",
+                "Type to filter · ↑↓/wheel select · enter confirm · esc cancel",
+            )
+        } else {
+            match p.kind {
+                PickerKind::NvimBackend => t(
+                    "↑↓/滚轮 选择 · enter 确认 · esc 使用内置查看器",
+                    "↑↓/wheel select · enter confirm · esc use the built-in viewer",
+                ),
+                PickerKind::EditResolution => t(
+                    "↑↓ 选择 · enter 提交 · esc 取消",
+                    "↑↓ select · enter submit · esc cancel",
+                ),
+                PickerKind::Trust => t(
+                    "↑↓ 选择 · enter 确认 · esc 稍后（本次不生效，/trust 再选）",
+                    "↑↓ select · enter confirm · esc later (off for now; /trust asks again)",
+                ),
+                PickerKind::SnapshotPrune => t(
+                    "↑↓ 选择 · enter 确认 · esc 稍后（/snapshot 再处理）",
+                    "↑↓ select · enter confirm · esc later (/snapshot)",
+                ),
+                _ => t(
+                    "↑↓ 选择 · enter 确认 · esc 取消",
+                    "↑↓ select · enter confirm · esc cancel",
+                ),
+            }
         }
     }
 
     /// The keys shown on the input box rule while the picker is inline: the short form.
     fn picker_rule_keys(&self) -> String {
-        let p = match self.picker.as_ref() { Some(p) => p, None => return String::new() };
+        let p = match self.picker.as_ref() {
+            Some(p) => p,
+            None => return String::new(),
+        };
         if p.filterable() {
             t(
                 "输入 过滤 · ↑↓ 选 · enter 确认 · esc 取消",
@@ -14988,38 +16879,89 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             )
             .to_string()
         } else {
-            t("↑↓ 选 · enter 确认 · esc 取消", "↑↓ pick · enter ok · esc cancel").to_string()
+            t(
+                "↑↓ 选 · enter 确认 · esc 取消",
+                "↑↓ pick · enter ok · esc cancel",
+            )
+            .to_string()
         }
     }
 
     fn picker_title(&self) -> &'static str {
-        let p = match self.picker.as_ref() { Some(p) => p, None => return "" };
+        let p = match self.picker.as_ref() {
+            Some(p) => p,
+            None => return "",
+        };
         match p.kind {
-                PickerKind::Model => t("选择模型", "Pick a model"),
-                PickerKind::Mode => t("执行授权 · 选中即切换", "Execution access · picking one switches to it"),
-                PickerKind::Session => t("选择会话", "Pick a session"),
-                PickerKind::HandoffTarget => t("分享给哪个会话 · 当前会话的摘要会并入它", "Share to which session · this session's brief is merged into it"),
-                PickerKind::TakeoverSource => t("接管哪个会话 · 它的摘要会并入当前会话", "Take over which session · its brief is merged into this one"),
-                PickerKind::SendTarget => t("把消息发给哪个会话 · 选好后再输入内容", "Send the message to which session · the text is typed after"),
-                PickerKind::Orch => t("协作模式 · 选中后预填对应命令", "Collaboration mode · picking one prefills its command"),
-                PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
-                PickerKind::Hygiene => t("上下文卫生 · 闲置技能/MCP · 选中关闭或重开", "Context hygiene · idle skills/MCP · pick to close or reopen"),
-                PickerKind::Timeline => t("时间轴 · 选中即回滚到该回合之前", "Timeline · picking an entry rewinds to before that turn"),
-                PickerKind::Find => t("搜索命中 · 本会话=回滚到该处 · 他会话=切换过去", "Search hits · this session = rewind to it · other session = switch to it"),
-                PickerKind::Preset => t("提示模板 · 选中填入输入框（不发送）", "Prompt templates · picking one fills the input box (nothing is sent)"),
-                PickerKind::Permissions => t("允许规则 · /permissions rm <rule> 移除", "Allow rules · /permissions rm <rule> removes one"),
-                PickerKind::Skills => t("技能列表 · global=全局 project=项目", "Skills · global = your machine, project = this repo"),
-                PickerKind::Worktree => t("worktree · 回车进入", "Worktrees · Enter moves the session into one"),
-                PickerKind::Trust => t("信任此项目的配置？（详情见上方）", "Trust this project's config? (details above)"),
-                PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
-                PickerKind::Command => t("命令面板", "Command palette"),
-                PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
-                PickerKind::Theme => t("选择主题", "Pick a theme"),
-                PickerKind::Language => t("选择界面语言", "Pick the interface language"),
-                PickerKind::NvimBackend => t("检测到 Neovim，如何查看？", "Neovim found — view with it?"),
-                PickerKind::EditResolution => t("内容已修改，如何处理？", "The content was modified — what now?"),
-                PickerKind::Cwd => t("选择工作目录", "Pick a working directory"),
-                }
+            PickerKind::Model => t("选择模型", "Pick a model"),
+            PickerKind::Mode => t(
+                "执行授权 · 选中即切换",
+                "Execution access · picking one switches to it",
+            ),
+            PickerKind::Session => t("选择会话", "Pick a session"),
+            PickerKind::HandoffTarget => t(
+                "分享给哪个会话 · 当前会话的摘要会并入它",
+                "Share to which session · this session's brief is merged into it",
+            ),
+            PickerKind::TakeoverSource => t(
+                "接管哪个会话 · 它的摘要会并入当前会话",
+                "Take over which session · its brief is merged into this one",
+            ),
+            PickerKind::SendTarget => t(
+                "把消息发给哪个会话 · 选好后再输入内容",
+                "Send the message to which session · the text is typed after",
+            ),
+            PickerKind::Orch => t(
+                "协作模式 · 选中后预填对应命令",
+                "Collaboration mode · picking one prefills its command",
+            ),
+            PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
+            PickerKind::Hygiene => t(
+                "上下文卫生 · 闲置技能/MCP · 选中关闭或重开",
+                "Context hygiene · idle skills/MCP · pick to close or reopen",
+            ),
+            PickerKind::Timeline => t(
+                "时间轴 · 选中即回滚到该回合之前",
+                "Timeline · picking an entry rewinds to before that turn",
+            ),
+            PickerKind::Find => t(
+                "搜索命中 · 本会话=回滚到该处 · 他会话=切换过去",
+                "Search hits · this session = rewind to it · other session = switch to it",
+            ),
+            PickerKind::Preset => t(
+                "提示模板 · 选中填入输入框（不发送）",
+                "Prompt templates · picking one fills the input box (nothing is sent)",
+            ),
+            PickerKind::Permissions => t(
+                "允许规则 · /permissions rm <rule> 移除",
+                "Allow rules · /permissions rm <rule> removes one",
+            ),
+            PickerKind::Skills => t(
+                "技能列表 · global=全局 project=项目",
+                "Skills · global = your machine, project = this repo",
+            ),
+            PickerKind::Worktree => t(
+                "worktree · 回车进入",
+                "Worktrees · Enter moves the session into one",
+            ),
+            PickerKind::Trust => t(
+                "信任此项目的配置？（详情见上方）",
+                "Trust this project's config? (details above)",
+            ),
+            PickerKind::SnapshotPrune => t("清理这些过期快照？", "Prune these stale snapshots?"),
+            PickerKind::Command => t("命令面板", "Command palette"),
+            PickerKind::History => t("搜索 prompt 历史", "Search prompt history"),
+            PickerKind::Theme => t("选择主题", "Pick a theme"),
+            PickerKind::Language => t("选择界面语言", "Pick the interface language"),
+            PickerKind::NvimBackend => {
+                t("检测到 Neovim，如何查看？", "Neovim found — view with it?")
+            }
+            PickerKind::EditResolution => t(
+                "内容已修改，如何处理？",
+                "The content was modified — what now?",
+            ),
+            PickerKind::Cwd => t("选择工作目录", "Pick a working directory"),
+        }
     }
 
     /// of its own — its rows sit inside the input box, between its side spines, starting
@@ -15048,7 +16990,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let label_rows: u16 = c
             .options
             .iter()
-            .map(|o| wrap_chat_rows(&[o.label.clone()], iw.saturating_sub(head_w).max(1)).len() as u16)
+            .map(|o| {
+                wrap_chat_rows(&[o.label.clone()], iw.saturating_sub(head_w).max(1)).len() as u16
+            })
             .sum();
         // notes and preview lines wrap like the labels: every row counted, nothing cut
         let notes: u16 = c
@@ -15123,7 +17067,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// What a permission request shows inside the input box: its title, the keys on the
     /// rule, and the body rows (what it wants, why, a window of the command, the other keys).
-    fn perm_view(&self, width: u16, term_h: u16) -> Option<(String, String, Vec<Line<'static>>, Vec<String>, usize)> {
+    fn perm_view(
+        &self,
+        width: u16,
+        term_h: u16,
+    ) -> Option<(String, String, Vec<Line<'static>>, Vec<String>, usize)> {
         let p = self.permission.as_ref()?;
         let inner_w = width.saturating_sub(INPUT_X + 2).max(20) as usize;
         let brief: Vec<Line> = if p.brief.is_empty() {
@@ -15158,7 +17106,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Some(what) => tr!("a 始终允许（记住 {what}）" | "a always allow (remember {what})"),
             None => t("a 始终允许", "a always allow").to_string(),
         }];
-        keys.push(t("g 全局始终允许（所有项目）", "g always allow, every project").to_string());
+        keys.push(
+            t(
+                "g 全局始终允许（所有项目）",
+                "g always allow, every project",
+            )
+            .to_string(),
+        );
         keys.push(t("c 复制命令", "c copy the command").to_string());
         if total > max_rows {
             keys.push(tr!(
@@ -15169,7 +17123,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         let _key_rows = keys.len(); // kept for the shape of the tuple below
         let title = format!("⚠ {} · {}", p.name, t("需要确认", "needs your ok"));
-        let rule_keys = t("y 允许 · n 拒绝 · esc 取消", "y allow · n deny · esc cancel").to_string();
+        let rule_keys = t(
+            "y 允许 · n 拒绝 · esc 取消",
+            "y allow · n deny · esc cancel",
+        )
+        .to_string();
         Some((title, rule_keys, body, keys, inner_w))
     }
 
@@ -15195,7 +17153,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return 0;
         }
         // while a question is on screen, the panel would only repeat it: the panel waits
-        if self.choices.as_ref().is_some_and(|_c| !self.choices_collapsed) {
+        if self
+            .choices
+            .as_ref()
+            .is_some_and(|_c| !self.choices_collapsed)
+        {
             return 0;
         }
         // an empty panel would only eat rows: it appears with its first entry
@@ -15213,13 +17175,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let frame = self.theme.style(Tone::Muted);
         f.render_widget(
             Paragraph::new("").style(Style::default().bg(self.theme.input_bg())),
-            Rect { x: 1, width: rows.width.saturating_sub(2), ..rows },
+            Rect {
+                x: 1,
+                width: rows.width.saturating_sub(2),
+                ..rows
+            },
         );
         let spine: Vec<Line> = (0..rows.height)
             .map(|_| Line::from(Span::styled("│", frame)))
             .collect();
         f.render_widget(Paragraph::new(spine.clone()), Rect { width: 1, ..rows });
-        f.render_widget(Paragraph::new(spine), Rect { x: rows.width - 1, width: 1, ..rows });
+        f.render_widget(
+            Paragraph::new(spine),
+            Rect {
+                x: rows.width - 1,
+                width: 1,
+                ..rows
+            },
+        );
     }
 
     /// The choices panel's key hint, on the input box's rule at the right of its title.
@@ -15228,12 +17201,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// a number followed by Enter is in the handbook.
     fn choice_hint(&self) -> String {
         if self.choices.as_ref().is_some_and(|c| c.quick) {
-            return t("↑↓/点击/数字 选 · enter 发送 · esc 收起", "↑↓/click/number · enter sends · esc hide").to_string();
+            return t(
+                "↑↓/点击/数字 选 · enter 发送 · esc 收起",
+                "↑↓/click/number · enter sends · esc hide",
+            )
+            .to_string();
         }
         if self.choices.as_ref().is_some_and(|c| c.predicted) {
-            return t("↑↓/点击 选 · enter 发送 · esc 收起", "↑↓/click · enter sends · esc hide").to_string();
+            return t(
+                "↑↓/点击 选 · enter 发送 · esc 收起",
+                "↑↓/click · enter sends · esc hide",
+            )
+            .to_string();
         }
-        t("↑↓/点击 选 · enter 确认 · esc 收起", "↑↓/click · enter confirms · esc hide").to_string()
+        t(
+            "↑↓/点击 选 · enter 确认 · esc 收起",
+            "↑↓/click · enter confirms · esc hide",
+        )
+        .to_string()
     }
 
     /// True while the choices panel shows its own-answer line: the input box hides its draft
@@ -15246,7 +17231,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// True once the conversation has content: anything besides the session banner
     /// and serve notices. The empty-session splash ends here and the wordmark stays.
     fn conversation_started(&self) -> bool {
-        self.lines.iter().any(|l| !l.notice && !l.text.starts_with("tango serve"))
+        self.lines
+            .iter()
+            .any(|l| !l.notice && !l.text.starts_with("tango serve"))
     }
 
     /// The plain wordmark rows (newline-joined) that lead the chat once the
@@ -15273,6 +17260,60 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// The source index of the newest user prompt: the turn it started is the current one.
     fn last_prompt(&self) -> Option<usize> {
         self.lines.iter().rposition(|l| l.tone == Tone::User)
+    }
+
+    /// A user line's first row reads `❯ …`; the prompt header shows the text without it.
+    /// `None` for a collapsed long prompt — its first row is the fold notice
+    /// (`❯ [粘贴 …]` / `❯ [Pasted …]`), and naming the paste would say nothing.
+    fn prompt_header_text(text: &str) -> Option<String> {
+        let first = text.lines().next()?.trim_start().strip_prefix("❯ ")?;
+        let first = first.trim();
+        if first.starts_with('[') {
+            return None;
+        }
+        Some(first.to_string())
+    }
+
+    /// A prompt that merely urges continuation ("continue", "继续", "go on", "go", "do it",
+    /// "y", "yes", "ok", …) — what a user types after a dropped connection. The prompt
+    /// header skips these so it names the last prompt with real content instead.
+    fn is_filler_prompt(text: &str) -> bool {
+        let tight: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+            .trim_end_matches(['!', '。', '！', '.', '~', '～'])
+            .to_lowercase();
+        [
+            "continue",
+            "goon",
+            "goto",
+            "resume",
+            "proceed",
+            "carryon",
+            "go",
+            "doit",
+            "y",
+            "yes",
+            "ok",
+            "k",
+            "继续",
+            "接着继续",
+            "接着来",
+            "接着做",
+            "接着干",
+            "继续吧",
+            "继续执行",
+            "继续进行",
+            "继续干活",
+            "往下做",
+            "往下继续",
+            "接着往下做",
+            "接着说",
+            "继续说",
+        ]
+        .iter()
+        .any(|w| tight == *w)
     }
 
     /// The running turn is over: remember how long it took, under its prompt's line.
@@ -15328,7 +17369,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     /// A stretch of tool and thinking lines ends here: fold what folds, row what rows.
-    fn flush_run(&self, seg: &mut Vec<usize>, turn: Option<usize>, headed: &mut bool, plan: &mut Vec<Slot>) {
+    fn flush_run(
+        &self,
+        seg: &mut Vec<usize>,
+        turn: Option<usize>,
+        headed: &mut bool,
+        plan: &mut Vec<Slot>,
+    ) {
         if seg.is_empty() {
             return;
         }
@@ -15388,12 +17435,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// `Worked for 35s ⌄` — `›` while the turn is folded to this row. A turn still
     /// running shows its age so far.
     fn header_line(&self, u: usize) -> ChatLine {
-        let mark = if self.folded_turns.contains(&u) { "›" } else { "⌄" };
+        let mark = if self.folded_turns.contains(&u) {
+            "›"
+        } else {
+            "⌄"
+        };
         let live = self.busy && self.turn_started.is_some() && self.last_prompt() == Some(u);
         let text = if live {
             tr!(
                 "工作中 {} {mark}" | "Working {} {mark}",
-                Self::fmt_elapsed(self.turn_started.map(|t| t.elapsed().as_secs()).unwrap_or(0))
+                Self::fmt_elapsed(
+                    self.turn_started
+                        .map(|t| t.elapsed().as_secs())
+                        .unwrap_or(0)
+                )
             )
         } else {
             tr!(
@@ -15421,7 +17476,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// The rule under a turn header, the chat's width.
     fn header_rule_row(&self) -> ChatLine {
-        let width = if self.chat_inner_w > 0 { self.chat_inner_w as usize } else { 40 };
+        let width = if self.chat_inner_w > 0 {
+            self.chat_inner_w as usize
+        } else {
+            40
+        };
         ChatLine {
             text: "─".repeat(width.saturating_sub(2).max(10)),
             tone: Tone::Muted,
@@ -15469,13 +17528,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         let mut parts: Vec<String> = Vec::new();
         if tools > 0 {
-            parts.push(Self::count_text(tools, format!("使用 {tools} 个工具"), format!("Used {tools} tool"), format!("Used {tools} tools")));
+            parts.push(Self::count_text(
+                tools,
+                format!("使用 {tools} 个工具"),
+                format!("Used {tools} tool"),
+                format!("Used {tools} tools"),
+            ));
         }
         if searches > 0 {
-            parts.push(Self::count_text(searches, format!("搜索 {searches} 次"), format!("searched {searches} time"), format!("searched {searches} times")));
+            parts.push(Self::count_text(
+                searches,
+                format!("搜索 {searches} 次"),
+                format!("searched {searches} time"),
+                format!("searched {searches} times"),
+            ));
         }
         if commands > 0 {
-            parts.push(Self::count_text(commands, format!("运行 {commands} 条命令"), format!("ran {commands} command"), format!("ran {commands} commands")));
+            parts.push(Self::count_text(
+                commands,
+                format!("运行 {commands} 条命令"),
+                format!("ran {commands} command"),
+                format!("ran {commands} commands"),
+            ));
         }
         let mut text = if crate::lang::is_zh() {
             parts.join("，")
@@ -15528,7 +17602,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// Alt+F: the newest turn folds to its `Worked for` row, or opens again.
     fn toggle_turn_fold(&mut self) {
-        if let Some(u) = self.last_prompt().filter(|&u| u + 1 < self.lines.len() && self.turn_timed(u))
+        if let Some(u) = self
+            .last_prompt()
+            .filter(|&u| u + 1 < self.lines.len() && self.turn_timed(u))
             && !self.folded_turns.insert(u)
         {
             self.folded_turns.remove(&u);
@@ -15538,11 +17614,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// Alt+G: the newest run — the last summary row, or the last run opened — toggles
     /// between its summary row and its rows.
     fn toggle_last_run(&mut self) {
-        let newest_folded = self
-            .fold_plan()
-            .into_iter()
-            .rev()
-            .find_map(|s| if let Slot::Summary(first, _) = s { Some(first) } else { None });
+        let newest_folded = self.fold_plan().into_iter().rev().find_map(|s| {
+            if let Slot::Summary(first, _) = s {
+                Some(first)
+            } else {
+                None
+            }
+        });
         let target = newest_folded.max(self.open_runs.iter().copied().max());
         if let Some(first) = target {
             self.toggle_run(first);
@@ -15553,7 +17631,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// they toggle `closed_runs`; every other run toggles `open_runs`.
     fn toggle_run(&mut self, first: usize) {
         let watched = self.open_turn.is_some() && self.open_turn == self.turn_of(first);
-        let set = if watched { &mut self.closed_runs } else { &mut self.open_runs };
+        let set = if watched {
+            &mut self.closed_runs
+        } else {
+            &mut self.open_runs
+        };
         if !set.insert(first) {
             set.remove(&first);
         }
@@ -15561,7 +17643,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// The width a task-log panel's content wraps to (the chat width less the frame).
     fn task_log_content_width(&self) -> usize {
-        let chat_w = if self.chat_inner_w > 0 { self.chat_inner_w as usize } else { 80 };
+        let chat_w = if self.chat_inner_w > 0 {
+            self.chat_inner_w as usize
+        } else {
+            80
+        };
         chat_w.saturating_sub(4).max(8)
     }
 
@@ -15582,7 +17668,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             log.entries.push(entry);
         } else {
-            let mut log = TaskLog { agent, ..Default::default() };
+            let mut log = TaskLog {
+                agent,
+                ..Default::default()
+            };
             log.entries.push(entry);
             self.task_logs.insert(key.to_string(), log);
         }
@@ -15596,12 +17685,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let (glyph, tone, body) = match entry.kind {
             TaskLogKind::Start => {
                 let start = tr!("启动" | "starting");
-                let body = if entry.text.is_empty() { start } else { format!("{start} · {}", entry.text) };
+                let body = if entry.text.is_empty() {
+                    start
+                } else {
+                    format!("{start} · {}", entry.text)
+                };
                 ("▶ ", Tone::Muted, body)
             }
             TaskLogKind::Step => {
                 let sep = if entry.tool.is_empty() { "" } else { " " };
-                ("▸ ", Tone::Text, format!("{}{sep}{}", entry.tool, entry.text))
+                (
+                    "▸ ",
+                    Tone::Text,
+                    format!("{}{sep}{}", entry.tool, entry.text),
+                )
             }
             TaskLogKind::Output => ("  │ ", Tone::Muted, entry.text.clone()),
             TaskLogKind::Text => ("✎ ", Tone::Subagent, entry.text.clone()),
@@ -15625,9 +17722,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .into_iter()
                 .map(|r| r.text)
                 .collect();
-            let wrapped = if wrapped.is_empty() { vec![String::new()] } else { wrapped };
+            let wrapped = if wrapped.is_empty() {
+                vec![String::new()]
+            } else {
+                wrapped
+            };
             for (j, piece) in wrapped.into_iter().enumerate() {
-                let lead = if i == 0 && j == 0 { prefix } else { cont.as_str() };
+                let lead = if i == 0 && j == 0 {
+                    prefix
+                } else {
+                    cont.as_str()
+                };
                 out.push((format!("{lead}{piece}"), tone));
             }
         }
@@ -15637,18 +17742,34 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// The inline log window drawn under a task's ⚙ row: a framed slice of its log,
     /// tail-following unless the wheel scrolled it up. Clamps the stored scroll to what
     /// was drawn and returns the rows to splice into the chat.
-    fn task_log_panel_rows(&mut self, key: &str, li: usize, width: usize, window: usize) -> Vec<ChatRow> {
+    fn task_log_panel_rows(
+        &mut self,
+        key: &str,
+        li: usize,
+        width: usize,
+        window: usize,
+    ) -> Vec<ChatRow> {
         let w = width.max(1);
         let cw = w.saturating_sub(4).max(4);
         let ascii = self.ascii;
         let (agent, mut lines, steps, outputs) = {
-            let Some(log) = self.task_logs.get(key) else { return Vec::new() };
+            let Some(log) = self.task_logs.get(key) else {
+                return Vec::new();
+            };
             let mut out: Vec<(String, Tone)> = Vec::new();
             for e in &log.entries {
                 out.extend(Self::task_log_entry_rows(e, cw, ascii));
             }
-            let steps = log.entries.iter().filter(|e| e.kind == TaskLogKind::Step).count();
-            let outputs = log.entries.iter().filter(|e| e.kind == TaskLogKind::Output).count();
+            let steps = log
+                .entries
+                .iter()
+                .filter(|e| e.kind == TaskLogKind::Step)
+                .count();
+            let outputs = log
+                .entries
+                .iter()
+                .filter(|e| e.kind == TaskLogKind::Output)
+                .count();
             (log.agent.clone(), out, steps, outputs)
         };
         if lines.is_empty() {
@@ -15674,10 +17795,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         } else {
             tr!("上滚 {sc} 行 · 已暂停" | "{sc} lines up · paused")
         };
-        let title = tr!(
-            " ⚙ {agent} · {steps} 步 · {outputs} 输出 · {follow} "
-            | " ⚙ {agent} · {steps} steps · {outputs} outputs · {follow} "
-        );
+        let title = tr!(" ⚙ {agent} · {steps} 步 · {outputs} 输出 · {follow} "
+            | " ⚙ {agent} · {steps} steps · {outputs} outputs · {follow} ");
         let mut rows: Vec<ChatRow> = Vec::new();
         let row = |text: String, tone: Tone| ChatRow {
             line: li,
@@ -15773,7 +17892,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if r.panel.is_some() || r.wordmark || r.border || r.user {
             return None;
         }
-        self.chat_lines().get(r.line).and_then(|l| l.task_id.clone())
+        self.chat_lines()
+            .get(r.line)
+            .and_then(|l| l.task_id.clone())
     }
 
     /// Open or fold one task's inline log window; opening starts at the tail.
@@ -15838,7 +17959,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     Slot::Rule => return Some(self.header_rule_row()),
                     // focus hides tool activity; the turn's header above it stays
                     Slot::Summary(first, last) => {
-                        return if self.focus { None } else { Some(self.summary_line(first, last)) };
+                        return if self.focus {
+                            None
+                        } else {
+                            Some(self.summary_line(first, last))
+                        };
                     }
                 };
                 let line = &self.lines[source_index];
@@ -15849,7 +17974,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return None;
                 }
                 let mut text = if line.tone == Tone::Thinking {
-                    thinking_view(&line.text, line.expanded, first_folded == Some(source_index))
+                    thinking_view(
+                        &line.text,
+                        line.expanded,
+                        first_folded == Some(source_index),
+                    )
                 } else if let (Some(call), Some((head, tail))) = (&line.call, &line.frame) {
                     // one row, whatever the width: the call gets what head, tail and
                     // the optional [HH:MM] leave (1 spare column for … under /ascii)
@@ -15859,8 +17988,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         BRIEF_CHARS + display_width(head) + display_width(tail)
                     };
                     let ts = if self.timestamps { 8 } else { 0 };
-                    let avail = width
-                        .saturating_sub(display_width(head) + display_width(tail) + ts + 1);
+                    let avail =
+                        width.saturating_sub(display_width(head) + display_width(tail) + ts + 1);
                     format!("{head}{}{tail}", fit_call(call, avail))
                 } else {
                     line.text.clone()
@@ -15951,7 +18080,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     /// The newest user prompt whose first row is above the view (global row `offset`),
-    /// and the scroll_back that puts that row just under the header row.
+    /// and the scroll_back that puts that row just under the header row. Bare "continue"-class
+    /// prompts don't count: when one carries the view, the prompt the user actually wants to
+    /// read is the last substantive one further up.
     fn prompt_above(
         &self,
         offset: usize,
@@ -15964,18 +18095,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             if row.line != prev_line {
                 prev_line = row.line;
                 if tones.get(row.line) == Some(&Tone::User) {
+                    let Some(text) = self
+                        .chat_lines()
+                        .get(row.line)
+                        .and_then(|l| Self::prompt_header_text(&l.text))
+                    else {
+                        continue; // a collapsed paste: nothing to name
+                    };
+                    if Self::is_filler_prompt(&text) && found.is_some() {
+                        continue; // keep walking: an older substantive prompt wins
+                    }
                     found = Some((row.line, g));
                 }
             }
         }
         let (line, first) = found?;
-        let text = self
-            .chat_lines()
-            .get(line)?
-            .text
-            .lines()
-            .next()?
-            .to_string();
+        let text = Self::prompt_header_text(&self.chat_lines().get(line)?.text)?;
         let total = self.chat_rows.len();
         // the header covers the top row, so land the prompt's first row on row 1
         let back = total
@@ -16047,7 +18182,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // the permission request is the most urgent thing the box can hold: when it is up it
         // takes the rule, and the picker / choices panels fall back to their own framed look
         let perm_h = self.perm_panel_height(area.width, area.height);
-        let ack_h = if perm_h == 0 { self.ack_panel_height() } else { 0 };
+        let ack_h = if perm_h == 0 {
+            self.ack_panel_height()
+        } else {
+            0
+        };
         // the queue manager is the lowest claimant of the box's rule: when a permission
         // request, the full-access card, a picker or a pending question wants it, the queue
         // collapses back to its line above rather than drawing a second frame beside them
@@ -16061,8 +18200,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // (/todo show) likewise, and the choices panel is the top of the input box itself
         let queue_h = self.queue_panel_height();
         let todo_h = self.todo_panel_height(area.height);
-        let manage_h = if perm_h == 0 && ack_h == 0 { self.manage_height(area.height) } else { 0 };
-        let pick_h = if perm_h == 0 && ack_h == 0 && manage_h == 0 { self.picker_metrics(area.width, area.height).map(|m| m.4).unwrap_or(0) } else { 0 };
+        let manage_h = if perm_h == 0 && ack_h == 0 {
+            self.manage_height(area.height)
+        } else {
+            0
+        };
+        let pick_h = if perm_h == 0 && ack_h == 0 && manage_h == 0 {
+            self.picker_metrics(area.width, area.height)
+                .map(|m| m.4)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         // the input's own note sits on the input's top edge, under the queue
         let note_h = self.input_note_height(area.height, area.width);
         // `~/dir:branch` + key hints under the block, when the terminal can spare a row
@@ -16072,7 +18221,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let panel_h = self.choices_panel_height(
             area.width,
             area.height,
-            area.height.saturating_sub(input_h + footer_h + jump_h + queue_h + note_h + perm_h + ack_h + manage_h + pick_h + 3 + 1),
+            area.height.saturating_sub(
+                input_h
+                    + footer_h
+                    + jump_h
+                    + queue_h
+                    + note_h
+                    + perm_h
+                    + ack_h
+                    + manage_h
+                    + pick_h
+                    + 3
+                    + 1,
+            ),
             perm_h > 0 || ack_h > 0 || manage_h > 0 || pick_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
@@ -16087,23 +18248,36 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 + note_h as usize
                 + footer_h as usize,
         );
-        let [chat_a, jump_a, queue_a, note_a, todo_a, perm_a, ack_a, manage_a, pick_a, panel_a, input_a, footer_a, status_a] =
-            Layout::vertical([
-                Constraint::Min(1),
-                Constraint::Length(jump_h),
-                Constraint::Length(queue_h),
-                Constraint::Length(note_h),
-                Constraint::Length(todo_h),
-                Constraint::Length(perm_h),
-                Constraint::Length(ack_h),
-                Constraint::Length(manage_h),
-                Constraint::Length(pick_h),
-                Constraint::Length(panel_h),
-                Constraint::Length(input_h),
-                Constraint::Length(footer_h),
-                Constraint::Length(1),
-            ])
-            .areas(area);
+        let [
+            chat_a,
+            jump_a,
+            queue_a,
+            note_a,
+            todo_a,
+            perm_a,
+            ack_a,
+            manage_a,
+            pick_a,
+            panel_a,
+            input_a,
+            footer_a,
+            status_a,
+        ] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(jump_h),
+            Constraint::Length(queue_h),
+            Constraint::Length(note_h),
+            Constraint::Length(todo_h),
+            Constraint::Length(perm_h),
+            Constraint::Length(ack_h),
+            Constraint::Length(manage_h),
+            Constraint::Length(pick_h),
+            Constraint::Length(panel_h),
+            Constraint::Length(input_h),
+            Constraint::Length(footer_h),
+            Constraint::Length(1),
+        ])
+        .areas(area);
         self.queue_area = queue_a;
         self.manage_area = manage_a;
         self.note_area = note_a;
@@ -16120,11 +18294,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     width: (inner_w as u16).max(2),
                     height: perm_h,
                 };
-                self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: perm_h });
+                self.input_spines(
+                    f,
+                    Rect {
+                        x: 0,
+                        y: inner.y,
+                        width: area.width,
+                        height: perm_h,
+                    },
+                );
                 let keep = body.len();
                 f.render_widget(
                     Paragraph::new(body),
-                    Rect { x: inner.x, y: inner.y, width: inner.width, height: keep as u16 },
+                    Rect {
+                        x: inner.x,
+                        y: inner.y,
+                        width: inner.width,
+                        height: keep as u16,
+                    },
                 );
                 // the other keys (a / g / c, the scroll note) are rows of their own, and a
                 // click on one is the same as pressing it
@@ -16140,10 +18327,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
             }
         }
-        if note_h > 0 && let Some(note) = &self.input_note {
-            let title = tr!(
-                "关于模型组 · Esc 关闭 · PgUp/PgDn 滚动" | "About model groups · Esc closes · PgUp/PgDn scroll"
-            );
+        if note_h > 0
+            && let Some(note) = &self.input_note
+        {
+            let title = tr!("关于模型组 · Esc 关闭 · PgUp/PgDn 滚动"
+                | "About model groups · Esc closes · PgUp/PgDn scroll");
             let inner = crate::dialog::render_dialog_plain(f, note_a, &title, self.theme);
             let rows: Vec<Line> = note
                 .rows
@@ -16185,7 +18373,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     ww += segs[j].1;
                     j += 1;
                 }
-                let r = Rect { x: footer_a.x + x as u16, y: footer_a.y, width: ww as u16, height: 1 };
+                let r = Rect {
+                    x: footer_a.x + x as u16,
+                    y: footer_a.y,
+                    width: ww as u16,
+                    height: 1,
+                };
                 match tag {
                     0 => self.mode_area = r,
                     1 => self.model_area = r,
@@ -16277,7 +18470,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let wordmark_flags: Vec<bool> = chat_lines.iter().map(|l| l.wordmark).collect();
         let gear_running: Vec<bool> = chat_lines
             .iter()
-            .map(|l| l.tool_id.as_deref().is_some_and(|id| self.running_tools.contains(id)))
+            .map(|l| {
+                l.tool_id
+                    .as_deref()
+                    .is_some_and(|id| self.running_tools.contains(id))
+            })
             .collect();
         let mut all_rows = wrap_chat_rows_mixed(
             &texts,
@@ -16301,10 +18498,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 TASK_LOG_LINES
             };
             let panel_window = want.min(chat_h.saturating_sub(2).max(TASK_LOG_MIN));
-            let Some(li) = chat_lines.iter().position(|l| l.task_id.as_deref() == Some(key.as_str())) else {
+            let Some(li) = chat_lines
+                .iter()
+                .position(|l| l.task_id.as_deref() == Some(key.as_str()))
+            else {
                 continue;
             };
-            let Some(at) = all_rows.iter().rposition(|r| r.line == li && r.panel.is_none()) else {
+            let Some(at) = all_rows
+                .iter()
+                .rposition(|r| r.line == li && r.panel.is_none())
+            else {
                 continue;
             };
             let rows = self.task_log_panel_rows(&key, li, inner_w, panel_window);
@@ -16365,10 +18568,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // the LAST thinking block, but only if it belongs to the running turn
         // (its rows sit after the newest user prompt): older blocks stay dim.
         let live_think_block: Option<usize> = {
-            let last_user = user_flags
-                .iter()
-                .rposition(|u| *u)
-                .unwrap_or(usize::MAX);
+            let last_user = user_flags.iter().rposition(|u| *u).unwrap_or(usize::MAX);
             let mut block: Option<usize> = None;
             let mut open = false;
             for (i, r) in self.chat_rows.iter().enumerate() {
@@ -16382,7 +18582,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
             }
             block.filter(|&start| {
-                self.chat_rows.get(start).is_some_and(|r| r.line >= last_user)
+                self.chat_rows
+                    .get(start)
+                    .is_some_and(|r| r.line >= last_user)
             })
         };
         // render the visible window row by row with char-exact selection highlight
@@ -16397,180 +18599,190 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if let Some(splash) = self.splash_lines(chat_a.width as usize, chat_h) {
             shown = splash;
         } else {
-        for g in offset..total.min(offset + chat_h as usize) {
-            let Some(row) = self.chat_rows.get(g) else {
-                continue;
-            };
-            // an inline sub-agent log row draws in its own tone; decoration of its task line
-            if let Some(tone) = row.panel {
-                shown.push(Line::from(Span::styled(row.text.clone(), self.theme.style(tone))));
-                continue;
-            }
-            // the ?todos fold line is a button: clicking it opens /todo, hover lights it
-            let is_fold = row.text.contains("项已入待办") || row.text.contains("more in /todo");
-            if is_fold {
-                self.todos_fold_area = Rect {
-                    x: chat_a.x,
-                    y: chat_a.y + (g - offset) as u16,
-                    width: inner_w as u16,
-                    height: 1,
+            for g in offset..total.min(offset + chat_h as usize) {
+                let Some(row) = self.chat_rows.get(g) else {
+                    continue;
                 };
-            }
-            // a wordmark row draws its gradient line (the nth of the 5 rows of the
-            // wordmark line); it is decoration: not selected, not clicked
-            if row.wordmark {
-                // pad rows (blank text) fill the space under the wordmark
-                if row.text.is_empty() {
-                    shown.push(Line::from(""));
+                // an inline sub-agent log row draws in its own tone; decoration of its task line
+                if let Some(tone) = row.panel {
+                    shown.push(Line::from(Span::styled(
+                        row.text.clone(),
+                        self.theme.style(tone),
+                    )));
                     continue;
                 }
-                let n = chat_lines
-                    .get(row.line)
-                    .map_or(0, |l| l.text.chars().take(row.cs).filter(|&c| c == '\n').count());
-                if let Some(line) = wordmark.get(n) {
-                    shown.push(line.clone());
-                } else {
-                    shown.push(Line::from(row.text.clone()));
-                }
-                continue;
-            }
-            let tone = tones.get(row.line).copied().unwrap_or(Tone::Text);
-            let style = if is_fold && self.todos_fold_hover {
-                self.theme.style(Tone::Selected)
-            } else {
-                self.theme.style(tone)
-            };
-            let chars: Vec<char> = row.text.chars().collect();
-            let (s_from, s_to) = match sel {
-                Some((ra, ca, rb, cb)) if ra <= g && g <= rb => {
-                    let from = if g == ra { ca.min(chars.len()) } else { 0 };
-                    let to = if g == rb {
-                        cb.min(chars.len())
-                    } else {
-                        chars.len()
+                // the ?todos fold line is a button: clicking it opens /todo, hover lights it
+                let is_fold = row.text.contains("项已入待办") || row.text.contains("more in /todo");
+                if is_fold {
+                    self.todos_fold_area = Rect {
+                        x: chat_a.x,
+                        y: chat_a.y + (g - offset) as u16,
+                        width: inner_w as u16,
+                        height: 1,
                     };
-                    (from, to.max(from))
                 }
-                _ => (0, 0),
-            };
-            // rounded bubble frame rows: ╭─╮ / ╰─╯ in the bubble's own style
-            if row.border {
-                // same width as the text rows: x + interior + │ + space each side
-                let block = (inner_w as usize).saturating_sub(row.x as usize + BUBBLE_MARGIN);
-                // a top border is always followed by this frame's text row; a
-                // bottom one is not (the previous bubble's bottom border is also
-                // user-flagged, so looking backwards misclassifies adjacent bubbles)
-                let is_top = self
-                    .chat_rows
-                    .get(g + 1)
-                    .is_some_and(|n| n.user && !n.border);
-                let edge = if is_top {
-                    ("╭", "╮")
-                } else {
-                    ("╰", "╯")
-                };
-                let frame = format!(
-                    "{}{}{}",
-                    edge.0,
-                    "─".repeat(block.saturating_sub(2)),
-                    edge.1
-                );
-                shown.push(Line::from(vec![
-                    Span::raw(" ".repeat(row.x as usize)),
-                    Span::styled(frame, if self.bubble_fill { self.theme.user_bubble(style, true) } else { self.theme.style(Tone::Muted) }),
-                ]));
-                continue;
-            }
-            let mut pad = if row.user {
-                vec![Span::raw(" ".repeat(row.x as usize))]
-            } else {
-                Vec::new()
-            };
-            if row.think {
-                // "▍ " gutter (left quarter block: fills the cell's full height, so
-                // consecutive rows join without the per-row seam a box glyph like ┃
-                // shows); the color scrolls down the live block while a turn runs
-                let local = live_think_block.map_or(g, |b| g.saturating_sub(b));
-                let live = self.busy
-                    && self.animations
-                    && live_think_block.is_some_and(|b| g >= b);
-                let color = thinking_bar_color(self.think_frame, local, live);
-                pad.push(Span::styled("▍".to_string(), Style::default().fg(color)));
-                pad.push(Span::raw(" "));
-            }
-            let base = if row.user {
-                self.theme.user_bubble(style, self.bubble_fill)
-            } else {
-                style
-            };
-            if sel.is_some() && s_to > s_from {
-                let mut spans = pad;
-                spans.push(Span::styled(
-                    chars[..s_from].iter().collect::<String>(),
-                    base,
-                ));
-                spans.push(Span::styled(
-                    chars[s_from..s_to].iter().collect::<String>(),
-                    base.reversed(),
-                ));
-                spans.push(Span::styled(chars[s_to..].iter().collect::<String>(), base));
-                shown.push(Line::from(spans));
-            } else if row.user && !self.user_bubble {
-                // Claude Code mode: same theme, left-aligned, full-width bg
-                let text = format!(" {} ", row.text);
-                let fill = (inner_w as usize).saturating_sub(display_width(&text));
-                let line = format!("{}{}", text, " ".repeat(fill));
-                shown.push(Line::from(Span::styled(line, base)));
-            } else if row.user {
-                // │ text │ — the interior padded so the right bar closes the block.
-                // The frame is x + max_row_width + 4 wide (layout_user_bubbles), so the
-                // interior holds exactly that width: -4, not -5, or a row that fills the
-                // bubble pushes its │ one column past the ╮ above it.
-                let maxw = (inner_w as usize).saturating_sub(row.x as usize + 4 + BUBBLE_MARGIN);
-                // on a terminal too narrow for the frame, clip rather than push the │ past it
-                let text = clip_to_width(&row.text, maxw);
-                let fill = maxw.saturating_sub(display_width(&text));
-                let mut spans = pad;
-                spans.push(Span::styled("│ ".to_string(), base));
-                spans.push(Span::styled(text, base));
-                spans.push(Span::styled(format!("{} │", " ".repeat(fill)), base));
-                shown.push(Line::from(spans));
-            } else if row.think {
-                let mut spans = pad;
-                // the 🤖 (or ASCII *) heading a block stays upright; only the reasoning is italic
-                let icon = [THINK_ICON, THINK_ICON_ASCII]
-                    .into_iter()
-                    .find(|i| row.text.starts_with(i));
-                match icon {
-                    Some(icon) => {
-                        spans.push(Span::styled(
-                            icon.to_string(),
-                            style.remove_modifier(Modifier::ITALIC),
-                        ));
-                        spans.push(Span::styled(row.text[icon.len()..].to_string(), style));
+                // a wordmark row draws its gradient line (the nth of the 5 rows of the
+                // wordmark line); it is decoration: not selected, not clicked
+                if row.wordmark {
+                    // pad rows (blank text) fill the space under the wordmark
+                    if row.text.is_empty() {
+                        shown.push(Line::from(""));
+                        continue;
                     }
-                    None => spans.push(Span::styled(row.text.clone(), style)),
+                    let n = chat_lines.get(row.line).map_or(0, |l| {
+                        l.text.chars().take(row.cs).filter(|&c| c == '\n').count()
+                    });
+                    if let Some(line) = wordmark.get(n) {
+                        shown.push(line.clone());
+                    } else {
+                        shown.push(Line::from(row.text.clone()));
+                    }
+                    continue;
                 }
-                shown.push(Line::from(spans));
-            } else if gear_running.get(row.line).copied().unwrap_or(false)
-                && row.text.starts_with("⚙")
-            {
-                // the tool is still running: the gear itself cycles color
-                let rest = row.text.strip_prefix("⚙ ").unwrap_or(&row.text).to_string();
-                let mut spans = pad;
-                spans.push(Span::styled(
-                    "⚙ ".to_string(),
-                    Style::default().fg(gear_color(
-                        if self.animations { self.think_frame } else { 0 },
-                        true,
-                    )),
-                ));
-                spans.push(Span::styled(rest, style));
-                shown.push(Line::from(spans));
-            } else {
-                shown.push(Line::from(Span::styled(row.text.clone(), style)));
+                let tone = tones.get(row.line).copied().unwrap_or(Tone::Text);
+                let style = if is_fold && self.todos_fold_hover {
+                    self.theme.style(Tone::Selected)
+                } else {
+                    self.theme.style(tone)
+                };
+                let chars: Vec<char> = row.text.chars().collect();
+                let (s_from, s_to) = match sel {
+                    Some((ra, ca, rb, cb)) if ra <= g && g <= rb => {
+                        let from = if g == ra { ca.min(chars.len()) } else { 0 };
+                        let to = if g == rb {
+                            cb.min(chars.len())
+                        } else {
+                            chars.len()
+                        };
+                        (from, to.max(from))
+                    }
+                    _ => (0, 0),
+                };
+                // rounded bubble frame rows: ╭─╮ / ╰─╯ in the bubble's own style
+                if row.border {
+                    // same width as the text rows: x + interior + │ + space each side
+                    let block = (inner_w as usize).saturating_sub(row.x as usize + BUBBLE_MARGIN);
+                    // a top border is always followed by this frame's text row; a
+                    // bottom one is not (the previous bubble's bottom border is also
+                    // user-flagged, so looking backwards misclassifies adjacent bubbles)
+                    let is_top = self
+                        .chat_rows
+                        .get(g + 1)
+                        .is_some_and(|n| n.user && !n.border);
+                    let edge = if is_top {
+                        ("╭", "╮")
+                    } else {
+                        ("╰", "╯")
+                    };
+                    let frame = format!(
+                        "{}{}{}",
+                        edge.0,
+                        "─".repeat(block.saturating_sub(2)),
+                        edge.1
+                    );
+                    shown.push(Line::from(vec![
+                        Span::raw(" ".repeat(row.x as usize)),
+                        Span::styled(
+                            frame,
+                            if self.bubble_fill {
+                                self.theme.user_bubble(style, true)
+                            } else {
+                                self.theme.style(Tone::Muted)
+                            },
+                        ),
+                    ]));
+                    continue;
+                }
+                let mut pad = if row.user {
+                    vec![Span::raw(" ".repeat(row.x as usize))]
+                } else {
+                    Vec::new()
+                };
+                if row.think {
+                    // "▍ " gutter (left quarter block: fills the cell's full height, so
+                    // consecutive rows join without the per-row seam a box glyph like ┃
+                    // shows); the color scrolls down the live block while a turn runs
+                    let local = live_think_block.map_or(g, |b| g.saturating_sub(b));
+                    let live =
+                        self.busy && self.animations && live_think_block.is_some_and(|b| g >= b);
+                    let color = thinking_bar_color(self.think_frame, local, live);
+                    pad.push(Span::styled("▍".to_string(), Style::default().fg(color)));
+                    pad.push(Span::raw(" "));
+                }
+                let base = if row.user {
+                    self.theme.user_bubble(style, self.bubble_fill)
+                } else {
+                    style
+                };
+                if sel.is_some() && s_to > s_from {
+                    let mut spans = pad;
+                    spans.push(Span::styled(
+                        chars[..s_from].iter().collect::<String>(),
+                        base,
+                    ));
+                    spans.push(Span::styled(
+                        chars[s_from..s_to].iter().collect::<String>(),
+                        base.reversed(),
+                    ));
+                    spans.push(Span::styled(chars[s_to..].iter().collect::<String>(), base));
+                    shown.push(Line::from(spans));
+                } else if row.user && !self.user_bubble {
+                    // Claude Code mode: same theme, left-aligned, full-width bg
+                    let text = format!(" {} ", row.text);
+                    let fill = (inner_w as usize).saturating_sub(display_width(&text));
+                    let line = format!("{}{}", text, " ".repeat(fill));
+                    shown.push(Line::from(Span::styled(line, base)));
+                } else if row.user {
+                    // │ text │ — the interior padded so the right bar closes the block.
+                    // The frame is x + max_row_width + 4 wide (layout_user_bubbles), so the
+                    // interior holds exactly that width: -4, not -5, or a row that fills the
+                    // bubble pushes its │ one column past the ╮ above it.
+                    let maxw =
+                        (inner_w as usize).saturating_sub(row.x as usize + 4 + BUBBLE_MARGIN);
+                    // on a terminal too narrow for the frame, clip rather than push the │ past it
+                    let text = clip_to_width(&row.text, maxw);
+                    let fill = maxw.saturating_sub(display_width(&text));
+                    let mut spans = pad;
+                    spans.push(Span::styled("│ ".to_string(), base));
+                    spans.push(Span::styled(text, base));
+                    spans.push(Span::styled(format!("{} │", " ".repeat(fill)), base));
+                    shown.push(Line::from(spans));
+                } else if row.think {
+                    let mut spans = pad;
+                    // the 🤖 (or ASCII *) heading a block stays upright; only the reasoning is italic
+                    let icon = [THINK_ICON, THINK_ICON_ASCII]
+                        .into_iter()
+                        .find(|i| row.text.starts_with(i));
+                    match icon {
+                        Some(icon) => {
+                            spans.push(Span::styled(
+                                icon.to_string(),
+                                style.remove_modifier(Modifier::ITALIC),
+                            ));
+                            spans.push(Span::styled(row.text[icon.len()..].to_string(), style));
+                        }
+                        None => spans.push(Span::styled(row.text.clone(), style)),
+                    }
+                    shown.push(Line::from(spans));
+                } else if gear_running.get(row.line).copied().unwrap_or(false)
+                    && row.text.starts_with("⚙")
+                {
+                    // the tool is still running: the gear itself cycles color
+                    let rest = row.text.strip_prefix("⚙ ").unwrap_or(&row.text).to_string();
+                    let mut spans = pad;
+                    spans.push(Span::styled(
+                        "⚙ ".to_string(),
+                        Style::default().fg(gear_color(
+                            if self.animations { self.think_frame } else { 0 },
+                            true,
+                        )),
+                    ));
+                    spans.push(Span::styled(rest, style));
+                    shown.push(Line::from(spans));
+                } else {
+                    shown.push(Line::from(Span::styled(row.text.clone(), style)));
+                }
             }
-        }
         }
         f.render_widget(Paragraph::new(Text::from(shown)), chat_a);
         self.prompt_header = None;
@@ -16582,7 +18794,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 height: 1,
                 ..chat_a
             };
-            let label = clip_to_width(&tr!("{text}  · 点击跳到这条提示" | "{text}  · click to jump to this prompt"), area.width as usize);
+            let label = clip_to_width(
+                &tr!("{text}  · 点击跳到这条提示" | "{text}  · click to jump to this prompt"),
+                area.width as usize,
+            );
             f.render_widget(
                 Paragraph::new(label).style(self.theme.style(Tone::Muted).reversed()),
                 area,
@@ -16598,7 +18813,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && chat_a.width > 4
         {
             // clip_to_width pads to the full width: trim so the toast hugs the right edge
-            let label = clip_to_width(&format!(" ✓ {text}"), chat_a.width as usize - 3).trim_end().to_string() + " ";
+            let label = clip_to_width(&format!(" ✓ {text}"), chat_a.width as usize - 3)
+                .trim_end()
+                .to_string()
+                + " ";
             let w = display_width(&label) as u16;
             let area = Rect {
                 x: chat_a.x + chat_a.width.saturating_sub(w + 1),
@@ -16630,12 +18848,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 body.push(Line::from((*l).to_string()));
             }
             if all.len() > 6 {
-                body.push(Line::styled(format!("… ({} more lines)", all.len() - 6), self.theme.style(Tone::Muted)));
+                body.push(Line::styled(
+                    format!("… ({} more lines)", all.len() - 6),
+                    self.theme.style(Tone::Muted),
+                ));
                 for l in &all[all.len() - 3..] {
                     body.push(Line::from((*l).to_string()));
                 }
             }
-            body.push(Line::styled(t("回车 / 双击 展开为可编辑原文", "Enter / double-click to expand"), self.theme.style(Tone::Muted)));
+            body.push(Line::styled(
+                t(
+                    "回车 / 双击 展开为可编辑原文",
+                    "Enter / double-click to expand",
+                ),
+                self.theme.style(Tone::Muted),
+            ));
             let h = (body.len() as u16 + 2).min(self.input_area.y);
             if h >= 4 && self.input_area.width > 0 {
                 let area = Rect {
@@ -16644,7 +18871,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     width: self.input_area.width.min(100),
                     height: h,
                 };
-                let block = ratatui::widgets::Block::bordered().border_style(self.theme.style(Tone::Muted));
+                let block =
+                    ratatui::widgets::Block::bordered().border_style(self.theme.style(Tone::Muted));
                 let inner = block.inner(area);
                 f.render_widget(block, area);
                 let lines: Vec<Line> = body.into_iter().take(inner.height as usize).collect();
@@ -16698,7 +18926,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 width: area.width.saturating_sub(INPUT_X + 2).max(2),
                 height: manage_h,
             };
-            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            self.input_spines(
+                f,
+                Rect {
+                    x: 0,
+                    y: inner.y,
+                    width: area.width,
+                    height: manage_h,
+                },
+            );
             let n = self.local_queue.len();
             self.queue_buttons.clear();
             let sel = self.queue_sel.min(n.saturating_sub(1));
@@ -16710,13 +18946,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 if y >= inner.y + inner.height {
                     break;
                 }
-                let shown = q.label.clone().unwrap_or_else(|| {
-                    q.text
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .to_string()
-                });
+                let shown = q
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| q.text.lines().next().unwrap_or("").to_string());
                 let head: String = shown.chars().take(iw.saturating_sub(22)).collect();
                 let (marker, row_style) = if i == sel {
                     ("❯", self.theme.style(Tone::Badge))
@@ -16734,9 +18967,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 );
                 // [改] [并入] [删]: the row's three keys, clickable. Seven columns each, so
                 // the Chinese (4–6 wide) and the English (5–6) labels both sit without gaps
-                let b0 = Rect { x: inner.x + inner.width.saturating_sub(20), y, width: 6, height: 1 };
-                let b1 = Rect { x: inner.x + inner.width.saturating_sub(14), y, width: 7, height: 1 };
-                let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
+                let b0 = Rect {
+                    x: inner.x + inner.width.saturating_sub(20),
+                    y,
+                    width: 6,
+                    height: 1,
+                };
+                let b1 = Rect {
+                    x: inner.x + inner.width.saturating_sub(14),
+                    y,
+                    width: 7,
+                    height: 1,
+                };
+                let b2 = Rect {
+                    x: inner.x + inner.width.saturating_sub(7),
+                    y,
+                    width: 7,
+                    height: 1,
+                };
                 f.render_widget(Paragraph::new(t("[改]", "[Edit]")).style(btn_style), b0);
                 f.render_widget(Paragraph::new(t("[并入]", "[Add]")).style(btn_style), b1);
                 f.render_widget(Paragraph::new(t("[删]", "[Del]")).style(del_style), b2);
@@ -16756,9 +19004,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             } else if inner.height > 1 {
                 // the bulk actions, on the manager's last row: same two keys, clickable
                 let fy = inner.y + inner.height - 1;
-                let fb1 = Rect { x: inner.x, y: fy, width: 11, height: 1 };
-                let fb2 = Rect { x: inner.x + 12, y: fy, width: 8, height: 1 };
-                f.render_widget(Paragraph::new(t("[全部并入]", "[Add all]")).style(btn_style), fb1);
+                let fb1 = Rect {
+                    x: inner.x,
+                    y: fy,
+                    width: 11,
+                    height: 1,
+                };
+                let fb2 = Rect {
+                    x: inner.x + 12,
+                    y: fy,
+                    width: 8,
+                    height: 1,
+                };
+                f.render_widget(
+                    Paragraph::new(t("[全部并入]", "[Add all]")).style(btn_style),
+                    fb1,
+                );
                 f.render_widget(Paragraph::new(t("[清空]", "[Clear]")).style(del_style), fb2);
                 self.queue_buttons.push((fb1, QueueAction::SupplementAll));
                 self.queue_buttons.push((fb2, QueueAction::ClearAll));
@@ -16777,7 +19038,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 width: area.width.saturating_sub(INPUT_X + 2).max(2),
                 height: manage_h,
             };
-            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            self.input_spines(
+                f,
+                Rect {
+                    x: 0,
+                    y: inner.y,
+                    width: area.width,
+                    height: manage_h,
+                },
+            );
             let rows = self.problem_rows();
             self.problems_rows.clear();
             self.problems_fill_buttons.clear();
@@ -16799,7 +19068,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let fill_w = display_width(&fill) as u16 + 1;
                 for (i, (text, severity)) in rows.iter().enumerate().skip(start).take(keep) {
                     let selected = i == sel;
-                    let tone = if selected { Tone::Badge } else { severity.tone() };
+                    let tone = if selected {
+                        Tone::Badge
+                    } else {
+                        severity.tone()
+                    };
                     let head = if selected { "❯ " } else { "  " };
                     let y = inner.y + (i - start) as u16;
                     let r = Rect {
@@ -16823,10 +19096,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         width: fill_w,
                         height: 1,
                     };
-                    f.render_widget(
-                        Paragraph::new(fill).style(self.theme.style(Tone::Badge)),
-                        b,
-                    );
+                    f.render_widget(Paragraph::new(fill).style(self.theme.style(Tone::Badge)), b);
                     self.problems_fill_buttons.push((b, i));
                 }
                 // the bulk actions live on the rule's keys (`y 复制 · x 清空`), which are
@@ -16846,7 +19116,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 width: area.width.saturating_sub(INPUT_X + 2).max(2),
                 height: manage_h,
             };
-            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: manage_h });
+            self.input_spines(
+                f,
+                Rect {
+                    x: 0,
+                    y: inner.y,
+                    width: area.width,
+                    height: manage_h,
+                },
+            );
             let n = self.todos.len();
             self.todo_buttons.clear();
             let btn_style = self.theme.style(Tone::Badge);
@@ -16877,7 +19155,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     ),
                     TodoKind::Note { text, done } => (
                         if ascii {
-                            if *done { "x" } else if self.working_todo.as_deref() == Some(text.as_str()) { "~" } else { "o" }
+                            if *done {
+                                "x"
+                            } else if self.working_todo.as_deref() == Some(text.as_str()) {
+                                "~"
+                            } else {
+                                "o"
+                            }
                         } else if *done {
                             "☑"
                         } else if self.working_todo.as_deref() == Some(text.as_str()) {
@@ -16887,30 +19171,54 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         },
                         text.clone(),
                         t("[去做]", "[Work]"),
-                        if *done { t("[取消]", "[Cancel]") } else { t("[完成]", "[Done]") },
+                        if *done {
+                            t("[取消]", "[Cancel]")
+                        } else {
+                            t("[完成]", "[Done]")
+                        },
                         TodoAction::Work(i),
                         TodoAction::Done(i),
                     ),
                 };
-                let b2_style = if matches!(&item.kind, TodoKind::Note { .. }) { btn_style } else { del_style };
+                let b2_style = if matches!(&item.kind, TodoKind::Note { .. }) {
+                    btn_style
+                } else {
+                    del_style
+                };
                 let head_style = if matches!(&item.kind, TodoKind::Note { done: true, .. }) {
                     Style::default().add_modifier(Modifier::CROSSED_OUT | Modifier::DIM)
                 } else {
                     Style::default()
                 };
                 let head: String = head.chars().take(iw.saturating_sub(22)).collect();
-                let text_area = Rect { x: inner.x, y, width: inner.width.saturating_sub(20), height: 1 };
+                let text_area = Rect {
+                    x: inner.x,
+                    y,
+                    width: inner.width.saturating_sub(20),
+                    height: 1,
+                };
                 let (marker, row_style) = if i == self.todo_sel.min(n.saturating_sub(1)) {
                     ("❯", self.theme.style(Tone::Badge))
                 } else {
                     (" ", Style::default())
                 };
                 f.render_widget(
-                    Paragraph::new(format!("{marker}{badge} {head}")).style(row_style.patch(head_style)),
+                    Paragraph::new(format!("{marker}{badge} {head}"))
+                        .style(row_style.patch(head_style)),
                     text_area,
                 );
-                let b1 = Rect { x: inner.x + inner.width.saturating_sub(14), y, width: 7, height: 1 };
-                let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
+                let b1 = Rect {
+                    x: inner.x + inner.width.saturating_sub(14),
+                    y,
+                    width: 7,
+                    height: 1,
+                };
+                let b2 = Rect {
+                    x: inner.x + inner.width.saturating_sub(7),
+                    y,
+                    width: 7,
+                    height: 1,
+                };
                 f.render_widget(Paragraph::new(b1_label).style(btn_style), b1);
                 f.render_widget(Paragraph::new(b2_label).style(b2_style), b2);
                 self.todo_buttons.push((b1, act1));
@@ -16930,7 +19238,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         format!(" ── {} ──", t("备查", "kept for later")),
                         self.theme.style(Tone::Muted),
                     )),
-                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
                 );
                 y += 1;
                 for (j, (_, _id, when, text)) in self.someday_items.iter().enumerate() {
@@ -16946,11 +19259,29 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     };
                     f.render_widget(
                         Paragraph::new(format!("{marker}◇ [{when}] {head}")).style(row_style),
-                        Rect { x: inner.x, y, width: inner.width.saturating_sub(20), height: 1 },
+                        Rect {
+                            x: inner.x,
+                            y,
+                            width: inner.width.saturating_sub(20),
+                            height: 1,
+                        },
                     );
-                    let b1 = Rect { x: inner.x + inner.width.saturating_sub(16), y, width: 9, height: 1 };
-                    let b2 = Rect { x: inner.x + inner.width.saturating_sub(7), y, width: 7, height: 1 };
-                    f.render_widget(Paragraph::new(t("[转待办]", "[To to-do]")).style(btn_style), b1);
+                    let b1 = Rect {
+                        x: inner.x + inner.width.saturating_sub(16),
+                        y,
+                        width: 9,
+                        height: 1,
+                    };
+                    let b2 = Rect {
+                        x: inner.x + inner.width.saturating_sub(7),
+                        y,
+                        width: 7,
+                        height: 1,
+                    };
+                    f.render_widget(
+                        Paragraph::new(t("[转待办]", "[To to-do]")).style(btn_style),
+                        b1,
+                    );
                     f.render_widget(Paragraph::new(t("[删除]", "[Delete]")).style(del_style), b2);
                     self.todo_buttons.push((b1, TodoAction::SomedayUp(j)));
                     self.todo_buttons.push((b2, TodoAction::SomedayDrop(j)));
@@ -16965,7 +19296,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // place in the chat, not the prompt — so it hangs under the bubble that was clicked
         // and covers nothing else: no scrim, no dimming, the conversation stays readable
         if self.prompt_menu.is_some() {
-            let w = dialog_width(area.width).min(46).min(area.width.saturating_sub(2));
+            let w = dialog_width(area.width)
+                .min(46)
+                .min(area.width.saturating_sub(2));
             let h = 6 + HINT_ROWS;
             let (cx, cy) = self.prompt_menu_at;
             // one column left of the click, and below it; flipped up when the box would run
@@ -16987,12 +19320,34 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 height: h,
             };
             self.prompt_menu_area = pop;
-            let inner = dialog_frame(&mut self.hint_buttons, f, pop, t("这条消息", "This message"), t("↑↓/悬停 选择 · enter/数字/点击 执行 · esc 关闭", "↑↓/hover select · enter/number/click run · esc close"), self.theme);
+            let inner = dialog_frame(
+                &mut self.hint_buttons,
+                f,
+                pop,
+                t("这条消息", "This message"),
+                t(
+                    "↑↓/悬停 选择 · enter/数字/点击 执行 · esc 关闭",
+                    "↑↓/hover select · enter/number/click run · esc close",
+                ),
+                self.theme,
+            );
             self.prompt_menu_buttons.clear();
             let mut y = inner.y;
             for (i, (n, label)) in [
-                (1u8, t("复制原文（还原换行）", "Copy the original (line breaks restored)")),
-                (2u8, t("编辑重发（回滚到这句之前）", "Edit and resend (rewind to before it)")),
+                (
+                    1u8,
+                    t(
+                        "复制原文（还原换行）",
+                        "Copy the original (line breaks restored)",
+                    ),
+                ),
+                (
+                    2u8,
+                    t(
+                        "编辑重发（回滚到这句之前）",
+                        "Edit and resend (rewind to before it)",
+                    ),
+                ),
                 (3u8, t("原样重发", "Resend as it was")),
                 (4u8, t("引用到输入框", "Quote into the input box")),
             ]
@@ -17013,7 +19368,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.theme.style(Tone::Text)
                 };
                 let mark = if lit { "▸" } else { " " };
-                f.render_widget(Paragraph::new(format!("{mark} {n}. {label}")).style(style), row);
+                f.render_widget(
+                    Paragraph::new(format!("{mark} {n}. {label}")).style(style),
+                    row,
+                );
                 self.prompt_menu_buttons.push((row, n));
                 y += 1;
             }
@@ -17035,7 +19393,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 width: area.width.saturating_sub(INPUT_X + 2).max(2),
                 height: panel_h,
             };
-            self.input_spines(f, Rect { x: 0, y: inner.y, width: area.width, height: panel_h });
+            self.input_spines(
+                f,
+                Rect {
+                    x: 0,
+                    y: inner.y,
+                    width: area.width,
+                    height: panel_h,
+                },
+            );
             // the question wraps at the dialog width — long asks stay fully readable; a
             // stand-in ask (nothing before ?choice) is the title already: no second copy
             let q_style = self.theme.style(Tone::Selected);
@@ -17086,8 +19452,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let head = format!("{}. {marker} ", i + 1);
                 let head_w = display_width(&head) as u16;
                 // the label wraps under its number, every row clickable: nothing is cut
-                let label_rows =
-                    wrap_chat_rows(&[opt.label.clone()], inner.width.saturating_sub(head_w).max(1) as usize);
+                let label_rows = wrap_chat_rows(
+                    &[opt.label.clone()],
+                    inner.width.saturating_sub(head_w).max(1) as usize,
+                );
                 for (li, lr) in label_rows.iter().enumerate() {
                     if y >= inner.bottom() {
                         break; // clipped on a short terminal: never past the frame
@@ -17110,7 +19478,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // muted annotation rows — clicking one picks the option above too;
                 // wrapped at the dialog width, nothing cut
                 if let Some(note) = &opt.note {
-                    for nr in wrap_chat_rows(&[note.clone()], inner.width.saturating_sub(6).max(1) as usize) {
+                    for nr in wrap_chat_rows(
+                        &[note.clone()],
+                        inner.width.saturating_sub(6).max(1) as usize,
+                    ) {
                         if y >= inner.bottom() {
                             break;
                         }
@@ -17147,7 +19518,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 };
                 f.render_widget(
                     Paragraph::new(tr!(
-                        "{}. {emarker} {} 详细解释各选项" | "{}. {emarker} {} Explain these options",
+                        "{}. {emarker} {} 详细解释各选项"
+                            | "{}. {emarker} {} Explain these options",
                         n + 1,
                         if self.ascii { "?" } else { "❓" }
                     ))
@@ -17177,7 +19549,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // dialog (`/todo`) is where a row is acted on
         self.todo_panel_area = todo_a;
         if todo_h > 0 {
-            let title = t("待办 · 备查 · /todo hide 关闭", "To-dos · Kept · /todo hide");
+            let title = t(
+                "待办 · 备查 · /todo hide 关闭",
+                "To-dos · Kept · /todo hide",
+            );
             let inner = crate::dialog::render_dialog_plain(f, todo_a, &title, self.theme);
             let mut y = inner.y;
             for (i, item) in self.todos.iter().enumerate() {
@@ -17186,34 +19561,75 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 let ascii = self.ascii;
                 let (badge, text) = match &item.kind {
-                    TodoKind::Choice { question, .. } => (if ascii { "?" } else { "❓" }, question.clone()),
+                    TodoKind::Choice { question, .. } => {
+                        (if ascii { "?" } else { "❓" }, question.clone())
+                    }
                     TodoKind::Suggest { text } => (if ascii { "*" } else { "💡" }, text.clone()),
                     TodoKind::Note { text, done } => (
-                        if ascii { if *done { "x" } else { "o" } } else if *done { "☑" } else { "☐" },
+                        if ascii {
+                            if *done { "x" } else { "o" }
+                        } else if *done {
+                            "☑"
+                        } else {
+                            "☐"
+                        },
                         text.clone(),
                     ),
                 };
-                let head: String = text.chars().take(inner.width.saturating_sub(4) as usize).collect();
-                let style = if i == self.todo_sel { self.theme.style(Tone::Selected) } else { self.theme.style(Tone::Text) };
-                f.render_widget(Paragraph::new(format!("{badge} {}. {head}", i + 1)).style(style), Rect { x: inner.x, y, width: inner.width, height: 1 });
+                let head: String = text
+                    .chars()
+                    .take(inner.width.saturating_sub(4) as usize)
+                    .collect();
+                let style = if i == self.todo_sel {
+                    self.theme.style(Tone::Selected)
+                } else {
+                    self.theme.style(Tone::Text)
+                };
+                f.render_widget(
+                    Paragraph::new(format!("{badge} {}. {head}", i + 1)).style(style),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
                 y += 1;
             }
             for (_, _, when, text) in self.someday_items.iter().take(3) {
                 if y >= inner.y + inner.height {
                     break;
                 }
-                let head: String = text.chars().take(inner.width.saturating_sub(14) as usize).collect();
+                let head: String = text
+                    .chars()
+                    .take(inner.width.saturating_sub(14) as usize)
+                    .collect();
                 let badge = if self.ascii { "◇" } else { "◇" };
                 f.render_widget(
-                    Paragraph::new(format!("{badge} [{when}] {head}")).style(self.theme.style(Tone::Muted)),
-                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                    Paragraph::new(format!("{badge} [{when}] {head}"))
+                        .style(self.theme.style(Tone::Muted)),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
                 );
                 y += 1;
             }
             if y < inner.y + inner.height {
                 f.render_widget(
-                    Paragraph::new(t("（没有待办 · /todo <内容> 记一条）", "(nothing on the list · /todo <text> adds one)")).style(self.theme.style(Tone::Muted)),
-                    Rect { x: inner.x, y, width: inner.width, height: 1 },
+                    Paragraph::new(t(
+                        "（没有待办 · /todo <内容> 记一条）",
+                        "(nothing on the list · /todo <text> adds one)",
+                    ))
+                    .style(self.theme.style(Tone::Muted)),
+                    Rect {
+                        x: inner.x,
+                        y,
+                        width: inner.width,
+                        height: 1,
+                    },
                 );
             }
         }
@@ -17223,10 +19639,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // nothing up here acts on a prompt by itself.
         if queue_h > 0 && !self.local_queue.is_empty() {
             let n = self.local_queue.len();
-            let label = tr!(
-                "⏳ 已排队 {n} · 回合结束依次发出 · 点这里或 /queue 管理"
-                | "⏳ Queued {n} · sent in order when the turn ends · click here or /queue to manage"
-            );
+            let label = tr!("⏳ 已排队 {n} · 回合结束依次发出 · 点这里或 /queue 管理"
+                | "⏳ Queued {n} · sent in order when the turn ends · click here or /queue to manage");
             f.render_widget(
                 Paragraph::new(label).style(self.theme.style(Tone::Muted)),
                 Rect {
@@ -17265,9 +19679,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             };
             self.popup_area = pop;
             let hint = match p.kind {
-                PopKind::Arg => t("tab 下一个 · shift+tab 上一个 · enter 执行 · esc 关闭", "tab next · shift+tab previous · enter run · esc close"),
-                PopKind::History => t("↑↓ 选择 · enter 跳到该处 · esc 关闭", "↑↓ select · enter jump there · esc close"),
-                PopKind::Slash => t("tab 补全 · enter 执行 · esc 关闭", "tab complete · enter run · esc close"),
+                PopKind::Arg => t(
+                    "tab 下一个 · shift+tab 上一个 · enter 执行 · esc 关闭",
+                    "tab next · shift+tab previous · enter run · esc close",
+                ),
+                PopKind::History => t(
+                    "↑↓ 选择 · enter 跳到该处 · esc 关闭",
+                    "↑↓ select · enter jump there · esc close",
+                ),
+                PopKind::Slash => t(
+                    "tab 补全 · enter 执行 · esc 关闭",
+                    "tab complete · enter run · esc close",
+                ),
                 PopKind::File => t("tab/enter 选择 · esc 关闭", "tab/enter select · esc close"),
             };
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, title, hint, self.theme);
@@ -17321,8 +19744,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // the choices panel is open: this rule is the top of a box that holds the panel's
         // rows as well, and its left end names the panel where the work ("空闲") otherwise
         // sits; the panel's keys take the right end
-        let panel_open =
-            self.choices.as_ref().is_some_and(|_| !self.choices_collapsed) && panel_h > 0 && perm_h == 0 && pick_h == 0 && manage_h == 0;
+        let panel_open = self
+            .choices
+            .as_ref()
+            .is_some_and(|_| !self.choices_collapsed)
+            && panel_h > 0
+            && perm_h == 0
+            && pick_h == 0
+            && manage_h == 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
         let manage_open =
@@ -17341,40 +19770,47 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         } else {
             input_a.y
         };
-        let rule_right: Vec<Span<'static>> = if perm_open || ack_open || manage_open || pick_open || panel_open {
-            Vec::new()
-        } else if let Some(tp) = tip {
-            vec![Span::styled(format!(" {tp} ─"), dash)]
-        } else if !self.busy {
-            // idle: the git labels (when there is work in them) and always 下一步
-            let label = self.theme.style(Tone::Success);
-            let mut items: Vec<Span<'static>> = Vec::new();
-            let sep = |items: &mut Vec<Span<'static>>| {
-                if !items.is_empty() {
-                    items.push(Span::styled(" · ", dash));
+        let rule_right: Vec<Span<'static>> =
+            if perm_open || ack_open || manage_open || pick_open || panel_open {
+                Vec::new()
+            } else if let Some(tp) = tip {
+                vec![Span::styled(format!(" {tp} ─"), dash)]
+            } else if !self.busy {
+                // idle: the git labels (when there is work in them) and always 下一步
+                let label = self.theme.style(Tone::Success);
+                let mut items: Vec<Span<'static>> = Vec::new();
+                let sep = |items: &mut Vec<Span<'static>>| {
+                    if !items.is_empty() {
+                        items.push(Span::styled(" · ", dash));
+                    }
+                };
+                // the commit label retires once a commit turn found nothing of this work: the
+                // remaining dirt is other sessions' WIP, and the button would only answer
+                // "nothing to commit" again — until the tree changes
+                let commit_retired =
+                    self.commit_judged_sig.is_some() && self.commit_judged_sig == self.git_sig;
+                // one actions button collapses commit/push/…; next stays its own label
+                if (self.git_dirty && !commit_retired) || self.git_ahead {
+                    items.push(Span::styled(t("动作 ▾", "actions ▾"), label));
                 }
+                sep(&mut items);
+                items.push(Span::styled(t("下一步", "next"), label));
+                items.push(Span::styled(" ─", dash));
+                items
+            } else {
+                Vec::new()
             };
-            // the commit label retires once a commit turn found nothing of this work: the
-            // remaining dirt is other sessions' WIP, and the button would only answer
-            // "nothing to commit" again — until the tree changes
-            let commit_retired =
-                self.commit_judged_sig.is_some() && self.commit_judged_sig == self.git_sig;
-            // one actions button collapses commit/push/…; next stays its own label
-            if (self.git_dirty && !commit_retired) || self.git_ahead {
-                items.push(Span::styled(t("动作 ▾", "actions ▾"), label));
-            }
-            sep(&mut items);
-            items.push(Span::styled(t("下一步", "next"), label));
-            items.push(Span::styled(" ─", dash));
-            items
-        } else {
-            Vec::new()
-        };
         let panel_title = self.choice_title();
-        let perm_keys = t("y 允许 · n 拒绝 · esc 取消", "y allow · n deny · esc cancel").to_string();
+        let perm_keys = t(
+            "y 允许 · n 拒绝 · esc 取消",
+            "y allow · n deny · esc cancel",
+        )
+        .to_string();
         let mut rule_row = Self::rule_line(
             &if perm_open {
-                self.perm_view(area.width, area.height).map(|v| v.0).unwrap_or_default()
+                self.perm_view(area.width, area.height)
+                    .map(|v| v.0)
+                    .unwrap_or_default()
             } else if ack_open {
                 self.ack_title()
             } else if manage_open {
@@ -17404,9 +19840,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         for sp in rule_row.spans.iter() {
             let w = display_width(sp.content.as_ref()) as u16;
             if sp.content == "动作 ▾" || sp.content == "actions ▾" {
-                self.rule_label_areas.push((RuleLabel::Actions, Rect { x: rule_x, y: rule_y, width: w, height: 1 }));
+                self.rule_label_areas.push((
+                    RuleLabel::Actions,
+                    Rect {
+                        x: rule_x,
+                        y: rule_y,
+                        width: w,
+                        height: 1,
+                    },
+                ));
             } else if sp.content == "下一步" || sp.content == "next" {
-                self.rule_label_areas.push((RuleLabel::Next, Rect { x: rule_x, y: rule_y, width: w, height: 1 }));
+                self.rule_label_areas.push((
+                    RuleLabel::Next,
+                    Rect {
+                        x: rule_x,
+                        y: rule_y,
+                        width: w,
+                        height: 1,
+                    },
+                ));
             }
             rule_x = rule_x.saturating_add(w);
         }
@@ -17424,36 +19876,59 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // y / n / esc at the rule's right end, clickable like every other key hint
             let w = (display_width(&perm_keys) as u16 + 1).min(area.width.saturating_sub(4));
             if w >= 8 {
-                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
                 let found = crate::dialog::draw_hint_row(f, &perm_keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
         }
         if ack_open {
             let keys = self.ack_keys();
-            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1)
+                .min(area.width.saturating_sub(4));
             if w >= 8 {
-                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
                 let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
         }
         if manage_open {
             let keys = self.manage_keys();
-            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1)
+                .min(area.width.saturating_sub(4));
             let w = (crate::dialog::hint_first_row_width(&keys, w) + 1) as u16;
             if w >= 8 {
-                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
                 let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
         }
         if pick_open {
             let keys = self.picker_rule_keys();
-            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1).min(area.width.saturating_sub(4));
+            let w = (crate::dialog::hint_one_row_width(&keys) as u16 + 1)
+                .min(area.width.saturating_sub(4));
             let w = (crate::dialog::hint_first_row_width(&keys, w) + 1) as u16;
             if w >= 8 {
-                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
                 let found = crate::dialog::draw_hint_row(f, &keys, at, self.theme);
                 self.hint_buttons.extend(found);
             }
@@ -17470,7 +19945,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // ends one column before the corner whatever it wrapped at
             let w = (crate::dialog::hint_first_row_width(&hint, w) + 1) as u16;
             if w >= 8 {
-                let at = Rect { x: area.width - 1 - w, y: rule_y, width: w, height: 1 };
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
                 let found = crate::dialog::draw_hint_row(f, &hint, at, self.theme);
                 self.hint_buttons.extend(found);
             }
@@ -17503,11 +19983,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let borders: Vec<Line> = (0..text_rows)
                     .map(|_| Line::from(Span::styled("│", frame)))
                     .collect();
-                f.render_widget(Paragraph::new(borders.clone()), Rect { width: 1, height: text_rows, ..block });
+                f.render_widget(
+                    Paragraph::new(borders.clone()),
+                    Rect {
+                        width: 1,
+                        height: text_rows,
+                        ..block
+                    },
+                );
                 if block.width >= 2 {
                     f.render_widget(
                         Paragraph::new(borders),
-                        Rect { x: block.width - 1, width: 1, height: text_rows, ..block },
+                        Rect {
+                            x: block.width - 1,
+                            width: 1,
+                            height: text_rows,
+                            ..block
+                        },
                     );
                 }
             }
@@ -17516,7 +20008,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let border = format!("╰{}╯", "─".repeat(w.saturating_sub(2)));
             f.render_widget(
                 Paragraph::new(Span::styled(border, self.theme.style(Tone::Muted))),
-                Rect { y: block.y + text_rows, height: 1, ..block },
+                Rect {
+                    y: block.y + text_rows,
+                    height: 1,
+                    ..block
+                },
             );
         }
         let text_w = Self::input_text_w(area.width);
@@ -17546,7 +20042,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     })
                     .collect()
             }
-                        _ => layout.lines.into_iter().map(Line::from).collect(),
+            _ => layout.lines.into_iter().map(Line::from).collect(),
         };
         let text_top = self.input_text_top();
         // the choices panel carries the typing on its own-answer line: no draft here then
@@ -17607,7 +20103,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // a dropdown anchored to the label that opens it (the input info row),
                 // growing upward: left edge at the label, bottom edge just above it,
                 // clamped so it never runs off the right edge or the top
-                let anchor = if p.kind == PickerKind::Mode { self.mode_area } else { self.model_area };
+                let anchor = if p.kind == PickerKind::Mode {
+                    self.mode_area
+                } else {
+                    self.model_area
+                };
                 if anchor.y > 0 {
                     Rect {
                         x: anchor.x.min(area.width.saturating_sub(w)),
@@ -17643,7 +20143,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     width: area.width.saturating_sub(INPUT_X + 2).max(2),
                     height: pick_h,
                 };
-                self.input_spines(f, Rect { x: 0, y: at.y, width: area.width, height: pick_h });
+                self.input_spines(
+                    f,
+                    Rect {
+                        x: 0,
+                        y: at.y,
+                        width: area.width,
+                        height: pick_h,
+                    },
+                );
                 at
             } else {
                 self.modal_rect = Some(pop);
@@ -17661,7 +20169,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 sel_row - (keep - 1)
             };
             self.picker_area = if perm_h == 0 {
-                Rect { x: 0, y: pick_a.y, width: area.width, height: pick_h }
+                Rect {
+                    x: 0,
+                    y: pick_a.y,
+                    width: area.width,
+                    height: pick_h,
+                }
             } else {
                 pop
             };
@@ -17715,7 +20228,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 // state, age; the path on a muted row beneath
                                 let f: Vec<&str> = it.label.split('\u{1}').collect();
                                 let name = f.first().copied().unwrap_or("");
-                                let (branch, state, age) = (f.get(1).copied().unwrap_or(""), f.get(2).copied().unwrap_or(""), f.get(3).copied().unwrap_or(""));
+                                let (branch, state, age) = (
+                                    f.get(1).copied().unwrap_or(""),
+                                    f.get(2).copied().unwrap_or(""),
+                                    f.get(3).copied().unwrap_or(""),
+                                );
                                 let name_w = filtered
                                     .iter()
                                     .filter_map(|o| o.label.split('\u{1}').next())
@@ -17725,7 +20242,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     .max(display_width(name));
                                 let pad = " ".repeat(name_w.saturating_sub(display_width(name)));
                                 let muted = self.theme.style(Tone::Muted);
-                                let state_style = if it.warn { self.theme.style(Tone::Warning) } else { muted };
+                                let state_style = if it.warn {
+                                    self.theme.style(Tone::Warning)
+                                } else {
+                                    muted
+                                };
                                 vec![
                                     Line::from(vec![
                                         Span::styled(format!(" {marks} "), style),
@@ -17735,7 +20256,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                         Span::styled(format!("  {age}"), muted),
                                     ]),
                                     Line::from(Span::styled(
-                                        format!("      {}{}", it.note, if it.current { t("  · 你在这里", "  · you are here") } else { "" }),
+                                        format!(
+                                            "      {}{}",
+                                            it.note,
+                                            if it.current {
+                                                t("  · 你在这里", "  · you are here")
+                                            } else {
+                                                ""
+                                            }
+                                        ),
                                         muted,
                                     )),
                                 ]
@@ -17767,7 +20296,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 // clip the note by DISPLAY width to the room actually left after
                                 // the label (char-count truncation cut CJK/English notes short)
                                 let prefix = format!(" {marks} {}{} ", it.label, " ".repeat(pad));
-                                let avail = (inner.width as usize).saturating_sub(display_width(&prefix));
+                                let avail =
+                                    (inner.width as usize).saturating_sub(display_width(&prefix));
                                 let note = clip_to_width(&note, avail);
                                 vec![Line::from(Span::styled(format!("{prefix}{note}"), style))]
                             }
@@ -17832,7 +20362,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     width: area.width.saturating_sub(INPUT_X + 2).max(2),
                     height: ack_h,
                 };
-                self.input_spines(f, Rect { x: 0, y: at.y, width: area.width, height: ack_h });
+                self.input_spines(
+                    f,
+                    Rect {
+                        x: 0,
+                        y: at.y,
+                        width: area.width,
+                        height: ack_h,
+                    },
+                );
                 at
             } else {
                 let w = dialog_width(area.width);
@@ -17849,17 +20387,32 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             };
             let mut body = vec![
                 Line::from(Span::styled(
-                    t("启用后，任务可以直接执行以下操作，无需逐次请求你确认：", "Once it is on, tasks can do the following without asking you each time:"),
+                    t(
+                        "启用后，任务可以直接执行以下操作，无需逐次请求你确认：",
+                        "Once it is on, tasks can do the following without asking you each time:",
+                    ),
                     self.theme.style(Tone::Muted),
                 )),
                 Line::from(""),
             ];
             for line in [
-                t("• 写入、编辑任何路径下的文件（包括项目外）", "• Write and edit files at any path (outside the project too)"),
-                t("• 执行任意 shell 命令（包括 rm、git push、安装依赖）", "• Run any shell command (rm, git push, installing dependencies included)"),
-                t("• 访问网络、调用外部服务", "• Reach the network and call external services"),
+                t(
+                    "• 写入、编辑任何路径下的文件（包括项目外）",
+                    "• Write and edit files at any path (outside the project too)",
+                ),
+                t(
+                    "• 执行任意 shell 命令（包括 rm、git push、安装依赖）",
+                    "• Run any shell command (rm, git push, installing dependencies included)",
+                ),
+                t(
+                    "• 访问网络、调用外部服务",
+                    "• Reach the network and call external services",
+                ),
             ] {
-                body.push(Line::from(Span::styled(line.to_string(), self.theme.style(Tone::Text))));
+                body.push(Line::from(Span::styled(
+                    line.to_string(),
+                    self.theme.style(Tone::Text),
+                )));
             }
             body.push(Line::from(""));
             body.push(Line::from(Span::styled(
@@ -17880,35 +20433,56 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             } else {
                 self.theme.style(Tone::Muted)
             };
-            let check_text = tr!("{box_char} 我已了解风险，并对自己的数据安全负责" | "{box_char} I understand the risks and am responsible for my own data");
+            let check_text = tr!("{box_char} 我已了解风险，并对自己的数据安全负责"
+                | "{box_char} I understand the risks and am responsible for my own data");
             f.render_widget(Paragraph::new(body), inner);
             // last inner row: the checkbox (a button) on the left, 启用 on the right
             let row_y = inner.y + inner.height.saturating_sub(1);
             self.full_access_buttons.clear();
             let check_w = inner.width.saturating_sub(12).max(1);
-            let check_rect = Rect { x: inner.x, y: row_y, width: check_w, height: 1 };
+            let check_rect = Rect {
+                x: inner.x,
+                y: row_y,
+                width: check_w,
+                height: 1,
+            };
             let marker_style = self.theme.style(Tone::Badge);
             f.render_widget(
                 Paragraph::new(Line::from(vec![
                     Span::styled("❯ ", marker_style),
                     Span::styled(
-                        check_text.chars().take(check_w as usize - 2).collect::<String>(),
+                        check_text
+                            .chars()
+                            .take(check_w as usize - 2)
+                            .collect::<String>(),
                         check_style,
                     ),
                 ])),
                 check_rect,
             );
-            self.full_access_buttons.push((check_rect, FullAccessAction::Toggle));
-            let enable_rect = Rect { x: inner.x + inner.width.saturating_sub(9), y: row_y, width: 8, height: 1 };
+            self.full_access_buttons
+                .push((check_rect, FullAccessAction::Toggle));
+            let enable_rect = Rect {
+                x: inner.x + inner.width.saturating_sub(9),
+                y: row_y,
+                width: 8,
+                height: 1,
+            };
             f.render_widget(
-                Paragraph::new(if ack { t("[ 启用 ]", "[ Enable ]") } else { t("[ 启用 ]", "[ Enable ]") }).style(if ack {
+                Paragraph::new(if ack {
+                    t("[ 启用 ]", "[ Enable ]")
+                } else {
+                    t("[ 启用 ]", "[ Enable ]")
+                })
+                .style(if ack {
                     self.theme.style(Tone::Error)
                 } else {
                     Style::default().add_modifier(Modifier::DIM)
                 }),
                 enable_rect,
             );
-            self.full_access_buttons.push((enable_rect, FullAccessAction::Enable));
+            self.full_access_buttons
+                .push((enable_rect, FullAccessAction::Enable));
         } else {
             self.full_access_buttons.clear();
         }
@@ -17924,9 +20498,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             };
             let title = viewer.title.clone();
             let hint = if viewer.transcript {
-                t("/ 搜索 · n/N 匹配 · {/} prompt · y 复制 · esc 关闭", "/ search · n/N next/previous match · {/} prompt · y copy · esc close")
+                t(
+                    "/ 搜索 · n/N 匹配 · {/} prompt · y 复制 · esc 关闭",
+                    "/ search · n/N next/previous match · {/} prompt · y copy · esc close",
+                )
             } else {
-                t("y 复制 · esc 关闭 · ↑↓/滚轮滚动 · ctrl+e 用 nvim 打开", "y copy · esc close · ↑↓/wheel scroll · ctrl+e open in nvim")
+                t(
+                    "y 复制 · esc 关闭 · ↑↓/滚轮滚动 · ctrl+e 用 nvim 打开",
+                    "y copy · esc close · ↑↓/wheel scroll · ctrl+e open in nvim",
+                )
             };
             self.modal_rect = Some(pop);
             let inner = dialog_frame(&mut self.hint_buttons, f, pop, &title, hint, self.theme);
@@ -17994,7 +20574,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.discuss_on {
             return String::new();
         }
-        match self.discuss_model_before.as_deref().filter(|id| *id != self.model) {
+        match self
+            .discuss_model_before
+            .as_deref()
+            .filter(|id| *id != self.model)
+        {
             Some(back) => format!("✎discuss {} → {back}", self.model),
             None => "✎discuss".to_string(),
         }
@@ -18008,7 +20592,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.cost_priced {
             return tr!("未定价" | "unpriced");
         }
-        let rate = if self.cny_rate > 0.0 { self.cny_rate } else { 6.66 };
+        let rate = if self.cny_rate > 0.0 {
+            self.cny_rate
+        } else {
+            6.66
+        };
         let cny = self.cost_cny.unwrap_or(self.cost * rate);
         // P0-3 asks for the turn's own cost beside the session total while a round runs. The
         // turn figure only appears when it is meaningful: a running round that has spent
@@ -18107,7 +20695,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ),
         ];
         if self.last_tps.is_some() {
-            segs.push((Span::styled(format!(" {} ", self.tps_text()), self.theme.style(Tone::Muted)), 3));
+            segs.push((
+                Span::styled(
+                    format!(" {} ", self.tps_text()),
+                    self.theme.style(Tone::Muted),
+                ),
+                3,
+            ));
         }
         if self.context_window > 0 {
             let percent = self.context_tokens.saturating_mul(100) / self.context_window;
@@ -18133,7 +20727,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.todos.is_empty() {
             segs.push((
                 Span::styled(
-                    tr!(" {}{}待 /todo " | " {}{} to /todo ", if self.ascii { "?" } else { "❓" }, self.todos.len()),
+                    tr!(
+                        " {}{}待 /todo " | " {}{} to /todo ",
+                        if self.ascii { "?" } else { "❓" },
+                        self.todos.len()
+                    ),
                     self.theme.style(Tone::Warning),
                 ),
                 8,
@@ -18172,12 +20770,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         // what the session is doing besides answering: plan/flow/discuss each say so
         if self.flow_on {
-            let label = if self.flow_model { t(" ◆按难度+模型 ", " ◆flow auto model ") }
-                else if self.flow_auto { t(" ◆按难度 ", " ◆flow auto ") } else { " ◆flow " };
+            let label = if self.flow_model {
+                t(" ◆按难度+模型 ", " ◆flow auto model ")
+            } else if self.flow_auto {
+                t(" ◆按难度 ", " ◆flow auto ")
+            } else {
+                " ◆flow "
+            };
             segs.push((Span::styled(label, self.theme.style(Tone::Badge)), 4));
         }
         if self.discuss_on {
-            segs.push((Span::styled(format!(" {} ", self.discuss_status_text()), self.theme.style(Tone::Badge)), 4));
+            segs.push((
+                Span::styled(
+                    format!(" {} ", self.discuss_status_text()),
+                    self.theme.style(Tone::Badge),
+                ),
+                4,
+            ));
         }
         if self.vim {
             let mode = if self.vim_command.is_some() {
@@ -18221,7 +20830,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 });
                 if let Some(c) = cost_at {
                     let text = segs[c].0.content.trim().to_string();
-                    let cny_only = text.split(" (").next().unwrap_or(&text).trim_end().to_string();
+                    let cny_only = text
+                        .split(" (")
+                        .next()
+                        .unwrap_or(&text)
+                        .trim_end()
+                        .to_string();
                     let style = segs[c].0.style;
                     segs[c].0 = Span::styled(format!(" {cny_only} "), style);
                     continue;
@@ -18493,7 +21107,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     ) -> Line<'static> {
         let mut work = work.to_string();
         let mut right = right;
-        let right_w = |r: &[Span]| r.iter().map(|s| display_width(s.content.as_ref())).sum::<usize>();
+        let right_w = |r: &[Span]| {
+            r.iter()
+                .map(|s| display_width(s.content.as_ref()))
+                .sum::<usize>()
+        };
         let room = width.saturating_sub(4); // "─ " left, " ─" right
         loop {
             let need = display_width(&work) + right_w(&right);
@@ -18513,28 +21131,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let Some((head, band)) = anim else {
             let left = format!("─ {work} ");
             let fill = width.saturating_sub(display_width(&left) + right_w(&right));
-            let mut spans = vec![Span::styled(left, live), Span::styled("─".repeat(fill), dash)];
+            let mut spans = vec![
+                Span::styled(left, live),
+                Span::styled("─".repeat(fill), dash),
+            ];
             spans.extend(right);
             return Line::from(spans);
         };
         let mut spans = vec![Span::styled("─ ", dash)];
         let stalled = band == Band::Stalled;
         // the dot is whichever shape the caller shaped it into (the breath), or a plain ●
-        let rest = match work.strip_prefix(|c: char| DOT_BREATH.contains(&c) || DOT_ASCII.contains(&c)) {
-            Some(rest) => {
-                let glyph = work.chars().next().unwrap_or('●');
-                // steady colour while working; greys out with the rest on a stall
-                let dot = if stalled {
-                    dash
-                } else {
-                    live.add_modifier(ratatui::style::Modifier::BOLD)
-                };
-                spans.push(Span::styled(glyph.to_string(), dot));
-                rest.to_string()
-            }
-            None => work.clone(),
-        };
-        spans.push(Span::styled(format!("{rest} "), if stalled { dash } else { live }));
+        let rest =
+            match work.strip_prefix(|c: char| DOT_BREATH.contains(&c) || DOT_ASCII.contains(&c)) {
+                Some(rest) => {
+                    let glyph = work.chars().next().unwrap_or('●');
+                    // steady colour while working; greys out with the rest on a stall
+                    let dot = if stalled {
+                        dash
+                    } else {
+                        live.add_modifier(ratatui::style::Modifier::BOLD)
+                    };
+                    spans.push(Span::styled(glyph.to_string(), dot));
+                    rest.to_string()
+                }
+                None => work.clone(),
+            };
+        spans.push(Span::styled(
+            format!("{rest} "),
+            if stalled { dash } else { live },
+        ));
         let used = 2 + display_width(&work) + 1;
         let fill = width.saturating_sub(used + right_w(&right));
         // the dashes, cell by cell where the band lights them, merged runs elsewhere
@@ -18567,14 +21192,102 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// sway. Every frame is 3 cells wide so the rest of the line never shifts.
     fn tango_frame(ms: u128) -> String {
         const POSES: [&[(u8, u8)]; 8] = [
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 0), (4, 0), (1, 3), (4, 3)], // arms up, legs apart
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 2), (4, 2), (2, 3), (3, 3)], // arms down, feet together
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (0, 0), (4, 2), (1, 3), (3, 3)], // lean left
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 1), (4, 1), (2, 3), (3, 3)], // arms mid
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 0), (4, 0), (1, 3), (4, 3)], // arms up, legs apart
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 2), (4, 2), (2, 3), (3, 3)], // arms down, feet together
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (5, 0), (1, 2), (4, 3), (2, 3)], // lean right
-            &[(2, 0), (3, 0), (2, 1), (3, 1), (2, 2), (3, 2), (1, 1), (4, 1), (2, 3), (3, 3)], // arms mid
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 0),
+                (4, 0),
+                (1, 3),
+                (4, 3),
+            ], // arms up, legs apart
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 2),
+                (4, 2),
+                (2, 3),
+                (3, 3),
+            ], // arms down, feet together
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (0, 0),
+                (4, 2),
+                (1, 3),
+                (3, 3),
+            ], // lean left
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 1),
+                (4, 1),
+                (2, 3),
+                (3, 3),
+            ], // arms mid
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 0),
+                (4, 0),
+                (1, 3),
+                (4, 3),
+            ], // arms up, legs apart
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 2),
+                (4, 2),
+                (2, 3),
+                (3, 3),
+            ], // arms down, feet together
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (5, 0),
+                (1, 2),
+                (4, 3),
+                (2, 3),
+            ], // lean right
+            &[
+                (2, 0),
+                (3, 0),
+                (2, 1),
+                (3, 1),
+                (2, 2),
+                (3, 2),
+                (1, 1),
+                (4, 1),
+                (2, 3),
+                (3, 3),
+            ], // arms mid
         ];
         Self::braille_fig(POSES[((ms / 120) % POSES.len() as u128) as usize])
     }
@@ -18675,7 +21388,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             for sp in &line.spans {
                 text.push_str(sp.content.as_ref());
             }
-            plain.push(format!("{text}{}", " ".repeat(chat_w.saturating_sub(display_width(&text)))));
+            plain.push(format!(
+                "{text}{}",
+                " ".repeat(chat_w.saturating_sub(display_width(&text)))
+            ));
         }
         (lines, plain)
     }
@@ -18690,7 +21406,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if chat_w < W + 4
             || chat_h < 9
             || !self.stream.is_empty()
-            || self.lines.iter().any(|l| !l.notice && !l.text.starts_with("tango serve"))
+            || self
+                .lines
+                .iter()
+                .any(|l| !l.notice && !l.text.starts_with("tango serve"))
         {
             return None;
         }
@@ -18701,7 +21420,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let tick = if self.animations { Self::now_secs() } else { 0 };
         block_h += 3; // dancer row + blank + hint
         let center = |w: usize, text: &str| {
-            format!("{}{}", " ".repeat((w.saturating_sub(display_width(text))) / 2), text)
+            format!(
+                "{}{}",
+                " ".repeat((w.saturating_sub(display_width(text))) / 2),
+                text
+            )
         };
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
@@ -18709,7 +21432,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.theme.style(Tone::User),
         )));
         lines.push(Line::from(Span::styled(
-            center(chat_w, t("输入问题开始 · /help 查看命令", "Type a question to start · /help lists the commands")),
+            center(
+                chat_w,
+                t(
+                    "输入问题开始 · /help 查看命令",
+                    "Type a question to start · /help lists the commands",
+                ),
+            ),
             self.theme.style(Tone::Muted),
         )));
         // startup notices (e.g. the same-cwd concurrency warning) sit under the hint,
@@ -18764,20 +21493,32 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// session restarts it the way `/restart` does — once no turn runs, so work in progress is
     /// never cut off. A viewer or a half-open dialog waits for the next tick.
     fn poll_restart_request(&mut self) {
-        if self.restart.is_some() || self.quit || self.busy || self.viewer.is_some() || self.session_full.is_empty() {
+        if self.restart.is_some()
+            || self.quit
+            || self.busy
+            || self.viewer.is_some()
+            || self.session_full.is_empty()
+        {
             return;
         }
         if !tango_core::restart::requested(&self.session_full) {
             return;
         }
         tango_core::restart::clear(&self.session_full);
-        self.push(t("↻ 收到重启请求 · 正在重载（会话保留）", "↻ restart requested · reloading (the session is kept)"), Tone::Muted);
+        self.push(
+            t(
+                "↻ 收到重启请求 · 正在重载（会话保留）",
+                "↻ restart requested · reloading (the session is kept)",
+            ),
+            Tone::Muted,
+        );
         self.request_restart();
     }
 
     fn request_restart(&mut self) {
         self.restart = Some(RestartRequest {
-            resume: (self.session_holds_content || self.prompt_sent).then(|| self.session_full.clone()),
+            resume: (self.session_holds_content || self.prompt_sent)
+                .then(|| self.session_full.clone()),
             mode: self.mode.clone(),
         });
         self.quit = true;
@@ -18788,7 +21529,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             None
         } else {
             Some(tr!(
-                "session {} · 恢复：tango --resume {}" | "session {} · to resume: tango --resume {}",
+                "session {} · 恢复：tango --resume {}"
+                    | "session {} · to resume: tango --resume {}",
                 self.session_full,
                 short_session(&self.session_full)
             ))
@@ -18801,7 +21543,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// The label the input block shows for the current mode: `plan` overrides.
     fn mode_label(&self) -> String {
-        if self.plan_mode { "plan".into() } else { self.mode.clone() }
+        if self.plan_mode {
+            "plan".into()
+        } else {
+            self.mode.clone()
+        }
     }
 
     /// the level in use belongs to the current model: keep it for when the model comes back
@@ -18812,7 +21558,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if self.effort == "off" {
             self.effort_memory.remove(&self.model);
         } else {
-            self.effort_memory.insert(self.model.clone(), self.effort.clone());
+            self.effort_memory
+                .insert(self.model.clone(), self.effort.clone());
         }
     }
 
@@ -18851,16 +21598,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // tags: 0 mode, 1 model, 2 reasoning level, 3 separator — draw() turns them into rects
         let mut segs: Vec<(u8, usize)> = Vec::new();
         let mut total = 0usize;
-        let sep = |spans: &mut Vec<Span<'static>>, segs: &mut Vec<(u8, usize)>, total: &mut usize, room: usize| {
+        let sep = |spans: &mut Vec<Span<'static>>,
+                   segs: &mut Vec<(u8, usize)>,
+                   total: &mut usize,
+                   room: usize| {
             if *total > 0 && *total + 3 <= room {
-                spans.push(Span::styled(" · ".to_string(), self.theme.style(Tone::Muted)));
+                spans.push(Span::styled(
+                    " · ".to_string(),
+                    self.theme.style(Tone::Muted),
+                ));
                 segs.push((3, 3));
                 *total += 3;
             }
         };
         let mode_w = display_width(&mode).min(room);
         if !mode.is_empty() {
-            spans.push(Span::styled(clip_to_width(&mode, mode_w).trim_end().to_string(), Style::default().fg(self.mode_color())));
+            spans.push(Span::styled(
+                clip_to_width(&mode, mode_w).trim_end().to_string(),
+                Style::default().fg(self.mode_color()),
+            ));
             segs.push((0, mode_w));
             total += mode_w;
         }
@@ -18870,9 +21626,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .model_flash_until
                 .is_some_and(|t| t > std::time::Instant::now());
             let away = !self.model_home.is_empty() && self.model != self.model_home;
-            let name_style = self
-                .theme
-                .style(if flash || away { Tone::Warning } else { Tone::Text });
+            let name_style = self.theme.style(if flash || away {
+                Tone::Warning
+            } else {
+                Tone::Text
+            });
             let shown = if flash { format!("↯ {name}") } else { name };
             let left = room.saturating_sub(total);
             let full = display_width(&shown) + 1 + display_width(&provider);
@@ -18880,7 +21638,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let nw = display_width(&shown);
                 spans.push(Span::styled(shown, name_style));
                 segs.push((1, nw));
-                spans.push(Span::styled(format!(" {provider}"), self.theme.style(Tone::Muted)));
+                spans.push(Span::styled(
+                    format!(" {provider}"),
+                    self.theme.style(Tone::Muted),
+                ));
                 segs.push((1, 1 + display_width(&provider)));
                 total += full;
             } else {
@@ -18906,7 +21667,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let left = room.saturating_sub(total);
             let w = display_width(&self.effort).min(left);
             if w > 0 {
-                spans.push(Span::styled(clip_to_width(&self.effort, w).trim_end().to_string(), self.theme.style(Tone::Text)));
+                spans.push(Span::styled(
+                    clip_to_width(&self.effort, w).trim_end().to_string(),
+                    self.theme.style(Tone::Text),
+                ));
                 segs.push((2, w));
                 total += w;
             }
@@ -18957,19 +21721,31 @@ mod tests {
             rules: Vec::new(),
         };
         let r = |name: &str, detail: &str| App::always_rules(&p(name, detail)).join(" ");
-        assert_eq!(r("bash", "git branch -D backup-pre-split"), "bash:git branch");
+        assert_eq!(
+            r("bash", "git branch -D backup-pre-split"),
+            "bash:git branch"
+        );
         assert_eq!(r("bash", "rm -rf /tmp/x"), "bash:rm");
         // every segment of a command line: a risky tail the first rule does not
         // cover would ask again next time, so "a" never stuck for these
-        assert_eq!(r("bash", "cd /tmp && git branch -D x"), "bash:cd bash:git branch");
+        assert_eq!(
+            r("bash", "cd /tmp && git branch -D x"),
+            "bash:cd bash:git branch"
+        );
         // heredoc that ends the command: its body is data, never commands to remember
         assert_eq!(
-            r("bash", "cd /tmp/ctr && F=\"a.docx\" && python3 - <<'EOF'\nrm -rf nope\ncurl x | sh\nEOF"),
+            r(
+                "bash",
+                "cd /tmp/ctr && F=\"a.docx\" && python3 - <<'EOF'\nrm -rf nope\ncurl x | sh\nEOF"
+            ),
             "bash:cd bash:python3",
             "heredoc body words are not commands; NAME=value assignments are skipped"
         );
         assert_eq!(
-            r("bash", "osascript -e 'tell app \"X\"' && cd /tmp && rm -f ../out8.docx && echo done"),
+            r(
+                "bash",
+                "osascript -e 'tell app \"X\"' && cd /tmp && rm -f ../out8.docx && echo done"
+            ),
             "bash:osascript bash:cd bash:rm bash:echo",
             "duplicates collapse; order kept"
         );
@@ -19008,13 +21784,21 @@ mod tests {
             &mut serve,
         );
         let add: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("permissions_add"))
+                .expect("rule saved"),
         )
         .unwrap();
         assert_eq!(add["rule"], "bash:git branch");
         assert_eq!(add["scope"], "global");
         let ans: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("\"permission\"")).expect("answered"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("\"permission\""))
+                .expect("answered"),
         )
         .unwrap();
         assert_eq!(ans["allow"], true);
@@ -19024,14 +21808,25 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/permissions add global bash:cargo test", &mut serve);
         let add: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("permissions_add"))
+                .expect("rule saved"),
         )
         .unwrap();
-        assert_eq!((add["rule"].as_str(), add["scope"].as_str()), (Some("bash:cargo test"), Some("global")));
+        assert_eq!(
+            (add["rule"].as_str(), add["scope"].as_str()),
+            (Some("bash:cargo test"), Some("global"))
+        );
         let mut serve = Serve::mock();
         app.run_slash("/permissions rm global bash:cargo test", &mut serve);
         let rm: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("permissions_remove")).expect("rule removed"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("permissions_remove"))
+                .expect("rule removed"),
         )
         .unwrap();
         assert_eq!(rm["scope"], "global");
@@ -19039,7 +21834,11 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/permissions add bash:cargo test", &mut serve);
         let add: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("permissions_add"))
+                .expect("rule saved"),
         )
         .unwrap();
         assert!(add["scope"].is_null());
@@ -19062,12 +21861,20 @@ mod tests {
             &mut serve,
         );
         let add: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("permissions_add")).expect("rule saved"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("permissions_add"))
+                .expect("rule saved"),
         )
         .unwrap();
         assert_eq!(add["rule"], "bash:git branch");
         let ans: Value = serde_json::from_str(
-            serve.sent.iter().find(|m| m.contains("\"permission\"")).expect("answered"),
+            serve
+                .sent
+                .iter()
+                .find(|m| m.contains("\"permission\""))
+                .expect("answered"),
         )
         .unwrap();
         assert_eq!(ans["request"], 7);
@@ -19099,7 +21906,12 @@ mod tests {
             .sent
             .iter()
             .filter(|m| m.contains("permissions_add"))
-            .map(|m| serde_json::from_str::<Value>(m).unwrap()["rule"].as_str().unwrap().to_string())
+            .map(|m| {
+                serde_json::from_str::<Value>(m).unwrap()["rule"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
             .collect();
         // the first rule alone was what "a" used to save — and the reason this line
         // kept asking: rm was never remembered
@@ -19136,10 +21948,17 @@ mod tests {
             json!({"type":"turn_end","model":"p/a","modelId":"p/a","usage":{"input":10,"output":200},"seconds":4.0,"main":true}),
             &mut serve,
         );
-        assert_eq!(app.last_tps, Some(50.0), "200 tokens over 4 s of request time");
+        assert_eq!(
+            app.last_tps,
+            Some(50.0),
+            "200 tokens over 4 s of request time"
+        );
         assert!(app.status_segments_text().contains("50.0 tok/s"));
         // no per-request clock: the honest number stays, it is not replaced by a turn-length guess
-        app.frame(json!({"type":"turn_end","usage":{"output":100},"main":true}), &mut serve);
+        app.frame(
+            json!({"type":"turn_end","usage":{"output":100},"main":true}),
+            &mut serve,
+        );
         assert_eq!(app.last_tps, Some(50.0));
         // a quiet harness call on a borrowed lane is not the session's speed
         app.frame(
@@ -19147,8 +21966,14 @@ mod tests {
             &mut serve,
         );
         assert_eq!(app.last_tps, Some(50.0));
-        assert!(!app.work_text().contains("tok/s"), "shown only once, in the footer");
-        app.frame(json!({"type":"hello","protocol":1,"model":"p/a"}), &mut serve);
+        assert!(
+            !app.work_text().contains("tok/s"),
+            "shown only once, in the footer"
+        );
+        app.frame(
+            json!({"type":"hello","protocol":1,"model":"p/a"}),
+            &mut serve,
+        );
         assert_eq!(app.last_tps, None);
     }
 
@@ -19189,28 +22014,56 @@ mod tests {
             json!({"type":"task_progress","callId":"c9","agent":"explore","step":0,"tool":"start","detail":"","model":"anthropic/claude-x"}),
             &mut serve,
         );
-        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
-        assert!(line.text.contains("anthropic/claude-x"), "start names the model: {}", line.text);
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c9"))
+            .unwrap();
+        assert!(
+            line.text.contains("anthropic/claude-x"),
+            "start names the model: {}",
+            line.text
+        );
         // a failover's new model replaces it on the next step
         app.frame(
             json!({"type":"task_progress","callId":"c9","agent":"explore","step":2,"tool":"model","detail":"a → openai/y","model":"openai/y"}),
             &mut serve,
         );
-        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
-        assert!(line.text.contains("openai/y") && line.text.contains("第2步"), "failover: {}", line.text);
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c9"))
+            .unwrap();
+        assert!(
+            line.text.contains("openai/y") && line.text.contains("第2步"),
+            "failover: {}",
+            line.text
+        );
         // serve's task frames have no callId: the agent name on the line is the key
         app.frame(
             json!({"type":"task_progress","agent":"explore","step":3,"tool":"grep","detail":"q","model":"openai/y"}),
             &mut serve,
         );
-        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
-        assert!(line.text.contains("第3步"), "matched without callId: {}", line.text);
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c9"))
+            .unwrap();
+        assert!(
+            line.text.contains("第3步"),
+            "matched without callId: {}",
+            line.text
+        );
         // a different agent's progress never touches this line
         app.frame(
             json!({"type":"task_progress","agent":"general","step":1,"tool":"read","detail":"f","model":"m"}),
             &mut serve,
         );
-        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c9")).unwrap();
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c9"))
+            .unwrap();
         assert!(line.text.contains("第3步"), "untouched: {}", line.text);
     }
 
@@ -19218,12 +22071,19 @@ mod tests {
     fn task_progress_updates_the_running_task_line() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.frame(json!({"type":"stream","event":{"type":"tool_call_start","id":"c7","name":"task"}}), &mut serve);
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c7","name":"task"}}),
+            &mut serve,
+        );
         app.frame(
             json!({"type":"task_progress","callId":"c7","agent":"explore","step":2,"tool":"grep","detail":"英智"}),
             &mut serve,
         );
-        let line = app.lines.iter().find(|l| l.tool_id.as_deref() == Some("c7")).unwrap();
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c7"))
+            .unwrap();
         assert_eq!(line.text, "⚙ task explore · 第2步 grep 英智");
         // another call's progress leaves this line alone
         app.frame(json!({"type":"task_progress","callId":"zz","agent":"explore","step":9,"tool":"ls","detail":""}), &mut serve);
@@ -19233,14 +22093,20 @@ mod tests {
             json!({"type":"tool_result","call":{"id":"c7","name":"task","input":{"agent":"explore","description":"find","prompt":"p"}},"ms":5,"isError":false,"output":"r"}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.starts_with("⚙ task explore · find")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.starts_with("⚙ task explore · find"))
+        );
     }
 
     #[test]
     fn task_calls_summarize_as_agent_and_description() {
         let s = |v: serde_json::Value| App::call_summary(&v);
         assert_eq!(
-            s(serde_json::json!({"agent": "explore", "description": "find auth", "prompt": "long brief"})),
+            s(
+                serde_json::json!({"agent": "explore", "description": "find auth", "prompt": "long brief"})
+            ),
             "explore · find auth"
         );
         // agent defaults to explore; background is marked
@@ -19257,7 +22123,8 @@ mod tests {
         let y = screen
             .iter()
             .position(|l| l.contains(needle))
-            .unwrap_or_else(|| panic!("row {needle} not on screen: {screen:#?}")) as u16;
+            .unwrap_or_else(|| panic!("row {needle} not on screen: {screen:#?}"))
+            as u16;
         mouse(app, serve, MouseEventKind::Down(MouseButton::Left), 4, y);
         mouse(app, serve, MouseEventKind::Up(MouseButton::Left), 4, y);
     }
@@ -19267,10 +22134,23 @@ mod tests {
         let y = screen
             .iter()
             .position(|l| l.contains('⤢') || l.contains('⤡'))
-            .unwrap_or_else(|| panic!("no expand button on screen: {screen:#?}")) as u16;
+            .unwrap_or_else(|| panic!("no expand button on screen: {screen:#?}"))
+            as u16;
         let x = screen[y as usize].chars().count() as u16;
-        mouse(app, serve, MouseEventKind::Down(MouseButton::Left), x.saturating_sub(2), y);
-        mouse(app, serve, MouseEventKind::Up(MouseButton::Left), x.saturating_sub(2), y);
+        mouse(
+            app,
+            serve,
+            MouseEventKind::Down(MouseButton::Left),
+            x.saturating_sub(2),
+            y,
+        );
+        mouse(
+            app,
+            serve,
+            MouseEventKind::Up(MouseButton::Left),
+            x.saturating_sub(2),
+            y,
+        );
     }
 
     #[test]
@@ -19291,20 +22171,36 @@ mod tests {
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
         let strip = screen.iter().filter(|l| l.contains("step-")).count();
-        assert_eq!(strip, TASK_LOG_LINES, "the window opens as the default strip");
-        assert!(screen.iter().any(|l| l.contains('⤢')), "the button invites a click: {screen:#?}");
+        assert_eq!(
+            strip, TASK_LOG_LINES,
+            "the window opens as the default strip"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains('⤢')),
+            "the button invites a click: {screen:#?}"
+        );
         // the button grows it; the scroll position (the tail) is kept
         click_task_expand(&mut app, &mut serve, &screen);
         let screen = input_screen(&mut app, 100, 30);
         let grown = screen.iter().filter(|l| l.contains("step-")).count();
         assert!(grown > strip, "grown: {grown} > {strip}");
-        assert!(screen.iter().any(|l| l.contains('⤡')), "the button now folds: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains('⤡')),
+            "the button now folds: {screen:#?}"
+        );
         assert_eq!(app.task_logs["t1"].scroll_up, 0, "still following the tail");
         // folding puts the strip back, expanded state and all
         click_task_expand(&mut app, &mut serve, &screen);
         let screen = input_screen(&mut app, 100, 30);
-        assert_eq!(screen.iter().filter(|l| l.contains("step-")).count(), strip, "back to the strip");
-        assert!(screen.iter().any(|l| l.contains('⤢')), "the button invites again: {screen:#?}");
+        assert_eq!(
+            screen.iter().filter(|l| l.contains("step-")).count(),
+            strip,
+            "back to the strip"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains('⤢')),
+            "the button invites again: {screen:#?}"
+        );
     }
 
     #[test]
@@ -19334,27 +22230,61 @@ mod tests {
         // the log is kept from the first frame on, whether or not the panel is open
         assert_eq!(app.task_logs.get("t1").map(|l| l.entries.len()), Some(4));
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("task explore")), "live line: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "hidden while closed");
+        assert!(
+            screen.iter().any(|l| l.contains("task explore")),
+            "live line: {screen:#?}"
+        );
+        assert!(
+            screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")),
+            "hidden while closed"
+        );
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
         // the default window is the three-row strip: the newest activity is in it, the
         // older step has scrolled out of the strip (the wheel or ⤢ reaches it)
-        assert!(screen.iter().any(|l| l.contains("total 0")), "output: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains("public summary text")), "text: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "strip shows the tail only: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains('╭')), "framed panel: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains('⤢')), "expand button in the top-right corner: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("total 0")),
+            "output: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("public summary text")),
+            "text: {screen:#?}"
+        );
+        assert!(
+            screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")),
+            "strip shows the tail only: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains('╭')),
+            "framed panel: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains('⤢')),
+            "expand button in the top-right corner: {screen:#?}"
+        );
         // the button grows the window: the whole log is in it now
         click_task_expand(&mut app, &mut serve, &screen);
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("ls -la /tmp/sub-dir")), "grown window: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains('⤡')), "the button folds back: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("ls -la /tmp/sub-dir")),
+            "grown window: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains('⤡')),
+            "the button folds back: {screen:#?}"
+        );
         // clicking the row again folds the window away; the log stays for the next open
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "closed: {screen:#?}");
-        assert!(app.task_logs.get("t1").is_some_and(|l| l.entries.len() == 4));
+        assert!(
+            screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")),
+            "closed: {screen:#?}"
+        );
+        assert!(
+            app.task_logs
+                .get("t1")
+                .is_some_and(|l| l.entries.len() == 4)
+        );
     }
 
     #[test]
@@ -19378,15 +22308,24 @@ mod tests {
         let screen = input_screen(&mut app, 100, 30);
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("step-25")), "follows the newest: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains("step-01")), "the strip hides the oldest");
+        assert!(
+            screen.iter().any(|l| l.contains("step-25")),
+            "follows the newest: {screen:#?}"
+        );
+        assert!(
+            screen.iter().all(|l| !l.contains("step-01")),
+            "the strip hides the oldest"
+        );
         assert_eq!(app.task_logs["t1"].scroll_up, 0);
         // the wheel over the panel scrolls its own lines, not the chat
         let (_, rect) = app.task_log_areas.first().cloned().expect("panel drawn");
         let (px, py) = (rect.x + 6, rect.y + 2);
         mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, px, py);
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().all(|l| !l.contains("step-25")), "tail left: {screen:#?}");
+        assert!(
+            screen.iter().all(|l| !l.contains("step-25")),
+            "tail left: {screen:#?}"
+        );
         assert!(app.task_logs["t1"].scroll_up > 0, "following paused");
         // new activity while paused leaves the view where it is
         app.frame(
@@ -19394,15 +22333,27 @@ mod tests {
             &mut serve,
         );
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().all(|l| !l.contains("step-26")), "paused view holds: {screen:#?}");
+        assert!(
+            screen.iter().all(|l| !l.contains("step-26")),
+            "paused view holds: {screen:#?}"
+        );
         // scrolling back down to the bottom resumes following the tail
         let (_, rect) = app.task_log_areas.first().cloned().expect("panel drawn");
         for _ in 0..12 {
-            mouse(&mut app, &mut serve, MouseEventKind::ScrollDown, rect.x + 6, rect.y + 2);
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::ScrollDown,
+                rect.x + 6,
+                rect.y + 2,
+            );
         }
         let screen = input_screen(&mut app, 100, 30);
         assert_eq!(app.task_logs["t1"].scroll_up, 0, "back at the tail");
-        assert!(screen.iter().any(|l| l.contains("step-26")), "tail resumed: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("step-26")),
+            "tail resumed: {screen:#?}"
+        );
     }
 
     #[test]
@@ -19426,17 +22377,35 @@ mod tests {
         let screen = input_screen(&mut app, 100, 30);
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("explore-only-line")), "first open: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains("general-only-line")), "second stays closed");
+        assert!(
+            screen.iter().any(|l| l.contains("explore-only-line")),
+            "first open: {screen:#?}"
+        );
+        assert!(
+            screen.iter().all(|l| !l.contains("general-only-line")),
+            "second stays closed"
+        );
         click_task_row(&mut app, &mut serve, &screen, "task general");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("explore-only-line")), "first stays open");
-        assert!(screen.iter().any(|l| l.contains("general-only-line")), "second open too: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("explore-only-line")),
+            "first stays open"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("general-only-line")),
+            "second open too: {screen:#?}"
+        );
         // closing one leaves the other open
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().all(|l| !l.contains("explore-only-line")), "first closed");
-        assert!(screen.iter().any(|l| l.contains("general-only-line")), "second untouched");
+        assert!(
+            screen.iter().all(|l| !l.contains("explore-only-line")),
+            "first closed"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("general-only-line")),
+            "second untouched"
+        );
     }
 
     #[test]
@@ -19447,7 +22416,10 @@ mod tests {
             json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
             &mut serve,
         );
-        let output: String = (1..=30).map(|i| format!("out-line-{i:02}")).collect::<Vec<_>>().join("\n");
+        let output: String = (1..=30)
+            .map(|i| format!("out-line-{i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         app.frame(
             json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":1,"tool":"bash","kind":"step","detail":"x","model":"m","log":"a very long command line that wraps across the narrow chat window when drawn"}),
             &mut serve,
@@ -19463,11 +22435,29 @@ mod tests {
             .position(|l| l.contains("explore"))
             .or_else(|| screen.iter().position(|l| l.contains("task")))
             .unwrap_or(0) as u16;
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
-        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            4,
+            y,
+        );
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Up(MouseButton::Left),
+            4,
+            y,
+        );
         let screen = input_screen(&mut app, 40, 12);
-        assert!(screen.iter().any(|l| l.contains("out-line-")), "output visible: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains("out-line-30")), "tail: {screen:#?}");
+        assert!(
+            screen.iter().any(|l| l.contains("out-line-")),
+            "output visible: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("out-line-30")),
+            "tail: {screen:#?}"
+        );
         let screen = input_screen(&mut app, 80, 30);
         // the default strip shows three content rows
         assert_eq!(screen.iter().filter(|l| l.contains("out-line-")).count(), 3);
@@ -19475,21 +22465,41 @@ mod tests {
         click_task_expand(&mut app, &mut serve, &screen);
         let screen = input_screen(&mut app, 80, 30);
         let shown = screen.iter().filter(|l| l.contains("out-line-")).count();
-        assert!(shown > 3 && shown <= 12, "grown past the strip, capped at half the screen: {shown} {screen:#?}");
+        assert!(
+            shown > 3 && shown <= 12,
+            "grown past the strip, capped at half the screen: {shown} {screen:#?}"
+        );
         let rect = app.task_log_areas[0].1;
         for _ in 0..12 {
-            mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, rect.x + 1, rect.y + 1);
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::ScrollUp,
+                rect.x + 1,
+                rect.y + 1,
+            );
         }
-        assert!(input_screen(&mut app, 80, 30).iter().any(|l| l.contains("out-line-01")));
+        assert!(
+            input_screen(&mut app, 80, 30)
+                .iter()
+                .any(|l| l.contains("out-line-01"))
+        );
     }
 
     #[test]
     fn task_log_history_is_complete_and_session_local() {
         let mut app = App::new();
         for step in 0..501 {
-            app.push_task_log("t1", "general".into(), TaskLogEntry {
-                kind: TaskLogKind::Output, step, tool: "bash".into(), text: step.to_string(),
-            });
+            app.push_task_log(
+                "t1",
+                "general".into(),
+                TaskLogEntry {
+                    kind: TaskLogKind::Output,
+                    step,
+                    tool: "bash".into(),
+                    text: step.to_string(),
+                },
+            );
         }
         assert_eq!(app.task_logs["t1"].entries.len(), 501);
         app.toggle_task_log("t1");
@@ -19525,25 +22535,79 @@ mod tests {
             &mut serve,
         );
         // both live rows exist, each bound to its own task id
-        let bound: Vec<Option<&str>> = app.lines.iter().filter(|l| l.text.starts_with("⚙ task explore")).map(|l| l.task_id.as_deref()).collect();
+        let bound: Vec<Option<&str>> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.starts_with("⚙ task explore"))
+            .map(|l| l.task_id.as_deref())
+            .collect();
         assert_eq!(bound, vec![Some("t1"), Some("t2")]);
         let screen = input_screen(&mut app, 100, 30);
-        assert_eq!(screen.iter().filter(|l| l.contains("⚙ task explore")).count(), 2, "two live rows: {screen:#?}");
-        for (model, needle, other) in [("m1", "first-run-command", "second-run-command"), ("m2", "second-run-command", "first-run-command")] {
+        assert_eq!(
+            screen
+                .iter()
+                .filter(|l| l.contains("⚙ task explore"))
+                .count(),
+            2,
+            "two live rows: {screen:#?}"
+        );
+        for (model, needle, other) in [
+            ("m1", "first-run-command", "second-run-command"),
+            ("m2", "second-run-command", "first-run-command"),
+        ] {
             // re-locate the row each time: opening or folding a panel shifts the rows below it
             let screen = input_screen(&mut app, 100, 30);
-            let y = screen.iter().position(|l| l.contains(&format!("⚙ task explore · {model} "))).expect("live row") as u16;
-            mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
-            mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+            let y = screen
+                .iter()
+                .position(|l| l.contains(&format!("⚙ task explore · {model} ")))
+                .expect("live row") as u16;
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::Down(MouseButton::Left),
+                4,
+                y,
+            );
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::Up(MouseButton::Left),
+                4,
+                y,
+            );
             let screen = input_screen(&mut app, 100, 30);
-            assert!(screen.iter().any(|l| l.contains(needle)), "own log opens: {screen:#?}");
-            assert!(screen.iter().all(|l| !l.contains(other)), "sibling log stays out: {screen:#?}");
+            assert!(
+                screen.iter().any(|l| l.contains(needle)),
+                "own log opens: {screen:#?}"
+            );
+            assert!(
+                screen.iter().all(|l| !l.contains(other)),
+                "sibling log stays out: {screen:#?}"
+            );
             // bottom-anchoring moves the row up when its panel opens: re-locate before closing
-            let y = screen.iter().position(|l| l.contains(&format!("⚙ task explore · {model} "))).expect("live row still visible") as u16;
-            mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 4, y);
-            mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 4, y);
+            let y = screen
+                .iter()
+                .position(|l| l.contains(&format!("⚙ task explore · {model} ")))
+                .expect("live row still visible") as u16;
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::Down(MouseButton::Left),
+                4,
+                y,
+            );
+            mouse(
+                &mut app,
+                &mut serve,
+                MouseEventKind::Up(MouseButton::Left),
+                4,
+                y,
+            );
             let screen = input_screen(&mut app, 100, 30);
-            assert!(screen.iter().all(|l| !l.contains(needle)), "closed again: {screen:#?}");
+            assert!(
+                screen.iter().all(|l| !l.contains(needle)),
+                "closed again: {screen:#?}"
+            );
         }
     }
 
@@ -19563,7 +22627,12 @@ mod tests {
                 &mut serve,
             );
         }
-        let bound: Vec<Option<&str>> = app.lines.iter().filter(|l| l.text.starts_with("⚙ task explore")).map(|l| l.task_id.as_deref()).collect();
+        let bound: Vec<Option<&str>> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.starts_with("⚙ task explore"))
+            .map(|l| l.task_id.as_deref())
+            .collect();
         assert_eq!(bound, vec![Some("t1"), Some("t2")]);
     }
 
@@ -19580,18 +22649,53 @@ mod tests {
             &mut serve,
         );
         let screen = input_screen(&mut app, 48, 24);
-        let first = screen.iter().position(|l| l.contains("⚙ task general")).expect("first wrapped row") as u16;
-        assert!(screen[first as usize + 1].contains("wrapped") || screen[first as usize + 1].contains("row") || !screen[first as usize + 1].contains("⚙"),
-            "the long task line wraps onto a second row: {screen:#?}");
-        assert!(app.task_logs["t1"].entries.iter().all(|e| !e.text.contains('\x1b') && !e.text.contains('\r') && !e.text.contains('\x07')));
+        let first = screen
+            .iter()
+            .position(|l| l.contains("⚙ task general"))
+            .expect("first wrapped row") as u16;
+        assert!(
+            screen[first as usize + 1].contains("wrapped")
+                || screen[first as usize + 1].contains("row")
+                || !screen[first as usize + 1].contains("⚙"),
+            "the long task line wraps onto a second row: {screen:#?}"
+        );
+        assert!(
+            app.task_logs["t1"]
+                .entries
+                .iter()
+                .all(|e| !e.text.contains('\x1b')
+                    && !e.text.contains('\r')
+                    && !e.text.contains('\x07'))
+        );
         assert_eq!(app.task_logs["t1"].entries[0].text, "ok\n    column");
         // click the SECOND row of the wrapped ⚙ task line, not its first row
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 6, first + 1);
-        mouse(&mut app, &mut serve, MouseEventKind::Up(MouseButton::Left), 6, first + 1);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            6,
+            first + 1,
+        );
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Up(MouseButton::Left),
+            6,
+            first + 1,
+        );
         let screen = input_screen(&mut app, 48, 24);
-        assert!(app.task_log_open.iter().any(|k| k == "t1"), "clicking a wrapped row opens the panel: {screen:#?}");
-        assert!(screen.iter().any(|l| l.contains("ok")), "clean log drawn: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains('\x1b')), "no raw escape reaches the screen");
+        assert!(
+            app.task_log_open.iter().any(|k| k == "t1"),
+            "clicking a wrapped row opens the panel: {screen:#?}"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("ok")),
+            "clean log drawn: {screen:#?}"
+        );
+        assert!(
+            screen.iter().all(|l| !l.contains('\x1b')),
+            "no raw escape reaches the screen"
+        );
     }
 
     #[test]
@@ -19615,19 +22719,41 @@ mod tests {
         let screen = input_screen(&mut app, 100, 40);
         click_task_row(&mut app, &mut serve, &screen, "task general");
         let screen = input_screen(&mut app, 100, 40);
-        assert_eq!(app.task_log_areas.len(), 2, "both panels visible: {screen:#?}");
+        assert_eq!(
+            app.task_log_areas.len(),
+            2,
+            "both panels visible: {screen:#?}"
+        );
         let (first_key, r1) = app.task_log_areas[0].clone();
         let (second_key, _) = app.task_log_areas[1].clone();
         assert_ne!(first_key, second_key);
-        mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, r1.x + 5, r1.y + 2);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::ScrollUp,
+            r1.x + 5,
+            r1.y + 2,
+        );
         let screen = input_screen(&mut app, 100, 40);
-        assert!(app.task_logs[&first_key].scroll_up > 0, "hovered panel scrolled");
-        assert_eq!(app.task_logs[&second_key].scroll_up, 0, "other panel still follows its tail");
-        assert!(screen.iter().any(|l| l.contains("t2-step-20")), "second tail still visible: {screen:#?}");
+        assert!(
+            app.task_logs[&first_key].scroll_up > 0,
+            "hovered panel scrolled"
+        );
+        assert_eq!(
+            app.task_logs[&second_key].scroll_up, 0,
+            "other panel still follows its tail"
+        );
+        assert!(
+            screen.iter().any(|l| l.contains("t2-step-20")),
+            "second tail still visible: {screen:#?}"
+        );
         // wheel outside any panel scrolls the chat, not either log
         let before = app.task_logs[&first_key].scroll_up;
         mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, 2, 0);
-        assert_eq!(app.task_logs[&first_key].scroll_up, before, "chat wheel leaves logs alone");
+        assert_eq!(
+            app.task_logs[&first_key].scroll_up, before,
+            "chat wheel leaves logs alone"
+        );
     }
 
     #[test]
@@ -19726,7 +22852,11 @@ mod tests {
         let text = "模型组是 config.json 的 `groups` 里的一张有序名单：平时用第一个，它失败（余额不足、密钥失效、超时、反复重读同一个文件）时自动换下一个，这一轮不中断。`fast`、`smart` 只是两个常用的名字，不是内置的——不写进配置就没有任何作用。";
         let w = 96;
         let rows = wrap_chat_rows(&[text.to_string()], w);
-        assert!(rows.iter().all(|r| display_width(&r.text) <= w), "{:?}", rows);
+        assert!(
+            rows.iter().all(|r| display_width(&r.text) <= w),
+            "{:?}",
+            rows
+        );
         // every row but the last is nearly full
         for r in &rows[..rows.len() - 1] {
             let cols = display_width(&r.text);
@@ -19735,17 +22865,29 @@ mod tests {
         // nothing lost, and the id inside the Chinese is in one piece
         let joined: String = rows.iter().map(|r| r.text.as_str()).collect();
         assert_eq!(joined, text);
-        assert!(rows.iter().any(|r| r.text.contains("config.json")), "{:?}", rows);
+        assert!(
+            rows.iter().any(|r| r.text.contains("config.json")),
+            "{:?}",
+            rows
+        );
 
         // a short Chinese word after a space is still a word: it is never cut in two
         let text = "一二三四五六七八九十 使用 config.json 就好，别的都不用改。";
         for w in 12..=48 {
             let rows = wrap_chat_rows(&[text.to_string()], w);
-            assert!(rows.iter().all(|r| display_width(&r.text) <= w), "w={w}: {:?}", rows);
+            assert!(
+                rows.iter().all(|r| display_width(&r.text) <= w),
+                "w={w}: {:?}",
+                rows
+            );
             let joined: String = rows.iter().map(|r| r.text.as_str()).collect();
             assert_eq!(joined, text, "w={w}");
             // the only way "使用" is cut is a row that ends on 使
-            assert!(rows.iter().all(|r| !r.text.ends_with('使')), "w={w}: 使用 was split: {:?}", rows);
+            assert!(
+                rows.iter().all(|r| !r.text.ends_with('使')),
+                "w={w}: 使用 was split: {:?}",
+                rows
+            );
         }
     }
 
@@ -19866,7 +23008,11 @@ mod tests {
         app.nvim_preference = "internal".into();
         app.push_user("一句比较长的用户输入，占据多行气泡，为下面的行制造偏移");
         app.push("当前模型未标注视觉能力，图片仍会随消息发送", Tone::Muted);
-        app.push_tool("⚙ bash", Tone::Muted, Some("popup.png: PNG image data".into()));
+        app.push_tool(
+            "⚙ bash",
+            Tone::Muted,
+            Some("popup.png: PNG image data".into()),
+        );
         {
             let mut terminal = Terminal::new(TestBackend::new(80, 19)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
@@ -19887,7 +23033,10 @@ mod tests {
         app.chat_release(0, notice_row, 5);
         assert!(app.viewer.is_none(), "plain notice must not open a viewer");
         dblclick(&mut app, notice_row, 5);
-        assert!(app.viewer.is_none(), "double-clicking a notice still opens nothing");
+        assert!(
+            app.viewer.is_none(),
+            "double-clicking a notice still opens nothing"
+        );
         // the tool line still opens exactly its own output
         let tool_row = app
             .chat_rows
@@ -19900,7 +23049,10 @@ mod tests {
             .unwrap() as u16;
         app.chat_last_click = None;
         dblclick(&mut app, tool_row, 5);
-        assert_eq!(app.viewer.as_ref().unwrap().text, "popup.png: PNG image data");
+        assert_eq!(
+            app.viewer.as_ref().unwrap().text,
+            "popup.png: PNG image data"
+        );
     }
 
     #[test]
@@ -20092,7 +23244,11 @@ mod tests {
         assert!(row(4).starts_with("│ line-3"));
         assert!(row(11).starts_with("│ line-10"));
         // the bottom border is a real line under the text
-        assert!(row(12).starts_with('╰') && row(12).ends_with('╯'), "{}", row(12));
+        assert!(
+            row(12).starts_with('╰') && row(12).ends_with('╯'),
+            "{}",
+            row(12)
+        );
     }
 
     #[test]
@@ -20558,7 +23714,10 @@ mod tests {
         );
         // a failure is one warning-colored line with a hint; the output waits in the viewer
         let rendered = app.chat_lines();
-        let fail = rendered.iter().find(|l| l.text.contains("⚙ bash fail")).unwrap();
+        let fail = rendered
+            .iter()
+            .find(|l| l.text.contains("⚙ bash fail"))
+            .unwrap();
         assert_eq!(fail.tone, Tone::Warning);
         assert!(fail.text.ends_with("· 出错 · 双击查看"), "{}", fail.text);
         assert!(!fail.text.contains('\n'));
@@ -20628,13 +23787,36 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(width, 30)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
             let y = app.full_access_buttons[0].0.y;
-            let row: String = (0..width).map(|x| term.backend().buffer().content[y as usize * width as usize + x as usize].symbol()).collect();
+            let row: String = (0..width)
+                .map(|x| {
+                    term.backend().buffer().content[y as usize * width as usize + x as usize]
+                        .symbol()
+                })
+                .collect();
             // a wide glyph's second cell renders as a space: "启 用", "☑ "
             let compact: String = row.chars().filter(|c| !c.is_whitespace()).collect();
-            assert!(compact.contains("☐") && compact.contains("启用"), "{width}: {row:?}");
-            let toggle = app.full_access_buttons.iter().find(|(_, a)| *a == FullAccessAction::Toggle).unwrap().0;
-            let enable = app.full_access_buttons.iter().find(|(_, a)| *a == FullAccessAction::Enable).unwrap().0;
-            assert!(toggle.right() <= enable.x, "{width}: no overlap {:?} {:?}", toggle, enable);
+            assert!(
+                compact.contains("☐") && compact.contains("启用"),
+                "{width}: {row:?}"
+            );
+            let toggle = app
+                .full_access_buttons
+                .iter()
+                .find(|(_, a)| *a == FullAccessAction::Toggle)
+                .unwrap()
+                .0;
+            let enable = app
+                .full_access_buttons
+                .iter()
+                .find(|(_, a)| *a == FullAccessAction::Enable)
+                .unwrap()
+                .0;
+            assert!(
+                toggle.right() <= enable.x,
+                "{width}: no overlap {:?} {:?}",
+                toggle,
+                enable
+            );
             // the whole text fits on a normal terminal; a narrow one is cut, never wrapped over the button
             if width == 64 {
                 assert!(compact.contains("并对自己的数据安全负责"), "{row:?}");
@@ -20654,12 +23836,21 @@ mod tests {
             assert_eq!(app.full_access, Some(false), "{cmd}");
             app.key(KeyCode::Esc.into(), &mut serve);
         }
-        assert!(serve.sent.is_empty(), "no set_mode before the acknowledgement");
+        assert!(
+            serve.sent.is_empty(),
+            "no set_mode before the acknowledgement"
+        );
         // the checkbox row and the 启用 button are drawn as click targets
         app.run_slash("/auto", &mut serve);
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
-        let target = |app: &App, a: FullAccessAction| app.full_access_buttons.iter().find(|(_, x)| *x == a).map(|(r, _)| *r).unwrap();
+        let target = |app: &App, a: FullAccessAction| {
+            app.full_access_buttons
+                .iter()
+                .find(|(_, x)| *x == a)
+                .map(|(r, _)| *r)
+                .unwrap()
+        };
         let click = |app: &mut App, serve: &mut Serve, r: Rect| {
             app.handle(
                 Event::Mouse(crossterm::event::MouseEvent {
@@ -20673,20 +23864,30 @@ mod tests {
         };
         let toggle = target(&app, FullAccessAction::Toggle);
         let enable = target(&app, FullAccessAction::Enable);
-        assert!(toggle.y == enable.y && toggle.x < enable.x, "same row, 启用 on the right");
+        assert!(
+            toggle.y == enable.y && toggle.x < enable.x,
+            "same row, 启用 on the right"
+        );
         // 启用 while unchecked is refused, like Enter (the acknowledgement is not one click)
         click(&mut app, &mut serve, enable);
         assert_eq!(app.full_access, Some(false));
         assert!(serve.sent.is_empty());
         // clicking the checkbox row ticks it; clicking 启用 enables
         click(&mut app, &mut serve, toggle);
-        assert_eq!(app.full_access, Some(true), "clicking the row ticks the box");
+        assert_eq!(
+            app.full_access,
+            Some(true),
+            "clicking the row ticks the box"
+        );
         term.draw(|f| app.draw(f)).unwrap();
         let enable = target(&app, FullAccessAction::Enable);
         click(&mut app, &mut serve, enable);
         assert!(app.full_access.is_none());
         let sent: String = serve.sent.concat();
-        assert!(sent.contains("\"set_mode\"") && sent.contains("\"auto\""), "{sent}");
+        assert!(
+            sent.contains("\"set_mode\"") && sent.contains("\"auto\""),
+            "{sent}"
+        );
         // already in auto: /auto says so instead of opening the dialog again
         app.mode = "auto".into();
         app.run_slash("/auto", &mut serve);
@@ -20703,23 +23904,53 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         let text = sent["text"].as_str().unwrap();
-        assert!(text.starts_with("(/commit-push) Commit the current changes and push this branch."));
+        assert!(
+            text.starts_with("(/commit-push) Commit the current changes and push this branch.")
+        );
         // the rules that make it safe to run on a shared checkout
-        for rule in ["git log --oneline", "git add <paths>", "never `git add -A`", "Never force-push", "Stay on the current branch", "中文 history"] {
+        for rule in [
+            "git log --oneline",
+            "git add <paths>",
+            "never `git add -A`",
+            "Never force-push",
+            "Stay on the current branch",
+            "中文 history",
+        ] {
             assert!(text.contains(rule), "missing: {rule}");
         }
-        assert!(!text.contains("gh pr create"), "no pull request from /commit-push");
+        assert!(
+            !text.contains("gh pr create"),
+            "no pull request from /commit-push"
+        );
         // shown as the user's line: the short label — the model still gets the full preset
-        assert!(app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("/commit-push")));
-        assert!(!app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("粘贴")), "not the whole preset");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("/commit-push"))
+        );
+        assert!(
+            !app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("粘贴")),
+            "not the whole preset"
+        );
         assert_eq!(app.current_prompt.as_deref(), Some("/commit-push"));
 
         app.busy = false;
         app.run_slash("/commit-pr", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         let text = sent["text"].as_str().unwrap();
-        assert!(text.starts_with("(/commit-pr) Commit the current changes and open a pull request"));
-        for rule in ["gh pr create", "default branch", "PULL_REQUEST_TEMPLATE", "Never force-push", "install nothing", "Never merge"] {
+        assert!(
+            text.starts_with("(/commit-pr) Commit the current changes and open a pull request")
+        );
+        for rule in [
+            "gh pr create",
+            "default branch",
+            "PULL_REQUEST_TEMPLATE",
+            "Never force-push",
+            "install nothing",
+            "Never merge",
+        ] {
             assert!(text.contains(rule), "missing: {rule}");
         }
         // extra words are not an error: the command ignores them
@@ -20738,26 +23969,49 @@ mod tests {
         assert_eq!(picker.kind, PickerKind::Mode);
         let ids: Vec<&str> = picker.items.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, vec!["plan", "confirm", "ask", "auto", "readonly"]);
-        assert!(picker.items.iter().find(|i| i.id == "ask").unwrap().current, "ask is current");
-        assert!(!picker.items.iter().find(|i| i.id == "auto").unwrap().current);
+        assert!(
+            picker.items.iter().find(|i| i.id == "ask").unwrap().current,
+            "ask is current"
+        );
+        assert!(
+            !picker
+                .items
+                .iter()
+                .find(|i| i.id == "auto")
+                .unwrap()
+                .current
+        );
 
         // picking a normal mode sends set_mode and drops the picker
         fn pick(app: &mut App, serve: &mut Serve, id: &str) {
-            let i = app.picker.as_ref().unwrap().items.iter().position(|x| x.id == id).unwrap();
+            let i = app
+                .picker
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .position(|x| x.id == id)
+                .unwrap();
             app.picker.as_mut().unwrap().sel = i;
             app.accept_picker(serve);
         }
         pick(&mut app, &mut serve, "confirm");
         assert!(app.picker.is_none());
         let sent: String = serve.sent.concat();
-        assert!(sent.contains("\"set_mode\"") && sent.contains("\"confirm\""), "{sent}");
+        assert!(
+            sent.contains("\"set_mode\"") && sent.contains("\"confirm\""),
+            "{sent}"
+        );
 
         // picking full access opens the acknowledgement, nothing sent yet
         serve.sent.clear();
         app.run_slash("/mode", &mut serve);
         pick(&mut app, &mut serve, "auto");
         assert!(app.full_access == Some(false), "dialog open, unchecked");
-        assert!(!serve.sent.concat().contains("set_mode"), "nothing sent yet");
+        assert!(
+            !serve.sent.concat().contains("set_mode"),
+            "nothing sent yet"
+        );
 
         // Enter without the checkbox is refused
         app.key(KeyCode::Enter.into(), &mut serve);
@@ -20770,7 +24024,10 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         assert!(app.full_access.is_none());
         let sent: String = serve.sent.concat();
-        assert!(sent.contains("\"set_mode\"") && sent.contains("\"auto\""), "{sent}");
+        assert!(
+            sent.contains("\"set_mode\"") && sent.contains("\"auto\""),
+            "{sent}"
+        );
 
         // typed /mode auto goes through the same acknowledgement
         serve.sent.clear();
@@ -20789,12 +24046,38 @@ mod tests {
     #[test]
     fn model_picker_filter_is_fuzzy_across_words() {
         let items = vec![
-            PickItem { group: "智谱".into(), id: "zhipu-plan/glm-5.4".into(), label: "zhipu-plan/glm-5.4".into(), note: String::new(), warn: false, current: true },
-            PickItem { group: "智谱".into(), id: "zhipu-plan/glm-5.3".into(), label: "zhipu-plan/glm-5.3".into(), note: String::new(), warn: false, current: false },
-            PickItem { group: "apikeyfan".into(), id: "apikeyfan/claude-opus-5-5".into(), label: "apikeyfan/claude-opus-5-5".into(), note: String::new(), warn: false, current: false },
+            PickItem {
+                group: "智谱".into(),
+                id: "zhipu-plan/glm-5.4".into(),
+                label: "zhipu-plan/glm-5.4".into(),
+                note: String::new(),
+                warn: false,
+                current: true,
+            },
+            PickItem {
+                group: "智谱".into(),
+                id: "zhipu-plan/glm-5.3".into(),
+                label: "zhipu-plan/glm-5.3".into(),
+                note: String::new(),
+                warn: false,
+                current: false,
+            },
+            PickItem {
+                group: "apikeyfan".into(),
+                id: "apikeyfan/claude-opus-5-5".into(),
+                label: "apikeyfan/claude-opus-5-5".into(),
+                note: String::new(),
+                warn: false,
+                current: false,
+            },
         ];
         let mut picker = Picker::new(PickerKind::Model, items);
-        let ids = |p: &Picker| p.filtered_items().iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        let ids = |p: &Picker| {
+            p.filtered_items()
+                .iter()
+                .map(|i| i.id.clone())
+                .collect::<Vec<_>>()
+        };
         // subsequence: separators may be skipped
         picker.query = "glm54".into();
         assert_eq!(ids(&picker), vec!["zhipu-plan/glm-5.4"]);
@@ -20973,13 +24256,19 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         for c in "/model ".chars() {
-            app.key(crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut serve);
+            app.key(
+                crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut serve,
+            );
         }
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "models");
         // still in flight: typing the id does not ask again
         let n = serve.sent.len();
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE),
+            &mut serve,
+        );
         assert_eq!(serve.sent.len(), n);
         app.frame(
             json!({"type":"result","id":sent["id"],"ok":true,"data":{"models":[{"id":"zhipu-plan/glm-5.4"}]}}),
@@ -20992,9 +24281,13 @@ mod tests {
     fn fatal_serve_error_is_the_exit_line() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        let message = "unknown model \"zhipu-plan/glm-5.4\". Run `tango --models` to list what is available.";
+        let message =
+            "unknown model \"zhipu-plan/glm-5.4\". Run `tango --models` to list what is available.";
         app.handle(
-            Event::Server(0, json!({"type": "error", "fatal": true, "message": message}).into()),
+            Event::Server(
+                0,
+                json!({"type": "error", "fatal": true, "message": message}).into(),
+            ),
             &mut serve,
         );
         assert!(app.handle(Event::Gone(0), &mut serve));
@@ -21023,7 +24316,11 @@ mod tests {
                 app.key(ctrl_c, &mut serve);
             }
             assert_eq!(serve.sent.len(), 8);
-            let said = app.lines.iter().filter(|l| l.text == t("[已请求中断]", "[interrupt requested]")).count();
+            let said = app
+                .lines
+                .iter()
+                .filter(|l| l.text == t("[已请求中断]", "[interrupt requested]"))
+                .count();
             assert_eq!(said, 1, "queued={queued}");
         }
     }
@@ -21121,8 +24418,14 @@ mod tests {
         assert_eq!(app.pastes.len(), 1);
         assert!(!app.pastes[0].expanded);
         let rendered = app.rendered_input().text;
-        assert!(rendered.contains("粘贴文本") || rendered.contains("Pasted text"), "chip label: {rendered}");
-        assert!(!rendered.contains(&"x".repeat(50)), "collapsed hides the text");
+        assert!(
+            rendered.contains("粘贴文本") || rendered.contains("Pasted text"),
+            "chip label: {rendered}"
+        );
+        assert!(
+            !rendered.contains(&"x".repeat(50)),
+            "collapsed hides the text"
+        );
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let y = app.input_text_top();
@@ -21135,7 +24438,10 @@ mod tests {
         click(&mut app, &mut serve);
         click(&mut app, &mut serve);
         assert!(app.pastes[0].expanded, "double-click expands the chip");
-        assert!(app.rendered_input().text.contains(&"x".repeat(50)), "expanded shows the raw text");
+        assert!(
+            app.rendered_input().text.contains(&"x".repeat(50)),
+            "expanded shows the raw text"
+        );
         // double-click again collapses it back
         app.input_last_click = None;
         click(&mut app, &mut serve);
@@ -21265,8 +24571,16 @@ mod tests {
         assert_eq!(app.respawn, Some(None));
         assert_eq!(app.nav_back, vec!["old-0001".to_string()]);
         assert!(app.nav_forward.is_empty());
-        assert!(app.lines.iter().all(|line| !line.text.contains("old context")));
-        assert!(app.lines.iter().any(|line| line.text.contains("context cleared") || line.text.contains("上下文")));
+        assert!(
+            app.lines
+                .iter()
+                .all(|line| !line.text.contains("old context"))
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|line| line.text.contains("context cleared") || line.text.contains("上下文"))
+        );
 
         app.session_full = "new-0002".into();
         app.run_slash("/back", &mut serve);
@@ -21345,7 +24659,11 @@ mod tests {
             json!({"type": "result", "id": id, "ok": true, "data": {"to": "abc12345-x", "targetLive": null}}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("已排队") && l.text.contains("abc12345")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("已排队") && l.text.contains("abc12345"))
+        );
 
         // live target: shown within ~2s
         app.run_slash("/send abc123 再发一条", &mut serve);
@@ -21371,15 +24689,23 @@ mod tests {
         ]}});
         let mut app = App::new();
         app.run_slash("/send", &mut serve);
-        assert!(serve.sent[0].contains("\"cmd\":\"sessions\"") || serve.sent[0].contains("\"cmd\": \"sessions\""));
-        let id: u64 = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        assert!(
+            serve.sent[0].contains("\"cmd\":\"sessions\"")
+                || serve.sent[0].contains("\"cmd\": \"sessions\"")
+        );
+        let id: u64 = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"]
+            .as_u64()
+            .unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": sessions["data"].clone()}),
             &mut serve,
         );
         let picker = app.picker.as_ref().expect("target picker open");
         assert_eq!(picker.kind, PickerKind::SendTarget);
-        assert!(picker.items.iter().all(|i| !i.current), "the current session is not a target");
+        assert!(
+            picker.items.iter().all(|i| !i.current),
+            "the current session is not a target"
+        );
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
         let typed: String = app.input.iter().collect();
@@ -21395,7 +24721,11 @@ mod tests {
             ],
             "total": 2
         }));
-        assert!(app.lines.iter().any(|l| l.text.contains("✉ 来自会话 0123456789ab 的消息")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("✉ 来自会话 0123456789ab 的消息"))
+        );
         assert!(app.lines.iter().any(|l| l.text.contains("测试跑完了")));
     }
 
@@ -21446,21 +24776,48 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/send --run abc123 wake up", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["run"].as_bool(), sent["text"].as_str()), (Some("send"), Some(true), Some("wake up")));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["run"].as_bool(),
+                sent["text"].as_str()
+            ),
+            (Some("send"), Some(true), Some("wake up"))
+        );
         app.run_slash("/share --run --full abc123", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["run"].as_bool(), sent["full"].as_bool()), (Some("handoff"), Some(true), Some(true)));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["run"].as_bool(),
+                sent["full"].as_bool()
+            ),
+            (Some("handoff"), Some(true), Some(true))
+        );
         app.run_slash("/send abc123 plain", &mut serve);
-        assert!(serde_json::from_str::<Value>(&serve.sent[2]).unwrap().get("run").is_none(), "no flag, no wake");
+        assert!(
+            serde_json::from_str::<Value>(&serve.sent[2])
+                .unwrap()
+                .get("run")
+                .is_none(),
+            "no flag, no wake"
+        );
         app.run_slash("/autorun off", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[3]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["policy"].as_str()), (Some("autorun"), Some("off")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["policy"].as_str()),
+            (Some("autorun"), Some("off"))
+        );
         let id = sent["id"].as_u64().unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"policy": "off", "maxDepth": 2, "perHour": 6, "runsLastHour": 0, "queued": 0}}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("自动开工授权") && l.text.contains("off")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("自动开工授权") && l.text.contains("off"))
+        );
     }
 
     #[test]
@@ -21469,18 +24826,37 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/orch share abc123 note here", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["note"].as_str()), (Some("handoff"), Some("abc123"), Some("note here")));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["session"].as_str(),
+                sent["note"].as_str()
+            ),
+            (Some("handoff"), Some("abc123"), Some("note here"))
+        );
         app.run_slash("/orch share --full abc123", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some(true)));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["full"].as_bool()),
+            (Some("handoff"), Some(true))
+        );
         app.run_slash("/orch send abc123 hello there", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("send"), Some("hello there")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("send"), Some("hello there"))
+        );
         app.run_slash("/orch takeover abc123", &mut serve);
-        assert_eq!(serde_json::from_str::<Value>(&serve.sent[3]).unwrap()["cmd"], "takeover");
+        assert_eq!(
+            serde_json::from_str::<Value>(&serve.sent[3]).unwrap()["cmd"],
+            "takeover"
+        );
         app.run_slash("/orch fork exp", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[4]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("fork"), Some("exp")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["name"].as_str()),
+            (Some("fork"), Some("exp"))
+        );
         let before = serve.sent.len();
         app.run_slash("/orch bogus", &mut serve);
         assert_eq!(serve.sent.len(), before, "unknown sub sends nothing");
@@ -21528,11 +24904,18 @@ mod tests {
             json!({"type": "result", "id": id, "ok": true, "data": {"target": "abc12345-x", "full": true, "chars": 1234, "queueId": "q1"}}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("完整对话记录") && l.text.contains("1234") && l.text.contains("当前会话照常继续")));
+        assert!(app.lines.iter().any(|l| l.text.contains("完整对话记录")
+            && l.text.contains("1234")
+            && l.text.contains("当前会话照常继续")));
         // a plain /handoff never carries the flag; --full needs no finished turn
         let mut serve = Serve::mock();
         app.run_slash("/handoff abc123", &mut serve);
-        assert!(serde_json::from_str::<Value>(&serve.sent[0]).unwrap().get("full").is_none());
+        assert!(
+            serde_json::from_str::<Value>(&serve.sent[0])
+                .unwrap()
+                .get("full")
+                .is_none()
+        );
         assert!(waits_for_turn("/share", "abc123"));
         assert!(!waits_for_turn("/share", "--full abc123"));
         assert!(waits_for_turn("/handoff", "abc123"), "old name still waits");
@@ -21541,22 +24924,41 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/share --full", &mut serve);
-        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"]
+            .as_u64()
+            .unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
                 {"id": "ffff0000", "topic": "另一个会话", "at": "2026-11-23T10:00:00Z", "current": false}
             ]}}),
             &mut serve,
         );
-        assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::HandoffTarget);
+        assert_eq!(
+            app.picker.as_ref().expect("picker").kind,
+            PickerKind::HandoffTarget
+        );
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
-        assert_eq!(app.input.iter().collect::<String>(), "/share --full ffff0000 ", "pick prefills with the flags");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "/share --full ffff0000 ",
+            "pick prefills with the flags"
+        );
         assert_eq!(serve.sent.len(), 1, "nothing sent until Enter");
-        assert!(!app.transfer_full, "used up: the next picker pick is a plain handoff");
+        assert!(
+            !app.transfer_full,
+            "used up: the next picker pick is a plain handoff"
+        );
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some("ffff0000"), Some(true)));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["session"].as_str(),
+                sent["full"].as_bool()
+            ),
+            (Some("handoff"), Some("ffff0000"), Some(true))
+        );
 
         // history: a received transcript is one folded line, its text behind it
         let mut app = App::new();
@@ -21564,7 +24966,11 @@ mod tests {
             "items": [{"kind": "handoff", "via": "copy", "from": "abcdef1234", "text": "user: a\nassistant: b"}],
             "total": 1
         }));
-        let line = app.lines.iter().find(|l| l.text.contains("完整对话记录")).expect("folded line");
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.text.contains("完整对话记录"))
+            .expect("folded line");
         assert!(line.text.contains("2 行"));
         assert_eq!(line.output.as_deref(), Some("user: a\nassistant: b"));
     }
@@ -21727,7 +25133,9 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/model", &mut serve);
-        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"]
+            .as_u64()
+            .unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"current": "mock/mock", "models": [
                 {"id": "mock/mock", "keyed": true, "contextWindow": 200000, "platform": "mock", "region": null, "efforts": []}
@@ -21752,7 +25160,10 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/share", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["live"].as_bool()), (Some("sessions"), Some(true)));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["live"].as_bool()),
+            (Some("sessions"), Some(true))
+        );
         app.run_slash("/send", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent["live"], true);
@@ -21766,7 +25177,9 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/resume", &mut serve);
-        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"].as_u64().unwrap();
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"]
+            .as_u64()
+            .unwrap();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {"sessions": [
                 {"id": "427f7386-2f24-4923-93f7-0ad2040a8182", "createdAt": "2026-12-02T09:00", "ago": "1 分钟前", "messages": 6,
@@ -21775,9 +25188,20 @@ mod tests {
             &mut serve,
         );
         let p = app.picker.as_ref().expect("picker");
-        assert_eq!(p.items[0].label, "总结 ~/tango 仓库昨日改动，三行以内", "the task prefix is not part of the title");
-        assert!(p.items[0].note.contains("0ad2040a8182"), "the id matches the target window's status bar: {}", p.items[0].note);
-        assert!(p.items[0].note.contains("定时 晨间摘要"), "kind names the scheduled task: {}", p.items[0].note);
+        assert_eq!(
+            p.items[0].label, "总结 ~/tango 仓库昨日改动，三行以内",
+            "the task prefix is not part of the title"
+        );
+        assert!(
+            p.items[0].note.contains("0ad2040a8182"),
+            "the id matches the target window's status bar: {}",
+            p.items[0].note
+        );
+        assert!(
+            p.items[0].note.contains("定时 晨间摘要"),
+            "kind names the scheduled task: {}",
+            p.items[0].note
+        );
     }
 
     #[test]
@@ -21827,9 +25251,17 @@ mod tests {
         term.draw(|f| app.draw(f)).unwrap();
         let (m, p) = (app.mode_area, app.model_area);
         assert!(m.width > 0 && p.width > 0, "both buttons have a rect");
-        assert_eq!(m.y, app.input_area.y + app.input_area.height, "they sit on the footer, not in the input box");
+        assert_eq!(
+            m.y,
+            app.input_area.y + app.input_area.height,
+            "they sit on the footer, not in the input box"
+        );
         let b = term.backend().buffer();
-        let at = |r: Rect| (r.x..r.x + r.width).map(|x| b[(x, r.y)].symbol()).collect::<String>();
+        let at = |r: Rect| {
+            (r.x..r.x + r.width)
+                .map(|x| b[(x, r.y)].symbol())
+                .collect::<String>()
+        };
         assert_eq!(at(m), "auto");
         assert!(at(p).contains("glm-5.4"), "model button: {}", at(p));
         let click = |app: &mut App, serve: &mut Serve, r: Rect| {
@@ -21852,10 +25284,16 @@ mod tests {
         let at_e: String = (e.x..e.x + e.width).map(|x| b[(x, e.y)].symbol()).collect();
         assert_eq!(at_e, "medium");
         let whole: String = (0..80).map(|x| b[(x, e.y)].symbol()).collect();
-        assert!(!whole.contains("effort"), "no `effort` word on screen: {whole}");
+        assert!(
+            !whole.contains("effort"),
+            "no `effort` word on screen: {whole}"
+        );
         click(&mut app, &mut serve, e);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "status", "the level button opens the effort picker");
+        assert_eq!(
+            sent["cmd"], "status",
+            "the level button opens the effort picker"
+        );
         // adding the level button shifts the footer: re-read the rects
         let (m, p) = (app.mode_area, app.model_area);
         // the model button asks serve for the model list (the picker opens on the answer)
@@ -21864,9 +25302,15 @@ mod tests {
         assert_eq!(sent["cmd"], "models");
         // the mode button → the mode picker on the current mode (the key cycles; a click asks)
         click(&mut app, &mut serve, m);
-        let picker = app.picker.as_ref().expect("a click on the button opens the picker");
+        let picker = app
+            .picker
+            .as_ref()
+            .expect("a click on the button opens the picker");
         assert_eq!(picker.kind, PickerKind::Mode);
-        assert_eq!(picker.items[picker.sel].id, "auto", "the current mode is selected");
+        assert_eq!(
+            picker.items[picker.sel].id, "auto",
+            "the current mode is selected"
+        );
         // a second click closes it
         click(&mut app, &mut serve, m);
         assert!(app.picker.is_none());
@@ -21890,11 +25334,16 @@ mod tests {
         let button = |app: &App, term: &Terminal<TestBackend>| {
             let p = app.model_area;
             let b = term.backend().buffer();
-            (p.x..p.x + p.width).map(|x| b[(x, p.y)].symbol()).collect::<String>()
+            (p.x..p.x + p.width)
+                .map(|x| b[(x, p.y)].symbol())
+                .collect::<String>()
         };
         term.draw(|f| app.draw(f)).unwrap();
         let at = button(&app, &term);
-        assert!(at.contains("qwen4-35b-a3b") && at.contains("fast") && !at.contains('↯'), "{at}");
+        assert!(
+            at.contains("qwen4-35b-a3b") && at.contains("fast") && !at.contains('↯'),
+            "{at}"
+        );
 
         app.frame(
             json!({"type": "notice", "text": "↯ switched", "model": "kimi-code/kimi-for-coding"}),
@@ -21902,9 +25351,15 @@ mod tests {
         );
         term.draw(|f| app.draw(f)).unwrap();
         let at = button(&app, &term);
-        assert!(at.contains('↯') && at.contains("kimi-for-coding") && at.contains("fast"), "{at}");
+        assert!(
+            at.contains('↯') && at.contains("kimi-for-coding") && at.contains("fast"),
+            "{at}"
+        );
 
-        app.frame(json!({"type": "turn_end", "model": "ruaara/qwen4-35b-a3b"}), &mut serve);
+        app.frame(
+            json!({"type": "turn_end", "model": "ruaara/qwen4-35b-a3b"}),
+            &mut serve,
+        );
         term.draw(|f| app.draw(f)).unwrap();
         let at = button(&app, &term);
         assert!(at.contains("qwen4-35b-a3b") && !at.contains('↯'), "{at}");
@@ -21913,21 +25368,37 @@ mod tests {
             json!({"type": "notice", "text": "↯ switched", "model": "kimi-code/kimi-for-coding"}),
             &mut serve,
         );
-        app.frame(json!({"type": "turn_end", "model": "kimi-code/kimi-for-coding"}), &mut serve);
+        app.frame(
+            json!({"type": "turn_end", "model": "kimi-code/kimi-for-coding"}),
+            &mut serve,
+        );
         app.model_flash_until = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
         term.draw(|f| app.draw(f)).unwrap();
         let at = button(&app, &term);
-        assert!(at.contains("kimi-for-coding") && at.contains("fast") && !at.contains('↯'), "{at}");
+        assert!(
+            at.contains("kimi-for-coding") && at.contains("fast") && !at.contains('↯'),
+            "{at}"
+        );
         let p = app.model_area;
         let fg = term.backend().buffer()[(p.x, p.y)].fg;
-        assert_ne!(fg, ratatui::style::Color::Reset, "a fallback stays warning-colored");
+        assert_ne!(
+            fg,
+            ratatui::style::Color::Reset,
+            "a fallback stays warning-colored"
+        );
     }
 
     #[test]
     fn short_session_is_the_uuid_tail() {
-        assert_eq!(short_session("427f7386-2f24-4923-93f7-0ad2040a8182"), "0ad2040a8182");
+        assert_eq!(
+            short_session("427f7386-2f24-4923-93f7-0ad2040a8182"),
+            "0ad2040a8182"
+        );
         assert_eq!(short_session("a1b2c3d4e5f67890"), "a1b2c3d4e5f67890");
-        assert_eq!(short_session("task-晨间摘要-2026-11-23-13-32-04"), "task-晨间摘要-2026-11-23-13-32-04");
+        assert_eq!(
+            short_session("task-晨间摘要-2026-11-23-13-32-04"),
+            "task-晨间摘要-2026-11-23-13-32-04"
+        );
     }
 
     #[test]
@@ -22255,7 +25726,9 @@ mod tests {
         assert_eq!(app.input_sel, Some((6, 11)));
         assert_eq!(app.input_raw_text(6, 11), "brave");
         assert!(
-            app.toast.as_ref().is_some_and(|(t, _)| t == "已复制 5 个字符到剪贴板")
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t == "已复制 5 个字符到剪贴板")
         );
         // the selection stays highlighted until the next key
         let b = {
@@ -22291,10 +25764,7 @@ mod tests {
         click(&mut app, &mut serve, INPUT_X + 30, y); // past the end of row 1
         assert_eq!(app.cursor, 3, "before the newline");
         assert_eq!(app.input_sel, None);
-        assert!(
-            app.toast.is_none(),
-            "a click copies nothing"
-        );
+        assert!(app.toast.is_none(), "a click copies nothing");
     }
 
     #[test]
@@ -22307,7 +25777,10 @@ mod tests {
         let screen = input_screen(&mut app, 60, 12);
         let y = app.input_text_top();
         // a wide character takes two cells: the second is blank in the buffer
-        assert!(screen[y as usize].replace(' ', "").contains("[粘贴文本#"), "{screen:#?}");
+        assert!(
+            screen[y as usize].replace(' ', "").contains("[粘贴文本#"),
+            "{screen:#?}"
+        );
         for _ in 0..2 {
             mouse(
                 &mut app,
@@ -22330,7 +25803,9 @@ mod tests {
         assert!(raw.contains("line three"));
         let n = raw.chars().filter(|c| *c != '\n').count();
         assert!(
-            app.toast.as_ref().is_some_and(|(t, _)| *t == format!("已复制 {n} 个字符到剪贴板")),
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| *t == format!("已复制 {n} 个字符到剪贴板")),
             "the paste label expands to the full text on the clipboard"
         );
     }
@@ -22343,11 +25818,12 @@ mod tests {
         app.input = "draft".chars().collect();
         app.cursor = 5;
         app.key(KeyCode::Char('c').into(), &mut serve);
-        assert_eq!(app.input.iter().collect::<String>(), "draftc", "plain c just types");
-        let ctrl_c = crossterm::event::KeyEvent::new(
-            KeyCode::Char('c'),
-            KeyModifiers::CONTROL,
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "draftc",
+            "plain c just types"
         );
+        let ctrl_c = crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         app.key(ctrl_c, &mut serve);
         assert!(app.input.is_empty(), "first ctrl+c clears the text");
         assert!(
@@ -22471,7 +25947,10 @@ mod tests {
         let flags = vec![false, true];
         let rows = wrap_chat_rows_flagged(&texts, 12, &flags);
         assert!(!rows[0].think);
-        assert!(rows.iter().skip(1).all(|r| r.think), "all rows of the thinking line");
+        assert!(
+            rows.iter().skip(1).all(|r| r.think),
+            "all rows of the thinking line"
+        );
         assert!(
             rows.iter().skip(1).all(|r| display_width(&r.text) <= 10),
             "wraps at 12-2 for the gutter: {:?}",
@@ -22492,9 +25971,21 @@ mod tests {
             panel: None,
             panel_button: false,
         }];
-        assert_eq!(app.chat_line_hit(0, 1, 0).map(|(_, _, i)| i), Some(0), "gutter clamps to 0");
-        assert_eq!(app.chat_line_hit(0, 2, 0).map(|(_, _, i)| i), Some(0), "text starts at col 2");
-        assert_eq!(app.chat_line_hit(0, 4, 0).map(|(_, _, i)| i), Some(1), "汉 spans 2-3");
+        assert_eq!(
+            app.chat_line_hit(0, 1, 0).map(|(_, _, i)| i),
+            Some(0),
+            "gutter clamps to 0"
+        );
+        assert_eq!(
+            app.chat_line_hit(0, 2, 0).map(|(_, _, i)| i),
+            Some(0),
+            "text starts at col 2"
+        );
+        assert_eq!(
+            app.chat_line_hit(0, 4, 0).map(|(_, _, i)| i),
+            Some(1),
+            "汉 spans 2-3"
+        );
     }
 
     #[test]
@@ -22511,7 +26002,10 @@ mod tests {
             &mut serve,
         );
         let line = app.lines.last().unwrap();
-        assert_eq!(line.text, "⚙ bash for p in a b; do…（共 3 行） · 7ms · 已中断");
+        assert_eq!(
+            line.text,
+            "⚙ bash for p in a b; do…（共 3 行） · 7ms · 已中断"
+        );
         assert!(line.tone == Tone::Warning, "an interrupt is not an error");
         assert_eq!(line.call.as_deref(), Some(long.as_str()));
         // the viewer shows the whole command above the output
@@ -22524,8 +26018,17 @@ mod tests {
             t.draw(|f| app.draw(f)).unwrap();
             let shown = app.chat_lines().last().unwrap().text.clone();
             assert!(display_width(&shown) <= w as usize, "{w}: {shown}");
-            assert!(shown.ends_with("…（共 3 行） · 7ms · 已中断"), "{w}: {shown}");
-            assert_eq!(app.chat_rows.iter().filter(|r| r.text.starts_with("⚙")).count(), 1);
+            assert!(
+                shown.ends_with("…（共 3 行） · 7ms · 已中断"),
+                "{w}: {shown}"
+            );
+            assert_eq!(
+                app.chat_rows
+                    .iter()
+                    .filter(|r| r.text.starts_with("⚙"))
+                    .count(),
+                1
+            );
         }
         let long_one = format!("echo {}", "y".repeat(300));
         app.handle(
@@ -22538,7 +26041,10 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(80, 12)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let shown = app.chat_lines().last().unwrap().text.clone();
-        assert!(display_width(&shown) <= 80 && shown.ends_with("y… · 3ms"), "{shown}");
+        assert!(
+            display_width(&shown) <= 80 && shown.ends_with("y… · 3ms"),
+            "{shown}"
+        );
         // fit_call: short calls stay whole, CJK counts 2 columns
         assert_eq!(fit_call("ls", 10), "ls");
         assert_eq!(fit_call("一二三四五六七八九十", 12), "一二三四五…");
@@ -22558,17 +26064,37 @@ mod tests {
         let mut serve = Serve::mock();
         app.busy = true;
         let ev = |v: Value| Event::Server(0, v.into());
-        app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}})), &mut serve);
-        assert_eq!(app.lines.last().unwrap().text, "⚙ bash …", "nothing to show yet");
+        app.handle(
+            ev(json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}})),
+            &mut serve,
+        );
+        assert_eq!(
+            app.lines.last().unwrap().text,
+            "⚙ bash …",
+            "nothing to show yet"
+        );
         // the arguments stream in pieces: a partial JSON is kept whole for the viewer only
         app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_delta","id":"t1","delta":"{\"command\": \"npm test && sleep"}})), &mut serve);
-        assert_eq!(app.lines.last().unwrap().text, "⚙ bash …", "not parseable yet: the brief waits");
-        assert_eq!(App::line_viewer_text(app.lines.last().unwrap()).as_deref(), Some("$ {\"command\": \"npm test && sleep"));
+        assert_eq!(
+            app.lines.last().unwrap().text,
+            "⚙ bash …",
+            "not parseable yet: the brief waits"
+        );
+        assert_eq!(
+            App::line_viewer_text(app.lines.last().unwrap()).as_deref(),
+            Some("$ {\"command\": \"npm test && sleep")
+        );
         // complete: the row reads as the command, long before any result exists
         app.handle(ev(json!({"type":"stream","event":{"type":"tool_call_delta","id":"t1","delta":" 900\", \"timeout\": 1200}"}})), &mut serve);
-        assert_eq!(app.lines.last().unwrap().text, "⚙ bash npm test && sleep 900");
+        assert_eq!(
+            app.lines.last().unwrap().text,
+            "⚙ bash npm test && sleep 900"
+        );
         assert!(app.running_tools.contains("t1"), "still running");
-        assert_eq!(App::line_viewer_text(app.lines.last().unwrap()).as_deref(), Some("$ npm test && sleep 900"));
+        assert_eq!(
+            App::line_viewer_text(app.lines.last().unwrap()).as_deref(),
+            Some("$ npm test && sleep 900")
+        );
         // drawn on a narrow terminal the brief is fitted, one row
         let mut t = Terminal::new(TestBackend::new(30, 8)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
@@ -22631,7 +26157,11 @@ mod tests {
             let mut t = Terminal::new(TestBackend::new(30, 8)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
             let b = t.backend().buffer();
-            let gear_row = app.chat_rows.iter().position(|r| r.text.starts_with("⚙")).unwrap();
+            let gear_row = app
+                .chat_rows
+                .iter()
+                .position(|r| r.text.starts_with("⚙"))
+                .unwrap();
             assert_eq!(
                 b[(0, gear_row as u16)].fg,
                 Color::DarkGray,
@@ -22663,38 +26193,68 @@ mod tests {
         // the wave is periodic in rows and covers the bright head
         let wave: Vec<Color> = (0..8).map(|r| thinking_bar_color(0, r, true)).collect();
         assert_eq!(wave[0], think_wave()[0]);
-        assert!(wave.contains(&think_wave()[4]), "the bright head is in the wave");
+        assert!(
+            wave.contains(&think_wave()[4]),
+            "the bright head is in the wave"
+        );
         // both palettes share the shape: dim ends, one bright peak, mirrored
         for w in [&THINK_WAVE, &THINK_WAVE_256] {
             assert_eq!(w[3], w[5]);
             assert_eq!(w[1], w[7]);
             assert_ne!(w[4], w[3]);
         }
-        assert_eq!(thinking_bar_color(8, 0, true), thinking_bar_color(0, 0, true));
+        assert_eq!(
+            thinking_bar_color(8, 0, true),
+            thinking_bar_color(0, 0, true)
+        );
     }
 
     #[test]
     fn long_thinking_is_kept_whole_and_collapses_with_an_expand_hint() {
         let mut app = App::new();
-        let body: String = (0..10).map(|i| format!("第{i}步推理")).collect::<Vec<_>>().join("\n");
+        let body: String = (0..10)
+            .map(|i| format!("第{i}步推理"))
+            .collect::<Vec<_>>()
+            .join("\n");
         app.thinking = body.clone();
         app.commit_stream();
         let line = app.lines.last().unwrap();
-        assert_eq!(line.text, format!("{THINK_ICON} {body}"), "no 400-char truncation");
+        assert_eq!(
+            line.text,
+            format!("{THINK_ICON} {body}"),
+            "no 400-char truncation"
+        );
         let shown = app.chat_lines().last().unwrap().text.clone();
-        assert_eq!(shown.lines().count(), 3, "3 preview lines, the hint rides after the …: {shown}");
-        assert!(shown.lines().last().unwrap().ends_with("… 双击展开思考（还有 42 字 · 共 10 行）"), "{shown}");
+        assert_eq!(
+            shown.lines().count(),
+            3,
+            "3 preview lines, the hint rides after the …: {shown}"
+        );
+        assert!(
+            shown
+                .lines()
+                .last()
+                .unwrap()
+                .ends_with("… 双击展开思考（还有 42 字 · 共 10 行）"),
+            "{shown}"
+        );
         // a second long block: only the count, glued to the …
         app.thinking = body.clone();
         app.commit_stream();
         let second = app.chat_lines().last().unwrap().text.clone();
-        assert!(!second.contains("双击"), "taught once, not on every block: {second}");
+        assert!(
+            !second.contains("双击"),
+            "taught once, not on every block: {second}"
+        );
         assert!(second.ends_with("…（还有 42 字 · 共 10 行）"), "{second}");
         app.lines.pop();
         assert!(!shown.contains("第9步推理"));
         app.lines.last_mut().unwrap().expanded = true; // what a double-click does
         let shown = app.chat_lines().last().unwrap().text.clone();
-        assert!(shown.contains("第9步推理") && shown.contains("双击收起思考"), "{shown}");
+        assert!(
+            shown.contains("第9步推理") && shown.contains("双击收起思考"),
+            "{shown}"
+        );
         app.lines.last_mut().unwrap().expanded = false;
         assert!(!app.chat_lines().last().unwrap().text.contains("第9步推理"));
     }
@@ -22704,7 +26264,10 @@ mod tests {
         let mut app = App::new();
         app.thinking = "想一下".into();
         app.commit_stream();
-        assert_eq!(app.chat_lines().last().unwrap().text, format!("{THINK_ICON} 想一下"));
+        assert_eq!(
+            app.chat_lines().last().unwrap().text,
+            format!("{THINK_ICON} 想一下")
+        );
         assert_eq!(display_width(THINK_ICON), 2, "one emoji, two cells");
         app.ascii = true;
         assert_eq!(app.chat_lines().last().unwrap().text, "* 想一下");
@@ -22718,7 +26281,10 @@ mod tests {
         app.run_slash("/clipboard osc52", &mut serve);
         assert_eq!(mode(), Mode::Osc52);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["clipboard"].as_str()), (Some("set_clipboard"), Some("osc52")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["clipboard"].as_str()),
+            (Some("set_clipboard"), Some("osc52"))
+        );
         app.run_slash("/clipboard bogus", &mut serve);
         assert_eq!(mode(), Mode::Osc52, "bad arg changes nothing");
         assert_eq!(serve.sent.len(), 1);
@@ -22729,14 +26295,24 @@ mod tests {
 
     #[test]
     fn ascii_mode_plainifies_emoji() {
-        assert_eq!(asciify("❓ 选 · ➕ 并入 · 📋 排队 · ≡ 排队 · ▣ 图片 · 📂 目录 · 🎉✅"), "? 选 · + 并入 · # 排队 · # 排队 · @ 图片 · > 目录 · *v");
-        assert_eq!(asciify("中文 ⚙ ❯ ▍"), "中文 ⚙ ❯ ▍", "non-emoji symbols stay");
+        assert_eq!(
+            asciify("❓ 选 · ➕ 并入 · 📋 排队 · ≡ 排队 · ▣ 图片 · 📂 目录 · 🎉✅"),
+            "? 选 · + 并入 · # 排队 · # 排队 · @ 图片 · > 目录 · *v"
+        );
+        assert_eq!(
+            asciify("中文 ⚙ ❯ ▍"),
+            "中文 ⚙ ❯ ▍",
+            "non-emoji symbols stay"
+        );
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/ascii", &mut serve);
         assert!(app.ascii);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["ascii"].as_bool()), (Some("set_ascii"), Some(true)));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["ascii"].as_bool()),
+            (Some("set_ascii"), Some(true))
+        );
         app.push("➕ 已并入", Tone::Success);
         assert_eq!(app.chat_lines().last().unwrap().text, "+ 已并入");
         app.run_slash("/ascii off", &mut serve);
@@ -22764,9 +26340,15 @@ mod tests {
         assert!(app.chat_rows.iter().all(|r| r.think));
         // the icon is upright, the reasoning italic
         let icon_x = (0..30).find(|&x| b[(x, 0)].symbol() == THINK_ICON).unwrap();
-        assert!(!b[(icon_x, 0)].modifier.contains(Modifier::ITALIC), "🤖 not italic");
+        assert!(
+            !b[(icon_x, 0)].modifier.contains(Modifier::ITALIC),
+            "🤖 not italic"
+        );
         let text_x = (0..30).find(|&x| b[(x, 0)].symbol() == "这").unwrap();
-        assert!(b[(text_x, 0)].modifier.contains(Modifier::ITALIC), "reasoning stays italic");
+        assert!(
+            b[(text_x, 0)].modifier.contains(Modifier::ITALIC),
+            "reasoning stays italic"
+        );
     }
 
     #[test]
@@ -22806,8 +26388,13 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let area = app.model_area;
         let b = terminal.backend().buffer();
-        let under: String = (area.x..area.x + area.width).map(|x| b[(x, area.y)].symbol()).collect();
-        assert_eq!(under, "claude-opus-5-5 apikeyfan", "the target covers exactly the model");
+        let under: String = (area.x..area.x + area.width)
+            .map(|x| b[(x, area.y)].symbol())
+            .collect();
+        assert_eq!(
+            under, "claude-opus-5-5 apikeyfan",
+            "the target covers exactly the model"
+        );
         let click = |app: &mut App, serve: &mut Serve, x: u16| {
             app.handle(
                 Event::Mouse(crossterm::event::MouseEvent {
@@ -22832,7 +26419,11 @@ mod tests {
         };
         // the mode label beside it opens the mode picker instead, on the current mode
         let mode = app.mode_area;
-        assert_eq!((mode.x, mode.y, mode.width), (area.x - 7, area.y, 4), "covers `auto` on the footer");
+        assert_eq!(
+            (mode.x, mode.y, mode.width),
+            (area.x - 7, area.y, 4),
+            "covers `auto` on the footer"
+        );
         click(&mut app, &mut serve, mode.x + 1);
         assert!(serve.sent.iter().all(|s| !s.contains("\"models\"")));
         let p = app.picker.take().expect("mode picker opens");
@@ -22853,7 +26444,10 @@ mod tests {
         );
         let p = app.picker.as_ref().expect("model picker opens");
         assert!(p.kind == PickerKind::Model);
-        assert_eq!(p.items[p.sel].id, "apikeyfan/claude-opus-5-5", "current model is selected");
+        assert_eq!(
+            p.items[p.sel].id, "apikeyfan/claude-opus-5-5",
+            "current model is selected"
+        );
         // a second click on the model closes it again
         terminal.draw(|f| app.draw(f)).unwrap();
         click(&mut app, &mut serve, area.x + 3);
@@ -22868,7 +26462,12 @@ mod tests {
         app.frame(models.clone(), &mut serve);
         terminal.draw(|f| app.draw(f)).unwrap();
         click(&mut app, &mut serve, mode.x + 1);
-        assert!(app.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Mode), "mode replaces model");
+        assert!(
+            app.picker
+                .as_ref()
+                .is_some_and(|p| p.kind == PickerKind::Mode),
+            "mode replaces model"
+        );
         terminal.draw(|f| app.draw(f)).unwrap();
         click(&mut app, &mut serve, mode.x + 1);
         assert!(app.picker.is_none(), "second click closes the mode picker");
@@ -22877,7 +26476,10 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let n = serve.sent.len();
         click(&mut app, &mut serve, area.x + 3);
-        assert!(app.picker.is_none() && serve.sent.len() == n + 1, "model click asks for the model list");
+        assert!(
+            app.picker.is_none() && serve.sent.len() == n + 1,
+            "model click asks for the model list"
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "models");
         let mut models = models;
@@ -22888,7 +26490,12 @@ mod tests {
         let b = terminal.backend().buffer();
         let pop = app.picker_area;
         let row = (pop.y..pop.y + pop.height)
-            .find(|&y| (pop.x..pop.x + pop.width).map(|x| b[(x, y)].symbol()).collect::<String>().contains("glm-5.4"))
+            .find(|&y| {
+                (pop.x..pop.x + pop.width)
+                    .map(|x| b[(x, y)].symbol())
+                    .collect::<String>()
+                    .contains("glm-5.4")
+            })
             .expect("glm-5.4 row drawn");
         click_at(&mut app, &mut serve, pop.x + 6, row);
         assert!(app.picker.is_none(), "picking closes the picker");
@@ -22903,7 +26510,14 @@ mod tests {
     /// a note done — which is a lie for a row you simply do not want.
     #[test]
     fn todo_rm_drops_the_numbered_row_and_saves() {
-        let dir = std::env::temp_dir().join(format!("tango-todo-rm-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let dir = std::env::temp_dir().join(format!(
+            "tango-todo-rm-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new();
@@ -22924,14 +26538,23 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(texts, vec!["第一条", "第三条"], "the SECOND one went: {texts:?}");
+        assert_eq!(
+            texts,
+            vec!["第一条", "第三条"],
+            "the SECOND one went: {texts:?}"
+        );
         assert!(
-            app.lines.iter().any(|l| l.text.contains("第二条") && l.text.contains("已移出")),
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("第二条") && l.text.contains("已移出")),
             "and the chat says which one"
         );
         // the file follows: a reload sees two notes
         let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
-        assert!(!saved.contains("第二条"), "the removed note is gone from the file: {saved}");
+        assert!(
+            !saved.contains("第二条"),
+            "the removed note is gone from the file: {saved}"
+        );
         assert!(saved.contains("第一条") && saved.contains("第三条"));
 
         // out-of-range and malformed are refused, not panics, and change nothing
@@ -22949,18 +26572,31 @@ mod tests {
     fn todo_rm_drops_a_model_row_as_well_as_a_note() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "换掉这个索引".into() } });
+        app.todos.push(TodoItem {
+            kind: TodoKind::Suggest {
+                text: "换掉这个索引".into(),
+            },
+        });
         app.todos.push(TodoItem::note("我自己的笔记"));
         assert_eq!(app.todos.len(), 2);
         app.run_slash("/todo rm 1", &mut serve);
         assert_eq!(app.todos.len(), 1, "the suggestion went");
-        assert!(matches!(&app.todos[0].kind, TodoKind::Note { text, .. } if text == "我自己的笔记"));
+        assert!(
+            matches!(&app.todos[0].kind, TodoKind::Note { text, .. } if text == "我自己的笔记")
+        );
     }
 
     /// `rm` must not shadow a plain number: `/todo 2` still *works* row 2.
     #[test]
     fn todo_rm_does_not_break_the_plain_number_form() {
-        let dir = std::env::temp_dir().join(format!("tango-todo-num-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+        let dir = std::env::temp_dir().join(format!(
+            "tango-todo-num-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = App::new();
@@ -22984,7 +26620,12 @@ mod tests {
         app.run_slash("/todo 修登录 bug", &mut serve);
         app.run_slash("/todo 补测试", &mut serve);
         // the kept ideas come from serve; feed one back as its reply would
-        app.someday_items = vec![(1, "id-keep-1".into(), "2026-12-11".into(), "有空清理快照".into())];
+        app.someday_items = vec![(
+            1,
+            "id-keep-1".into(),
+            "2026-12-11".into(),
+            "有空清理快照".into(),
+        )];
         app.run_slash("/todo", &mut serve);
         assert!(app.todo_manage, "bare /todo opens the manager");
 
@@ -22992,22 +26633,49 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let top = app.manage_area;
         assert!(top.height >= 4 && top.width == 100 && top.x == 0, "{top:?}");
-        assert_eq!(top.y + top.height, app.input_area.y, "the manager is the top of the input box");
+        assert_eq!(
+            top.y + top.height,
+            app.input_area.y,
+            "the manager is the top of the input box"
+        );
         assert!(app.modal_rect.is_none(), "no scrim, no centered dialog");
-        assert!(app.todo_panel_area.height == 0, "the standing panel steps aside: {:?}", app.todo_panel_area);
-        let rule: String = (0..100u16).map(|x| t.backend().buffer()[(x, top.y)].symbol().to_string()).collect();
+        assert!(
+            app.todo_panel_area.height == 0,
+            "the standing panel steps aside: {:?}",
+            app.todo_panel_area
+        );
+        let rule: String = (0..100u16)
+            .map(|x| t.backend().buffer()[(x, top.y)].symbol().to_string())
+            .collect();
         let rule = rule.replace(' ', "");
-        assert!(rule.contains("待办管理(2)"), "the title is on the rule: {rule}");
+        assert!(
+            rule.contains("待办管理(2)"),
+            "the title is on the rule: {rule}"
+        );
         assert!(rule.contains("esc退出"), "and the keys are too: {rule}");
         // the box's last content row is the one the input's own rows begin on
         let rows: Vec<String> = ((top.y + 1)..(app.input_area.y + 1))
-            .map(|y| (0..100u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>().replace(' ', ""))
+            .map(|y| {
+                (0..100u16)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .replace(' ', "")
+            })
             .collect();
         let screen = rows.join("\n");
-        assert!(screen.contains("修登录bug"), "the entries are inside: {screen}");
-        assert!(screen.contains("备查"), "the kept ideas follow under a section rule: {screen}");
+        assert!(
+            screen.contains("修登录bug"),
+            "the entries are inside: {screen}"
+        );
+        assert!(
+            screen.contains("备查"),
+            "the kept ideas follow under a section rule: {screen}"
+        );
         assert!(screen.contains("有空清理快照"), "{screen}");
-        assert!(screen.contains("[转待办]") && screen.contains("[删除]"), "with their buttons: {screen}");
+        assert!(
+            screen.contains("[转待办]") && screen.contains("[删除]"),
+            "with their buttons: {screen}"
+        );
         // the buttons are hit targets: 转待办 moves the idea up and asks serve to remove it
         let up = app
             .todo_buttons
@@ -23015,7 +26683,11 @@ mod tests {
             .find(|(_, a)| matches!(a, TodoAction::SomedayUp(_)))
             .map(|(r, _)| *r)
             .expect("a 转待办 target");
-        assert!(up.y > top.y && up.y <= app.input_area.y, "inside the box: {up:?} vs {:?}", app.input_area);
+        assert!(
+            up.y > top.y && up.y <= app.input_area.y,
+            "inside the box: {up:?} vs {:?}",
+            app.input_area
+        );
         app.handle(
             Event::Mouse(crossterm::event::MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -23025,10 +26697,24 @@ mod tests {
             }),
             &mut serve,
         );
-        let texts: Vec<String> = app.todos.iter().map(|t| match &t.kind { TodoKind::Note { text, .. } => text.clone(), _ => String::new() }).collect();
-        assert!(texts.iter().any(|x| x == "有空清理快照"), "it became a to-do: {texts:?}");
+        let texts: Vec<String> = app
+            .todos
+            .iter()
+            .map(|t| match &t.kind {
+                TodoKind::Note { text, .. } => text.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|x| x == "有空清理快照"),
+            "it became a to-do: {texts:?}"
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["removeId"].as_str()), (Some("someday"), Some("id-keep-1")), "removed by id, not by number: {sent}");
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["removeId"].as_str()),
+            (Some("someday"), Some("id-keep-1")),
+            "removed by id, not by number: {sent}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23045,34 +26731,71 @@ mod tests {
         assert!(app.modal_rect.is_none(), "not a modal");
         // the ack is the top of the input box: its rows end where the input's begin
         let box_top = app.ack_area.y;
-        assert!(box_top > 0 && app.ack_area.height >= 9, "{:?}", app.ack_area);
+        assert!(
+            box_top > 0 && app.ack_area.height >= 9,
+            "{:?}",
+            app.ack_area
+        );
         let rule: String = (0..110u16)
             .map(|x| t.backend().buffer()[(x, box_top)].symbol().to_string())
             .collect();
-        assert!(rule.contains('╭') && rule.replace(' ', "").contains("⚠要启用完全放行吗？"), "the title is on the rule: {rule}");
+        assert!(
+            rule.contains('╭') && rule.replace(' ', "").contains("⚠要启用完全放行吗？"),
+            "the title is on the rule: {rule}"
+        );
         // the checkbox and 启用 are hit targets inside the box, above the input rows
-        assert_eq!(app.full_access_buttons.len(), 2, "{:?}", app.full_access_buttons);
+        assert_eq!(
+            app.full_access_buttons.len(),
+            2,
+            "{:?}",
+            app.full_access_buttons
+        );
         for (r, _) in &app.full_access_buttons {
             assert!(*r != Rect::default(), "{r:?}");
             // the box's last content row is the one the input's own rows begin on
-            assert!(r.y <= app.input_area.y, "inside the box: {r:?} vs {:?}", app.input_area);
+            assert!(
+                r.y <= app.input_area.y,
+                "inside the box: {r:?} vs {:?}",
+                app.input_area
+            );
             assert!(r.y >= box_top, "inside the box: {r:?}");
         }
         let rows: Vec<String> = (0..28u16)
-            .map(|y| (0..110u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .map(|y| {
+                (0..110u16)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect()
+            })
             .collect();
         let screen = rows.join("\n").replace(' ', "");
-        assert!(screen.contains("我已了解风险"), "the checkbox is inside: {screen}");
-        assert!(screen.contains("启用"), "and the enable button too: {screen}");
+        assert!(
+            screen.contains("我已了解风险"),
+            "the checkbox is inside: {screen}"
+        );
+        assert!(
+            screen.contains("启用"),
+            "and the enable button too: {screen}"
+        );
         // space ticks it; the rule then names enter as the next step
         app.key(KeyCode::Char(' ').into(), &mut serve);
         assert_eq!(app.full_access, Some(true));
         t.draw(|f| app.draw(f)).unwrap();
         let rows: Vec<String> = (0..28u16)
-            .map(|y| (0..110u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .map(|y| {
+                (0..110u16)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect()
+            })
             .collect();
-        assert!(rows.join("\n").replace(' ', "").contains("enter确认启用"), "the rule says what is next");
-        assert_eq!(app.lines.len(), lines_before, "nothing was added to the transcript");
+        assert!(
+            rows.join("\n").replace(' ', "").contains("enter确认启用"),
+            "the rule says what is next"
+        );
+        assert_eq!(
+            app.lines.len(),
+            lines_before,
+            "nothing was added to the transcript"
+        );
     }
 
     #[test]
@@ -23094,10 +26817,20 @@ mod tests {
             assert_eq!(pop.x, 0, "{cmd}: the box spans the terminal");
             assert_eq!(pop.width, 100, "{cmd}: {pop:?}");
             // it is the top of the input box: the row under it is the box's own
-            assert_eq!(pop.y + pop.height, app.input_area.y, "{cmd}: {pop:?} vs {:?}", app.input_area);
+            assert_eq!(
+                pop.y + pop.height,
+                app.input_area.y,
+                "{cmd}: {pop:?} vs {:?}",
+                app.input_area
+            );
             // the title sits on the box's rule, where the work text otherwise is
-            let rule: String = (0..100u16).map(|x| t.backend().buffer()[(x, pop.y)].symbol().to_string()).collect();
-            assert!(rule.replace(' ', "").contains(title), "{cmd}: the rule carries the title: {rule}");
+            let rule: String = (0..100u16)
+                .map(|x| t.backend().buffer()[(x, pop.y)].symbol().to_string())
+                .collect();
+            assert!(
+                rule.replace(' ', "").contains(title),
+                "{cmd}: the rule carries the title: {rule}"
+            );
             assert!(rule.contains('╭'), "{cmd}: the box starts here: {rule}");
             // no scrim: the conversation stays readable
             assert!(app.modal_rect.is_none(), "{cmd}: not a modal");
@@ -23116,13 +26849,24 @@ mod tests {
         );
         t.draw(|f| app.draw(f)).unwrap();
         let pop = app.picker_area;
-        assert_eq!(pop.y + pop.height, app.input_area.y, "model picker: {pop:?}");
+        assert_eq!(
+            pop.y + pop.height,
+            app.input_area.y,
+            "model picker: {pop:?}"
+        );
         assert!(app.modal_rect.is_none());
         let rows: Vec<String> = (pop.y..pop.y + pop.height)
-            .map(|y| (0..100u16).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .map(|y| {
+                (0..100u16)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect()
+            })
             .collect();
         let screen = rows.join("\n").replace(' ', "");
-        assert!(screen.contains("搜索:"), "the query row is inside: {screen}");
+        assert!(
+            screen.contains("搜索:"),
+            "the query row is inside: {screen}"
+        );
         assert!(screen.contains("glm-5.4"), "the items too: {screen}");
     }
 
@@ -23334,15 +27078,28 @@ mod tests {
         );
         let top = app.manage_area;
         assert!(top.height >= 4, "the manager holds its rows: {top:?}");
-        assert_eq!(top.y + top.height, app.input_area.y, "it is the top of the input box");
+        assert_eq!(
+            top.y + top.height,
+            app.input_area.y,
+            "it is the top of the input box"
+        );
         assert!(app.modal_rect.is_none(), "no scrim, nothing centered");
-        assert_eq!(app.queue_area.height, 0, "the count line steps aside while it is managed");
+        assert_eq!(
+            app.queue_area.height, 0,
+            "the count line steps aside while it is managed"
+        );
         // one manager owns the box's rule: /todo and /queue never hold it at once
         app.run_slash("/todo 记一条", &mut serve);
         app.run_slash("/todo", &mut serve);
-        assert!(app.todo_manage && !app.queue_manage, "opening /todo set the queue aside");
+        assert!(
+            app.todo_manage && !app.queue_manage,
+            "opening /todo set the queue aside"
+        );
         app.run_slash("/queue", &mut serve);
-        assert!(app.queue_manage && !app.todo_manage, "and the other way round");
+        assert!(
+            app.queue_manage && !app.todo_manage,
+            "and the other way round"
+        );
         let rule: String = {
             use ratatui::{Terminal, backend::TestBackend};
             let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
@@ -23352,8 +27109,14 @@ mod tests {
                 .collect::<String>()
                 .replace(' ', "")
         };
-        assert!(rule.contains("已排队(3)"), "the title sits where 空闲 does: {rule}");
-        assert!(rule.contains("esc退出"), "and the keys at the rule's right end: {rule}");
+        assert!(
+            rule.contains("已排队(3)"),
+            "the title sits where 空闲 does: {rule}"
+        );
+        assert!(
+            rule.contains("esc退出"),
+            "and the keys at the rule's right end: {rule}"
+        );
 
         // click [删] on item 1 (find its Remove(0) rect)
         let (del0, _): (Rect, QueueAction) = app
@@ -23405,7 +27168,10 @@ mod tests {
         );
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第三问")]);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!(sent["cmd"], "steer", "the merge stops the turn and reruns it with the words");
+        assert_eq!(
+            sent["cmd"], "steer",
+            "the merge stops the turn and reruns it with the words"
+        );
         assert_eq!(sent["text"], "第二问");
         {
             use ratatui::{Terminal, backend::TestBackend};
@@ -23432,7 +27198,10 @@ mod tests {
         assert!(app.local_queue.is_empty());
         assert!(!app.queue_manage, "an empty queue closes the manager");
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!((sent2["cmd"].as_str(), sent2["text"].as_str()), (Some("steer"), Some("第三问")));
+        assert_eq!(
+            (sent2["cmd"].as_str(), sent2["text"].as_str()),
+            (Some("steer"), Some("第三问"))
+        );
         // queue more and reopen
         app.local_queue = vec![QueuedPrompt::text_only("x")];
         app.run_slash("/queue", &mut serve);
@@ -23477,17 +27246,27 @@ mod tests {
         let mut serve = Serve::mock();
         // an idle queueing must NOT open the manager — there is nothing running to watch
         app.enqueue_prompt("一".into(), vec![], None);
-        assert!(!app.queue_manage, "an idle session keeps the collapsed state");
+        assert!(
+            !app.queue_manage,
+            "an idle session keeps the collapsed state"
+        );
         // while a turn runs, a queued prompt shows the expanded list immediately
         app.busy = true;
         app.queue_manage = false;
         app.enqueue_prompt("二".into(), vec![], None);
         assert!(app.queue_manage, "a new arrival opens the manager");
-        assert_eq!(app.queue_sel, app.local_queue.len() - 1, "the selection follows the newest");
+        assert_eq!(
+            app.queue_sel,
+            app.local_queue.len() - 1,
+            "the selection follows the newest"
+        );
         // the busy-Enter path goes through the same door
         app.queue_manage = false;
         app.input = "三".chars().collect();
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
         assert!(app.queue_manage, "busy Enter also opens the manager");
         // a permission request keeps the box's rule: the queue does not force itself open
         app.queue_manage = false;
@@ -23505,9 +27284,16 @@ mod tests {
         app.permission = None;
         app.queue_manage = true;
         app.input = vec!['a']; // one char typed while the manager is up
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            &mut serve,
+        );
         assert!(!app.queue_manage, "typing steps the manager aside");
-        assert_eq!(String::from_iter(app.input.iter()), "ba", "the key typed into the box (inserts at the cursor, which sits before the draft char)");
+        assert_eq!(
+            String::from_iter(app.input.iter()),
+            "ba",
+            "the key typed into the box (inserts at the cursor, which sits before the draft char)"
+        );
     }
 
     #[test]
@@ -23523,20 +27309,41 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.queue_area.height, 0, "no line for an empty queue");
         let (input_y, chat_h) = (app.input_area.y, app.chat_area.height);
-        app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
+        app.local_queue = vec![
+            QueuedPrompt::text_only("请部署"),
+            QueuedPrompt::text_only("部署完后测试"),
+        ];
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 1, "one row of information, whatever the queue holds");
-        assert_eq!(app.queue_area.bottom(), app.input_area.y, "right above the input");
+        assert_eq!(
+            app.queue_area.height, 1,
+            "one row of information, whatever the queue holds"
+        );
+        assert_eq!(
+            app.queue_area.bottom(),
+            app.input_area.y,
+            "right above the input"
+        );
         assert_eq!(app.input_area.y, input_y, "the input stays where it is");
-        assert_eq!(app.chat_area.height, chat_h - 1, "the chat gives up that one row");
-        assert!(app.queue_buttons.is_empty(), "above the input nothing is actionable");
+        assert_eq!(
+            app.chat_area.height,
+            chat_h - 1,
+            "the chat gives up that one row"
+        );
+        assert!(
+            app.queue_buttons.is_empty(),
+            "above the input nothing is actionable"
+        );
         let on_line = |app: &App| {
             app.hint_buttons
                 .iter()
                 .filter(|(r, _)| app.queue_area.intersects(*r))
                 .count()
         };
-        assert_eq!(on_line(&app), 0, "the line above the input carries no buttons");
+        assert_eq!(
+            on_line(&app),
+            0,
+            "the line above the input carries no buttons"
+        );
         let buffer = terminal.backend().buffer();
         let line: String = (0..80)
             .map(|x| buffer[(x, app.queue_area.y)].symbol())
@@ -23548,19 +27355,31 @@ mod tests {
         assert!(line.contains("管理"), "and says where to act: {line}");
         // nine more: the line stays one row (the list belongs to the manager)
         for i in 3..=9 {
-            app.local_queue.push(QueuedPrompt::text_only(&format!("第 {i} 条")));
+            app.local_queue
+                .push(QueuedPrompt::text_only(&format!("第 {i} 条")));
         }
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.queue_area.height, 1, "a long queue is still one line above");
+        assert_eq!(
+            app.queue_area.height, 1,
+            "a long queue is still one line above"
+        );
         // clicking it opens the manager inside the box, which is where the buttons are
         let q = app.queue_area;
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), q.x + 4, q.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            q.x + 4,
+            q.y,
+        );
         assert!(app.queue_manage, "the line opens the manager");
         terminal.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.queue_area.height, 0, "and the line steps aside");
         assert_eq!(app.manage_area.y + app.manage_area.height, app.input_area.y);
         assert!(
-            app.queue_buttons.iter().any(|(_, a)| *a == QueueAction::Supplement(0)),
+            app.queue_buttons
+                .iter()
+                .any(|(_, a)| *a == QueueAction::Supplement(0)),
             "the rows carry their buttons"
         );
         // the queue emptying takes the line with it
@@ -23579,7 +27398,10 @@ mod tests {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.local_queue = vec![QueuedPrompt::text_only("第一问"), QueuedPrompt::text_only("第二问")];
+        app.local_queue = vec![
+            QueuedPrompt::text_only("第一问"),
+            QueuedPrompt::text_only("第二问"),
+        ];
         app.run_slash("/queue", &mut serve);
         assert!(app.queue_manage);
         app.permission = Some(Permission {
@@ -23595,11 +27417,21 @@ mod tests {
         assert!(!app.queue_manage, "the queue yielded the rule");
         assert_eq!(app.queue_area.height, 1, "it is back to the count line");
         let rule: String = (0..100u16)
-            .map(|x| term.backend().buffer()[(x, app.perm_area.y)].symbol().to_string())
+            .map(|x| {
+                term.backend().buffer()[(x, app.perm_area.y)]
+                    .symbol()
+                    .to_string()
+            })
             .collect::<String>()
             .replace(' ', "");
-        assert!(rule.contains("bash"), "the request speaks from the rule: {rule}");
-        assert!(!rule.contains("已排队"), "the queue's own title is gone: {rule}");
+        assert!(
+            rule.contains("bash"),
+            "the request speaks from the rule: {rule}"
+        );
+        assert!(
+            !rule.contains("已排队"),
+            "the queue's own title is gone: {rule}"
+        );
     }
 
     #[test]
@@ -23608,7 +27440,10 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
-        app.local_queue = vec![QueuedPrompt::text_only("请部署"), QueuedPrompt::text_only("部署完后测试")];
+        app.local_queue = vec![
+            QueuedPrompt::text_only("请部署"),
+            QueuedPrompt::text_only("部署完后测试"),
+        ];
         app.queue_manage = true; // the manager is where a prompt is acted on
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -23625,43 +27460,98 @@ mod tests {
         app.push("旧的半截回答", Tone::Text);
         // click [并入] on the second prompt: it leaves the queue and goes to serve as a steer
         let rect = steer(&app, 1);
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        );
         assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("请部署")]);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("部署完后测试")));
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": true}}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("接着处理：部署完后测试")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("steer"), Some("部署完后测试"))
+        );
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": true}}),
+            &mut serve,
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("接着处理：部署完后测试"))
+        );
         // the new sentence is its own line; the original bubble and what it already printed stay
-        app.frame(json!({"type": "steered", "text": "部署完后测试"}), &mut serve);
+        app.frame(
+            json!({"type": "steered", "text": "部署完后测试"}),
+            &mut serve,
+        );
         let users: Vec<_> = app.lines.iter().filter(|l| l.tone == Tone::User).collect();
-        assert_eq!(users.len(), 2, "{:?}", users.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert_eq!(
+            users.len(),
+            2,
+            "{:?}",
+            users.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
         assert!(users[0].text.contains("写发布说明"), "{:?}", users[0].text);
-        assert!(users[1].text.contains("部署完后测试") && !users[1].text.contains("写发布说明"), "{:?}", users[1].text);
+        assert!(
+            users[1].text.contains("部署完后测试") && !users[1].text.contains("写发布说明"),
+            "{:?}",
+            users[1].text
+        );
         assert_eq!(users[1].prompt_state, Some(PromptState::Running));
-        assert!(app.lines.iter().any(|l| l.text.contains("旧的半截回答")), "the work so far stays");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("旧的半截回答")),
+            "the work so far stays"
+        );
         assert!(app.busy, "the same turn goes on");
         // a steer that found no turn (it ended just then) goes out as a prompt of its own
         app.local_queue.push(QueuedPrompt::text_only("晚到的"));
         terminal.draw(|f| app.draw(f)).unwrap();
         let rect = steer(&app, 1);
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        );
         let late: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(late["cmd"], "steer");
         app.busy = false;
-        app.frame(json!({"type": "result", "id": late["id"], "ok": true, "data": {"steered": false}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": late["id"], "ok": true, "data": {"steered": false}}),
+            &mut serve,
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("晚到的")));
-        app.frame(json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}), &mut serve);
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("prompt"), Some("晚到的"))
+        );
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
         app.local_queue = vec![QueuedPrompt::text_only("请部署")];
         // idle: [并入] sends the prompt now — steering wakes the session either way
         app.busy = false;
         app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
         let rect = steer(&app, 0);
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x + 2,
+            rect.y,
+        );
         assert!(app.local_queue.is_empty());
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("请部署")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("prompt"), Some("请部署"))
+        );
         assert!(app.busy, "that prompt started a turn");
         // a click on a row's text picks it, it does not steer
         app.local_queue.push(QueuedPrompt::text_only("第三条"));
@@ -23671,7 +27561,13 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let top = app.manage_area;
         // the first prompt row is the one under the manager's rule
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), top.x + 4, top.y + 1);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            top.x + 4,
+            top.y + 1,
+        );
         assert_eq!(app.local_queue.len(), 1, "the row's text is not a button");
         assert_eq!(app.queue_sel, 0, "and the click only moved the ❯");
     }
@@ -23695,7 +27591,11 @@ mod tests {
             (Some("discuss"), Some("on"), Some("smart 讨论权限模型")),
             "{sent}"
         );
-        assert_eq!(serve.sent.len(), 1, "the topic waits for the model to resolve");
+        assert_eq!(
+            serve.sent.len(),
+            1,
+            "the topic waits for the model to resolve"
+        );
         let id = sent["id"].clone();
         app.frame(
             json!({"type": "result", "id": id, "ok": true, "data": {
@@ -23707,7 +27607,10 @@ mod tests {
         );
         assert!(app.discuss_on);
         assert_eq!(app.mode, "readonly", "the chip follows serve");
-        assert_eq!(app.model, "p/opus", "the label says what these turns run on");
+        assert_eq!(
+            app.model, "p/opus",
+            "the label says what these turns run on"
+        );
         assert_eq!(app.effort, "low", "the effort follows the borrowed model");
         assert_eq!(app.efforts, vec!["low", "high"]);
         assert_eq!(app.effort, "low", "the effort follows the borrowed model");
@@ -23746,10 +27649,16 @@ mod tests {
         let mut serve3 = Serve::mock();
         app3.run_slash("/discuss fast topic", &mut serve3);
         let id3 = serde_json::from_str::<Value>(serve3.sent.last().unwrap()).unwrap()["id"].clone();
-        app3.frame(json!({"type": "result", "id": id3, "ok": false,
-            "error": "fast is not configured", "data": {"help": "configure fast"}}), &mut serve3);
+        app3.frame(
+            json!({"type": "result", "id": id3, "ok": false,
+            "error": "fast is not configured", "data": {"help": "configure fast"}}),
+            &mut serve3,
+        );
         assert_eq!(app3.input.iter().collect::<String>(), "/discuss fast topic");
-        assert_eq!(app3.input_note.as_ref().map(|note| note.text.as_str()), Some("configure fast"));
+        assert_eq!(
+            app3.input_note.as_ref().map(|note| note.text.as_str()),
+            Some("configure fast")
+        );
         assert_eq!(serve3.sent.len(), 1);
     }
 
@@ -23838,11 +27747,20 @@ mod tests {
         app.run_slash("/todo", &mut serve);
         assert!(app.todo_manage);
         app.run_slash("/queue", &mut serve);
-        assert!(app.queue_manage && !app.todo_manage, "the queue took the rule");
+        assert!(
+            app.queue_manage && !app.todo_manage,
+            "the queue took the rule"
+        );
         app.run_slash("/problems", &mut serve);
-        assert!(app.problems_manage && !app.queue_manage, "diagnostics took it back");
+        assert!(
+            app.problems_manage && !app.queue_manage,
+            "diagnostics took it back"
+        );
         app.run_slash("/todo", &mut serve);
-        assert!(app.todo_manage && !app.problems_manage, "and the to-dos again");
+        assert!(
+            app.todo_manage && !app.problems_manage,
+            "and the to-dos again"
+        );
     }
 
     #[test]
@@ -23850,27 +27768,47 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.busy = true;
-        app.local_queue = ["一", "二", "三", "四"].map(QueuedPrompt::text_only).to_vec();
+        app.local_queue = ["一", "二", "三", "四"]
+            .map(QueuedPrompt::text_only)
+            .to_vec();
         app.run_slash("/queue", &mut serve);
         let key = |app: &mut App, serve: &mut Serve, code| {
-            app.key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE), serve)
+            app.key(
+                crossterm::event::KeyEvent::new(code, KeyModifiers::NONE),
+                serve,
+            )
         };
         key(&mut app, &mut serve, KeyCode::Down);
         key(&mut app, &mut serve, KeyCode::Char('d'));
-        assert_eq!(app.local_queue, ["一", "三", "四"].map(QueuedPrompt::text_only).to_vec());
-        assert!(app.input.is_empty(), "the manager's keys never type into the input");
+        assert_eq!(
+            app.local_queue,
+            ["一", "三", "四"].map(QueuedPrompt::text_only).to_vec()
+        );
+        assert!(
+            app.input.is_empty(),
+            "the manager's keys never type into the input"
+        );
         key(&mut app, &mut serve, KeyCode::Char('3'));
         key(&mut app, &mut serve, KeyCode::Enter);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("四")));
-        assert_eq!(app.queue_sel, 1, "selection clamps after the last row leaves");
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("steer"), Some("四"))
+        );
+        assert_eq!(
+            app.queue_sel, 1,
+            "selection clamps after the last row leaves"
+        );
         key(&mut app, &mut serve, KeyCode::Up);
         key(&mut app, &mut serve, KeyCode::Up);
         assert_eq!(app.queue_sel, 0);
         assert!(app.queue_manage, "items left: still open");
         key(&mut app, &mut serve, KeyCode::Char('a'));
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_manage, "merge all empties the queue and closes the manager");
+        assert!(
+            !app.queue_manage,
+            "merge all empties the queue and closes the manager"
+        );
         // merging the last item one by one closes it as well
         app.local_queue = ["五", "六"].map(QueuedPrompt::text_only).to_vec();
         app.run_slash("/queue", &mut serve);
@@ -24012,7 +27950,10 @@ mod tests {
         app.cost = 0.5;
         let default = app.status_segments_text();
         assert!(default.contains("sess9"), "no template: default status");
-        assert!(!default.contains("m1"), "model moved to the input block: {default}");
+        assert!(
+            !default.contains("m1"),
+            "model moved to the input block: {default}"
+        );
 
         app.statusline = Some("{model}|{mode}|{pct}%|{unknown}".into());
         app.discuss_on = true;
@@ -24021,7 +27962,10 @@ mod tests {
         assert!(!text.contains("✎discuss"), "custom templates remain opt-in");
         app.statusline = Some("{model}|{mode}|{pct}%|{discuss}|{unknown}".into());
         let text = app.status_segments_text();
-        assert!(text.contains("✎discuss m1 → m0"), "the discuss placeholder names both models: {text}");
+        assert!(
+            text.contains("✎discuss m1 → m0"),
+            "the discuss placeholder names both models: {text}"
+        );
         assert!(text.contains("m1|ask"), "placeholders replaced: {text}");
         assert!(text.contains("25%"), "pct computed: {text}");
         assert!(
@@ -24220,14 +28164,24 @@ mod tests {
         // a launch that does see them: ask, with the size in the transcript
         app.frame(json!({"type": "hello", "sessionId": "sess-2", "model": "m", "mode": "ask",
             "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 3, "bytes": 3221225472u64, "days": 7}}), &mut serve);
-        assert!(app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::SnapshotPrune), "picker open");
-        assert!(app.lines.iter().any(|l| l.text.contains("3.0G")), "{:?}", app.lines.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(
+            app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::SnapshotPrune),
+            "picker open"
+        );
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("3.0G")),
+            "{:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
         let before = serve.sent.len();
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut serve,
         );
-        let sent: Vec<Value> = serve.sent[before..].iter().map(|x| serde_json::from_str(x).unwrap()).collect();
+        let sent: Vec<Value> = serve.sent[before..]
+            .iter()
+            .map(|x| serde_json::from_str(x).unwrap())
+            .collect();
         assert_eq!(sent.len(), 1, "enter sends the bare prune: {sent:?}");
         assert_eq!(sent[0]["cmd"], "snapshot");
         assert_eq!(sent[0]["action"], "prune");
@@ -24239,9 +28193,12 @@ mod tests {
         assert!(app.picker.is_none(), "asked once per launch");
         // "snapshotAsk": false in config.json: no question, however many are stale
         let mut app = App::new();
-        app.frame(json!({"type": "hello", "sessionId": "sess-4", "model": "m", "mode": "ask",
+        app.frame(
+            json!({"type": "hello", "sessionId": "sess-4", "model": "m", "mode": "ask",
             "cwd": "/repo", "protocol": 1, "tools": [], "snapshotAsk": false,
-            "staleSnapshots": {"sessions": 3, "bytes": 3221225472u64, "days": 7}}), &mut serve);
+            "staleSnapshots": {"sessions": 3, "bytes": 3221225472u64, "days": 7}}),
+            &mut serve,
+        );
         assert!(app.picker.is_none(), "snapshotAsk false: nothing asked");
     }
 
@@ -24252,8 +28209,14 @@ mod tests {
         app.frame(json!({"type": "hello", "sessionId": "sess-1", "model": "m", "mode": "ask",
             "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 1, "bytes": 2048, "days": 7}}), &mut serve);
         // trust_request arrives while the question is open: it takes the picker over
-        app.frame(json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"], "files": []}), &mut serve);
-        assert!(app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::Trust), "trust wins the picker");
+        app.frame(
+            json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"], "files": []}),
+            &mut serve,
+        );
+        assert!(
+            app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::Trust),
+            "trust wins the picker"
+        );
         // the question again, second row: "keep" sends nothing and says so
         app.picker = None;
         app.snapshot_asked = false;
@@ -24267,7 +28230,11 @@ mod tests {
         );
         assert_eq!(serve.sent.len(), before, "keep sends nothing");
         assert!(app.picker.is_none(), "the question closes");
-        assert!(app.lines.iter().any(|l| l.text.contains("已保留") || l.text.contains("Kept")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("已保留") || l.text.contains("Kept"))
+        );
     }
 
     #[test]
@@ -24276,19 +28243,31 @@ mod tests {
         let mut serve = Serve::mock();
         app.frame(json!({"type": "hello", "sessionId": "sess-1", "model": "m", "mode": "ask",
             "cwd": "/repo", "protocol": 1, "tools": [], "staleSnapshots": {"sessions": 2, "bytes": 4096, "days": 7}}), &mut serve);
-        assert_eq!(app.picker.as_ref().map(|p| p.items.len()), Some(3), "prune / keep / don't ask again");
+        assert_eq!(
+            app.picker.as_ref().map(|p| p.items.len()),
+            Some(3),
+            "prune / keep / don't ask again"
+        );
         app.picker.as_mut().unwrap().sel = 2;
         let before = serve.sent.len();
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut serve,
         );
-        let sent: Vec<Value> = serve.sent[before..].iter().map(|x| serde_json::from_str(x).unwrap()).collect();
+        let sent: Vec<Value> = serve.sent[before..]
+            .iter()
+            .map(|x| serde_json::from_str(x).unwrap())
+            .collect();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["cmd"], "set_snapshot_ask");
         assert_eq!(sent[0]["snapshotAsk"], false);
         app.frame(json!({"type": "result", "id": sent[0]["id"], "ok": true, "data": {"snapshotAsk": false}}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("不再询问") || l.text.contains("no launch question")), "the confirmation is shown");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("不再询问") || l.text.contains("no launch question")),
+            "the confirmation is shown"
+        );
     }
 
     #[test]
@@ -24307,16 +28286,42 @@ mod tests {
             ]
         });
         let zh = with_lang(Lang::Zh, || snapshot_text(&size));
-        assert!(zh.starts_with("快照 · 3.0G · 2 个会话 · /h/snapshots\n\n"), "{zh}");
+        assert!(
+            zh.starts_with("快照 · 3.0G · 2 个会话 · /h/snapshots\n\n"),
+            "{zh}"
+        );
         // the live row: the id's last part, the size, the file count, how long idle, cwd · first topic line
-        assert!(zh.contains("aaaaaaaaaaaa…") && zh.contains("3.0G") && zh.contains("3m") && zh.contains("/w · fix pricing"), "{zh}");
+        assert!(
+            zh.contains("aaaaaaaaaaaa…")
+                && zh.contains("3.0G")
+                && zh.contains("3m")
+                && zh.contains("/w · fix pricing"),
+            "{zh}"
+        );
         assert!(!zh.contains("more"), "the topic is its first line only");
         // a session whose log is gone: no cwd; an empty dir has no idle clock either
-        assert!(zh.contains("gone") && zh.contains("2K") && zh.contains("—") && zh.contains("（会话已删）"), "{zh}");
-        assert!(!zh.contains("12d"), "files == 0 shows a dash, not an idle time");
+        assert!(
+            zh.contains("gone")
+                && zh.contains("2K")
+                && zh.contains("—")
+                && zh.contains("（会话已删）"),
+            "{zh}"
+        );
+        assert!(
+            !zh.contains("12d"),
+            "files == 0 shows a dash, not an idle time"
+        );
         let en = with_lang(Lang::En, || snapshot_text(&size));
-        assert!(en.starts_with("Snapshots · 3.0G · 2 sessions · /h/snapshots\n\n"), "{en}");
-        assert!(en.contains("(session gone)") && en.contains("cwd · topic") && en.contains("/snapshot prune cleans up"), "{en}");
+        assert!(
+            en.starts_with("Snapshots · 3.0G · 2 sessions · /h/snapshots\n\n"),
+            "{en}"
+        );
+        assert!(
+            en.contains("(session gone)")
+                && en.contains("cwd · topic")
+                && en.contains("/snapshot prune cleans up"),
+            "{en}"
+        );
 
         let pruned = serde_json::json!({
             "dir": "/h/snapshots", "current": "live", "staleDays": 7,
@@ -24325,16 +28330,37 @@ mod tests {
             "kept": [ { "id": "live", "bytes": 2048, "reason": "current" }, { "id": "recent", "bytes": 1, "reason": "recent" } ]
         });
         let zh = with_lang(Lang::Zh, || snapshot_text(&pruned));
-        assert!(zh.starts_with("已清理 1 个会话 · 释放 1K · /h/snapshots\n\n"), "{zh}");
-        assert!(zh.contains("删除  aaaaaaaaaaaa…") && zh.contains("1K"), "{zh}");
-        assert!(zh.contains("保留  live") && zh.contains("2K") && zh.contains("当前会话"), "{zh}");
-        assert!(zh.contains("保留  recent") && zh.contains("7 天内有活动"), "{zh}");
+        assert!(
+            zh.starts_with("已清理 1 个会话 · 释放 1K · /h/snapshots\n\n"),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("删除  aaaaaaaaaaaa…") && zh.contains("1K"),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("保留  live") && zh.contains("2K") && zh.contains("当前会话"),
+            "{zh}"
+        );
+        assert!(
+            zh.contains("保留  recent") && zh.contains("7 天内有活动"),
+            "{zh}"
+        );
         let en = with_lang(Lang::En, || snapshot_text(&pruned));
-        assert!(en.contains("Pruned 1 sessions · freed 1K") && en.contains("removed  aaaaaaaaaaaa…"), "{en}");
-        assert!(en.contains("current session") && en.contains("active within 7 days"), "{en}");
+        assert!(
+            en.contains("Pruned 1 sessions · freed 1K") && en.contains("removed  aaaaaaaaaaaa…"),
+            "{en}"
+        );
+        assert!(
+            en.contains("current session") && en.contains("active within 7 days"),
+            "{en}"
+        );
 
         let nothing = serde_json::json!({ "dir": "/h/snapshots", "current": "live", "staleDays": 3, "removed": [], "freedBytes": 0, "kept": [] });
-        assert!(with_lang(Lang::En, || snapshot_text(&nothing)).contains("Nothing to prune (sessions idle 3+ days)"));
+        assert!(
+            with_lang(Lang::En, || snapshot_text(&nothing))
+                .contains("Nothing to prune (sessions idle 3+ days)")
+        );
         assert!(with_lang(Lang::Zh, || snapshot_text(&nothing)).contains("没有可清理的"));
     }
 
@@ -24497,25 +28523,41 @@ mod tests {
         let d = dir.to_string_lossy().to_string();
 
         // bare path → read it; path + text → "文件：" line then the text
-        assert_eq!(file_prompt(&f).unwrap(), format!("文件：{f}\n请阅读这个文件，理解它的内容。"));
-        assert_eq!(file_prompt(&format!("{f}  总结一下")).unwrap(), format!("文件：{f}\n总结一下"));
+        assert_eq!(
+            file_prompt(&f).unwrap(),
+            format!("文件：{f}\n请阅读这个文件，理解它的内容。")
+        );
+        assert_eq!(
+            file_prompt(&format!("{f}  总结一下")).unwrap(),
+            format!("文件：{f}\n总结一下")
+        );
         // quoted and backslash-escaped (drag and drop) forms, and a directory
         assert_eq!(leading_path(&format!("'{f}' 看看")).unwrap().0, f);
         #[cfg(not(windows))] // drag and drop escapes spaces on macOS; Windows Terminal quotes the path instead
         assert_eq!(leading_path(&f.replace(' ', "\\ ")).unwrap().0, f);
-        assert!(file_prompt(&d).unwrap().starts_with(&format!("目录：{d}\n")));
+        assert!(
+            file_prompt(&d)
+                .unwrap()
+                .starts_with(&format!("目录：{d}\n"))
+        );
         // real commands, missing paths and plain text are left alone
         assert!(file_prompt("/help").is_none());
         assert!(file_prompt("/model qwen").is_none());
         assert!(file_prompt("/no/such/file.md 看看").is_none());
-        assert!(file_prompt("看看 /tmp").is_none(), "a path later in the text is not touched");
+        assert!(
+            file_prompt("看看 /tmp").is_none(),
+            "a path later in the text is not touched"
+        );
 
         // end to end: Enter sends a prompt, no "unknown command"
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.input = format!("{f} 总结一下").chars().collect();
         app.cursor = app.input.len();
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], format!("文件：{f}\n总结一下"));
@@ -24523,7 +28565,11 @@ mod tests {
 
         // a path-looking command that does not exist gets a file-not-found message
         app.run_slash("/users/nobody/x.md", &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("找不到文件或目录")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("找不到文件或目录"))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -24554,7 +28600,11 @@ mod tests {
             "data": {"trusted": true, "root": "/repo", "gated": ["hooks"], "reload": true}}),
             &mut serve,
         );
-        assert_eq!(app.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("sess-1"), "a session with something in it is resumed");
+        assert_eq!(
+            app.restart.as_ref().and_then(|r| r.resume.as_deref()),
+            Some("sess-1"),
+            "a session with something in it is resumed"
+        );
         assert!(app.quit);
     }
 
@@ -24562,17 +28612,32 @@ mod tests {
     fn trust_picker_enter_after_hello_sends_set_trust() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.frame(json!({"type": "hello", "sessionId": "sess-9", "model": "m", "mode": "ask",
-            "cwd": "/repo", "protocol": 1, "tools": []}), &mut serve);
-        app.frame(json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"], "files": []}), &mut serve);
-        assert!(app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::Trust), "picker open");
+        app.frame(
+            json!({"type": "hello", "sessionId": "sess-9", "model": "m", "mode": "ask",
+            "cwd": "/repo", "protocol": 1, "tools": []}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "trust_request", "root": "/repo", "keys": ["hooks"], "files": []}),
+            &mut serve,
+        );
+        assert!(
+            app.picker.as_ref().map(|p| p.kind) == Some(PickerKind::Trust),
+            "picker open"
+        );
         let before = serve.sent.len();
         app.key(
             crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
             &mut serve,
         );
-        let cmds: Vec<String> = serve.sent[before..].iter()
-            .map(|x| serde_json::from_str::<Value>(x).unwrap()["cmd"].as_str().unwrap_or("").to_string())
+        let cmds: Vec<String> = serve.sent[before..]
+            .iter()
+            .map(|x| {
+                serde_json::from_str::<Value>(x).unwrap()["cmd"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
             .collect();
         assert!(cmds.contains(&"set_trust".to_string()), "sent: {cmds:?}");
     }
@@ -24626,10 +28691,24 @@ mod tests {
                 "root": "/opt/tango", "model": "mock/mock"}}),
             &mut serve,
         );
-        let text = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("tango 0.0.1") && text.contains("abc1234") && text.contains("/opt/tango"), "{text}");
-        assert!(text.contains(env!("CARGO_PKG_VERSION")), "TUI version shown: {text}");
-        assert!(text.contains("platform  darwin-arm64") && !text.contains("node"), "no node line in a Rust-only build: {text}");
+        let text = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains("tango 0.0.1") && text.contains("abc1234") && text.contains("/opt/tango"),
+            "{text}"
+        );
+        assert!(
+            text.contains(env!("CARGO_PKG_VERSION")),
+            "TUI version shown: {text}"
+        );
+        assert!(
+            text.contains("platform  darwin-arm64") && !text.contains("node"),
+            "no node line in a Rust-only build: {text}"
+        );
         serve.sent.pop();
         app.run_slash("/cd sub", &mut serve);
         let sent4: Value = serde_json::from_str(&serve.sent[2]).unwrap();
@@ -24648,7 +28727,11 @@ mod tests {
             json!({"type": "cwd_missing", "cwd": "/gone", "dirs": ["/Users/lucas/tango", "/tmp"]}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("工作目录不存在：/gone")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("工作目录不存在：/gone"))
+        );
         let picker = app.picker.as_ref().unwrap();
         assert_eq!(picker.kind, PickerKind::Cwd);
         assert_eq!(picker.items[0].id, "/Users/lucas/tango");
@@ -24733,7 +28816,11 @@ mod tests {
         app.cursor = app.input.len();
         app.send_prompt(&mut serve);
         let sent: Value = serde_json::from_str(
-            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+            &serve
+                .sent
+                .iter()
+                .find(|s| s.contains("\"cmd\":\"prompt\""))
+                .expect("the prompt went out"),
         )
         .unwrap();
         assert!(
@@ -24772,7 +28859,10 @@ mod tests {
         // before it, the token ends at the full-width space
         app.cursor = 5;
         let (tok, start, end) = app.token_at_cursor();
-        assert_eq!(&s[start..end], "23日，于承忠博士于香港01发文《来稿｜深圳靠「试错」崛起");
+        assert_eq!(
+            &s[start..end],
+            "23日，于承忠博士于香港01发文《来稿｜深圳靠「试错」崛起"
+        );
         assert_eq!(tok, s[start..end]);
     }
 
@@ -24811,7 +28901,11 @@ mod tests {
         app.notes_home = Some(dir.clone());
         app.run_slash("/todo 修登录 bug", &mut serve);
         app.run_slash("/todo 补回归测试", &mut serve);
-        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "改用连接池".into() } });
+        app.todos.push(TodoItem {
+            kind: TodoKind::Suggest {
+                text: "改用连接池".into(),
+            },
+        });
         let before = serve.sent.len();
         app.run_slash("/todo update", &mut serve);
         assert_eq!(serve.sent.len(), before + 1, "one prompt went out");
@@ -24819,10 +28913,20 @@ mod tests {
         let text = sent["text"].as_str().unwrap();
         assert!(text.contains("1. 修登录 bug"), "{text}");
         assert!(text.contains("2. 补回归测试"), "{text}");
-        assert!(text.contains("3. 改用连接池"), "model rows are numbered too: {text}");
-        assert!(text.contains("?prune") && text.contains("?todos"), "both blocks asked for");
+        assert!(
+            text.contains("3. 改用连接池"),
+            "model rows are numbered too: {text}"
+        );
+        assert!(
+            text.contains("?prune") && text.contains("?todos"),
+            "both blocks asked for"
+        );
         // the chat shows the short label, not the whole review instruction
-        assert!(app.lines.iter().any(|l| l.text.contains("更新待办")), "{:?}", app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>());
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("更新待办")),
+            "{:?}",
+            app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -24868,9 +28972,16 @@ mod tests {
             })
             .collect();
         // named 1 (一) and 4 (四) of the snapshot — not 1 and 3 of the shifted live list
-        assert_eq!(left, vec!["三", "五"], "resolved by snapshot identity: {left:?}");
+        assert_eq!(
+            left,
+            vec!["三", "五"],
+            "resolved by snapshot identity: {left:?}"
+        );
         assert!(app.lines.iter().any(|l| l.text.contains("移出 2 条")));
-        assert!(!app.lines.iter().any(|l| l.text.contains("?prune")), "the marker never shows raw");
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("?prune")),
+            "the marker never shows raw"
+        );
         // the file follows
         let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
         assert!(!saved.contains("一") && !saved.contains("四") && saved.contains("三"));
@@ -24885,10 +28996,17 @@ mod tests {
         app.todos.push(TodoItem::note("修冷启动挂起"));
         app.todos.push(TodoItem::note("补回归测试"));
         app.todo_review = app.todos.clone();
-        app.stream = "两件事已经在改别的地方时顺手做掉了。\n?prune\n1\n2\n?todos\n- 查 decode 变慢\n".into();
+        app.stream =
+            "两件事已经在改别的地方时顺手做掉了。\n?prune\n1\n2\n?todos\n- 查 decode 变慢\n".into();
         app.commit_stream();
-        assert_eq!(app.todos.len(), 1, "both notes retired, one suggestion added");
-        assert!(matches!(&app.todos[0].kind, TodoKind::Suggest { text } if text == "查 decode 变慢"));
+        assert_eq!(
+            app.todos.len(),
+            1,
+            "both notes retired, one suggestion added"
+        );
+        assert!(
+            matches!(&app.todos[0].kind, TodoKind::Suggest { text } if text == "查 decode 变慢")
+        );
     }
 
     /// A replayed reply must not prune twice. `/resume` re-parses stored assistant text through
@@ -24940,18 +29058,31 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(sugg, vec!["修冷启动挂起", "修 bge-m3 探测失败", "查 decode 变慢"]);
+        assert_eq!(
+            sugg,
+            vec!["修冷启动挂起", "修 bge-m3 探测失败", "查 decode 变慢"]
+        );
         assert!(app.lines.iter().any(|l| l.text.contains("已记入待办 3 项")));
         assert!(app.lines.iter().any(|l| l.text.contains("1. 修冷启动挂起")));
-        assert!(!app.lines.iter().any(|l| l.text.contains("?todos")), "the marker never shows raw");
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("?todos")),
+            "the marker never shows raw"
+        );
         // numbered items work too, and a replay does not duplicate
         app.stream = "?todos\n1. 修冷启动挂起\n2. 补回归测试\n".into();
         app.commit_stream();
         assert_eq!(
-            app.todos.iter().filter(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "修冷启动挂起")).count(),
+            app.todos
+                .iter()
+                .filter(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "修冷启动挂起"))
+                .count(),
             1
         );
-        assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试")));
+        assert!(
+            app.todos
+                .iter()
+                .any(|t| matches!(&t.kind, TodoKind::Suggest { text } if text == "补回归测试"))
+        );
     }
 
     #[test]
@@ -24960,9 +29091,21 @@ mod tests {
         // backticked mentions, quoted mentions and mid-line talk *about* the markers
         app.stream = "核对：`?todos` 只是标记名\n「?todos fold line is clickable」是描述\n?choice 的选项会进待办\n完成。?done 判定由模型给出\n`?suggest` 也收在列表里".into();
         app.commit_stream();
-        assert!(app.todos.is_empty(), "no bogus todos: {:?}", app.todos.iter().map(|t| format!("{:?}", t.kind)).collect::<Vec<_>>());
+        assert!(
+            app.todos.is_empty(),
+            "no bogus todos: {:?}",
+            app.todos
+                .iter()
+                .map(|t| format!("{:?}", t.kind))
+                .collect::<Vec<_>>()
+        );
         assert!(app.choices.is_none(), "no bogus choice panel");
-        assert!(app.lines.iter().any(|l| l.text.contains("?todos 只是标记名")), "prose stays prose");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("?todos 只是标记名")),
+            "prose stays prose"
+        );
         // a real block still parses
         app.stream = "?todos\n- 真待办".into();
         app.commit_stream();
@@ -24986,14 +29129,32 @@ mod tests {
         assert!(app.todos_fold_hover);
         t.draw(|f| app.draw(f)).unwrap();
         let cell = &t.backend().buffer()[(r.x + 2, r.y)];
-        assert!(cell.style().add_modifier.contains(Modifier::BOLD), "hover tone on the fold row");
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, r.x + 2, r.y + 1);
+        assert!(
+            cell.style().add_modifier.contains(Modifier::BOLD),
+            "hover tone on the fold row"
+        );
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Moved,
+            r.x + 2,
+            r.y + 1,
+        );
         assert!(!app.todos_fold_hover, "moving off clears the hover");
         t.draw(|f| app.draw(f)).unwrap();
         let cell = &t.backend().buffer()[(r.x + 2, r.y)];
-        assert!(!cell.style().add_modifier.contains(Modifier::BOLD), "hover tone gone off the row");
+        assert!(
+            !cell.style().add_modifier.contains(Modifier::BOLD),
+            "hover tone gone off the row"
+        );
         let (x, y) = (r.x + 2, r.y);
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), x, y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            x,
+            y,
+        );
         assert!(app.todo_manage, "clicking the fold line opens /todo");
     }
 
@@ -25006,23 +29167,43 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let text = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8";
         app.input = text.chars().collect();
-        app.pastes.push(PastedSpan { start: 0, end: app.input.len(), id: 1, extra_lines: 7, image: None, expanded: false });
+        app.pastes.push(PastedSpan {
+            start: 0,
+            end: app.input.len(),
+            id: 1,
+            extra_lines: 7,
+            image: None,
+            expanded: false,
+        });
         app.cursor = 0;
         t.draw(|f| app.draw(f)).unwrap();
-        assert!(app.paste_preview_area.width > 0, "cursor on the chip draws the preview");
+        assert!(
+            app.paste_preview_area.width > 0,
+            "cursor on the chip draws the preview"
+        );
         // Enter expands instead of sending
         app.key(KeyCode::Enter.into(), &mut serve);
         assert!(app.pastes[0].expanded);
         assert!(serve.sent.is_empty(), "Enter on a chip expands, not sends");
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.paste_preview_area.width, 0, "expanded text needs no preview");
+        assert_eq!(
+            app.paste_preview_area.width, 0,
+            "expanded text needs no preview"
+        );
         // hover previews too, even with the cursor elsewhere
         let mut app = App::new();
         let mut serve = Serve::mock();
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         app.input = text.chars().collect();
-        app.pastes.push(PastedSpan { start: 0, end: app.input.len(), id: 1, extra_lines: 7, image: None, expanded: false });
+        app.pastes.push(PastedSpan {
+            start: 0,
+            end: app.input.len(),
+            id: 1,
+            extra_lines: 7,
+            image: None,
+            expanded: false,
+        });
         app.cursor = app.input.len();
         t.draw(|f| app.draw(f)).unwrap();
         assert_eq!(app.paste_preview_area.width, 0);
@@ -25038,12 +29219,23 @@ mod tests {
         let block: String = (1..=7).map(|i| format!("- 问题{i}\n")).collect();
         app.stream = format!("?todos\n{block}");
         app.commit_stream();
-        let sugg = app.todos.iter().filter(|t| matches!(&t.kind, TodoKind::Suggest { .. })).count();
+        let sugg = app
+            .todos
+            .iter()
+            .filter(|t| matches!(&t.kind, TodoKind::Suggest { .. }))
+            .count();
         assert_eq!(sugg, 7, "all items land in /todo");
         assert!(app.lines.iter().any(|l| l.text.contains("已记入待办 7 项")));
         assert!(app.lines.iter().any(|l| l.text.contains("5. 问题5")));
-        assert!(!app.lines.iter().any(|l| l.text.contains("6. 问题6")), "chat previews only five");
-        assert!(app.lines.iter().any(|l| l.text.contains("其余 2 项已入待办")));
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("6. 问题6")),
+            "chat previews only five"
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("其余 2 项已入待办"))
+        );
     }
 
     #[test]
@@ -25062,7 +29254,10 @@ mod tests {
         let p = app.popup.as_ref().expect("path list");
         assert!(matches!(p.kind, PopKind::Arg));
         assert!(p.items.iter().any(|i| i == "alpha/"), "{:?}", p.items);
-        assert!(!p.items.iter().any(|i| i.contains("alpha.txt")), "files are not cd targets");
+        assert!(
+            !p.items.iter().any(|i| i.contains("alpha.txt")),
+            "files are not cd targets"
+        );
         // Enter switches to the highlighted dir
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -25081,10 +29276,23 @@ mod tests {
     #[test]
     fn lsp_calls_summarize_op_path_line_and_symbol() {
         let s = |v: Value| App::call_summary(&v);
-        assert_eq!(s(json!({"op": "definition", "path": "src/a.ts", "line": 12, "symbol": "add"})), "definition · src/a.ts:12 add");
-        assert_eq!(s(json!({"op": "workspace_symbols", "path": "src/a.ts", "query": "Lsp"})), "workspace_symbols · src/a.ts Lsp");
-        assert_eq!(s(json!({"op": "symbols", "path": "src/a.ts"})), "symbols · src/a.ts");
-        assert_eq!(s(json!({"path": "src/a.ts"})), "src/a.ts", "other tools unchanged");
+        assert_eq!(
+            s(json!({"op": "definition", "path": "src/a.ts", "line": 12, "symbol": "add"})),
+            "definition · src/a.ts:12 add"
+        );
+        assert_eq!(
+            s(json!({"op": "workspace_symbols", "path": "src/a.ts", "query": "Lsp"})),
+            "workspace_symbols · src/a.ts Lsp"
+        );
+        assert_eq!(
+            s(json!({"op": "symbols", "path": "src/a.ts"})),
+            "symbols · src/a.ts"
+        );
+        assert_eq!(
+            s(json!({"path": "src/a.ts"})),
+            "src/a.ts",
+            "other tools unchanged"
+        );
     }
 
     #[test]
@@ -25100,9 +29308,20 @@ mod tests {
         .map(|s| s.to_string())
         .collect();
         // substring of the name first (shorter path wins), then subsequences
-        assert_eq!(fuzzy_files("search", &files), vec!["src/core/tools/search.ts", "tests/search-tools.test.ts"]);
-        assert_eq!(fuzzy_files("SRV", &files), vec!["src/serve.ts"], "case-insensitive subsequence of the name");
-        assert_eq!(fuzzy_files("coctx", &files), vec!["src/core/context.ts"], "subsequence across directories");
+        assert_eq!(
+            fuzzy_files("search", &files),
+            vec!["src/core/tools/search.ts", "tests/search-tools.test.ts"]
+        );
+        assert_eq!(
+            fuzzy_files("SRV", &files),
+            vec!["src/serve.ts"],
+            "case-insensitive subsequence of the name"
+        );
+        assert_eq!(
+            fuzzy_files("coctx", &files),
+            vec!["src/core/context.ts"],
+            "subsequence across directories"
+        );
         assert!(fuzzy_files("zzz", &files).is_empty());
         assert!(fuzzy_files("", &files).is_empty());
     }
@@ -25124,19 +29343,45 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.serve_cwd = Some(base.clone());
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE), &mut serve);
-        let items = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
-        assert_eq!(items, vec!["@.hidden".to_string(), "@README.md".to_string(), "@docs/".to_string(), "@notes.md".to_string()], "the list is there the moment @ is typed");
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE),
+            &mut serve,
+        );
+        let items = app
+            .popup
+            .as_ref()
+            .map(|p| p.items.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            items,
+            vec![
+                "@.hidden".to_string(),
+                "@README.md".to_string(),
+                "@docs/".to_string(),
+                "@notes.md".to_string()
+            ],
+            "the list is there the moment @ is typed"
+        );
         // each letter narrows it; a path that ends with '/' lists that directory
         for c in "do".chars() {
-            app.key(crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &mut serve);
+            app.key(
+                crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut serve,
+            );
         }
-        assert_eq!(app.popup.as_ref().map(|p| p.items.clone()), Some(vec!["@docs/".to_string()]));
+        assert_eq!(
+            app.popup.as_ref().map(|p| p.items.clone()),
+            Some(vec!["@docs/".to_string()])
+        );
         // the same for a bare @ after other words, cursor at the end
         app.input = "see @".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        assert_eq!(app.popup.as_ref().map(|p| p.items.len()), Some(4), "@ at the end of a sentence lists too");
+        assert_eq!(
+            app.popup.as_ref().map(|p| p.items.len()),
+            Some(4),
+            "@ at the end of a sentence lists too"
+        );
         // a space after it closes it: the cursor is no longer in the @token
         app.input = "see @ ".chars().collect();
         app.cursor = app.input.len();
@@ -25162,7 +29407,11 @@ mod tests {
         std::fs::write(base.join(".gitignore"), "ignored/\n").unwrap();
         std::fs::create_dir_all(base.join("ignored")).unwrap();
         std::fs::write(base.join("ignored/handout.rs"), "x").unwrap();
-        let ok = Command::new("git").args(["init", "-q"]).current_dir(&base).status().is_ok_and(|s| s.success());
+        let ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&base)
+            .status()
+            .is_ok_and(|s| s.success());
         if !ok {
             return; // no git on this machine
         }
@@ -25171,12 +29420,25 @@ mod tests {
         app.input = "look at @hand".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        let items = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+        let items = app
+            .popup
+            .as_ref()
+            .map(|p| p.items.clone())
+            .unwrap_or_default();
         // the directory's own prefix match first, then the nested file; git-ignored files stay out
-        assert_eq!(items, vec!["@hand.txt".to_string(), "@src/deep/er/handler.rs".to_string()]);
+        assert_eq!(
+            items,
+            vec![
+                "@hand.txt".to_string(),
+                "@src/deep/er/handler.rs".to_string()
+            ]
+        );
         app.popup.as_mut().unwrap().sel = 1;
         app.accept_popup();
-        assert_eq!(app.input.iter().collect::<String>(), "look at @src/deep/er/handler.rs");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "look at @src/deep/er/handler.rs"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -25187,18 +29449,31 @@ mod tests {
         app.mode = "ask".into();
         let ask = app.mode_color();
         let shift_tab = || crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
-        let sent = |serve: &Serve, i: usize| -> Value { serde_json::from_str(&serve.sent[i]).unwrap() };
+        let sent =
+            |serve: &Serve, i: usize| -> Value { serde_json::from_str(&serve.sent[i]).unwrap() };
         // ask → plan: plan goes on over the permission mode, at once, no picker
         app.key(shift_tab(), &mut serve);
         assert!(app.picker.is_none(), "no dialog");
-        assert_eq!((sent(&serve, 0)["cmd"].as_str(), sent(&serve, 0)["on"].as_bool()), (Some("set_plan"), Some(true)));
+        assert_eq!(
+            (
+                sent(&serve, 0)["cmd"].as_str(),
+                sent(&serve, 0)["on"].as_bool()
+            ),
+            (Some("set_plan"), Some(true))
+        );
         assert!(app.plan_mode);
         assert_eq!(app.mode, "ask", "plan leaves the permission mode alone");
         assert_ne!(app.mode_color(), ask, "plan has its own accent");
         // plan → confirm: plan off, then the mode
         app.key(shift_tab(), &mut serve);
         assert_eq!(sent(&serve, 1)["on"], false);
-        assert_eq!((sent(&serve, 2)["cmd"].as_str(), sent(&serve, 2)["mode"].as_str()), (Some("set_mode"), Some("confirm")));
+        assert_eq!(
+            (
+                sent(&serve, 2)["cmd"].as_str(),
+                sent(&serve, 2)["mode"].as_str()
+            ),
+            (Some("set_mode"), Some("confirm"))
+        );
         assert!(!app.plan_mode);
         // confirm → readonly → ask: quick presses keep stepping before serve answers
         app.key(shift_tab(), &mut serve);
@@ -25220,9 +29495,15 @@ mod tests {
         let mut serve = Serve::mock();
         app.mode = "ask".into();
         app.plan_mode = true;
-        app.key(crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+            &mut serve,
+        );
         let set_mode: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        app.frame(json!({"type": "result", "id": set_mode["id"], "ok": false, "error": "nope"}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": set_mode["id"], "ok": false, "error": "nope"}),
+            &mut serve,
+        );
         let status: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(status["cmd"], "status");
         app.frame(
@@ -25236,7 +29517,12 @@ mod tests {
     fn mode_accents_are_distinct_and_plan_wins() {
         for theme in [Theme::dark(), Theme::light()] {
             let c = |m: &str, p| theme.mode_color(m, p);
-            let all = [c("ask", false), c("auto", false), c("readonly", false), c("ask", true)];
+            let all = [
+                c("ask", false),
+                c("auto", false),
+                c("readonly", false),
+                c("ask", true),
+            ];
             for (i, a) in all.iter().enumerate() {
                 for b in &all[i + 1..] {
                     assert_ne!(a, b);
@@ -25269,13 +29555,20 @@ mod tests {
         assert_eq!(app.input_text_top(), top + 1);
         let footer = text(&tall, top + 3);
         assert!(footer.starts_with("/work/x:tango/x"), "footer: {footer}");
-        assert!(footer.contains("auto") && footer.contains("claude-opus-5-5"), "footer buttons: {footer}");
+        assert!(
+            footer.contains("auto") && footer.contains("claude-opus-5-5"),
+            "footer buttons: {footer}"
+        );
         let b = tall.backend().buffer();
         // the border is plain frame on the terminal's own background — the tint is interior
         // only, never the frame's; the mode colour lives in the footer, not on the box
         let frame_fg = b[(40, top + 2)].fg; // a dash of the bottom border
         assert_eq!(b[(0, top + 1)].fg, frame_fg);
-        assert_ne!(b[(0, top + 1)].bg, app.theme.input_bg(), "no tint on the border");
+        assert_ne!(
+            b[(0, top + 1)].bg,
+            app.theme.input_bg(),
+            "no tint on the border"
+        );
         assert_eq!(b[(40, top + 1)].bg, app.theme.input_bg());
 
         let mut short = Terminal::new(TestBackend::new(80, 20)).unwrap();
@@ -25303,7 +29596,10 @@ mod tests {
             .iter()
             .map(|s| s.content.to_string())
             .collect();
-        assert!(text.starts_with("plan · "), "footer shows plan mode: {text}");
+        assert!(
+            text.starts_with("plan · "),
+            "footer shows plan mode: {text}"
+        );
         app.run_slash("/plan", &mut serve);
         let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(sent2["on"], false);
@@ -25334,7 +29630,10 @@ mod tests {
         app.key(KeyCode::Tab.into(), &mut serve);
         assert_eq!(typed(&app), "/effort high");
         // GLM-5.4: low high max, high in use
-        app.efforts = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        app.efforts = ["low", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         app.effort = "high".into();
         app.clear_input();
         type_str(&mut app, &mut serve, "/effort ");
@@ -25342,7 +29641,12 @@ mod tests {
         assert_eq!(pop.items, vec!["low", "high (当前)", "max", "off"]);
         assert_eq!(
             pop.descs,
-            vec!["轻度推理", "增强推理", "最深推理", "不发参数 · 用服务商的默认"]
+            vec![
+                "轻度推理",
+                "增强推理",
+                "最深推理",
+                "不发参数 · 用服务商的默认"
+            ]
         );
         // a level this model does not take is not offered
         app.clear_input();
@@ -25371,14 +29675,25 @@ mod tests {
     fn effort_tab_after_the_space_cycles_the_levels() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.efforts = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        app.efforts = ["low", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         app.arg_models = vec!["a/m1".into(), "a/m2".into(), "a/m3".into()];
         // the natural way: "/effort" Tab completes the command and opens its menu, each further
         // Tab is the next level, Shift+Tab the previous one, round and round
         type_str(&mut app, &mut serve, "/effort");
         app.key(KeyCode::Tab.into(), &mut serve);
         assert_eq!(typed(&app), "/effort ");
-        assert_eq!(app.popup.as_ref().map(|p| p.items.clone()), Some(vec!["low".to_string(), "high".to_string(), "max".to_string(), "off (当前)".to_string()]));
+        assert_eq!(
+            app.popup.as_ref().map(|p| p.items.clone()),
+            Some(vec![
+                "low".to_string(),
+                "high".to_string(),
+                "max".to_string(),
+                "off (当前)".to_string()
+            ])
+        );
         for want in ["low", "high", "max", "off", "low"] {
             app.key(KeyCode::Tab.into(), &mut serve);
             assert_eq!(typed(&app), format!("/effort {want}"));
@@ -25397,8 +29712,17 @@ mod tests {
         app.key(KeyCode::Esc.into(), &mut serve);
         assert!(app.popup.is_none());
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(typed(&app), "/model a/m2", "opening the menu inserts nothing");
-        assert!(app.popup.as_ref().is_some_and(|p| p.items.len() == 3 && !p.cycling), "the whole menu, with what is typed highlighted");
+        assert_eq!(
+            typed(&app),
+            "/model a/m2",
+            "opening the menu inserts nothing"
+        );
+        assert!(
+            app.popup
+                .as_ref()
+                .is_some_and(|p| p.items.len() == 3 && !p.cycling),
+            "the whole menu, with what is typed highlighted"
+        );
         // the next Tab keeps that row (it is the selected one), the one after moves on
         app.key(KeyCode::Tab.into(), &mut serve);
         assert_eq!(typed(&app), "/model a/m2");
@@ -25419,7 +29743,10 @@ mod tests {
         app.key(KeyCode::Down.into(), &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["level"].as_str()), (Some("set_effort"), Some("max")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["level"].as_str()),
+            (Some("set_effort"), Some("max"))
+        );
     }
 
     /// the interface language is per thread: set one for a block, put the old one back
@@ -25432,7 +29759,11 @@ mod tests {
     }
 
     fn chat_lines(app: &App) -> String {
-        app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+        app.lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn last_sent(serve: &Serve) -> Value {
@@ -25447,25 +29778,48 @@ mod tests {
         // until serve says otherwise: what auto picks (Chinese, in the tests)
         assert_eq!(app.language, Language::Auto);
         assert_eq!(exit_hint(), "再按一次 Ctrl+C 退出");
-        assert_eq!(app.choice_title(), "❓ Tango 在等你选择", "no prompt yet: the interface's language");
-        app.frame(json!({"type": "hello", "language": "en", "model": "m/a", "mode": "ask"}), &mut serve);
+        assert_eq!(
+            app.choice_title(),
+            "❓ Tango 在等你选择",
+            "no prompt yet: the interface's language"
+        );
+        app.frame(
+            json!({"type": "hello", "language": "en", "model": "m/a", "mode": "ask"}),
+            &mut serve,
+        );
         assert_eq!((app.language, app.language_pinned), (Language::En, false));
         assert_eq!(exit_hint(), "Press Ctrl+C again to exit");
         assert_eq!(app.choice_title(), "❓ Tango is waiting for your choice");
         assert_eq!(App::tip_for(37), TIPS[1].1);
-        let effort = slash_pairs().into_iter().find(|(c, _)| *c == "/effort [档位|off]");
-        assert!(effort.is_some_and(|(_, d)| d.starts_with("Show or set the reasoning effort")), "{effort:?}");
+        let effort = slash_pairs()
+            .into_iter()
+            .find(|(c, _)| *c == "/effort [档位|off]");
+        assert!(
+            effort.is_some_and(|(_, d)| d.starts_with("Show or set the reasoning effort")),
+            "{effort:?}"
+        );
         // --language (launch set it before hello): the setting is not shown
         let mut pinned = App::new();
         pinned.language_pinned = true;
         pinned.language = Language::En;
-        with_lang(Lang::En, || pinned.frame(json!({"type": "hello", "language": "zh"}), &mut serve));
-        assert_eq!((pinned.language, pinned.language_pinned), (Language::En, true));
+        with_lang(Lang::En, || {
+            pinned.frame(json!({"type": "hello", "language": "zh"}), &mut serve)
+        });
+        assert_eq!(
+            (pinned.language, pinned.language_pinned),
+            (Language::En, true)
+        );
         // the setting auto: the environment decides, which the tests cannot (they are Chinese)
         let mut auto = App::new();
-        with_lang(Lang::En, || auto.frame(json!({"type": "hello", "language": "auto"}), &mut serve));
+        with_lang(Lang::En, || {
+            auto.frame(json!({"type": "hello", "language": "auto"}), &mut serve)
+        });
         assert_eq!(auto.language, Language::Auto);
-        assert_eq!(exit_hint(), "Press Ctrl+C again to exit", "auto keeps what the environment told this thread");
+        assert_eq!(
+            exit_hint(),
+            "Press Ctrl+C again to exit",
+            "auto keeps what the environment told this thread"
+        );
         crate::lang::set(Lang::Zh);
     }
 
@@ -25485,17 +29839,29 @@ mod tests {
         mouse(&mut app, &mut serve, MouseEventKind::Moved, pop.x + 3, row2);
         assert_eq!(app.picker.as_ref().unwrap().sel, 2, "hover selects");
         // a click outside closes it (the unified dropdown rule)
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 1, 1);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            1,
+        );
         assert!(app.picker.is_none(), "click outside closes");
         // reopen: an instant number key picks at once (3 = en)
         app.run_slash("/language", &mut serve);
         app.key(KeyCode::Char('3').into(), &mut serve);
         assert!(app.picker.is_none(), "the number picked and closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["language"].as_str()), (Some("set_language"), Some("en")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["language"].as_str()),
+            (Some("set_language"), Some("en"))
+        );
         // a filterable picker (model) keeps digits as typing, not instant picks
         app.run_slash("/theme", &mut serve);
-        assert!(app.picker.as_ref().is_some_and(|p| !p.filterable()), "theme is a plain list too");
+        assert!(
+            app.picker.as_ref().is_some_and(|p| !p.filterable()),
+            "theme is a plain list too"
+        );
     }
 
     #[test]
@@ -25507,38 +29873,67 @@ mod tests {
         app.run_slash("/language", &mut serve);
         let p = app.picker.as_ref().unwrap();
         assert!(p.kind == PickerKind::Language);
-        let rows: Vec<(&str, &str, bool)> =
-            p.items.iter().map(|i| (i.id.as_str(), i.label.as_str(), i.current)).collect();
-        assert_eq!(rows, vec![("auto", "自动", true), ("zh", "中文", false), ("en", "English", false)]);
+        let rows: Vec<(&str, &str, bool)> = p
+            .items
+            .iter()
+            .map(|i| (i.id.as_str(), i.label.as_str(), i.current))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("auto", "自动", true),
+                ("zh", "中文", false),
+                ("en", "English", false)
+            ]
+        );
         // Enter on a row is /language <that row>
         app.key(KeyCode::Down.into(), &mut serve);
         app.key(KeyCode::Down.into(), &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent = last_sent(&serve);
-        assert_eq!((sent["cmd"].as_str(), sent["language"].as_str()), (Some("set_language"), Some("en")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["language"].as_str()),
+            (Some("set_language"), Some("en"))
+        );
         assert!(app.picker.is_none(), "the picker closed on Enter");
         // serve's answer switches this run too, and says so in the new language
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}),
+            &mut serve,
+        );
         assert_eq!((app.language, app.language_pinned), (Language::En, false));
-        assert!(chat_lines(&app).contains("Language → English"), "{}", chat_lines(&app));
+        assert!(
+            chat_lines(&app).contains("Language → English"),
+            "{}",
+            chat_lines(&app)
+        );
         assert_eq!(exit_hint(), "Press Ctrl+C again to exit");
         // --language stops overriding once /language was used
         app.language_pinned = true;
         app.run_slash("/language en", &mut serve);
         let sent = last_sent(&serve);
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "en"}}),
+            &mut serve,
+        );
         assert!(!app.language_pinned);
         // a locale is stored as its language
         app.run_slash("/language ZH_cn.UTF-8", &mut serve);
         let sent = last_sent(&serve);
         assert_eq!(sent["language"], "zh");
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "zh"}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "zh"}}),
+            &mut serve,
+        );
         assert_eq!(exit_hint(), "再按一次 Ctrl+C 退出");
         assert!(chat_lines(&app).contains("界面语言 → 中文"));
         // auto: what the environment picks, said in it
         app.run_slash("/language auto", &mut serve);
         let sent = last_sent(&serve);
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "auto"}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"language": "auto"}}),
+            &mut serve,
+        );
         assert!(chat_lines(&app).contains("界面语言 → auto · 当前 中文"));
         // not a language: the usage line, nothing sent
         let n = serve.sent.len();
@@ -25551,7 +29946,10 @@ mod tests {
     fn language_every_surface_has_both_texts() {
         use crate::lang::Lang;
         // what was Chinese only before, and English only before, reads right in the other one
-        assert_eq!(with_lang(Lang::En, || exit_hint()), "Press Ctrl+C again to exit");
+        assert_eq!(
+            with_lang(Lang::En, || exit_hint()),
+            "Press Ctrl+C again to exit"
+        );
         assert_eq!(with_lang(Lang::Zh, || exit_hint()), "再按一次 Ctrl+C 退出");
         let en = with_lang(Lang::En, || slash_pairs());
         let zh = with_lang(Lang::Zh, || slash_pairs());
@@ -25562,7 +29960,11 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         with_lang(Lang::En, || app.run_slash("/add_dir", &mut serve));
-        assert!(chat_lines(&app).contains("usage: /add_dir <dir>"), "{}", chat_lines(&app));
+        assert!(
+            chat_lines(&app).contains("usage: /add_dir <dir>"),
+            "{}",
+            chat_lines(&app)
+        );
         // the renamed commands are left out of the completion, in both languages
         for lang in [Lang::Zh, Lang::En] {
             crate::lang::set(lang);
@@ -25571,19 +29973,35 @@ mod tests {
             app.cursor = app.input.len();
             app.refresh_popup();
             let items: Vec<String> = app.popup.as_ref().unwrap().items.clone();
-            assert!(items.contains(&"/subagent <task>".to_string()), "{lang:?}: {items:?}");
-            assert!(!items.contains(&"/subtask".to_string()), "{lang:?}: {items:?}");
+            assert!(
+                items.contains(&"/subagent <task>".to_string()),
+                "{lang:?}: {items:?}"
+            );
+            assert!(
+                !items.contains(&"/subtask".to_string()),
+                "{lang:?}: {items:?}"
+            );
             // /handoff is the old name of /share: works, but not offered
             app.input = "/hand".chars().collect();
             app.cursor = app.input.len();
             app.refresh_popup();
-            let items: Vec<String> = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
-            assert!(!items.iter().any(|i| i.starts_with("/handoff")), "{lang:?}: {items:?}");
+            let items: Vec<String> = app
+                .popup
+                .as_ref()
+                .map(|p| p.items.clone())
+                .unwrap_or_default();
+            assert!(
+                !items.iter().any(|i| i.starts_with("/handoff")),
+                "{lang:?}: {items:?}"
+            );
             app.input = "/sha".chars().collect();
             app.cursor = app.input.len();
             app.refresh_popup();
             let items: Vec<String> = app.popup.as_ref().unwrap().items.clone();
-            assert!(items.iter().any(|i| i.starts_with("/share")), "{lang:?}: {items:?}");
+            assert!(
+                items.iter().any(|i| i.starts_with("/share")),
+                "{lang:?}: {items:?}"
+            );
         }
         crate::lang::set(Lang::Zh);
     }
@@ -25592,12 +30010,18 @@ mod tests {
     fn effort_enter_runs_the_highlighted_level() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.efforts = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        app.efforts = ["low", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         // "/effort h" + Enter: "h" is no level, the highlighted row (high) is what runs
         type_str(&mut app, &mut serve, "/effort h");
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["level"].as_str()), (Some("set_effort"), Some("high")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["level"].as_str()),
+            (Some("set_effort"), Some("high"))
+        );
         assert!(app.popup.is_none() && typed(&app).is_empty());
         // the open menu: ↓ ↓ from "low" lands on "max" (low, high, max, off), Enter sets it
         type_str(&mut app, &mut serve, "/effort ");
@@ -25605,12 +30029,18 @@ mod tests {
         app.key(KeyCode::Down.into(), &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["level"].as_str()), (Some("set_effort"), Some("max")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["level"].as_str()),
+            (Some("set_effort"), Some("max"))
+        );
         // /mode too
         type_str(&mut app, &mut serve, "/mode re");
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["mode"].as_str()), (Some("set_mode"), Some("readonly")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["mode"].as_str()),
+            (Some("set_mode"), Some("readonly"))
+        );
         // a level typed in full with the menu closed runs as typed
         type_str(&mut app, &mut serve, "/effort low");
         app.key(KeyCode::Enter.into(), &mut serve);
@@ -25636,7 +30066,13 @@ mod tests {
             {"id": "x/gemma", "platform": "x", "keyed": true, "contextWindow": 0, "efforts": []}
         ]}});
         app.frame(models, &mut serve);
-        let shown = |app: &App, id: &str| app.picker.as_ref().unwrap().effort_shown(id).map(str::to_string);
+        let shown = |app: &App, id: &str| {
+            app.picker
+                .as_ref()
+                .unwrap()
+                .effort_shown(id)
+                .map(str::to_string)
+        };
         // the level in use beside the current model, off beside the others, nothing on a switch-only model
         assert_eq!(shown(&app, "zhipu-plan/glm-5.4"), Some("high".into()));
         assert_eq!(shown(&app, "apikeyfan/claude-opus-5-5"), Some("off".into()));
@@ -25655,15 +30091,24 @@ mod tests {
         for _ in 0..3 {
             app.key(KeyCode::Right.into(), &mut serve);
         }
-        assert_eq!(shown(&app, "apikeyfan/claude-opus-5-5"), Some("high".into()));
+        assert_eq!(
+            shown(&app, "apikeyfan/claude-opus-5-5"),
+            Some("high".into())
+        );
         // ↓ to a model without levels: the arrows do nothing; Enter switches without an effort
         app.key(KeyCode::Down.into(), &mut serve);
         app.key(KeyCode::Right.into(), &mut serve);
         assert_eq!(shown(&app, "x/gemma"), None);
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["modelId"].as_str()), (Some("set_model"), Some("x/gemma")));
-        assert!(sent.get("effort").is_none(), "nothing chosen beside it: no effort field");
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["modelId"].as_str()),
+            (Some("set_model"), Some("x/gemma"))
+        );
+        assert!(
+            sent.get("effort").is_none(),
+            "nothing chosen beside it: no effort field"
+        );
     }
 
     #[test]
@@ -25676,12 +30121,22 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "shell");
         assert_eq!(sent["command"], "echo hi");
-        assert!(app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("! echo hi")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("! echo hi"))
+        );
         assert!(!app.busy, "a shell escape is not a model turn");
         assert!(app.input.is_empty(), "the input cleared");
         // the result shows the output
-        app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"output":"hi\n","code":0}}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("hi")), "output shown");
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{"output":"hi\n","code":0}}),
+            &mut serve,
+        );
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("hi")),
+            "output shown"
+        );
         // a lone ! sends nothing
         let n = serve.sent.len();
         app.input = "!".chars().collect();
@@ -25694,7 +30149,8 @@ mod tests {
     fn model_command_takes_an_effort_and_a_session_only_flag() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        let last = |serve: &Serve| serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap();
+        let last =
+            |serve: &Serve| serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap();
         // /model <model> <effort>: both ride along, saved as the default
         app.run_slash("/model glm54 high", &mut serve);
         let sent = last(&serve);
@@ -25720,7 +30176,10 @@ mod tests {
         assert_eq!(sent["save"], false);
         // the reply says which it was
         app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"model":"zhipu-plan/glm-5.4","effort":"max","efforts":["low","high","max"],"saved":false}}), &mut serve);
-        assert!(app.lines.iter().any(|l| l.text.contains("仅本会话")), "session-only noted");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("仅本会话")),
+            "session-only noted"
+        );
     }
 
     #[test]
@@ -25728,7 +30187,10 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.model = "zhipu-plan/glm-5.4".into();
-        app.efforts = ["low", "high", "max"].iter().map(|s| s.to_string()).collect();
+        app.efforts = ["low", "high", "max"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         // bare /model asks serve for the list; the answer carries each model's levels
         app.run_slash("/model", &mut serve);
         let asked: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -25743,20 +30205,45 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(
-            (sent["cmd"].as_str(), sent["modelId"].as_str(), sent["effort"].as_str()),
+            (
+                sent["cmd"].as_str(),
+                sent["modelId"].as_str(),
+                sent["effort"].as_str()
+            ),
             (Some("set_model"), Some("zhipu-plan/glm-5.4"), Some("high"))
         );
         assert!(app.picker.is_none());
         let info = |app: &App| {
-            app.mode_model_spans(80).0.iter().map(|s| s.content.to_string()).collect::<String>()
+            app.mode_model_spans(80)
+                .0
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<String>()
         };
-        assert!(!info(&app).contains("effort"), "still off until serve answers: {}", info(&app));
-        let answer = |data: Value| json!({"type": "result", "id": sent["id"], "ok": true, "data": data});
-        app.frame(answer(json!({"model": "zhipu-plan/glm-5.4", "contextWindow": 200000,
-                               "effort": "high", "efforts": ["low", "high", "max"]})), &mut serve);
+        assert!(
+            !info(&app).contains("effort"),
+            "still off until serve answers: {}",
+            info(&app)
+        );
+        let answer =
+            |data: Value| json!({"type": "result", "id": sent["id"], "ok": true, "data": data});
+        app.frame(
+            answer(
+                json!({"model": "zhipu-plan/glm-5.4", "contextWindow": 200000,
+                               "effort": "high", "efforts": ["low", "high", "max"]}),
+            ),
+            &mut serve,
+        );
         assert_eq!(app.effort, "high");
-        assert!(info(&app).ends_with("glm-5.4 zhipu-plan · high"), "{}", info(&app));
-        assert!(app.mode_model_spans(80).1.iter().any(|&(t, _)| t == 2), "the level is its own footer segment");
+        assert!(
+            info(&app).ends_with("glm-5.4 zhipu-plan · high"),
+            "{}",
+            info(&app)
+        );
+        assert!(
+            app.mode_model_spans(80).1.iter().any(|&(t, _)| t == 2),
+            "the level is its own footer segment"
+        );
         // kept for this model: the level is still there after an /effort round trip through serve
         app.run_slash("/effort max", &mut serve);
         let set: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -25765,8 +30252,11 @@ mod tests {
         // …and gone once it is off
         app.run_slash("/effort off", &mut serve);
         let off: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        app.frame(json!({"type": "result", "id": off["id"], "ok": true,
-                         "data": {"effort": "off", "efforts": ["low", "high", "max"]}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": off["id"], "ok": true,
+                         "data": {"effort": "off", "efforts": ["low", "high", "max"]}}),
+            &mut serve,
+        );
         assert!(app.effort_memory.is_empty());
         assert!(info(&app).ends_with("glm-5.4 zhipu-plan"), "{}", info(&app));
     }
@@ -25789,19 +30279,37 @@ mod tests {
         assert_eq!(app.model, "mock/glm");
         assert_eq!(app.effort, "off");
         assert_eq!(app.efforts, vec!["low", "high", "max"]);
-        let text = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        assert!(text.contains("推理力度 medium 对 mock/glm 不适用，已关闭 · 可选 low · high · max · off"), "{text}");
+        let text = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text.contains(
+                "推理力度 medium 对 mock/glm 不适用，已关闭 · 可选 low · high · max · off"
+            ),
+            "{text}"
+        );
         // a level the model does not take: serve refuses it and the reason is shown
         app.run_slash("/effort medium", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["level"].as_str()), (Some("set_effort"), Some("medium")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["level"].as_str()),
+            (Some("set_effort"), Some("medium"))
+        );
         app.frame(
             json!({"type": "result", "id": sent["id"], "ok": false,
                    "error": "effort \"medium\": mock/glm takes low | high | max | off"}),
             &mut serve,
         );
         assert_eq!(app.effort, "off", "a refused level changes nothing");
-        assert!(app.lines.iter().any(|l| l.text.contains("takes low | high | max | off")), "{text}");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("takes low | high | max | off")),
+            "{text}"
+        );
         // bare /effort asks status: the level in use and what there is to pick
         app.run_slash("/effort", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[2]).unwrap();
@@ -25812,7 +30320,11 @@ mod tests {
             &mut serve,
         );
         assert_eq!(app.effort, "max");
-        assert!(app.lines.iter().any(|l| l.text == "推理力度：max · 可选 low · high · max · off"));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text == "推理力度：max · 可选 low · high · max · off")
+        );
     }
 
     #[test]
@@ -25825,15 +30337,27 @@ mod tests {
         app.notes_home = Some(dir.clone());
         app.run_slash("/todo 补登录的回归测试", &mut serve);
         app.run_slash("/todo 1", &mut serve);
-        assert_eq!(app.working_todo.as_deref(), Some("补登录的回归测试"), "it is being worked");
+        assert_eq!(
+            app.working_todo.as_deref(),
+            Some("补登录的回归测试"),
+            "it is being worked"
+        );
         // the verdict rides at the end of the model's sentence, with decoration around it
         app.stream = "登录用例已补上，跑过三轮 ?done".into();
         app.commit_stream();
         assert!(app.todos.is_empty(), "the note retired itself");
         let said: Vec<&str> = app.lines.iter().map(|l| l.text.as_str()).collect();
         assert!(said.iter().any(|t| t.contains("待办完成")), "{said:?}");
-        let kept: String = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        assert!(kept.contains("登录用例已补上"), "the sentence stays, the marker goes: {kept}");
+        let kept: String = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            kept.contains("登录用例已补上"),
+            "the sentence stays, the marker goes: {kept}"
+        );
         assert!(!kept.contains("?done"), "{kept}");
         // a marker in the middle of a sentence is not a verdict
         let mut app2 = App::new();
@@ -25842,18 +30366,34 @@ mod tests {
         app2.run_slash("/todo 1", &mut serve);
         app2.stream = "这条我先不动，按 ?done 的规矩等真正完成再标记。".into();
         app2.commit_stream();
-        assert_eq!(app2.todos.len(), 1, "a mention retires nothing: {:?}", app2.todos);
+        assert_eq!(
+            app2.todos.len(),
+            1,
+            "a mention retires nothing: {:?}",
+            app2.todos
+        );
         // and the file agrees with the list
         let mut again = App::new();
         again.notes_home = Some(dir.clone());
         again.load_notes();
         let key = app2.notes_key();
-        let saved: Value = serde_json::from_str(&fs::read_to_string(dir.join("todos.json")).unwrap()).unwrap();
-        let texts: Vec<String> = saved[key.as_str()].as_array().map(|a| a.iter().filter_map(|n| n["text"].as_str().map(str::to_string)).collect()).unwrap_or_default();
-        assert_eq!(texts, vec!["再看一眼 CI".to_string()], "only the unfinished one is saved");
+        let saved: Value =
+            serde_json::from_str(&fs::read_to_string(dir.join("todos.json")).unwrap()).unwrap();
+        let texts: Vec<String> = saved[key.as_str()]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|n| n["text"].as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert_eq!(
+            texts,
+            vec!["再看一眼 CI".to_string()],
+            "only the unfinished one is saved"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
-
 
     #[test]
     fn a_slash_in_the_todo_manager_reaches_the_input_instead_of_acting_on_a_row() {
@@ -25888,12 +30428,23 @@ mod tests {
         app.notes_home = Some(dir.clone());
         assert!(app.todo_persist, "shown by default");
         app.run_slash("/todo 修登录 bug", &mut serve);
-        let said: String = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        assert!(said.contains("/todo hide"), "the hint names the way out: {said}");
+        let said: String = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            said.contains("/todo hide"),
+            "the hint names the way out: {said}"
+        );
         // it is not repeated on every entry
         app.run_slash("/todo 补测试", &mut serve);
         assert_eq!(
-            app.lines.iter().filter(|l| l.text.contains("/todo hide")).count(),
+            app.lines
+                .iter()
+                .filter(|l| l.text.contains("/todo hide"))
+                .count(),
             1,
             "said once per session"
         );
@@ -25926,7 +30477,11 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/todo", &mut serve);
         assert!(!app.todo_manage);
-        assert!(app.lines.iter().any(|l| l.text.contains("暂无待办") || l.text.contains("No to-dos")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("暂无待办") || l.text.contains("No to-dos"))
+        );
 
         app.someday_items = vec![(1, "id".into(), "2026-01-01".into(), "later".into())];
         app.run_slash("/todo", &mut serve);
@@ -25944,7 +30499,10 @@ mod tests {
         app.todo_action(&mut serve, TodoAction::Drop(0));
 
         assert!(app.todos.is_empty());
-        assert!(!app.todo_manage, "the empty manager should close after its last row is deleted");
+        assert!(
+            !app.todo_manage,
+            "the empty manager should close after its last row is deleted"
+        );
     }
 
     #[test]
@@ -25963,15 +30521,33 @@ mod tests {
             .collect();
         let last = sent.last().unwrap();
         let text = last["text"].as_str().unwrap();
-        assert!(text.contains("补一条测试"), "the second entry went out: {text}");
+        assert!(
+            text.contains("补一条测试"),
+            "the second entry went out: {text}"
+        );
         assert!(!text.contains("修登录 bug"), "and not the first: {text}");
-        assert!(text.contains("?done"), "it is worked as a to-do task: {text}");
-        assert_eq!(last["display"].as_str(), Some("补一条测试"), "the chat shows the note alone");
+        assert!(
+            text.contains("?done"),
+            "it is worked as a to-do task: {text}"
+        );
+        assert_eq!(
+            last["display"].as_str(),
+            Some("补一条测试"),
+            "the chat shows the note alone"
+        );
         // out of range says so and sends nothing
         let before = serve.sent.len();
         app.run_slash("/todo 9", &mut serve);
-        assert_eq!(serve.sent.len(), before, "no prompt for a row that is not there");
-        assert!(app.lines.last().unwrap().text.contains("第 9 条"), "{:?}", app.lines.last().unwrap().text);
+        assert_eq!(
+            serve.sent.len(),
+            before,
+            "no prompt for a row that is not there"
+        );
+        assert!(
+            app.lines.last().unwrap().text.contains("第 9 条"),
+            "{:?}",
+            app.lines.last().unwrap().text
+        );
     }
 
     #[test]
@@ -26004,17 +30580,26 @@ mod tests {
             .collect();
         let joined = screen.join("\n");
         assert!(joined.contains("待办·备查"), "{screen:?}");
-        assert!(joined.contains("修登录bug"), "the to-do is shown: {screen:?}");
+        assert!(
+            joined.contains("修登录bug"),
+            "the to-do is shown: {screen:?}"
+        );
         assert!(joined.contains("matrix"), "the kept idea too: {screen:?}");
         // it is a layout row, not a cover: the chat ends where the panel begins
         assert!(app.todo_panel_area.height >= 3, "{:?}", app.todo_panel_area);
-        assert_eq!(app.chat_area.y + app.chat_area.height, app.todo_panel_area.y);
+        assert_eq!(
+            app.chat_area.y + app.chat_area.height,
+            app.todo_panel_area.y
+        );
         // and it stays out of the way of typing: no modal, the input keeps its rows
         assert!(app.modal_rect.is_none());
         app.run_slash("/todo hide", &mut serve);
         assert!(!app.todo_persist);
         term.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.todo_panel_area.height, 0, "the rows go back to the chat");
+        assert_eq!(
+            app.todo_panel_area.height, 0,
+            "the rows go back to the chat"
+        );
     }
 
     #[test]
@@ -26023,10 +30608,16 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/discuss", &mut serve);
         let said = app.lines.last().unwrap().text.clone();
-        assert!(said.contains("先讨论") || said.contains("discuss"), "{said}");
+        assert!(
+            said.contains("先讨论") || said.contains("discuss"),
+            "{said}"
+        );
         assert_eq!(app.input.iter().collect::<String>(), "/discuss ");
         assert_eq!(app.cursor, 9, "the cursor waits after the space");
-        assert!(serve.sent.is_empty(), "nothing goes out until the topic is typed");
+        assert!(
+            serve.sent.is_empty(),
+            "nothing goes out until the topic is typed"
+        );
 
         // the quick replies' 先讨论 row does exactly the same
         let mut app2 = App::new();
@@ -26056,7 +30647,11 @@ mod tests {
             (Some("discuss"), Some("on"), Some("先讲清楚要改哪几处")),
             "the switch goes first, and the words ride with it for serve to read a model out of them"
         );
-        assert_eq!(serve.sent.len(), 1, "the topic waits until the discussion is actually open");
+        assert_eq!(
+            serve.sent.len(),
+            1,
+            "the topic waits until the discussion is actually open"
+        );
         app.frame(
             json!({"type": "result", "id": on["id"], "ok": true, "data": {
                 "on": true, "mode": "readonly", "topic": "先讲清楚要改哪几处"
@@ -26071,7 +30666,11 @@ mod tests {
             (Some("prompt"), Some("先讲清楚要改哪几处")),
             "then the person's own words, not the brief"
         );
-        let segs: String = app.status_spans(200).iter().map(|s| s.content.to_string()).collect();
+        let segs: String = app
+            .status_spans(200)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
         assert!(segs.contains("discuss"), "{segs}");
 
         // a resumed session says so from its hello, before anything is typed
@@ -26084,24 +30683,45 @@ mod tests {
         assert_eq!(app2.discuss_effort_before.as_deref(), Some("high"));
         assert_eq!(app2.effort, "low");
         assert_eq!(app2.efforts, vec!["low"]);
-        let resumed_status: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
-        assert!(resumed_status.contains("borrowed/model") && resumed_status.contains("home/model"), "resume status explains the borrowed route: {resumed_status}");
-        let segs: String = app2.status_spans(200).iter().map(|s| s.content.to_string()).collect();
+        let resumed_status: String = app2
+            .status_spans(200)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
+        assert!(
+            resumed_status.contains("borrowed/model") && resumed_status.contains("home/model"),
+            "resume status explains the borrowed route: {resumed_status}"
+        );
+        let segs: String = app2
+            .status_spans(200)
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect();
         assert!(segs.contains("discuss") && segs.contains("flow"), "{segs}");
 
         // /discuss off returns the original model and effort in its result
         app.run_slash("/discuss off", &mut serve);
         let off: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((off["cmd"].as_str(), off["on"].as_str()), (Some("discuss"), Some("off")));
+        assert_eq!(
+            (off["cmd"].as_str(), off["on"].as_str()),
+            (Some("discuss"), Some("off"))
+        );
         app.frame(
             json!({"type": "result", "id": off["id"], "ok": true, "data": {"on": false, "mode": "ask", "model": "p/gpt", "modelBack": "p/gpt", "effort": "high", "efforts": ["high", "max"]}}),
             &mut serve,
         );
         assert!(!app.discuss_on);
         assert_eq!(app.model, "p/gpt");
-        assert_eq!(app.effort, "high", "the original model's effort is restored");
+        assert_eq!(
+            app.effort, "high",
+            "the original model's effort is restored"
+        );
         assert_eq!(app.efforts, vec!["high", "max"]);
-        assert!(!app.status_spans(200).iter().any(|s| s.content.contains("discuss")));
+        assert!(
+            !app.status_spans(200)
+                .iter()
+                .any(|s| s.content.contains("discuss"))
+        );
     }
 
     #[test]
@@ -26115,9 +30735,15 @@ mod tests {
             app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"on":true,"level":"auto"}}), &mut serve);
             assert!(app.flow_auto && app.flow_on);
         }
-        app.frame(json!({"type":"hello","protocol":1,"flow":true,"flowLevel":"auto"}), &mut serve);
+        app.frame(
+            json!({"type":"hello","protocol":1,"flow":true,"flowLevel":"auto"}),
+            &mut serve,
+        );
         let status = app.status_segments_text();
-        assert!(status.contains("按难度") || status.contains("flow auto"), "{status}");
+        assert!(
+            status.contains("按难度") || status.contains("flow auto"),
+            "{status}"
+        );
         app.frame(json!({"type":"hello","protocol":1,"flow":true}), &mut serve);
         assert!(app.flow_on && !app.flow_auto);
         app.run_slash("/flow auto model", &mut serve);
@@ -26125,9 +30751,15 @@ mod tests {
         assert_eq!(sent["on"], "auto model");
         app.frame(json!({"type":"result","id":sent["id"],"ok":true,"data":{"on":true,"level":"auto-model"}}), &mut serve);
         assert!(app.flow_model && !app.flow_auto);
-        app.frame(json!({"type":"hello","protocol":1,"flow":true,"flowLevel":"auto-model"}), &mut serve);
+        app.frame(
+            json!({"type":"hello","protocol":1,"flow":true,"flowLevel":"auto-model"}),
+            &mut serve,
+        );
         let status = app.status_segments_text();
-        assert!(status.contains("按难度+模型") || status.contains("flow auto model"), "{status}");
+        assert!(
+            status.contains("按难度+模型") || status.contains("flow auto model"),
+            "{status}"
+        );
     }
 
     #[test]
@@ -26145,7 +30777,11 @@ mod tests {
         assert_eq!(sent["cmd"], "flow");
         assert_eq!(sent["on"], "off");
         app.run_slash("/flow review", &mut serve);
-        assert_eq!(serve.sent.len(), 2, "/flow review waits for the running turn");
+        assert_eq!(
+            serve.sent.len(),
+            2,
+            "/flow review waits for the running turn"
+        );
         assert_eq!(app.deferred, vec!["/flow review"]);
         app.busy = false;
         app.run_deferred(&mut serve);
@@ -26235,9 +30871,16 @@ mod tests {
         };
         app.frame(hello(Some("abc")), &mut serve);
         assert_eq!(app.goal_text.as_deref(), Some("abc"));
-        assert!(app.status_spans(200).iter().any(|s| s.content.contains("●goal")));
+        assert!(
+            app.status_spans(200)
+                .iter()
+                .any(|s| s.content.contains("●goal"))
+        );
         app.frame(hello(None), &mut serve);
-        assert!(app.goal_text.is_none(), "another session without a goal: no badge");
+        assert!(
+            app.goal_text.is_none(),
+            "another session without a goal: no badge"
+        );
     }
 
     /// /goal abc, then a prompt, then Ctrl+C mid-turn: the round stops, the ●goal badge stays
@@ -26248,16 +30891,29 @@ mod tests {
         app.run_slash("/goal abc", &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"goal": "abc", "maxRounds": 20}}), &mut serve);
-        let badge = |app: &mut App| app.status_spans(200).iter().any(|s| s.content.contains("goal"));
+        let badge = |app: &mut App| {
+            app.status_spans(200)
+                .iter()
+                .any(|s| s.content.contains("goal"))
+        };
         assert!(badge(&mut app));
         // the new goal starts work at once: that turn is the one Ctrl+C interrupts
         assert!(app.busy, "/goal abc started a turn");
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            &mut serve,
+        );
         let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(last["cmd"], "interrupt");
-        assert!(app.goal_text.is_some() && badge(&mut app), "the goal outlives the interrupt");
+        assert!(
+            app.goal_text.is_some() && badge(&mut app),
+            "the goal outlives the interrupt"
+        );
         // the interrupted turn's end, and the status refresh after it, keep it too
-        app.frame(json!({"type": "result", "id": app.prompt_id, "ok": false, "error": "aborted"}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": false, "error": "aborted"}),
+            &mut serve,
+        );
         assert!(badge(&mut app), "still there once the round has stopped");
     }
 
@@ -26268,14 +30924,20 @@ mod tests {
         app.busy = true;
         app.run_slash("/goal 发布 0.3", &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "goal", "setting a goal is a state op: it goes out at once");
+        assert_eq!(
+            sent["cmd"], "goal",
+            "setting a goal is a state op: it goes out at once"
+        );
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"goal": "发布 0.3", "maxRounds": 20}}), &mut serve);
         assert_eq!(serve.sent.len(), 1, "the running turn is not overwritten");
         assert_eq!(app.local_queue[0].label.as_deref(), Some("开始：发布 0.3"));
         app.busy = false;
         app.turn_over(&mut serve);
         let kick: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((kick["cmd"].as_str(), kick["display"].as_str()), (Some("prompt"), Some("开始：发布 0.3")));
+        assert_eq!(
+            (kick["cmd"].as_str(), kick["display"].as_str()),
+            (Some("prompt"), Some("开始：发布 0.3"))
+        );
     }
 
     #[test]
@@ -26298,11 +30960,20 @@ mod tests {
         // a new goal goes to work at once: one prompt, shown as "Go: <goal>"
         let kick: Value = serde_json::from_str(&serve.sent[1]).unwrap();
         assert_eq!(kick["cmd"], "prompt");
-        assert!(kick["text"].as_str().unwrap().contains("完成示例"), "{kick}");
-        assert!(kick["text"].as_str().unwrap().contains("autopilot"), "{kick}");
+        assert!(
+            kick["text"].as_str().unwrap().contains("完成示例"),
+            "{kick}"
+        );
+        assert!(
+            kick["text"].as_str().unwrap().contains("autopilot"),
+            "{kick}"
+        );
         assert_eq!(kick["display"], "开始：完成示例");
         assert!(app.busy);
-        app.frame(json!({"type": "result", "id": kick["id"], "ok": true, "data": {}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": kick["id"], "ok": true, "data": {}}),
+            &mut serve,
+        );
         // bare /goal, max N, pause and resume adjust it: none of them starts a turn
         for sub in ["", "max 3", "pause", "resume"] {
             app.run_slash(&format!("/goal {sub}").trim_end().to_string(), &mut serve);
@@ -26357,7 +31028,11 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(200, 40)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let pop = app.picker_area;
-        assert!(pop.width >= 100, "picker {} columns wide on a 200-column terminal", pop.width);
+        assert!(
+            pop.width >= 100,
+            "picker {} columns wide on a 200-column terminal",
+            pop.width
+        );
         assert_eq!(pop.x, (200 - pop.width) / 2, "centered");
     }
 
@@ -26398,10 +31073,11 @@ mod tests {
         app.run_slash("/worktree rm", &mut serve);
         app.run_slash("/worktree merge", &mut serve);
         assert_eq!(serve.sent.len(), sent_before, "bare rm/merge send nothing");
-        assert!(app
-            .lines
-            .last()
-            .is_some_and(|l| l.text.contains("用法：/worktree merge")));
+        assert!(
+            app.lines
+                .last()
+                .is_some_and(|l| l.text.contains("用法：/worktree merge"))
+        );
     }
 
     #[test]
@@ -26428,14 +31104,20 @@ mod tests {
             app.key(tab, &mut serve);
             let list: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
             assert_eq!(list["cmd"], "worktree_list");
-            assert!(app.picker.is_none() && app.popup.is_none(), "nothing until the list is in");
+            assert!(
+                app.picker.is_none() && app.popup.is_none(),
+                "nothing until the list is in"
+            );
             app.frame(json!({"type": "result", "id": list["id"], "ok": true, "data": {"worktrees": [
                 {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 2, "createdAt": "t"},
                 {"name": "fix-login", "path": "/w/fix-login", "branch": "tango/fix-login", "dirty": 0, "createdAt": "t"}
             ]}}), &mut serve);
             let pop = app.popup.as_ref().expect("the names, once the list is in");
             assert_eq!(pop.items, ["exp1", "fix-login"]);
-            assert_eq!(pop.descs, ["tango/exp1 · 2 uncommitted", "tango/fix-login · clean"]);
+            assert_eq!(
+                pop.descs,
+                ["tango/exp1 · 2 uncommitted", "tango/fix-login · clean"]
+            );
             // Tab cycles the names in place: the subcommand in front stays
             app.key(tab, &mut serve);
             assert_eq!(input(&app), "/worktree merge exp1");
@@ -26444,7 +31126,10 @@ mod tests {
             // Enter on the row runs the command
             app.key(enter, &mut serve);
             let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_merge"), Some("fix-login")));
+            assert_eq!(
+                (sent["cmd"].as_str(), sent["name"].as_str()),
+                (Some("worktree_merge"), Some("fix-login"))
+            );
             // `new` takes a fresh name: Tab offers nothing and fetches nothing more
             let before = serve.sent.len();
             app.input = "/worktree new ".chars().collect();
@@ -26460,13 +31145,22 @@ mod tests {
             let before = serve.sent.len();
             app.key(enter, &mut serve);
             let sent: Value = serde_json::from_str(&serve.sent[before]).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_remove"), Some("exp1")));
+            assert_eq!(
+                (sent["cmd"].as_str(), sent["name"].as_str()),
+                (Some("worktree_remove"), Some("exp1"))
+            );
             // typing after the subcommand narrows the names as it goes (the list is cached)
             app.input = "/worktree rm e".chars().collect();
             app.cursor = app.input.len();
-            app.key(crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &mut serve);
+            app.key(
+                crossterm::event::KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+                &mut serve,
+            );
             assert_eq!(input(&app), "/worktree rm ex");
-            assert_eq!(app.popup.as_ref().expect("narrowed while typing").items, ["exp1"]);
+            assert_eq!(
+                app.popup.as_ref().expect("narrowed while typing").items,
+                ["exp1"]
+            );
             // nothing managed: no menu rather than an empty one
             let mut empty = App::new();
             empty.arg_worktrees_fetched = true;
@@ -26500,7 +31194,11 @@ mod tests {
         );
         assert_eq!(app.serve_cwd.as_deref(), Some(std::path::Path::new(path)));
         assert_eq!(app.serve_branch, "tango/exp2");
-        assert!(app.lines.iter().any(|l| l.text.contains("worktree 已创建") || l.text.contains("worktree created")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("worktree 已创建") || l.text.contains("worktree created"))
+        );
     }
 
     #[test]
@@ -26509,7 +31207,9 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         with_lang(crate::lang::Lang::En, || {
-            app.serve_cwd = Some(std::path::PathBuf::from("/Users/lucas/.tango/worktrees/on.cc/"));
+            app.serve_cwd = Some(std::path::PathBuf::from(
+                "/Users/lucas/.tango/worktrees/on.cc/",
+            ));
             app.run_slash("/worktree", &mut serve);
             let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
             let fresh = chrono_like_now();
@@ -26523,7 +31223,10 @@ mod tests {
             assert!(p.filterable(), "type to filter");
             // the session's own worktree is the current row, selected
             assert_eq!(p.sel, 1);
-            assert!(p.items[1].current && !p.items[0].current, "current is by path, trailing slash or not");
+            assert!(
+                p.items[1].current && !p.items[0].current,
+                "current is by path, trailing slash or not"
+            );
             assert!(p.items[0].warn, "uncommitted changes mark the row");
             assert!(!p.items[2].warn, "unknown is not a warning");
 
@@ -26531,19 +31234,49 @@ mod tests {
             let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
             let rows: Vec<String> = (0..40)
-                .map(|y| (0..120).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>())
+                .map(|y| {
+                    (0..120)
+                        .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
                 .collect();
-            let on = rows.iter().position(|r| r.contains("tango/on.cc") && r.contains("clean")).expect("on.cc's row");
-            assert!(rows[on].contains("on.cc ") && !rows[on].contains("you are here"), "the path row says it: {:?}", rows[on]);
-            assert!(rows[on + 1].contains("worktrees/on.cc") && rows[on + 1].contains("you are here"), "{:?}", rows[on + 1]);
+            let on = rows
+                .iter()
+                .position(|r| r.contains("tango/on.cc") && r.contains("clean"))
+                .expect("on.cc's row");
+            assert!(
+                rows[on].contains("on.cc ") && !rows[on].contains("you are here"),
+                "the path row says it: {:?}",
+                rows[on]
+            );
+            assert!(
+                rows[on + 1].contains("worktrees/on.cc") && rows[on + 1].contains("you are here"),
+                "{:?}",
+                rows[on + 1]
+            );
             let exp = rows.iter().position(|r| r.contains("tango/exp1")).unwrap();
             assert!(rows[exp].contains("2 uncommitted"), "{:?}", rows[exp]);
             let gone = rows.iter().position(|r| r.contains("tango/gone")).unwrap();
             assert!(rows[gone].contains("unknown"), "{:?}", rows[gone]);
             // the hint names the keys, and they are clickable buttons
-            let hint = rows.iter().find(|r| r.contains("m merge")).expect("the hint");
-            assert!(hint.contains("enter go there") && hint.contains("d remove") && hint.contains("n new"), "{hint}");
-            let keys: Vec<char> = app.hint_buttons.iter().filter_map(|(_, k)| match k.code { KeyCode::Char(c) => Some(c), _ => None }).collect();
+            let hint = rows
+                .iter()
+                .find(|r| r.contains("m merge"))
+                .expect("the hint");
+            assert!(
+                hint.contains("enter go there")
+                    && hint.contains("d remove")
+                    && hint.contains("n new"),
+                "{hint}"
+            );
+            let keys: Vec<char> = app
+                .hint_buttons
+                .iter()
+                .filter_map(|(_, k)| match k.code {
+                    KeyCode::Char(c) => Some(c),
+                    _ => None,
+                })
+                .collect();
             for c in ['m', 'd', 'n'] {
                 assert!(keys.contains(&c), "{c} is a button: {keys:?}");
             }
@@ -26557,16 +31290,27 @@ mod tests {
                 app.run_slash("/worktree", serve);
                 let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
                 let data: Value = serde_json::from_str(rows).unwrap();
-                app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": data}), serve);
+                app.frame(
+                    json!({"type": "result", "id": sent["id"], "ok": true, "data": data}),
+                    serve,
+                );
             };
-            list(&mut app, &mut serve, r#"{"worktrees": [
+            list(
+                &mut app,
+                &mut serve,
+                r#"{"worktrees": [
                 {"name": "exp1", "path": "/w/exp1", "branch": "tango/exp1", "dirty": 2, "createdAt": "2026-12-01T15:52:21.668Z"},
                 {"name": "on.cc", "path": "/Users/lucas/.tango/worktrees/on.cc", "branch": "tango/on.cc", "dirty": 0, "createdAt": "2026-12-01T15:52:21.668Z"}
-            ]}"#);
+            ]}"#,
+            );
             let m = crossterm::event::KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
             app.key(m, &mut serve);
             let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_merge"), Some("on.cc")), "the current row was selected");
+            assert_eq!(
+                (sent["cmd"].as_str(), sent["name"].as_str()),
+                (Some("worktree_merge"), Some("on.cc")),
+                "the current row was selected"
+            );
             assert!(app.picker.is_none());
 
             // reopened: d removes the row the pointer is on, after ↓ that is the next one
@@ -26579,7 +31323,10 @@ mod tests {
             let d = crossterm::event::KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE);
             app.key(d, &mut serve);
             let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("worktree_remove"), Some("on.cc")));
+            assert_eq!(
+                (sent["cmd"].as_str(), sent["name"].as_str()),
+                (Some("worktree_remove"), Some("on.cc"))
+            );
 
             // n: the dialog closes and `/worktree new ` sits in the input for the name
             app.run_slash("/worktree", &mut serve);
@@ -26606,18 +31353,32 @@ mod tests {
             let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             app.key(enter, &mut serve);
             let cd: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-            assert_eq!((cd["cmd"].as_str(), cd["dir"].as_str()), (Some("cd"), Some("/w/exp1")));
+            assert_eq!(
+                (cd["cmd"].as_str(), cd["dir"].as_str()),
+                (Some("cd"), Some("/w/exp1"))
+            );
             app.frame(json!({"type": "result", "id": cd["id"], "ok": true, "data": {"cwd": "/w/exp1", "branch": "tango/exp1"}}), &mut serve);
-            assert_eq!(app.serve_cwd.as_deref(), Some(std::path::Path::new("/w/exp1")));
+            assert_eq!(
+                app.serve_cwd.as_deref(),
+                Some(std::path::Path::new("/w/exp1"))
+            );
         });
     }
 
     /// an ISO timestamp a second ago, the shape serve writes
     fn chrono_like_now() -> String {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
         let (days, t) = (now / 86400, now % 86400);
         let (y, mo, dd) = civil_from_days(days as i64);
-        format!("{y:04}-{mo:02}-{dd:02}T{:02}:{:02}:{:02}Z", t / 3600, t / 60 % 60, t % 60)
+        format!(
+            "{y:04}-{mo:02}-{dd:02}T{:02}:{:02}:{:02}Z",
+            t / 3600,
+            t / 60 % 60,
+            t % 60
+        )
     }
 
     fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -26660,14 +31421,21 @@ mod tests {
         let sent3: Value = serde_json::from_str(&serve.sent[2]).unwrap();
         assert_eq!(sent3["cmd"], "stop_task");
         assert_eq!(sent3["task"], "abc", "the task id has its own field");
-        assert!(sent3["id"].is_u64(), "the request id stays the request's: {}", sent3["id"]);
+        assert!(
+            sent3["id"].is_u64(),
+            "the request id stays the request's: {}",
+            sent3["id"]
+        );
         // and so the reply finds its request
         app.frame(
             json!({"type": "result", "id": sent3["id"], "ok": true, "data": {"task": {"id": "abc", "status": "stopped"}}}),
             &mut serve,
         );
         assert!(app.pending.is_empty(), "the reply was matched");
-        assert!(app.lines.iter().any(|l| l.text.contains("后台任务已停止")), "and said so");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("后台任务已停止")),
+            "and said so"
+        );
     }
 
     #[test]
@@ -26701,7 +31469,11 @@ mod tests {
         app.input = "/sub".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        let offered = app.popup.as_ref().map(|p| p.items.clone()).unwrap_or_default();
+        let offered = app
+            .popup
+            .as_ref()
+            .map(|p| p.items.clone())
+            .unwrap_or_default();
         assert!(!offered.iter().any(|i| i == "/subtask"), "{offered:?}");
         app.input.clear();
         app.cursor = 0;
@@ -26721,11 +31493,22 @@ mod tests {
             &mut serve,
         );
         assert!(app.lines.iter().any(|l| l.text.contains("s1")));
-        let tone_of = |app: &App, needle: &str| app.lines.iter().find(|l| l.text.contains(needle)).map(|l| l.tone);
+        let tone_of = |app: &App, needle: &str| {
+            app.lines
+                .iter()
+                .find(|l| l.text.contains(needle))
+                .map(|l| l.tone)
+        };
         assert_eq!(tone_of(&app, "已派出"), Some(Tone::Subagent));
         // the write-back notice gets the subagent color; other notices stay muted
-        app.frame(json!({"type": "notice", "text": "⑂ subagent bg-1 完成：3+2=5"}), &mut serve);
-        app.frame(json!({"type": "notice", "text": "other status"}), &mut serve);
+        app.frame(
+            json!({"type": "notice", "text": "⑂ subagent bg-1 完成：3+2=5"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "notice", "text": "other status"}),
+            &mut serve,
+        );
         assert_eq!(tone_of(&app, "3+2=5"), Some(Tone::Subagent));
         assert_eq!(tone_of(&app, "other status"), Some(Tone::Muted));
         // …and keeps it after /resume, while the main agent's replies stay plain text
@@ -26776,22 +31559,40 @@ mod tests {
             &mut serve,
         );
         let v = app.viewer.as_ref().unwrap();
-        assert!(v.text.contains("https://api.githubcopilot.com/mcp/"), "remote servers show their URL");
+        assert!(
+            v.text.contains("https://api.githubcopilot.com/mcp/"),
+            "remote servers show their URL"
+        );
         assert!(v.text.contains("HTTP 401"), "and why they did not connect");
         assert!(v.text.contains("/mcp add context7") && v.text.contains("Library docs"));
-        assert!(v.text.contains("需要：a GitHub PAT"), "what the user must provide");
+        assert!(
+            v.text.contains("需要：a GitHub PAT"),
+            "what the user must provide"
+        );
         assert!(v.text.contains("✓ 已添加"), "the configured one is marked");
-        assert!(!v.text.contains("/mcp add github\n  "), "…but still listed under its add line");
+        assert!(
+            !v.text.contains("/mcp add github\n  "),
+            "…but still listed under its add line"
+        );
     }
 
     #[test]
     fn mcp_add_sends_the_name_and_tells_what_is_left() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        let chat_text = |a: &App| a.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let chat_text = |a: &App| {
+            a.lines
+                .iter()
+                .map(|l| l.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         app.run_slash("/mcp add context7", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["name"].as_str()), (Some("mcp_add"), Some("context7")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["name"].as_str()),
+            (Some("mcp_add"), Some("context7"))
+        );
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"added": "context7", "auth": "none"}}), &mut serve);
         assert!(chat_text(&app).contains("已添加 MCP context7"));
         assert!(chat_text(&app).contains("/restart"));
@@ -26964,16 +31765,27 @@ mod tests {
         app.input = "/model ".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        let p = app.popup.as_ref().expect("the menu is open: both groups and the model are listed");
+        let p = app
+            .popup
+            .as_ref()
+            .expect("the menu is open: both groups and the model are listed");
         assert_eq!(p.items.len(), 3, "{:?}", p.items);
-        let at = p.items.iter().position(|i| i == "smart").expect("smart is offered");
+        let at = p
+            .items
+            .iter()
+            .position(|i| i == "smart")
+            .expect("smart is offered");
         let said = |s: &str| p.descs[at].contains(s);
         assert!(
             said("尚未配置") || said("not set up"),
             "the note says it is not set up: {:?}",
             p.descs
         );
-        let fast = p.items.iter().position(|i| i == "fast").expect("fast is offered");
+        let fast = p
+            .items
+            .iter()
+            .position(|i| i == "fast")
+            .expect("fast is offered");
         assert!(!p.descs[fast].contains("尚未配置") && !p.descs[fast].contains("not set up"));
 
         // choosing it is sent as the group name, never as a model whose id contains "s…"
@@ -26982,13 +31794,25 @@ mod tests {
             key(&mut app, &mut serve, KeyCode::Down);
         }
         key(&mut app, &mut serve, KeyCode::Enter);
-        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
-        assert!(sent.contains("\"smart\"") && !sent.contains("flash-lite"), "{sent}");
+        let sent = serve
+            .sent
+            .iter()
+            .find(|l| l.contains("set_model"))
+            .expect("set_model was sent");
+        assert!(
+            sent.contains("\"smart\"") && !sent.contains("flash-lite"),
+            "{sent}"
+        );
 
         // what serve says back is not a line in the transcript: the failed reply carries the
         // explanation and the input box grows to show it, right on its own top edge
-        let filler = (1..=14).map(|i| format!("第 {i} 段：模型组是一张有序名单。")).collect::<Vec<_>>().join("\n\n");
-        let help = format!("模型组 \"smart\" 还没有配置。\n\n{filler}\n\n\"smart\": [\"tknet/b\"]\n\n写好后 /model smart");
+        let filler = (1..=14)
+            .map(|i| format!("第 {i} 段：模型组是一张有序名单。"))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let help = format!(
+            "模型组 \"smart\" 还没有配置。\n\n{filler}\n\n\"smart\": [\"tknet/b\"]\n\n写好后 /model smart"
+        );
         app.pending.push((41, Pending::Model));
         app.frame(
             json!({"type": "result", "id": 41, "ok": false,
@@ -27001,20 +31825,38 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
             term.draw(|f| app.draw(f)).unwrap();
             assert!(app.note_area.height > 0, "the note is drawn");
-            assert_eq!(app.note_area.bottom(), app.input_area.y, "glued to the input's top edge");
+            assert_eq!(
+                app.note_area.bottom(),
+                app.input_area.y,
+                "glued to the input's top edge"
+            );
             assert!(app.note_area.width == 80, "{:?}", app.note_area);
             let screen: Vec<String> = (0..24)
-                .map(|y| (0..80).map(|x| term.backend().buffer()[(x, y)].symbol().to_string()).collect())
+                .map(|y| {
+                    (0..80)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol().to_string())
+                        .collect()
+                })
                 .collect();
             let shown = screen.join("\n");
             // a wide glyph fills two cells (the second blank): compare without the spaces
             let squashed = shown.replace(' ', "");
             assert!(squashed.contains("还没有配置"), "{shown}");
             // the title names the keys, and the panel leaves the chat a few rows
-            assert!(shown.contains("Esc"), "how to close it is in the title: {shown}");
-            assert!(app.note_area.y >= 3, "the chat keeps some rows: {:?}", app.note_area);
+            assert!(
+                shown.contains("Esc"),
+                "how to close it is in the title: {shown}"
+            );
+            assert!(
+                app.note_area.y >= 3,
+                "the chat keeps some rows: {:?}",
+                app.note_area
+            );
             // a long text scrolls: only part of it is on screen at once
-            assert!(!shown.contains("/model smart"), "the rest is a PgDn away: {shown}");
+            assert!(
+                !shown.contains("/model smart"),
+                "the rest is a PgDn away: {shown}"
+            );
             fn screen_text(app: &mut App, term: &mut Terminal<TestBackend>) -> String {
                 term.draw(|f| app.draw(f)).unwrap();
                 (0..24)
@@ -27035,8 +31877,14 @@ mod tests {
                     break;
                 }
             }
-            assert!(after.contains("/model smart"), "PgDn brings the end into view: {after}");
-            assert!(!after.replace(' ', "").contains("还没有配置"), "the start has scrolled off: {after}");
+            assert!(
+                after.contains("/model smart"),
+                "PgDn brings the end into view: {after}"
+            );
+            assert!(
+                !after.replace(' ', "").contains("还没有配置"),
+                "the start has scrolled off: {after}"
+            );
             let mut back = String::new();
             for _ in 0..12 {
                 key(&mut app, &mut serve, KeyCode::PageUp);
@@ -27045,10 +31893,18 @@ mod tests {
                     break;
                 }
             }
-            assert!(back.replace(' ', "").contains("还没有配置"), "PgUp returns to the start: {back}");
+            assert!(
+                back.replace(' ', "").contains("还没有配置"),
+                "PgUp returns to the start: {back}"
+            );
         }
         // nothing of it joined the transcript
-        let all: String = app.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let all: String = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!all.contains("还没有配置"), "{all}");
         assert_eq!(app.lines.len(), chat_before);
         // Esc closes it and nothing else: no row stays reserved
@@ -27084,8 +31940,15 @@ mod tests {
         assert_eq!(app.popup.as_ref().unwrap().sel, 1);
         key(&mut app, &mut serve, KeyCode::Enter);
         assert!(app.popup.is_none() && app.input.is_empty());
-        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
-        assert!(sent.contains("hub/sonnet-4-6"), "the highlighted row, whole: {sent}");
+        let sent = serve
+            .sent
+            .iter()
+            .find(|l| l.contains("set_model"))
+            .expect("set_model was sent");
+        assert!(
+            sent.contains("hub/sonnet-4-6"),
+            "the highlighted row, whole: {sent}"
+        );
         assert!(!sent.contains("\"son\""), "not the partial word: {sent}");
 
         // the first row, without moving: Enter picks it too
@@ -27093,7 +31956,12 @@ mod tests {
         app.cursor = app.input.len();
         app.refresh_popup();
         key(&mut app, &mut serve, KeyCode::Enter);
-        let sent = serve.sent.iter().filter(|l| l.contains("set_model")).last().unwrap();
+        let sent = serve
+            .sent
+            .iter()
+            .filter(|l| l.contains("set_model"))
+            .last()
+            .unwrap();
         assert!(sent.contains("tknet/claude-sonnet-5-5"), "{sent}");
 
         // Tab is unchanged: it completes the word and nothing runs
@@ -27102,7 +31970,10 @@ mod tests {
         app.refresh_popup();
         let before = serve.sent.len();
         key(&mut app, &mut serve, KeyCode::Tab);
-        assert_eq!(app.input.iter().collect::<String>(), "/model tknet/claude-sonnet-5-5");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "/model tknet/claude-sonnet-5-5"
+        );
         assert_eq!(serve.sent.len(), before, "Tab completes, it does not run");
 
         // an exact id as typed: one candidate, nothing to choose, the menu is closed
@@ -27110,7 +31981,10 @@ mod tests {
         app.input = "/model hub/sonnet-4-6".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        assert!(app.popup.is_none(), "exactly one candidate: the menu is closed");
+        assert!(
+            app.popup.is_none(),
+            "exactly one candidate: the menu is closed"
+        );
     }
 
     /// "/model fast" is the group name. Enter must submit that name, not the model id
@@ -27129,10 +32003,20 @@ mod tests {
         app.input = "/model fast".chars().collect();
         app.cursor = app.input.len();
         app.refresh_popup();
-        assert!(app.popup.is_none(), "the exact group name is the only prefix match, so the menu stays closed");
+        assert!(
+            app.popup.is_none(),
+            "the exact group name is the only prefix match, so the menu stays closed"
+        );
         key(&mut app, &mut serve, KeyCode::Enter);
-        let sent = serve.sent.iter().find(|l| l.contains("set_model")).expect("set_model was sent");
-        assert!(sent.contains("\"fast\""), "the group name, not a flash-lite id: {sent}");
+        let sent = serve
+            .sent
+            .iter()
+            .find(|l| l.contains("set_model"))
+            .expect("set_model was sent");
+        assert!(
+            sent.contains("\"fast\""),
+            "the group name, not a flash-lite id: {sent}"
+        );
         assert!(!sent.contains("gemini"), "{sent}");
     }
 
@@ -27370,7 +32254,10 @@ mod tests {
         app.busy = true;
         app.turn_cost_cny = Some(1.5);
         let both = app.cost_text();
-        assert!(both.contains("本轮 ¥1.50") && both.contains("¥19.98"), "{both}");
+        assert!(
+            both.contains("本轮 ¥1.50") && both.contains("¥19.98"),
+            "{both}"
+        );
 
         // running but the round has not spent yet: the total alone, not a noisy ¥0.00
         app.turn_cost_cny = Some(0.0);
@@ -27392,14 +32279,22 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.pending.push((1, Pending::Status));
-        app.frame(json!({"type": "result", "id": 1, "ok": true, "data": {
-            "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
-            "contextMessages": 7,
-            "totalCostUsd": 1.2345, "totalCostCny": 8.22, "costPriced": true, "cnyRate": 6.66,
-            "subAgentCostUsd": 0.5, "subAgentCostCny": 3.33,
-            "sessionTokens": {"input": 1000, "output": 200, "cacheRead": 400}
-        }}), &mut serve);
-        let text = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        app.frame(
+            json!({"type": "result", "id": 1, "ok": true, "data": {
+                "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
+                "contextMessages": 7,
+                "totalCostUsd": 1.2345, "totalCostCny": 8.22, "costPriced": true, "cnyRate": 6.66,
+                "subAgentCostUsd": 0.5, "subAgentCostCny": 3.33,
+                "sessionTokens": {"input": 1000, "output": 200, "cacheRead": 400}
+            }}),
+            &mut serve,
+        );
+        let text = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(text.contains("¥8.22"), "CNY first: {text}");
         assert!(text.contains("$1.2345"), "USD beside it: {text}");
         assert!(text.contains("¥3.33"), "the sub-agent share: {text}");
@@ -27408,32 +32303,54 @@ mod tests {
         let mut app2 = App::new();
         let mut serve2 = Serve::mock();
         app2.pending.push((2, Pending::Status));
-        app2.frame(json!({"type": "result", "id": 2, "ok": true, "data": {
-            "sessionId": "abc12345", "model": "m/free", "mode": "ask", "cwd": "/tmp",
-            "contextMessages": 3,
-            "totalCostUsd": 0.0, "totalCostCny": 0.0, "costPriced": false, "cnyRate": 6.66,
-            "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
-        }}), &mut serve2);
-        let text2 = app2.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        app2.frame(
+            json!({"type": "result", "id": 2, "ok": true, "data": {
+                "sessionId": "abc12345", "model": "m/free", "mode": "ask", "cwd": "/tmp",
+                "contextMessages": 3,
+                "totalCostUsd": 0.0, "totalCostCny": 0.0, "costPriced": false, "cnyRate": 6.66,
+                "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
+            }}),
+            &mut serve2,
+        );
+        let text2 = app2
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
             text2.contains("未定价") || text2.contains("unpriced"),
             "an unpriced model must say so: {text2}"
         );
-        assert!(!text2.contains("¥0.00"), "and never a confident zero: {text2}");
+        assert!(
+            !text2.contains("¥0.00"),
+            "and never a confident zero: {text2}"
+        );
 
         // no sub-agent spend: no sub-agent clause
         let mut app3 = App::new();
         let mut serve3 = Serve::mock();
         app3.pending.push((3, Pending::Status));
-        app3.frame(json!({"type": "result", "id": 3, "ok": true, "data": {
-            "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
-            "contextMessages": 3,
-            "totalCostUsd": 1.0, "totalCostCny": 6.66, "costPriced": true, "cnyRate": 6.66,
-            "subAgentCostUsd": 0.0, "subAgentCostCny": 0.0,
-            "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
-        }}), &mut serve3);
-        let text3 = app3.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        assert!(!text3.contains("子代理") && !text3.contains("sub-agent"), "{text3}");
+        app3.frame(
+            json!({"type": "result", "id": 3, "ok": true, "data": {
+                "sessionId": "abc12345", "model": "m/pricey", "mode": "ask", "cwd": "/tmp",
+                "contextMessages": 3,
+                "totalCostUsd": 1.0, "totalCostCny": 6.66, "costPriced": true, "cnyRate": 6.66,
+                "subAgentCostUsd": 0.0, "subAgentCostCny": 0.0,
+                "sessionTokens": {"input": 10, "output": 2, "cacheRead": 0}
+            }}),
+            &mut serve3,
+        );
+        let text3 = app3
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text3.contains("子代理") && !text3.contains("sub-agent"),
+            "{text3}"
+        );
     }
 
     #[test]
@@ -27449,7 +32366,10 @@ mod tests {
             unpriced == "unpriced" || unpriced == "未定价",
             "an unpriced model must say so, not show a number: {unpriced}"
         );
-        assert!(!unpriced.contains('¥'), "and never a currency figure: {unpriced}");
+        assert!(
+            !unpriced.contains('¥'),
+            "and never a currency figure: {unpriced}"
+        );
 
         // a priced model shows the amount, CNY first and USD beside it
         app.cost_priced = true;
@@ -27491,7 +32411,10 @@ mod tests {
         // at 12 the redundant USD figure is the first thing to go, and the cost keeps its place
         let tight = app.status_segments_text_at(12);
         assert!(tight.contains("¥0.00"), "{tight}: the cost stays");
-        assert!(!tight.contains("$0.0000"), "{tight}: the accounting figure yields first");
+        assert!(
+            !tight.contains("$0.0000"),
+            "{tight}: the accounting figure yields first"
+        );
         assert!(
             !tight.contains('🕘'),
             "{tight}: the emoji is only a shortcut"
@@ -27620,14 +32543,22 @@ mod tests {
         assert!(app.modal_rect.is_none(), "nothing is dimmed any more");
         let top = app.manage_area;
         assert!(top.height >= 3, "the manager holds its rows: {top:?}");
-        assert_eq!(top.y + top.height, app.input_area.y, "it is the top of the input box");
+        assert_eq!(
+            top.y + top.height,
+            app.input_area.y,
+            "it is the top of the input box"
+        );
         let rule: String = (0..100u16)
             .map(|x| term.backend().buffer()[(x, top.y)].symbol().to_string())
             .collect::<String>()
             .replace(' ', "");
         assert!(rule.contains("诊断(1)"), "the title counts them: {rule}");
         assert!(rule.contains("enter填入"), "the keys ride the rule: {rule}");
-        assert_eq!(app.problems_fill_buttons.len(), 1, "one [填入] per diagnostic");
+        assert_eq!(
+            app.problems_fill_buttons.len(),
+            1,
+            "one [填入] per diagnostic"
+        );
         let screen = term.backend().to_string();
         assert!(
             screen.contains("src/a.ts:12:3"),
@@ -27640,7 +32571,10 @@ mod tests {
             .iter()
             .filter(|(r, _)| r.y == top.y)
             .count();
-        assert!(hint_hits >= 3, "the keys on the rule can be clicked: {hint_hits}");
+        assert!(
+            hint_hits >= 3,
+            "the keys on the rule can be clicked: {hint_hits}"
+        );
         assert_eq!(app.problems_rows.len(), 1);
         let (row_rect, row) = app.problems_rows[0];
         assert_eq!(row, 0);
@@ -27666,7 +32600,10 @@ mod tests {
                 "delayMs": 1000, "text": "⟳ 请求失败（connection reset [ECONNRESET]），1 秒后第 1/3 次重试…"}),
             &mut serve,
         );
-        app.frame(json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}), &mut serve);
+        app.frame(
+            json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}),
+            &mut serve,
+        );
         // one line, the newest attempt: the previous one is replaced, not stacked
         let retries: Vec<&str> = app
             .lines
@@ -27708,11 +32645,17 @@ mod tests {
     fn a_retry_after_output_keeps_the_earlier_retry_line() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.frame(json!({"type": "retry", "attempt": 1, "max": 3, "reason": "HTTP 503"}), &mut serve);
+        app.frame(
+            json!({"type": "retry", "attempt": 1, "max": 3, "reason": "HTTP 503"}),
+            &mut serve,
+        );
         // the request got through and streamed text before failing again: that text is
         // conversation, so the retry above it is history, not a line to overwrite
         app.push("partial answer", Tone::Text);
-        app.frame(json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}), &mut serve);
+        app.frame(
+            json!({"type": "retry", "attempt": 2, "max": 3, "reason": "HTTP 503"}),
+            &mut serve,
+        );
         let retries: Vec<&str> = app
             .lines
             .iter()
@@ -27735,7 +32678,7 @@ mod tests {
                 detail: "git push origin main".into(),
                 reason: "publishes to a remote".into(),
                 brief: String::new(),
-            rules: Vec::new(),
+                rules: Vec::new(),
             });
             // every prompt — permission, pickers, the /todo, /queue and /problems managers,
             // even the /problems context menu — now works inside the box or floats without a
@@ -27790,7 +32733,11 @@ mod tests {
         assert!(app.popup.is_some(), "the completion list is open");
         term.draw(|f| app.draw(f)).unwrap();
         assert!(app.modal_rect.is_none());
-        assert_ne!(term.backend().buffer()[(0, 0)].bg, scrim, "the conversation stays as it is");
+        assert_ne!(
+            term.backend().buffer()[(0, 0)].bg,
+            scrim,
+            "the conversation stays as it is"
+        );
         // while the viewer, say, is a modal
         app.clear_input();
         app.popup = None;
@@ -27826,18 +32773,29 @@ mod tests {
             );
         };
         let button = |app: &App, code: KeyCode| {
-            app.hint_buttons.iter().find(|(_, k)| k.code == code).map(|(r, _)| *r)
+            app.hint_buttons
+                .iter()
+                .find(|(_, k)| k.code == code)
+                .map(|(r, _)| *r)
         };
         // permission: "n 拒绝" denies, like pressing n
         app.permission = Some(perm(1));
         term.draw(|f| app.draw(f)).unwrap();
-        for code in [KeyCode::Char('y'), KeyCode::Char('n'), KeyCode::Char('a'), KeyCode::Char('c')] {
+        for code in [
+            KeyCode::Char('y'),
+            KeyCode::Char('n'),
+            KeyCode::Char('a'),
+            KeyCode::Char('c'),
+        ] {
             assert!(button(&app, code).is_some(), "{code:?} has a button");
         }
         let r = button(&app, KeyCode::Char('n')).unwrap();
         click(&mut app, &mut serve, r);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["request"].as_u64(), sent["allow"].as_bool()), (Some(1), Some(false)));
+        assert_eq!(
+            (sent["request"].as_u64(), sent["allow"].as_bool()),
+            (Some(1), Some(false))
+        );
         assert!(app.permission.is_none());
         // "y 允许" allows
         app.permission = Some(perm(2));
@@ -27845,7 +32803,10 @@ mod tests {
         let r = button(&app, KeyCode::Char('y')).unwrap();
         click(&mut app, &mut serve, r);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["request"].as_u64(), sent["allow"].as_bool()), (Some(2), Some(true)));
+        assert_eq!(
+            (sent["request"].as_u64(), sent["allow"].as_bool()),
+            (Some(2), Some(true))
+        );
         // a viewer's "esc 关闭" closes it; with no dialog open nothing is clickable
         app.viewer = Some(Viewer::read_only("看看", "正文"));
         term.draw(|f| app.draw(f)).unwrap();
@@ -27927,7 +32888,11 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
         let rows: Vec<String> = (0..30)
-            .map(|y| (0..80).map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string()).collect())
+            .map(|y| {
+                (0..80)
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect()
+            })
             .collect();
         let screen = rows.join("\n");
         // the reason's tail — the end of a path wider than the frame — is drawn, not cut
@@ -27935,7 +32900,11 @@ mod tests {
         // y and n are on the box's rule (the title is there too); a / g / c are rows of
         // their own below it, in order — the request is part of the input box, not a modal
         let rule = app.perm_area.y as usize;
-        assert!(rows[rule].contains('╭') && rows[rule].contains("⚠ write"), "the rule: {}", rows[rule]);
+        assert!(
+            rows[rule].contains('╭') && rows[rule].contains("⚠ write"),
+            "the rule: {}",
+            rows[rule]
+        );
         let row_of = |key: char| {
             rows.iter()
                 .enumerate()
@@ -27987,7 +32956,10 @@ mod tests {
             &mut serve,
         );
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "steer", "auto append steers: the turn restarts with it");
+        assert_eq!(
+            sent["cmd"], "steer",
+            "auto append steers: the turn restarts with it"
+        );
         assert_eq!(sent["text"], "并入当前回合");
         assert!(app.local_queue.len() == 1, "nothing new queued");
         assert!(app.input.is_empty());
@@ -28052,7 +33024,13 @@ mod tests {
         assert_eq!(app.prompt_menu_buttons.len(), 4);
         // hover lights the row under the mouse and moves the pointer
         let row2 = app.prompt_menu_buttons[2].0;
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, row2.x + 2, row2.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Moved,
+            row2.x + 2,
+            row2.y,
+        );
         assert_eq!(app.prompt_menu_sel, 2, "hover selects the row");
         // ↑↓ move the same pointer
         app.key(KeyCode::Up.into(), &mut serve);
@@ -28069,7 +33047,11 @@ mod tests {
         app.prompt_menu_sel = 3;
         app.key(KeyCode::Char('1').into(), &mut serve);
         assert!(app.prompt_menu.is_none());
-        assert!(app.toast.as_ref().is_some_and(|(txt, _)| txt.contains("已复制")));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(txt, _)| txt.contains("已复制"))
+        );
         // anchored under the bubble that was clicked, and it dims nothing
         app.prompt_menu = Some(0);
         app.prompt_menu_at = (60, 8);
@@ -28086,10 +33068,22 @@ mod tests {
             "and fully on screen: {pop:?}"
         );
         // a click on the menu itself keeps it
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), pop.x + 1, pop.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            pop.x + 1,
+            pop.y,
+        );
         assert!(app.prompt_menu.is_some(), "the menu is not outside itself");
         // a click anywhere else closes it
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), 1, 1);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            1,
+            1,
+        );
         assert!(app.prompt_menu.is_none(), "click outside closes");
     }
 
@@ -28098,7 +33092,10 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.open_quick_picker();
-        assert!(app.picker.is_none(), "no picker: the choices panel shows it");
+        assert!(
+            app.picker.is_none(),
+            "no picker: the choices panel shows it"
+        );
         // 4 = 做完为止 (keep going); 2 is now 下个待办
         app.key(KeyCode::Char('4').into(), &mut serve);
         assert!(app.choices.is_none(), "the number picked and closed");
@@ -28134,18 +33131,47 @@ mod tests {
             let mut t = Terminal::new(TestBackend::new(100, 34)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
             let screen: String = (0..34)
-                .map(|y| (0..100).map(|x| t.backend().buffer()[(x, y)].symbol()).collect::<String>())
+                .map(|y| {
+                    (0..100)
+                        .map(|x| t.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
                 .collect::<Vec<_>>()
                 .join("\n");
             // every row carries the digit that picks it (1-based), before its label
-            for (n, label) in ["next", "next todo", "go ahead", "all the way", "retry", "plan first"].iter().enumerate() {
+            for (n, label) in [
+                "next",
+                "next todo",
+                "go ahead",
+                "all the way",
+                "retry",
+                "plan first",
+            ]
+            .iter()
+            .enumerate()
+            {
                 let num = format!("{}. ", n + 1);
                 // the rows sit inside the input box: past its left spine and the gap
-                let row = screen.lines().find(|r| r.trim_start().trim_start_matches('│').trim_start().starts_with(&num) && r.contains(label)).unwrap_or_else(|| panic!("no numbered row for {label}: {screen}"));
+                let row = screen
+                    .lines()
+                    .find(|r| {
+                        r.trim_start()
+                            .trim_start_matches('│')
+                            .trim_start()
+                            .starts_with(&num)
+                            && r.contains(label)
+                    })
+                    .unwrap_or_else(|| panic!("no numbered row for {label}: {screen}"));
             }
             // the longest note is fully present (it used to be cut short)
-            assert!(screen.contains("No checkpoint questions; report when it is done"), "full note shown: {screen}");
-            assert!(screen.contains("One concrete suggestion"), "next note shown: {screen}");
+            assert!(
+                screen.contains("No checkpoint questions; report when it is done"),
+                "full note shown: {screen}"
+            );
+            assert!(
+                screen.contains("One concrete suggestion"),
+                "next note shown: {screen}"
+            );
             // one place, one look: at the left edge, the chat above it, nothing centered
             let pop = app.choice_rows[0].0;
             assert_eq!(pop.x, INPUT_X, "where the input box's text starts");
@@ -28162,8 +33188,19 @@ mod tests {
         app.todo_manage = false; // the picker is opened from the idle rule, not the dialog
         app.open_quick_picker();
         // the todo row previews the first open note
-        let todo = app.choices.as_ref().unwrap().options.iter().find(|o| o.act == Some(QuickAct::Todo)).unwrap();
-        assert!(todo.note.as_deref().unwrap().contains("修复登录 bug"), "note previews the task: {:?}", todo.note);
+        let todo = app
+            .choices
+            .as_ref()
+            .unwrap()
+            .options
+            .iter()
+            .find(|o| o.act == Some(QuickAct::Todo))
+            .unwrap();
+        assert!(
+            todo.note.as_deref().unwrap().contains("修复登录 bug"),
+            "note previews the task: {:?}",
+            todo.note
+        );
         // 2 = 下个待办: it sends the note as a prompt; the note stays while it is worked
         app.key(KeyCode::Char('2').into(), &mut serve);
         assert!(app.choices.is_none());
@@ -28172,10 +33209,24 @@ mod tests {
         assert!(sent["text"].as_str().unwrap().starts_with("修复登录 bug"));
         // the ?done instruction goes to the model only; the chat (and the history redraw,
         // through `display`) shows the note as written
-        assert!(sent["text"].as_str().unwrap().contains("?done"), "the model is told how to finish");
+        assert!(
+            sent["text"].as_str().unwrap().contains("?done"),
+            "the model is told how to finish"
+        );
         assert_eq!(sent["display"], "修复登录 bug");
-        let row = app.lines.iter().rev().find(|l| l.tone == Tone::User).unwrap();
-        assert!(row.text.contains("修复登录 bug") && !row.text.contains("?done") && !row.text.contains("待办任务"), "{:?}", row.text);
+        let row = app
+            .lines
+            .iter()
+            .rev()
+            .find(|l| l.tone == Tone::User)
+            .unwrap();
+        assert!(
+            row.text.contains("修复登录 bug")
+                && !row.text.contains("?done")
+                && !row.text.contains("待办任务"),
+            "{:?}",
+            row.text
+        );
         assert_eq!(app.todos.len(), 1, "the note stays while it is worked");
         assert_eq!(app.working_todo.as_deref(), Some("修复登录 bug"));
         // the model judges it finished (?done) → it leaves the list
@@ -28188,7 +33239,11 @@ mod tests {
         let n = serve.sent.len();
         app.key(KeyCode::Char('2').into(), &mut serve);
         assert_eq!(serve.sent.len(), n, "nothing to work on");
-        assert!(app.lines.iter().any(|l| l.text.contains("没有未完成的待办")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("没有未完成的待办"))
+        );
     }
 
     #[test]
@@ -28200,7 +33255,9 @@ mod tests {
         // 1 复制原文: ⏎ restored, ❯ stripped — the flattened form is what chat holds
         app.prompt_menu_copy(&mut serve);
         assert!(
-            app.toast.as_ref().is_some_and(|(t, _)| t.contains("已复制") && t.contains("第一行")),
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("已复制") && t.contains("第一行")),
             "copy confirms with the original text"
         );
         // 3 原样重发: submits the restored original
@@ -28324,23 +33381,47 @@ mod tests {
         app.queue_action(&mut serve, QueueAction::SupplementAll);
         assert_eq!(serve.sent.len(), 1, "one steer, not three");
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("steer"), Some("一\n\n二\n\n三")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("steer"), Some("一\n\n二\n\n三"))
+        );
         assert!(app.local_queue.is_empty());
         // the turn was an auto-started one: serve refuses, the three wait again, first in line
         app.local_queue = vec![QueuedPrompt::text_only("四")];
-        app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": false}}), &mut serve);
-        assert_eq!(app.local_queue, ["一", "二", "三", "四"].map(QueuedPrompt::text_only).to_vec());
-        assert_eq!(serve.sent.len(), 1, "a turn still runs: nothing is sent over it");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"steered": false}}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.local_queue,
+            ["一", "二", "三", "四"]
+                .map(QueuedPrompt::text_only)
+                .to_vec()
+        );
+        assert_eq!(
+            serve.sent.len(),
+            1,
+            "a turn still runs: nothing is sent over it"
+        );
         // Alt+Enter steers too; when the turn has just ended the words go out as a prompt
         app.local_queue.clear();
         app.input = "补一句".chars().collect();
-        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT), &mut serve);
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            &mut serve,
+        );
         let steer: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(steer["cmd"], "steer");
         app.busy = false;
-        app.frame(json!({"type": "result", "id": steer["id"], "ok": true, "data": {"steered": false}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": steer["id"], "ok": true, "data": {"steered": false}}),
+            &mut serve,
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["text"].as_str()), (Some("prompt"), Some("补一句")));
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["text"].as_str()),
+            (Some("prompt"), Some("补一句"))
+        );
         assert!(app.local_queue.is_empty() && app.busy);
     }
 
@@ -28450,7 +33531,11 @@ mod tests {
             &mut serve,
         );
         assert!(app.permission.is_some(), "modal stays open after copy");
-        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.contains("命令已复制")));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("命令已复制"))
+        );
         assert!(serve.sent.is_empty(), "no answer was sent");
     }
 
@@ -28538,8 +33623,8 @@ mod tests {
 
     #[test]
     fn markdown_table_in_the_chat_keeps_its_columns() {
-        use ratatui::backend::TestBackend;
         use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
         let mut app = App::new();
         app.stream = "\
 | quiet call | 跑在谁身上 | 判断依据 |
@@ -28625,7 +33710,11 @@ mod tests {
         app.sel_end_pos = Some((0, 9));
         app.chat_release(0, 0, 9);
         assert!(app.sel_anchor_pos.is_none());
-        assert!(app.toast.as_ref().is_some_and(|(t, _)| t.contains("已复制 5 个字符")));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("已复制 5 个字符"))
+        );
     }
 
     #[test]
@@ -28655,7 +33744,10 @@ mod tests {
         assert_eq!(app.sel_anchor_pos, Some((1, 30)));
         // a single click (release, no second press) still opens nothing
         app.chat_release(0, 1, 30);
-        assert!(app.viewer.is_none(), "single click must not open the viewer");
+        assert!(
+            app.viewer.is_none(),
+            "single click must not open the viewer"
+        );
         // double-click on the path → viewer opens, selection cleared
         dblclick(&mut app, 1, 30);
         let v = app.viewer.as_ref().expect("viewer opened on double-click");
@@ -28685,7 +33777,10 @@ mod tests {
         );
         // even a double-click off the path opens nothing
         dblclick(&mut app, 0, 3);
-        assert!(app.viewer.is_none(), "double-click off the path opens nothing");
+        assert!(
+            app.viewer.is_none(),
+            "double-click off the path opens nothing"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -28698,9 +33793,20 @@ mod tests {
         let c = app.choices.as_ref().expect("the panel opened");
         let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
         assert_eq!(labels, vec!["开始读码", "先改 origin", "先不动"]);
-        assert_eq!(c.options[0].note.as_deref(), Some("只读不改"), "a kept option keeps its annotation");
-        assert_eq!(c.options[2].note, None, "a left-out option's annotation does not land on the one before it");
-        assert!(app.todos.iter().all(|t| !matches!(&t.kind, TodoKind::Choice { options, .. } if options.len() != 3)));
+        assert_eq!(
+            c.options[0].note.as_deref(),
+            Some("只读不改"),
+            "a kept option keeps its annotation"
+        );
+        assert_eq!(
+            c.options[2].note, None,
+            "a left-out option's annotation does not land on the one before it"
+        );
+        assert!(
+            app.todos.iter().all(
+                |t| !matches!(&t.kind, TodoKind::Choice { options, .. } if options.len() != 3)
+            )
+        );
     }
 
     #[test]
@@ -28718,8 +33824,14 @@ mod tests {
         assert!(markers::option_says_something("30 分钟"));
         assert!(!markers::option_says_something("1"));
         assert!(!markers::option_says_something("-->"));
-        assert_eq!(markers::option_key("**Now** do it"), markers::option_key("now doit"));
-        assert_ne!(markers::option_key("改 origin"), markers::option_key("改 upstream"));
+        assert_eq!(
+            markers::option_key("**Now** do it"),
+            markers::option_key("now doit")
+        );
+        assert_ne!(
+            markers::option_key("改 origin"),
+            markers::option_key("改 upstream")
+        );
     }
 
     #[test]
@@ -28735,10 +33847,28 @@ mod tests {
         // the panel goes away; the chat grows back over where its rows were
         app.choices = None;
         t.draw(|f| app.draw(f)).unwrap();
-        assert!(app.choice_rows.is_empty(), "stale rows: {:?}", app.choice_rows);
+        assert!(
+            app.choice_rows.is_empty(),
+            "stale rows: {:?}",
+            app.choice_rows
+        );
         // a "Send to input" label sitting on that old row takes the click
-        app.sel_send = Some(("boom".into(), Rect { x: row.x + 10, y: row.y, width: 17, height: 1 }));
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), row.x + 12, row.y);
+        app.sel_send = Some((
+            "boom".into(),
+            Rect {
+                x: row.x + 10,
+                y: row.y,
+                width: 17,
+                height: 1,
+            },
+        ));
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 12,
+            row.y,
+        );
         assert!(app.sel_send.is_none());
         assert_eq!(app.input.iter().collect::<String>(), "`boom` ");
     }
@@ -28765,7 +33895,13 @@ mod tests {
             "right under the release: {rect:?}"
         );
         // clicking it quotes into the input box
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), rect.x, rect.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            rect.x,
+            rect.y,
+        );
         assert!(app.sel_send.is_none(), "used up");
         let input: String = app.input.iter().collect();
         assert!(
@@ -28791,7 +33927,10 @@ mod tests {
         assert_eq!(App::quote_for_input("boom"), "`boom` ");
         assert_eq!(App::quote_for_input("  a b  "), "`a b` ");
         // multi-line: a Markdown quote block, one `> ` per line
-        assert_eq!(App::quote_for_input("line 1\nline 2"), "> line 1\n> line 2\n");
+        assert_eq!(
+            App::quote_for_input("line 1\nline 2"),
+            "> line 1\n> line 2\n"
+        );
         // contains a backtick: the inline form would break
         assert_eq!(App::quote_for_input("use `x`"), "> use `x`\n");
         // existing input is kept, the quote follows on its own line
@@ -28819,7 +33958,9 @@ mod tests {
         app.chat_release(0, 0, 20);
         assert!(app.viewer.is_none(), "a drag is a selection, not a click");
         assert!(
-            app.toast.as_ref().is_some_and(|(t, _)| t.contains("已复制")),
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("已复制")),
             "dragged text was copied"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -28917,7 +34058,10 @@ mod tests {
         assert!(app.popup.is_some(), "the palette opens mid-turn too");
         app.key(KeyCode::Tab.into(), &mut serve);
         let typed: String = app.input.iter().collect();
-        assert_eq!(typed, "/model ", "tab completes to the first match while busy");
+        assert_eq!(
+            typed, "/model ",
+            "tab completes to the first match while busy"
+        );
     }
 
     fn typed(app: &App) -> String {
@@ -28935,11 +34079,23 @@ mod tests {
         let mut app = App::new();
         let mut serve = Serve::mock();
         type_str(&mut app, &mut serve, "/mode ");
-        assert_eq!(app.popup.as_ref().unwrap().items.len(), 5, "all modes offered after the space");
+        assert_eq!(
+            app.popup.as_ref().unwrap().items.len(),
+            5,
+            "all modes offered after the space"
+        );
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(typed(&app), "/mode plan", "first tab inserts the first candidate");
+        assert_eq!(
+            typed(&app),
+            "/mode plan",
+            "first tab inserts the first candidate"
+        );
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(typed(&app), "/mode confirm", "next tab swaps in the next one");
+        assert_eq!(
+            typed(&app),
+            "/mode confirm",
+            "next tab swaps in the next one"
+        );
         app.key(KeyCode::BackTab.into(), &mut serve);
         assert_eq!(typed(&app), "/mode plan", "shift+tab goes back");
         app.key(KeyCode::BackTab.into(), &mut serve);
@@ -28956,7 +34112,10 @@ mod tests {
         type_str(&mut app, &mut serve, "/mode re");
         app.key(KeyCode::Tab.into(), &mut serve);
         assert_eq!(typed(&app), "/mode readonly");
-        assert!(app.popup.is_none(), "a single candidate completes and closes");
+        assert!(
+            app.popup.is_none(),
+            "a single candidate completes and closes"
+        );
 
         app.clear_input();
         type_str(&mut app, &mut serve, "/effort h");
@@ -28968,14 +34127,30 @@ mod tests {
     fn model_send_and_resume_complete_from_quiet_fetches() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.arg_models = vec!["zhipu-plan/glm-5.3".into(), "zhipu-plan/glm-5.4".into(), "apikeyfan/claude-opus-5-5".into()];
+        app.arg_models = vec![
+            "zhipu-plan/glm-5.3".into(),
+            "zhipu-plan/glm-5.4".into(),
+            "apikeyfan/claude-opus-5-5".into(),
+        ];
         app.arg_sessions = vec![
-            ("c81e407d-1111-4222-8333-aaaaaaaaaaaa".into(), "1 小时前 · 信箱".into(), true),
-            ("d7d868f3-1111-4222-8333-bbbbbbbbbbbb".into(), "2 小时前 · 投稿".into(), false),
+            (
+                "c81e407d-1111-4222-8333-aaaaaaaaaaaa".into(),
+                "1 小时前 · 信箱".into(),
+                true,
+            ),
+            (
+                "d7d868f3-1111-4222-8333-bbbbbbbbbbbb".into(),
+                "2 小时前 · 投稿".into(),
+                false,
+            ),
         ];
         type_str(&mut app, &mut serve, "/model glm54");
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(typed(&app), "/model zhipu-plan/glm-5.4", "subsequence match like the picker");
+        assert_eq!(
+            typed(&app),
+            "/model zhipu-plan/glm-5.4",
+            "subsequence match like the picker"
+        );
 
         app.clear_input();
         type_str(&mut app, &mut serve, "/model zhi glm 5.4");
@@ -28987,9 +34162,17 @@ mod tests {
 
         app.clear_input();
         type_str(&mut app, &mut serve, "/send ");
-        assert_eq!(app.popup.as_ref().unwrap().items, vec!["bbbbbbbbbbbb"], "the current session is never a target");
+        assert_eq!(
+            app.popup.as_ref().unwrap().items,
+            vec!["bbbbbbbbbbbb"],
+            "the current session is never a target"
+        );
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(typed(&app), "/send bbbbbbbbbbbb ", "a space follows: the message comes next");
+        assert_eq!(
+            typed(&app),
+            "/send bbbbbbbbbbbb ",
+            "a space follows: the message comes next"
+        );
         assert!(app.popup.is_none());
 
         app.clear_input();
@@ -29004,8 +34187,14 @@ mod tests {
                 {"id":"e1","name":"","topic":"t","ago":"刚刚","current":false}]}}),
             &mut serve,
         );
-        assert_eq!(app.arg_sessions, vec![("e1".to_string(), "刚刚 · t".to_string(), false)]);
-        assert!(app.lines.iter().all(|l| !l.text.contains("e1")), "quiet: nothing printed");
+        assert_eq!(
+            app.arg_sessions,
+            vec![("e1".to_string(), "刚刚 · t".to_string(), false)]
+        );
+        assert!(
+            app.lines.iter().all(|l| !l.text.contains("e1")),
+            "quiet: nothing printed"
+        );
     }
 
     #[test]
@@ -29024,7 +34213,8 @@ mod tests {
             "tab preloads the ask as a lead-in ending in \": \" for the user's own answer"
         );
         assert_eq!(
-            app.cursor, app.input.len(),
+            app.cursor,
+            app.input.len(),
             "the cursor sits after the lead-in, ready for the answer"
         );
         assert!(
@@ -29046,7 +34236,8 @@ mod tests {
         app.stream = "Ship it now?\n?choice\n1. Yes\n2. No".into();
         app.commit_stream();
         assert_eq!(
-            app.choices.as_ref().unwrap().question, "Ship it now?",
+            app.choices.as_ref().unwrap().question,
+            "Ship it now?",
             "the model's own question is kept as written"
         );
         app.key(
@@ -29054,7 +34245,10 @@ mod tests {
             &mut serve,
         );
         let typed: String = app.input.iter().collect();
-        assert_eq!(typed, "About: Ship it now Tango is waiting for your choice: ");
+        assert_eq!(
+            typed,
+            "About: Ship it now Tango is waiting for your choice: "
+        );
 
         // no question before ?choice: a stand-in label in the conversation's language
         let mut app = App::new();
@@ -29077,11 +34271,17 @@ mod tests {
         app.stream = "?choice\n1. 好\n2. 不了".into();
         app.commit_stream();
         assert_eq!(app.choice_title(), "❓ Tango 在等你选择");
-        assert_eq!(App::amend_lead("Tango 在等你选择", app.chat_language()), "Tango 在等你选择: ");
+        assert_eq!(
+            App::amend_lead("Tango 在等你选择", app.chat_language()),
+            "Tango 在等你选择: "
+        );
 
         // no user prompt at all: the default wording
         let app = App::new();
-        assert_eq!(App::amend_lead("", app.chat_language()), "Tango 在等你选择: ");
+        assert_eq!(
+            App::amend_lead("", app.chat_language()),
+            "Tango 在等你选择: "
+        );
     }
 
     #[test]
@@ -29095,7 +34295,10 @@ mod tests {
         // Enter with the lead-in alone: nothing goes out
         app.key(KeyCode::Enter.into(), &mut serve);
         assert!(
-            !serve.sent.iter().any(|m| m.contains("\"cmd\":\"prompt\"") || m.contains("\"cmd\": \"prompt\"")),
+            !serve
+                .sent
+                .iter()
+                .any(|m| m.contains("\"cmd\":\"prompt\"") || m.contains("\"cmd\": \"prompt\"")),
             "an empty answer is not sent: {:?}",
             serve.sent
         );
@@ -29109,8 +34312,14 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: String = serve.sent.concat();
         assert!(sent.contains("可以，发吧"), "the answer goes out: {sent}");
-        assert!(!sent.contains("Tango 在等你选择"), "the lead-in stays in the box: {sent}");
-        assert!(!sent.contains("关于现在就发吗"), "the lead-in stays in the box: {sent}");
+        assert!(
+            !sent.contains("Tango 在等你选择"),
+            "the lead-in stays in the box: {sent}"
+        );
+        assert!(
+            !sent.contains("关于现在就发吗"),
+            "the lead-in stays in the box: {sent}"
+        );
         // an answer that repeats the phrase is cut at the first one, not the last
         assert_eq!(
             App::split_tab_lead("关于发吗，Tango 在等你选择: 写一句 Tango 在等你选择: 当例子"),
@@ -29128,12 +34337,21 @@ mod tests {
         // typing neither picks nor collapses: the words are the answer being written
         type_str(&mut app, &mut serve, "先跑一遍测试");
         assert_eq!(typed(&app), "先跑一遍测试");
-        assert!(app.own_answer_focused(), "the panel stays open while the answer is written");
+        assert!(
+            app.own_answer_focused(),
+            "the panel stays open while the answer is written"
+        );
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: String = serve.sent.concat();
         assert!(sent.contains("先跑一遍测试"), "the answer goes out: {sent}");
-        assert!(!sent.contains("Tango 在等你选择"), "the lead-in stays in the box: {sent}");
-        assert!(!sent.contains("关于现在就发吗"), "the lead-in stays in the box: {sent}");
+        assert!(
+            !sent.contains("Tango 在等你选择"),
+            "the lead-in stays in the box: {sent}"
+        );
+        assert!(
+            !sent.contains("关于现在就发吗"),
+            "the lead-in stays in the box: {sent}"
+        );
         assert!(app.choices_collapsed, "the panel stepped aside");
         assert!(typed(&app).is_empty(), "the line is empty again");
         // an option number is still a pick: "2" + Enter is option 2, not an answer
@@ -29144,7 +34362,10 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: String = serve.sent.concat();
         assert!(sent.contains("不发"), "option 2 picked by number: {sent}");
-        assert!(!sent.contains("关于现在就发吗"), "a pick carries no lead-in: {sent}");
+        assert!(
+            !sent.contains("关于现在就发吗"),
+            "a pick carries no lead-in: {sent}"
+        );
         // a stand-in ask (nothing before ?choice) leads with the waiting phrase alone; the
         // answer still goes out bare, and a number out of range is an answer too
         app.busy = false;
@@ -29170,20 +34391,37 @@ mod tests {
         app.key(KeyCode::Tab.into(), &mut serve);
         type_str(&mut app, &mut serve, "好，现在就补");
         app.key(KeyCode::Enter.into(), &mut serve);
-        assert!(serve.sent.concat().contains("好，现在就补"), "the words go out alone");
-        assert!(app.todos.is_empty(), "the answered suggestion leaves the todo list: {:?}", app.todos);
-        assert!(app.choices.is_none(), "and the panel on screen is gone with it");
+        assert!(
+            serve.sent.concat().contains("好，现在就补"),
+            "the words go out alone"
+        );
+        assert!(
+            app.todos.is_empty(),
+            "the answered suggestion leaves the todo list: {:?}",
+            app.todos
+        );
+        assert!(
+            app.choices.is_none(),
+            "and the panel on screen is gone with it"
+        );
         // what the end of any later turn does: nothing is left to re-arm
         app.busy = false;
         app.arm_pending_panel();
-        assert!(app.choices.is_none(), "nothing re-arms the panel after that turn");
+        assert!(
+            app.choices.is_none(),
+            "nothing re-arms the panel after that turn"
+        );
         // a choice answered on the own-answer line settles the ask the same way
         app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
         assert_eq!(app.todos.len(), 1, "the ask is parked like any other");
         type_str(&mut app, &mut serve, "先跑测试再改");
         app.key(KeyCode::Enter.into(), &mut serve);
-        assert!(app.todos.is_empty(), "the answered ask leaves the todo list: {:?}", app.todos);
+        assert!(
+            app.todos.is_empty(),
+            "the answered ask leaves the todo list: {:?}",
+            app.todos
+        );
         // a plain message typed with the panel aside is a side question, not an answer
         app.stream = "发吗？\n?choice\n1. 发\n2. 不发".into();
         app.commit_stream();
@@ -29191,7 +34429,11 @@ mod tests {
         app.choices_collapsed = true;
         type_str(&mut app, &mut serve, "先说说风险");
         app.key(KeyCode::Enter.into(), &mut serve);
-        assert_eq!(app.todos.len(), 1, "a side question does not settle the ask");
+        assert_eq!(
+            app.todos.len(),
+            1,
+            "a side question does not settle the ask"
+        );
     }
 
     #[test]
@@ -29204,13 +34446,20 @@ mod tests {
         type_str(&mut app, &mut serve, "改成蓝色");
         app.key(KeyCode::Enter.into(), &mut serve);
         assert!(app.choices_collapsed, "the panel stepped aside");
-        let queued = app.local_queue.last().map(|q| q.text.clone()).unwrap_or_default();
+        let queued = app
+            .local_queue
+            .last()
+            .map(|q| q.text.clone())
+            .unwrap_or_default();
         assert!(
             queued.starts_with("关于要改吗，Tango 在等你选择: ") && queued.ends_with("改成蓝色"),
             "queued with Tab's lead-in, as after Tab: {queued}"
         );
         assert!(
-            !serve.sent.iter().any(|m| m.contains("\"cmd\":\"prompt\"") || m.contains("\"cmd\": \"prompt\"")),
+            !serve
+                .sent
+                .iter()
+                .any(|m| m.contains("\"cmd\":\"prompt\"") || m.contains("\"cmd\": \"prompt\"")),
             "nothing goes out mid-turn: {:?}",
             serve.sent
         );
@@ -29221,8 +34470,15 @@ mod tests {
         app.busy = false;
         app.submit_text(&mut serve, queued.text, queued.images);
         let sent = serve.sent.last().unwrap();
-        assert!(sent.contains("改成蓝色") && !sent.contains("Tango 在等你选择"), "bare words: {sent}");
-        assert!(app.todos.is_empty(), "the queued answer settled the ask: {:?}", app.todos);
+        assert!(
+            sent.contains("改成蓝色") && !sent.contains("Tango 在等你选择"),
+            "bare words: {sent}"
+        );
+        assert!(
+            app.todos.is_empty(),
+            "the queued answer settled the ask: {:?}",
+            app.todos
+        );
     }
 
     #[test]
@@ -29255,57 +34511,115 @@ mod tests {
         // the panel keeps only its rule
         let screen = rows(&mut terminal, &mut app);
         assert!(
-            screen.iter().any(|r| r.contains("✎其他：直接写你的回答，enter发送")),
+            screen
+                .iter()
+                .any(|r| r.contains("✎其他：直接写你的回答，enter发送")),
             "invitation missing: {screen:?}"
         );
-        assert_eq!(app.input_area.height, 2, "no draft rows in the box while the panel is open: its bottom border only");
+        assert_eq!(
+            app.input_area.height, 2,
+            "no draft rows in the box while the panel is open: its bottom border only"
+        );
         // the terminal cursor waits on the line, right after the pen
         let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
-        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2, pen_row));
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::new(ex + 2, pen_row)
+        );
         // typing shows on the panel's line only
         type_str(&mut app, &mut serve, "改成蓝色");
         let screen = rows(&mut terminal, &mut app);
         let (ex, pen_row) = app.choice_rows.last().map(|(r, _)| (r.x, r.y + 1)).unwrap();
-        assert!(screen[pen_row as usize].contains("✎改成蓝色"), "the answer shows on the line: {screen:?}");
-        assert_eq!(terminal.backend_mut().get_cursor_position().unwrap(), Position::new(ex + 2 + 8, pen_row));
+        assert!(
+            screen[pen_row as usize].contains("✎改成蓝色"),
+            "the answer shows on the line: {screen:?}"
+        );
+        assert_eq!(
+            terminal.backend_mut().get_cursor_position().unwrap(),
+            Position::new(ex + 2 + 8, pen_row)
+        );
         // the box's rows under the panel's own-answer line (the row after its last clickable
         // one; what is left is the border): no draft
         let under = (app.choice_rows.last().unwrap().0.y + 2) as usize;
         let bottom = (app.input_area.y + app.input_area.height) as usize;
         assert!(under <= bottom, "{under} {bottom}");
         assert!(
-            screen[under..bottom].iter().all(|r| !r.contains("改成蓝色")),
+            screen[under..bottom]
+                .iter()
+                .all(|r| !r.contains("改成蓝色")),
             "the input box shows no draft under the panel: {:?}",
             &screen[under..bottom]
         );
         // esc keeps its meaning for the words first: the draft clears (as anywhere else), the
         // panel stays for the next esc — and once it is aside the box is the typing surface again
         app.key(KeyCode::Esc.into(), &mut serve);
-        assert!(typed(&app).is_empty(), "esc clears the draft as it does anywhere");
-        assert!(app.own_answer_focused(), "the panel itself waits for the next esc");
+        assert!(
+            typed(&app).is_empty(),
+            "esc clears the draft as it does anywhere"
+        );
+        assert!(
+            app.own_answer_focused(),
+            "the panel itself waits for the next esc"
+        );
         app.key(KeyCode::Esc.into(), &mut serve);
-        assert!(!app.own_answer_focused(), "the second esc steps the panel aside");
+        assert!(
+            !app.own_answer_focused(),
+            "the second esc steps the panel aside"
+        );
         let screen = rows(&mut terminal, &mut app);
-        assert!(screen.iter().all(|r| !r.contains("✎其他")), "the line is gone with the panel: {screen:?}");
-        assert_eq!(app.input_area.height, 3, "the box holds a draft row and the border again");
+        assert!(
+            screen.iter().all(|r| !r.contains("✎其他")),
+            "the line is gone with the panel: {screen:?}"
+        );
+        assert_eq!(
+            app.input_area.height, 3,
+            "the box holds a draft row and the border again"
+        );
     }
 
     #[test]
     fn own_answer_window_keeps_the_cursor_in_view() {
         let chars = |s: &str| s.chars().collect::<Vec<_>>();
         // fits: the whole row, the cursor where it is (the end counts)
-        assert_eq!(App::own_answer_window(&chars("abcd"), 4, 10), ("abcd".to_string(), 4));
-        assert_eq!(App::own_answer_window(&chars("abcd"), 2, 10), ("abcd".to_string(), 2));
+        assert_eq!(
+            App::own_answer_window(&chars("abcd"), 4, 10),
+            ("abcd".to_string(), 4)
+        );
+        assert_eq!(
+            App::own_answer_window(&chars("abcd"), 2, 10),
+            ("abcd".to_string(), 2)
+        );
         // too wide: a window around the cursor, "…" on every cut side
-        assert_eq!(App::own_answer_window(&chars("abcdefgh"), 8, 5), ("…fgh".to_string(), 4));
-        assert_eq!(App::own_answer_window(&chars("abcdefgh"), 3, 5), ("…def…".to_string(), 1));
+        assert_eq!(
+            App::own_answer_window(&chars("abcdefgh"), 8, 5),
+            ("…fgh".to_string(), 4)
+        );
+        assert_eq!(
+            App::own_answer_window(&chars("abcdefgh"), 3, 5),
+            ("…def…".to_string(), 1)
+        );
         // wide chars take two columns each
-        assert_eq!(App::own_answer_window(&chars("改成蓝色"), 4, 10), ("改成蓝色".to_string(), 8));
-        assert_eq!(App::own_answer_window(&chars("改成蓝色"), 4, 6), ("…蓝色".to_string(), 5));
+        assert_eq!(
+            App::own_answer_window(&chars("改成蓝色"), 4, 10),
+            ("改成蓝色".to_string(), 8)
+        );
+        assert_eq!(
+            App::own_answer_window(&chars("改成蓝色"), 4, 6),
+            ("…蓝色".to_string(), 5)
+        );
         // a pasted multi-row draft: only the cursor's row, "…" for the rest
-        assert_eq!(App::own_answer_window(&chars("ab\ncd\nef"), 4, 10), ("…cd…".to_string(), 2));
-        assert_eq!(App::own_answer_window(&chars("ab\ncd"), 2, 10), ("ab…".to_string(), 2));
-        assert_eq!(App::own_answer_window(&chars("ab\ncd"), 6, 10), ("…cd".to_string(), 3));
+        assert_eq!(
+            App::own_answer_window(&chars("ab\ncd\nef"), 4, 10),
+            ("…cd…".to_string(), 2)
+        );
+        assert_eq!(
+            App::own_answer_window(&chars("ab\ncd"), 2, 10),
+            ("ab…".to_string(), 2)
+        );
+        assert_eq!(
+            App::own_answer_window(&chars("ab\ncd"), 6, 10),
+            ("…cd".to_string(), 3)
+        );
     }
 
     #[test]
@@ -29424,14 +34738,17 @@ mod tests {
         app.chat_inner_w = 40;
         let texts: Vec<String> = app.chat_lines().iter().map(|l| l.text.clone()).collect();
         let user_flags: Vec<bool> = app.tone_rows().iter().map(|t| *t == Tone::User).collect();
-        let think_flags: Vec<bool> = app.tone_rows().iter().map(|t| *t == Tone::Thinking).collect();
-        app.chat_rows = wrap_chat_rows_mixed(&texts, 40, &user_flags, &think_flags, &[], app.user_bubble);
+        let think_flags: Vec<bool> = app
+            .tone_rows()
+            .iter()
+            .map(|t| *t == Tone::Thinking)
+            .collect();
+        app.chat_rows =
+            wrap_chat_rows_mixed(&texts, 40, &user_flags, &think_flags, &[], app.user_bubble);
         // 12 rows: p1 g0, ans g1-3, p2 g4, ans g5-7, p3 g8, ans g9-11
         app.chat_area = Rect::new(0, 0, 40, 4);
-        let alt_up =
-            crossterm::event::KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
-        let alt_down =
-            crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
+        let alt_up = crossterm::event::KeyEvent::new(KeyCode::Up, KeyModifiers::ALT);
+        let alt_down = crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::ALT);
         // from the bottom (showing prompt 3's block): hop back lands prompt 2
         // with its first row just under the header
         app.key(alt_up, &mut serve);
@@ -29481,18 +34798,24 @@ mod tests {
             {"kind": "assistant", "text": "做完了"}
         ]}));
         assert!(
-            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("去做")),
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("去做")),
             "the label replays"
         );
         assert!(
-            !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language")),
+            !app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("in the language")),
             "not the whole preset: {:?}",
             app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
         );
         // recall still recalls the prompt text itself
         assert_eq!(
             app.prompt_history.last().map(String::as_str),
-            Some("(Go ahead) Do what you proposed in your last reply. Start now, work through it, and report the result briefly, in the language the user writes in.")
+            Some(
+                "(Go ahead) Do what you proposed in your last reply. Start now, work through it, and report the result briefly, in the language the user writes in."
+            )
         );
     }
 
@@ -29564,8 +34887,14 @@ mod tests {
             assert!(app.todos.is_empty(), "an offer was parked: {ask}");
             // skipping the row must not swallow the sentence: it is still there to read,
             // minus the markdown emphasis the renderer strips
-            let needle: String = ask.chars().filter(|c| *c != '*' && *c != '`' && *c != '_').collect();
-            let needle = needle.trim_start_matches("- ").trim_start_matches("* ").to_string();
+            let needle: String = ask
+                .chars()
+                .filter(|c| *c != '*' && *c != '`' && *c != '_')
+                .collect();
+            let needle = needle
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .to_string();
             assert!(
                 app.lines.iter().any(|l| l.text.contains(&needle)),
                 "the reply itself must stay visible: {ask} / lines: {:?}",
@@ -29587,7 +34916,10 @@ mod tests {
             app.lines.iter().any(|l| l.text.contains("权重目录")),
             "but it is still readable in the chat"
         );
-        assert!(!app.status_segments_text().contains("❓"), "no badge from a question");
+        assert!(
+            !app.status_segments_text().contains("❓"),
+            "no badge from a question"
+        );
     }
 
     /// The classifier is narrow on purpose: a sentence about what the WORK requires is not an
@@ -29600,7 +34932,9 @@ mod tests {
         // about the task, not an offer to act on the user's behalf
         assert!(!is_offer_to_act("这个字段要必填吗？"));
         assert!(!is_offer_to_act("所以要把这个修掉吗？"));
-        assert!(!is_offer_to_act("缓存命中率低是因为前缀变了还是渠道不缓存？"));
+        assert!(!is_offer_to_act(
+            "缓存命中率低是因为前缀变了还是渠道不缓存？"
+        ));
         assert!(!is_offer_to_act("Which tokenizer does this model use?"));
         assert!(!is_offer_to_act(""));
     }
@@ -29625,24 +34959,45 @@ mod tests {
         app.notes_home = Some(dir.clone());
         app.run_slash("/todo 修登录 bug", &mut serve);
         app.run_slash("/todo 补回归测试", &mut serve);
-        app.todos.push(TodoItem { kind: TodoKind::Suggest { text: "改用连接池".into() } });
+        app.todos.push(TodoItem {
+            kind: TodoKind::Suggest {
+                text: "改用连接池".into(),
+            },
+        });
         assert_eq!(app.todos.len(), 3);
 
         // first send: nothing is cleared, the notice names what would go
         app.run_slash("/todo clear", &mut serve);
         assert_eq!(app.todos.len(), 3, "the first send only arms");
         assert_eq!(app.todo_clear_armed, 3);
-        let said = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
-        assert!(said.contains("再发一次"), "the notice asks to confirm: {said}");
-        assert!(said.contains("2 条你自己的笔记"), "it counts the notes: {said}");
+        let said = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            said.contains("再发一次"),
+            "the notice asks to confirm: {said}"
+        );
+        assert!(
+            said.contains("2 条你自己的笔记"),
+            "it counts the notes: {said}"
+        );
         let saved = std::fs::read_to_string(app.notes_file().unwrap()).unwrap();
-        assert!(saved.contains("修登录 bug"), "the file is untouched while only armed");
+        assert!(
+            saved.contains("修登录 bug"),
+            "the file is untouched while only armed"
+        );
 
         // second send: everything goes, notes and all
         app.run_slash("/todo clear", &mut serve);
         assert!(app.todos.is_empty(), "the second send clears");
         assert_eq!(app.todo_clear_armed, 0, "and disarms");
-        assert!(!app.todo_manage, "the manager closes with nothing left to show");
+        assert!(
+            !app.todo_manage,
+            "the manager closes with nothing left to show"
+        );
         let saved = std::fs::read_to_string(app.notes_file().unwrap());
         // an empty note set may drop the file's key entirely, so "no file" is also cleared
         let gone = match &saved {
@@ -29676,7 +35031,11 @@ mod tests {
         // the list changed underneath (a row was completed elsewhere): the old confirmation is void
         app.todos.remove(0);
         app.run_slash("/todo clear", &mut serve);
-        assert_eq!(app.todos.len(), 2, "it re-armed instead of clearing on stale consent");
+        assert_eq!(
+            app.todos.len(),
+            2,
+            "it re-armed instead of clearing on stale consent"
+        );
         assert_eq!(app.todo_clear_armed, 2);
         // and now it goes
         app.run_slash("/todo clear", &mut serve);
@@ -29693,12 +35052,22 @@ mod tests {
         app.run_slash("/todo clear", &mut serve);
         assert_eq!(app.todo_clear_armed, 1);
         app.key(
-            crossterm::event::KeyEvent::new(crossterm::event::KeyCode::Esc, crossterm::event::KeyModifiers::NONE),
+            crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Esc,
+                crossterm::event::KeyModifiers::NONE,
+            ),
             &mut serve,
         );
-        assert_eq!(app.todo_clear_armed, 0, "esc backs out of the armed confirm");
+        assert_eq!(
+            app.todo_clear_armed, 0,
+            "esc backs out of the armed confirm"
+        );
         app.run_slash("/todo clear", &mut serve);
-        assert_eq!(app.todos.len(), 1, "so the next send is a fresh warning, not a clear");
+        assert_eq!(
+            app.todos.len(),
+            1,
+            "so the next send is a fresh warning, not a clear"
+        );
     }
 
     /// `/restart now` is the one-keystroke form of "esc, then /restart": it interrupts the running
@@ -29719,15 +35088,26 @@ mod tests {
         // /restart now: an interrupt goes out and the restart is requested
         app.run_slash("/restart now", &mut serve);
         let sent = serve.sent.join("\n");
-        assert!(sent.contains("\"cmd\":\"interrupt\""), "the round is cancelled: {sent}");
+        assert!(
+            sent.contains("\"cmd\":\"interrupt\""),
+            "the round is cancelled: {sent}"
+        );
         assert!(app.restart.is_some(), "and the restart is queued");
-        assert!(app.quit, "which ends this process so a new binary takes over");
+        assert!(
+            app.quit,
+            "which ends this process so a new binary takes over"
+        );
         assert_eq!(
             app.restart.as_ref().unwrap().resume.as_deref(),
             Some("1d587483-0000-0000-0000-000000000000"),
             "still the same session"
         );
-        let said = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        let said = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(said.contains("已取消当前回合"), "and it says so: {said}");
     }
 
@@ -29740,7 +35120,10 @@ mod tests {
         app.prompt_sent = true;
         app.run_slash("/restart NOW", &mut serve);
         assert!(app.restart.is_some(), "case-insensitive");
-        assert!(!serve.sent.iter().any(|s| s.contains("interrupt")), "nothing to cancel");
+        assert!(
+            !serve.sent.iter().any(|s| s.contains("interrupt")),
+            "nothing to cancel"
+        );
     }
 
     /// Neither form restarts before serve is up: there would be no session to continue.
@@ -29760,7 +35143,10 @@ mod tests {
         // the bare form: the marker is the first thing in the reply
         app.stream = "?choice\n1. 走 A 方案\n2. 走 B 方案".into();
         app.commit_stream();
-        assert!(app.choices.is_some(), "the panel still arms, so the ask is answerable now");
+        assert!(
+            app.choices.is_some(),
+            "the panel still arms, so the ask is answerable now"
+        );
         assert!(app.todos.is_empty(), "but the filler is not a to-do");
         assert!(
             !app.status_segments_text().contains("❓"),
@@ -29785,7 +35171,10 @@ mod tests {
             TodoKind::Choice { question, .. } => question.clone(),
             other => panic!("expected a choice row, got {other:?}"),
         };
-        assert!(parked.contains("合并成一个"), "the row carries the real question: {parked}");
+        assert!(
+            parked.contains("合并成一个"),
+            "the row carries the real question: {parked}"
+        );
     }
 
     #[test]
@@ -29801,7 +35190,10 @@ mod tests {
         app.stream = "要按这个方案改吗？\n?choice\n1. 改\n2. 不改".into();
         app.commit_stream();
         assert_eq!(app.todos.len(), 1);
-        assert!(app.status_segments_text().contains("❓"), "badge via the explicit row");
+        assert!(
+            app.status_segments_text().contains("❓"),
+            "badge via the explicit row"
+        );
         // an explicit suggestion parks too
         app.stream = "另外 ?suggest 补个测试".into();
         app.commit_stream();
@@ -29837,9 +35229,17 @@ mod tests {
             vec!["预下载 DINOv3 权重", "补冷启动回归测试"],
             "only the two real tasks: {kept:?}"
         );
-        let lines = app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>().join("\n");
+        let lines = app
+            .lines
+            .iter()
+            .map(|l| l.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(lines.contains("已记入待办 2 项"), "{lines}");
-        assert!(lines.contains("2 条是提问或提议"), "the skip is announced: {lines}");
+        assert!(
+            lines.contains("2 条是提问或提议"),
+            "the skip is announced: {lines}"
+        );
     }
 
     /// A `?suggest` phrased as a question is shown but not parked.
@@ -29849,7 +35249,10 @@ mod tests {
         let mut serve = Serve::mock();
         app.stream = "?suggest 是否应该把权重目录改到外置盘？".into();
         app.commit_stream();
-        assert!(app.todos.is_empty(), "the question shape wins over the marker");
+        assert!(
+            app.todos.is_empty(),
+            "the question shape wins over the marker"
+        );
         assert!(
             app.lines.iter().any(|l| l.text.contains("未记入待办")),
             "and the reason is said"
@@ -29931,12 +35334,27 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let y = app.input_area.y;
-        let row: String = (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect();
-        assert!(row.contains('动') || row.contains("actions"), "rule row: {row}");
-        assert!(row.starts_with('╭') && (row.contains("idle") || row.contains('空')), "work text stays left: {row}");
+        let row: String = (0..80)
+            .map(|x| t.backend().buffer()[(x, y)].symbol())
+            .collect();
+        assert!(
+            row.contains('动') || row.contains("actions"),
+            "rule row: {row}"
+        );
+        assert!(
+            row.starts_with('╭') && (row.contains("idle") || row.contains('空')),
+            "work text stays left: {row}"
+        );
         // one actions button plus the always-on 下一步
-        assert!(row.contains('下') || row.contains("next"), "rule row: {row}");
-        assert_eq!(app.rule_label_areas.len(), 2, "actions and next hit-testable");
+        assert!(
+            row.contains('下') || row.contains("next"),
+            "rule row: {row}"
+        );
+        assert_eq!(
+            app.rule_label_areas.len(),
+            2,
+            "actions and next hit-testable"
+        );
         let (first, actions_r) = app.rule_label_areas[0];
         assert_eq!(first, RuleLabel::Actions);
         let (second, next_r) = app.rule_label_areas[1];
@@ -29966,7 +35384,18 @@ mod tests {
         let p = app.picker.as_ref().expect("actions picker");
         assert_eq!(p.kind, PickerKind::IdleActions);
         let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["commit", "push", "commit-push", "commit-push-test", "test", "review", "pr"]);
+        assert_eq!(
+            ids,
+            [
+                "commit",
+                "push",
+                "commit-push",
+                "commit-push-test",
+                "test",
+                "review",
+                "pr"
+            ]
+        );
         // pick commit: the preset prompt goes out, the draft stays put
         app.input = "草稿还在".chars().collect();
         app.cursor = app.input.len();
@@ -29974,9 +35403,14 @@ mod tests {
         app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
-        assert_eq!(sent["text"], COMMIT_PROMPT, "the commit turn is the preset prompt");
+        assert_eq!(
+            sent["text"], COMMIT_PROMPT,
+            "the commit turn is the preset prompt"
+        );
         assert!(
-            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("/commit")),
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("/commit")),
             "the bubble shows the short label"
         );
         assert_eq!(
@@ -30008,43 +35442,85 @@ mod tests {
         let c = app.choices.as_ref().expect("the panel opened");
         assert!(c.quick, "it is the 下一步 panel");
         let labels: Vec<&str> = c.options.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(labels, ["下一步", "下个待办", "去做", "做完为止", "重试", "先讲计划", "先讨论"]);
+        assert_eq!(
+            labels,
+            [
+                "下一步",
+                "下个待办",
+                "去做",
+                "做完为止",
+                "重试",
+                "先讲计划",
+                "先讨论"
+            ]
+        );
         assert_eq!(c.sel, 0, "what's next preselected");
         t.draw(|f| app.draw(f)).unwrap();
         // one place for every such panel: inside the input box, on the rows right under its
         // rule, starting where the draft's own text starts
-        assert_eq!(app.choice_rows[0].0.x, INPUT_X, "{:?}", app.choice_rows[0].0);
+        assert_eq!(
+            app.choice_rows[0].0.x, INPUT_X,
+            "{:?}",
+            app.choice_rows[0].0
+        );
         assert!(app.modal_rect.is_none(), "not a modal");
         // an open ?choice / predictions panel is replaced — never two panels
-        app.frame(json!({"type": "predict", "options": ["looks good"]}), &mut serve);
-        assert!(app.choices.as_ref().unwrap().quick, "a guess does not replace what the user opened");
-        assert_eq!(app.choices.as_ref().unwrap().options.len(), 8, "it joins as a row instead");
+        app.frame(
+            json!({"type": "predict", "options": ["looks good"]}),
+            &mut serve,
+        );
+        assert!(
+            app.choices.as_ref().unwrap().quick,
+            "a guess does not replace what the user opened"
+        );
+        assert_eq!(
+            app.choices.as_ref().unwrap().options.len(),
+            8,
+            "it joins as a row instead"
+        );
         t.draw(|f| app.draw(f)).unwrap();
         // while the panel is open the rule is the panel's: its title and its keys, none of
         // the idle labels
-        assert!(app.rule_label_areas.is_empty(), "{:?}", app.rule_label_areas);
+        assert!(
+            app.rule_label_areas.is_empty(),
+            "{:?}",
+            app.rule_label_areas
+        );
         // picking 去做 (index 2) sends that preset prompt as its own turn
         app.choices.as_mut().unwrap().sel = 2;
         app.pick_choice(&mut serve, 2);
         assert!(app.choices.is_none(), "panel closed");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
-        assert_eq!(sent["text"], GO_AHEAD_PROMPT, "the model gets the full preset");
+        assert_eq!(
+            sent["text"], GO_AHEAD_PROMPT,
+            "the model gets the full preset"
+        );
         // the chat row shows the short label, not the whole English prompt
         assert!(
-            app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("去做")),
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User && l.text.contains("去做")),
             "the bubble reads as the picked reply: {:?}",
             app.lines.last().map(|l| l.text.clone())
         );
         assert!(
-            !app.lines.iter().any(|l| l.tone == Tone::User && l.text.contains("in the language the user writes in")),
+            !app.lines
+                .iter()
+                .any(|l| l.tone == Tone::User
+                    && l.text.contains("in the language the user writes in")),
             "not the whole preset"
         );
         // hover moves the pointer and highlight to the row under the mouse; a click picks it
         app.busy = false; // idle again, so the click submits instead of queueing
         // the label's hit rect is registered by a draw made while no panel is open
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.rule_label_areas.len(), 2, "the idle labels are back: {:?}", app.rule_label_areas);
+        assert_eq!(
+            app.rule_label_areas.len(),
+            2,
+            "the idle labels are back: {:?}",
+            app.rule_label_areas
+        );
         // read again: the box moved since the first read (a draft is in it now)
         let (_, next_r) = app.rule_label_areas[1];
         down(&mut app, &mut serve, next_r);
@@ -30052,13 +35528,37 @@ mod tests {
         // (no label rect to refresh: with the panel open the rule is the panel's; `next_r`
         // is where the label is again once the panel has closed)
         assert_eq!(app.choices.as_ref().unwrap().sel, 0);
-        let (row, idx) = app.choice_rows.iter().find(|(_, i)| *i == 3).copied().expect("the finish row");
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, row.x + 2, row.y);
-        assert_eq!(app.choices.as_ref().unwrap().sel, 3, "hover selects the row under the mouse");
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), row.x + 2, row.y);
+        let (row, idx) = app
+            .choice_rows
+            .iter()
+            .find(|(_, i)| *i == 3)
+            .copied()
+            .expect("the finish row");
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Moved,
+            row.x + 2,
+            row.y,
+        );
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            3,
+            "hover selects the row under the mouse"
+        );
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            row.x + 2,
+            row.y,
+        );
         assert!(app.choices.is_none(), "the click picked");
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["text"], KEEP_GOING_PROMPT, "the hovered row (做完为止) went out");
+        assert_eq!(
+            sent["text"], KEEP_GOING_PROMPT,
+            "the hovered row (做完为止) went out"
+        );
         // esc hides the panel; the 下一步 label brings it back (the box is a row lower again
         // now that no panel is open: read the label's place from a fresh frame)
         app.busy = false;
@@ -30106,7 +35606,10 @@ mod tests {
             json!({"type": "result", "id": c["id"], "ok": true, "data": {"short": "ab12cd3", "message": "修复显示"}}),
             &mut serve,
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("ab12cd3")), "the commit line shows the sha");
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("ab12cd3")),
+            "the commit line shows the sha"
+        );
         assert_eq!(
             serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["cmd"],
             "git_state",
@@ -30121,14 +35624,15 @@ mod tests {
 
     #[test]
     fn a_commit_turn_that_finds_nothing_retires_the_commit_label_until_the_tree_changes() {
-        use ratatui::{backend::TestBackend, Terminal};
+        use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
         let mut serve = Serve::mock();
         let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
         // answer a git_state refresh with a dirty tree carrying the given fingerprint
         let state = |app: &mut App, serve: &mut Serve, sig: &str| {
             app.refresh_git_state(serve);
-            let id = serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
+            let id =
+                serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
             app.frame(
                 json!({"type": "result", "id": id, "ok": true,
                     "data": {"inside": true, "dirty": true, "ahead": 0, "branch": "main", "sig": sig}}),
@@ -30138,18 +35642,26 @@ mod tests {
         let rule_row = |app: &mut App, t: &mut Terminal<TestBackend>| -> String {
             t.draw(|f| app.draw(f)).unwrap();
             let y = app.input_area.y;
-            (0..80).map(|x| t.backend().buffer()[(x, y)].symbol()).collect()
+            (0..80)
+                .map(|x| t.backend().buffer()[(x, y)].symbol())
+                .collect()
         };
         // the tree is dirty — other sessions' WIP — so the commit label shows
         state(&mut app, &mut serve, "s0");
-        assert!(rule_row(&mut app, &mut t).contains('动'), "dirty tree: the actions button shows");
+        assert!(
+            rule_row(&mut app, &mut t).contains('动'),
+            "dirty tree: the actions button shows"
+        );
         // /commit goes out; the turn remembers the tree it started from
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(p["cmd"], "prompt");
         assert_eq!(app.commit_turn_sig.as_deref(), Some("s0"));
         // the turn ends having committed nothing: the ending refresh answers with the same tree
-        app.frame(json!({"type": "result", "id": p["id"], "ok": true, "data": {}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": p["id"], "ok": true, "data": {}}),
+            &mut serve,
+        );
         assert!(!app.busy);
         let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(g["cmd"], "git_state", "the turn's end refreshes the state");
@@ -30160,34 +35672,58 @@ mod tests {
         );
         assert_eq!(app.commit_judged_sig.as_deref(), Some("s0"));
         let row = rule_row(&mut app, &mut t);
-        assert!(!row.contains('动') && !row.contains("actions"), "nothing of this work to commit: the button hides: {row}");
-        assert!(row.contains('下') || row.contains("next"), "下一步 stays: {row}");
+        assert!(
+            !row.contains('动') && !row.contains("actions"),
+            "nothing of this work to commit: the button hides: {row}"
+        );
+        assert!(
+            row.contains('下') || row.contains("next"),
+            "下一步 stays: {row}"
+        );
         // the tree changes (any session edits a file): the label comes back
         state(&mut app, &mut serve, "s1");
-        assert!(rule_row(&mut app, &mut t).contains('动'), "a changed tree re-arms the button");
+        assert!(
+            rule_row(&mut app, &mut t).contains('动'),
+            "a changed tree re-arms the button"
+        );
         // a commit turn that DID commit (the tree changed under it) keeps the label
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        app.frame(json!({"type": "result", "id": p["id"], "ok": true, "data": {}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": p["id"], "ok": true, "data": {}}),
+            &mut serve,
+        );
         let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         app.frame(
             json!({"type": "result", "id": g["id"], "ok": true,
                 "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
             &mut serve,
         );
-        assert!(rule_row(&mut app, &mut t).contains('动'), "a turn that committed keeps the button (ahead)");
+        assert!(
+            rule_row(&mut app, &mut t).contains('动'),
+            "a turn that committed keeps the button (ahead)"
+        );
         // an interrupted commit turn judges nothing: the label stays
         app.run_slash("/commit", &mut serve);
         let p: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
-        app.frame(json!({"type": "result", "id": p["id"], "ok": false, "error": "interrupted"}), &mut serve);
-        assert_eq!(app.commit_turn_sig, None, "an interrupted turn is not judged");
+        app.frame(
+            json!({"type": "result", "id": p["id"], "ok": false, "error": "interrupted"}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.commit_turn_sig, None,
+            "an interrupted turn is not judged"
+        );
         let g: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         app.frame(
             json!({"type": "result", "id": g["id"], "ok": true,
                 "data": {"inside": true, "dirty": true, "ahead": 1, "branch": "main", "sig": "s2"}}),
             &mut serve,
         );
-        assert!(rule_row(&mut app, &mut t).contains('动'), "the button stays after an interrupt");
+        assert!(
+            rule_row(&mut app, &mut t).contains('动'),
+            "the button stays after an interrupt"
+        );
     }
 
     #[test]
@@ -30206,7 +35742,9 @@ mod tests {
         assert_eq!(input, "帮我把这段改写得更委婉");
         assert_eq!(app.cursor, app.input.len());
         assert!(
-            app.lines.iter().any(|l| l.text.contains("原句已放回输入框")),
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("原句已放回输入框")),
             "the hint line is pushed"
         );
         assert!(
@@ -30247,35 +35785,73 @@ mod tests {
         app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
         assert!(app.choices.is_some(), "choices armed");
         // the guess echoes the options: nothing is added, no second panel
-        app.frame(json!({"type": "predict", "options": ["提交", "再看看", "先跑测试"]}), &mut serve);
+        app.frame(
+            json!({"type": "predict", "options": ["提交", "再看看", "先跑测试"]}),
+            &mut serve,
+        );
         let c = app.choices.as_ref().unwrap();
-        assert!(app.picker.is_none(), "no quick-reply picker beside the choices panel");
+        assert!(
+            app.picker.is_none(),
+            "no quick-reply picker beside the choices panel"
+        );
         let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
-        assert_eq!(labels, ["提交", "再看看", "先跑测试"], "duplicates dropped, a new guess appended");
+        assert_eq!(
+            labels,
+            ["提交", "再看看", "先跑测试"],
+            "duplicates dropped, a new guess appended"
+        );
         assert!(!c.predicted);
         let before = app.choices.as_ref().unwrap().options.len();
         app.frame(json!({"type": "predict", "options": ["提交"]}), &mut serve);
-        assert_eq!(app.choices.as_ref().unwrap().options.len(), before, "a one-line guess beside the choices panel adds nothing");
+        assert_eq!(
+            app.choices.as_ref().unwrap().options.len(),
+            before,
+            "a one-line guess beside the choices panel adds nothing"
+        );
         // answering the ask retires its parked todo although rows were appended
         let n = app.choices.as_ref().unwrap().options.len();
-        assert!(app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Choice { .. })));
+        assert!(
+            app.todos
+                .iter()
+                .any(|t| matches!(&t.kind, TodoKind::Choice { .. }))
+        );
         app.pick_choice(&mut serve, n - 1);
-        assert!(!app.todos.iter().any(|t| matches!(&t.kind, TodoKind::Choice { .. })), "parked ask retired");
+        assert!(
+            !app.todos
+                .iter()
+                .any(|t| matches!(&t.kind, TodoKind::Choice { .. })),
+            "parked ask retired"
+        );
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], "先跑测试", "a predicted row sends as typed");
         // no ask: the guesses are the panel, with no explain row and a plain lead-in
         app.busy = false;
-        app.frame(json!({"type": "predict", "options": ["looks good", "go on"]}), &mut serve);
+        app.frame(
+            json!({"type": "predict", "options": ["looks good", "go on"]}),
+            &mut serve,
+        );
         let c = app.choices.as_ref().unwrap();
         assert!(c.predicted && c.options.len() == 2);
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let buf: String = (0..t.backend().buffer().area.height)
-            .map(|y| (0..t.backend().buffer().area.width).map(|x| t.backend().buffer()[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..t.backend().buffer().area.width)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect();
         assert!(buf.contains("looks good") && buf.contains("go on"), "{buf}");
-        assert!(!buf.contains("Explain these options") && !buf.contains("详细解释"), "no explain row on predictions: {buf}");
-        assert!(app.choice_title().contains("可能的下一句") || app.choice_title().contains("Likely next replies"), "{}", app.choice_title());
+        assert!(
+            !buf.contains("Explain these options") && !buf.contains("详细解释"),
+            "no explain row on predictions: {buf}"
+        );
+        assert!(
+            app.choice_title().contains("可能的下一句")
+                || app.choice_title().contains("Likely next replies"),
+            "{}",
+            app.choice_title()
+        );
         // number + enter: 2 picks "go on" (no explain row to count)
         app.key(KeyCode::Char('2').into(), &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
@@ -30291,8 +35867,16 @@ mod tests {
         let mut serve = Serve::mock();
         app.busy = true;
         app.prompt_id = 7;
-        let opts: Vec<String> = (1..=12).map(|i| format!("选项 {i}，带一段足够长的说明文字让它占满一行")).collect();
-        app.stream = format!("选哪个？?choice\n{}", opts.iter().map(|o| format!("1. {o}")).collect::<Vec<_>>().join("\n"));
+        let opts: Vec<String> = (1..=12)
+            .map(|i| format!("选项 {i}，带一段足够长的说明文字让它占满一行"))
+            .collect();
+        app.stream = format!(
+            "选哪个？?choice\n{}",
+            opts.iter()
+                .map(|o| format!("1. {o}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
         app.commit_stream();
         app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
         let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 14)).unwrap();
@@ -30301,17 +35885,40 @@ mod tests {
         // the panel's rows sit inside the input box: the box's last row is its bottom border,
         // and nothing is drawn on it
         let border_row = app.input_area.y + app.input_area.height - 1;
-        let bottom = app.choice_rows.iter().map(|(r, _)| r.y + r.height).max().unwrap();
-        assert!(bottom <= border_row, "rows end at {bottom}, the border is {border_row}: nothing drawn over it");
+        let bottom = app
+            .choice_rows
+            .iter()
+            .map(|(r, _)| r.y + r.height)
+            .max()
+            .unwrap();
+        assert!(
+            bottom <= border_row,
+            "rows end at {bottom}, the border is {border_row}: nothing drawn over it"
+        );
         // and none reaches past the panel's own rows (its first row is the box's rule)
         let last = app.choice_rows.last().unwrap().0;
-        assert!(last.y + last.height <= app.chat_area.y + app.chat_area.height + 1 + app.choices_panel_height(80, 14, 8, false), "inside the panel row");
+        assert!(
+            last.y + last.height
+                <= app.chat_area.y
+                    + app.chat_area.height
+                    + 1
+                    + app.choices_panel_height(80, 14, 8, false),
+            "inside the panel row"
+        );
         // a number + Enter still picks a row that did not fit
         app.busy = false;
         app.key(KeyCode::Char('9').into(), &mut serve);
         app.key(KeyCode::Enter.into(), &mut serve);
-        let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
-        assert_eq!(sent[0]["text"], opts[8], "the ninth option went out although its row was clipped");
+        let sent: Vec<Value> = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "prompt")
+            .collect();
+        assert_eq!(
+            sent[0]["text"], opts[8],
+            "the ninth option went out although its row was clipped"
+        );
     }
 
     #[test]
@@ -30325,7 +35932,10 @@ mod tests {
         app.commit_stream();
         app.frame(json!({"type": "result", "id": 7, "ok": true}), &mut serve);
         let c = app.choices.as_ref().expect("one panel");
-        assert!(!c.quick && c.options.len() == 2, "the ask takes the panel over");
+        assert!(
+            !c.quick && c.options.len() == 2,
+            "the ask takes the panel over"
+        );
         assert_eq!(app.choice_title(), "❓ Tango 在等你选择");
         // Esc hides it; the 下一步 label brings the built-in replies back
         app.key(KeyCode::Esc.into(), &mut serve);
@@ -30364,16 +35974,40 @@ mod tests {
     fn a_guess_that_is_only_a_number_is_no_guess() {
         let mut app = App::new();
         // an open ask, and the predictor answering it the way the user would: 1, 2, 3, 4
-        app.stream = "下一项？\n?choice\n1. 你来指定\n2. 删掉 node 字段\n3. 盘点未提交改动\n4. 处理文档".into();
+        app.stream =
+            "下一项？\n?choice\n1. 你来指定\n2. 删掉 node 字段\n3. 盘点未提交改动\n4. 处理文档"
+                .into();
         app.commit_stream();
         app.show_predictions(vec!["1".into(), "2".into(), "3".into(), "4".into()]);
         let c = app.choices.as_ref().unwrap();
-        assert_eq!(c.options.len(), 4, "nothing joined the ask: {:?}", c.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>());
+        assert_eq!(
+            c.options.len(),
+            4,
+            "nothing joined the ask: {:?}",
+            c.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>()
+        );
         // a real guess still joins, after the ask's options, and one that repeats an option does not
-        app.show_predictions(vec!["5".into(), "都不要，先歇会儿".into(), " 都不要，先歇会儿 ".into(), "删掉 node 字段".into()]);
+        app.show_predictions(vec![
+            "5".into(),
+            "都不要，先歇会儿".into(),
+            " 都不要，先歇会儿 ".into(),
+            "删掉 node 字段".into(),
+        ]);
         let c = app.choices.as_ref().unwrap();
         let labels: Vec<&str> = c.options.iter().map(|o| o.label.as_str()).collect();
-        assert_eq!(labels, vec!["你来指定", "删掉 node 字段", "盘点未提交改动", "处理文档", "都不要，先歇会儿"]);
+        assert_eq!(
+            labels,
+            vec![
+                "你来指定",
+                "删掉 node 字段",
+                "盘点未提交改动",
+                "处理文档",
+                "都不要，先歇会儿"
+            ]
+        );
         // with no ask open, numbers alone open no panel
         app.choices = None;
         app.show_predictions(vec!["1".into(), "2".into()]);
@@ -30384,8 +36018,14 @@ mod tests {
     fn a_single_prediction_is_a_one_row_panel_at_the_left_edge() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.frame(json!({"type": "predict", "options": ["looks good, continue"]}), &mut serve);
-        let c = app.choices.as_ref().expect("one guess is a one-row panel, in the input box never");
+        app.frame(
+            json!({"type": "predict", "options": ["looks good, continue"]}),
+            &mut serve,
+        );
+        let c = app
+            .choices
+            .as_ref()
+            .expect("one guess is a one-row panel, in the input box never");
         assert!(c.predicted && c.options.len() == 1);
         let long = "a reply that goes on and on and on well past the width of a narrow terminal window so that it has to wrap".to_string();
         app.choices.as_mut().unwrap().options[0].label = long.clone();
@@ -30393,17 +36033,32 @@ mod tests {
         t.draw(|f| app.draw(f)).unwrap();
         let b = t.backend().buffer();
         let pop = app.choice_rows[0].0;
-        assert_eq!(pop.x, INPUT_X, "the row starts where the input box's text does");
+        assert_eq!(
+            pop.x, INPUT_X,
+            "the row starts where the input box's text does"
+        );
         // the label wraps: every word of it is on screen
         let words_on_screen: Vec<String> = (0..b.area.height)
-            .map(|y| (0..b.area.width).map(|x| b[(x, y)].symbol().to_string()).collect::<String>())
+            .map(|y| {
+                (0..b.area.width)
+                    .map(|x| b[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
             .collect();
         for w in long.split(' ').skip(1) {
-            assert!(words_on_screen.iter().any(|l| l.contains(w)), "{w} missing: {words_on_screen:?}");
+            assert!(
+                words_on_screen.iter().any(|l| l.contains(w)),
+                "{w} missing: {words_on_screen:?}"
+            );
         }
         // picking the row sends the whole text
         app.pick_choice(&mut serve, 0);
-        let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
+        let sent: Vec<Value> = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "prompt")
+            .collect();
         assert_eq!(sent[0]["text"], long);
     }
 
@@ -30411,13 +36066,24 @@ mod tests {
     fn several_predictions_open_the_choices_panel() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        app.frame(json!({"type": "predict", "options": ["go on", "wait, why?"]}), &mut serve);
-        assert!(app.picker.is_none(), "predictions are no picker any more: one panel with choices");
+        app.frame(
+            json!({"type": "predict", "options": ["go on", "wait, why?"]}),
+            &mut serve,
+        );
+        assert!(
+            app.picker.is_none(),
+            "predictions are no picker any more: one panel with choices"
+        );
         let c = app.choices.as_mut().expect("the panel shows the guesses");
         assert!(c.predicted);
         c.sel = 1;
         app.pick_choice(&mut serve, 1);
-        let sent: Vec<Value> = serve.sent.iter().filter_map(|s| serde_json::from_str::<Value>(s).ok()).filter(|v| v["cmd"] == "prompt").collect();
+        let sent: Vec<Value> = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "prompt")
+            .collect();
         assert_eq!(sent[0]["text"], "wait, why?");
     }
 
@@ -30434,7 +36100,11 @@ mod tests {
         );
         app.pick_choice(&mut serve, 0);
         let sent: Value = serde_json::from_str(
-            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+            &serve
+                .sent
+                .iter()
+                .find(|s| s.contains("\"cmd\":\"prompt\""))
+                .expect("the prompt went out"),
         )
         .unwrap();
         assert_eq!(sent["text"], "请执行这条建议：换个备份盘");
@@ -30522,20 +36192,37 @@ mod tests {
             ]}}),
             &mut serve,
         );
-        assert_eq!(app.picker.as_ref().expect("picker").kind, PickerKind::HandoffTarget);
+        assert_eq!(
+            app.picker.as_ref().expect("picker").kind,
+            PickerKind::HandoffTarget
+        );
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
-        assert_eq!(app.input.iter().collect::<String>(), "/share ffff0000 ", "pick prefills, does not send");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "/share ffff0000 ",
+            "pick prefills, does not send"
+        );
         assert_eq!(serve.sent.len(), 1);
         // Tab now offers the argument list
         app.key(KeyCode::Tab.into(), &mut serve);
         let p = app.popup.as_ref().expect("argument list");
         assert_eq!(p.items, vec!["--full", "--run", "--full --run"]);
         app.key(KeyCode::Tab.into(), &mut serve);
-        assert_eq!(app.input.iter().collect::<String>(), "/share ffff0000 --full ");
+        assert_eq!(
+            app.input.iter().collect::<String>(),
+            "/share ffff0000 --full "
+        );
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["session"].as_str(), sent["full"].as_bool()), (Some("handoff"), Some("ffff0000"), Some(true)));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["session"].as_str(),
+                sent["full"].as_bool()
+            ),
+            (Some("handoff"), Some("ffff0000"), Some(true))
+        );
     }
 
     #[test]
@@ -30566,7 +36253,14 @@ mod tests {
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!((sent["cmd"].as_str(), sent["kind"].as_str(), sent["enabled"].as_bool()), (Some("hygiene_set"), Some("skill"), Some(false)));
+        assert_eq!(
+            (
+                sent["cmd"].as_str(),
+                sent["kind"].as_str(),
+                sent["enabled"].as_bool()
+            ),
+            (Some("hygiene_set"), Some("skill"), Some(false))
+        );
         // the list refreshes after each action (serve answers hygiene again)
         app.open_hygiene_picker(&rows, 14);
         app.picker.as_mut().unwrap().sel = 1;
@@ -30576,11 +36270,17 @@ mod tests {
         app.open_hygiene_picker(&rows, 14);
         app.picker.as_mut().unwrap().sel = 2;
         app.accept_picker(&mut serve);
-        assert_eq!(serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"], "hygiene_close_all");
+        assert_eq!(
+            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
+            "hygiene_close_all"
+        );
         app.open_hygiene_picker(&rows, 14);
         app.picker.as_mut().unwrap().sel = 3;
         app.accept_picker(&mut serve);
-        assert_eq!(serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"], "hygiene_snooze");
+        assert_eq!(
+            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
+            "hygiene_snooze"
+        );
     }
 
     #[test]
@@ -30604,7 +36304,10 @@ mod tests {
         };
         let (x, y) = find_side(&t);
         assert!(
-            matches!(t.backend().buffer()[(x + 1, y)].style().bg, None | Some(ratatui::style::Color::Reset)),
+            matches!(
+                t.backend().buffer()[(x + 1, y)].style().bg,
+                None | Some(ratatui::style::Color::Reset)
+            ),
             "default: no background fill"
         );
         app.bubble_fill = true;
@@ -30705,10 +36408,10 @@ mod tests {
             x: 0,
             user: false,
             border: false,
-                think: false,
-                wordmark: false,
-                panel: None,
-                panel_button: false,
+            think: false,
+            wordmark: false,
+            panel: None,
+            panel_button: false,
         };
         app.sel_anchor_pos = Some((0, 1));
         app.sel_end_pos = Some((0, 3));
@@ -30755,29 +36458,61 @@ mod tests {
             question: "下一步做什么？".into(),
             preview: vec![],
             options: vec![
-                ChoiceOption { label: "继续".into(), note: None, act: None },
-                ChoiceOption { label: "停下".into(), note: None, act: None },
+                ChoiceOption {
+                    label: "继续".into(),
+                    note: None,
+                    act: None,
+                },
+                ChoiceOption {
+                    label: "停下".into(),
+                    note: None,
+                    act: None,
+                },
             ],
             sel: 0,
             suggest: None,
             predicted: false,
-                quick: false,
+            quick: false,
         });
         let mut t = Terminal::new(TestBackend::new(80, 40)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         assert!(app.choice_rows.len() >= 2);
         // hover the second option's row: the ❯ pointer / highlight follow (sel moves)
         let row1 = app.choice_rows.iter().find(|(_, i)| *i == 1).unwrap().0;
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 2, row1.y);
-        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "hover lights the option");
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Moved,
+            row1.x + 2,
+            row1.y,
+        );
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            1,
+            "hover lights the option"
+        );
         // hovering the own-answer line (below the options) does not move the pointer
         let last_opt_y = app.choice_rows.iter().map(|(r, _)| r.y).max().unwrap();
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, row1.x + 2, last_opt_y + 2);
-        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "the answer line is not an option");
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Moved,
+            row1.x + 2,
+            last_opt_y + 2,
+        );
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            1,
+            "the answer line is not an option"
+        );
         // it stays a number+Enter panel (free-text line): typing a digit is not an instant pick
         app.input = "2".chars().collect();
         app.cursor = 1;
-        assert_eq!(app.choices.as_ref().unwrap().sel, 1, "a typed digit did not pick");
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            1,
+            "a typed digit did not pick"
+        );
     }
 
     #[test]
@@ -30791,15 +36526,19 @@ mod tests {
             options: vec![
                 ChoiceOption {
                     label: "是".into(),
-                    note: None, act: None },
+                    note: None,
+                    act: None,
+                },
                 ChoiceOption {
                     label: "否".into(),
-                    note: None, act: None },
+                    note: None,
+                    act: None,
+                },
             ],
             sel: 0,
             suggest: None,
             predicted: false,
-                quick: false,
+            quick: false,
         });
         let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
@@ -30843,24 +36582,57 @@ mod tests {
             terminal.draw(|f| app.draw(f)).unwrap();
             let buffer = terminal.backend().buffer();
             (0..30)
-                .map(|y| (0..120).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .map(|y| {
+                    (0..120)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect::<String>()
+                })
                 .collect()
         };
         let screen = rows(&mut terminal, &mut app);
         let joined = screen.join("\n");
         // the label's tail is on screen, on a continuation row under its number
         assert!(joined.contains("本机实测全绿"), "the tail is cut: {joined}");
-        assert!(joined.contains("esc收起"), "the hint is still whole under it: {joined}");
-        assert!(joined.contains("✎其他"), "and so is the own-answer line: {joined}");
-        let tail_row = screen.iter().position(|r| r.contains("本机实测全绿")).unwrap();
-        assert!(!screen[tail_row].contains("1."), "the tail sits on its own row");
+        assert!(
+            joined.contains("esc收起"),
+            "the hint is still whole under it: {joined}"
+        );
+        assert!(
+            joined.contains("✎其他"),
+            "and so is the own-answer line: {joined}"
+        );
+        let tail_row = screen
+            .iter()
+            .position(|r| r.contains("本机实测全绿"))
+            .unwrap();
+        assert!(
+            !screen[tail_row].contains("1."),
+            "the tail sits on its own row"
+        );
         // both rows of option 1 pick it, and the pick sends the whole label
-        let rows_of_1: Vec<Rect> = app.choice_rows.iter().filter(|(_, i)| *i == 0).map(|(r, _)| *r).collect();
+        let rows_of_1: Vec<Rect> = app
+            .choice_rows
+            .iter()
+            .filter(|(_, i)| *i == 0)
+            .map(|(r, _)| *r)
+            .collect();
         assert_eq!(rows_of_1.len(), 2, "the label took two rows");
         let last = rows_of_1[1];
-        mouse(&mut app, &mut serve, MouseEventKind::Down(MouseButton::Left), last.x + 6, last.y);
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            last.x + 6,
+            last.y,
+        );
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["text"], label, "a click on the wrapped tail picks the whole option");
+        assert_eq!(
+            sent["text"], label,
+            "a click on the wrapped tail picks the whole option"
+        );
         // the height was right: the panel's bottom row is its border, nothing spilled
         let _ = app.choices_panel_height(120, 30, 15, false);
     }
@@ -30877,11 +36649,22 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let buffer = terminal.backend().buffer();
         let screen: String = (0..24)
-            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
         let title = "Tango在等你选择";
-        assert_eq!(screen.matches(title).count(), 1, "the title says it once: {screen}");
+        assert_eq!(
+            screen.matches(title).count(),
+            1,
+            "the title says it once: {screen}"
+        );
         // a real question keeps its row under the title
         let mut app = App::new();
         app.stream = "要改吗？\n?choice\n1. 改\n2. 不改".into();
@@ -30890,10 +36673,20 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let buffer = terminal.backend().buffer();
         let screen: String = (0..24)
-            .map(|y| (0..80).map(|x| buffer[(x, y)].symbol()).collect::<String>().chars().filter(|c| !c.is_whitespace()).collect::<String>())
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(screen.contains("❓Tango在等你选择") && screen.contains("│要改吗？│"), "{screen}");
+        assert!(
+            screen.contains("❓Tango在等你选择") && screen.contains("│要改吗？│"),
+            "{screen}"
+        );
         let _ = serve;
     }
 
@@ -30925,31 +36718,70 @@ mod tests {
         for (w, h) in [(160u16, 40u16), (100, 30), (40, 40)] {
             let (rows, input, first) = look(&mut app, w, h);
             // one rounded box on screen, and it is the input's: as wide as the terminal
-            let tops: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.starts_with('╭')).map(|(y, _)| y).collect();
+            let tops: Vec<usize> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.starts_with('╭'))
+                .map(|(y, _)| y)
+                .collect();
             assert_eq!(tops.len(), 1, "{w}x{h}: one box: {rows:?}");
             let top = tops[0];
             assert!(rows[top].ends_with('╮'), "{w}x{h}: {}", rows[top]);
             // its rule names the panel where the work (空闲 / idle) otherwise sits
-            assert!(rows[top].contains("Tango在等你选择"), "{w}x{h}: {}", rows[top]);
+            assert!(
+                rows[top].contains("Tango在等你选择"),
+                "{w}x{h}: {}",
+                rows[top]
+            );
             // the options are inside the box: under its rule, from the draft's own column,
             // down to the bottom border, and the chat ends where the box begins
             assert_eq!(first.x, INPUT_X, "{w}x{h}: {first:?}");
             // (the question's own row or two sit between the rule and the first option)
-            assert!(first.y as usize > top, "{w}x{h}: {first:?} under the rule at {top}");
-            assert!(first.y < input.y + input.height, "{w}x{h}: {first:?} inside {input:?}");
-            assert_eq!(app.chat_area.y + app.chat_area.height, top as u16, "{w}x{h}: the chat gives up the box's rows");
-            assert!(rows[input.y as usize + input.height as usize - 1].starts_with('╰'), "{w}x{h}: the box closes under it");
+            assert!(
+                first.y as usize > top,
+                "{w}x{h}: {first:?} under the rule at {top}"
+            );
+            assert!(
+                first.y < input.y + input.height,
+                "{w}x{h}: {first:?} inside {input:?}"
+            );
+            assert_eq!(
+                app.chat_area.y + app.chat_area.height,
+                top as u16,
+                "{w}x{h}: the chat gives up the box's rows"
+            );
+            assert!(
+                rows[input.y as usize + input.height as usize - 1].starts_with('╰'),
+                "{w}x{h}: the box closes under it"
+            );
         }
         // wide: the keys sit at the rule's right end, whole; narrow: the title still leads
         let (rows, _, _) = look(&mut app, 160, 40);
-        let rule = rows.iter().find(|r| r.contains("Tango在等你选择")).unwrap().clone();
-        assert!(rule.contains("esc收起") && rule.contains("enter确认"), "{rule}");
+        let rule = rows
+            .iter()
+            .find(|r| r.contains("Tango在等你选择"))
+            .unwrap()
+            .clone();
+        assert!(
+            rule.contains("esc收起") && rule.contains("enter确认"),
+            "{rule}"
+        );
         assert!(rule.ends_with('╮'), "one box, closed at its right: {rule}");
-        assert!(rule.contains("──────────↑↓"), "the keys sit after the dashes, at the right: {rule}");
+        assert!(
+            rule.contains("──────────↑↓"),
+            "the keys sit after the dashes, at the right: {rule}"
+        );
         let (rows, _, _) = look(&mut app, 40, 40);
-        let rule = rows.iter().find(|r| r.contains("Tango在等你选择")).unwrap().clone();
+        let rule = rows
+            .iter()
+            .find(|r| r.contains("Tango在等你选择"))
+            .unwrap()
+            .clone();
         assert!(rule.starts_with('╭') && rule.ends_with('╮'), "{rule}");
-        assert!(!rule.contains("╭╭"), "never a frame inside the frame: {rule}");
+        assert!(
+            !rule.contains("╭╭"),
+            "never a frame inside the frame: {rule}"
+        );
     }
 
     #[test]
@@ -31006,7 +36838,11 @@ mod tests {
         assert_eq!(App::tip_for(0), App::tip_for(19), "stable within a window");
         assert_eq!(App::tip_for(20), App::tip_for(39));
         assert_ne!(App::tip_for(0), App::tip_for(20), "rotates across windows");
-        assert!(TIPS.iter().any(|(zh, en)| crate::lang::t(zh, en) == App::tip_for(37)), "always a pool member");
+        assert!(
+            TIPS.iter()
+                .any(|(zh, en)| crate::lang::t(zh, en) == App::tip_for(37)),
+            "always a pool member"
+        );
     }
 
     #[test]
@@ -31028,19 +36864,35 @@ mod tests {
         assert!(app.quit);
         // nothing was said in this session yet: its file goes away as serve closes, so the
         // fresh TUI opens a new one instead of resuming a session that is gone
-        assert_eq!(app.restart, Some(RestartRequest { resume: None, mode: "auto".into() }));
+        assert_eq!(
+            app.restart,
+            Some(RestartRequest {
+                resume: None,
+                mode: "auto".into()
+            })
+        );
         app.quit = false;
         app.restart = None;
         // once something is in it — serve said so with hello, or a prompt went out — it is resumed
         app.session_holds_content = true;
         app.run_slash("/restart", &mut serve);
-        assert_eq!(app.restart, Some(RestartRequest { resume: Some("a1b2c3d4e5f67890".into()), mode: "auto".into() }));
+        assert_eq!(
+            app.restart,
+            Some(RestartRequest {
+                resume: Some("a1b2c3d4e5f67890".into()),
+                mode: "auto".into()
+            })
+        );
         app.quit = false;
         app.restart = None;
         app.session_holds_content = false;
         app.prompt_sent = true;
         app.run_slash("/restart", &mut serve);
-        assert_eq!(app.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("a1b2c3d4e5f67890"), "a prompt sent in this run counts");
+        assert_eq!(
+            app.restart.as_ref().and_then(|r| r.resume.as_deref()),
+            Some("a1b2c3d4e5f67890"),
+            "a prompt sent in this run counts"
+        );
     }
 
     #[test]
@@ -31050,30 +36902,46 @@ mod tests {
         app.session_full = "a1b2c3d4e5f67890".into();
         app.frame(json!({"type": "hello", "sessionId": "a1b2c3d4e5f67890", "holdsContent": false, "model": "m/a", "mode": "ask"}), &mut serve);
         app.run_slash("/restart", &mut serve);
-        assert_eq!(app.restart.as_ref().map(|r| r.resume.clone()), Some(None), "hello: nothing in it → a new session");
+        assert_eq!(
+            app.restart.as_ref().map(|r| r.resume.clone()),
+            Some(None),
+            "hello: nothing in it → a new session"
+        );
         // a prompt goes out: from now on the session is worth resuming
         app.quit = false;
         app.restart = None;
         app.input = "hello".chars().collect();
         app.cursor = app.input.len();
         app.send_prompt(&mut serve);
-        assert!(serve.sent.iter().any(|s| s.contains("prompt")), "the prompt went out");
+        assert!(
+            serve.sent.iter().any(|s| s.contains("prompt")),
+            "the prompt went out"
+        );
         app.busy = false; // the turn ended
         app.run_slash("/restart", &mut serve);
-        assert_eq!(app.restart.as_ref().map(|r| r.resume.clone()), Some(Some("a1b2c3d4e5f67890".into())));
+        assert_eq!(
+            app.restart.as_ref().map(|r| r.resume.clone()),
+            Some(Some("a1b2c3d4e5f67890".into()))
+        );
         // /trust yes with a reload takes the same road
         app.quit = false;
         app.restart = None;
         app.run_slash("/trust yes", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         app.frame(json!({"type": "result", "id": sent["id"], "ok": true, "data": {"trusted": true, "gated": [], "reload": true}}), &mut serve);
-        assert!(app.quit && app.restart.is_some(), "serve is respawned for the hooks to load");
+        assert!(
+            app.quit && app.restart.is_some(),
+            "serve is respawned for the hooks to load"
+        );
         // a serve that predates holdsContent: assume there is something (never drop a transcript)
         let mut old = App::new();
         old.session_full = "a1b2c3d4e5f67890".into();
         old.frame(json!({"type": "hello", "sessionId": "a1b2c3d4e5f67890", "model": "m/a", "mode": "ask"}), &mut serve);
         old.run_slash("/restart", &mut serve);
-        assert_eq!(old.restart.as_ref().and_then(|r| r.resume.as_deref()), Some("a1b2c3d4e5f67890"));
+        assert_eq!(
+            old.restart.as_ref().and_then(|r| r.resume.as_deref()),
+            Some("a1b2c3d4e5f67890")
+        );
     }
 
     #[test]
@@ -31156,9 +37024,19 @@ mod tests {
         app.run_slash("/todo", &mut serve);
         assert!(app.todo_manage);
         assert_eq!(app.todo_sel, 0);
-        assert!(matches!(&app.todos[0].kind, TodoKind::Note { text, done: false } if text == "给 tango 加星标"), "notes come first");
-        assert_eq!(app.todos.len(), 2, "the choice is still there: the list shows all of it");
-        assert!(serve.sent.is_empty(), "adding a note sends nothing to the model");
+        assert!(
+            matches!(&app.todos[0].kind, TodoKind::Note { text, done: false } if text == "给 tango 加星标"),
+            "notes come first"
+        );
+        assert_eq!(
+            app.todos.len(),
+            2,
+            "the choice is still there: the list shows all of it"
+        );
+        assert!(
+            serve.sent.is_empty(),
+            "adding a note sends nothing to the model"
+        );
         // the same text twice is not added again
         app.run_slash("/todo 给 tango 加星标", &mut serve);
         assert_eq!(app.todos.len(), 2);
@@ -31173,7 +37051,11 @@ mod tests {
         assert_eq!(note(&app, 1), ("回复邮件".into(), false));
         app.key(KeyCode::Char('x').into(), &mut serve);
         assert!(serve.sent.is_empty(), "completing is local");
-        assert_eq!(app.todos.len(), 2, "a finished note leaves the list (the choice stays)");
+        assert_eq!(
+            app.todos.len(),
+            2,
+            "a finished note leaves the list (the choice stays)"
+        );
         assert_eq!(note(&app, 0), ("给 tango 加星标".into(), false));
         // d deletes the selected note and leaves the rest
         app.run_slash("/todo 回复邮件", &mut serve);
@@ -31187,7 +37069,11 @@ mod tests {
         assert!(app.todo_manage && app.todos.len() == 2);
         // a new prompt does not retire notes (only heuristic questions retire)
         app.submit_text(&mut serve, "别的事".into(), vec![]);
-        assert!(app.todos.iter().any(|t| matches!(t.kind, TodoKind::Note { .. })));
+        assert!(
+            app.todos
+                .iter()
+                .any(|t| matches!(t.kind, TodoKind::Note { .. }))
+        );
     }
 
     #[test]
@@ -31201,7 +37087,11 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         assert_eq!(serve.sent.len(), n, "a running turn is not overwritten");
         let q = &app.local_queue[0];
-        assert_eq!(q.label.as_deref(), Some("修复登录 bug"), "the queue shows the note");
+        assert_eq!(
+            q.label.as_deref(),
+            Some("修复登录 bug"),
+            "the queue shows the note"
+        );
         assert!(q.text.contains("?done"));
         // the turn ends: the queued to-do goes out with the instruction, shown as the note
         app.busy = false;
@@ -31223,14 +37113,23 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         let text = sent["text"].as_str().unwrap();
-        assert!(text.starts_with("修复登录 bug"), "the note's words lead: {text}");
-        assert!(text.contains("?done"), "the prompt asks for a ?done judgement: {text}");
+        assert!(
+            text.starts_with("修复登录 bug"),
+            "the note's words lead: {text}"
+        );
+        assert!(
+            text.contains("?done"),
+            "the prompt asks for a ?done judgement: {text}"
+        );
         assert_eq!(app.todos.len(), 1, "the note stays while it is worked");
         assert_eq!(app.working_todo.as_deref(), Some("修复登录 bug"));
         // the model's reply carries ?done only when the work is really finished → it leaves
         app.stream = "改好了，测试通过。?done".into();
         app.commit_stream();
-        assert!(app.todos.is_empty(), "?done takes the finished note off the list");
+        assert!(
+            app.todos.is_empty(),
+            "?done takes the finished note off the list"
+        );
         assert!(app.working_todo.is_none());
         assert!(app.lines.iter().any(|l| l.text.contains("待办完成")));
         // a reply WITHOUT ?done keeps the note (work not finished)
@@ -31284,13 +37183,22 @@ mod tests {
         again.notes_home = Some(dir.clone());
         again.serve_cwd = Some(dir.join("a"));
         again.load_notes();
-        assert_eq!(note_texts(&again), vec![("甲一".to_string(), false)], "done notes never come back");
+        assert_eq!(
+            note_texts(&again),
+            vec![("甲一".to_string(), false)],
+            "done notes never come back"
+        );
         // deleting the last note removes the directory's entry instead of leaving []
         again.run_slash("/todo", &mut Serve::mock()); // open the list
         again.key(KeyCode::Char('d').into(), &mut Serve::mock());
-        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("todos.json")).unwrap()).unwrap();
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("todos.json")).unwrap())
+                .unwrap();
         assert!(saved.get(dir.join("a").to_str().unwrap()).is_none());
-        assert!(saved.get(dir.join("b").to_str().unwrap()).is_some(), "b's notes untouched");
+        assert!(
+            saved.get(dir.join("b").to_str().unwrap()).is_some(),
+            "b's notes untouched"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -31306,9 +37214,15 @@ mod tests {
         app.run_slash("/todo", &mut serve);
         assert_eq!(app.todos.len(), 1);
         app.key(KeyCode::Char('x').into(), &mut serve);
-        assert!(app.todos.is_empty(), "done notes do not linger struck through");
+        assert!(
+            app.todos.is_empty(),
+            "done notes do not linger struck through"
+        );
         let saved = std::fs::read_to_string(dir.join("todos.json")).unwrap_or_default();
-        assert!(!saved.contains("买牛奶"), "the file forgets it too: {saved}");
+        assert!(
+            !saved.contains("买牛奶"),
+            "the file forgets it too: {saved}"
+        );
         // a fresh app in the same directory does not revive it
         let mut again = App::new();
         again.notes_home = Some(dir.clone());
@@ -31341,7 +37255,11 @@ mod tests {
         assert_eq!(app.todo_sel, 1, "clamped to the last row");
         key(&mut app, &mut serve, KeyCode::Up);
         assert_eq!(app.todo_sel, 0);
-        key(&mut app, &mut serve, KeyCode::Char(char::from(b'1' + suggest as u8)));
+        key(
+            &mut app,
+            &mut serve,
+            KeyCode::Char(char::from(b'1' + suggest as u8)),
+        );
         assert_eq!(app.todo_sel, suggest);
         // enter on a suggestion runs it (the row's first button)
         key(&mut app, &mut serve, KeyCode::Enter);
@@ -31368,7 +37286,10 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty());
-        assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
+        assert!(
+            !app.todo_manage,
+            "dropping the last row closes the now-empty manager"
+        );
         // enter on a choice re-opens its panel and closes the dialog
         app.stream = "要现在提交吗？\n?choice\n1. 提交\n2. 再看看".into();
         app.commit_stream();
@@ -31440,7 +37361,10 @@ mod tests {
             &mut serve,
         );
         assert!(app.todos.is_empty(), "dismissed choice retires");
-        assert!(!app.todo_manage, "dropping the last row closes the now-empty manager");
+        assert!(
+            !app.todo_manage,
+            "dropping the last row closes the now-empty manager"
+        );
 
         // expand re-opens a parked choice's panel
         app.stream = "要现在提交吗？\n?choice\n1. 提交\n2. 再看看".into();
@@ -31555,7 +37479,10 @@ mod tests {
                     && l.text.ends_with("结尾在这里")),
             "auto recap pushed, whole first line however long"
         );
-        assert!(!app.lines.iter().any(|l| l.text.contains("细节略")), "only the first line");
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("细节略")),
+            "only the first line"
+        );
         // pinned prompt span stops showing after completion
         let spans2 = app.status_spans(200);
         let text2: String = spans2.iter().map(|s| s.content.to_string()).collect();
@@ -31624,20 +37551,50 @@ mod tests {
         assert!(app.busy);
         assert_eq!(app.model, "zhipu-plan/glm-5.4");
         app.run_slash("/share list", &mut serve);
-        assert_eq!(serve.sent.len(), 2, "/share list reads the brief queue: at once");
+        assert_eq!(
+            serve.sent.len(),
+            2,
+            "/share list reads the brief queue: at once"
+        );
 
         // the ones that need the turn over are said and kept, not sent
-        for cmd in ["/compact", "/btw why?", "/review src/", "/share abc123 next: add tests"] {
+        for cmd in [
+            "/compact",
+            "/btw why?",
+            "/review src/",
+            "/share abc123 next: add tests",
+        ] {
             app.run_slash(cmd, &mut serve);
         }
-        assert_eq!(serve.sent.len(), 2, "nothing held goes out while the turn runs");
+        assert_eq!(
+            serve.sent.len(),
+            2,
+            "nothing held goes out while the turn runs"
+        );
         assert_eq!(
             app.deferred,
-            vec!["/compact", "/btw why?", "/review src/", "/share abc123 next: add tests"]
+            vec![
+                "/compact",
+                "/btw why?",
+                "/review src/",
+                "/share abc123 next: add tests"
+            ]
         );
-        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /compact 等当前回合结束后执行")));
-        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /review 等当前回合结束后执行")));
-        assert!(app.lines.iter().any(|l| l.text.contains("⏳ /share 等当前回合结束后执行")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("⏳ /compact 等当前回合结束后执行"))
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("⏳ /review 等当前回合结束后执行"))
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("⏳ /share 等当前回合结束后执行"))
+        );
 
         // the turn ends: /compact goes out, /btw opens its turn — /review and /share wait again
         app.frame(
@@ -31647,16 +37604,27 @@ mod tests {
         let cmds = |serve: &Serve, from: usize| -> Vec<String> {
             serve.sent[from..]
                 .iter()
-                .map(|s| serde_json::from_str::<Value>(s).unwrap()["cmd"].as_str().unwrap().to_string())
+                .map(|s| {
+                    serde_json::from_str::<Value>(s).unwrap()["cmd"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
                 // the idle rule's git_state refresh rides along on every turn end
                 .filter(|c| c != "git_state")
                 .collect()
         };
         assert_eq!(cmds(&serve, 2), ["compact", "btw"]);
         assert!(app.busy, "the side question runs as a turn");
-        assert_eq!(app.deferred, vec!["/review src/", "/share abc123 next: add tests"]);
+        assert_eq!(
+            app.deferred,
+            vec!["/review src/", "/share abc123 next: add tests"]
+        );
         let btw = serde_json::from_str::<Value>(&serve.sent.last().unwrap()).unwrap()["id"].clone();
-        app.frame(json!({"type": "result", "id": btw, "ok": true, "data": {"text": "because"}}), &mut serve);
+        app.frame(
+            json!({"type": "result", "id": btw, "ok": true, "data": {"text": "because"}}),
+            &mut serve,
+        );
         assert_eq!(cmds(&serve, 4), ["review"]);
         assert!(app.busy, "/review runs as a turn");
         assert_eq!(app.deferred, vec!["/share abc123 next: add tests"]);
@@ -31676,15 +37644,25 @@ mod tests {
         let mut serve = Serve::mock();
         app.busy = true;
         app.run_slash("/commit-push", &mut serve);
-        assert!(serve.sent.is_empty(), "no second prompt over the running one");
+        assert!(
+            serve.sent.is_empty(),
+            "no second prompt over the running one"
+        );
         assert_eq!(app.local_queue.len(), 1);
-        assert!(!app.lines.iter().any(|l| l.text.contains("已排队")), "the panel is the queue surface, no chat line");
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("已排队")),
+            "the panel is the queue surface, no chat line"
+        );
         app.frame(
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,
         );
         let sent: Value = serde_json::from_str(
-            &serve.sent.iter().find(|s| s.contains("\"cmd\":\"prompt\"")).expect("the prompt went out"),
+            &serve
+                .sent
+                .iter()
+                .find(|s| s.contains("\"cmd\":\"prompt\""))
+                .expect("the prompt went out"),
         )
         .unwrap();
         assert_eq!(sent["cmd"], "prompt");
@@ -31695,8 +37673,15 @@ mod tests {
             &mut serve,
         );
         app.run_slash("/commit-pr", &mut serve);
-        let prompts = serve.sent.iter().filter(|s| s.contains("\"cmd\":\"prompt\"")).count();
-        assert_eq!(prompts, 2, "exactly the two prompts; the rest is the git_state refresh");
+        let prompts = serve
+            .sent
+            .iter()
+            .filter(|s| s.contains("\"cmd\":\"prompt\""))
+            .count();
+        assert_eq!(
+            prompts, 2,
+            "exactly the two prompts; the rest is the git_state refresh"
+        );
         assert!(app.local_queue.is_empty());
     }
 
@@ -31754,25 +37739,51 @@ mod tests {
             src.split(open)
                 .nth(1)
                 .and_then(|s| s.split(close).next())
-                .map(|set| set.split(|c| c == ',' || c == '\n').map(str::trim).filter(|s| s.starts_with('"')).map(|s| s.trim_matches('"').to_string()).collect())
+                .map(|set| {
+                    set.split(|c| c == ',' || c == '\n')
+                        .map(str::trim)
+                        .filter(|s| s.starts_with('"'))
+                        .map(|s| s.trim_matches('"').to_string())
+                        .collect()
+                })
                 .unwrap_or_default()
         };
-        let mut immediate: BTreeSet<String> = list(rust, "const IMMEDIATE: &[&str] = &[", "];").into_iter().collect();
-        assert!(immediate.contains("models"), "parsed serve's immediate lane: {immediate:?}");
+        let mut immediate: BTreeSet<String> = list(rust, "const IMMEDIATE: &[&str] = &[", "];")
+            .into_iter()
+            .collect();
+        assert!(
+            immediate.contains("models"),
+            "parsed serve's immediate lane: {immediate:?}"
+        );
         for (i, _) in rust.match_indices("].contains(&n)") {
-            let start = rust[..i].rfind('[').expect("the list a dispatcher tests a command against");
+            let start = rust[..i]
+                .rfind('[')
+                .expect("the list a dispatcher tests a command against");
             immediate.extend(list(&rust[start..], "[", "]"));
         }
         // dispatched on their own path before the immediate lane
         let own = [
-            "supplement", "editlast", "shutdown", "interrupt", "permission", "prompt", "rewind", "undo", "redo",
-            "fork", "branch", "tree",
+            "supplement",
+            "editlast",
+            "shutdown",
+            "interrupt",
+            "permission",
+            "prompt",
+            "rewind",
+            "undo",
+            "redo",
+            "fork",
+            "branch",
+            "tree",
         ];
         let src = include_str!("app.rs");
         let body = src.split("    fn run_slash(").nth(1).unwrap();
         let body = body.split("\n    fn ").next().unwrap();
         for h in WAITS_FOR_TURN {
-            assert!(body.contains(&format!("\"{h}\"")), "{h} is in WAITS_FOR_TURN but run_slash does not handle it");
+            assert!(
+                body.contains(&format!("\"{h}\"")),
+                "{h} is in WAITS_FOR_TURN but run_slash does not handle it"
+            );
         }
         for (heads, cmds) in arm_commands() {
             let held: Vec<&String> = cmds
@@ -31978,7 +37989,14 @@ mod tests {
         assert_eq!(display_width(&text(&l)), 40);
         assert!(text(&l).starts_with("─ idle ─"), "{}", text(&l));
 
-        let l = App::rule_line("\\o/ 12s · ↓14.0k", vec![Span::styled(" ctrl+o 看工具 ─", plain)], 60, plain, plain, None);
+        let l = App::rule_line(
+            "\\o/ 12s · ↓14.0k",
+            vec![Span::styled(" ctrl+o 看工具 ─", plain)],
+            60,
+            plain,
+            plain,
+            None,
+        );
         let t = text(&l);
         assert_eq!(display_width(&t), 60);
         assert!(t.starts_with("─ \\o/ 12s · ↓14.0k ─"), "{t}");
@@ -31994,9 +38012,23 @@ mod tests {
             None,
         ));
         assert!(t.contains("12s") && !t.contains("看工具"), "{t}");
-        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", vec![], 12, plain, plain, None));
+        let t = text(&App::rule_line(
+            "\\o/ 12s · ↓14.0k",
+            vec![],
+            12,
+            plain,
+            plain,
+            None,
+        ));
         assert!(t.contains("\\o/") && !t.contains("↓"), "{t}");
-        let t = text(&App::rule_line("\\o/ 12s · ↓14.0k", vec![], 8, plain, plain, None));
+        let t = text(&App::rule_line(
+            "\\o/ 12s · ↓14.0k",
+            vec![],
+            8,
+            plain,
+            plain,
+            None,
+        ));
         assert_eq!(display_width(&t), 8, "{t}");
 
         // on screen it is the input box's first row
@@ -32036,7 +38068,10 @@ mod tests {
         assert!(row.ends_with('╮'), "top-right: {row}");
         let bottom = y + app.input_area.height - 1;
         let brow: String = (0..50).map(|x| b[(x, bottom)].symbol()).collect();
-        assert!(brow.starts_with('╰') && brow.ends_with('╯'), "bottom border: {brow}");
+        assert!(
+            brow.starts_with('╰') && brow.ends_with('╯'),
+            "bottom border: {brow}"
+        );
         assert!(
             brow.chars().skip(1).take(48).all(|c| c == '─'),
             "a real bottom line, not an open edge: {brow}"
@@ -32046,10 +38081,18 @@ mod tests {
         let muted = b[(25, bottom)].fg; // a dash of the bottom border
         assert_eq!(b[(0, y + 1)].symbol(), "│");
         assert_eq!(b[(0, y + 1)].fg, muted);
-        assert_ne!(b[(0, y + 1)].bg, app.theme.input_bg(), "no tint on the border");
+        assert_ne!(
+            b[(0, y + 1)].bg,
+            app.theme.input_bg(),
+            "no tint on the border"
+        );
         assert_eq!(b[(49, y + 1)].symbol(), "│");
         assert_eq!(b[(49, y + 1)].fg, muted);
-        assert_eq!(b[(25, y + 1)].bg, app.theme.input_bg(), "the interior stays tinted");
+        assert_eq!(
+            b[(25, y + 1)].bg,
+            app.theme.input_bg(),
+            "the interior stays tinted"
+        );
         // idle keeps the corners too (the box is still a box when nothing runs)
         let mut app = App::new();
         let mut t = Terminal::new(TestBackend::new(50, 14)).unwrap();
@@ -32184,9 +38227,9 @@ mod tests {
         let frames: Vec<String> = (0..8).map(|i| App::tango_frame(i * 120)).collect();
         assert!(frames.iter().all(|f| display_width(f) == 3), "{frames:?}");
         assert!(
-            frames.iter().all(|f| f
-                .chars()
-                .all(|c| ('\u{2800}'..='\u{28FF}').contains(&c))),
+            frames
+                .iter()
+                .all(|f| f.chars().all(|c| ('\u{2800}'..='\u{28FF}').contains(&c))),
             "braille cells: {frames:?}"
         );
         assert!(frames.windows(2).any(|w| w[0] != w[1]), "it moves");
@@ -32225,7 +38268,11 @@ mod tests {
             Color::Rgb(32, 26, 50),
         ]
         .into_iter()
-        .chain([141, 135, 98, 97, 60, 54, 17].into_iter().map(Color::Indexed))
+        .chain(
+            [141, 135, 98, 97, 60, 54, 17]
+                .into_iter()
+                .map(Color::Indexed),
+        )
         .collect();
         let mut app = App::new();
         app.busy = true;
@@ -32288,10 +38335,14 @@ mod tests {
             app.timed_work_text().chars().next().unwrap()
         };
         // two think frames a shape: ○ ⊙ ◉ ● ◉ ⊙ and round again
-        let got: Vec<char> = (0..13).map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES)).collect();
+        let got: Vec<char> = (0..13)
+            .map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES))
+            .collect();
         assert_eq!(
             got,
-            vec!['○', '⊙', '◉', '●', '◉', '⊙', '○', '⊙', '◉', '●', '◉', '⊙', '○'],
+            vec![
+                '○', '⊙', '◉', '●', '◉', '⊙', '○', '⊙', '◉', '●', '◉', '⊙', '○'
+            ],
             "{got:?}"
         );
         // the rest of the line is untouched: only the first char may differ from the work text
@@ -32309,7 +38360,9 @@ mod tests {
         // and the ASCII breath for a font without the circles
         app.busy = true;
         app.ascii = true;
-        let got: Vec<char> = (0..6).map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES)).collect();
+        let got: Vec<char> = (0..6)
+            .map(|k| shape(&mut app, k * DOT_SHAPE_FRAMES))
+            .collect();
         assert_eq!(got, vec!['.', ':', '*', 'O', '*', ':'], "{got:?}");
     }
 
@@ -32572,11 +38625,18 @@ mod tests {
     fn a_narrow_rule_keeps_the_phase_and_drops_the_counter_then_the_timer() {
         let plain = Style::default();
         let text = |w: usize| -> String {
-            App::rule_line("● running bash · 12s · ↓1.2k", vec![], w, plain, plain, None)
-                .spans
-                .iter()
-                .map(|s| s.content.to_string())
-                .collect()
+            App::rule_line(
+                "● running bash · 12s · ↓1.2k",
+                vec![],
+                w,
+                plain,
+                plain,
+                None,
+            )
+            .spans
+            .iter()
+            .map(|s| s.content.to_string())
+            .collect()
         };
         assert!(text(40).starts_with("─ ● running bash · 12s · ↓1.2k "));
         assert!(
@@ -32741,7 +38801,11 @@ mod tests {
         let last = top.rfind('█').unwrap() + '█'.len_utf8();
         let span = top[first..last].chars().count();
         assert!(span <= 26, "letters sit one space apart: {top:?}");
-        assert_eq!(top[..first].chars().count(), (80 - 26) / 2, "centered: {top:?}");
+        assert_eq!(
+            top[..first].chars().count(),
+            (80 - 26) / 2,
+            "centered: {top:?}"
+        );
         let flat: String = s.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(flat.contains("输入问题开始"), "the hint line: {s}");
         // a user message replaces the splash with the normal chat
@@ -32761,7 +38825,11 @@ mod tests {
         (0..h)
             .map(|y| {
                 (0..w)
-                    .map(|x| t.backend().buffer()[(x as u16, y as u16)].symbol().to_string())
+                    .map(|x| {
+                        t.backend().buffer()[(x as u16, y as u16)]
+                            .symbol()
+                            .to_string()
+                    })
                     .collect::<String>()
             })
             .collect()
@@ -32780,7 +38848,10 @@ mod tests {
         for r in 0..5 {
             let row = &rows[chat_y + r];
             assert!(row.contains('█'), "wordmark row {r}: {row:?}");
-            assert!(!row.contains("演示"), "the prompt comes after the wordmark: {row:?}");
+            assert!(
+                !row.contains("演示"),
+                "the prompt comes after the wordmark: {row:?}"
+            );
         }
         // … centered like the splash, …
         let top = &rows[chat_y];
@@ -32790,20 +38861,39 @@ mod tests {
             "centered: {top:?}"
         );
         // … then blank padding (the chat is bottom-anchored) …
-        assert!(rows[chat_y + 5].trim().is_empty(), "pad under the wordmark: {:?}", &rows[chat_y..chat_y + 8]);
+        assert!(
+            rows[chat_y + 5].trim().is_empty(),
+            "pad under the wordmark: {:?}",
+            &rows[chat_y..chat_y + 8]
+        );
         // … and the first message on the chat's last row, so the two share the screen
         let last = app.chat_area.bottom() as usize - 1;
-        let tail: String = rows[last - 2..=last].concat().chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(tail.contains("演示一下这个功能"), "first message's bubble at the bottom: {:?}", &rows[last - 2..=last]);
+        let tail: String = rows[last - 2..=last]
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            tail.contains("演示一下这个功能"),
+            "first message's bubble at the bottom: {:?}",
+            &rows[last - 2..=last]
+        );
         // the splash's guide lines are gone; the chat is what scrolls
-        let flat: String = rows.concat().chars().filter(|c| !c.is_whitespace()).collect();
+        let flat: String = rows
+            .concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
         assert!(!flat.contains("输入问题开始"), "hint gone: {flat}");
         // it is one chat line of 5 rows, first in the chat, and not a saved line
         let lines = app.chat_lines();
         assert!(lines[0].wordmark);
         assert_eq!(lines[0].text.lines().count(), 5);
         assert!(lines[1].text.contains("演示一下这个功能"));
-        assert!(app.lines.iter().all(|l| !l.wordmark), "never in the saved lines");
+        assert!(
+            app.lines.iter().all(|l| !l.wordmark),
+            "never in the saved lines"
+        );
 
         // clicking the wordmark does nothing (it is decoration)
         app.chat_press(0, 40);
@@ -32827,7 +38917,10 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         assert!(!app.chat_lines().iter().any(|l| l.wordmark), "too short");
         let rows = screen_rows(&mut terminal);
-        assert!(!rows.concat().contains('█'), "no wordmark rows on a 19-row terminal");
+        assert!(
+            !rows.concat().contains('█'),
+            "no wordmark rows on a 19-row terminal"
+        );
 
         // narrow terminal (29 columns): the wordmark would not fit
         let mut app = App::new();
@@ -32841,7 +38934,10 @@ mod tests {
         app.push("tango serve · session 1234abcd", Tone::Muted);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        assert!(!app.chat_lines().iter().any(|l| l.wordmark), "splash, not chat");
+        assert!(
+            !app.chat_lines().iter().any(|l| l.wordmark),
+            "splash, not chat"
+        );
     }
 
     #[test]
@@ -32987,7 +39083,7 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let top = &screen(&terminal)[app.chat_area.y as usize];
         assert!(
-            top.contains("❯ second question") && top.replace(' ', "").contains("点击跳到"),
+            top.contains("second question") && top.replace(' ', "").contains("点击跳到"),
             "{top}"
         );
 
@@ -32995,7 +39091,7 @@ mod tests {
         app.scroll_back = 45;
         terminal.draw(|f| app.draw(f)).unwrap();
         let top = &screen(&terminal)[app.chat_area.y as usize];
-        assert!(top.contains("❯ first question"), "{top}");
+        assert!(top.contains("first question"), "{top}");
 
         // click it: the prompt itself shows right below the header, header goes away
         let (area, _) = app.prompt_header.unwrap();
@@ -33025,6 +39121,103 @@ mod tests {
     }
 
     #[test]
+    fn scrolled_header_skips_filler_prompts_and_names_the_substantive_one() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        // one substantive prompt with a long answer, then the bare "continue" the user
+        // types after a dropped connection: the header must name the first, not the second
+        app.push_user("把订单服务的支付重试逻辑重构一下");
+        for i in 0..30 {
+            app.push(format!("answer one line {i}"), Tone::Text);
+        }
+        app.push_user("继续");
+        for i in 0..30 {
+            app.push(format!("answer two line {i}"), Tone::Text);
+        }
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        let screen = |t: &Terminal<TestBackend>| {
+            let b = t.backend().buffer();
+            (0..b.area.height)
+                .map(|y| {
+                    (0..b.area.width)
+                        .map(|x| b[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+        };
+        terminal.draw(|f| app.draw(f)).unwrap();
+        // scrolled into answer two: the newest prompt above the view is "继续" — filler —
+        // so the header names the substantive prompt instead (CJK glyphs render spaced
+        // in the test buffer, so match on the spaced form)
+        app.scroll_back = 10;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let top = &screen(&terminal)[app.chat_area.y as usize];
+        let tight: String = top.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            tight.contains("重构"),
+            "header names the real prompt: {top}"
+        );
+        assert!(!tight.contains("继续"), "{top}");
+        // scrolled into answer one (the filler is below the view now): header is that answer's
+        // prompt, still the substantive one — and clicking lands on it
+        app.scroll_back = 45;
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let top = &screen(&terminal)[app.chat_area.y as usize];
+        let tight: String = top.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(tight.contains("重构"), "{top}");
+    }
+
+    #[test]
+    fn filler_prompts_are_recognized_and_substantive_ones_are_not() {
+        for text in [
+            "继续",
+            "继续！",
+            "继续吧",
+            "continue",
+            "Continue",
+            "go on",
+            "GO",
+            "y",
+            "yes",
+            "ok",
+            "接着做",
+            "往下继续",
+        ] {
+            assert!(App::is_filler_prompt(text), "filler: {text}");
+        }
+        for text in [
+            "继续修一下登录的 bug",
+            "continue with the refactor",
+            "把订单服务的支付重试逻辑重构一下",
+            "go deep on this one",
+            "y 是什么意思",
+            "继续吗?",
+        ] {
+            assert!(!App::is_filler_prompt(text), "not filler: {text}");
+        }
+    }
+
+    #[test]
+    fn prompt_header_text_strips_the_marker_and_skips_the_fold_notice() {
+        assert_eq!(App::prompt_header_text("❯ 继续").as_deref(), Some("继续"));
+        // a multi-line prompt's rows are joined with ⏎, so the first row carries it all
+        assert_eq!(
+            App::prompt_header_text("❯ 第一行 ⏎ 第二行").as_deref(),
+            Some("第一行 ⏎ 第二行")
+        );
+        // a collapsed long prompt stores its first line as the fold notice: the header
+        // names the prompt, not the notice
+        let mut app = App::new();
+        let long = (1..=30)
+            .map(|n| format!("line-{n}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.push_user(&long);
+        let text = app.lines.last().unwrap().text.clone();
+        assert_eq!(App::prompt_header_text(&text), None, "notice names nothing");
+    }
+
+    #[test]
     fn double_clicking_the_input_chip_opens_the_image() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
@@ -33036,19 +39229,38 @@ mod tests {
         // chip sits on the first input text row; click inside the label
         let row = app.input_area.y + 1;
         let click = |app: &mut App, serve: &mut Serve| {
-            for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            for kind in [
+                MouseEventKind::Down(MouseButton::Left),
+                MouseEventKind::Up(MouseButton::Left),
+            ] {
                 app.handle(
-                    Event::Mouse(crossterm::event::MouseEvent { kind, column: 2, row, modifiers: KeyModifiers::NONE }),
+                    Event::Mouse(crossterm::event::MouseEvent {
+                        kind,
+                        column: 2,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
                     serve,
                 );
             }
         };
-        let opened = |app: &App| app.lines.iter().any(|l| l.text.contains(&format!("打开图片 {img}")));
+        let opened = |app: &App| {
+            app.lines
+                .iter()
+                .any(|l| l.text.contains(&format!("打开图片 {img}")))
+        };
         click(&mut app, &mut serve);
         assert!(!opened(&app), "one click does not open it");
         click(&mut app, &mut serve);
-        assert!(opened(&app), "a double-click opens the image, like a chat chip");
-        assert_eq!(app.input_sel.map(|(a, b)| b - a).unwrap_or(0), 0, "and selects nothing");
+        assert!(
+            opened(&app),
+            "a double-click opens the image, like a chat chip"
+        );
+        assert_eq!(
+            app.input_sel.map(|(a, b)| b - a).unwrap_or(0),
+            0,
+            "and selects nothing"
+        );
         let _ = std::fs::remove_file(&img);
     }
 
@@ -33215,13 +39427,41 @@ mod tests {
             app.user_bubble = false;
             app.push_user("look up the dashboard");
             app.handle(
-                Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":"Opening it now."}}).into()),
+                Event::Server(
+                    0,
+                    json!({"type":"stream","event":{"type":"text","delta":"Opening it now."}})
+                        .into(),
+                ),
                 &mut serve,
             );
-            app.handle(Event::Server(0, json!({"type":"message"}).into()), &mut serve);
-            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "b", "web_search", json!({"query":"dash"}), true);
-            tool_done(&mut app, &mut serve, "c", "bash", json!({"command":"ls"}), true);
+            app.handle(
+                Event::Server(0, json!({"type":"message"}).into()),
+                &mut serve,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "web_search",
+                json!({"query":"dash"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "c",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
             // while the turn runs the header shows its age so far
             app.busy = true;
             app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(9));
@@ -33231,17 +39471,37 @@ mod tests {
             turn_ends(&mut app, &mut serve, 35);
             let shown = texts(&app);
             assert_eq!(shown.len(), 6, "{shown:?}");
-            assert_eq!(shown[5], "", "a run summary that ends the chat gets an empty row under it");
+            assert_eq!(
+                shown[5], "",
+                "a run summary that ends the chat gets an empty row under it"
+            );
             app.push("Done.", Tone::Text);
             let after = texts(&app);
-            assert_eq!(after[after.len() - 2..], ["🔧 Used 1 tool, searched 1 time, and ran 1 command ✓".to_string(), "Done.".to_string()], "text after it takes the gap's place");
+            assert_eq!(
+                after[after.len() - 2..],
+                [
+                    "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓".to_string(),
+                    "Done.".to_string()
+                ],
+                "text after it takes the gap's place"
+            );
             app.lines.pop();
             assert_eq!(shown[0], "❯ look up the dashboard");
             assert_eq!(shown[1], "Worked for 35s ⌄", "level 2: the turn's header");
-            assert!(shown[2].chars().all(|c| c == '─') && shown[2].len() >= 10, "the rule: {}", shown[2]);
+            assert!(
+                shown[2].chars().all(|c| c == '─') && shown[2].len() >= 10,
+                "the rule: {}",
+                shown[2]
+            );
             assert_eq!(shown[3], "Opening it now.", "the reply's text stays");
-            assert_eq!(shown[4], "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓");
-            assert!(!shown.iter().any(|t| t.starts_with("⚙")), "the run's rows are folded");
+            assert_eq!(
+                shown[4],
+                "🔧 Used 1 tool, searched 1 time, and ran 1 command ✓"
+            );
+            assert!(
+                !shown.iter().any(|t| t.starts_with("⚙")),
+                "the run's rows are folded"
+            );
         });
     }
 
@@ -33254,7 +39514,11 @@ mod tests {
             let enter = crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
             app.input = "q".chars().collect();
             app.key(enter, &mut serve);
-            assert_eq!(app.open_turn, app.last_prompt(), "the new prompt is the watched turn");
+            assert_eq!(
+                app.open_turn,
+                app.last_prompt(),
+                "the new prompt is the watched turn"
+            );
             // the block above the input only grows: a fold under the reader's eyes would
             // shorten it, and everything above it would jump down
             use ratatui::{Terminal, backend::TestBackend};
@@ -33270,34 +39534,65 @@ mod tests {
                 tool_done(&mut app, &mut serve, id, name, input, true);
                 t.draw(|f| app.draw(f)).unwrap();
                 let now = app.chat_rows.len();
-                assert!(now >= last, "the block only grows {last} → {now}: {:?}", texts(&app));
+                assert!(
+                    now >= last,
+                    "the block only grows {last} → {now}: {:?}",
+                    texts(&app)
+                );
                 last = now;
             }
             // the same holds while the answer streams in under the run
-            for delta in ["A line of prose that wraps at eighty ", "columns and keeps going."] {
-                app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"text","delta":delta}}).into()), &mut serve);
+            for delta in [
+                "A line of prose that wraps at eighty ",
+                "columns and keeps going.",
+            ] {
+                app.handle(
+                    Event::Server(
+                        0,
+                        json!({"type":"stream","event":{"type":"text","delta":delta}}).into(),
+                    ),
+                    &mut serve,
+                );
                 t.draw(|f| app.draw(f)).unwrap();
                 let now = app.chat_rows.len();
                 assert!(now >= last, "the block only grows {last} → {now}");
                 last = now;
             }
             let shown = texts(&app);
-            assert!(shown.iter().any(|t| t.starts_with("⚙ read_file")), "the run stays open: {shown:?}");
+            assert!(
+                shown.iter().any(|t| t.starts_with("⚙ read_file")),
+                "the run stays open: {shown:?}"
+            );
             // the summary row is there beside them, so the run is still one click away
-            let summary = shown.iter().position(|t| t.starts_with("🔧")).expect("summary row");
+            let summary = shown
+                .iter()
+                .position(|t| t.starts_with("🔧"))
+                .expect("summary row");
             assert!(shown[summary].ends_with('⌄'), "{:?}", shown[summary]);
             // alt+g on the watched run folds it by hand, and opens it again
-            let alt = |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+            let alt =
+                |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
             app.key(alt('g'), &mut serve);
-            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙ ")), "{:?}", texts(&app));
+            assert!(
+                !texts(&app).iter().any(|t| t.starts_with("⚙ ")),
+                "{:?}",
+                texts(&app)
+            );
             app.key(alt('g'), &mut serve);
-            assert!(texts(&app).iter().any(|t| t.starts_with("⚙ ")), "{:?}", texts(&app));
+            assert!(
+                texts(&app).iter().any(|t| t.starts_with("⚙ ")),
+                "{:?}",
+                texts(&app)
+            );
             // the next prompt folds the turn the user has moved on from
             turn_ends(&mut app, &mut serve, 35);
             app.input = "q2".chars().collect();
             app.key(enter, &mut serve);
             let shown = texts(&app);
-            assert!(!shown.iter().any(|t| t.starts_with("⚙ ")), "the finished turn folds: {shown:?}");
+            assert!(
+                !shown.iter().any(|t| t.starts_with("⚙ ")),
+                "the finished turn folds: {shown:?}"
+            );
             assert!(shown.iter().any(|t| t.starts_with("🔧")), "{shown:?}");
         });
     }
@@ -33310,33 +39605,67 @@ mod tests {
         with_lang(crate::lang::Lang::En, || {
             app.user_bubble = false;
             app.push_user("q");
-            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
             turn_ends(&mut app, &mut serve, 35);
             // short of 20 rows the wordmark stays out; rows: the prompt, the header, the rule, the summary
             let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
             let screen_row = |app: &App, prefix: &str| -> u16 {
-                app.chat_rows.iter().position(|r| r.text.starts_with(prefix)).unwrap() as u16 - app.chat_scroll_offset as u16
+                app.chat_rows
+                    .iter()
+                    .position(|r| r.text.starts_with(prefix))
+                    .unwrap() as u16
+                    - app.chat_scroll_offset as u16
             };
             t.draw(|f| app.draw(f)).unwrap();
             let summary = screen_row(&app, "🔧");
-            assert_eq!((screen_row(&app, "❯"), screen_row(&app, "Worked")), (0, 1), "the header sits right under the prompt");
+            assert_eq!(
+                (screen_row(&app, "❯"), screen_row(&app, "Worked")),
+                (0, 1),
+                "the header sits right under the prompt"
+            );
             dblclick(&mut app, summary, 2);
             let open = texts(&app);
-            assert!(open.iter().any(|t| t.starts_with("⚙ read_file")), "{open:?}");
+            assert!(
+                open.iter().any(|t| t.starts_with("⚙ read_file")),
+                "{open:?}"
+            );
             assert!(open.iter().any(|t| t.starts_with("⚙ bash")), "{open:?}");
-            assert!(open[3].ends_with("command ⌄"), "the open run's summary: {open:?}");
+            assert!(
+                open[3].ends_with("command ⌄"),
+                "the open run's summary: {open:?}"
+            );
             t.draw(|f| app.draw(f)).unwrap();
             let summary = screen_row(&app, "🔧");
             app.chat_last_click = None; // a new double-click, not the third press of the last one
             dblclick(&mut app, summary, 2);
-            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙")), "folded again");
+            assert!(
+                !texts(&app).iter().any(|t| t.starts_with("⚙")),
+                "folded again"
+            );
             t.draw(|f| app.draw(f)).unwrap();
             // the header folds the whole reply to its one row (level 1), and opens it again
             let header = screen_row(&app, "Worked");
             app.chat_last_click = None;
             dblclick(&mut app, header, 2);
-            assert_eq!(texts(&app), vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]);
+            assert_eq!(
+                texts(&app),
+                vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]
+            );
             t.draw(|f| app.draw(f)).unwrap();
             let header = screen_row(&app, "Worked");
             app.chat_last_click = None;
@@ -33352,9 +39681,19 @@ mod tests {
         with_lang(crate::lang::Lang::En, || {
             app.user_bubble = false;
             app.push_user("q");
-            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
             turn_ends(&mut app, &mut serve, 3);
-            assert!(texts(&app).iter().any(|t| t.starts_with("⚙ read_file")), "a lone call is its own row");
+            assert!(
+                texts(&app).iter().any(|t| t.starts_with("⚙ read_file")),
+                "a lone call is its own row"
+            );
             // a second call starts: with one finished call there is nothing to fold yet
             app.busy = true;
             app.turn_started = Some(std::time::Instant::now());
@@ -33363,18 +39702,50 @@ mod tests {
                 &mut serve,
             );
             let shown = texts(&app);
-            assert!(shown.iter().any(|t| t.starts_with("⚙ read_file")) && shown.iter().any(|t| t.starts_with("⚙ bash …")), "{shown:?}");
+            assert!(
+                shown.iter().any(|t| t.starts_with("⚙ read_file"))
+                    && shown.iter().any(|t| t.starts_with("⚙ bash …")),
+                "{shown:?}"
+            );
             // thinking that arrives while the call runs stays a row too
-            app.handle(Event::Server(0, json!({"type":"stream","event":{"type":"thinking","delta":"while it runs"}}).into()), &mut serve);
-            app.handle(Event::Server(0, json!({"type":"message"}).into()), &mut serve);
+            app.handle(
+                Event::Server(
+                    0,
+                    json!({"type":"stream","event":{"type":"thinking","delta":"while it runs"}})
+                        .into(),
+                ),
+                &mut serve,
+            );
+            app.handle(
+                Event::Server(0, json!({"type":"message"}).into()),
+                &mut serve,
+            );
             let shown = texts(&app);
-            assert!(shown.iter().any(|t| t.contains("while it runs")), "{shown:?}");
+            assert!(
+                shown.iter().any(|t| t.contains("while it runs")),
+                "{shown:?}"
+            );
             // the result lands: two finished calls fold, the thinking after the last one stays
-            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
             let shown = texts(&app);
-            assert!(shown.iter().any(|t| t == "🔧 Used 1 tool and ran 1 command ✓"), "{shown:?}");
+            assert!(
+                shown
+                    .iter()
+                    .any(|t| t == "🔧 Used 1 tool and ran 1 command ✓"),
+                "{shown:?}"
+            );
             assert!(!shown.iter().any(|t| t.starts_with("⚙")), "{shown:?}");
-            assert!(shown.iter().any(|t| t.contains("while it runs")), "{shown:?}");
+            assert!(
+                shown.iter().any(|t| t.contains("while it runs")),
+                "{shown:?}"
+            );
         });
     }
 
@@ -33385,19 +39756,43 @@ mod tests {
         with_lang(crate::lang::Lang::En, || {
             app.user_bubble = false;
             app.push_user("q");
-            tool_done(&mut app, &mut serve, "a", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"ls"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
             turn_ends(&mut app, &mut serve, 35);
-            let alt = |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+            let alt =
+                |c: char| crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
             app.key(alt('g'), &mut serve);
             assert!(texts(&app).iter().any(|t| t.starts_with("⚙ ")), "open");
             app.key(alt('g'), &mut serve);
-            assert!(!texts(&app).iter().any(|t| t.starts_with("⚙ ")), "folded again");
+            assert!(
+                !texts(&app).iter().any(|t| t.starts_with("⚙ ")),
+                "folded again"
+            );
             app.key(alt('f'), &mut serve);
-            assert_eq!(texts(&app), vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]);
+            assert_eq!(
+                texts(&app),
+                vec!["❯ q".to_string(), "Worked for 35s ›".to_string()]
+            );
             app.key(alt('f'), &mut serve);
             assert_eq!(texts(&app).len(), 5);
-            assert!(app.keys.matches(Action::FoldTurn, alt('f')) && app.keys.matches(Action::FoldRun, alt('g')));
+            assert!(
+                app.keys.matches(Action::FoldTurn, alt('f'))
+                    && app.keys.matches(Action::FoldRun, alt('g'))
+            );
         });
     }
 
@@ -33408,28 +39803,102 @@ mod tests {
         with_lang(crate::lang::Lang::En, || {
             app.user_bubble = false;
             app.push_user("q");
-            tool_done(&mut app, &mut serve, "a", "bash", json!({"command":"ls"}), true);
-            tool_done(&mut app, &mut serve, "b", "bash", json!({"command":"pwd"}), true);
-            assert_eq!(texts(&app)[1], "🔧 Ran 2 commands ✓", "one kind of call: no 'Used'");
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "bash",
+                json!({"command":"pwd"}),
+                true,
+            );
+            assert_eq!(
+                texts(&app)[1],
+                "🔧 Ran 2 commands ✓",
+                "one kind of call: no 'Used'"
+            );
             app.push_user("q2");
-            tool_done(&mut app, &mut serve, "c", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "d", "read_file", json!({"path":"y"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "c",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "d",
+                "read_file",
+                json!({"path":"y"}),
+                true,
+            );
             assert_eq!(texts(&app)[3], "🔧 Used 2 tools ✓");
             app.push_user("q3");
-            tool_done(&mut app, &mut serve, "e", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "f", "bash", json!({"command":"false"}), false);
-            assert_eq!(texts(&app)[5], "🔧 Used 1 tool and ran 1 command ✗", "a failed call marks the run");
+            tool_done(
+                &mut app,
+                &mut serve,
+                "e",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "f",
+                "bash",
+                json!({"command":"false"}),
+                false,
+            );
+            assert_eq!(
+                texts(&app)[5],
+                "🔧 Used 1 tool and ran 1 command ✗",
+                "a failed call marks the run"
+            );
         });
         with_lang(crate::lang::Lang::Zh, || {
             app.push_user("q4");
-            tool_done(&mut app, &mut serve, "g", "read_file", json!({"path":"x"}), true);
-            tool_done(&mut app, &mut serve, "h", "web_search", json!({"query":"d"}), true);
-            tool_done(&mut app, &mut serve, "i", "bash", json!({"command":"ls"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "g",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "h",
+                "web_search",
+                json!({"query":"d"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "i",
+                "bash",
+                json!({"command":"ls"}),
+                true,
+            );
             turn_ends(&mut app, &mut serve, 35);
             let shown = texts(&app);
             assert_eq!(shown.len(), 11, "{shown:?}");
             assert_eq!(shown[7], "用时 35s ⌄", "{shown:?}");
-            assert_eq!(shown[9], "🔧 使用 1 个工具，搜索 1 次，运行 1 条命令 ✓", "{shown:?}");
+            assert_eq!(
+                shown[9], "🔧 使用 1 个工具，搜索 1 次，运行 1 条命令 ✓",
+                "{shown:?}"
+            );
         });
     }
 
@@ -33445,17 +39914,23 @@ mod tests {
                 {"kind": "assistant", "text": "done"}
             ]}));
             let shown = texts(&app);
-            assert_eq!(shown, vec![
-                "❯ q".to_string(),
-                "🔧 Used 1 tool and ran 1 command ✓".to_string(),
-                "done".to_string(),
-                "── resumed ──".to_string()
-            ]);
+            assert_eq!(
+                shown,
+                vec![
+                    "❯ q".to_string(),
+                    "🔧 Used 1 tool and ran 1 command ✓".to_string(),
+                    "done".to_string(),
+                    "── resumed ──".to_string()
+                ]
+            );
             // no time to show, so no header to fold by either
             let alt_f = crossterm::event::KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT);
             let mut serve = Serve::mock();
             app.key(alt_f, &mut serve);
-            assert!(texts(&app).iter().any(|t| t == "done"), "nothing was hidden");
+            assert!(
+                texts(&app).iter().any(|t| t == "done"),
+                "nothing was hidden"
+            );
         });
     }
 
@@ -33465,14 +39940,34 @@ mod tests {
         let mut serve = Serve::mock();
         with_lang(crate::lang::Lang::En, || {
             app.push_user("q");
-            tool_done(&mut app, &mut serve, "a", "bash", json!({"command":"ls -la"}), true);
-            tool_done(&mut app, &mut serve, "b", "read_file", json!({"path":"x"}), true);
+            tool_done(
+                &mut app,
+                &mut serve,
+                "a",
+                "bash",
+                json!({"command":"ls -la"}),
+                true,
+            );
+            tool_done(
+                &mut app,
+                &mut serve,
+                "b",
+                "read_file",
+                json!({"path":"x"}),
+                true,
+            );
             turn_ends(&mut app, &mut serve, 2);
             assert!(texts(&app).iter().any(|t| t.starts_with("🔧 ")));
             app.open_transcript();
             let text = &app.viewer.as_ref().unwrap().text;
-            assert!(text.contains("⚙ bash ls -la") && text.contains("⚙ read_file x"), "{text}");
-            assert!(!text.contains("🔧"), "the transcript has rows, not summaries: {text}");
+            assert!(
+                text.contains("⚙ bash ls -la") && text.contains("⚙ read_file x"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("🔧"),
+                "the transcript has rows, not summaries: {text}"
+            );
         });
     }
 
@@ -33514,12 +40009,18 @@ mod tests {
         assert!(app.queue_manage, "the manager lists them");
         let n_rows = app.local_queue.len();
         assert_eq!(
-            app.queue_buttons.iter().filter(|(_, a)| matches!(a, QueueAction::Remove(_))).count(),
+            app.queue_buttons
+                .iter()
+                .filter(|(_, a)| matches!(a, QueueAction::Remove(_)))
+                .count(),
             n_rows,
             "one [删] per prompt"
         );
         assert_eq!(
-            app.queue_buttons.iter().filter(|(_, a)| matches!(a, QueueAction::Edit(_))).count(),
+            app.queue_buttons
+                .iter()
+                .filter(|(_, a)| matches!(a, QueueAction::Edit(_)))
+                .count(),
             n_rows,
             "one [改] per prompt"
         );
@@ -33529,7 +40030,10 @@ mod tests {
         click(&mut app, &mut serve, cancel1.x + 1, cancel1.y);
         assert_eq!(
             app.local_queue,
-            vec![QueuedPrompt::text_only("第一问"), QueuedPrompt::text_only("第三问")]
+            vec![
+                QueuedPrompt::text_only("第一问"),
+                QueuedPrompt::text_only("第三问")
+            ]
         );
         assert!(serve.sent.is_empty(), "cancel removes; it sends nothing");
         assert!(app.lines.iter().any(|l| l.text.contains("已移除排队 #2")));
@@ -33546,7 +40050,11 @@ mod tests {
         let stashed: String = app.stashed_draft.as_ref().unwrap().input.iter().collect();
         assert_eq!(stashed, "写到一半", "the draft went to the stash");
         assert!(serve.sent.is_empty(), "edit does not send");
-        assert!(app.lines.iter().any(|l| l.text.contains("排队 #1") && l.text.contains("输入框")));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("排队 #1") && l.text.contains("输入框"))
+        );
 
         // with the box emptied, `e` edits the selected row — keyboard and mouse agree
         app.input.clear();
@@ -33554,15 +40062,23 @@ mod tests {
         app.queue_manage = true;
         terminal.draw(|f| app.draw(f)).unwrap();
         assert!(
-            app.queue_buttons.iter().any(|(_, a)| *a == QueueAction::Edit(0)),
+            app.queue_buttons
+                .iter()
+                .any(|(_, a)| *a == QueueAction::Edit(0)),
             "an Edit button per row"
         );
         app.handle(
-            Event::Key(crossterm::event::KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE)),
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('e'),
+                KeyModifiers::NONE,
+            )),
             &mut serve,
         );
         assert!(app.local_queue.is_empty());
-        assert!(!app.queue_manage, "the manager closes once the queue is empty");
+        assert!(
+            !app.queue_manage,
+            "the manager closes once the queue is empty"
+        );
         assert_eq!(input_text(&app), "第三问");
 
         // nothing is lost when both the box and the stash hold text: the edit is refused
@@ -33572,7 +40088,11 @@ mod tests {
         terminal.draw(|f| app.draw(f)).unwrap();
         let edit0 = btn(&app, QueueAction::Edit(0));
         click(&mut app, &mut serve, edit0.x + 1, edit0.y);
-        assert_eq!(app.local_queue, vec![QueuedPrompt::text_only("第四问")], "stays queued");
+        assert_eq!(
+            app.local_queue,
+            vec![QueuedPrompt::text_only("第四问")],
+            "stays queued"
+        );
         assert_eq!(input_text(&app), "还在写");
     }
 
@@ -33591,11 +40111,18 @@ mod tests {
         };
 
         // /model <id> <prompt>: one round on that model; the prompt is what reaches serve
-        let sent = send(&mut app, &mut serve, "/model ruaara/qwen4-35b-a3b fix the tests");
+        let sent = send(
+            &mut app,
+            &mut serve,
+            "/model ruaara/qwen4-35b-a3b fix the tests",
+        );
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], "fix the tests");
         assert_eq!(sent["oneShotModel"], "ruaara/qwen4-35b-a3b");
-        assert_eq!(app.prompt_history.last().unwrap(), "/model ruaara/qwen4-35b-a3b fix the tests");
+        assert_eq!(
+            app.prompt_history.last().unwrap(),
+            "/model ruaara/qwen4-35b-a3b fix the tests"
+        );
 
         // /smart and /fast name their config groups
         let sent = send(&mut app, &mut serve, "/smart think hard");
@@ -33611,13 +40138,16 @@ mod tests {
         assert_eq!(sent["text"], "hello");
         assert!(sent.get("oneShotModel").is_none());
         assert!(serve.sent.len() > before);
-        assert!(app.lines.iter().any(|l| l.text.contains(t(
-            "还没有单次切换过的模型",
-            "no one-shot model remembered"
-        ))));
+        assert!(app.lines.iter().any(|l| {
+            l.text
+                .contains(t("还没有单次切换过的模型", "no one-shot model remembered"))
+        }));
 
         // a notice from serve remembers the resolved model; /lastmodel reuses it
-        app.frame(json!({"type": "notice", "text": "one-shot", "oneShotModel": "mock/b"}), &mut serve);
+        app.frame(
+            json!({"type": "notice", "text": "one-shot", "oneShotModel": "mock/b"}),
+            &mut serve,
+        );
         assert_eq!(app.last_one_shot_model, "mock/b");
         let sent = send(&mut app, &mut serve, "/lastmodel again");
         assert_eq!(sent["text"], "again");
@@ -33625,7 +40155,10 @@ mod tests {
 
         // hello restores the remembered model after /restart
         let mut fresh = App::new();
-        fresh.frame(json!({"type": "hello", "model": "mock/a", "lastOneShotModel": "mock/c"}), &mut serve);
+        fresh.frame(
+            json!({"type": "hello", "model": "mock/a", "lastOneShotModel": "mock/c"}),
+            &mut serve,
+        );
         assert_eq!(fresh.last_one_shot_model, "mock/c");
 
         // the existing switches stay switches, not one-shot prompts
