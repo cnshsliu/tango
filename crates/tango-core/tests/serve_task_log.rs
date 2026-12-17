@@ -132,6 +132,19 @@ impl Srv {
     }
 }
 
+/// `env_clear()` keeps a test's child from picking up the developer's settings, but Windows
+/// needs a few of its own back: without `SystemRoot` the serve child cannot even open a socket
+/// (WSAEPROVIDERFAILEDINIT, os error 10106), and without its `PATH` PowerShell cannot start.
+#[cfg_attr(not(windows), allow(unused_variables))]
+fn platform_env(cmd: &mut Command) {
+    #[cfg(windows)]
+    for key in ["SystemRoot", "PATH", "TEMP", "USERPROFILE"] {
+        if let Some(v) = std::env::var_os(key) {
+            cmd.env(key, v);
+        }
+    }
+}
+
 #[test]
 fn serve_streams_full_redacted_subagent_logs_without_private_reasoning() {
     let home = std::env::temp_dir().join(format!("tango-task-log-e2e-{}", std::process::id()));
@@ -169,6 +182,7 @@ fn serve_streams_full_redacted_subagent_logs_without_private_reasoning() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    platform_env(&mut cmd);
     let mut child = cmd.spawn().unwrap();
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
