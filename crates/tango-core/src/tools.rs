@@ -674,12 +674,14 @@ mod tests {
             // Windows: the session isolation is setsid(), which does not exist here; what
             // still holds is that the child does not inherit a console input to grab.
             // The bash tool runs the command through PowerShell on this platform, so the
-            // probe is PowerShell too (no nested quoting games). The probe writes its answer
-            // into a file the test then reads, instead of relying on the tool's stdout:
-            // the tool appends the shell's own banners (profile, version) around the child's
-            // output, and a `contains` check would pass even when the probe printed nothing.
+            // probe is PowerShell too (no nested quoting games). PowerShell cannot pipe an
+            // `if` statement (`An empty pipe element is not allowed`), so each branch writes
+            // the file itself. The probe writes its answer into a file the test then reads,
+            // instead of relying on the tool's stdout: the tool appends the shell's own
+            // banners (profile, version) around the child's output, and a `contains` check
+            // would pass even when the probe printed nothing.
             // A missing or TTY_REACHABLE answer is a failure, exactly as an empty one would be.
-            "if ([Console]::In.IsInputRedirected) { 'NO_TTY' } else { 'TTY_REACHABLE' } | Set-Content -LiteralPath .\\tty-probe.txt -NoNewline"
+            "if ([Console]::In.IsInputRedirected) { Set-Content -LiteralPath .\\tty-probe.txt -NoNewline -Value 'NO_TTY' } else { Set-Content -LiteralPath .\\tty-probe.txt -NoNewline -Value 'TTY_REACHABLE' }"
         };
         let out = bash_tool(&d.to_string_lossy(), script, 30.0);
         #[cfg(not(windows))]

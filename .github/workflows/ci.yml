@@ -364,19 +364,27 @@ jobs:
           serve_err="$(mktemp)"
           rc=0
           TANGO_HOME="$(mktemp -d)" TANGO_RESUME= HOME="$HOME" TKNET_API_KEY=smoke-test-placeholder /usr/bin/tango serve < /dev/null 2>"$serve_err" > "$serve_out" || rc=$?
-          if ! head -c 20000 "$serve_out" | grep -q '"type":"hello"'; then
+          if ! grep -q '"type":"hello"' "$serve_out"; then
             echo "serve did not greet (exit $rc); stdout follows:"; head -c 4000 "$serve_out"
             echo; echo "stderr follows:"; cat "$serve_err"; exit 1
           fi
-          test -x /usr/bin/tango-desktop
-          dpkg -s tango | grep -q 'Status: install ok installed'
+          # every check below is silent when it passes: say what was installed when one fails
+          fail() {
+            echo "smoke: $*"
+            echo "--- ls /usr/bin/tango*"; ls -l /usr/bin/tango* || true
+            echo "--- dpkg -L tango"; dpkg -L tango || true
+            echo "--- rpm -qlp"; rpm -qlp desktop/dist/Tango_*.rpm || true
+            exit 1
+          }
+          test -x /usr/bin/tango-desktop || fail "the installed desktop binary is not /usr/bin/tango-desktop"
+          dpkg -s tango | grep -q 'Status: install ok installed' || fail "dpkg does not report tango installed"
           # the rpm is a well-formed package that names the same files
-          rpm -qlp desktop/dist/Tango_*.rpm | grep -qx /usr/bin/tango
+          rpm -qlp desktop/dist/Tango_*.rpm | grep -qx /usr/bin/tango || fail "the rpm does not name /usr/bin/tango"
           # the AppImage unpacks to a tree whose sidecar runs
           app=$(ls desktop/dist/Tango_*.AppImage)
           chmod +x "$app"
           "$app" --appimage-extract >/dev/null
-          ./squashfs-root/usr/bin/tango --version
+          ./squashfs-root/usr/bin/tango --version || fail "the AppImage sidecar does not run"
       - uses: actions/upload-artifact@v7
         if: startsWith(matrix.platform, 'linux')
         with:
