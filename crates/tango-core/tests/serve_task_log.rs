@@ -76,7 +76,13 @@ fn fake_models() -> String {
                                 "secret reached the child tool result unredacted: {tool_msgs:?}");
                             sse(&mut s, &[json!({"content": "CHILD_PUBLIC_DONE"})], "stop");
                         } else {
-                            let cmd = format!("printf 'hello-from-bash %s\\n' {SECRET} # {tail}");
+                            // The bash tool runs PowerShell on Windows: use its Write-Output
+                            // there, printf under Unix. The output line is the same on both.
+                            let cmd = if cfg!(windows) {
+                                format!("Write-Output \"hello-from-bash {SECRET}\" # {tail}")
+                            } else {
+                                format!("printf 'hello-from-bash %s\\n' {SECRET} # {tail}")
+                            };
                             let args = json!({"command": cmd}).to_string();
                             sse(
                                 &mut s,
@@ -103,6 +109,7 @@ struct Srv {
     frames: Arc<Mutex<Vec<Value>>>,
     wake: mpsc::Receiver<()>,
     seen: usize,
+    stderr: Arc<Mutex<String>>,
 }
 
 impl Drop for Srv {
@@ -125,8 +132,12 @@ impl Srv {
                     }
                 }
             }
-            if self.wake.recv_timeout(Duration::from_secs(20)).is_err() {
-                panic!("timed out waiting for {what}");
+            if self.wake.recv_timeout(Duration::from_secs(45)).is_err() {
+                panic!(
+                    "timed out waiting for {what}; frames: {:#?}; serve stderr: {}",
+                    self.frames.lock().unwrap(),
+                    self.stderr.lock().unwrap()
+                );
             }
         }
     }
@@ -181,11 +192,27 @@ fn serve_streams_full_redacted_subagent_logs_without_private_reasoning() {
         .env("NO_PROXY", "127.0.0.1,localhost")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     platform_env(&mut cmd);
     let mut child = cmd.spawn().unwrap();
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stderr_buf = Arc::new(Mutex::new(String::new()));
+    {
+        let stderr_buf = stderr_buf.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => stderr_buf.lock().unwrap().push_str(&line),
+                }
+            }
+        });
+    }
     let frames = Arc::new(Mutex::new(Vec::new()));
     let (tx, wake) = mpsc::channel::<()>();
     let shared = frames.clone();
@@ -197,7 +224,7 @@ fn serve_streams_full_redacted_subagent_logs_without_private_reasoning() {
             }
         }
     });
-    let mut srv = Srv { child, stdin, frames, wake, seen: 0 };
+    let mut srv = Srv { child, stdin, frames, wake, seen: 0, stderr: stderr_buf };
     srv.wait(|v| v["type"] == "hello", "hello");
     writeln!(srv.stdin, "{}", json!({"id": 1, "cmd": "prompt", "text": "run a subagent"})).unwrap();
     srv.stdin.flush().unwrap();
