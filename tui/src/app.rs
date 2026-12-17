@@ -480,8 +480,15 @@ struct ChatLine {
     fold: Option<FoldRow>,
 }
 
-/// The content window of an inline sub-agent log panel, in rows (the frame adds two).
-const TASK_LOG_LINES: usize = 10;
+/// The content window of a *collapsed* inline sub-agent log panel, in rows (the frame adds
+/// two): the window is open by default, and three content rows keep it a strip under the ⚙
+/// line instead of taking the conversation over. Expanding raises it to [`TASK_LOG_MAX`].
+const TASK_LOG_LINES: usize = 3;
+/// What the expand button grows a window to: half the terminal's height at most, so the
+/// conversation keeps its half. The window is scrollable, so this only bounds the greed.
+const TASK_LOG_MAX: usize = 24;
+/// A short terminal (or a short conversation) gives the window less than either number.
+const TASK_LOG_MIN: usize = 1;
 
 #[derive(Clone, Copy, PartialEq)]
 enum TaskLogKind {
@@ -2279,6 +2286,9 @@ struct ChatRow {
     /// a row of an inline sub-agent log panel, with the tone it draws in: decoration of
     /// its task line (carries that line's index), never a click target or folded row
     panel: Option<Tone>,
+    /// the panel frame's top-right cell is a button: it grows the window (or folds it
+    /// back down when the window is already at its cap). Set on that one cell only.
+    panel_button: bool,
 }
 
 /// Right-position the rows of user lines into one bg bubble per line: all rows of
@@ -2502,6 +2512,7 @@ fn layout_user_bubbles(rows: &mut Vec<ChatRow>, is_user: &[bool], width: usize, 
                     border: true,
                     wordmark: false,
                     panel: None,
+                    panel_button: false,
                 };
                 let bottom = ChatRow {
                     think: false,
@@ -2570,6 +2581,7 @@ fn wrap_chat_rows_mixed(
                     border: false,
                     wordmark: false,
                     panel: None,
+                    panel_button: false,
                 });
             }
             line += n;
@@ -2850,6 +2862,7 @@ fn wrap_chat_rows_flagged(texts: &[String], width: usize, think: &[bool]) -> Vec
                 border: false,
                 wordmark: false,
                 panel: None,
+                panel_button: false,
             });
             continue;
         }
@@ -2891,6 +2904,7 @@ fn wrap_segment(
             border: false,
             wordmark: false,
             panel: None,
+            panel_button: false,
         });
         return;
     }
@@ -2954,6 +2968,7 @@ fn wrap_segment(
                 border: false,
                 wordmark: false,
                 panel: None,
+                panel_button: false,
             });
             cs = next;
             idx = next;
@@ -3134,6 +3149,8 @@ pub struct App {
     task_logs: std::collections::HashMap<String, TaskLog>,
     /// task keys whose inline log window is open under their ⚙ row
     task_log_open: Vec<String>,
+    /// of those, the ones grown past the default strip by their expand button
+    task_log_expanded_keys: Vec<String>,
     /// screen rects of the log panels drawn this frame: the wheel over one scrolls its log
     task_log_areas: Vec<(String, Rect)>,
     /// selection anchor/end as (terminal row, column) pairs — char-exact
@@ -3497,6 +3514,7 @@ impl App {
             chat_inner_w: 0,
             task_logs: std::collections::HashMap::new(),
             task_log_open: Vec::new(),
+            task_log_expanded_keys: Vec::new(),
             task_log_areas: Vec::new(),
             sel_anchor_pos: None,
             sel_end_pos: None,
@@ -3727,6 +3745,7 @@ impl App {
         // The next serve can reuse task ids, starting at t1.
         self.task_logs.clear();
         self.task_log_open.clear();
+        self.task_log_expanded_keys.clear();
         self.task_log_areas.clear();
         self.turn_secs.clear();
         self.folded_turns.clear();
@@ -4113,6 +4132,13 @@ impl App {
         self.sel_anchor_pos = None;
         self.sel_end_pos = None;
         if clicked {
+            // the log window's own top-right button grows/folds that window: it takes the
+            // click before anything else in the chat, including the ⚙ row above it
+            if let Some(key) = self.task_log_button_at(row, column, chat_y) {
+                self.toggle_task_log_expand(&key);
+                self.chat_last_click = None;
+                return;
+            }
             // a click on a ⚙ sub-agent task row toggles its inline log window
             if let Some(key) = self.task_row_key_at(row, chat_y) {
                 self.toggle_task_log(&key);
@@ -15664,6 +15690,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             border: false,
             wordmark: false,
             panel: Some(tone),
+            panel_button: false,
         };
         if w < 8 {
             for (text, tone) in body {
@@ -15671,21 +15698,72 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             return rows;
         }
-        let (tl, bl, tr_, br, hz, vl) = if ascii {
-            ("+", "+", "+", "+", "-", "|")
+        let (tl, bl, br, hz, vl) = if ascii {
+            ("+", "+", "+", "-", "|")
         } else {
-            ("╭", "╰", "╮", "╯", "─", "│")
+            ("╭", "╰", "╯", "─", "│")
         };
         let fill = w.saturating_sub(2);
-        let head = clip_to_width(&format!("{hz}{title}"), fill);
-        let rest = fill.saturating_sub(display_width(&head));
-        rows.push(row(format!("{tl}{head}{}{tr_}", hz.repeat(rest)), Tone::Muted));
+        // The frame's top-right corner cell is the button: ⤢ grows the window, ⤡ folds it
+        // back to the strip. The title stops short of it, so a long title never meets it.
+        let (btn, title_w) = if self.task_log_expanded(key) {
+            ("⤡", fill.saturating_sub(1))
+        } else {
+            ("⤢", fill.saturating_sub(2))
+        };
+        let head = clip_to_width(&format!("{hz}{title}"), title_w);
+        let rest = title_w.saturating_sub(display_width(&head));
+        let mut head_row = row(format!("{tl}{head}{}{hz}", hz.repeat(rest)), Tone::Muted);
+        head_row.text = clip_to_width(&format!("{}{btn}", head_row.text), w);
+        head_row.panel_button = true;
+        rows.push(head_row);
         for (text, tone) in body {
             let inner = clip_to_width(text.trim_end(), cw);
             rows.push(row(format!("{vl} {inner} {vl}"), tone));
         }
         rows.push(row(format!("{bl}{}{br}", hz.repeat(fill)), Tone::Muted));
         rows
+    }
+
+    /// Whether a task's inline log window is grown past its default strip.
+    fn task_log_expanded(&self, key: &str) -> bool {
+        self.task_log_expanded_keys.iter().any(|k| k == key)
+    }
+
+    /// The expand button of one task's window: grow it to what the terminal can spare, or
+    /// fold it back to the strip. The window keeps its own scroll position either way —
+    /// the paused view must not jump when the frame grows under it.
+    fn toggle_task_log_expand(&mut self, key: &str) {
+        if let Some(pos) = self.task_log_expanded_keys.iter().position(|k| k == key) {
+            self.task_log_expanded_keys.remove(pos);
+            return;
+        }
+        self.task_log_expanded_keys.push(key.to_string());
+    }
+
+    /// The task key whose log-window expand button (the frame's top-right cell) sits under
+    /// a terminal position, if any. The button is the corner cell of the panel's top row,
+    /// so the click has to land in the last two columns of the chat's right edge.
+    fn task_log_button_at(&self, row: u16, column: u16, chat_y: u16) -> Option<String> {
+        let g = self.global_row(row, chat_y)?;
+        let r = self.chat_rows.get(g)?;
+        if !r.panel_button {
+            return None;
+        }
+        // the corner glyph is the final column; the cell before it belongs to the button too
+        let right = self.chat_area.x + self.chat_area.width.saturating_sub(2);
+        if column >= right {
+            self.task_log_key_of_panel_row(g)
+        } else {
+            None
+        }
+    }
+
+    /// The task key of the ⚙ line a drawn panel row belongs to: panel rows carry their
+    /// task line's index, and that line holds the key.
+    fn task_log_key_of_panel_row(&self, g: usize) -> Option<String> {
+        let li = self.chat_rows.get(g)?.line;
+        self.chat_lines().get(li)?.task_id.clone()
     }
 
     /// The task key of the ⚙ row under a terminal position (if it is a sub-agent task row).
@@ -15702,6 +15780,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn toggle_task_log(&mut self, key: &str) {
         if let Some(pos) = self.task_log_open.iter().position(|k| k == key) {
             self.task_log_open.remove(pos);
+            self.task_log_expanded_keys.retain(|k| k != key);
             return;
         }
         self.task_log_open.push(key.to_string());
@@ -16213,8 +16292,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // inside the chat flow, so it scrolls with the conversation and makes room for itself
         self.task_log_areas.clear();
         let mut panel_ranges: Vec<(String, usize, usize)> = Vec::new();
-        let panel_window = TASK_LOG_LINES.min(chat_h.saturating_sub(2).max(3));
+        // the default window is the strip (three content rows); an expanded one takes what
+        // the terminal can spare — half its height, and never more than TASK_LOG_MAX
         for key in self.task_log_open.clone() {
+            let want = if self.task_log_expanded(&key) {
+                (chat_h / 2).clamp(TASK_LOG_MIN, TASK_LOG_MAX.min(chat_h.saturating_sub(2)))
+            } else {
+                TASK_LOG_LINES
+            };
+            let panel_window = want.min(chat_h.saturating_sub(2).max(TASK_LOG_MIN));
             let Some(li) = chat_lines.iter().position(|l| l.task_id.as_deref() == Some(key.as_str())) else {
                 continue;
             };
@@ -19176,6 +19262,51 @@ mod tests {
         mouse(app, serve, MouseEventKind::Up(MouseButton::Left), 4, y);
     }
 
+    /// Click the ⤢/⤡ button in a log window's top-right corner (the frame's last column).
+    fn click_task_expand(app: &mut App, serve: &mut Serve, screen: &[String]) {
+        let y = screen
+            .iter()
+            .position(|l| l.contains('⤢') || l.contains('⤡'))
+            .unwrap_or_else(|| panic!("no expand button on screen: {screen:#?}")) as u16;
+        let x = screen[y as usize].chars().count() as u16;
+        mouse(app, serve, MouseEventKind::Down(MouseButton::Left), x.saturating_sub(2), y);
+        mouse(app, serve, MouseEventKind::Up(MouseButton::Left), x.saturating_sub(2), y);
+    }
+
+    #[test]
+    fn expanding_a_task_log_window_grows_it_and_the_button_folds_it_back() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        for i in 1..=20 {
+            app.frame(
+                json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"explore","step":i,"tool":"bash","kind":"step","detail":"x","model":"m","log":format!("step-{i:02}")}),
+                &mut serve,
+            );
+        }
+        let screen = input_screen(&mut app, 100, 30);
+        click_task_row(&mut app, &mut serve, &screen, "task explore");
+        let screen = input_screen(&mut app, 100, 30);
+        let strip = screen.iter().filter(|l| l.contains("step-")).count();
+        assert_eq!(strip, TASK_LOG_LINES, "the window opens as the default strip");
+        assert!(screen.iter().any(|l| l.contains('⤢')), "the button invites a click: {screen:#?}");
+        // the button grows it; the scroll position (the tail) is kept
+        click_task_expand(&mut app, &mut serve, &screen);
+        let screen = input_screen(&mut app, 100, 30);
+        let grown = screen.iter().filter(|l| l.contains("step-")).count();
+        assert!(grown > strip, "grown: {grown} > {strip}");
+        assert!(screen.iter().any(|l| l.contains('⤡')), "the button now folds: {screen:#?}");
+        assert_eq!(app.task_logs["t1"].scroll_up, 0, "still following the tail");
+        // folding puts the strip back, expanded state and all
+        click_task_expand(&mut app, &mut serve, &screen);
+        let screen = input_screen(&mut app, 100, 30);
+        assert_eq!(screen.iter().filter(|l| l.contains("step-")).count(), strip, "back to the strip");
+        assert!(screen.iter().any(|l| l.contains('⤢')), "the button invites again: {screen:#?}");
+    }
+
     #[test]
     fn clicking_a_task_row_toggles_its_inline_log() {
         let mut app = App::new();
@@ -19207,10 +19338,18 @@ mod tests {
         assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "hidden while closed");
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
-        assert!(screen.iter().any(|l| l.contains("ls -la /tmp/sub-dir")), "step: {screen:#?}");
+        // the default window is the three-row strip: the newest activity is in it, the
+        // older step has scrolled out of the strip (the wheel or ⤢ reaches it)
         assert!(screen.iter().any(|l| l.contains("total 0")), "output: {screen:#?}");
         assert!(screen.iter().any(|l| l.contains("public summary text")), "text: {screen:#?}");
+        assert!(screen.iter().all(|l| !l.contains("ls -la /tmp/sub-dir")), "strip shows the tail only: {screen:#?}");
         assert!(screen.iter().any(|l| l.contains('╭')), "framed panel: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains('⤢')), "expand button in the top-right corner: {screen:#?}");
+        // the button grows the window: the whole log is in it now
+        click_task_expand(&mut app, &mut serve, &screen);
+        let screen = input_screen(&mut app, 100, 30);
+        assert!(screen.iter().any(|l| l.contains("ls -la /tmp/sub-dir")), "grown window: {screen:#?}");
+        assert!(screen.iter().any(|l| l.contains('⤡')), "the button folds back: {screen:#?}");
         // clicking the row again folds the window away; the log stays for the next open
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
@@ -19240,7 +19379,7 @@ mod tests {
         click_task_row(&mut app, &mut serve, &screen, "task explore");
         let screen = input_screen(&mut app, 100, 30);
         assert!(screen.iter().any(|l| l.contains("step-25")), "follows the newest: {screen:#?}");
-        assert!(screen.iter().all(|l| !l.contains("step-01")), "10-line window hides the oldest");
+        assert!(screen.iter().all(|l| !l.contains("step-01")), "the strip hides the oldest");
         assert_eq!(app.task_logs["t1"].scroll_up, 0);
         // the wheel over the panel scrolls its own lines, not the chat
         let (_, rect) = app.task_log_areas.first().cloned().expect("panel drawn");
@@ -19330,7 +19469,13 @@ mod tests {
         assert!(screen.iter().any(|l| l.contains("out-line-")), "output visible: {screen:#?}");
         assert!(screen.iter().any(|l| l.contains("out-line-30")), "tail: {screen:#?}");
         let screen = input_screen(&mut app, 80, 30);
-        assert_eq!(screen.iter().filter(|l| l.contains("out-line-")).count(), 10);
+        // the default strip shows three content rows
+        assert_eq!(screen.iter().filter(|l| l.contains("out-line-")).count(), 3);
+        // the expand button grows it: half the terminal's rows, capped
+        click_task_expand(&mut app, &mut serve, &screen);
+        let screen = input_screen(&mut app, 80, 30);
+        let shown = screen.iter().filter(|l| l.contains("out-line-")).count();
+        assert!(shown > 3 && shown <= 12, "grown past the strip, capped at half the screen: {shown} {screen:#?}");
         let rect = app.task_log_areas[0].1;
         for _ in 0..12 {
             mouse(&mut app, &mut serve, MouseEventKind::ScrollUp, rect.x + 1, rect.y + 1);
@@ -22345,6 +22490,7 @@ mod tests {
             border: false,
             wordmark: false,
             panel: None,
+            panel_button: false,
         }];
         assert_eq!(app.chat_line_hit(0, 1, 0).map(|(_, _, i)| i), Some(0), "gutter clamps to 0");
         assert_eq!(app.chat_line_hit(0, 2, 0).map(|(_, _, i)| i), Some(0), "text starts at col 2");
@@ -30522,6 +30668,7 @@ mod tests {
             border: false,
             wordmark: false,
             panel: None,
+            panel_button: false,
         }];
         // bubble interior starts at x+2 (│ + pad); column 34 → char 2 ('c')
         assert_eq!(app.chat_line_hit(0, 34, 0).map(|(_, _, i)| i), Some(2));
@@ -30543,6 +30690,7 @@ mod tests {
             border: false,
             wordmark: false,
             panel: None,
+            panel_button: false,
         }];
         // interior starts at col 32 (x=30 + │ + pad); 汉 spans 32-33, 字 spans 34-35
         app.sel_anchor_pos = Some((0, 32));
@@ -30560,6 +30708,7 @@ mod tests {
                 think: false,
                 wordmark: false,
                 panel: None,
+                panel_button: false,
         };
         app.sel_anchor_pos = Some((0, 1));
         app.sel_end_pos = Some((0, 3));

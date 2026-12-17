@@ -257,9 +257,12 @@ it ends, the sub-agent's report goes back to the model, which carries on from th
 stops the sub-agent too, including a model call already in flight. The model still gets what
 the sub-agent had found so far.
 
-Click a running (or finished) `⚙ task …` line — any wrapped row of it — to expand a 10-line
+Click a running (or finished) `⚙ task …` line — any wrapped row of it — to expand an
 inline window showing the starting model, commands, tool output and public replies.
-Click again to collapse it. Tango records activity from the first progress event, even when
+The window opens as a three-line strip right under the line; the `⤢` button in its
+top-right corner grows it to what the terminal can spare (half the screen, capped), and
+`⤡` folds it back to the strip. Clicking the line itself closes the window.
+Tango records activity from the first progress event, even when
 the window is closed. Scroll back through long results without leaving the conversation. Rolling the mouse wheel over an open window scrolls that task's log on its
 own, without moving the chat: scrolling up pauses tail-following (`N lines up · paused`) while
 new events keep arriving, and scrolling back to the bottom resumes following (`following`).

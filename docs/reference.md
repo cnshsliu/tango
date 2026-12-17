@@ -781,12 +781,14 @@ afterwards and not just inferable from the definition. The built-in
 `/agents` shows or switches them. A model group name works there too: the sub-agent fails over down
 the group like any other call.
 
-In the TUI, clicking a `⚙ task …` row (any wrapped row of it) toggles a framed 10-line inline log
+In the TUI, clicking a `⚙ task …` row (any wrapped row of it) toggles a framed inline log
 window directly beneath that row, keyed by `taskId` so concurrent runs of one agent stay separate.
+It opens as a three-content-row strip; the `⤢` button in the frame's top-right corner grows it to
+half the terminal's height (capped), `⤡` folds it back, and clicking the row again closes it.
 History accumulates from the first `task_progress` frame whether the window is open or closed, and
 folding keeps it. The wheel over an open window scrolls only that task's log: scrolling up pauses
 tail-following (new lines adjust the offset so the paused view holds still) and scrolling back to
-the bottom resumes it; re-opening a window resets it to the tail. The 10-line viewport scrolls
+the bottom resumes it; re-opening a window resets it to the tail. The viewport scrolls
 through the entire result. Switching sessions clears the logs. ANSI/control sequences are stripped, and every `log` and
 `detail` string is scrubbed of known secrets (`[REDACTED <name>]`) on the host before emission.
 
