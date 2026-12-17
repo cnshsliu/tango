@@ -1088,7 +1088,10 @@ asks up to `autoRunMaxDepth` and `autoRunPerHour`.
 Every write is checkpointed in git before it happens (`checkpoint` in config). `/rewind` lists the
 checkpoints and restores one (code and/or conversation), `/undo` and `/redo` step the conversation
 back and forward through abandoned futures, `/fork` continues a point as a new session, `/branch`
-cuts a git branch at it. The session log is append-only: nothing is lost by going back.
+cuts a git branch at it. Double-clicking a prompt bubble and picking「回滚到这里」in the「这条消息」
+menu rewinds code, conversation and context to before that prompt in one step — a clean rewind
+that leaves the input box alone, unlike edit & resend. The session log is append-only: nothing is
+lost by going back.
 
 ## Session warming
 

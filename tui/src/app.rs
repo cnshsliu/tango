@@ -3607,8 +3607,10 @@ pub struct App {
     prompt_menu_buttons: Vec<(Rect, u8)>,
     /// the lit row of the prompt menu: hover and ↑↓ move it, Enter/number/click act on it
     prompt_menu_sel: usize,
-    /// the first line of the turn targeted by 编辑重发 (timeline matching)
+    /// the first line of the turn targeted by 编辑重发 / 回滚到这里 (timeline matching)
     edit_target_head: Option<String>,
+    /// 回滚到这里 was the pending action: the timeline reply rewinds instead of editlast
+    prompt_rewind_pending: bool,
     /// /queue auto append: busy-Enter supplements the running turn instead of
     /// queueing a new prompt
     queue_auto_append: bool,
@@ -3853,6 +3855,7 @@ impl App {
             prompt_menu_buttons: Vec::new(),
             prompt_menu_sel: 0,
             edit_target_head: None,
+            prompt_rewind_pending: false,
             queue_auto_append: false,
             ime_restore: None,
             queue_buttons: Vec::new(),
@@ -4317,6 +4320,7 @@ impl App {
                 .take(40)
                 .collect();
             self.edit_target_head = Some(head);
+            self.prompt_rewind_pending = false;
             let id = serve.command("timeline", vec![]);
             self.pending.push((id, Pending::TimelineMenu));
             self.push(t("⟲ 定位该回合中 …", "⟲ Locating that turn …"), Tone::Muted);
@@ -4351,6 +4355,29 @@ impl App {
                 .collect();
             self.input = tr!("关于「{head}」：" | "About {head}: ").chars().collect();
             self.cursor = self.input.len();
+        }
+        self.prompt_menu = None;
+    }
+
+    /// 5 回滚到这里：timeline first (to locate this message's turn), then rewind to
+    /// before it — code, conversation and context together. Unlike 编辑重发 this keeps
+    /// the prompt: it is a clean rewind, not an edit-and-resend.
+    fn prompt_menu_rewind(&mut self, serve: &mut Serve) {
+        if self.prompt_original().is_some() {
+            let head: String = self
+                .prompt_original()
+                .unwrap_or_default()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(40)
+                .collect();
+            self.edit_target_head = Some(head);
+            self.prompt_rewind_pending = true;
+            let id = serve.command("timeline", vec![]);
+            self.pending.push((id, Pending::TimelineMenu));
+            self.push(t("⟲ 定位该回合中 …", "⟲ Locating that turn …"), Tone::Muted);
         }
         self.prompt_menu = None;
     }
@@ -10640,7 +10667,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             1 => self.prompt_menu_copy(serve),
                             2 => self.prompt_menu_edit(serve),
                             3 => self.prompt_menu_resend(serve),
-                            _ => self.prompt_menu_quote(),
+                            4 => self.prompt_menu_quote(),
+                            _ => self.prompt_menu_rewind(serve),
                         }
                         return false;
                     }
@@ -12160,7 +12188,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     return;
                 }
                 KeyCode::Down => {
-                    self.prompt_menu_sel = (self.prompt_menu_sel + 1).min(3);
+                    self.prompt_menu_sel = (self.prompt_menu_sel + 1).min(4);
                     return;
                 }
                 KeyCode::Enter => {
@@ -12168,7 +12196,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         0 => self.prompt_menu_copy(serve),
                         1 => self.prompt_menu_edit(serve),
                         2 => self.prompt_menu_resend(serve),
-                        _ => self.prompt_menu_quote(),
+                        3 => self.prompt_menu_quote(),
+                        _ => self.prompt_menu_rewind(serve),
                     }
                     return;
                 }
@@ -12186,6 +12215,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 KeyCode::Char('4') => {
                     self.prompt_menu_quote();
+                    return;
+                }
+                KeyCode::Char('5') => {
+                    self.prompt_menu_rewind(serve);
                     return;
                 }
                 KeyCode::Esc => {
@@ -14500,7 +14533,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::TimelineMenu, true) => {
                             // locate the clicked bubble's turn by its first line,
-                            // then editlast straight to that entry
+                            // then editlast (编辑重发) or rewind (回滚到这里) to that entry
+                            let rewind = self.prompt_rewind_pending;
                             let head = self.edit_target_head.clone().unwrap_or_default();
                             let hhead: String = head.trim().chars().take(8).collect();
                             let hit = d["nodes"].as_array().and_then(|nodes| {
@@ -14516,6 +14550,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 })
                             });
                             match hit {
+                                Some(entry) if rewind => {
+                                    let id = serve.command(
+                                        "rewind",
+                                        vec![("entryIndex", Value::from(entry))],
+                                    );
+                                    self.pending.push((id, Pending::Rewind));
+                                    self.push(t("⟲ 回滚中 …", "⟲ Rewinding …"), Tone::Muted);
+                                }
                                 Some(entry) => {
                                     let id = serve.command(
                                         "editlast",
@@ -14530,6 +14572,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     );
                                 }
                             }
+                            self.prompt_rewind_pending = false;
                         }
                         (Pending::EditLast, true) => {
                             if let Some(prompt) = d["prompt"].as_str() {
@@ -19407,6 +19450,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 ),
                 (3u8, t("原样重发", "Resend as it was")),
                 (4u8, t("引用到输入框", "Quote into the input box")),
+                (5u8, t("回滚到这里（代码+对话）", "Rewind to here (code + conversation)")),
             ]
             .into_iter()
             .enumerate()
@@ -33064,7 +33108,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(80, 19)).unwrap();
             terminal.draw(|f| app.draw(f)).unwrap();
         }
-        assert_eq!(app.prompt_menu_buttons.len(), 4, "four clickable menu rows");
+        assert_eq!(app.prompt_menu_buttons.len(), 5, "five clickable menu rows");
         let _ = serve;
     }
 
@@ -33078,7 +33122,7 @@ mod tests {
         app.prompt_menu_sel = 0;
         let mut t = Terminal::new(TestBackend::new(80, 19)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(app.prompt_menu_buttons.len(), 4);
+        assert_eq!(app.prompt_menu_buttons.len(), 5);
         // hover lights the row under the mouse and moves the pointer
         let row2 = app.prompt_menu_buttons[2].0;
         mouse(
@@ -33355,6 +33399,52 @@ mod tests {
         );
         let typed: String = app.input.iter().collect();
         assert_eq!(typed, "第一行\n第二行");
+    }
+
+    #[test]
+    fn prompt_menu_rewind_to_here_rolls_back_without_touching_the_input() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("第一行\n第二行");
+        app.prompt_menu = Some(0);
+        // 5 回滚到这里: timeline first, then rewind (not editlast) to that entry
+        app.prompt_menu_rewind(&mut serve);
+        assert!(app.prompt_menu.is_none(), "the action closes the menu");
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "timeline");
+        let tid = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": tid, "ok": true, "data": {"nodes": [
+                {"entryIndex": 3, "ts": "t", "firstLine": "第一行第二行", "hasSnapshot": false, "orphaned": false}
+            ]}}),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "rewind", "rewind, not editlast");
+        assert_eq!(sent["entryIndex"], 3);
+        let rid = sent["id"].as_u64().unwrap();
+        // the rewind result flows through the existing Rewind handler
+        app.frame(
+            json!({"type": "result", "id": rid, "ok": true,
+                   "data": {"codeRestored": true, "deleted": ["a.txt"], "kept": []}}),
+            &mut serve,
+        );
+        let typed: String = app.input.iter().collect();
+        assert!(typed.is_empty(), "a clean rewind does not preload the prompt: {typed}");
+        // a second 编辑重发 after it still goes the editlast way (the flag resets)
+        app.prompt_menu = Some(0);
+        app.prompt_menu_edit(&mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "timeline");
+        let tid2 = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": tid2, "ok": true, "data": {"nodes": [
+                {"entryIndex": 3, "ts": "t", "firstLine": "第一行第二行", "hasSnapshot": false, "orphaned": false}
+            ]}}),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "editlast");
     }
 
     #[test]
