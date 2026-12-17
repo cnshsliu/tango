@@ -2957,14 +2957,9 @@ fn wrap_segment(
             });
             cs = next;
             idx = next;
-            // skip leading spaces of the next row (trim leading-only when the row starts with spaces)
-            while idx < chars.len()
-                && chars[idx] == ' '
-                && display_width(&chars[idx].to_string()) == 1
-            {
-                // keep at most one leading space for continuity
-                break;
-            }
+            // leading spaces of the next row are kept for continuity (word wrap breaks
+            // after the last space inside the window); an old "skip leading spaces" loop
+            // here had a break-only body — dead code, removed
         }
     }
 }
