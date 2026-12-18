@@ -6,6 +6,7 @@ pub mod anthropic;
 pub mod bash_brief;
 pub mod bgresults;
 pub mod bgtask;
+pub mod background;
 pub mod budget;
 pub mod cache_health;
 pub mod cli;
