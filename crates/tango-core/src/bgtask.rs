@@ -47,6 +47,14 @@ pub fn find_task(id_or_name: &str) -> Option<Value> {
     })
 }
 
+/// Look a task up by its exact registry id (the `BgWorkItem::uid` is `task:<id>`). Unlike
+/// [`find_task`], a prefix or a name never matches: a Background Center uid names one task.
+pub fn find_by_id(id: &str) -> Option<Value> {
+    read_all()
+        .into_iter()
+        .find(|t| t["id"].as_str().is_some_and(|x| x == id))
+}
+
 pub fn update_task(id: &str, patch: &Value) -> Result<(), String> {
     let mut tasks = read_all();
     let Some(t) = tasks.iter_mut().find(|x| x["id"] == id) else {
@@ -247,6 +255,9 @@ pub fn start_bg_task(args: &StartArgs, launcher: &ServeLauncher) -> Result<Value
     Ok(task)
 }
 
+/// Stop a running task: the child is killed only when the live process is still our own serve
+/// child (`is_our_child`), then the row is marked stopped. A task that already ended is returned
+/// as it is — stopping never touches a finished one, and never kills a pid that is not ours.
 pub fn stop_task(id: &str) -> Result<Value, String> {
     let task = find_task(id).ok_or_else(|| format!("no such task: {id}"))?;
     if task["status"] != "running" {
@@ -258,4 +269,18 @@ pub fn stop_task(id: &str) -> Result<Value, String> {
     let tid = task["id"].as_str().unwrap_or("").to_string();
     update_task(&tid, &json!({ "status": "stopped", "endedAt": now_iso() }))?;
     find_task(&tid).ok_or_else(|| format!("no such task: {id}"))
+}
+
+/// [`stop_task`] for an exact registry id (a Background Center `task:<id>` uid): no prefix or
+/// name match, so one uid can never stop another task.
+pub fn stop_by_id(id: &str) -> Result<Value, String> {
+    let task = find_by_id(id).ok_or_else(|| format!("no such task: {id}"))?;
+    if task["status"] != "running" {
+        return Ok(task);
+    }
+    if alive(&task) && is_our_child(&task) {
+        crate::shell::kill_process_tree_sig(pid_of(&task), 15);
+    }
+    update_task(id, &json!({ "status": "stopped", "endedAt": now_iso() }))?;
+    find_by_id(id).ok_or_else(|| format!("no such task: {id}"))
 }

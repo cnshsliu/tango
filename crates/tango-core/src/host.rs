@@ -1289,7 +1289,8 @@ impl Drop for WorkerMark {
             crate::background::BgStatus::Failed
         };
         let now = crate::session::iso_of(std::time::SystemTime::now());
-        if let Some(w) = self.workers.lock().unwrap().get_mut(&self.uid) {
+        // Poison-safe: a panic elsewhere must not leave the worker stuck Running.
+        if let Some(w) = self.workers.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.uid) {
             w.status = status;
             w.ended_at = Some(now);
         }
@@ -1386,6 +1387,7 @@ fn run_sub(
     // status back (`Done` when the child reported `ok`, `Failed` otherwise) with an end time.
     // Placed after the session exists, so a store that never opened records no worker.
     let worker_uid = format!("worker:{pid}:{sid}");
+    let log_file = sub_store.lock().unwrap().file();
     let _worker = WorkerMark {
         workers: ctx.workers.clone(),
         uid: worker_uid.clone(),
@@ -1405,7 +1407,7 @@ fn run_sub(
             pid: None,
             session_id: Some(sid.clone()),
             worktree: None,
-            log_file: None,
+            log_file: Some(log_file.to_string_lossy().to_string()),
             unread: false,
             on_complete: crate::background::OnComplete::Notify,
         },
