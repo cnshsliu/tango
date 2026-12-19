@@ -323,9 +323,11 @@ Both kinds show up in `/tasks` — the Background Center — with their status (
 History (running items always show; history defaults to this directory, `d` widens it to every
 directory, `f` filters by status). Each row carries buttons: log (the item's log tail), session
 (the worker's session preview), stop, mark-read and worktree (opens the worktree in your file
-manager). The same list drives the `BG 2` / `BG ✓1` label on the input rule (running count, then
-unread finished ones) — click it to open the Center. `/stop <id or name>` also kills a running
-task.
+manager). The same list drives the `BG 2` / `BG ✓1` label on the input rule — the running count
+everywhere (running ignores the directory filter, like the panel), then unread finished ones in
+this directory, exactly what the panel's unread section shows by default; `d` widens the panel,
+not the badge. Click the label to open the Center. `/stop <id or name>` also kills a running
+task (its reply refreshes the badge at once).
 
 The task's file changes stay in its worktree. To bring them into your checkout, run
 `/worktree merge bg-<id>` (see below). Merging only picks up committed changes, so if the

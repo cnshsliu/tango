@@ -730,9 +730,12 @@ enum Pending {
     Loop,
     Worktree,
     Bg,
-    /// the Background Center: list, one item + log tail, stop, mark read, reconcile (Phase 3)
-    #[allow(dead_code)] // Phase 3 wires auto-reconcile; the request/reply shape is settled now
-    BackgroundList,
+    /// the Background Center: list, one item + log tail, stop, mark read, reconcile (Phase 3).
+    /// `open` rides the list request: only its own reply opens the manager, so a slow or
+    /// failing cache-only refresh can never consume another request's open intent.
+    BackgroundList {
+        open: bool,
+    },
     BackgroundShow,
     BackgroundStop,
     BackgroundMarkRead,
@@ -3577,9 +3580,6 @@ pub struct App {
     background_filter: BgFilter,
     /// the Background Center asks for every directory's history (toggle with `d`)
     background_all_dirs: bool,
-    /// the next background_list reply should open the manager (/tasks) instead of only
-    /// refreshing the badge cache (hello, /bg)
-    background_open_on_list: bool,
     /// the history emoji at the left end of the status bar, rebuilt every draw (a click
     /// opens /history)
     history_area: Rect,
@@ -3896,7 +3896,6 @@ impl App {
             background_rows: Vec::new(),
             background_filter: BgFilter::All,
             background_all_dirs: false,
-            background_open_on_list: false,
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
             snapshot_asked: false,
@@ -5192,14 +5191,16 @@ impl App {
     // ---------- Background Center ----------
 
     /// Ask serve for the unified background list; the reply fills `background_items`.
-    fn request_background_list(&mut self, serve: &mut Serve) {
+    /// `open` rides the request: only this reply opens the manager (/tasks), while a
+    /// cache-only refresh (hello, /bg, `d`) never opens or closes anything.
+    fn request_background_list(&mut self, serve: &mut Serve, open: bool) {
         let extra = if self.background_all_dirs {
             vec![("allDirs", Value::Bool(true))]
         } else {
             vec![]
         };
         let id = serve.command("background_list", extra);
-        self.pending.push((id, Pending::BackgroundList));
+        self.pending.push((id, Pending::BackgroundList { open }));
     }
 
     fn close_background_center(&mut self) {
@@ -5215,10 +5216,20 @@ impl App {
             .count()
     }
 
+    /// Unread finished items, the way the default panel would show them: the badge
+    /// speaks for the panel, so the same directory filter applies — unread finished
+    /// work outside this directory waits for `d`, like the panel's unread section.
+    /// `background_all_dirs` does not widen the badge: it describes the view you get
+    /// by clicking it. Running is counted separately and globally, because the panel
+    /// never hides running either.
     fn background_unread_count(&self) -> usize {
         self.background_items
             .values()
             .filter(|i| i.status != BgStatus::Running && i.unread)
+            .filter(|i| match &self.serve_cwd {
+                Some(cwd) => i.cwd == cwd.to_string_lossy(),
+                None => true,
+            })
             .count()
     }
 
@@ -5350,6 +5361,15 @@ impl App {
             .collect()
     }
 
+    /// Keep the keyboard/wheel selection inside the visible list. Shared by every
+    /// reply and change that can shrink it — a stop under the Running filter empties
+    /// the list, a narrower list reply, a cleared cache — so a stale stored index
+    /// never sits above (or below) the rows on screen.
+    fn background_normalize_sel(&mut self) {
+        let n = self.background_visible_uids().len();
+        self.background_sel = self.background_sel.min(n.saturating_sub(1));
+    }
+
     fn background_row_actions(&self, it: &BgWorkItem) -> Vec<(String, BgAction)> {
         let mut actions = vec![(
             t("[日志]", "[Log]").to_string(),
@@ -5448,6 +5468,8 @@ impl App {
                 self.pending.push((id, Pending::BackgroundMarkRead));
             }
             BgAction::Worktree(uid) => {
+                // no worktree recorded: fall back to the item's own cwd — intentional,
+                // the row's work ran somewhere and that somewhere is what `w` reveals
                 let path = self.background_items.get(&uid).and_then(|i| {
                     i.worktree
                         .clone()
@@ -5486,10 +5508,19 @@ impl App {
             KeyCode::Char('c') if n > 0 => {
                 self.background_action(serve, BgAction::Session(uids[sel].clone()))
             }
-            KeyCode::Char('s') if n > 0 => {
+            // the keyboard matches the row's buttons: stop only a running row, read
+            // only an unread one — a finished row draws neither button
+            KeyCode::Char('s') if n > 0
+                && self
+                    .background_items
+                    .get(&uids[sel])
+                    .is_some_and(|i| i.status == BgStatus::Running) =>
+            {
                 self.background_action(serve, BgAction::Stop(uids[sel].clone()))
             }
-            KeyCode::Char('r') if n > 0 => {
+            KeyCode::Char('r') if n > 0
+                && self.background_items.get(&uids[sel]).is_some_and(|i| i.unread) =>
+            {
                 self.background_action(serve, BgAction::MarkRead(uids[sel].clone()))
             }
             KeyCode::Char('w') if n > 0 => {
@@ -5502,7 +5533,8 @@ impl App {
             KeyCode::Char('d') => {
                 self.background_all_dirs = !self.background_all_dirs;
                 self.background_sel = 0;
-                self.request_background_list(serve);
+                // the panel is already open: this refresh only widens the cache
+                self.request_background_list(serve, false);
             }
             KeyCode::Char('/') => {
                 self.close_background_center();
@@ -9536,9 +9568,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
             }
             "/tasks" => {
-                // the unified Background Center: its reply opens the manager
-                self.background_open_on_list = true;
-                self.request_background_list(serve);
+                // the unified Background Center: this request's own reply opens the manager
+                self.request_background_list(serve, true);
             }
             "/stop" => {
                 if rest.is_empty() {
@@ -11513,6 +11544,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             }
                         }
                         MouseEventKind::ScrollUp => {
+                            // clamp against the live list first: a stale stored index (the
+                            // selected row just left the filter) must not sit above it
+                            self.background_normalize_sel();
                             self.background_sel = self.background_sel.saturating_sub(3)
                         }
                         MouseEventKind::ScrollDown => {
@@ -14407,7 +14441,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 // the Background Center's existing work shows in the badge without a prompt
                 // (startup fills history only; reconciliation is not requested here)
-                self.request_background_list(serve);
+                self.request_background_list(serve, false);
                 // the idle rule's commit/push labels start from the real state
                 self.refresh_git_state(serve);
             }
@@ -16979,36 +17013,41 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 Tone::Success,
                             );
                             // the new task shows up in the Background Center at once
-                            self.request_background_list(serve);
+                            self.request_background_list(serve, false);
                         }
-                        (Pending::BackgroundList, true) => {
-                            self.background_items.clear();
-                            if let Some(list) = d["items"].as_array() {
-                                for v in list {
-                                    if let Ok(item) =
-                                        serde_json::from_value::<BgWorkItem>(v.clone())
-                                    {
-                                        self.background_items.insert(item.uid.clone(), item);
+                        (Pending::BackgroundList { open }, true) => {
+                            match d["items"].as_array() {
+                                Some(list) => {
+                                    self.background_items.clear();
+                                    for v in list {
+                                        if let Ok(item) =
+                                            serde_json::from_value::<BgWorkItem>(v.clone())
+                                        {
+                                            self.background_items.insert(item.uid.clone(), item);
+                                        }
                                     }
                                 }
+                                None => {
+                                    // a malformed envelope keeps the last good cache:
+                                    // wiping it would blank the badge and the panel on a
+                                    // serve hiccup
+                                    self.push(
+                                        tr!(
+                                            "error: background_list 回复缺 items 数组 · 保留上一次列表"
+                                            | "error: background_list reply has no items array · keeping the previous list"
+                                        ),
+                                        Tone::Error,
+                                    );
+                                }
                             }
-                            let visible = self.background_visible_uids().len();
-                            self.background_sel =
-                                self.background_sel.min(visible.saturating_sub(1));
-                            if self.background_open_on_list {
-                                self.background_open_on_list = false;
+                            self.background_normalize_sel();
+                            if open {
+                                // this request asked for the manager; only here does it open
                                 self.close_other_managers(Manager::Background);
                                 self.background_manage = true;
                                 self.viewer = None;
                                 self.background_sel = 0;
                             }
-                        }
-                        (Pending::BackgroundList, false) => {
-                            self.background_open_on_list = false;
-                            self.push(
-                                format!("error: {}", r.error.as_deref().unwrap_or("?")),
-                                Tone::Error,
-                            );
                         }
                         (Pending::BackgroundShow, true) => {
                             if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
@@ -17021,7 +17060,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.viewer = Some(Viewer::read_only(title, log));
                             } else {
                                 self.push(
-                                    format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                    t(
+                                        "error: background_show 回复缺任务对象",
+                                        "error: background_show reply has no item object",
+                                    )
+                                    .to_string(),
                                     Tone::Error,
                                 );
                             }
@@ -17029,6 +17072,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::BackgroundStop, true) => {
                             if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
                                 self.background_items.insert(item.uid.clone(), item.clone());
+                                self.background_normalize_sel();
                                 let id = if item.id.is_empty() { &item.uid } else { &item.id };
                                 let note = d["note"].as_str().unwrap_or("").to_string();
                                 let text = if note.is_empty() {
@@ -17041,7 +17085,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.push(text, Tone::Success);
                             } else {
                                 self.push(
-                                    format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                    t(
+                                        "error: background_stop 回复缺任务对象",
+                                        "error: background_stop reply has no item object",
+                                    )
+                                    .to_string(),
                                     Tone::Error,
                                 );
                             }
@@ -17058,6 +17106,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::BackgroundReconcile, _) => {}
                         (Pending::StopTask, true) => {
                             self.push(t("后台任务已停止", "Background task stopped"), Tone::Muted);
+                            // the badge cache still counts the task as running: refresh it
+                            // the cache-only way (the panel stays as it is), like the /bg
+                            // start result
+                            self.request_background_list(serve, false);
                         }
                         (Pending::AgentsShow, true) => {
                             let mut text =
@@ -32459,15 +32511,34 @@ mod tests {
             "the request id stays the request's: {}",
             sent3["id"]
         );
-        // and so the reply finds its request
+        // and so the reply finds its request — which then asks for a fresh
+        // cache-only list, so the badge stops counting the stopped task
         app.frame(
             json!({"type": "result", "id": sent3["id"], "ok": true, "data": {"task": {"id": "abc", "status": "stopped"}}}),
             &mut serve,
         );
-        assert!(app.pending.is_empty(), "the reply was matched");
         assert!(
             app.lines.iter().any(|l| l.text.contains("后台任务已停止")),
             "and said so"
+        );
+        assert!(
+            app.background_manage,
+            "the cache-only refresh leaves the already-open panel as it is"
+        );
+        let refresh: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(refresh["cmd"], "background_list");
+        let mut stopped = bg_item("task:abc", "abc", "bg", "后台检查", "/w", "stopped");
+        stopped["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": refresh["id"], "ok": true,
+                "data": {"items": [stopped], "running": 0, "unread": 1}}),
+            &mut serve,
+        );
+        assert!(app.pending.is_empty(), "the refresh reply was matched too");
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ✓1"),
+            "the stopped task left the running count; its unread result stays"
         );
     }
 
@@ -32525,8 +32596,8 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "background_list");
         assert!(
-            app.background_open_on_list,
-            "the reply is expected to open the panel"
+            matches!(app.pending.last(), Some((_, Pending::BackgroundList { open: true }))),
+            "the open intent rides the request"
         );
         // hello has not run: nothing requested the list before /tasks did
         assert_eq!(serve.sent.len(), 1);
@@ -32539,7 +32610,12 @@ mod tests {
         assert!(app.background_manage, "the panel opened on the reply");
         assert!(app.viewer.is_none(), "the old /tasks viewer never opens");
         assert!(app.background_items.contains_key("task:b1"));
-        assert!(!app.background_open_on_list, "consumed once");
+        assert!(
+            app.pending
+                .iter()
+                .all(|(_, p)| !matches!(p, Pending::BackgroundList { .. })),
+            "the open request was consumed by its own reply"
+        );
         // the badge cache is filled too, so the rule shows the running count
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
         // a failed list does not open anything
@@ -32570,7 +32646,12 @@ mod tests {
             .filter(|v| v["cmd"] == "background_list")
             .count();
         assert_eq!(lists, 1, "hello fills the badge cache exactly once");
-        assert!(!app.background_open_on_list, "startup never opens the panel");
+        assert!(
+            app.pending
+                .iter()
+                .any(|(_, p)| matches!(p, Pending::BackgroundList { open: false })),
+            "startup's refresh is cache-only: it never opens the panel"
+        );
         let sent: Value = serde_json::from_str(
             serve
                 .sent
@@ -32590,6 +32671,463 @@ mod tests {
             "existing work shows in the badge without a prompt"
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+    }
+
+    /// The open intent rides its own request: hello's cache-only refresh (slow or not)
+    /// must never open the manager, and /tasks' reply must open it even when the
+    /// cache-only request answered (or failed) first.
+    #[test]
+    fn bg_open_intent_rides_the_request_not_the_shared_flag() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        // /tasks asks again, this time meaning to open
+        app.run_slash("/tasks", &mut serve);
+        let b: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_ne!(a["id"], b["id"], "two list requests are in flight");
+        // A's cache-only success lands first: the badge cache fills, nothing opens
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": true, "data": {"items": [
+                bg_item("task:r1", "r1", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_manage,
+            "a cache-only reply never opens the panel"
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert!(app.viewer.is_none());
+        // B lands: now the panel opens
+        app.frame(
+            json!({"type": "result", "id": b["id"], "ok": true, "data": {"items": [
+                bg_item("task:r1", "r1", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage, "the explicit /tasks open opened it");
+        assert!(app.viewer.is_none(), "no old-style list viewer");
+    }
+
+    /// A failing cache-only refresh must not eat the /tasks open intent: its own
+    /// request carries it, so B still opens after A went wrong.
+    #[test]
+    fn bg_a_failed_cache_only_list_never_cancels_a_pending_open() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        app.run_slash("/tasks", &mut serve);
+        let b: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": false, "error": "slow disk"}),
+            &mut serve,
+        );
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("slow disk")),
+            "the failure is reported"
+        );
+        assert!(!app.background_manage);
+        app.frame(
+            json!({"type": "result", "id": b["id"], "ok": true, "data": {"items": [
+                bg_item("task:r2", "r2", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_manage,
+            "the cache-only failure did not cancel the open"
+        );
+    }
+
+    /// A failed /tasks opens nothing and leaves no stale intent: the later
+    /// cache-only reply must not open the manager either.
+    #[test]
+    fn bg_a_failed_open_leaves_nothing_half_open() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        app.run_slash("/tasks", &mut serve);
+        let b: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": b["id"], "ok": false, "error": "boom"}),
+            &mut serve,
+        );
+        assert!(!app.background_manage);
+        assert!(app.lines.iter().any(|l| l.text.contains("boom")));
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": true, "data": {"items": [
+                bg_item("task:r3", "r3", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_manage,
+            "a cache-only reply never opens the panel, not even after a failure"
+        );
+    }
+
+    /// A cache-only success while the log viewer is open fills the badge cache and
+    /// touches nothing else: the viewer stays, the panel stays as it is.
+    #[test]
+    fn bg_cache_only_list_success_leaves_the_log_viewer_alone() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        app.run_slash("/tasks", &mut serve);
+        let b: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": b["id"], "ok": true, "data": {"items": [
+                bg_item("task:r4", "r4", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        // open the row's log
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let show: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(show["cmd"], "background_show");
+        app.frame(
+            json!({"type": "result", "id": show["id"], "ok": true,
+                "data": {"uid": "task:r4", "id": "r4", "kind": "bg", "title": "跑测试",
+                    "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify", "log": "step 1"}}),
+            &mut serve,
+        );
+        assert!(app.viewer.is_some(), "the log viewer opened");
+        // the slow cache-only refresh lands last: it must not clear the viewer
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": true, "data": {"items": [
+                bg_item("task:r4", "r4", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            app.viewer.is_some(),
+            "a cache-only refresh never clears the viewer"
+        );
+        assert!(app.background_manage, "and never opens or closes the panel");
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+    }
+
+    /// `/stop <id>` success refreshes the badge cache (cache-only: the panel stays as
+    /// it is), so a stopped task stops counting at once instead of at the next /bg.
+    #[test]
+    fn bg_stop_task_success_refreshes_the_badge_cache() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.background_items.insert(
+            "task:t1".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item(
+                "task:t1", "t1", "bg", "跑测试", "/w", "running",
+            ))
+            .unwrap(),
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        app.run_slash("/stop t1", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "stop_task");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"task": {"id": "t1", "status": "stopped"}}}),
+            &mut serve,
+        );
+        let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            last["cmd"], "background_list",
+            "the success asked for a fresh list"
+        );
+        assert!(
+            !app.background_manage,
+            "the refresh is cache-only: no panel opens"
+        );
+        // the stopped item arrives: the badge empties
+        app.frame(
+            json!({"type": "result", "id": last["id"], "ok": true, "data": {"items": [
+                bg_item("task:t1", "t1", "bg", "跑测试", "/w", "stopped")
+            ], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text(), None, "the badge went quiet");
+        assert!(!app.background_manage);
+    }
+
+    /// A list reply without an items array keeps the last good cache and says what
+    /// was wrong; a show/stop reply with no item object reports that, not "error: ?".
+    #[test]
+    fn bg_a_malformed_envelope_keeps_the_cache_and_says_so() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        app.run_slash("/tasks", &mut serve);
+        let b: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": b["id"], "ok": true, "data": {"items": [
+                bg_item("task:m1", "m1", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        // a broken envelope lands: the previous cache survives
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": true, "data": {"running": 1}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_items.contains_key("task:m1"),
+            "the bad envelope did not wipe the cache"
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("background_list") && l.text.contains("items")),
+            "the error names the reply shape: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        // a show reply with no item object is a clear error, not "error: ?"
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let show: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": show["id"], "ok": true, "data": {"note": "?"}}),
+            &mut serve,
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("background_show") && !l.text.contains("error: ?")),
+            "a clear protocol error: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(app.viewer.is_none(), "nothing opened from the junk reply");
+    }
+
+    /// The selection clamps into the visible list whenever it shrinks (a stop under
+    /// the Running filter empties it), and the wheel clamps against the live list too,
+    /// not a stale stored index.
+    #[test]
+    fn bg_selection_shrinks_with_the_list_and_the_wheel_follows() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:w1", "w1", "bg", "跑测试", "/w", "running"),
+                bg_item("task:w2", "w2", "bg", "跑第二次", "/w", "running")
+            ], "running": 2, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        app.key(KeyCode::Char('f').into(), &mut serve);
+        assert_eq!(app.background_filter, BgFilter::Running);
+        app.background_sel = 1;
+        // stop the last row: the Running list empties
+        app.key(KeyCode::Char('s').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_stop");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"uid": "task:w2", "id": "w2", "kind": "bg", "title": "跑第二次",
+                    "cwd": "/w", "status": "stopped", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.background_visible_uids(),
+            vec!["task:w1"],
+            "w2 left the Running filter"
+        );
+        assert_eq!(
+            app.background_sel, 0,
+            "the selection clamped into the shrunken list"
+        );
+        // the wheel-up at the top stays put — and a stale stored index must not sit
+        // above the list either
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.background_sel, 0);
+    }
+
+    /// The unread badge speaks for the default panel: unread finished items outside
+    /// this directory wait for `d`, like the panel's unread section. Running counts
+    /// everywhere, because the panel never hides running either.
+    #[test]
+    fn bg_badge_counts_unread_like_the_default_panel_shows_it() {
+        let mut app = App::new();
+        app.serve_cwd = Some("/w".into());
+        let mut here = bg_item("task:u1", "u1", "bg", "这里完成", "/w", "done");
+        here["unread"] = json!(true);
+        let mut there = bg_item("task:u2", "u2", "bg", "那里完成", "/other", "done");
+        there["unread"] = json!(true);
+        app.background_items.insert(
+            "task:u1".into(),
+            serde_json::from_value::<BgWorkItem>(here).unwrap(),
+        );
+        app.background_items.insert(
+            "task:u2".into(),
+            serde_json::from_value::<BgWorkItem>(there).unwrap(),
+        );
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ✓1"),
+            "only this directory's unread finished item counts"
+        );
+        // `d` widens the panel; the badge keeps describing the default view
+        app.background_all_dirs = true;
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        // no cwd known (early startup): every unread finished item counts
+        app.serve_cwd = None;
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓2"));
+        // running ignores the directory filter in the panel, so it counts everywhere
+        app.background_items.insert(
+            "task:u3".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item(
+                "task:u3",
+                "u3",
+                "bg",
+                "那边在跑",
+                "/other",
+                "running",
+            ))
+            .unwrap(),
+        );
+        app.serve_cwd = Some("/w".into());
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG 1"),
+            "a running item anywhere outranks unread finished"
+        );
+    }
+
+    /// The keyboard matches the row's buttons: `s` stops only a running row, `r`
+    /// reads only an unread one — a finished row has neither button.
+    #[test]
+    fn bg_keyboard_matches_the_row_buttons() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut k3 = bg_item("task:k3", "k3", "bg", "没看的完成", "/w", "done");
+        k3["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:k1", "k1", "bg", "在跑", "/w", "running"),
+                bg_item("task:k2", "k2", "bg", "看完的历史", "/w", "done"),
+                k3
+            ], "running": 1, "unread": 1}}),
+            &mut serve,
+        );
+        // k2 is finished and already read: neither s nor r may fire on it
+        let idx = app
+            .background_visible_uids()
+            .iter()
+            .position(|u| u == "task:k2")
+            .unwrap();
+        app.background_sel = idx;
+        serve.sent.clear();
+        app.key(KeyCode::Char('s').into(), &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "s on a finished row sends nothing: {:?}",
+            serve.sent
+        );
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "r on an already-read row sends nothing: {:?}",
+            serve.sent
+        );
+        let it = app.background_items.get("task:k2").unwrap();
+        assert!(
+            !app.background_row_actions(it).iter().any(|(_, a)| matches!(
+                a,
+                BgAction::Stop(_) | BgAction::MarkRead(_)
+            )),
+            "the buttons agree with the keys"
+        );
+        // s still fires on the running row, r on the unread one
+        let idx = app
+            .background_visible_uids()
+            .iter()
+            .position(|u| u == "task:k1")
+            .unwrap();
+        app.background_sel = idx;
+        app.key(KeyCode::Char('s').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_stop");
+        assert_eq!(req["uid"], "task:k1");
+        let idx = app
+            .background_visible_uids()
+            .iter()
+            .position(|u| u == "task:k3")
+            .unwrap();
+        app.background_sel = idx;
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_mark_read");
+        assert_eq!(req["uid"], "task:k3");
     }
 
     #[test]
@@ -32840,6 +33378,11 @@ mod tests {
             "no session, no request: {:?}",
             serve.sent
         );
+        assert!(
+            serve.sent.is_empty(),
+            "no command went out for a sessionless row: {:?}",
+            serve.sent
+        );
 
         // esc closes; a second esc reaches the interrupt path, not the manager
         app.key(KeyCode::Esc.into(), &mut serve);
@@ -32909,9 +33452,14 @@ mod tests {
         assert_eq!(req["cmd"], "background_mark_read");
         assert_eq!(req["uid"], "task:f2");
 
-        // a click on a row's text only moves the ❯; a click outside closes the manager
+        // a click on a row's text only moves the ❯ — from a DIFFERENT selection, so
+        // the move is observable; a click outside closes the manager
         term.draw(|f| app.draw(f)).unwrap();
-        let (row_rect, row) = app.background_rows[0].clone();
+        let (row_rect, row) = app.background_rows.last().cloned().unwrap();
+        assert_ne!(
+            app.background_sel, row,
+            "the click must move the ❯ to prove it fired"
+        );
         app.handle(
             Event::Mouse(crossterm::event::MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
@@ -32966,9 +33514,23 @@ mod tests {
         app.key(KeyCode::Down.into(), &mut serve);
         assert_eq!(app.background_sel, 1);
         assert_eq!(app.choices.as_ref().unwrap().sel, 0, "the panel did not move");
+        // a lone option number + enter is likewise the manager's (its keys ran first):
+        // the digit picks a row, enter opens its log, and the parked panel is untouched
+        app.key(KeyCode::Char('1').into(), &mut serve);
+        assert_eq!(app.background_sel, 0, "the manager took the digit as a row pick");
+        assert_eq!(
+            app.choices.as_ref().unwrap().sel,
+            0,
+            "number+enter did not submit the panel"
+        );
         app.key(KeyCode::Enter.into(), &mut serve);
         let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(req["cmd"], "background_show", "enter acted on the row");
+        assert_eq!(
+            req["uid"], "task:i2",
+            "the digit had picked the first visible row (newest first)"
+        );
+        assert!(app.choices.is_some(), "the question stays parked");
         // and a lone option number + enter is likewise the manager's (its keys ran first)
         // while the panel stays parked for when the manager closes
         assert!(app.choices.is_some(), "the question stays parked");
