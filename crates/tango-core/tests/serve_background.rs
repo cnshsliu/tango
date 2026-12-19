@@ -430,12 +430,17 @@ fn background_show_of_a_history_process_returns_only_its_own_output() {
     // two finished processes share the per-directory history file
     let one = (1111u32, 1_700_003_000_000u64);
     let two = (2222u32, 1_700_003_100_000u64);
+    // and one whose persisted output is a single line over the 64KiB tail byte cap
+    let three = (3333u32, 1_700_003_200_000u64);
+    let mut big_line = bg_result_line(&cwd, three.0, three.1, three.1 + 1_000, 0, "echo big");
+    big_line["output"] = json!(format!("EARLY_MARKER{}", "a".repeat(64 * 1024 + 1024)));
     write_bg_results(
         &h,
         &cwd,
         &[
             bg_result_line(&cwd, one.0, one.1, one.1 + 1_000, 0, "echo one"),
             bg_result_line(&cwd, two.0, two.1, two.1 + 1_000, 0, "echo two"),
+            big_line,
         ],
     );
 
@@ -457,6 +462,17 @@ fn background_show_of_a_history_process_returns_only_its_own_output() {
     let r = s.cmd(json!({"cmd": "background_show", "uid": uid_two}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["data"]["log"], "output of echo two");
+
+    let uid_three = format!("process:{}:{}", three.0, three.1);
+    let r = s.cmd(json!({"cmd": "background_show", "uid": uid_three}));
+    assert_eq!(r["ok"], true, "{r}");
+    let log = r["data"]["log"].as_str().expect("log is a string");
+    assert!(
+        log.len() <= 64 * 1024,
+        "history output exceeded the 64KiB tail cap: {} bytes",
+        log.len()
+    );
+    assert!(!log.contains("EARLY_MARKER"), "the head of the line leaked: {log}");
 
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
@@ -577,12 +593,18 @@ fn background_stop_never_kills_a_reused_pid_and_reports_task_workers() {
     );
     let proc_uid = format!("process:{pid}:{started}");
 
-    // a running registry task that is not our child: stop must mark it stopped without
-    // killing the pid (the guard is `is_our_child`, a serve command line naming the worktree)
-    write_registry(
-        &h,
-        &[registry_row("bg0002", "running", "long job", &cwd, Some(std::process::id() as i64))],
+    // a running registry task whose pid is this test process (alive, so the pid "exists"), with a
+    // real worktree the test process command line never names: stop must mark it stopped without
+    // killing the pid, because `is_our_child` requires a serve command line naming the worktree
+    let mut row = registry_row(
+        "bg0002",
+        "running",
+        "long job",
+        &cwd,
+        Some(std::process::id() as i64),
     );
+    row["worktree"] = json!("/nonexistent-bg-worktree");
+    write_registry(&h, &[row]);
 
     // a persisted worker session: no stop mechanism, so the reply carries a note
     write_worker_session(&h, "w0002", "sess-parent", "task:worker two", &cwd);
@@ -597,6 +619,10 @@ fn background_stop_never_kills_a_reused_pid_and_reports_task_workers() {
     let r = s.cmd(json!({"cmd": "background_stop", "uid": "task:bg0002"}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["data"]["status"], "stopped");
+    assert!(
+        tango_core::liveness::pid_alive(std::process::id()),
+        "a pid whose command line does not name the task's worktree must not be killed"
+    );
     // the registry row is stopped on disk
     let reg: Value =
         serde_json::from_str(&std::fs::read_to_string(h.join("tasks-bg.json")).unwrap()).unwrap();

@@ -483,9 +483,9 @@ impl Coordination {
     /// Clear the unread marker for each of `uids` and persist immediately.
     ///
     /// On a save failure nothing changes in memory either: every uid's unread flag stays as it
-    /// was, so a failed mark-read is not mistaken for a stored one. Other pending
-    /// [`set_unread`] / [`set_policy`] changes are persisted by this call too, and stay pending
-    /// if it fails.
+    /// was, and a restored marker stays pending so a later save re-persists it instead of
+    /// flushing the failed clear. Other pending [`set_unread`] / [`set_policy`] changes are
+    /// persisted by this call too, and stay pending if it fails.
     ///
     /// [`set_unread`]: Coordination::set_unread
     /// [`set_policy`]: Coordination::set_policy
@@ -501,6 +501,7 @@ impl Coordination {
             Ok(()) => Ok(()),
             Err(e) => {
                 for (uid, prev_entry, prev_dirty) in prev.into_iter().rev() {
+                    let restored = prev_entry.is_some();
                     match prev_entry {
                         Some(entry) => {
                             self.state.items.insert(uid.clone(), entry);
@@ -510,7 +511,9 @@ impl Coordination {
                         }
                     }
                     let mut d = self.dirty.get(&uid).copied().unwrap_or_default();
-                    d.unread = prev_dirty.unread;
+                    // Keep the restored marker pending so the next save writes it back rather
+                    // than trusting disk state the failed save may not have kept.
+                    d.unread = prev_dirty.unread || restored;
                     if d.any() {
                         self.dirty.insert(uid, d);
                     } else {
@@ -1715,6 +1718,12 @@ mod tests {
         assert!(!reloaded.is_unread(a));
         assert!(reloaded.is_unread(b));
 
+        // A pending change to another uid, made before the failing clear, must survive the
+        // failure and flush on the next successful save.
+        let c = "process:9:3000";
+        co.set_unread(c, true);
+        co.set_policy(c, Some(OnComplete::Notify));
+
         // A save that fails (the state path is a directory, so reading it fails) leaves the
         // in-memory state as it was: the marker and its pending dirty bit stay.
         let state_path = root.join("background-state.json");
@@ -1726,9 +1735,29 @@ mod tests {
             co.is_unread(b),
             "a failed clear must keep the unread marker in memory: {err}"
         );
-        assert_eq!(co.unread_uids(), vec![b.to_string()]);
+        assert_eq!(co.unread_uids(), vec![b.to_string(), c.to_string()]);
+        assert!(co.is_unread(c));
+        assert_eq!(co.policy(c), Some(OnComplete::Notify));
 
-        let _ = std::fs::remove_dir_all(&state_path);
+        // Removing the obstacle and saving again must not flush the failed clear: the cleared
+        // uid is still unread on disk, and the other uid's pending changes are persisted with it.
+        std::fs::remove_dir_all(&state_path).unwrap();
+        co.save().unwrap();
+        let reloaded = Coordination::load(&root);
+        assert!(
+            reloaded.is_unread(b),
+            "a later save must not flush the failed clear"
+        );
+        assert!(
+            reloaded.is_unread(c),
+            "the other uid's pending unread marker flushes on that save"
+        );
+        assert_eq!(
+            reloaded.policy(c),
+            Some(OnComplete::Notify),
+            "the other uid's pending policy flushes on that save"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

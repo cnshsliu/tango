@@ -161,6 +161,20 @@ fn log_tail_redacted(path: &str, secrets: &[crate::redact::Secret]) -> Option<St
     Some(crate::redact::redact_text(&tail.join("\n"), secrets))
 }
 
+/// The tail of a string, bounded to [`LOG_TAIL_BYTES`]: when truncated, the partial first line
+/// of the window is dropped.
+fn cap_tail(text: &str) -> std::borrow::Cow<'_, str> {
+    let cap = LOG_TAIL_BYTES as usize;
+    if text.len() <= cap {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let window = String::from_utf8_lossy(&text.as_bytes()[text.len() - cap..]);
+    match window.split_once('\n') {
+        Some((_, rest)) => std::borrow::Cow::Owned(rest.to_string()),
+        None => std::borrow::Cow::Borrowed(""),
+    }
+}
+
 /// The `bgresults` files: every file under `<tango home>/bg-results`, plus `cwd`'s own when
 /// given (it may not exist yet in the directory listing).
 fn result_files(cwd: Option<&str>) -> Vec<std::path::PathBuf> {
@@ -229,9 +243,10 @@ fn find_result(uid: &str) -> Option<Value> {
     None
 }
 
-/// The meta entry of one session file, read without loading its transcript: only the first
-/// line is parsed whole, then lines are scanned until the session proves it holds content (the
-/// same bar `SessionStore::list(.., false)` applies before showing a session).
+/// The meta entry of one session file, read without loading its transcript: the last `meta`
+/// entry seen wins (`write_meta` appends, so a rename adds a second meta line), and lines are
+/// scanned only until the session proves it holds content (the same bar
+/// `SessionStore::list(.., false)` applies before showing a session).
 fn session_meta(sid: &str) -> Option<Value> {
     if sid.is_empty()
         || sid == "."
@@ -243,27 +258,33 @@ fn session_meta(sid: &str) -> Option<Value> {
         return None;
     }
     let path = crate::paths::sessions_dir().join(format!("{sid}.jsonl"));
-    let file = std::fs::File::open(path).ok()?;
-    let mut reader = std::io::BufReader::new(file);
-    let mut line = String::new();
-    reader.read_line(&mut line).ok()?;
-    let meta: Value = serde_json::from_str(&line).ok()?;
-    if meta["kind"] != json!("meta") {
+    // Stat before opening: opening a FIFO (or a device) blocks until the other end appears,
+    // so only a regular file is ever opened. Checked again on the open handle in case the path
+    // was replaced in between.
+    if !std::fs::metadata(&path).ok()?.is_file() {
         return None;
     }
+    let file = std::fs::File::open(&path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
+    let mut meta: Option<Value> = None;
     let mut has_content = false;
-    line.clear();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
         if let Ok(e) = serde_json::from_str::<Value>(&line) {
             let kind = e["kind"].as_str().unwrap_or("");
-            if crate::session::session_holds_content(kind) {
+            if kind == "meta" {
+                meta = Some(e);
+            } else if crate::session::session_holds_content(kind) {
                 has_content = true;
                 break;
             }
         }
         line.clear();
     }
-    has_content.then_some(meta)
+    has_content.then_some(meta).flatten()
 }
 
 impl Serve {
@@ -341,8 +362,9 @@ impl Serve {
     }
 
     /// The item's log, bounded and redacted (always a string): a live shell process's buffered
-    /// tail, a finished shell process's own `bgresults` line (never the shared per-directory
-    /// history file, which carries every process of that directory), or at most
+    /// tail, a finished shell process's own `bgresults` output (never the shared per-directory
+    /// history file, which carries every process of that directory; bounded to
+    /// [`LOG_TAIL_BYTES`] and [`LOG_TAIL_LINES`] non-empty lines like a log file), or at most
     /// [`LOG_TAIL_BYTES`] of the item's own log file.
     fn item_log(item: &BgWorkItem) -> String {
         if item.kind == BgKind::Process {
@@ -361,7 +383,8 @@ impl Serve {
             let output = find_result(&item.uid)
                 .and_then(|l| l.get("output").and_then(|o| o.as_str()).map(String::from))
                 .unwrap_or_default();
-            let lines: Vec<&str> = output.lines().collect();
+            let window = cap_tail(&output);
+            let lines: Vec<&str> = window.lines().filter(|l| !l.trim().is_empty()).collect();
             let tail: Vec<&str> = lines[lines.len().saturating_sub(LOG_TAIL_LINES)..].to_vec();
             return crate::redact::redact_text(&tail.join("\n"), &secrets);
         }
@@ -688,6 +711,137 @@ mod tests {
             if ok {
                 assert_eq!(log_tail_redacted(&fifo.to_string_lossy(), &[]), None);
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `session_meta`: the last meta entry wins (a rename appends a second meta line), and the
+    /// scan stops at the first content entry.
+    #[test]
+    fn session_meta_takes_the_last_meta_entry() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let root = temp_root("session-meta");
+        std::env::set_var("TANGO_HOME", &root);
+        let dir = root.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = json!({
+            "kind": "meta", "id": "s-two", "createdAt": "2026-12-19T01:00:00.000Z",
+            "cwd": "/first", "name": "first", "parent": "p"
+        });
+        let second = json!({
+            "kind": "meta", "id": "s-two", "createdAt": "2026-12-19T01:00:00.000Z",
+            "cwd": "/second", "name": "renamed", "parent": "p"
+        });
+        let message = json!({
+            "kind": "message",
+            "message": {"role": "user", "content": [{"type": "text", "text": "hi"}]},
+        });
+        std::fs::write(
+            dir.join("s-two.jsonl"),
+            format!("{first}\n{second}\n{message}\n"),
+        )
+        .unwrap();
+
+        let meta = session_meta("s-two").expect("meta from a session with content");
+        assert_eq!(
+            meta["name"],
+            json!("renamed"),
+            "the last meta line is the authority: {meta}"
+        );
+        assert_eq!(meta["cwd"], json!("/second"), "{meta}");
+
+        // meta lines alone are not content, so the session is not an item
+        std::fs::write(dir.join("empty.jsonl"), format!("{first}\n{second}\n")).unwrap();
+        assert!(session_meta("empty").is_none());
+
+        // non-regular files are never opened
+        std::fs::create_dir(dir.join("dir.jsonl")).unwrap();
+        assert!(session_meta("dir").is_none());
+        #[cfg(unix)]
+        {
+            let fifo = dir.join("pipe.jsonl");
+            let ok = std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(session_meta("pipe").is_none());
+                });
+                assert_eq!(
+                    rx.recv_timeout(std::time::Duration::from_secs(5)),
+                    Ok(true),
+                    "session_meta must stat-before-open and never block on a FIFO"
+                );
+            }
+        }
+
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `item_log`'s history branch bounds the output to [`LOG_TAIL_BYTES`] (dropping a partial
+    /// leading line) and drops empty lines, like `log_tail`.
+    #[test]
+    fn item_log_caps_history_output_and_drops_empty_lines() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let root = temp_root("history-output");
+        std::env::set_var("TANGO_HOME", &root);
+        let dir = root.join("bg-results");
+        std::fs::create_dir_all(&dir).unwrap();
+        let started = 1_700_005_000_000u64;
+
+        // A single output line larger than the byte cap: the partial first line of the window
+        // is dropped, so nothing complete is left.
+        let pid = 4242u32;
+        let big = format!("BIG_START{}", "a".repeat(LOG_TAIL_BYTES as usize + 1024));
+        let line = json!({
+            "id": "p1", "pid": pid, "startedAt": started, "endedAt": started + 1_000,
+            "exit": 0, "cwd": "/w", "command": "cat", "output": big,
+        });
+        std::fs::write(dir.join("h.jsonl"), format!("{line}\n")).unwrap();
+        let uid = crate::background::process_uid(pid, started);
+        let it = item(&uid, "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        let log = Serve::item_log(&it);
+        assert!(
+            log.len() <= LOG_TAIL_BYTES as usize,
+            "history output exceeded the byte cap: {} bytes",
+            log.len()
+        );
+        assert!(
+            log.is_empty(),
+            "a single over-cap line leaves no complete line: {log}"
+        );
+
+        // A huge line followed by small lines and blank lines: only complete tail lines remain.
+        let pid2 = 4343u32;
+        let output = format!(
+            "{}\n\nTAIL_MARKER\n\n\nsecond tail\n",
+            "b".repeat(LOG_TAIL_BYTES as usize + 512)
+        );
+        let line = json!({
+            "id": "p2", "pid": pid2, "startedAt": started, "endedAt": started + 1_000,
+            "exit": 0, "cwd": "/w", "command": "cat", "output": output,
+        });
+        std::fs::write(dir.join("h.jsonl"), format!("{line}\n")).unwrap();
+        let uid2 = crate::background::process_uid(pid2, started);
+        let it2 = item(&uid2, "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        let log2 = Serve::item_log(&it2);
+        assert_eq!(
+            log2, "TAIL_MARKER\nsecond tail",
+            "the partial first line and empty lines drop: {log2}"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
         }
         let _ = std::fs::remove_dir_all(&root);
     }

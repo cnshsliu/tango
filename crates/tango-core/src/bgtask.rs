@@ -321,6 +321,10 @@ mod tests {
         );
         assert!(!is_our_child(&row(Value::Null, "tango serve --cwd /x")));
         assert!(!is_our_child(&row(json!("/w"), "")), "an empty command proves nothing");
+        assert!(
+            !is_our_child(&row(json!("/w"), "tango serve --cwd /w")),
+            "a serve command line that does not name the worktree is not our child"
+        );
         let _ = child.kill();
         let _ = child.wait();
     }
