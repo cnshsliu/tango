@@ -2208,6 +2208,17 @@ enum BgPanelRow {
     Item(String),
 }
 
+/// What a typed `/stop <arg>` resolves to against the cached Background Center list.
+#[derive(Clone, Debug, PartialEq)]
+enum BgStopTarget {
+    /// Stop this uid (the exact uid, or the row a display id uniquely names).
+    Uid(String),
+    /// Several rows share the id and no single one is running: stop nothing.
+    Ambiguous,
+    /// Nothing cached carries the arg: keep the `stop_task` registry path.
+    Uncached,
+}
+
 /// A clickable action in the /queue manager (inside the input box).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum QueueAction {
@@ -5370,6 +5381,37 @@ impl App {
         self.background_sel = self.background_sel.min(n.saturating_sub(1));
     }
 
+    /// Where a typed `/stop <arg>` should go, judged against the cached Background
+    /// Center list — the same model the panel's 停止 stops from:
+    /// - an exact uid wins (uids are the map's keys, so at most one);
+    /// - one cached row with that display id → that row;
+    /// - several rows sharing the id (display ids like `p1` restart with serve, and
+    ///   history keeps the old ones): the uniquely Running row wins — else the id is
+    ///   ambiguous and nothing is stopped (`Ambiguous`, the caller says so);
+    /// - nothing cached → `Uncached`, the registry stop path (what `tango bg` tasks
+    ///   answer to) stays in charge.
+    fn background_stop_target(&self, arg: &str) -> BgStopTarget {
+        if let Some(it) = self.background_items.get(arg) {
+            return BgStopTarget::Uid(it.uid.clone());
+        }
+        let by_id: Vec<&BgWorkItem> = self
+            .background_items
+            .values()
+            .filter(|i| i.id == arg)
+            .collect();
+        match by_id.len() {
+            0 => BgStopTarget::Uncached,
+            1 => BgStopTarget::Uid(by_id[0].uid.clone()),
+            _ => {
+                let mut running = by_id.iter().filter(|i| i.status == BgStatus::Running);
+                match (running.next(), running.next()) {
+                    (Some(one), None) => BgStopTarget::Uid(one.uid.clone()),
+                    _ => BgStopTarget::Ambiguous,
+                }
+            }
+        }
+    }
+
     fn background_row_actions(&self, it: &BgWorkItem) -> Vec<(String, BgAction)> {
         let mut actions = vec![(
             t("[日志]", "[Log]").to_string(),
@@ -5455,6 +5497,19 @@ impl App {
                 }
             }
             BgAction::Session(uid) => {
+                // switching sessions tears down the current stream, pending replies and
+                // serve child, and /back restores navigation, not the interrupted round:
+                // while a turn runs, refuse the switch instead of silently killing it
+                if self.busy {
+                    self.push(
+                        t(
+                            "回合进行中，结束后再切换会话",
+                            "A turn is running; switch sessions after it ends",
+                        ),
+                        Tone::Muted,
+                    );
+                    return;
+                }
                 let session = self
                     .background_items
                     .get(&uid)
@@ -9599,21 +9654,29 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 } else {
                     let arg = rest.trim();
                     // resolve through the SAME item model the panel stops from, so
-                    // /stop <id or uid> and the panel's 停止 agree; an id the list has
-                    // not cached yet keeps the registry stop (what `tango bg` tasks
-                    // answer to)
-                    let uid = self
-                        .background_items
-                        .values()
-                        .find(|i| i.uid == arg || i.id == arg)
-                        .map(|i| i.uid.clone());
-                    match uid {
-                        Some(uid) => {
-                            let id =
-                                serve.command("background_stop", vec![("uid", Value::String(uid))]);
+                    // /stop <id or uid> and the panel's 停止 agree; a display id several
+                    // rows share stops the running one, or nothing at all when that is
+                    // ambiguous; an id the list has not cached yet keeps the registry
+                    // stop (what `tango bg` tasks answer to)
+                    match self.background_stop_target(arg) {
+                        BgStopTarget::Uid(uid) => {
+                            let id = serve.command(
+                                "background_stop",
+                                vec![("uid", Value::String(uid))],
+                            );
                             self.pending.push((id, Pending::BackgroundStop));
                         }
-                        None => {
+                        BgStopTarget::Ambiguous => {
+                            self.push(
+                                tr!(
+                                    "id {arg} 不唯一（多个后台项同名），请用 uid 停止 · /tasks 里看"
+                                        | "id {arg} is ambiguous (several items share it); stop by uid instead · see /tasks",
+                                    arg = arg
+                                ),
+                                Tone::Muted,
+                            );
+                        }
+                        BgStopTarget::Uncached => {
                             let id = serve.command(
                                 "stop_task",
                                 // the task id rides under "task": "id" is the request's own, which the reply carries back
@@ -17089,12 +17152,32 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::BackgroundShow, true) => {
                             if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
                                 self.background_items.insert(item.uid.clone(), item.clone());
-                                let log = d["log"].as_str().unwrap_or("").to_string();
+                                // a reply without a string `log` is a protocol break — an
+                                // error, not a silently blank viewer; `log: ""` is a real,
+                                // legitimate empty tail
+                                let log = match d["log"].as_str() {
+                                    Some(log) => log,
+                                    None => {
+                                        self.push(
+                                            t(
+                                                "error: background_show 回复缺 log 字段",
+                                                "error: background_show reply has no log string",
+                                            ),
+                                            Tone::Error,
+                                        );
+                                        return;
+                                    }
+                                };
                                 let title = tr!(
                                     "日志 · {}" | "Log · {}",
                                     if item.id.is_empty() { &item.uid } else { &item.id }
                                 );
-                                self.viewer = Some(Viewer::read_only(title, log));
+                                let text = if log.is_empty() {
+                                    t("没有输出", "(no output)").to_string()
+                                } else {
+                                    log.to_string()
+                                };
+                                self.viewer = Some(Viewer::read_only(title, text));
                             } else {
                                 self.push(
                                     t(
@@ -17111,15 +17194,59 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 self.background_items.insert(item.uid.clone(), item.clone());
                                 self.background_normalize_sel();
                                 let id = if item.id.is_empty() { &item.uid } else { &item.id };
-                                let note = d["note"].as_str().unwrap_or("").to_string();
-                                let text = if note.is_empty() {
-                                    tr!("已停止后台项 {id}" | "Stopped background item {id}")
-                                } else {
-                                    tr!(
-                                        "已停止后台项 {id} · {note}" | "Stopped background item {id} · {note}"
-                                    )
+                                // only a row that actually left running claims success: a
+                                // worker without a stop command, a process already gone, an
+                                // item that was already finished each get the truth instead
+                                let note = d["note"].as_str().unwrap_or("").trim();
+                                let with_note = |base: String| -> String {
+                                    if note.is_empty() {
+                                        base
+                                    } else {
+                                        format!("{base} · {note}")
+                                    }
                                 };
-                                self.push(text, Tone::Success);
+                                let (text, tone) = match item.status {
+                                    BgStatus::Stopped if note.is_empty() => (
+                                        tr!("已停止后台项 {id}" | "Stopped background item {id}", id = id),
+                                        Tone::Success,
+                                    ),
+                                    BgStatus::Running => (
+                                        with_note(tr!(
+                                            "后台项 {id} 未停止" | "Background item {id} was not stopped",
+                                            id = id
+                                        )),
+                                        Tone::Warning,
+                                    ),
+                                    BgStatus::Done => (
+                                        with_note(tr!(
+                                            "后台项 {id} 已完成，无需停止" | "Background item {id} already finished; nothing to stop",
+                                            id = id
+                                        )),
+                                        Tone::Muted,
+                                    ),
+                                    BgStatus::Failed => (
+                                        with_note(tr!(
+                                            "后台项 {id} 已失败，无需停止" | "Background item {id} already failed; nothing to stop",
+                                            id = id
+                                        )),
+                                        Tone::Muted,
+                                    ),
+                                    BgStatus::Stopped => (
+                                        with_note(tr!(
+                                            "后台项 {id} 已停止，无需操作" | "Background item {id} was already stopped; nothing to do",
+                                            id = id
+                                        )),
+                                        Tone::Muted,
+                                    ),
+                                    BgStatus::Unknown => (
+                                        with_note(tr!(
+                                            "后台项 {id} 状态未知，未停止" | "Background item {id} has an unknown status; nothing was stopped",
+                                            id = id
+                                        )),
+                                        Tone::Muted,
+                                    ),
+                                };
+                                self.push(text, tone);
                             } else {
                                 self.push(
                                     t(
@@ -17132,6 +17259,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             }
                         }
                         (Pending::BackgroundMarkRead, true) => {
+                            // the row moves (新的完成 → 历史): remember what the ❯ sits on
+                            // so the number follows that uid instead of landing on another
+                            let sel = self.background_sel;
+                            let kept = self.background_visible_uids().get(sel).cloned();
                             if let Some(marked) = d["marked"].as_array() {
                                 for uid in marked.iter().filter_map(|v| v.as_str()) {
                                     if let Some(item) = self.background_items.get_mut(uid) {
@@ -17139,6 +17270,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     }
                                 }
                             }
+                            let uids = self.background_visible_uids();
+                            self.background_sel = kept
+                                .and_then(|u| uids.iter().position(|x| *x == u))
+                                .unwrap_or_else(|| sel.min(uids.len().saturating_sub(1)));
                         }
                         (Pending::BackgroundReconcile, _) => {}
                         (Pending::StopTask, true) => {
@@ -32595,6 +32730,308 @@ mod tests {
         app.frame(
             json!({"type": "result", "id": sent4["id"], "ok": true, "data": stopped}),
             &mut serve,
+        );
+    }
+
+    #[test]
+    fn stop_resolves_a_reused_display_id_to_the_running_row() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // two rows share the display id p1: a finished history process whose uid
+        // sorts FIRST and a running one behind it — the old `.values().find` picked
+        // the finished row and /stop p1 stopped the wrong item
+        for (uid, status) in [
+            ("process:100:1", "done"),
+            ("process:900:2", "running"),
+        ] {
+            app.background_items.insert(
+                uid.into(),
+                serde_json::from_value::<BgWorkItem>(json!({
+                    "uid": uid, "id": "p1", "kind": "process", "title": "tail -f x",
+                    "cwd": "/w", "status": status, "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "continue"
+                }))
+                .unwrap(),
+            );
+        }
+
+        // /stop p1 targets the RUNNING row, not the lexicographically-first one
+        app.run_slash("/stop p1", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "background_stop");
+        assert_eq!(
+            sent["uid"], "process:900:2",
+            "the running row owns the reused display id"
+        );
+
+        // the exact uid form still targets its own row
+        serve.sent.clear();
+        app.run_slash("/stop process:100:1", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "background_stop");
+        assert_eq!(sent["uid"], "process:100:1", "an exact uid needs no guessing");
+
+        // two running rows with the same id: ambiguous — say so and send NOTHING
+        serve.sent.clear();
+        app.background_items.insert(
+            "process:10:3".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:10:3", "id": "p1", "kind": "process", "title": "第二个 p1",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:01:00Z",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        app.run_slash("/stop p1", &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "an ambiguous id stops nothing: {:?}",
+            serve.sent
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("不唯一") && l.text.contains("uid")),
+            "the refusal names the way out: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn session_switch_is_refused_while_a_turn_runs() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut item = bg_item("task:c1", "c1", "bg", "写文档", "/w", "done");
+        item["sessionId"] = json!("sess-9");
+        app.background_items.insert(
+            "task:c1".into(),
+            serde_json::from_value::<BgWorkItem>(item).unwrap(),
+        );
+        app.background_manage = true;
+        app.session_full = "sess-parent".into();
+        app.busy = true;
+
+        // c while busy: the switch would tear down the running turn's stream and
+        // serve child, and /back restores navigation, not the interrupted round —
+        // refuse it with a quiet notice and send nothing
+        serve.sent.clear();
+        app.key(KeyCode::Char('c').into(), &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "no session_resolve while busy: {:?}",
+            serve.sent
+        );
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("回合进行中")),
+            "the refusal says a turn is running: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert_eq!(app.session_full, "sess-parent", "no switch happened");
+
+        // idle: the same key switches, and /back returns to the parent
+        app.busy = false;
+        app.key(KeyCode::Char('c').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "session_resolve");
+        assert_eq!(req["session"], "sess-9");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true, "data": {"id": "sess-9"}}),
+            &mut serve,
+        );
+        assert_eq!(app.respawn.take(), Some(Some("sess-9".into())));
+        app.switch_session(Some("sess-9".into()));
+        app.run_slash("/back", &mut serve);
+        assert_eq!(
+            app.respawn.take(),
+            Some(Some("sess-parent".into())),
+            "/back walks back to the session the panel was opened from"
+        );
+    }
+
+    #[test]
+    fn stop_reply_reports_what_actually_happened() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        let mut worker = bg_item("task:t9", "t9", "task", "worker", "/w", "running");
+        worker["logFile"] = Value::Null;
+        app.background_items.insert(
+            "task:t9".into(),
+            serde_json::from_value::<BgWorkItem>(worker).unwrap(),
+        );
+
+        // a task worker has no stop command: the reply comes back still running with
+        // the note — that is NOT a success, and the row/badge stay running
+        app.run_slash("/stop t9", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"uid": "task:t9", "id": "t9", "kind": "task", "title": "worker",
+                    "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify",
+                    "note": "task workers have no stop command; the worker keeps running"}}),
+            &mut serve,
+        );
+        let last = app.lines.last().unwrap();
+        assert_ne!(
+            last.tone,
+            Tone::Success,
+            "nothing was stopped, no success claim: {:?}",
+            (last.tone, &last.text)
+        );
+        assert!(
+            last.text.contains("keeps running"),
+            "the note is quoted: {:?}",
+            last.text
+        );
+        assert_eq!(
+            app.background_items["task:t9"].status,
+            BgStatus::Running,
+            "the row stays running"
+        );
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG 1"),
+            "the badge still counts it"
+        );
+
+        // an already-finished no-op is informational too, not a fresh success claim
+        app.run_slash("/stop t9", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"uid": "task:t9", "id": "t9", "kind": "task", "title": "worker",
+                    "cwd": "/w", "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify",
+                    "note": "worker already finished"}}),
+            &mut serve,
+        );
+        let last = app.lines.last().unwrap();
+        assert_ne!(last.tone, Tone::Success);
+        assert!(last.text.contains("无需"), "no-op said so: {:?}", last.text);
+
+        // a real stop: the reply says stopped with no note → success
+        app.run_slash("/stop t9", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"uid": "task:t9", "id": "t9", "kind": "task", "title": "worker",
+                    "cwd": "/w", "status": "stopped", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        let last = app.lines.last().unwrap();
+        assert_eq!(last.tone, Tone::Success, "{:?}", last.text);
+        assert!(last.text.contains("已停止"), "{:?}", last.text);
+    }
+
+    #[test]
+    fn log_reply_distinguishes_malformed_from_an_empty_tail() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.background_items.insert(
+            "task:m1".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item("task:m1", "m1", "bg", "跑", "/w", "done"))
+                .unwrap(),
+        );
+
+        // a reply with no log field (or a non-string one) is a protocol break:
+        // an error, not a silently blank viewer
+        app.background_action(&mut serve, BgAction::Log("task:m1".into()));
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_show");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"uid": "task:m1", "id": "m1", "kind": "bg", "title": "跑",
+                    "cwd": "/w", "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        assert!(app.viewer.is_none(), "no blank viewer on a malformed reply");
+        assert!(
+            app.lines
+                .last()
+                .unwrap()
+                .text
+                .contains("log"),
+            "the error names the missing log: {:?}",
+            app.lines.last().unwrap().text
+        );
+
+        // log:"" is a legitimate empty tail: the viewer opens and says so
+        // (the malformed reply above re-cached the item without its log path, so put
+        // the item back the way the panel lists it)
+        app.background_items.insert(
+            "task:m1".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item("task:m1", "m1", "bg", "跑", "/w", "done"))
+                .unwrap(),
+        );
+        app.background_action(&mut serve, BgAction::Log("task:m1".into()));
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"uid": "task:m1", "id": "m1", "kind": "bg", "title": "跑",
+                    "cwd": "/w", "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify", "log": ""}}),
+            &mut serve,
+        );
+        let v = app.viewer.as_ref().expect("the empty tail still opens");
+        assert!(v.read_only);
+        assert!(v.text.contains("没有输出"), "{:?}", v.text);
+    }
+
+    #[test]
+    fn mark_read_keeps_the_selection_on_the_same_row() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        let mut u1 = bg_item("task:u1", "u1", "bg", "第一个完成", "/w", "done");
+        u1["unread"] = json!(true);
+        let mut u2 = bg_item("task:u2", "u2", "bg", "第二个完成", "/w", "done");
+        u2["unread"] = json!(true);
+        app.background_items.insert(
+            "task:u1".into(),
+            serde_json::from_value::<BgWorkItem>(u1).unwrap(),
+        );
+        app.background_items.insert(
+            "task:u2".into(),
+            serde_json::from_value::<BgWorkItem>(u2).unwrap(),
+        );
+        let uids = app.background_visible_uids();
+        assert_eq!(uids, vec!["task:u1", "task:u2"], "both unread");
+        app.background_sel = 0; // ❯ on u1
+
+        // the mark-read reply moves u1 out of 新的完成 into 历史: the selection must
+        // follow u1, not leave the number on u2
+        app.background_action(&mut serve, BgAction::MarkRead("task:u1".into()));
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"marked": ["task:u1"], "unread": 1}}),
+            &mut serve,
+        );
+        let uids = app.background_visible_uids();
+        assert_eq!(
+            uids.get(app.background_sel),
+            Some(&"task:u1".to_string()),
+            "the selection followed the row it marked: {uids:?} sel {}",
+            app.background_sel
+        );
+        // and the badge's unread-only ✓ is gone after the mark-read reply
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        app.background_action(&mut serve, BgAction::MarkRead("task:u2".into()));
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"marked": ["task:u2"], "unread": 0}}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.background_badge_text(),
+            None,
+            "no running, nothing unread → no badge"
         );
     }
 

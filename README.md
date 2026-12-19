@@ -60,7 +60,8 @@ The log is append-only; nothing is lost going back.
 returns only its report; `/bg` and `/subagent` work in a separate worktree while you keep typing;
 the Background Center (`/tasks`) gathers all background work — shell processes, `/bg`,
 `/subagent`, task workers — into one panel with running/unread/history sections, a restart-proof
-history and an unread badge; `/stop` stops what you point it at. Model roles (`/agents`) put each
+history and an unread badge; `/stop` stops what you point it at (a `task` worker has no stop
+command, and its row says so instead of claiming a stop). Model roles (`/agents`) put each
 on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in

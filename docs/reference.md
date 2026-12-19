@@ -873,12 +873,18 @@ back when they exit.
 Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` opens the Background
 Center over all of it (running, unread finished, history) and `/stop <id or uid>` ends a task —
 resolved through the same list the Center shows, so command and panel send the same
-`background_stop`; an id the list has not cached keeps the `stop_task` registry path. The
+`background_stop`: an exact uid wins; a display id several rows share stops the uniquely running
+row, or nothing at all (the notice asks for the uid) when that is ambiguous; an id the list has
+not cached keeps the `stop_task` registry path. A `task` worker has no stop command — the reply
+comes back still running with the note, shown as an informational line (row and badge stay
+running), never as a success; a row already finished answers 无需操作. The
 Center's keys: `d` toggles all directories (history defaults to the session cwd; running always
 shows), `f` cycles all/running/failed, ↑↓ or the wheel pick a row, `enter`/`l` open its log
-tail, `c` resumes the row's session (`/resume <id>`; `/back` returns), `s` stops a running row,
+tail, `c` switches to the row's session (`/resume <id>`; `/back` returns; refused with a notice
+while a turn runs, so it cannot tear down the running round), `s` stops a running row,
 `r` marks an unread row read, `w` opens the row's worktree in the file manager, `esc`/`q` close,
-`/` steps aside for the input box. The log/session/worktree actions are read-only views; a row
+`/` steps aside for the input box. The log/worktree actions are read-only views (会话, the
+exception, switches sessions as above); a row
 missing its log file, session or worktree says so in a muted notice and sends nothing. A finished
 shell background process is also announced to the UI at once (a
 `✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
