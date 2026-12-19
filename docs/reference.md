@@ -255,7 +255,7 @@ The Chinese below is literal UI text: copy it when implementing, do not invent a
 | 中文 | English | where it lives | why this word |
 | --- | --- | --- | --- |
 | 上交 | escalate / hand off | moving the round's own work up: `task{agent:"reasoner"}`, `/flow auto model` | new — no existing string uses 上交 / 委派 / 转交, so the verb is free |
-| 上交提醒 | nudge | one transcript line, once per round: `[flow] 上交提醒 · 已连续失败 3 次:这活可能超出当前模型,可用 task{agent:"reasoner"} 把难点上交(更强的模型,只回结论)。也可以先 `/plan` 写计划再动手。` | `提醒` is already the word for a harness-initiated notice (`/hygiene`: `已不再自动提醒`, `不再提醒`); the line rides the existing `[flow]` prefix, like `[model]` and `[hook]`. Its tail names **only doors that exist**: no hard-end sub-agent in the roster means it suggests `/plan` and `/model` and quotes no name. A refused call (plan mode, read-only, `user declined`) is not a stumble and never starts the count |
+| 上交提醒 | nudge | one transcript line, once per round: `[flow] 上交提醒 · 已连续失败 3 次:这活可能超出当前模型,可用 task{agent:"reasoner"} 把难点上交(更强的模型,只回结论)。也可以先 `/plan` 写计划再动手。` | `提醒` is already the word for a harness-initiated notice (`/hygiene`: `已不再自动提醒`, `自动提醒：关`); the line rides the existing `[flow]` prefix, like `[model]` and `[hook]`. Its tail names **only doors that exist**: no hard-end sub-agent in the roster means it suggests `/plan` and `/model` and quotes no name. A refused call (plan mode, read-only, `user declined`) is not a stumble and never starts the count |
 | 按难度自动 | round routing | the level name for `/flow auto` (effort only) and `/flow auto model` (also switches model) | **not** 自动档位: 档位 already means the model's effort level |
 | 档位 | effort level | `/effort [档位\|off]`, the footer, config `efforts`, `这个模型没有可选档位` | existing meaning, untouched. The distinction is exactly this: 档位 is the lever, 按难度自动 is what moves it |
 | 完全放行 | permission `auto` | `/mode auto`, `/auto`, the mode picker | never shortened to 自动 beside 按难度自动 — 完全放行 and 按难度自动 are two different axes (authority vs. model choice) |
@@ -589,8 +589,11 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `debug_zip`, `context`, `config_show`, `permissions_add`/`permissions_list`/`permissions_remove`,
 `import`, `init`, `memory`, `remember`, `skills`, `preset_save`/`preset_get`/`preset_list`,
 `someday` (`text` lists or adds; `rm <n>` by number; `addText` stores the words verbatim; `removeId` deletes by uuid), `session_preview`, `session_rename`, `session_alias`, `session_resolve`, `trust_status`,
-`git_state`, `git_commit`, `git_push`, `hygiene`, `hygiene_set`, `hygiene_close_all`,
-`hygiene_snooze`, `timeline`, `cut_context` (starts the model's context at a user message; the
+`git_state`, `git_commit`, `git_push`, `hygiene` (every skill/MCP with scope, description, idle age
+and token cost), `hygiene_set`, `hygiene_close_all`, `hygiene_open_all` (reopen every closed skill
+and MCP server), `hygiene_days` (`days`, a whole number 1–365: set the idle threshold at runtime;
+answers with the full hygiene payload), `hygiene_snooze` (`snoozed`, default true: toggle the idle
+reminder both ways), `timeline`, `cut_context` (starts the model's context at a user message; the
 chat history, JSONL log and files stay), `editlast`, `status`, `version`, `on`, `off`, `true`, `false`.
 
 The per-frame field tables and the per-command result tables are long; the shapes are typed in the
@@ -670,8 +673,8 @@ Every key the core reads, what it does and what sets it:
 | `ascii` | draw emoji as ASCII for terminals without an emoji font | `/ascii` |
 | `bubbleFill` | tint the user bubble's background | `/bubble-fill` |
 | `bubble` | user messages as right-aligned bubbles (default `true`) | `/bubble` |
-| `hygieneDays` | days without use before a skill/MCP is flagged by `/hygiene` (default 14) | `/hygiene` |
-| `hygieneSnooze` | stop the idle context-hygiene reminder | `/hygiene` |
+| `hygieneDays` | days without use before a skill/MCP is flagged by `/hygiene` (default 14); ←→ on the manager's 闲置阈值 row steps it (7/14/30/60/90) | `/hygiene` |
+| `hygieneSnooze` | stop the idle context-hygiene reminder; the manager's 自动提醒 row toggles it both ways | `/hygiene` |
 | `disabledSkills` | skills kept out of the system prompt by `/hygiene` (reversible) | `/hygiene` |
 | `lspDiagnostics` | the problems badge in the status bar fed by language servers | `/config` |
 | `redactSecrets` | secret redaction in tool output (default on) | edit |
@@ -1130,8 +1133,8 @@ login (macOS)" above for the launchd wrapper.
 A skill is a `SKILL.md` with a description (when to use it) and instructions (how). Global:
 `~/.tango/skills/<name>/SKILL.md`; project: `<cwd>/.tango/skills/`. `/skills` lists them, `/skill
 <title>` loads one into the current conversation, `/save-as-skill` drafts one from what this
-session did, `/init [--force]` writes a project's AGENTS.md, `/hygiene` flags skills and MCP servers
-gone stale. In `ask` mode the model asks before installing a skill; `readonly` refuses the install.
+session did, `/init [--force]` writes a project's AGENTS.md, `/hygiene` manages skills and MCP
+servers (close/reopen, idle threshold, reminder). In `ask` mode the model asks before installing a skill; `readonly` refuses the install.
 
 ## Coding feedback loop
 

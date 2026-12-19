@@ -91,7 +91,8 @@ pub struct Serve {
     project: Option<Value>,
     hygiene_skills: Vec<crate::context::SkillInfo>,
     hygiene_disabled: Shared<Vec<String>>,
-    hygiene_days: f64,
+    /// the idle threshold; /hygiene adjusts it at runtime (←→ on its threshold row)
+    hygiene_days: Shared<f64>,
     mcp_chars: HashMap<String, usize>,
     goal: Shared<Goal>,
     priced: Vec<Value>,
@@ -1122,9 +1123,12 @@ impl Serve {
         let now = now_ms();
         let disabled = self.hygiene_disabled.lock().unwrap().clone();
         let cfg = self.config.lock().unwrap().clone();
+        let days = *self.hygiene_days.lock().unwrap();
+        let td = crate::paths::tango_dir().to_string_lossy().into_owned();
         let mut items: Vec<Value> = Vec::new();
         for k in &self.hygiene_skills {
-            items.push(json!({"kind": "skill", "name": k.name, "enabled": !disabled.contains(&k.name), "days": crate::hygiene::item_age_days(&u, "skills", &k.name, now), "tokens": crate::hygiene::est_tokens(crate::jsstr::len16(&k.name) + crate::jsstr::len16(&k.description) + 8), "stale": false}));
+            let scope = if k.path.starts_with(&td) { "global" } else { "project" };
+            items.push(json!({"kind": "skill", "name": k.name, "enabled": !disabled.contains(&k.name), "days": crate::hygiene::item_age_days(&u, "skills", &k.name, now), "tokens": crate::hygiene::est_tokens(crate::jsstr::len16(&k.name) + crate::jsstr::len16(&k.description) + 8), "stale": false, "description": k.description, "scope": scope, "path": k.path}));
         }
         if let Some(m) = cfg["mcpServers"].as_object() {
             for (name, spec) in m {
@@ -1133,7 +1137,7 @@ impl Serve {
         }
         for it in items.iter_mut() {
             let stale = it["enabled"] == json!(true)
-                && it["days"].as_f64().unwrap_or(0.0) >= self.hygiene_days;
+                && it["days"].as_f64().unwrap_or(0.0) >= days;
             it["stale"] = json!(stale);
         }
         items
@@ -1718,15 +1722,17 @@ impl Serve {
 
     fn hygiene(&self, cmd: &Value) {
         let snoozed = self.config.lock().unwrap()["hygieneSnooze"] == json!(true);
-        self.ok(cmd, json!({"items": self.hygiene_items(), "days": jsnum(self.hygiene_days), "snoozed": snoozed}));
+        self.ok(cmd, json!({"items": self.hygiene_items(), "days": jsnum(*self.hygiene_days.lock().unwrap()), "snoozed": snoozed}));
     }
 
     fn hygiene_snooze(&self, cmd: &Value) {
+        // `snoozed` (default true) lets the manager toggle reminders back on, not only off
+        let snoozed = cmd["snoozed"].as_bool().unwrap_or(true);
         let mut cfg = crate::config::load_config();
-        cfg["hygieneSnooze"] = json!(true);
+        cfg["hygieneSnooze"] = json!(snoozed);
         let _ = crate::config::save_config(&cfg);
-        self.config.lock().unwrap()["hygieneSnooze"] = json!(true);
-        self.ok(cmd, json!({"snoozed": true}));
+        self.config.lock().unwrap()["hygieneSnooze"] = json!(snoozed);
+        self.ok(cmd, json!({"snoozed": snoozed}));
     }
 }
 
@@ -2015,7 +2021,7 @@ pub fn run(mut args: Args) -> i32 {
         project,
         hygiene_skills,
         hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)),
-        hygiene_days,
+        hygiene_days: Arc::new(Mutex::new(hygiene_days)),
         mcp_chars,
         goal: Arc::new(Mutex::new(Goal {
             max_rounds: 20,
@@ -3149,6 +3155,8 @@ const IMMEDIATE: &[&str] = &[
     "hygiene",
     "hygiene_set",
     "hygiene_close_all",
+    "hygiene_open_all",
+    "hygiene_days",
     "hygiene_snooze",
     "config_show",
     "trust_status",
@@ -3440,7 +3448,7 @@ impl Serve {
             .collect();
         if !idle.is_empty() && cfg["hygieneSnooze"] != json!(true) {
             let tok: u64 = idle.iter().map(|i| i["tokens"].as_u64().unwrap_or(0)).sum();
-            let (n, d) = (idle.len(), jsnum(self.hygiene_days));
+            let (n, d) = (idle.len(), jsnum(*self.hygiene_days.lock().unwrap()));
             self.notice(self.ui(&format!("🧹 {n} 项技能/MCP 已 ≥{d} 天未使用，约 {tok} token 随每次请求携带 · /hygiene 查看或一键关闭"), &format!("🧹 {n} skill(s)/MCP unused for ≥{d} days, ~{tok} tokens riding every request · /hygiene to review or close them")));
         }
         let rescued = std::env::var("TANGO_LAUNCH_NOTICE")

@@ -781,7 +781,8 @@ enum PickerKind {
     Orch,
     /// the idle rule's actions button: commit/push/acceptance/… ; picking one runs it
     IdleActions,
-    /// /hygiene: idle skills/MCP; pick a row to close/reopen it, or the two bulk actions
+    /// /hygiene: the skills/MCP manager — every item grouped idle/closed/active; pick a row to
+    /// close/reopen it, or an action row (close all, reopen all, threshold ←→, reminder toggle)
     Hygiene,
 }
 
@@ -899,6 +900,8 @@ impl Picker {
                 | PickerKind::History
                 | PickerKind::Cwd
                 | PickerKind::Worktree
+                | PickerKind::Hygiene
+                | PickerKind::Skills
         )
     }
 
@@ -1491,8 +1494,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/hygiene",
-        "上下文卫生：列出 ≥14 天未用的技能/MCP 及其占用，可一键关闭（可逆）或不再提醒",
-        "Context hygiene: skills/MCP idle ≥14d and their cost; close all (reversible) or snooze",
+        "技能/MCP 管理：全部列出（闲置/已关闭/活跃）· 过滤、关闭/重开、调阈值、开关提醒",
+        "Skills/MCP manager: everything grouped idle/closed/active · filter, close/reopen, threshold, reminders",
     ),
     (
         "/bubble-fill [on|off]",
@@ -3358,6 +3361,8 @@ pub struct App {
     picker_area: Rect,
     /// visible picker window rows → item index (None = group header row)
     picker_rows: Vec<Option<usize>>,
+    /// /hygiene: the row id to reselect after the list refreshes (a toggle keeps your place)
+    hygiene_keep: Option<String>,
     popup_area: Rect,
     jump_area: Rect,
     /// scrolled up: dim top row naming the latest prompt above the view; click → (area, scroll_back to set)
@@ -3752,6 +3757,7 @@ impl App {
             effort_area: Rect::default(),
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
+            hygiene_keep: None,
             popup_area: Rect::default(),
             jump_area: Rect::default(),
             prompt_header: None,
@@ -11433,12 +11439,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.cursor = self.input.len();
                 }
                 PickerKind::Hygiene => {
+                    // the refresh after the action reselects this row (threshold: id changes)
+                    self.hygiene_keep = Some(item.id.clone());
                     if item.id == "close-all" {
                         let id = serve.command("hygiene_close_all", vec![]);
                         self.pending.push((id, Pending::HygieneAck));
-                    } else if item.id == "snooze" {
-                        let id = serve.command("hygiene_snooze", vec![]);
+                    } else if item.id == "open-all" {
+                        let id = serve.command("hygiene_open_all", vec![]);
                         self.pending.push((id, Pending::HygieneAck));
+                    } else if item.id == "snooze" {
+                        // ✓ = reminders on: Enter snoozes them; unmarked = off: Enter wakes them
+                        let id = serve.command(
+                            "hygiene_snooze",
+                            vec![("snoozed", Value::Bool(item.current))],
+                        );
+                        self.pending.push((id, Pending::HygieneAck));
+                    } else if let Some(days) = item.id.strip_prefix("threshold:") {
+                        self.step_hygiene_threshold(days, true, serve);
                     } else if let Some((kind, name)) = item.id.split_once(':') {
                         let enabled = item.current; // a closed row reopens; an open one closes
                         let id = serve.command(
@@ -12545,6 +12562,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     }
                     return;
                 }
+                // the hygiene manager: ←→ on the threshold row steps the idle days
+                KeyCode::Left | KeyCode::Right
+                    if self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|p| p.kind == PickerKind::Hygiene) =>
+                {
+                    let sel = self.picker.as_ref().and_then(|p| p.selected_item());
+                    if let Some(item) = sel
+                        && let Some(days) = item.id.strip_prefix("threshold:")
+                    {
+                        self.hygiene_keep = Some(item.id.clone());
+                        self.step_hygiene_threshold(days, k.code == KeyCode::Right, serve);
+                    }
+                    return;
+                }
                 KeyCode::Up => {
                     if let Some(p) = self.picker.as_mut() {
                         p.sel = p.sel.saturating_sub(1);
@@ -13436,55 +13469,184 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// The idle rule's single actions button: commit, push, commit+push, acceptance, tests,
     /// review, PR — picking one runs exactly the matching command/preset.
-    /// /hygiene list: idle (or closed) skills/MCP with their age and context cost, plus the
-    /// two bulk actions. Picking an item closes it (or reopens a closed one) — reversible.
-    fn open_hygiene_picker(&mut self, items: &[Value], days: u64) {
-        let mut rows: Vec<PickItem> = Vec::new();
+    /// /hygiene: the skills/MCP manager. Every item is listed, grouped 闲置 → 已关闭 → 活跃
+    /// (each header carries its count and token cost), biggest savings first inside a group.
+    /// Picking an item closes it (or reopens a closed one) — reversible; the action rows close
+    /// all idle, reopen all closed, step the idle threshold (←→) and toggle the reminder.
+    fn open_hygiene_picker(&mut self, items: &[Value], days: u64, snoozed: bool) {
+        // (sort key, row): idle and closed sort by cost, active by recency
+        let mut idle: Vec<(u64, PickItem)> = Vec::new();
+        let mut closed: Vec<(u64, PickItem)> = Vec::new();
+        let mut active: Vec<(u64, u64, PickItem)> = Vec::new();
+        let (mut idle_tok, mut closed_tok, mut active_tok) = (0u64, 0u64, 0u64);
         for it in items {
             let kind = it["kind"].as_str().unwrap_or("?");
             let name = it["name"].as_str().unwrap_or("?");
             let enabled = it["enabled"].as_bool().unwrap_or(true);
-            let stale = it["stale"].as_bool().unwrap_or(false);
-            if !stale && enabled {
-                continue; // only idle or already-closed items belong in this list
-            }
             let d = it["days"].as_u64().unwrap_or(0);
             let tok = it["tokens"].as_u64().unwrap_or(0);
-            let note = if enabled {
-                tr!("{kind} · {d} 天未用 · ~{tok} token · 点击关闭"
-                    | "{kind} · {d}d idle · ~{tok} tok · click to close")
+            let stale = it["stale"].as_bool().unwrap_or(enabled && d >= days);
+            let status = if !enabled {
+                t("已关闭", "closed").to_string()
+            } else if stale {
+                tr!("{d} 天未用" | "{d}d idle")
+            } else if d == 0 {
+                t("今天用过", "used today").to_string()
             } else {
-                tr!("{kind} · 已关闭 · 点击重新启用" | "{kind} · closed · click to reopen")
+                tr!("{d} 天前用过" | "used {d}d ago")
             };
-            rows.push(PickItem {
-                group: String::new(),
+            let scope = if kind == "mcp" {
+                "MCP".to_string()
+            } else {
+                it["scope"].as_str().unwrap_or("skill").to_string()
+            };
+            let mut note = format!("{scope} · ~{tok} tok · {status}");
+            let desc = it["description"].as_str().unwrap_or("");
+            if !desc.is_empty() {
+                note.push_str(" · ");
+                note.push_str(desc);
+            }
+            let row = PickItem {
+                group: String::new(), // the group header is stamped per bucket below
                 id: format!("{kind}:{name}"),
                 label: name.to_string(),
                 note,
                 warn: false,
                 current: !enabled,
-            });
+            };
+            if !enabled {
+                closed_tok += tok;
+                closed.push((tok, row));
+            } else if stale {
+                idle_tok += tok;
+                idle.push((tok, row));
+            } else {
+                active_tok += tok;
+                active.push((d, tok, row));
+            }
         }
-        let idle = rows.iter().filter(|r| r.current == false).count();
-        rows.push(PickItem {
-            group: String::new(),
-            id: "close-all".into(),
-            label: t("一键关闭全部闲置", "close all idle").into(),
-            note: tr!("{idle} 项 · 可逆，随时重开" | "{idle} items · reversible, reopen anytime"),
+        idle.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
+        closed.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
+        active.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut rows: Vec<PickItem> = Vec::new();
+        let (idle_n, closed_n) = (idle.len(), closed.len());
+        let stamp = |rows: &mut Vec<PickItem>, group: String, bucket: Vec<PickItem>| {
+            for mut r in bucket {
+                r.group = group.clone();
+                rows.push(r);
+            }
+        };
+        let n = idle.len();
+        stamp(
+            &mut rows,
+            tr!("闲置 ≥{days} 天 · {n} 项 ≈ {idle_tok} tok/请求"
+                | "idle ≥{days}d · {n} items ≈ {idle_tok} tok/request"),
+            idle.into_iter().map(|(_, r)| r).collect(),
+        );
+        let n = closed.len();
+        stamp(
+            &mut rows,
+            tr!("已关闭 · {n} 项 · 已省 ~{closed_tok} tok/请求"
+                | "closed · {n} items · saving ~{closed_tok} tok/request"),
+            closed.into_iter().map(|(_, r)| r).collect(),
+        );
+        let n = active.len();
+        stamp(
+            &mut rows,
+            tr!("活跃 · {n} 项 · ~{active_tok} tok/请求"
+                | "active · {n} items · ~{active_tok} tok/request"),
+            active.into_iter().map(|(_, _, r)| r).collect(),
+        );
+        let actions = tr!("动作" | "actions");
+        let action = |id: &str, label: String, note: String, current: bool| PickItem {
+            group: actions.clone(),
+            id: id.into(),
+            label,
+            note,
             warn: false,
-            current: false,
-        });
-        rows.push(PickItem {
-            group: String::new(),
-            id: "snooze".into(),
-            label: t("不再提醒", "don't remind again").into(),
-            note: tr!(
-                "阈值 {days} 天 · /hygiene 仍可查看" | "threshold {days}d · /hygiene still lists"
-            ),
-            warn: false,
-            current: false,
-        });
-        self.picker = Some(Picker::new(PickerKind::Hygiene, rows));
+            current,
+        };
+        if idle_n > 0 {
+            rows.push(action(
+                "close-all",
+                tr!("关闭全部闲置（{idle_n} 项）" | "close all idle ({idle_n})"),
+                tr!("可逆 · 随时在「已关闭」组里重开" | "reversible · reopen anytime from the closed group"),
+                false,
+            ));
+        }
+        if closed_n > 0 {
+            rows.push(action(
+                "open-all",
+                tr!("重开全部已关闭（{closed_n} 项）" | "reopen all closed ({closed_n})"),
+                tr!("恢复进上下文 · MCP 需 /restart" | "back into the context · MCP needs /restart"),
+                false,
+            ));
+        }
+        rows.push(action(
+            &format!("threshold:{days}"),
+            tr!("闲置阈值：{days} 天" | "idle threshold: {days}d"),
+            tr!("←→ 调整（7/14/30/60/90）· 立即生效" | "←→ change (7/14/30/60/90) · applies at once"),
+            false,
+        ));
+        rows.push(action(
+            "snooze",
+            if snoozed {
+                t("自动提醒：关", "auto reminder: off").into()
+            } else {
+                t("自动提醒：开", "auto reminder: on").into()
+            },
+            if snoozed {
+                tr!("enter 重新开启提醒" | "enter turns reminders back on")
+            } else {
+                tr!("enter 关闭提醒 · /hygiene 仍可查看" | "enter turns reminders off · /hygiene still lists")
+            },
+            !snoozed,
+        ));
+        let mut picker = Picker::new(PickerKind::Hygiene, rows);
+        // keep your place across the refresh a toggle triggers; else land on the first idle
+        // row (the idle bucket always leads the list)
+        let keep = self.hygiene_keep.take();
+        let at = keep
+            .as_deref()
+            .and_then(|id| {
+                picker
+                    .items
+                    .iter()
+                    .position(|r| r.id == id || (id.starts_with("threshold:") && r.id.starts_with("threshold:")))
+            })
+            .or(if idle_n > 0 { Some(0) } else { None });
+        picker.sel = at.unwrap_or(0);
+        self.picker = Some(picker);
+    }
+
+    /// ←→ (or Enter) on the threshold row: step 7→14→30→60→90→7; a custom value snaps to the
+    /// next step in the direction of travel. The answer is a full hygiene payload, so the
+    /// picker refreshes with the new grouping at once.
+    fn step_hygiene_threshold(&mut self, cur: &str, forward: bool, serve: &mut Serve) {
+        const STEPS: [u64; 5] = [7, 14, 30, 60, 90];
+        let cur: u64 = cur.parse().unwrap_or(14);
+        let next = match STEPS.iter().position(|d| *d == cur) {
+            Some(i) if forward => STEPS[(i + 1) % STEPS.len()],
+            Some(i) => STEPS[(i + STEPS.len() - 1) % STEPS.len()],
+            None if forward => STEPS.iter().copied().find(|d| *d > cur).unwrap_or(STEPS[0]),
+            None => STEPS
+                .iter()
+                .rev()
+                .copied()
+                .find(|d| *d < cur)
+                .unwrap_or(*STEPS.last().unwrap()),
+        };
+        let id = serve.command("hygiene_days", vec![("days", Value::from(next))]);
+        self.pending.push((id, Pending::Hygiene));
+        // step the displayed row at once, so a second ←→ before the refresh lands steps from
+        // the pending value, not the stale one
+        if let Some(p) = self.picker.as_mut()
+            && let Some(row) = p.items.iter_mut().find(|r| r.id.starts_with("threshold:"))
+        {
+            row.id = format!("threshold:{next}");
+            row.label = tr!("闲置阈值：{next} 天" | "idle threshold: {next}d");
+        }
+        self.hygiene_keep = Some(format!("threshold:{next}"));
     }
 
     fn open_idle_actions_picker(&mut self) {
@@ -15210,39 +15372,59 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         (Pending::Hygiene, true) => {
                             let items = d["items"].as_array().cloned().unwrap_or_default();
                             let days = d["days"].as_u64().unwrap_or(14);
-                            self.open_hygiene_picker(&items, days);
+                            let snoozed = d["snoozed"].as_bool().unwrap_or(false);
+                            self.open_hygiene_picker(&items, days, snoozed);
                         }
                         (Pending::HygieneAck, true) => {
-                            if d["snoozed"].as_bool().unwrap_or(false) {
-                                self.picker = None;
+                            // one short line per action, then the list refreshes in place
+                            if let Some(on) = d["snoozed"].as_bool() {
                                 self.push(
-                                    t(
-                                        "🧹 已不再自动提醒 · /hygiene 仍可查看",
-                                        "🧹 Reminders off · /hygiene still lists",
-                                    ),
+                                    if on {
+                                        t(
+                                            "🧹 已不再自动提醒 · /hygiene 仍可查看",
+                                            "🧹 Reminders off · /hygiene still lists",
+                                        )
+                                    } else {
+                                        t("🧹 自动提醒已重新开启", "🧹 Reminders back on")
+                                    },
                                     Tone::Success,
                                 );
-                            } else {
-                                let closed = d["closed"].as_u64().unwrap_or(0);
-                                if closed > 0 {
-                                    self.push(
-                                        tr!("🧹 已关闭 {closed} 项闲置技能/MCP"
-                                            | "🧹 Closed {closed} idle skill(s)/MCP"),
-                                        Tone::Success,
-                                    );
-                                }
-                                if d["restart"].as_bool().unwrap_or(false) {
-                                    self.push(
-                                        t(
-                                            "  MCP 的关闭/重开在 /restart 后生效",
-                                            "  MCP close/reopen takes effect after /restart",
-                                        ),
-                                        Tone::Muted,
-                                    );
-                                }
-                                let id = serve.command("hygiene", vec![]);
-                                self.pending.push((id, Pending::Hygiene));
                             }
+                            if let Some(n) = d["closed"].as_u64().filter(|n| *n > 0) {
+                                self.push(
+                                    tr!("🧹 已关闭 {n} 项闲置技能/MCP"
+                                        | "🧹 Closed {n} idle skill(s)/MCP"),
+                                    Tone::Success,
+                                );
+                            }
+                            if let Some(n) = d["opened"].as_u64().filter(|n| *n > 0) {
+                                self.push(
+                                    tr!("🧹 已重开 {n} 项技能/MCP"
+                                        | "🧹 Reopened {n} skill(s)/MCP"),
+                                    Tone::Success,
+                                );
+                            }
+                            if let Some(name) = d["name"].as_str() {
+                                self.push(
+                                    if d["enabled"].as_bool().unwrap_or(true) {
+                                        tr!("🧹 已重开 {name}" | "🧹 Reopened {name}")
+                                    } else {
+                                        tr!("🧹 已关闭 {name}" | "🧹 Closed {name}")
+                                    },
+                                    Tone::Success,
+                                );
+                            }
+                            if d["restart"].as_bool().unwrap_or(false) {
+                                self.push(
+                                    t(
+                                        "  MCP 的关闭/重开在 /restart 后生效",
+                                        "  MCP close/reopen takes effect after /restart",
+                                    ),
+                                    Tone::Muted,
+                                );
+                            }
+                            let id = serve.command("hygiene", vec![]);
+                            self.pending.push((id, Pending::Hygiene));
                         }
                         (Pending::BubbleFill, true) => {
                             self.bubble_fill = d["fill"].as_bool().unwrap_or(false);
@@ -17053,7 +17235,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn picker_metrics(&self, width: u16, term_h: u16) -> Option<(usize, usize, usize, usize, u16)> {
         let p = self.picker.as_ref()?;
         let filtered = p.filtered_items();
-        let two_line = Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree;
+        let two_line =
+            Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree || p.kind == PickerKind::Hygiene;
         let per = if two_line { 2usize } else { 1 };
         let headers = filtered
             .iter()
@@ -17066,7 +17249,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let window = if two_line { 14 / per } else { 14 };
         let iw = width.saturating_sub(INPUT_X + 2).max(20);
         let hint_rows = crate::dialog::hint_block_rows(&self.picker_hint(), iw).min(2) as usize;
-        let rows = window.min(line_count);
+        // the window counts display rows; a two-line item takes `per` terminal rows, so the
+        // box must budget the expanded height (counting display rows here left it short and
+        // the hint row overlapped the last item)
+        let rows = (window * per).min(line_count);
         let total = (rows + pagination + query_rows + hint_rows) as u16;
         Some((
             window,
@@ -17097,6 +17283,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             t(
                 "enter 进入 · m 合并 · d 删除 · n 新建 · 输入 过滤 · ↑↓/滚轮 选择 · esc 关闭",
                 "enter go there · m merge · d remove · n new · type to filter · ↑↓/wheel select · esc close",
+            )
+        } else if p.kind == PickerKind::Hygiene {
+            t(
+                "输入 过滤 · ↑↓/滚轮 选择 · enter 关闭/重开或动作 · 阈值行 ←→ 调天数 · esc 完成",
+                "Type to filter · ↑↓/wheel pick · enter close/reopen or run an action · ←→ on the threshold row changes days · esc done",
             )
         } else if p.filterable() {
             t(
@@ -17135,6 +17326,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Some(p) => p,
             None => return String::new(),
         };
+        if p.kind == PickerKind::Hygiene {
+            return t(
+                "输入 过滤 · ↑↓ 选 · enter 关闭/重开 · 阈值行 ←→ · esc 完成",
+                "type to filter · ↑↓ pick · enter close/reopen · ←→ threshold · esc done",
+            )
+            .to_string();
+        }
         if p.filterable() {
             t(
                 "输入 过滤 · ↑↓ 选 · enter 确认 · esc 取消",
@@ -17180,8 +17378,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ),
             PickerKind::IdleActions => t("动作 · 选中即执行", "Actions · picking one runs it"),
             PickerKind::Hygiene => t(
-                "上下文卫生 · 闲置技能/MCP · 选中关闭或重开",
-                "Context hygiene · idle skills/MCP · pick to close or reopen",
+                "上下文卫生 · 技能/MCP 管理 · enter 关闭或重开",
+                "Context hygiene · skills/MCP manager · enter closes or reopens",
             ),
             PickerKind::Timeline => t(
                 "时间轴 · 选中即回滚到该回合之前",
@@ -20341,7 +20539,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 display.push(PickRow::Item(i));
             }
-            let two_line = Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree;
+            let two_line = Picker::session_scoped(p.kind)
+                || p.kind == PickerKind::Worktree
+                || p.kind == PickerKind::Hygiene;
             let per = if two_line { 2usize } else { 1 };
             let line_count = display
                 .iter()
@@ -20440,9 +20640,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             let win = &display[start..(start + shown).min(display.len())];
             self.picker_rows = win
                 .iter()
-                .map(|r| match r {
-                    PickRow::Item(i) => Some(*i),
-                    PickRow::Header(_) => None,
+                .flat_map(|r| match r {
+                    // one entry per terminal row: a two-line item is clickable on both its
+                    // rows, a header on none (the mouse maps terminal rows, not display rows)
+                    PickRow::Item(i) => vec![Some(*i); per],
+                    PickRow::Header(_) => vec![None],
                 })
                 .collect();
             let mut rows: Vec<Line> = win
@@ -20593,7 +20795,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let found = crate::dialog::draw_hint_row(f, hint, at, self.theme);
                 self.hint_buttons.extend(found);
             }
-            if display.len() > 14 {
+            if line_count > 14 {
                 let nums: Vec<usize> = win
                     .iter()
                     .filter_map(|r| match r {
@@ -20608,7 +20810,20 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.theme.style(Tone::Muted),
                 )));
             }
-            f.render_widget(Paragraph::new(rows), inner);
+            // inline: the hint owns the bottom rows — keep the items out of them even when
+            // the half-screen cap clips the list (framed dialogs already exclude the hint)
+            let body_h = if perm_h == 0 {
+                inner.height.saturating_sub(hint_rows as u16)
+            } else {
+                inner.height
+            };
+            f.render_widget(
+                Paragraph::new(rows),
+                Rect {
+                    height: body_h,
+                    ..inner
+                },
+            );
         }
 
         // the full-access (auto) acknowledgement dialog
@@ -36703,23 +36918,45 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "hygiene");
         let id = sent["id"].as_u64().unwrap();
+        let items = json!([
+            {"kind": "skill", "name": "oldskill", "enabled": true, "days": 20, "tokens": 30, "stale": true, "scope": "global", "description": "an old skill"},
+            {"kind": "mcp", "name": "oldsrv", "enabled": false, "days": 20, "tokens": 10, "stale": false},
+            {"kind": "skill", "name": "freshskill", "enabled": true, "days": 1, "tokens": 50, "stale": false, "scope": "project", "description": "a fresh skill"}
+        ]);
+        let rows = items.as_array().unwrap().clone();
         app.frame(
-            json!({"type": "result", "id": id, "ok": true, "data": {"days": 14, "snoozed": false, "items": [
-                {"kind": "skill", "name": "oldskill", "enabled": true, "days": 20, "tokens": 30, "stale": true},
-                {"kind": "mcp", "name": "oldsrv", "enabled": false, "days": 20, "tokens": 10, "stale": false}
-            ]}}),
+            json!({"type": "result", "id": id, "ok": true, "data": {"days": 14, "snoozed": false, "items": items}}),
             &mut serve,
         );
         let p = app.picker.as_ref().expect("hygiene picker");
         assert_eq!(p.kind, PickerKind::Hygiene);
+        // every item is listed — idle first, then closed, then active — and the action rows
         let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
-        assert_eq!(ids, ["skill:oldskill", "mcp:oldsrv", "close-all", "snooze"]);
-        // an open idle row closes; a closed row reopens
-        let items = json!([
-            {"kind": "skill", "name": "oldskill", "enabled": true, "days": 20, "tokens": 30, "stale": true},
-            {"kind": "mcp", "name": "oldsrv", "enabled": false, "days": 20, "tokens": 10, "stale": false}
-        ]);
-        let rows = items.as_array().unwrap().clone();
+        assert_eq!(
+            ids,
+            [
+                "skill:oldskill",
+                "mcp:oldsrv",
+                "skill:freshskill",
+                "close-all",
+                "open-all",
+                "threshold:14",
+                "snooze"
+            ]
+        );
+        // group headers carry the counts and token costs; notes carry scope and description
+        assert!(p.items[0].group.contains("闲置") && p.items[0].group.contains("30"));
+        assert!(p.items[1].group.contains("已关闭") && p.items[1].group.contains("10"));
+        assert!(p.items[2].group.contains("活跃") && p.items[2].group.contains("50"));
+        assert!(p.items[0].note.contains("global") && p.items[0].note.contains("an old skill"));
+        assert!(p.items[2].note.contains("project") && p.items[2].note.contains("1 天前用过"));
+        assert!(p.items[1].current, "a closed row is marked");
+        assert_eq!(p.sel, 0, "lands on the first idle row");
+        // typing filters the manager like the other big pickers
+        app.picker.as_mut().unwrap().query = "fresh".into();
+        assert_eq!(app.picker.as_ref().unwrap().filtered_items().len(), 1);
+        app.picker.as_mut().unwrap().query.clear();
+        // an open idle row closes; the refresh keeps your place on it
         app.picker.as_mut().unwrap().sel = 0;
         app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -36731,26 +36968,230 @@ mod tests {
             ),
             (Some("hygiene_set"), Some("skill"), Some(false))
         );
-        // the list refreshes after each action (serve answers hygiene again)
-        app.open_hygiene_picker(&rows, 14);
-        app.picker.as_mut().unwrap().sel = 1;
+        app.open_hygiene_picker(&rows, 14, false);
+        assert_eq!(
+            app.picker.as_ref().unwrap().selected_item().unwrap().id,
+            "skill:oldskill",
+            "the refresh reselects the row you acted on"
+        );
+        // a closed row reopens (serve's fresh list shows it closed now)
+        let mut closed_rows = rows.clone();
+        closed_rows[0]["enabled"] = json!(false);
+        closed_rows[0]["stale"] = json!(false);
+        app.open_hygiene_picker(&closed_rows, 14, false);
         app.accept_picker(&mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["enabled"], true, "a closed row reopens");
-        app.open_hygiene_picker(&rows, 14);
-        app.picker.as_mut().unwrap().sel = 2;
+        // the bulk actions and the reminder toggle
+        for (id_want, cmd_want) in [
+            ("close-all", "hygiene_close_all"),
+            ("open-all", "hygiene_open_all"),
+        ] {
+            app.open_hygiene_picker(&rows, 14, false);
+            let at = app
+                .picker
+                .as_ref()
+                .unwrap()
+                .items
+                .iter()
+                .position(|i| i.id == id_want)
+                .unwrap();
+            app.picker.as_mut().unwrap().sel = at;
+            app.accept_picker(&mut serve);
+            assert_eq!(
+                serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
+                cmd_want
+            );
+        }
+        app.open_hygiene_picker(&rows, 14, false);
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "snooze")
+            .unwrap();
+        app.picker.as_mut().unwrap().sel = at;
         app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
-            "hygiene_close_all"
+            (sent["cmd"].as_str(), sent["snoozed"].as_bool()),
+            (Some("hygiene_snooze"), Some(true)),
+            "reminders on → Enter snoozes them"
         );
-        app.open_hygiene_picker(&rows, 14);
-        app.picker.as_mut().unwrap().sel = 3;
+        // Enter on the threshold row steps it forward like →
+        app.open_hygiene_picker(&rows, 14, false);
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id.starts_with("threshold:"))
+            .unwrap();
+        app.picker.as_mut().unwrap().sel = at;
         app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(
-            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
-            "hygiene_snooze"
+            (sent["cmd"].as_str(), sent["days"].as_u64()),
+            (Some("hygiene_days"), Some(30))
         );
+    }
+
+    #[test]
+    fn hygiene_threshold_steps_with_arrows_and_the_refresh_keeps_the_row() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let rows = json!([
+            {"kind": "skill", "name": "s", "enabled": true, "days": 20, "tokens": 30, "stale": true}
+        ]);
+        let rows = rows.as_array().unwrap().clone();
+        app.open_hygiene_picker(&rows, 14, false);
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id.starts_with("threshold:"))
+            .unwrap();
+        app.picker.as_mut().unwrap().sel = at;
+        app.key(KeyCode::Right.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["days"].as_u64()),
+            (Some("hygiene_days"), Some(30))
+        );
+        assert!(app.picker.is_some(), "←→ keeps the manager open");
+        app.key(KeyCode::Left.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["days"].as_u64(), Some(14));
+        // the answer is a full hygiene payload: the picker refreshes on the threshold row
+        app.hygiene_keep = Some("threshold:14".into());
+        app.open_hygiene_picker(&rows, 30, false);
+        let sel = app.picker.as_ref().unwrap().selected_item().unwrap();
+        assert_eq!(sel.id, "threshold:30");
+        // a custom threshold snaps to the next step in the direction of travel
+        app.open_hygiene_picker(&rows, 20, false);
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id.starts_with("threshold:"))
+            .unwrap();
+        app.picker.as_mut().unwrap().sel = at;
+        app.key(KeyCode::Right.into(), &mut serve);
+        assert_eq!(
+            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["days"],
+            30
+        );
+        app.key(KeyCode::Left.into(), &mut serve);
+        assert_eq!(
+            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["days"],
+            14
+        );
+        // ←→ on an item row does nothing (no accidental toggle)
+        app.open_hygiene_picker(&rows, 14, false);
+        app.picker.as_mut().unwrap().sel = 0;
+        let n = serve.sent.len();
+        app.key(KeyCode::Right.into(), &mut serve);
+        assert_eq!(serve.sent.len(), n);
+    }
+
+    #[test]
+    fn hygiene_reminder_toggles_both_ways_without_leaving_the_manager() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let rows = json!([
+            {"kind": "skill", "name": "s", "enabled": true, "days": 20, "tokens": 30, "stale": true}
+        ]);
+        let rows = rows.as_array().unwrap().clone();
+        app.open_hygiene_picker(&rows, 14, true); // reminders already snoozed
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "snooze")
+            .unwrap();
+        assert!(!app.picker.as_ref().unwrap().items[at].current);
+        app.picker.as_mut().unwrap().sel = at;
+        app.accept_picker(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            (sent["cmd"].as_str(), sent["snoozed"].as_bool()),
+            (Some("hygiene_snooze"), Some(false)),
+            "reminders off → Enter wakes them"
+        );
+        // the ack refreshes the list instead of closing the picker
+        app.frame(
+            json!({"type": "result", "id": sent["id"].as_u64().unwrap(), "ok": true, "data": {"snoozed": false}}),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "hygiene", "the ack asks for a fresh list");
+        app.frame(
+            json!({"type": "result", "id": sent["id"].as_u64().unwrap(), "ok": true, "data": {"days": 14, "snoozed": false, "items": rows}}),
+            &mut serve,
+        );
+        assert!(app.picker.is_some(), "the manager stays open");
+        let at = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "snooze")
+            .unwrap();
+        assert!(app.picker.as_ref().unwrap().items[at].current);
+        assert!(app.picker.as_ref().unwrap().items[at].label.contains("开"));
+    }
+
+    #[test]
+    fn hygiene_two_line_picker_budgets_full_rows_and_the_hint_never_overlaps() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let items: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({"kind": "skill", "name": format!("s{i}"), "enabled": true, "days": 20, "tokens": 10 + i, "stale": true})
+            })
+            .collect();
+        app.open_hygiene_picker(&items, 14, false);
+        let (window, query, pag, hint, total) = app.picker_metrics(100, 40).unwrap();
+        assert_eq!((window, query, pag), (7, 1, 1));
+        assert!(
+            total >= (14 + query + pag + hint) as u16,
+            "the box budgets the expanded two-line rows, not the display-row count: {total}"
+        );
+        let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let lines: Vec<String> = (0..40)
+            .map(|y| {
+                (0..100)
+                    .map(|x| t.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let text = lines.join("\n");
+        assert!(text.contains("1–6 / 11"), "pagination row rendered: {text}");
+        // the hint owns its rows: no item note shares them
+        for l in &lines {
+            if l.contains("esc 完成") {
+                assert!(!l.contains("tok"), "hint overlaps an item row: {l}");
+            }
+        }
+        // the mouse map is terminal-row based: a two-line item is clickable on both rows
+        assert_eq!(
+            app.picker_rows[..5],
+            vec![None, Some(0), Some(0), Some(1), Some(1)],
+            "header None, then two entries per item"
+        );
+        let _ = serve.sent.len();
     }
 
     #[test]
