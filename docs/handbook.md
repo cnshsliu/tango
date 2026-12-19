@@ -318,8 +318,14 @@ can be thrown away.
 
 `/subagent` was called `/subtask` before; the old name still works but is no longer offered.
 
-Both kinds show up in `/tasks` with their status (`running`, `done`, `failed`, `stopped`)
-and session id. `/stop <id or name>` kills a running task.
+Both kinds show up in `/tasks` — the Background Center — with their status (`running`, `done`,
+`failed`, `stopped`) and session id. The panel groups the work into Running, unread finished and
+History (running items always show; history defaults to this directory, `d` widens it to every
+directory, `f` filters by status). Each row carries buttons: log (the item's log tail), session
+(the worker's session preview), stop, mark-read and worktree (opens the worktree in your file
+manager). The same list drives the `BG 2` / `BG ✓1` label on the input rule (running count, then
+unread finished ones) — click it to open the Center. `/stop <id or name>` also kills a running
+task.
 
 The task's file changes stay in its worktree. To bring them into your checkout, run
 `/worktree merge bg-<id>` (see below). Merging only picks up committed changes, so if the
@@ -933,7 +939,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/bg <prompt>` | Run a prompt in a new worktree as a detached background session |
 | `/bg --long <prompt>` | Same, on the `longContext` role model |
 | `/subagent <task>` (`/subtask`) | Run a small task in a new worktree. Its summary is written back into this session |
-| `/tasks` | List background tasks with status and session id |
+| `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one |
 | `/stop <id or name>` | Kill a running background task |
 | `/worktree` | The worktree dialog: enter goes there, `m` merge, `d` remove, `n` new, type to filter |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |

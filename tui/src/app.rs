@@ -17,9 +17,11 @@ use serde_json::{Value, json};
 use tango_client::frame::Frame as ServeFrame;
 // the chat's marker grammar (?choice / ?todos / ?suggest / ?done), shared with the other faces
 use std::cmp::min;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use tango_core::background::{BgKind, BgStatus, BgWorkItem};
 use tango_core::markers;
 
 /// Recognize a pasted image: terminals drop a clipboard image to a temp file and paste
@@ -454,6 +456,8 @@ enum RuleLabel {
     /// the single actions button: opens the commit/push/… list
     Actions,
     Next,
+    /// the Background Center button
+    Background,
 }
 
 /// folded run's summary. A click on it toggles that fold.
@@ -726,7 +730,14 @@ enum Pending {
     Loop,
     Worktree,
     Bg,
-    Tasks,
+    /// the Background Center: list, one item + log tail, stop, mark read, reconcile (Phase 3)
+    #[allow(dead_code)] // Phase 3 wires auto-reconcile; the request/reply shape is settled now
+    BackgroundList,
+    BackgroundShow,
+    BackgroundStop,
+    BackgroundMarkRead,
+    #[allow(dead_code)] // Phase 3 wires auto-reconcile; the variant is settled now
+    BackgroundReconcile,
     StopTask,
     AgentsShow,
     AgentsSet,
@@ -1548,8 +1559,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/tasks",
-        "后台任务列表：状态与会话",
-        "Background tasks: status and session",
+        "后台中心：运行中 / 新的完成 / 历史（日志 · 会话 · 停止 · 已读 · 工作树）",
+        "Background Center: running, unread finished, history (log · session · stop · read · worktree)",
     ),
     (
         "/stop <id>",
@@ -2156,6 +2167,42 @@ enum Manager {
     Todo,
     Queue,
     Problems,
+    Background,
+}
+
+/// A clickable row action in the Background Center panel.
+#[derive(Clone, Debug, PartialEq)]
+enum BgAction {
+    Log(String),
+    Session(String),
+    Stop(String),
+    MarkRead(String),
+    Worktree(String),
+}
+
+/// What the Background Center panel lists (`f` cycles it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum BgFilter {
+    All,
+    Running,
+    Failed,
+}
+
+impl BgFilter {
+    fn next(self) -> Self {
+        match self {
+            BgFilter::All => BgFilter::Running,
+            BgFilter::Running => BgFilter::Failed,
+            BgFilter::Failed => BgFilter::All,
+        }
+    }
+}
+
+/// One drawn line of the Background Center panel.
+#[derive(Clone, Debug, PartialEq)]
+enum BgPanelRow {
+    Section(String),
+    Item(String),
 }
 
 /// A clickable action in the /queue manager (inside the input box).
@@ -3516,6 +3563,23 @@ pub struct App {
     problems_fill_buttons: Vec<(Rect, usize)>,
     /// the status bar's problems badge, rebuilt every draw (a click opens /problems)
     problems_area: Rect,
+    /// the Background Center's cached items, keyed by uid
+    background_items: BTreeMap<String, BgWorkItem>,
+    /// the Background Center panel is open (inside the input box)
+    background_manage: bool,
+    /// keyboard-selected row in the Background Center
+    background_sel: usize,
+    /// clickable row buttons of the Background Center, rebuilt every draw
+    background_buttons: Vec<(Rect, BgAction)>,
+    /// clickable item rows of the Background Center (rect → visible item index)
+    background_rows: Vec<(Rect, usize)>,
+    /// which statuses the Background Center lists (`f`: all / running / failed)
+    background_filter: BgFilter,
+    /// the Background Center asks for every directory's history (toggle with `d`)
+    background_all_dirs: bool,
+    /// the next background_list reply should open the manager (/tasks) instead of only
+    /// refreshing the badge cache (hello, /bg)
+    background_open_on_list: bool,
     /// the history emoji at the left end of the status bar, rebuilt every draw (a click
     /// opens /history)
     history_area: Rect,
@@ -3825,6 +3889,14 @@ impl App {
             problems_rows: Vec::new(),
             problems_fill_buttons: Vec::new(),
             problems_area: Rect::default(),
+            background_items: BTreeMap::new(),
+            background_manage: false,
+            background_sel: 0,
+            background_buttons: Vec::new(),
+            background_rows: Vec::new(),
+            background_filter: BgFilter::All,
+            background_all_dirs: false,
+            background_open_on_list: false,
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
             snapshot_asked: false,
@@ -5117,6 +5189,330 @@ impl App {
         self.problems_fill_buttons.clear();
     }
 
+    // ---------- Background Center ----------
+
+    /// Ask serve for the unified background list; the reply fills `background_items`.
+    fn request_background_list(&mut self, serve: &mut Serve) {
+        let extra = if self.background_all_dirs {
+            vec![("allDirs", Value::Bool(true))]
+        } else {
+            vec![]
+        };
+        let id = serve.command("background_list", extra);
+        self.pending.push((id, Pending::BackgroundList));
+    }
+
+    fn close_background_center(&mut self) {
+        self.background_manage = false;
+        self.background_buttons.clear();
+        self.background_rows.clear();
+    }
+
+    fn background_running_count(&self) -> usize {
+        self.background_items
+            .values()
+            .filter(|i| i.status == BgStatus::Running)
+            .count()
+    }
+
+    fn background_unread_count(&self) -> usize {
+        self.background_items
+            .values()
+            .filter(|i| i.status != BgStatus::Running && i.unread)
+            .count()
+    }
+
+    /// The BG label on the input rule: running count first, then unread finished ones.
+    fn background_badge_text(&self) -> Option<String> {
+        let running = self.background_running_count();
+        if running > 0 {
+            return Some(format!("BG {running}"));
+        }
+        let unread = self.background_unread_count();
+        if unread > 0 {
+            return Some(format!("BG ✓{unread}"));
+        }
+        None
+    }
+
+    fn background_badge_visible(&self) -> bool {
+        self.background_badge_text().is_some()
+    }
+
+    /// Running items always show; finished ones respect the directory filter (history
+    /// defaults to the session cwd unless `d` asked for all directories).
+    fn background_item_visible(&self, it: &BgWorkItem) -> bool {
+        if it.status == BgStatus::Running || self.background_all_dirs {
+            return true;
+        }
+        match &self.serve_cwd {
+            Some(cwd) => it.cwd == cwd.to_string_lossy(),
+            None => true,
+        }
+    }
+
+    fn background_status_icon(status: BgStatus, ascii: bool) -> &'static str {
+        match status {
+            BgStatus::Running => {
+                if ascii {
+                    "*"
+                } else {
+                    "▶"
+                }
+            }
+            BgStatus::Done => "✓",
+            BgStatus::Failed => "✗",
+            BgStatus::Stopped => {
+                if ascii {
+                    "-"
+                } else {
+                    "■"
+                }
+            }
+            BgStatus::Unknown => "?",
+        }
+    }
+
+    fn background_kind_label(kind: BgKind) -> &'static str {
+        match kind {
+            BgKind::Process => "sh",
+            BgKind::Bg => "bg",
+            BgKind::Subagent => "sub",
+            BgKind::Task => "task",
+        }
+    }
+
+    /// The panel's drawn lines: Running / Unread finished / History sections, each row an
+    /// item uid. Running ignores directory filtering; history defaults to the cwd.
+    fn background_panel_rows(&self) -> Vec<BgPanelRow> {
+        let mut items: Vec<&BgWorkItem> = self
+            .background_items
+            .values()
+            .filter(|it| self.background_item_visible(it))
+            .filter(|it| match self.background_filter {
+                BgFilter::All => true,
+                BgFilter::Running => it.status == BgStatus::Running,
+                BgFilter::Failed => it.status == BgStatus::Failed,
+            })
+            .collect();
+        items.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+        let running: Vec<&BgWorkItem> = items
+            .iter()
+            .copied()
+            .filter(|i| i.status == BgStatus::Running)
+            .collect();
+        let unread: Vec<&BgWorkItem> = items
+            .iter()
+            .copied()
+            .filter(|i| i.status != BgStatus::Running && i.unread)
+            .collect();
+        let history: Vec<&BgWorkItem> = items
+            .iter()
+            .copied()
+            .filter(|i| i.status != BgStatus::Running && !i.unread)
+            .collect();
+        let mut rows = Vec::new();
+        if !running.is_empty() {
+            rows.push(BgPanelRow::Section(tr!(
+                "运行中 ({})" | "Running ({})",
+                running.len()
+            )));
+            rows.extend(running.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+        }
+        if !unread.is_empty() {
+            rows.push(BgPanelRow::Section(tr!(
+                "新的完成 ({})" | "Unread finished ({})",
+                unread.len()
+            )));
+            rows.extend(unread.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+        }
+        if !history.is_empty() {
+            rows.push(BgPanelRow::Section(tr!(
+                "历史 ({})" | "History ({})",
+                history.len()
+            )));
+            rows.extend(history.iter().map(|i| BgPanelRow::Item(i.uid.clone())));
+        }
+        rows
+    }
+
+    fn background_visible_uids(&self) -> Vec<String> {
+        self.background_panel_rows()
+            .into_iter()
+            .filter_map(|r| match r {
+                BgPanelRow::Item(uid) => Some(uid),
+                BgPanelRow::Section(_) => None,
+            })
+            .collect()
+    }
+
+    fn background_row_actions(&self, it: &BgWorkItem) -> Vec<(String, BgAction)> {
+        let mut actions = vec![(
+            t("[日志]", "[Log]").to_string(),
+            BgAction::Log(it.uid.clone()),
+        )];
+        if it.session_id.as_deref().is_some_and(|s| !s.is_empty()) {
+            actions.push((
+                t("[会话]", "[Chat]").to_string(),
+                BgAction::Session(it.uid.clone()),
+            ));
+        }
+        if it.status == BgStatus::Running {
+            actions.push((
+                t("[停止]", "[Stop]").to_string(),
+                BgAction::Stop(it.uid.clone()),
+            ));
+        }
+        if it.unread {
+            actions.push((
+                t("[已读]", "[Read]").to_string(),
+                BgAction::MarkRead(it.uid.clone()),
+            ));
+        }
+        if it.worktree.as_deref().is_some_and(|w| !w.is_empty()) {
+            actions.push((
+                t("[工作树]", "[Worktree]").to_string(),
+                BgAction::Worktree(it.uid.clone()),
+            ));
+        }
+        actions
+    }
+
+    fn background_manage_height(&self, term_h: u16) -> u16 {
+        if !self.background_manage {
+            return 0;
+        }
+        let rows = self.background_panel_rows().len().max(1) as u16;
+        rows.min(term_h / 3).max(3)
+    }
+
+    fn background_manage_title(&self) -> String {
+        let filter = match self.background_filter {
+            BgFilter::All => t("全部", "all"),
+            BgFilter::Running => t("运行中", "running"),
+            BgFilter::Failed => t("失败", "failed"),
+        };
+        let dirs = if self.background_all_dirs {
+            tr!(" · 所有目录" | " · all dirs")
+        } else {
+            String::new()
+        };
+        tr!(
+            "后台中心 ({}) · {filter}{dirs}" | "Background ({}) · {filter}{dirs}",
+            self.background_items.len()
+        )
+    }
+
+    fn background_manage_keys(&self) -> String {
+        t(
+            "↑↓ 选 · enter 日志 · c 会话 · s 停止 · r 已读 · w 工作树 · f 筛选 · d 目录 · esc 退出",
+            "↑↓ pick · enter log · c chat · s stop · r read · w worktree · f filter · d dirs · esc close",
+        )
+        .to_string()
+    }
+
+    fn background_action(&mut self, serve: &mut Serve, action: BgAction) {
+        match action {
+            BgAction::Log(uid) => {
+                let id = serve.command("background_show", vec![("uid", Value::String(uid))]);
+                self.pending.push((id, Pending::BackgroundShow));
+            }
+            BgAction::Session(uid) => {
+                let session = self
+                    .background_items
+                    .get(&uid)
+                    .and_then(|i| i.session_id.clone())
+                    .filter(|s| !s.is_empty());
+                if let Some(session) = session {
+                    let id =
+                        serve.command("session_preview", vec![("session", Value::String(session))]);
+                    self.pending.push((id, Pending::SessionPreview));
+                } else {
+                    self.push(
+                        t("该任务没有关联会话", "This item has no session"),
+                        Tone::Muted,
+                    );
+                }
+            }
+            BgAction::Stop(uid) => {
+                let id = serve.command("background_stop", vec![("uid", Value::String(uid))]);
+                self.pending.push((id, Pending::BackgroundStop));
+            }
+            BgAction::MarkRead(uid) => {
+                let id =
+                    serve.command("background_mark_read", vec![("uid", Value::String(uid))]);
+                self.pending.push((id, Pending::BackgroundMarkRead));
+            }
+            BgAction::Worktree(uid) => {
+                let path = self.background_items.get(&uid).and_then(|i| {
+                    i.worktree
+                        .clone()
+                        .filter(|w| !w.is_empty())
+                        .or_else(|| (!i.cwd.is_empty()).then(|| i.cwd.clone()))
+                });
+                if let Some(path) = path {
+                    self.open_dir(&path);
+                }
+            }
+        }
+    }
+
+    /// Keys of the Background Center manager: ↑↓/j k and 1-9 pick a row, enter opens its
+    /// log, c session, s stop, r mark read, w worktree, f cycles the status filter, d
+    /// toggles all directories, esc/q closes. `/` steps it aside for the input box.
+    fn background_key(&mut self, serve: &mut Serve, k: crossterm::event::KeyEvent) -> bool {
+        let uids = self.background_visible_uids();
+        let n = uids.len();
+        let sel = self.background_sel.min(n.saturating_sub(1));
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_background_center(),
+            KeyCode::Up | KeyCode::Char('k') => self.background_sel = sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.background_sel = (sel + 1).min(n.saturating_sub(1))
+            }
+            KeyCode::Char(c @ '1'..='9') => {
+                let i = c as usize - '1' as usize;
+                if i < n {
+                    self.background_sel = i;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('l') if n > 0 => {
+                self.background_action(serve, BgAction::Log(uids[sel].clone()))
+            }
+            KeyCode::Char('c') if n > 0 => {
+                self.background_action(serve, BgAction::Session(uids[sel].clone()))
+            }
+            KeyCode::Char('s') if n > 0 => {
+                self.background_action(serve, BgAction::Stop(uids[sel].clone()))
+            }
+            KeyCode::Char('r') if n > 0 => {
+                self.background_action(serve, BgAction::MarkRead(uids[sel].clone()))
+            }
+            KeyCode::Char('w') if n > 0 => {
+                self.background_action(serve, BgAction::Worktree(uids[sel].clone()))
+            }
+            KeyCode::Char('f') => {
+                self.background_filter = self.background_filter.next();
+                self.background_sel = 0;
+            }
+            KeyCode::Char('d') => {
+                self.background_all_dirs = !self.background_all_dirs;
+                self.background_sel = 0;
+                self.request_background_list(serve);
+            }
+            KeyCode::Char('/') => {
+                self.close_background_center();
+                return false;
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// /problems manager keys: ↑↓/j k and 1-9 pick a row, enter puts a fix request for it
     /// in the input (nothing is sent), y copies the list, x clears it, esc/q closes. `/`
     /// steps the manager aside so a typed command still reaches the input box.
@@ -6108,7 +6504,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// Only one manager fits the box's rule: `/todo`, `/queue` and `/problems` are mutually
     /// exclusive, whichever is open owns the title, the keys and the rows.
     fn manage_height(&self, term_h: u16) -> u16 {
-        if self.todo_manage {
+        if self.background_manage {
+            self.background_manage_height(term_h)
+        } else if self.todo_manage {
             self.todo_manage_height(term_h)
         } else if self.queue_manage {
             self.queue_manage_height(term_h)
@@ -6133,11 +6531,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.problems_rows.clear();
             self.problems_fill_buttons.clear();
         }
+        if keep != Manager::Background {
+            self.background_manage = false;
+            self.background_buttons.clear();
+            self.background_rows.clear();
+        }
     }
 
     /// The manager's own name on the rule, where the work text (`空闲`) otherwise sits.
     fn manage_title(&self) -> String {
-        if self.queue_manage {
+        if self.background_manage {
+            self.background_manage_title()
+        } else if self.queue_manage {
             tr!("已排队 ({})" | "Queued ({})", self.local_queue.len())
         } else if self.problems_manage {
             tr!("诊断 ({})" | "Problems ({})", self.problem_count())
@@ -6147,6 +6552,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     }
 
     fn manage_keys(&self) -> String {
+        if self.background_manage {
+            return self.background_manage_keys();
+        }
         if self.problems_manage {
             return t(
                 "↑↓ 选 · enter 填入 · y 复制 · x 清空 · esc 退出",
@@ -9128,8 +9536,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
             }
             "/tasks" => {
-                let id = serve.command("tasks", vec![]);
-                self.pending.push((id, Pending::Tasks));
+                // the unified Background Center: its reply opens the manager
+                self.background_open_on_list = true;
+                self.request_background_list(serve);
             }
             "/stop" => {
                 if rest.is_empty() {
@@ -10872,6 +11281,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.todo_buttons.clear();
                     return false;
                 }
+                // the Background Center's clickable buttons and rows
+                if self.background_manage
+                    && self.viewer.is_none()
+                    && let MouseEventKind::Down(MouseButton::Left) = m.kind
+                {
+                    let pos = Position::new(m.column, m.row);
+                    if let Some((_, action)) = self
+                        .background_buttons
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                        .cloned()
+                    {
+                        self.background_action(serve, action);
+                        return false;
+                    }
+                    if let Some((_, i)) = self
+                        .background_rows
+                        .iter()
+                        .find(|(rect, _)| rect.contains(pos))
+                        .copied()
+                    {
+                        self.background_sel = i;
+                        return false;
+                    }
+                    if !self.manage_area.contains(pos) {
+                        self.close_background_center();
+                    }
+                    return false;
+                }
                 // hover lights the option under the mouse — the ❯ pointer and highlight
                 // follow, like the pickers. The own-answer line is not a choice row, so
                 // typing an answer there is untouched; number+Enter still picks (it has a
@@ -11059,6 +11497,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         _ => {}
                     }
+                } else if self.background_manage {
+                    // the wheel moves the Background Center selection, never the chat
+                    let n = self.background_visible_uids().len();
+                    match m.kind {
+                        MouseEventKind::Moved => {
+                            let pos = Position::new(m.column, m.row);
+                            if let Some(i) = self
+                                .background_rows
+                                .iter()
+                                .find(|(r, _)| r.contains(pos))
+                                .map(|(_, i)| *i)
+                            {
+                                self.background_sel = i;
+                            }
+                        }
+                        MouseEventKind::ScrollUp => {
+                            self.background_sel = self.background_sel.saturating_sub(3)
+                        }
+                        MouseEventKind::ScrollDown => {
+                            self.background_sel =
+                                (self.background_sel + 3).min(n.saturating_sub(1))
+                        }
+                        _ => {}
+                    }
                 } else if self.problems_manage {
                     // the wheel scrolls the /problems list, never the chat behind it
                     let n = self.problem_count();
@@ -11216,6 +11678,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                             // the high-frequency replies, "what's next?"
                                             // first — picking one sends it
                                             self.open_quick_picker();
+                                        }
+                                        RuleLabel::Background => {
+                                            // the BG button opens the Background Center
+                                            self.run_slash("/tasks", serve);
                                         }
                                     }
                                     return false;
@@ -12164,12 +12630,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             // the manager holds the keys while it is up (`/` is the exception)
             return;
         }
+        if self.background_manage && !ctrl && self.background_key(serve, k) {
+            // the Background Center holds the keys while it is up (`/` is the exception)
+            return;
+        }
         // the choices panel navigates only when the input is empty — typing wins
         if self.choices.is_some()
             && !self.choices_collapsed
             && self.input.is_empty()
             && !self.queue_manage
             && !self.todo_manage
+            && !self.problems_manage
+            && !self.background_manage
         {
             match k.code {
                 KeyCode::Up => {
@@ -12232,6 +12704,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && !self.choices_collapsed
             && !self.queue_manage
             && !self.todo_manage
+            && !self.problems_manage
+            && !self.background_manage
             && let Some(c) = &self.choices
             && let Ok(n) = self
                 .input
@@ -12259,6 +12733,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && self.own_answer_focused()
             && !self.queue_manage
             && !self.todo_manage
+            && !self.problems_manage
+            && !self.background_manage
             && self.popup.is_none()
             && self.picker.is_none()
             && self.viewer.is_none()
@@ -13929,6 +14405,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.start_picker = false;
                     self.run_slash("/resume", serve);
                 }
+                // the Background Center's existing work shows in the badge without a prompt
+                // (startup fills history only; reconciliation is not requested here)
+                self.request_background_list(serve);
                 // the idle rule's commit/push labels start from the real state
                 self.refresh_git_state(serve);
             }
@@ -16499,45 +16978,84 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 ),
                                 Tone::Success,
                             );
+                            // the new task shows up in the Background Center at once
+                            self.request_background_list(serve);
                         }
-                        (Pending::Tasks, true) => {
-                            let mut text = t("后台任务：\n\n", "Background tasks:\n\n").to_string();
-                            if let Some(list) = d["tasks"].as_array() {
-                                for t in list {
-                                    let status = t["status"].as_str().unwrap_or("?");
-                                    let mark = match status {
-                                        "running" => "▶",
-                                        "done" => "✓",
-                                        "failed" => "✗",
-                                        _ => "■",
-                                    };
-                                    let prompt: String = t["prompt"]
-                                        .as_str()
-                                        .unwrap_or("")
-                                        .chars()
-                                        .take(40)
-                                        .collect();
-                                    let sess = short_session(t["sessionId"].as_str().unwrap_or(""));
-                                    text.push_str(&tr!(
-                                        "  {mark} {} [{}] {} · {}\n      /resume {} 可查看 · /stop {}\n" | "  {mark} {} [{}] {} · {}\n      /resume {} to view it · /stop {}\n",
-                                        t["id"].as_str().unwrap_or("?"),
-                                        status,
-                                        prompt,
-                                        t["model"].as_str().unwrap_or("?"),
-                                        sess,
-                                        t["id"].as_str().unwrap_or("?"),
-                                    ));
+                        (Pending::BackgroundList, true) => {
+                            self.background_items.clear();
+                            if let Some(list) = d["items"].as_array() {
+                                for v in list {
+                                    if let Ok(item) =
+                                        serde_json::from_value::<BgWorkItem>(v.clone())
+                                    {
+                                        self.background_items.insert(item.uid.clone(), item);
+                                    }
                                 }
                             }
-                            if text.trim() == t("后台任务：", "Background tasks:") {
-                                text.push_str(t(
-                                    "  （空）· /bg <描述> 启动一个",
-                                    "  (none) · /bg <what to do> starts one",
-                                ));
+                            let visible = self.background_visible_uids().len();
+                            self.background_sel =
+                                self.background_sel.min(visible.saturating_sub(1));
+                            if self.background_open_on_list {
+                                self.background_open_on_list = false;
+                                self.close_other_managers(Manager::Background);
+                                self.background_manage = true;
+                                self.viewer = None;
+                                self.background_sel = 0;
                             }
-                            self.viewer =
-                                Some(Viewer::read_only(t("后台任务", "Background tasks"), text));
                         }
+                        (Pending::BackgroundList, false) => {
+                            self.background_open_on_list = false;
+                            self.push(
+                                format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                Tone::Error,
+                            );
+                        }
+                        (Pending::BackgroundShow, true) => {
+                            if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
+                                self.background_items.insert(item.uid.clone(), item.clone());
+                                let log = d["log"].as_str().unwrap_or("").to_string();
+                                let title = tr!(
+                                    "日志 · {}" | "Log · {}",
+                                    if item.id.is_empty() { &item.uid } else { &item.id }
+                                );
+                                self.viewer = Some(Viewer::read_only(title, log));
+                            } else {
+                                self.push(
+                                    format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
+                            }
+                        }
+                        (Pending::BackgroundStop, true) => {
+                            if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
+                                self.background_items.insert(item.uid.clone(), item.clone());
+                                let id = if item.id.is_empty() { &item.uid } else { &item.id };
+                                let note = d["note"].as_str().unwrap_or("").to_string();
+                                let text = if note.is_empty() {
+                                    tr!("已停止后台项 {id}" | "Stopped background item {id}")
+                                } else {
+                                    tr!(
+                                        "已停止后台项 {id} · {note}" | "Stopped background item {id} · {note}"
+                                    )
+                                };
+                                self.push(text, Tone::Success);
+                            } else {
+                                self.push(
+                                    format!("error: {}", r.error.as_deref().unwrap_or("?")),
+                                    Tone::Error,
+                                );
+                            }
+                        }
+                        (Pending::BackgroundMarkRead, true) => {
+                            if let Some(marked) = d["marked"].as_array() {
+                                for uid in marked.iter().filter_map(|v| v.as_str()) {
+                                    if let Some(item) = self.background_items.get_mut(uid) {
+                                        item.unread = false;
+                                    }
+                                }
+                            }
+                        }
+                        (Pending::BackgroundReconcile, _) => {}
                         (Pending::StopTask, true) => {
                             self.push(t("后台任务已停止", "Background task stopped"), Tone::Muted);
                         }
@@ -17410,9 +17928,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if !self.todo_persist {
             return 0;
         }
-        // a manager (todo or queue) holds the box's rule; while one is up the standing
-        // panels do not stack a second copy of the same list above it
-        if self.todo_manage || self.queue_manage {
+        // a manager (todo, queue, problems or background) holds the box's rule; while one is
+        // up the standing panels do not stack a second copy of the same list above it
+        if self.todo_manage || self.queue_manage || self.problems_manage || self.background_manage
+        {
             return 0;
         }
         // while a question is on screen, the panel would only repeat it: the panel waits
@@ -19240,6 +19759,164 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // the queue's always-expanded block: drawn above the input by draw_queue_block,
         // which owns queue_buttons (per-item [改][并入][删], bulk actions, header click)
 
+        // the Background Center: inside the input box, Running / Unread finished / History
+        // sections; each row carries clickable actions (log · session · stop · read · worktree)
+        if self.background_manage && manage_h > 0 {
+            let inner = Rect {
+                x: INPUT_X,
+                y: manage_a.y + 1,
+                width: area.width.saturating_sub(INPUT_X + 2).max(2),
+                height: manage_h,
+            };
+            self.input_spines(
+                f,
+                Rect {
+                    x: 0,
+                    y: inner.y,
+                    width: area.width,
+                    height: manage_h,
+                },
+            );
+            let rows = self.background_panel_rows();
+            self.background_buttons.clear();
+            self.background_rows.clear();
+            if rows.is_empty() {
+                f.render_widget(
+                    Paragraph::new(t(
+                        "没有后台任务 · /bg <描述> 启动一个",
+                        "Nothing in the background · /bg <what to do> starts one",
+                    ))
+                    .style(self.theme.style(Tone::Muted)),
+                    inner,
+                );
+            } else {
+                let uids = self.background_visible_uids();
+                let sel = self.background_sel.min(uids.len().saturating_sub(1));
+                // keep the selected item in the window (no stored offset)
+                let selected_line = {
+                    let mut item_i = 0usize;
+                    let mut line = 0usize;
+                    for (ri, row) in rows.iter().enumerate() {
+                        if let BgPanelRow::Item(uid) = row {
+                            if item_i == sel && uids.get(sel) == Some(uid) {
+                                line = ri;
+                                break;
+                            }
+                            item_i += 1;
+                        }
+                    }
+                    line
+                };
+                let keep = inner.height.max(1) as usize;
+                let start = if rows.len() <= keep {
+                    0
+                } else {
+                    selected_line
+                        .saturating_sub(keep - 1)
+                        .min(rows.len().saturating_sub(keep))
+                };
+                let btn_style = self.theme.style(Tone::Button);
+                let stop_style = self.theme.style(Tone::Warning);
+                let mut item_i = 0usize;
+                for (ri, row) in rows.iter().enumerate() {
+                    let is_item = matches!(row, BgPanelRow::Item(_));
+                    if ri < start || ri >= start + keep {
+                        if is_item {
+                            item_i += 1;
+                        }
+                        continue;
+                    }
+                    let y = inner.y + (ri - start) as u16;
+                    match row {
+                        BgPanelRow::Section(label) => {
+                            f.render_widget(
+                                Paragraph::new(Span::styled(
+                                    format!("── {label} ──"),
+                                    self.theme.style(Tone::Muted),
+                                )),
+                                Rect {
+                                    x: inner.x,
+                                    y,
+                                    width: inner.width,
+                                    height: 1,
+                                },
+                            );
+                        }
+                        BgPanelRow::Item(uid) => {
+                            let Some(it) = self.background_items.get(uid) else {
+                                item_i += 1;
+                                continue;
+                            };
+                            let selected = item_i == sel;
+                            let actions = self.background_row_actions(it);
+                            let buttons_w: u16 = actions
+                                .iter()
+                                .map(|(l, _)| display_width(l) as u16)
+                                .sum::<u16>()
+                                + actions.len().saturating_sub(1) as u16;
+                            let text_w = inner
+                                .width
+                                .saturating_sub(buttons_w.saturating_add(2))
+                                .max(4);
+                            let marker = if selected { "❯ " } else { "  " };
+                            let icon = Self::background_status_icon(it.status, self.ascii);
+                            let kind = Self::background_kind_label(it.kind);
+                            let unread = if it.unread { "• " } else { "" };
+                            let line = format!("{marker}{icon} {kind} {unread}{}", it.title);
+                            let tone = if selected {
+                                Tone::Badge
+                            } else if it.status == BgStatus::Running {
+                                Tone::Text
+                            } else {
+                                Tone::Muted
+                            };
+                            let text_rect = Rect {
+                                x: inner.x,
+                                y,
+                                width: text_w,
+                                height: 1,
+                            };
+                            f.render_widget(
+                                Paragraph::new(clip_to_width(&line, text_w as usize))
+                                    .style(self.theme.style(tone)),
+                                text_rect,
+                            );
+                            self.background_rows.push((text_rect, item_i));
+                            // buttons right-aligned, one column apart
+                            let mut bx = inner.x + inner.width;
+                            for (label, action) in actions.iter().rev() {
+                                let w = display_width(label) as u16;
+                                if w > bx.saturating_sub(inner.x) {
+                                    break;
+                                }
+                                let rect = Rect {
+                                    x: bx - w,
+                                    y,
+                                    width: w,
+                                    height: 1,
+                                };
+                                let style = if matches!(action, BgAction::Stop(_)) {
+                                    stop_style
+                                } else {
+                                    btn_style
+                                };
+                                f.render_widget(
+                                    Paragraph::new(label.clone()).style(style),
+                                    rect,
+                                );
+                                self.background_buttons.push((rect, action.clone()));
+                                bx = rect.x.saturating_sub(1);
+                            }
+                            item_i += 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            self.background_buttons.clear();
+            self.background_rows.clear();
+        }
+
         // the /problems manager: inside the input box, one row per diagnostic the language
         // servers reported for files tango edited; [填入] writes that file's fix request into
         // the draft (nothing is sent), the rule's keys copy or clear the list
@@ -20013,8 +20690,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && manage_h == 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
-        let manage_open =
-            manage_h > 0 && (self.todo_manage || self.queue_manage || self.problems_manage);
+        let manage_open = manage_h > 0
+            && (self.todo_manage
+                || self.queue_manage
+                || self.problems_manage
+                || self.background_manage);
         let pick_open = pick_h > 0 && self.picker.is_some();
         let rule_y = if perm_open {
             perm_a.y
@@ -20029,15 +20709,29 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         } else {
             input_a.y
         };
+        let bg_badge = self.background_badge_text();
+        let bg_visible = self.background_badge_visible();
         let rule_right: Vec<Span<'static>> =
             if perm_open || ack_open || manage_open || pick_open || panel_open {
                 Vec::new()
             } else if let Some(tp) = tip {
-                vec![Span::styled(format!(" {tp} ─"), dash)]
+                let mut items: Vec<Span<'static>> = Vec::new();
+                if let Some(b) = bg_badge.clone() {
+                    items.push(Span::styled(b, self.theme.style(Tone::Button)));
+                    items.push(Span::styled(" · ", dash));
+                    items.push(Span::styled(format!("{tp} ─"), dash));
+                } else {
+                    items.push(Span::styled(format!(" {tp} ─"), dash));
+                }
+                items
             } else if !self.busy {
                 // idle: the git labels (when there is work in them) and always 下一步
                 let label = self.theme.style(Tone::Success);
                 let mut items: Vec<Span<'static>> = Vec::new();
+                // the BG span sits before the actions/next labels in both busy and idle rules
+                if let Some(b) = bg_badge.clone() {
+                    items.push(Span::styled(b, self.theme.style(Tone::Button)));
+                }
                 let sep = |items: &mut Vec<Span<'static>>| {
                     if !items.is_empty() {
                         items.push(Span::styled(" · ", dash));
@@ -20050,12 +20744,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.commit_judged_sig.is_some() && self.commit_judged_sig == self.git_sig;
                 // one actions button collapses commit/push/…; next stays its own label
                 if (self.git_dirty && !commit_retired) || self.git_ahead {
+                    sep(&mut items);
                     items.push(Span::styled(t("动作 ▾", "actions ▾"), label));
                 }
                 sep(&mut items);
                 items.push(Span::styled(t("下一步", "next"), label));
                 items.push(Span::styled(" ─", dash));
                 items
+            } else if let Some(b) = bg_badge.clone() {
+                // busy before the tip rotates: the BG span alone
+                vec![
+                    Span::styled(b, self.theme.style(Tone::Button)),
+                    Span::styled(" ─", dash),
+                ]
             } else {
                 Vec::new()
             };
@@ -20111,6 +20812,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             } else if sp.content == "下一步" || sp.content == "next" {
                 self.rule_label_areas.push((
                     RuleLabel::Next,
+                    Rect {
+                        x: rule_x,
+                        y: rule_y,
+                        width: w,
+                        height: 1,
+                    },
+                ));
+            } else if bg_visible && bg_badge.as_deref() == Some(sp.content.as_ref()) {
+                self.rule_label_areas.push((
+                    RuleLabel::Background,
                     Rect {
                         x: rule_x,
                         y: rule_y,
@@ -31684,6 +32395,14 @@ mod tests {
         (if m <= 2 { y + 1 } else { y }, m, d)
     }
 
+    fn bg_item(uid: &str, id: &str, kind: &str, title: &str, cwd: &str, status: &str) -> Value {
+        json!({
+            "uid": uid, "id": id, "kind": kind, "title": title, "cwd": cwd,
+            "status": status, "startedAt": "2026-12-19T00:00:00Z",
+            "sessionId": Value::Null, "unread": false, "onComplete": "notify"
+        })
+    }
+
     #[test]
     fn bg_tasks_stop_wire_up() {
         let mut app = App::new();
@@ -31695,20 +32414,44 @@ mod tests {
         app.frame(
             json!({"type": "result", "id": sent["id"], "ok": true, "data": {"task": {"id": "abc", "status": "running"}}}), &mut serve);
         assert!(app.lines.iter().any(|l| l.text.contains("abc")));
-
-        app.run_slash("/tasks", &mut serve);
-        let sent2: Value = serde_json::from_str(&serve.sent[1]).unwrap();
-        assert_eq!(sent2["cmd"], "tasks");
+        // the start result refreshes the Background Center list at once
+        let list1: Value = serde_json::from_str(&serve.sent[1]).unwrap();
+        assert_eq!(list1["cmd"], "background_list");
+        assert!(
+            list1.get("allDirs").is_none(),
+            "the start refresh keeps the directory default"
+        );
+        let id1 = list1["id"].as_u64().unwrap();
         app.frame(
-            json!({"type": "result", "id": sent2["id"], "ok": true, "data": {"tasks": [
-                {"id": "abc", "status": "done", "model": "m", "prompt": "后台检查", "sessionId": "sess1"}
-            ]}}), &mut serve);
-        let v = app.viewer.as_ref().unwrap();
-        assert!(v.text.contains("done"));
-        assert!(v.text.contains("后台检查"));
+            json!({"type": "result", "id": id1, "ok": true, "data": {"items": [
+                bg_item("task:abc", "abc", "bg", "后台检查", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+
+        // /tasks asks for the unified list; its reply opens the Background Center
+        app.run_slash("/tasks", &mut serve);
+        let sent2: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent2["cmd"], "background_list");
+        let mut item = bg_item("task:abc", "abc", "bg", "后台检查", "/w", "done");
+        item["sessionId"] = json!("sess1");
+        item["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": sent2["id"], "ok": true,
+                "data": {"items": [item], "running": 0, "unread": 1}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_manage,
+            "the Background Center opened instead of the old list viewer"
+        );
+        assert!(app.viewer.is_none(), "no old-style list viewer");
+        assert!(app.background_items.contains_key("task:abc"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
 
         app.run_slash("/stop abc", &mut serve);
-        let sent3: Value = serde_json::from_str(&serve.sent[2]).unwrap();
+        let sent3: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent3["cmd"], "stop_task");
         assert_eq!(sent3["task"], "abc", "the task id has its own field");
         assert!(
@@ -31726,6 +32469,662 @@ mod tests {
             app.lines.iter().any(|l| l.text.contains("后台任务已停止")),
             "and said so"
         );
+    }
+
+    #[test]
+    fn bg_badge_tracks_running_unread_and_empty_states() {
+        let mut app = App::new();
+        assert_eq!(
+            app.background_badge_text(),
+            None,
+            "no items → hidden"
+        );
+        assert!(!app.background_badge_visible());
+        app.background_items.insert(
+            "task:a".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:a", "id": "a", "kind": "bg", "title": "跑测试", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": false, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "process:1:2".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "process:1:2", "id": "p1", "kind": "process", "title": "tail -f x",
+                "cwd": "/w", "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": false, "onComplete": "continue"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG 2"),
+            "two running → the count"
+        );
+        // one done unread: the badge flips to the unread count (nothing runs any more)
+        app.background_items.get_mut("task:a").unwrap().status = BgStatus::Done;
+        app.background_items.get_mut("task:a").unwrap().unread = true;
+        app.background_items.get_mut("process:1:2").unwrap().status = BgStatus::Done;
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        // read: no badge again
+        app.background_items.get_mut("task:a").unwrap().unread = false;
+        assert_eq!(app.background_badge_text(), None);
+        // a failed read item is a finished one too: unread wins
+        app.background_items.get_mut("task:a").unwrap().status = BgStatus::Failed;
+        app.background_items.get_mut("task:a").unwrap().unread = true;
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+    }
+
+    #[test]
+    fn tasks_opens_the_background_center_not_the_old_viewer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "background_list");
+        assert!(
+            app.background_open_on_list,
+            "the reply is expected to open the panel"
+        );
+        // hello has not run: nothing requested the list before /tasks did
+        assert_eq!(serve.sent.len(), 1);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:b1", "b1", "bg", "跑一次构建", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage, "the panel opened on the reply");
+        assert!(app.viewer.is_none(), "the old /tasks viewer never opens");
+        assert!(app.background_items.contains_key("task:b1"));
+        assert!(!app.background_open_on_list, "consumed once");
+        // the badge cache is filled too, so the rule shows the running count
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        // a failed list does not open anything
+        let mut app2 = App::new();
+        let mut serve2 = Serve::mock();
+        app2.run_slash("/tasks", &mut serve2);
+        let sent: Value = serde_json::from_str(&serve2.sent[0]).unwrap();
+        app2.frame(
+            json!({"type": "result", "id": sent["id"], "ok": false, "error": "boom"}),
+            &mut serve2,
+        );
+        assert!(!app2.background_manage);
+        assert!(app2.lines.iter().any(|l| l.text.contains("boom")));
+    }
+
+    #[test]
+    fn hello_requests_the_background_list_once_and_opens_nothing() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let lists = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "background_list")
+            .count();
+        assert_eq!(lists, 1, "hello fills the badge cache exactly once");
+        assert!(!app.background_open_on_list, "startup never opens the panel");
+        let sent: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:c1", "c1", "bg", "后台任务", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_manage,
+            "existing work shows in the badge without a prompt"
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+    }
+
+    #[test]
+    fn the_bg_start_result_refreshes_the_list() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/bg 巡检", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"task": {"id": "n1", "status": "running"}}}),
+            &mut serve,
+        );
+        let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(
+            last["cmd"], "background_list",
+            "the new task shows up without waiting for /tasks"
+        );
+    }
+
+    #[test]
+    fn the_background_center_panel_has_three_sections_and_actions() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut unread = bg_item("task:d1", "d1", "bg", "写发布说明", "/w", "done");
+        unread["unread"] = json!(true);
+        unread["sessionId"] = json!("sess-9");
+        let mut other = bg_item("task:d2", "d2", "bg", "别的目录的任务", "/other", "done");
+        other["worktree"] = json!("/other");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:d0", "d0", "bg", "跑测试", "/w", "running"),
+                unread,
+                other
+            ], "running": 1, "unread": 1}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        // directory filter: the finished item of /other is history that stays hidden
+        let uids = app.background_visible_uids();
+        assert_eq!(uids, vec!["task:d0", "task:d1"], "running + unread of /w");
+        let rows = app.background_panel_rows();
+        assert!(
+            matches!(&rows[0], BgPanelRow::Section(s) if s.contains("1")),
+            "running section first: {rows:?}"
+        );
+        assert!(
+            matches!(&rows[1], BgPanelRow::Item(u) if u == "task:d0"),
+            "{rows:?}"
+        );
+        assert!(
+            matches!(&rows[2], BgPanelRow::Section(s) if s.contains("1")),
+            "unread finished next: {rows:?}"
+        );
+        assert_eq!(rows.len(), 4, "no history section yet: {rows:?}");
+
+        // d asks for every directory: the request carries allDirs, the other item shows
+        app.key(KeyCode::Char('d').into(), &mut serve);
+        assert!(app.background_all_dirs);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_list");
+        assert_eq!(req["allDirs"], true);
+        assert_eq!(
+            app.background_visible_uids(),
+            vec!["task:d0", "task:d1", "task:d2"],
+            "history now lists the other directory too"
+        );
+        let rows = app.background_panel_rows();
+        assert_eq!(rows.len(), 6, "three sections, one item each: {rows:?}");
+        assert!(
+            matches!(&rows[4], BgPanelRow::Section(s) if s.contains("1")),
+            "history last: {rows:?}"
+        );
+
+        // drawing builds the click targets: one per action, plus the row itself
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen: String = (0..30)
+            .map(|y| {
+                (0..110)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // CJK glyphs take two cells: compare with the spaces collapsed out
+        let tight = screen.replace(' ', "");
+        assert!(tight.contains("──运行中(1)──"), "sections render: {screen}");
+        assert!(tight.contains("──新的完成(1)──"), "{tight}");
+        assert!(tight.contains("──历史(1)──"), "{tight}");
+        assert!(tight.contains("跑测试"));
+        assert!(tight.contains("写发布说明"));
+        assert!(tight.contains("•"), "the unread item is dotted");
+        assert!(tight.contains("[日志]"), "row buttons render");
+        assert!(tight.contains("后台中心(3)"), "the rule names the center");
+        let log = app
+            .background_buttons
+            .iter()
+            .find(|(_, a)| matches!(a, BgAction::Log(u) if u == "task:d0"))
+            .expect("a [日志] button on the running row");
+        assert!(log.0.width > 0);
+        assert!(
+            app.background_buttons
+                .iter()
+                .any(|(_, a)| matches!(a, BgAction::Stop(u) if u == "task:d0")),
+            "a running row can be stopped"
+        );
+        assert!(
+            app.background_buttons
+                .iter()
+                .any(|(_, a)| matches!(a, BgAction::MarkRead(u) if u == "task:d1")),
+            "an unread row can be marked read"
+        );
+        assert!(
+            app.background_buttons
+                .iter()
+                .any(|(_, a)| matches!(a, BgAction::Session(u) if u == "task:d1")),
+            "a row with a session can open it"
+        );
+        assert!(
+            app.background_buttons
+                .iter()
+                .any(|(_, a)| matches!(a, BgAction::Worktree(u) if u == "task:d2")),
+            "a row with a worktree can reveal it"
+        );
+        assert!(
+            !app.background_buttons
+                .iter()
+                .any(|(_, a)| matches!(a, BgAction::Stop(u) if u == "task:d1")),
+            "a finished row has no stop button"
+        );
+        assert_eq!(app.manage_title(), "后台中心 (3) · 全部 · 所有目录");
+        assert!(app.modal_rect.is_none(), "a manager, not a modal");
+    }
+
+    #[test]
+    fn the_background_center_keys_filter_and_act() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut unread_fail = bg_item("task:e2", "e2", "bg", "失败的构建", "/w", "failed");
+        unread_fail["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:e0", "e0", "bg", "跑测试", "/w", "running"),
+                bg_item("task:e1", "e1", "bg", "已完成", "/w", "done"),
+                unread_fail
+            ], "running": 1, "unread": 1}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        assert_eq!(app.background_visible_uids().len(), 3);
+
+        // f cycles all → running → failed → all
+        app.key(KeyCode::Char('f').into(), &mut serve);
+        assert_eq!(app.background_filter, BgFilter::Running);
+        assert_eq!(
+            app.background_visible_uids(),
+            vec!["task:e0"],
+            "only the running one"
+        );
+        app.key(KeyCode::Char('f').into(), &mut serve);
+        assert_eq!(app.background_filter, BgFilter::Failed);
+        assert_eq!(app.background_visible_uids(), vec!["task:e2"]);
+        app.key(KeyCode::Char('f').into(), &mut serve);
+        assert_eq!(app.background_filter, BgFilter::All);
+        assert_eq!(app.background_visible_uids().len(), 3);
+
+        // ↑↓ pick, enter opens the selected row's log (running, unread-failed, history)
+        app.key(KeyCode::Down.into(), &mut serve);
+        assert_eq!(app.background_sel, 1);
+        app.key(KeyCode::Down.into(), &mut serve);
+        assert_eq!(app.background_sel, 2, "the third visible row is the history one");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_show");
+        assert_eq!(req["uid"], "task:e1");
+
+        // the log reply opens the read-only viewer with the tail
+        let id = req["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true,
+                "data": {"uid": "task:e1", "id": "e1", "kind": "bg", "title": "已完成",
+                    "cwd": "/w", "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify", "log": "step 1\nstep 2"}}),
+            &mut serve,
+        );
+        let v = app.viewer.as_ref().expect("the log viewer opened");
+        assert!(v.read_only && v.text.contains("step 2"));
+
+        // r marks the unread row read; the reply clears the marker locally
+        app.viewer = None;
+        app.background_sel = 1;
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_mark_read");
+        assert_eq!(req["uid"], "task:e2");
+        let id = req["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true,
+                "data": {"marked": ["task:e2"], "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_items["task:e2"].unread,
+            "the marker cleared locally"
+        );
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG 1"),
+            "nothing unread any more — the running count takes over"
+        );
+
+        // s stops the running row
+        app.background_sel = 0;
+        app.key(KeyCode::Char('s').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_stop");
+        assert_eq!(req["uid"], "task:e0");
+        let id = req["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true,
+                "data": {"uid": "task:e0", "id": "e0", "kind": "bg", "title": "跑测试",
+                    "cwd": "/w", "status": "stopped", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        assert!(app.background_items["task:e0"].status == BgStatus::Stopped);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("已停止后台项 e0"))
+        );
+
+        // c on a row without a session says so instead of sending a broken request
+        serve.sent.clear();
+        app.key(KeyCode::Char('c').into(), &mut serve);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("没有关联会话")),
+            "no session, no request: {:?}",
+            serve.sent
+        );
+
+        // esc closes; a second esc reaches the interrupt path, not the manager
+        app.key(KeyCode::Esc.into(), &mut serve);
+        assert!(!app.background_manage);
+        assert!(app.background_buttons.is_empty());
+    }
+
+    #[test]
+    fn the_background_center_buttons_are_clickable() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.nvim_preference = "builtin".into();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut with_session = bg_item("task:f1", "f1", "bg", "写文档", "/w", "running");
+        with_session["sessionId"] = json!("sess-77");
+        let mut unread = bg_item("task:f2", "f2", "bg", "完成了的事", "/w", "done");
+        unread["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                with_session, unread
+            ], "running": 1, "unread": 1}}),
+            &mut serve,
+        );
+        let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+
+        // click [会话] on the running row → session_preview goes out
+        let (rect, _) = app
+            .background_buttons
+            .iter()
+            .find(|(_, a)| matches!(a, BgAction::Session(u) if u == "task:f1"))
+            .cloned()
+            .expect("the session button");
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "session_preview");
+        assert_eq!(req["session"], "sess-77");
+
+        // click [已读] on the unread row → background_mark_read
+        term.draw(|f| app.draw(f)).unwrap();
+        let (rect, _) = app
+            .background_buttons
+            .iter()
+            .find(|(_, a)| matches!(a, BgAction::MarkRead(u) if u == "task:f2"))
+            .cloned()
+            .expect("the mark-read button");
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_mark_read");
+        assert_eq!(req["uid"], "task:f2");
+
+        // a click on a row's text only moves the ❯; a click outside closes the manager
+        term.draw(|f| app.draw(f)).unwrap();
+        let (row_rect, row) = app.background_rows[0].clone();
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: row_rect.x + 2,
+                row: row_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        assert!(app.background_manage, "a row click is a pick, not a close");
+        assert_eq!(app.background_sel, row);
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 2,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        assert!(!app.background_manage, "a click outside closed the manager");
+    }
+
+    #[test]
+    fn the_background_center_suppresses_the_choices_panel_like_other_managers() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "?choice\n1. 甲\n2. 乙".into();
+        app.commit_stream();
+        assert!(app.choices.is_some() && !app.choices_collapsed);
+        app.background_items.insert(
+            "task:i1".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:i1", "id": "i1", "kind": "bg", "title": "跑测试", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": false, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.background_items.insert(
+            "task:i2".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:i2", "id": "i2", "kind": "bg", "title": "跑第二次", "cwd": "/w",
+                "status": "running", "startedAt": "2026-12-19T00:01:00Z",
+                "unread": false, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.background_manage = true;
+        // the manager holds the keys: ↑↓ move its selection, enter opens the row's log —
+        // none of that reaches the choices panel
+        app.key(KeyCode::Down.into(), &mut serve);
+        assert_eq!(app.background_sel, 1);
+        assert_eq!(app.choices.as_ref().unwrap().sel, 0, "the panel did not move");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_show", "enter acted on the row");
+        // and a lone option number + enter is likewise the manager's (its keys ran first)
+        // while the panel stays parked for when the manager closes
+        assert!(app.choices.is_some(), "the question stays parked");
+    }
+
+    #[test]
+    fn only_one_manager_owns_the_box_and_background_takes_the_rule() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/todo 记一条", &mut serve);
+        app.run_slash("/todo", &mut serve);
+        assert!(app.todo_manage);
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "background_list");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:g1", "g1", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_manage && !app.todo_manage,
+            "the Background Center took the box's rule"
+        );
+    }
+
+    #[test]
+    fn the_bg_button_on_the_rule_opens_the_center() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:h1", "h1", "bg", "跑测试", "/w", "running"),
+                bg_item("task:h2", "h2", "bg", "跑第二次", "/w", "running")
+            ], "running": 2, "unread": 0}}),
+            &mut serve,
+        );
+        app.background_manage = false; // the badge is what this test is about
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let (label, rect) = app
+            .rule_label_areas
+            .iter()
+            .find(|(l, _)| *l == RuleLabel::Background)
+            .cloned()
+            .expect("the BG span is a clickable rule label");
+        assert!(rect.width > 0, "with a real width: {rect:?}");
+        let rule: String = (0..100u16)
+            .map(|x| term.backend().buffer()[(x, rect.y)].symbol())
+            .collect();
+        assert!(rule.contains("BG 2"), "the running count shows: {rule}");
+        // CJK glyphs take two cells: compare on the space-collapsed rule
+        let tight = rule.replace(' ', "");
+        let bg_at = tight.find("BG2").expect("BG 2 in the rule");
+        let next_at = tight.find("下一步").expect("下一步 in the rule");
+        assert!(bg_at < next_at, "the BG span sits before 下一步: {tight}");
+        assert_eq!(label, RuleLabel::Background);
+        // clicking it opens the Background Center
+        app.handle(
+            Event::Mouse(crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            &mut serve,
+        );
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_list");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true, "data": {"items": [
+                bg_item("task:h1", "h1", "bg", "跑测试", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage, "the click opened the center");
+        // busy rule: the BG span rides before the rotating tip too (the center closed again
+        // so the work rule is back on the input box's top row)
+        app.background_manage = false;
+        app.busy = true;
+        app.turn_started = Some(std::time::Instant::now() - std::time::Duration::from_secs(40));
+        term.draw(|f| app.draw(f)).unwrap();
+        let rule: String = (0..100u16)
+            .map(|x| term.backend().buffer()[(x, app.input_area.y)].symbol())
+            .collect();
+        assert!(rule.contains("BG 1"), "busy rule carries the badge: {rule}");
+    }
+
+    #[test]
+    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    fn background_center_panel_screenshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut unread = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "done");
+        unread["unread"] = json!(true);
+        unread["sessionId"] = json!("a1b2c3d4e5f67890");
+        let mut failed = bg_item("task:s3", "s3", "bg", "跑 e2e 验收", "/w", "failed");
+        failed["unread"] = json!(true);
+        let mut history = bg_item("task:s4", "s4", "bg", "整理依赖", "/w", "done");
+        history["worktree"] = json!("/w/bg-s4");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:s1", "s1", "bg", "跑 cargo test 全量回归", "/w", "running"),
+                bg_item("process:7712:1766100000", "7712", "process", "aria2c weights.tar", "/w", "running"),
+                unread,
+                failed,
+                history,
+                bg_item("task:s5", "s5", "bg", "上周的索引", "/other", "stopped")
+            ], "running": 2, "unread": 2}}),
+            &mut serve,
+        );
+        app.background_all_dirs = true;
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let css = |c: ratatui::style::Color, default: &str| -> String {
+            match c {
+                ratatui::style::Color::Black => "#000000",
+                ratatui::style::Color::White => "#ffffff",
+                ratatui::style::Color::Gray => "#aaaaaa",
+                ratatui::style::Color::DarkGray => "#555555",
+                ratatui::style::Color::Red => "#ff5555",
+                ratatui::style::Color::Green => "#55ff55",
+                ratatui::style::Color::Yellow => "#ffff55",
+                ratatui::style::Color::Blue => "#5555ff",
+                ratatui::style::Color::Magenta => "#ff55ff",
+                ratatui::style::Color::Cyan => "#55ffff",
+                _ => default,
+            }
+            .to_string()
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..24 {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..100 {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+        std::fs::write("/tmp/tango-shots/background-center.html", html).unwrap();
     }
 
     #[test]
@@ -37448,6 +38847,7 @@ mod tests {
             }),
             ("queue", |a| a.queue_manage = true),
             ("problems", |a| a.problems_manage = true),
+            ("background", |a| a.background_manage = true),
             ("history popup", |a| {
                 a.push_user("第一问");
                 a.open_history();
@@ -37471,6 +38871,7 @@ mod tests {
                     && app.popup.is_none()
                     && !app.queue_manage
                     && !app.problems_manage
+                    && !app.background_manage
                     && app.prompt_menu.is_none()
                     && (app.choices.is_none() || app.choices_collapsed),
                 "{name}: the dialog is still open"

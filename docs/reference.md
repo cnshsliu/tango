@@ -870,8 +870,9 @@ back when they exit.
 
 ## Background processes
 
-Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` lists background work and
-`/stop <id>` ends it. A finished shell background process is also announced to the UI at once (a
+Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` opens the Background
+Center over all of it (running, unread finished, history) and `/stop <id>` ends a task. A
+finished shell background process is also announced to the UI at once (a
 `✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
 line. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,
