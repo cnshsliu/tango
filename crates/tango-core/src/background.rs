@@ -96,7 +96,9 @@ fn process_status(exit: Option<i64>, signal: Option<&str>) -> BgStatus {
 
 /// Project a live shell background process (`processes::BgProcess`) into the unified item
 /// model. A running process is `Running`; a finished one is `Stopped` when it was killed by a
-/// signal, `Done` on exit 0, `Failed` otherwise. A live row has no end time yet.
+/// signal, `Done` on exit 0, `Failed` otherwise. A live row has no end time yet: `ended_at` is
+/// always `None` here (`BgProcess` carries no end timestamp) and is filled from the persisted
+/// `bgresults` line by [`merge_process_history`] when one exists.
 pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
     let status = if !p.done {
         BgStatus::Running
@@ -125,6 +127,12 @@ pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
 /// is `process_uid(pid, startedAt)`, the same uid as the live process it came from, so the two
 /// collapse into one item in [`merge_process_history`]. A line without a pid or start time has
 /// no stable identity and is `Unknown`.
+///
+/// Malformed or legacy lines (a missing or wrong-typed pid/start time, a pid beyond `u32`)
+/// take the best-effort fallback uid `process-result:{id}:{endedAt}`. That uid is not stable
+/// across re-records of the same process: two lines with a different `id`/`endedAt` that both
+/// lack an identity do not collapse. Such lines are always `Unknown` and never merge into a
+/// live item (a live item's uid is `process_uid`, never this form).
 pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
     let pid = result.get("pid").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
     let started = result.get("startedAt").and_then(|v| v.as_u64());
@@ -141,7 +149,8 @@ pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
     };
     let uid = match (pid, started) {
         (Some(pid), Some(started_at)) => process_uid(pid, started_at),
-        _ => format!("process-result:{id}:{}", result.get("endedAt").and_then(|v| v.as_u64()).unwrap_or(0)),
+        // Best-effort identity for malformed or legacy lines only; not stable across re-records.
+        _ => format!("process-result:{id}:{}", ended.unwrap_or(0)),
     };
     BgWorkItem {
         uid,
@@ -1178,6 +1187,80 @@ mod tests {
     }
 
     #[test]
+    fn result_item_falls_back_to_unknown_for_lines_without_identity() {
+        // An empty object: no panic, Unknown, the zero fallback uid, empty strings and no pid.
+        let empty = result_item(&json!({}));
+        assert_eq!(empty.uid, "process-result::0");
+        assert_eq!(empty.id, "");
+        assert_eq!(empty.kind, BgKind::Process);
+        assert_eq!(empty.status, BgStatus::Unknown);
+        assert_eq!(empty.title, "");
+        assert_eq!(empty.cwd, "");
+        assert_eq!(empty.started_at, "");
+        assert_eq!(empty.ended_at, None);
+        assert_eq!(empty.pid, None);
+        assert_eq!(
+            empty.log_file,
+            Some(crate::bgresults::file_for("").to_string_lossy().into_owned())
+        );
+
+        // An id but no pid or start time: the fallback uid names the id and the missing end (0).
+        let id_only = result_item(&json!({"id": "p7"}));
+        assert_eq!(id_only.uid, "process-result:p7:0");
+        assert_eq!(id_only.status, BgStatus::Unknown);
+        assert_eq!(id_only.pid, None);
+        assert_eq!(id_only.ended_at, None);
+
+        // Wrong-typed fields are ignored, not panicked on: no pid, so no stable identity.
+        let wrong_types = result_item(&json!({"id": "p7", "pid": "oops", "startedAt": "1000"}));
+        assert_eq!(wrong_types.uid, "process-result:p7:0");
+        assert_eq!(wrong_types.status, BgStatus::Unknown);
+        assert_eq!(wrong_types.pid, None);
+        assert_eq!(wrong_types.started_at, "");
+
+        // A pid beyond u32 does not fit, so it is treated as missing identity too.
+        let overflow = result_item(&json!({"pid": 4294967296u64, "startedAt": 1, "exit": 0}));
+        assert_eq!(overflow.uid, "process-result::0");
+        assert_eq!(overflow.status, BgStatus::Unknown);
+        assert_eq!(overflow.pid, None);
+
+        // A string exit is not an exit code: the line cannot establish a final status.
+        let string_exit = result_item(&json!({"id": "p7", "pid": 1, "startedAt": 1, "exit": "0"}));
+        assert_eq!(string_exit.uid, "process:1:1");
+        assert_eq!(string_exit.status, BgStatus::Unknown);
+        assert_eq!(string_exit.ended_at, None);
+    }
+
+    #[test]
+    fn result_item_computes_status_and_treats_an_empty_signal_as_none() {
+        // Status is derived from exit/signal: a `status` key on the line is ignored, and a line
+        // that only carries `"status"` has no exit or signal, so it is Unknown.
+        let claimed = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "status": "running"}));
+        assert_eq!(claimed.status, BgStatus::Unknown);
+        let claimed_done = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "status": "done", "exit": 3}));
+        assert_eq!(claimed_done.status, BgStatus::Failed);
+
+        // An empty signal string (what serde writes for `Option<String>::None`) is no signal in
+        // `process_status`: it never yields Stopped, so exit decides between Done and Failed.
+        let empty_signal_done = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "exit": 0, "signal": ""}));
+        assert_eq!(empty_signal_done.status, BgStatus::Done);
+        let empty_signal_failed = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "exit": 1, "signal": ""}));
+        assert_eq!(empty_signal_failed.status, BgStatus::Failed);
+        // With no exit, the presence of a `signal` key (even empty) is what keeps the line out of
+        // the Unknown branch of `result_item`; the empty string is then "no signal", so there is
+        // no exit 0 to make it Done and it falls through to Failed. (Empty signal never yields
+        // Stopped; `process_status` only returns Stopped for a non-empty signal.)
+        let empty_signal_no_exit = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "signal": ""}));
+        assert_eq!(empty_signal_no_exit.status, BgStatus::Failed);
+        // Contrast: no `signal` key at all and no exit is Unknown (the guard in result_item).
+        let no_exit_no_signal = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1}));
+        assert_eq!(no_exit_no_signal.status, BgStatus::Unknown);
+        // A non-empty signal wins over exit 0.
+        let real_signal = result_item(&json!({"id": "p1", "pid": 1, "startedAt": 1, "exit": 0, "signal": "SIGINT"}));
+        assert_eq!(real_signal.status, BgStatus::Stopped);
+    }
+
+    #[test]
     fn process_and_its_result_collapse_to_one_item_with_ended_at() {
         let mut p = proc("p1", 42, 1_766_000_000_000);
         p.done = true;
@@ -1195,13 +1278,71 @@ mod tests {
     }
 
     #[test]
-    fn merge_fills_end_time_and_final_status_for_a_still_running_live_row() {
+    fn merge_fills_end_time_and_signal_status_for_a_live_row() {
+        // The live row still says running, but history recorded a SIGTERM: status and end time
+        // both come from the history line.
         let live = vec![process_item(&proc("p1", 42, 1000))];
         let results = vec![result_line("p1", 42, 1000, None, Some("SIGTERM"), 5000)];
         let merged = merge_process_history(live, results);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].status, BgStatus::Stopped);
         assert_eq!(merged[0].ended_at, Some(iso_ms(5000)));
+    }
+
+    #[test]
+    fn merge_keeps_a_live_running_row_running_when_history_has_no_final_status() {
+        // A history line with neither exit nor signal cannot establish how the process ended,
+        // so it projects as Unknown, and that Unknown must not overwrite the live Running
+        // status. The end time it carries is still applied.
+        let live = vec![process_item(&proc("p1", 42, 1000))];
+        let results = vec![json!({"id": "p1", "pid": 42, "cwd": "/tmp/project", "startedAt": 1000, "endedAt": 5000})];
+        let projected = result_item(&results[0]);
+        assert_eq!(projected.uid, "process:42:1000");
+        assert_eq!(projected.status, BgStatus::Unknown);
+        assert_eq!(projected.ended_at, Some(iso_ms(5000)));
+
+        let merged = merge_process_history(live, results);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].uid, "process:42:1000");
+        assert_eq!(merged[0].status, BgStatus::Running);
+        assert_eq!(merged[0].ended_at, Some(iso_ms(5000)));
+    }
+
+    #[test]
+    fn merge_places_orphan_history_lines_after_live_items_and_collapses_identical_ones() {
+        let live = vec![
+            process_item(&proc("p1", 42, 1000)),
+            process_item(&proc("p2", 43, 1500)),
+        ];
+        // An orphan (no live row, and no pid/startedAt so only the fallback uid identifies it)
+        // alongside a live item's own history line. The orphan is listed the same way twice.
+        let orphan = json!({"id": "p7", "command": "make deploy", "cwd": "/srv/app", "exit": 1, "endedAt": 3000});
+        let results = vec![
+            orphan.clone(),
+            result_line("p1", 42, 1000, Some(0), None, 2000),
+            orphan,
+        ];
+        let merged = merge_process_history(live, results);
+        let uids: Vec<&str> = merged.iter().map(|i| i.uid.as_str()).collect();
+        assert_eq!(
+            uids,
+            vec!["process:42:1000", "process:43:1500", "process-result:p7:3000"]
+        );
+        assert_eq!(merged[0].status, BgStatus::Done);
+        assert_eq!(merged[0].ended_at, Some(iso_ms(2000)));
+        // The live item with no history is untouched.
+        assert_eq!(merged[1].status, BgStatus::Running);
+        assert_eq!(merged[1].ended_at, None);
+        // The orphan: one item, Unknown, appended after every live item.
+        assert_eq!(merged[2].id, "p7");
+        assert_eq!(merged[2].kind, BgKind::Process);
+        assert_eq!(merged[2].title, "make deploy");
+        assert_eq!(merged[2].cwd, "/srv/app");
+        assert_eq!(merged[2].status, BgStatus::Unknown);
+        assert_eq!(merged[2].started_at, "");
+        assert_eq!(merged[2].ended_at, Some(iso_ms(3000)));
+        assert_eq!(merged[2].pid, None);
+        assert!(!merged[2].unread);
     }
 
     #[test]
