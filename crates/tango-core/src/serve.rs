@@ -107,9 +107,10 @@ pub struct Serve {
     me: Mutex<std::sync::Weak<Serve>>,
     bg_watch: Shared<Vec<(String, String)>>,
     subagent_prompts: Shared<HashMap<String, String>>,
-    /// live `task` workers by uid, shared with the `SubCtx` the task runner holds; the
-    /// Background Center overlays it on the worker session history (see `background::merge_workers`)
-    background_workers: Shared<std::collections::BTreeMap<String, crate::background::BgWorkItem>>,
+    /// The Background Center: durable coordination plus the live `task` worker book by uid,
+    /// shared with the `SubCtx` the task runner holds (the Center overlays it on the worker
+    /// session history, see `background::merge_workers`).
+    background: background::BackgroundCenter,
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
     /// shell background processes already announced as finished (so the live notice fires once)
     seen_bg_procs: Shared<std::collections::HashSet<String>>,
@@ -2034,7 +2035,7 @@ pub fn run(mut args: Args) -> i32 {
         me: Default::default(),
         bg_watch: Default::default(),
         subagent_prompts: Default::default(),
-        background_workers: Default::default(),
+        background: background::BackgroundCenter::new(Default::default()),
         seen_subtasks: Default::default(),
         seen_bg_procs: Default::default(),
         checking_subtasks: AtomicBool::new(false),
@@ -3103,6 +3104,7 @@ impl Serve {
             other => {
                 if !(self.misc_queued(cmd, other)
                     || self.task_cmds(cmd, other)
+                    || background::background_cmds(self, cmd, other)
                     || self.tool_cmds(cmd, other)
                     || self.more_cmds(cmd, other)
                     || self.session_cmds(cmd, other)
@@ -3173,6 +3175,10 @@ const IMMEDIATE: &[&str] = &[
     "worktree_list",
     "worktree_merge",
     "worktree_remove",
+    "background_list",
+    "background_show",
+    "background_mark_read",
+    "background_stop",
     "sessions",
     "session_preview",
     "session_resolve",
@@ -3242,7 +3248,7 @@ fn run_serve(
             running: Default::default(),
             emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
             max_turns,
-            workers: sv.background_workers.clone(),
+            workers: sv.background.workers.clone(),
         })
     };
     let tools = crate::host::Toolset {
@@ -3811,6 +3817,8 @@ impl Serve {
 
 #[path = "serve_ask.rs"]
 mod ask;
+#[path = "serve_background.rs"]
+mod background;
 #[path = "serve_cmds.rs"]
 mod cmds;
 #[path = "serve_more.rs"]

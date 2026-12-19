@@ -584,6 +584,7 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
 `rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
+`background_list` (every Background Center item — live shell processes, `bgresults` history, the `bg`/subagent task registry, persisted `task` worker sessions — one entry per `uid`, with `running` and `unread` counts; `allDirs: true` widens the read to every directory), `background_show` (one item by `uid` plus a bounded, redacted log tail in `log`), `background_mark_read` (`uid`, or every unread item when omitted; saved before replying), `background_stop` (one item by `uid`; a finished process or a task worker is a no-op that returns its status, a reused pid is never killed),
 `worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
 `debug_zip`, `context`, `config_show`, `permissions_add`/`permissions_list`/`permissions_remove`,
