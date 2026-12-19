@@ -107,6 +107,9 @@ pub struct Serve {
     me: Mutex<std::sync::Weak<Serve>>,
     bg_watch: Shared<Vec<(String, String)>>,
     subagent_prompts: Shared<HashMap<String, String>>,
+    /// live `task` workers by uid, shared with the `SubCtx` the task runner holds; the
+    /// Background Center overlays it on the worker session history (see `host::merge_workers`)
+    background_workers: Shared<std::collections::BTreeMap<String, crate::background::BgWorkItem>>,
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
     /// shell background processes already announced as finished (so the live notice fires once)
     seen_bg_procs: Shared<std::collections::HashSet<String>>,
@@ -2031,6 +2034,7 @@ pub fn run(mut args: Args) -> i32 {
         me: Default::default(),
         bg_watch: Default::default(),
         subagent_prompts: Default::default(),
+        background_workers: Default::default(),
         seen_subtasks: Default::default(),
         seen_bg_procs: Default::default(),
         checking_subtasks: AtomicBool::new(false),
@@ -3238,6 +3242,7 @@ fn run_serve(
             running: Default::default(),
             emit: Arc::new(move |name: &str, p: Value| svc.on_task_event(name, p)),
             max_turns,
+            workers: sv.background_workers.clone(),
         })
     };
     let tools = crate::host::Toolset {

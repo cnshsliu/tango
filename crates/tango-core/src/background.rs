@@ -200,6 +200,104 @@ pub fn merge_process_history(live: Vec<BgWorkItem>, results: Vec<serde_json::Val
     items
 }
 
+/// Project one row of the `bg` task registry (`bgtask::read_all`) into the unified item model.
+/// A row without `parent` is the `bg` tool's background prompt (`Bg`); a row with `parent` is a
+/// registered sub-agent (`Subagent`). Both report their completion to the model channel.
+/// `worktree` wins as the cwd (the task runs there), falling back to `cwd`. The registry never
+/// records an unread marker; coordination owns that.
+pub fn registry_item(t: &serde_json::Value) -> BgWorkItem {
+    let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let kind = match t.get("parent").and_then(|v| v.as_str()) {
+        Some(_) => BgKind::Subagent,
+        None => BgKind::Bg,
+    };
+    let status = match t.get("status").and_then(|v| v.as_str()) {
+        Some("running") => BgStatus::Running,
+        Some("done") => BgStatus::Done,
+        Some("failed") => BgStatus::Failed,
+        Some("stopped") => BgStatus::Stopped,
+        _ => BgStatus::Unknown,
+    };
+    let id = s("id");
+    let worktree = t.get("worktree").and_then(|v| v.as_str()).map(String::from);
+    let cwd = match worktree {
+        Some(_) => s("worktree"),
+        None => s("cwd"),
+    };
+    let pid = t
+        .get("pid")
+        .and_then(|v| v.as_i64())
+        .and_then(|n| u32::try_from(n).ok());
+    BgWorkItem {
+        uid: format!("task:{id}"),
+        id,
+        kind,
+        title: match t.get("prompt").and_then(|v| v.as_str()).filter(|p| !p.is_empty()) {
+            Some(p) => p.to_string(),
+            None => s("name"),
+        },
+        cwd,
+        status,
+        started_at: s("startedAt"),
+        ended_at: t.get("endedAt").and_then(|v| v.as_str()).map(String::from),
+        pid,
+        session_id: t.get("sessionId").and_then(|v| v.as_str()).map(String::from),
+        worktree,
+        log_file: t.get("logFile").and_then(|v| v.as_str()).map(String::from),
+        unread: false,
+        on_complete: OnComplete::Notify,
+    }
+}
+
+/// Project a persisted `task` worker session's meta line into the unified item model. A session
+/// file is history, not evidence of a live worker, so the status is always `Unknown`; a worker
+/// that is still running is overlaid from the live book by [`merge_workers`]. Its identity pairs
+/// the parent session with the worker's own session id, and its log is that session's transcript.
+pub fn worker_session_item(meta: &serde_json::Value) -> BgWorkItem {
+    let s = |k: &str| meta.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let parent = s("parent");
+    let id = s("id");
+    let log = crate::paths::sessions_dir().join(format!("{id}.jsonl"));
+    BgWorkItem {
+        uid: format!("worker:{parent}:{id}"),
+        id: id.clone(),
+        kind: BgKind::Task,
+        title: s("name"),
+        cwd: s("cwd"),
+        status: BgStatus::Unknown,
+        started_at: s("createdAt"),
+        ended_at: None,
+        pid: None,
+        session_id: Some(id),
+        worktree: None,
+        log_file: Some(log.to_string_lossy().into_owned()),
+        unread: false,
+        on_complete: OnComplete::Notify,
+    }
+}
+
+/// Combine live `task` workers with persisted worker sessions. A live worker replaces the history
+/// row with the same session id (whatever parent uid either carries), so a worker is never shown
+/// twice; live workers keep their order and history-only rows follow. History rows sharing a
+/// session id seen live are dropped, and duplicate history rows are kept as they came.
+pub fn merge_workers(
+    live: &BTreeMap<String, BgWorkItem>,
+    sessions: Vec<BgWorkItem>,
+) -> Vec<BgWorkItem> {
+    let live_keys: std::collections::BTreeSet<&str> = live
+        .values()
+        .filter_map(|w| w.session_id.as_deref().or(Some(w.id.as_str())))
+        .collect();
+    let mut items: Vec<BgWorkItem> = live.values().cloned().collect();
+    for row in sessions {
+        let key = row.session_id.as_deref().unwrap_or(row.id.as_str());
+        if !live_keys.contains(key) {
+            items.push(row);
+        }
+    }
+    items
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Entry {
     #[serde(default)]
@@ -609,7 +707,7 @@ fn write_corrupt_backup(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{json, Value};
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1374,5 +1472,175 @@ mod tests {
         let merged = merge_process_history(vec![process_item(&proc("p1", 44, 1000))], vec![]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].status, BgStatus::Running);
+    }
+
+    fn registry_task(extra: Value) -> Value {
+        let mut t = json!({
+            "id": "bg-abc123",
+            "name": "task: inspect",
+            "prompt": "look at the parser and report the bug",
+            "worktree": "/tmp/wt/bg-abc123",
+            "pid": 4242,
+            "logFile": "/tmp/tango/bg-logs/bg-abc123.jsonl",
+            "status": "running",
+            "startedAt": "2026-12-18T10:00:00.000Z",
+            "command": "tango serve --cwd /tmp/wt/bg-abc123"
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        t
+    }
+
+    /// A registry row without `parent` is the `bg` tool's background prompt; with `parent` it is
+    /// a registered sub-agent. Both report completion to the model channel.
+    #[test]
+    fn registry_row_projects_kind_by_parent_and_always_notifies() {
+        let bg = registry_item(&registry_task(json!({})));
+        assert_eq!(bg.uid, "task:bg-abc123");
+        assert_eq!(bg.kind, BgKind::Bg);
+        assert_eq!(bg.id, "bg-abc123");
+        assert_eq!(bg.title, "look at the parser and report the bug");
+        assert_eq!(bg.cwd, "/tmp/wt/bg-abc123");
+        assert_eq!(bg.status, BgStatus::Running);
+        assert_eq!(bg.started_at, "2026-12-18T10:00:00.000Z");
+        assert_eq!(bg.ended_at, None);
+        assert_eq!(bg.pid, Some(4242));
+        assert_eq!(bg.session_id, None);
+        assert_eq!(bg.worktree.as_deref(), Some("/tmp/wt/bg-abc123"));
+        assert_eq!(bg.log_file.as_deref(), Some("/tmp/tango/bg-logs/bg-abc123.jsonl"));
+        assert!(!bg.unread);
+        assert_eq!(bg.on_complete, OnComplete::Notify);
+
+        // An explicit null `parent` is absent: still `Bg`.
+        let null_parent = registry_item(&registry_task(json!({"parent": null})));
+        assert_eq!(null_parent.kind, BgKind::Bg);
+
+        let sub = registry_item(&registry_task(json!({"parent": "sess-parent-1"})));
+        assert_eq!(sub.uid, "task:bg-abc123");
+        assert_eq!(sub.kind, BgKind::Subagent);
+        assert_eq!(sub.on_complete, OnComplete::Notify);
+    }
+
+    /// Registry status strings map onto the model; an unrecognized or missing one is `Unknown`,
+    /// never treated as running. Title falls back to `name`, cwd to `cwd`, pid below 0 is none.
+    #[test]
+    fn registry_row_maps_status_and_fallbacks() {
+        let cases = [
+            ("running", BgStatus::Running),
+            ("done", BgStatus::Done),
+            ("failed", BgStatus::Failed),
+            ("stopped", BgStatus::Stopped),
+            ("mystery", BgStatus::Unknown),
+        ];
+        for (raw, want) in cases {
+            let item = registry_item(&registry_task(json!({"status": raw})));
+            assert_eq!(item.status, want, "status {raw}");
+        }
+        let missing = registry_task(json!({}));
+        let mut t = missing.clone();
+        t.as_object_mut().unwrap().remove("status");
+        assert_eq!(registry_item(&t).status, BgStatus::Unknown);
+
+        let mut t = missing.clone();
+        t.as_object_mut().unwrap().remove("prompt");
+        t["name"] = json!("named task");
+        assert_eq!(registry_item(&t).title, "named task");
+
+        let mut t = missing.clone();
+        t.as_object_mut().unwrap().remove("worktree");
+        t["cwd"] = json!("/srv/project");
+        let item = registry_item(&t);
+        assert_eq!(item.cwd, "/srv/project");
+        assert_eq!(item.worktree, None);
+
+        let mut t = missing.clone();
+        t.as_object_mut().unwrap().remove("worktree");
+        assert_eq!(registry_item(&t).cwd, "");
+
+        let mut t = missing.clone();
+        t["pid"] = json!(-1);
+        assert_eq!(registry_item(&t).pid, None);
+        t["pid"] = json!(7);
+        assert_eq!(registry_item(&t).pid, Some(7));
+
+        let mut t = missing.clone();
+        t["endedAt"] = json!("2026-12-18T10:05:00.000Z");
+        t["sessionId"] = json!("sess-child-1");
+        let item = registry_item(&t);
+        assert_eq!(item.ended_at.as_deref(), Some("2026-12-18T10:05:00.000Z"));
+        assert_eq!(item.session_id.as_deref(), Some("sess-child-1"));
+    }
+
+    /// A persisted worker session is history: its identity is the parent plus its own session id,
+    /// its status is `Unknown` (a session file never proves the worker is running), and its log
+    /// is the session's own transcript under the sessions directory.
+    #[test]
+    fn worker_session_projects_history_item() {
+        let meta = json!({
+            "kind": "meta",
+            "id": "a1b2c3d4-worker",
+            "name": "task: inspect",
+            "cwd": "/srv/project",
+            "createdAt": "2026-12-18T11:00:00.000Z",
+            "parent": "sess-parent-9",
+            "branch": "tango/bg"
+        });
+        let item = worker_session_item(&meta);
+        assert_eq!(item.uid, "worker:sess-parent-9:a1b2c3d4-worker");
+        assert_eq!(item.kind, BgKind::Task);
+        assert_eq!(item.id, "a1b2c3d4-worker");
+        assert_eq!(item.title, "task: inspect");
+        assert_eq!(item.cwd, "/srv/project");
+        assert_eq!(item.status, BgStatus::Unknown);
+        assert_eq!(item.started_at, "2026-12-18T11:00:00.000Z");
+        assert_eq!(item.ended_at, None);
+        assert_eq!(item.pid, None);
+        assert_eq!(item.session_id.as_deref(), Some("a1b2c3d4-worker"));
+        assert_eq!(item.worktree, None);
+        let want_log = crate::paths::sessions_dir().join("a1b2c3d4-worker.jsonl");
+        assert_eq!(item.log_file.as_deref(), Some(want_log.to_string_lossy().as_ref()));
+        assert!(!item.unread);
+        assert_eq!(item.on_complete, OnComplete::Notify);
+    }
+
+    /// A live worker replaces its persisted session row (matched by session id, whatever parent
+    /// uid the live item carries) and keeps its place in the live order; history-only rows follow.
+    #[test]
+    fn merge_workers_live_overrides_history_by_session_id() {
+        let hist_old = worker_session_item(&json!({
+            "id": "w-old", "name": "task: old", "cwd": "/p", "createdAt": "t0", "parent": "p"
+        }));
+        let hist_live = worker_session_item(&json!({
+            "id": "w-live", "name": "task: live", "cwd": "/p", "createdAt": "t1", "parent": "p"
+        }));
+        let hist_dup = worker_session_item(&json!({
+            "id": "w-live", "name": "task: live", "cwd": "/p", "createdAt": "t1", "parent": "p"
+        }));
+        let mut live = worker_session_item(&json!({
+            "id": "w-live", "name": "task: live", "cwd": "/p", "createdAt": "t1", "parent": "p"
+        }));
+        live.uid = "worker:other-parent:w-live".into();
+        live.status = BgStatus::Running;
+        live.title = "task: live (running)".into();
+        let mut live_only = live.clone();
+        live_only.session_id = Some("w-fresh".into());
+        live_only.id = "w-fresh".into();
+        live_only.uid = "worker:p:w-fresh".into();
+
+        let live_map: BTreeMap<String, BgWorkItem> = [(live.uid.clone(), live.clone())]
+            .into_iter()
+            .chain([(live_only.uid.clone(), live_only.clone())])
+            .collect();
+        let merged = merge_workers(&live_map, vec![hist_old.clone(), hist_live, hist_dup]);
+
+        let uids: Vec<&str> = merged.iter().map(|i| i.uid.as_str()).collect();
+        assert_eq!(uids, vec!["worker:other-parent:w-live", "worker:p:w-fresh", hist_old.uid.as_str()]);
+        assert_eq!(merged[0], live);
+        assert_eq!(merged[1], live_only);
+
+        // With no live workers, history passes through untouched.
+        let merged = merge_workers(&BTreeMap::new(), vec![hist_old.clone()]);
+        assert_eq!(merged, vec![hist_old]);
     }
 }

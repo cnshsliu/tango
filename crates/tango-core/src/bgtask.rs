@@ -74,7 +74,7 @@ fn alive(t: &Value) -> bool {
 }
 
 /// The live process still looks like our child: a `serve` command line naming the worktree.
-fn is_our_child(t: &Value) -> bool {
+pub(crate) fn is_our_child(t: &Value) -> bool {
     if !t["command"]
         .as_str()
         .map(|c| !c.is_empty())

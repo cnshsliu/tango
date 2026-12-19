@@ -4,6 +4,7 @@
 use crate::agent::{
     Agent, EventSink, Inbox, ModelError, ModelStream, Shared, ToolExec,
 };
+use crate::background::BgWorkItem;
 use crate::hooks::{run_hooks, HookCommand};
 use crate::permissions::{decide, parse_rule, AllowRule, Decision};
 use crate::session::SessionStore;
@@ -1191,6 +1192,33 @@ pub struct SubCtx {
     /// The resolved model→tool round cap shared with every sub-agent worker (parent's
     /// `--max-tool-rounds` / `maxTurns`, validated to 1-500; default 64).
     pub max_turns: u32,
+    /// Live `task` workers by uid (`worker:<parent session>:<worker id>`): inserted Running when a
+    /// worker starts and updated to its final status (with `ended_at`) on every return path. The
+    /// serve's Background Center overlays this book on persisted worker sessions; nothing removes
+    /// an entry, so a finished worker still shows its last status.
+    pub workers: Shared<BTreeMap<String, BgWorkItem>>,
+}
+
+/// Combine the live worker book with persisted worker sessions ([`BgWorkItem`] rows projected
+/// from `task` worker session files). A live worker replaces the history row with the same
+/// session id (`session_id`, or `id` when a row carries none); live workers come first in uid
+/// order, history-only rows follow in their given order.
+pub fn merge_workers(
+    live: &BTreeMap<String, BgWorkItem>,
+    sessions: Vec<BgWorkItem>,
+) -> Vec<BgWorkItem> {
+    let live_keys: std::collections::BTreeSet<&str> = live
+        .values()
+        .map(|w| w.session_id.as_deref().unwrap_or(w.id.as_str()))
+        .collect();
+    let mut items: Vec<BgWorkItem> = live.values().cloned().collect();
+    for row in sessions {
+        let key = row.session_id.as_deref().unwrap_or(row.id.as_str());
+        if !live_keys.contains(key) {
+            items.push(row);
+        }
+    }
+    items
 }
 
 /// Resolve the model→tool round cap the same way the parent CLI/serve agent does:
@@ -1256,6 +1284,36 @@ fn finish_child(ctx: &SubCtx, done: &Value) {
         .unwrap()
         .total_cost_usd += done["costUsd"].as_f64().unwrap_or(0.0);
     (ctx.emit)("task_done", done.clone());
+}
+
+/// Owns one live worker's entry in the shared book (`SubCtx::workers`): whatever way `run_sub`
+/// returns, the entry gets its final status (`Done` when the child reported success, `Failed`
+/// otherwise) and an `ended_at`. The caller reports success through [`WorkerMark::finish`].
+struct WorkerMark {
+    workers: Shared<BTreeMap<String, BgWorkItem>>,
+    uid: String,
+    ok: bool,
+}
+
+impl WorkerMark {
+    fn finish(mut self, ok: bool) {
+        self.ok = ok;
+    }
+}
+
+impl Drop for WorkerMark {
+    fn drop(&mut self) {
+        let status = if self.ok {
+            crate::background::BgStatus::Done
+        } else {
+            crate::background::BgStatus::Failed
+        };
+        let now = crate::session::iso_of(std::time::SystemTime::now());
+        if let Some(w) = self.workers.lock().unwrap().get_mut(&self.uid) {
+            w.status = status;
+            w.ended_at = Some(now);
+        }
+    }
 }
 
 /// Runs a sub-agent to completion. It never emits `task_done` itself: it only keeps the shared
@@ -1343,6 +1401,35 @@ fn run_sub(
     if let Some(mid) = model["id"].as_str().filter(|s| !s.is_empty()) {
         let _ = sub_store.lock().unwrap().set_model(mid);
     }
+    // The worker is live from this point until this function returns, by whatever path: the
+    // shared book holds it Running under `worker:<parent>:<sid>`, and the guard writes its final
+    // status back (`Done` when the child reported `ok`, `Failed` otherwise) with an end time.
+    // Placed after the session exists, so a store that never opened records no worker.
+    let worker_uid = format!("worker:{pid}:{sid}");
+    let _worker = WorkerMark {
+        workers: ctx.workers.clone(),
+        uid: worker_uid.clone(),
+        ok: false,
+    };
+    ctx.workers.lock().unwrap().insert(
+        worker_uid.clone(),
+        crate::background::BgWorkItem {
+            uid: worker_uid,
+            id: sid.clone(),
+            kind: crate::background::BgKind::Task,
+            title: crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80),
+            cwd: pcwd.clone(),
+            status: crate::background::BgStatus::Running,
+            started_at: crate::session::iso_of(std::time::SystemTime::now()),
+            ended_at: None,
+            pid: None,
+            session_id: Some(sid.clone()),
+            worktree: None,
+            log_file: None,
+            unread: false,
+            on_complete: crate::background::OnComplete::Notify,
+        },
+    );
     // What the child really runs on is user-visible feedback from the first moment it is known:
     // a resolved provider/model id (`model["id"]`, after the chain picked the first usable
     // entry), never the group name it was picked from. `task_progress` with `tool: "start"` is
@@ -1533,6 +1620,7 @@ fn run_sub(
         }
         Err(e) => (format!("sub-agent failed: {}", e.message()), false),
     };
+    _worker.finish(ok);
     let cost = agent.total_cost_usd();
     // Include turns before compaction as well. Only numerical usage leaves the child.
     let mut usage = json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0});
@@ -1716,6 +1804,44 @@ pub struct SharedBus(pub Arc<std::sync::Mutex<HostBus>>);
 impl EventSink for SharedBus {
     fn emit(&mut self, name: &str, payload: &mut Value) -> Option<Value> {
         self.0.lock().unwrap().emit(name, payload)
+    }
+}
+
+#[cfg(test)]
+mod worker_book_tests {
+    use super::*;
+    use crate::background::{worker_session_item, BgKind, BgStatus, OnComplete};
+
+    /// Live workers replace their persisted session row (matched by session id, even across a
+    /// parent uid change) and keep the book's order; history-only rows follow unchanged.
+    #[test]
+    fn merge_workers_overlays_live_over_persisted_sessions() {
+        let meta = |id: &str, parent: &str, created: &str| {
+            json!({"kind": "meta", "id": id, "name": format!("task: {id}"), "cwd": "/p",
+                   "createdAt": created, "parent": parent})
+        };
+        let hist_done = {
+            let mut h = worker_session_item(&meta("w-done", "p", "2026-12-18T09:00:00.000Z"));
+            h.status = BgStatus::Done;
+            h
+        };
+        let hist_stale = worker_session_item(&meta("w-live", "p", "2026-12-18T10:00:00.000Z"));
+        let mut running = worker_session_item(&meta("w-live", "p", "2026-12-18T10:00:00.000Z"));
+        running.uid = "worker:p:w-live".into();
+        running.status = BgStatus::Running;
+        running.ended_at = None;
+        running.on_complete = OnComplete::Notify;
+        running.kind = BgKind::Task;
+
+        let mut live = BTreeMap::new();
+        live.insert(running.uid.clone(), running.clone());
+        let merged = merge_workers(&live, vec![hist_done.clone(), hist_stale]);
+        assert_eq!(merged, vec![running, hist_done]);
+
+        // A finished live worker keeps its book status: the history row for it still drops.
+        live.get_mut("worker:p:w-live").unwrap().status = BgStatus::Failed;
+        let merged = merge_workers(&live, vec![]);
+        assert_eq!(merged[0].status, BgStatus::Failed);
     }
 }
 

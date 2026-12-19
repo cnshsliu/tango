@@ -469,6 +469,7 @@ fn make_agent(
             running: Default::default(),
             emit: task_events,
             max_turns,
+            workers: Default::default(),
         })
     };
     let tools = Toolset {
