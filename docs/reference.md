@@ -568,7 +568,17 @@ harness call on a borrowed lane — `seconds`, that model request's own wall tim
 tokens-per-second readout: the speed of one main-turn request, never of the whole turn (tool time
 between requests is not the model's). `task_done` carries the same `model`. Side questions use request-id-tagged `btw_stream` frames and never enter session
 history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
-`trust_request`, `cwd_missing`. Accepting a discussion is an ordinary `prompt`, not a `discuss off`
+`trust_request`, `cwd_missing`. The `background` frame tells the UI a live Background Center
+transition — `{type: "background", event: "started"|"finished", item: <the item as
+`background_list` returns it>, pendingReconcile}` — for every kind of background work (a shell
+process, a `bg`/`subagent` task, a `task` worker): the started frame when the book takes the item,
+the finished frame when it lands its final status. Each fires exactly once per item (a shell
+process's frames come from the process book's own listeners, real time; a task's completion is
+diffed by the 2s check; the ✓/✗ chat notice is a separate channel and adds no frame), and a serve
+restart replays nothing for old history — only a live transition is an event. `pendingReconcile`
+is true when the item's `onComplete` is `continue`, i.e. the model channel still owes the item its
+reconciliation; the frame only carries the flag, the reconciliation is serve's. Accepting a
+discussion is an ordinary `prompt`, not a `discuss off`
 command, so its successful hand-back first emits a `notice` with `discuss: false` and the restored
 `mode`, `model`, `effort` and `efforts`; clients leave read-only and clear the discussion badge before
 the implementation turn starts. A `steered` frame's `text` is the new sentence alone: the turn

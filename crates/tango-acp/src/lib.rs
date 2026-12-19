@@ -503,6 +503,11 @@ impl Adapter {
             Frame::CwdMissing(c) => self.extension("cwd_missing", json!({"cwd": c.cwd, "dirs": c.dirs})),
             Frame::TrustRequest(t) => self.extension("trust_request", json!({"root": t.root})),
             Frame::Steered(s) => self.extension("steered", json!({"display": s.display, "text": s.text})),
+            // a Background Center transition passes through as an extension, whole
+            Frame::Background(b) => self.extension(
+                "background",
+                json!({"event": b.event, "item": b.item, "pendingReconcile": b.pending_reconcile}),
+            ),
             // a side question's deltas belong to a `btw` ask the adapter never sends
             Frame::Message | Frame::BtwStream(_) | Frame::Unknown { .. } => Vec::new(),
         }

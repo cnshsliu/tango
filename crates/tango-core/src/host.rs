@@ -1272,13 +1272,34 @@ fn finish_child(ctx: &SubCtx, done: &Value) {
     (ctx.emit)("task_done", done.clone());
 }
 
+/// The book takes the worker Running and the `background` started frame goes out with it —
+/// one started per live worker; the finished counterpart is [`WorkerMark`]'s drop. The frame
+/// is emitted after the insert, so a reader of the book never misses the worker.
+fn worker_started(
+    workers: &Shared<BTreeMap<String, BgWorkItem>>,
+    emit: &Arc<dyn Fn(&str, Value) + Send + Sync>,
+    item: BgWorkItem,
+) {
+    workers
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(item.uid.clone(), item.clone());
+    emit(
+        "background",
+        crate::background::background_frame("started", &item),
+    );
+}
+
 /// Owns one live worker's entry in the shared book (`SubCtx::workers`): whatever way `run_sub`
 /// returns, the entry gets its final status (`Done` when the child reported success, `Failed`
 /// otherwise) and an `ended_at`. The caller reports success through [`WorkerMark::finish`].
+/// The drop also fires the worker's one `background` finished frame — after the book is
+/// updated, outside its lock.
 struct WorkerMark {
     workers: Shared<BTreeMap<String, BgWorkItem>>,
     uid: String,
     ok: bool,
+    emit: Arc<dyn Fn(&str, Value) + Send + Sync>,
 }
 
 impl WorkerMark {
@@ -1296,9 +1317,18 @@ impl Drop for WorkerMark {
         };
         let now = crate::session::iso_of(std::time::SystemTime::now());
         // Poison-safe: a panic elsewhere must not leave the worker stuck Running.
-        if let Some(w) = self.workers.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.uid) {
+        let final_row = if let Some(w) = self.workers.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.uid) {
             w.status = status;
             w.ended_at = Some(now);
+            Some(w.clone())
+        } else {
+            None
+        };
+        if let Some(item) = final_row {
+            (self.emit)(
+                "background",
+                crate::background::background_frame("finished", &item),
+            );
         }
     }
 }
@@ -1401,26 +1431,25 @@ fn run_sub(
         workers: ctx.workers.clone(),
         uid: worker_uid.clone(),
         ok: false,
+        emit: ctx.emit.clone(),
     };
-    ctx.workers.lock().unwrap_or_else(|p| p.into_inner()).insert(
-        worker_uid.clone(),
-        crate::background::BgWorkItem {
-            uid: worker_uid,
-            id: sid.clone(),
-            kind: crate::background::BgKind::Task,
-            title: crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80),
-            cwd: pcwd.clone(),
-            status: crate::background::BgStatus::Running,
-            started_at: crate::session::iso_of(std::time::SystemTime::now()),
-            ended_at: None,
-            pid: None,
-            session_id: Some(sid.clone()),
-            worktree: None,
-            log_file: Some(log_file.to_string_lossy().to_string()),
-            unread: false,
-            on_complete: crate::background::OnComplete::Notify,
-        },
-    );
+    let worker_item = crate::background::BgWorkItem {
+        uid: worker_uid,
+        id: sid.clone(),
+        kind: crate::background::BgKind::Task,
+        title: crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80),
+        cwd: pcwd.clone(),
+        status: crate::background::BgStatus::Running,
+        started_at: crate::session::iso_of(std::time::SystemTime::now()),
+        ended_at: None,
+        pid: None,
+        session_id: Some(sid.clone()),
+        worktree: None,
+        log_file: Some(log_file.to_string_lossy().to_string()),
+        unread: false,
+        on_complete: crate::background::OnComplete::Notify,
+    };
+    worker_started(&ctx.workers, &ctx.emit, worker_item);
     // What the child really runs on is user-visible feedback from the first moment it is known:
     // a resolved provider/model id (`model["id"]`, after the chain picked the first usable
     // entry), never the group name it was picked from. `task_progress` with `tool: "start"` is
@@ -1812,6 +1841,76 @@ impl EventSink for SharedBus {
 mod worker_book_tests {
     use super::*;
     use crate::background::{worker_session_item, BgKind, BgStatus, OnComplete};
+
+    fn running_worker() -> BgWorkItem {
+        let mut w = worker_session_item(&json!({
+            "kind": "meta", "id": "w1", "name": "task:code do it", "cwd": "/p",
+            "createdAt": "2026-12-19T10:00:00.000Z", "parent": "p",
+        }));
+        w.uid = "worker:p:w1".into();
+        w.status = BgStatus::Running;
+        w.ended_at = None;
+        w.on_complete = OnComplete::Notify;
+        w.kind = BgKind::Task;
+        w
+    }
+
+    /// The book's live transitions emit the one typed `background` frame shape, exactly once
+    /// each: `started` when the book takes the worker Running, `finished` (with the final
+    /// status and end time) when the `WorkerMark` guard finalizes it.
+    #[test]
+    fn worker_book_transitions_emit_background_frames_exactly_once() {
+        let workers: Shared<BTreeMap<String, BgWorkItem>> = Default::default();
+        let frames: Shared<Vec<Value>> = Default::default();
+        let emit: Arc<dyn Fn(&str, Value) + Send + Sync> = {
+            let frames = frames.clone();
+            Arc::new(move |_name: &str, p: Value| {
+                frames.lock().unwrap().push(p);
+            })
+        };
+
+        // what run_sub does when the book takes the worker
+        let item = running_worker();
+        worker_started(&workers, &emit, item.clone());
+        assert_eq!(
+            workers.lock().unwrap()["worker:p:w1"].status,
+            BgStatus::Running
+        );
+
+        // whatever way run_sub returns, the guard writes the final status and fires the frame
+        let mark = WorkerMark {
+            workers: workers.clone(),
+            uid: item.uid.clone(),
+            ok: false,
+            emit: emit.clone(),
+        };
+        drop(mark);
+
+        let fs = frames.lock().unwrap();
+        assert_eq!(fs.len(), 2, "one started + one finished: {fs:?}");
+        assert_eq!(fs[0]["type"], "background");
+        assert_eq!(fs[0]["event"], "started");
+        assert_eq!(fs[0]["item"]["uid"], "worker:p:w1");
+        assert_eq!(fs[0]["item"]["kind"], "task");
+        assert_eq!(fs[0]["item"]["status"], "running");
+        assert_eq!(
+            fs[0]["pendingReconcile"],
+            false,
+            "a worker's onComplete is notify, not continue"
+        );
+        assert_eq!(fs[1]["type"], "background");
+        assert_eq!(fs[1]["event"], "finished");
+        assert_eq!(fs[1]["item"]["status"], "failed", "ok=false → failed");
+        assert_eq!(fs[1]["item"]["uid"], "worker:p:w1");
+        assert!(
+            fs[1]["item"]["endedAt"].is_string(),
+            "the final row carries its end time: {fs:?}"
+        );
+        assert_eq!(
+            workers.lock().unwrap()["worker:p:w1"].status,
+            BgStatus::Failed
+        );
+    }
 
     /// Live workers replace their persisted session row (matched by session id, even across a
     /// parent uid change) and keep the book's order; history-only rows follow unchanged.

@@ -25,6 +25,9 @@ pub enum Frame {
     Message,
     /// a running `task` sub-agent took a step
     TaskProgress(TaskProgress),
+    /// a Background Center item started or finished live (one of each per item; a restart
+    /// replays nothing for old history)
+    Background(Background),
     /// an undecided project has trust-gated config keys: ask once
     TrustRequest(TrustRequest),
     /// the model call stopped; `text` is the next user message and the turn keeps its work
@@ -63,6 +66,7 @@ impl Frame {
             Frame::Stream(_) => "stream",
             Frame::Message => "message",
             Frame::TaskProgress(_) => "task_progress",
+            Frame::Background(_) => "background",
             Frame::TrustRequest(_) => "trust_request",
             Frame::Steered(_) => "steered",
             Frame::Predict(_) => "predict",
@@ -88,6 +92,7 @@ impl Frame {
             "stream" => Frame::Stream(Stream::read(&v)),
             "message" => Frame::Message,
             "task_progress" => Frame::TaskProgress(TaskProgress::read(&v)),
+            "background" => Frame::Background(Background::read(&v)),
             "trust_request" => Frame::TrustRequest(TrustRequest::read(&v)),
             "steered" => Frame::Steered(Steered::read(&v)),
             "predict" => Frame::Predict(Predict::read(&v)),
@@ -285,6 +290,30 @@ impl TaskProgress {
             model: text(v, "model"),
             kind: text(v, "kind"),
             log: text(v, "log"),
+        }
+    }
+}
+
+/// A live Background Center transition: one item of background work started or finished.
+/// Exactly one `started` and one `finished` frame per item — the events are live transitions,
+/// so a serve restart replays nothing for old history.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Background {
+    /// `started` or `finished`
+    pub event: Option<String>,
+    /// the item, the same camelCase shape `background_list` returns
+    pub item: Value,
+    /// true when the item's completion policy is `continue`: the model channel still owes this
+    /// item its reconciliation (the UI only shows the flag; the reconciliation is serve's)
+    pub pending_reconcile: bool,
+}
+
+impl Background {
+    fn read(v: &Value) -> Background {
+        Background {
+            event: text(v, "event"),
+            item: v.get("item").cloned().unwrap_or(Value::Null),
+            pending_reconcile: flag(v, "pendingReconcile").unwrap_or(false),
         }
     }
 }
@@ -762,5 +791,43 @@ mod tests {
         assert_eq!(h.keys["submit"], "enter");
         assert_eq!(h.tools[0]["name"], "bash");
         assert_eq!(h.stale_snapshots["sessions"], 2);
+    }
+
+    #[test]
+    fn a_background_frame_carries_the_event_the_item_and_the_reconcile_flag() {
+        let f = Frame::from_json(json!({
+            "type": "background", "event": "finished",
+            "item": {"uid": "process:4321:1700000000000", "id": "p1", "kind": "process",
+                     "title": "printf done", "cwd": "/w", "status": "done",
+                     "startedAt": "2026-12-19T01:00:00.000Z", "endedAt": "2026-12-19T01:00:01.000Z",
+                     "pid": 4321, "sessionId": null, "worktree": null, "logFile": "/l.jsonl",
+                     "unread": false, "onComplete": "continue"},
+            "pendingReconcile": true,
+        }));
+        assert_eq!(f.kind(), "background");
+        let Frame::Background(b) = f else { panic!("{f:?}") };
+        assert_eq!(b.event.as_deref(), Some("finished"));
+        assert!(b.pending_reconcile, "onComplete continue → the flag is true");
+        assert_eq!(b.item["uid"], "process:4321:1700000000000");
+        assert_eq!(b.item["kind"], "process");
+        assert_eq!(b.item["status"], "done");
+        assert_eq!(b.item["pid"], 4321);
+        assert_eq!(b.item["onComplete"], "continue");
+
+        // a started frame of a task item, notify policy: the flag is false
+        let Frame::Background(b) = Frame::from_json(json!({
+            "type": "background", "event": "started",
+            "item": {"uid": "task:bg1", "kind": "bg", "status": "running",
+                     "startedAt": "2026-12-19T01:00:00.000Z", "onComplete": "notify"},
+            "pendingReconcile": false,
+        })) else { panic!() };
+        assert_eq!(b.event.as_deref(), Some("started"));
+        assert!(!b.pending_reconcile);
+        assert_eq!((&b.item["uid"], &b.item["kind"], &b.item["status"]),
+                   (&json!("task:bg1"), &json!("bg"), &json!("running")));
+
+        // lenient: nothing said, nothing invented
+        let Frame::Background(b) = Frame::from_json(json!({"type": "background"})) else { panic!() };
+        assert_eq!(b, Background::default());
     }
 }

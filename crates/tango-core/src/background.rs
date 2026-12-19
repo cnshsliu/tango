@@ -4,6 +4,7 @@
 //! This module only models items and coordination state. Existing authorities — `processes`,
 //! `bgtask`, the `task` runner, `bgresults` — remain the source of truth for execution.
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -78,6 +79,20 @@ impl BgWorkItem {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
+}
+
+/// The typed `background` frame serve emits on one live Background Center transition — the
+/// same shape for every kind of background work (shell processes, `bg`/`subagent` tasks, `task`
+/// workers): `{type: "background", event: "started"|"finished", item: <the item>, pendingReconcile}`.
+/// `pendingReconcile` is true when the item's completion policy is [`OnComplete::Continue`] —
+/// the model channel still owes the item its reconciliation; the frame only carries the flag.
+pub fn background_frame(event: &str, item: &BgWorkItem) -> serde_json::Value {
+    json!({
+        "type": "background",
+        "event": event,
+        "item": item.to_json(),
+        "pendingReconcile": item.on_complete == OnComplete::Continue,
+    })
 }
 
 fn iso_ms(ms: u64) -> String {

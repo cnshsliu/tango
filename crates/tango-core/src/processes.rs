@@ -3,7 +3,7 @@
 use crate::env_file::child_env;
 use crate::shell::{kill_process_tree, shell_invocation};
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const MAX_RUNNING: usize = 8;
@@ -25,6 +25,39 @@ pub struct BgProcess {
 
 static PROCS: Mutex<Option<BTreeMap<String, BgProcess>>> = Mutex::new(None);
 static SEQ: Mutex<u64> = Mutex::new(0);
+
+/// A live-transition listener: the fresh row (started) or its final row (finished). It runs
+/// AFTER the table has been updated and NEVER under its lock — a listener may call back into
+/// this module (`list_processes`, `get_process`) without deadlocking.
+pub type BgListener = Arc<dyn Fn(&BgProcess) + Send + Sync>;
+
+static START_LISTENERS: Mutex<Vec<BgListener>> = Mutex::new(Vec::new());
+static FINISH_LISTENERS: Mutex<Vec<BgListener>> = Mutex::new(Vec::new());
+
+/// The one global that keeps parallel tests from racing a `reset()` against another test's
+/// live run of the process table.
+#[cfg(test)]
+pub(crate) static TEST_TABLE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Register a listener fired once per process spawn, after the row is in the table.
+pub fn on_start(l: BgListener) {
+    START_LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).push(l);
+}
+
+/// Register a listener fired once per process exit, after the row is final and the exit has
+/// been persisted (`bgresults::record`).
+pub fn on_finish(l: BgListener) {
+    FINISH_LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).push(l);
+}
+
+/// Run one listener list against a row. The list is cloned out under its own lock and run
+/// unlocked, so a listener that takes any lock of this module cannot deadlock.
+fn emit(listeners: &Mutex<Vec<BgListener>>, p: &BgProcess) {
+    let ls = listeners.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    for l in ls {
+        l(p);
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -87,24 +120,27 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
     *seq += 1;
     let id = format!("p{seq}");
     drop(seq);
-    {
+    let row = {
         let mut g = PROCS.lock().unwrap();
-        g.get_or_insert_with(BTreeMap::new).insert(
-            id.clone(),
-            BgProcess {
-                id: id.clone(),
-                pid,
-                command: command.to_string(),
-                cwd: cwd.to_string(),
-                started_at: now_ms(),
-                exit_code: None,
-                signal: None,
-                done: false,
-                output: String::new(),
-                dropped: 0,
-            },
-        );
-    }
+        let p = BgProcess {
+            id: id.clone(),
+            pid,
+            command: command.to_string(),
+            cwd: cwd.to_string(),
+            started_at: now_ms(),
+            exit_code: None,
+            signal: None,
+            done: false,
+            output: String::new(),
+            dropped: 0,
+        };
+        g.get_or_insert_with(BTreeMap::new).insert(id.clone(), p.clone());
+        p
+    };
+    // Started fires after the table holds the row, never under its lock (a listener may read
+    // the table). This is the one live start transition: the serve turns it into the real-time
+    // `background` started frame.
+    emit(&START_LISTENERS, &row);
     let id2 = id.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
@@ -209,22 +245,32 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
             }
         }
         let status = child.wait().ok();
-        let mut g = PROCS.lock().unwrap();
-        if let Some(pr) = g.as_mut().and_then(|m| m.get_mut(&id2)) {
-            pr.done = true;
-            #[cfg(unix)]
-            {
-                use std::os::unix::process::ExitStatusExt;
-                if let Some(sig) = status.and_then(|s| s.signal()) {
-                    pr.signal = Some(match sig {
-                        libc::SIGTERM => "SIGTERM".into(),
-                        libc::SIGKILL => "SIGKILL".into(),
-                        libc::SIGINT => "SIGINT".into(),
-                        other => format!("SIG{other}"),
-                    });
+        // The row is finalized and cloned under the lock, then the lock is dropped: the
+        // persistence and the listeners both run outside it, listeners last (after the record
+        // is on disk), and a listener may call `list_processes` freely.
+        let finished = {
+            let mut g = PROCS.lock().unwrap();
+            let mut done_row = None;
+            if let Some(pr) = g.as_mut().and_then(|m| m.get_mut(&id2)) {
+                pr.done = true;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    if let Some(sig) = status.and_then(|s| s.signal()) {
+                        pr.signal = Some(match sig {
+                            libc::SIGTERM => "SIGTERM".into(),
+                            libc::SIGKILL => "SIGKILL".into(),
+                            libc::SIGINT => "SIGINT".into(),
+                            other => format!("SIG{other}"),
+                        });
+                    }
                 }
+                pr.exit_code = status.and_then(|s| s.code());
+                done_row = Some(pr.clone());
             }
-            pr.exit_code = status.and_then(|s| s.code());
+            done_row
+        };
+        if let Some(pr) = finished {
             // written down for the next prompt in this directory (crate::bgresults)
             crate::bgresults::record(
                 &pr.cwd,
@@ -236,6 +282,9 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
                 pr.started_at,
                 &pr.output,
             );
+            // one live finish transition: the serve's ✓/✗ notice poll and the typed
+            // `background` finished frame both hang off this
+            emit(&FINISH_LISTENERS, &pr);
         }
     });
     Ok(id)
@@ -290,6 +339,30 @@ pub fn reset() {
         kill_process_tree(p.pid);
     }
     *PROCS.lock().unwrap() = None;
+    // Test isolation: a fresh table ships with no listeners, so a previous test's registrations
+    // never see (or double-count) another test's transitions.
+    START_LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    FINISH_LISTENERS.lock().unwrap_or_else(|p| p.into_inner()).clear();
+}
+
+/// Test helper: block until `id` has left the running state, polling every 10ms; panic with
+/// the process's tail when the timeout passes first.
+pub fn wait_for_test(id: &str, timeout: Duration) -> BgProcess {
+    let start = Instant::now();
+    loop {
+        if let Some(p) = get_process(id) {
+            if p.done {
+                return p;
+            }
+        } else {
+            panic!("wait_for_test: no such process {id}");
+        }
+        if start.elapsed() >= timeout {
+            let tail = get_process(id).map(|p| tail(&p, 20)).unwrap_or_default();
+            panic!("process {id} not done after {timeout:?}; tail:\n{tail}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Processes that finished since the last call: the ones the UI should be told about now,
@@ -307,6 +380,7 @@ pub fn newly_finished(seen: &mut HashSet<String>, procs: &[BgProcess]) -> Vec<Bg
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn proc(id: &str, done: bool) -> BgProcess {
         BgProcess {
@@ -336,5 +410,99 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].id, "p2");
         assert!(newly_finished(&mut seen, &procs).is_empty());
+    }
+
+    /// The live process table is one global: tests that drive it for real take this lock, so
+    /// two tests never race a reset against another's run.
+    pub(crate) fn table_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_TABLE_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// An isolated TANGO_HOME for a test that really spawns processes: the exit path persists
+    /// to `bgresults`, and that must never be the developer's own home.
+    fn isolated_home(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "tango-procs-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn finish_listeners_can_read_the_process_table_without_deadlocking() {
+        let _table = table_lock();
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let home = isolated_home("finish-listener");
+        std::env::set_var("TANGO_HOME", &home);
+
+        reset();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        on_finish(Arc::new(move |p: &BgProcess| {
+            // would deadlock if the listener ever ran under the table lock
+            assert!(list_processes().iter().any(|q| q.id == p.id && q.done));
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let id = start_process("exit 0", ".").expect("spawn exit 0");
+        wait_for_test(&id, Duration::from_secs(10));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "one live exit transition, one listener call"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        reset();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn start_listeners_see_exactly_one_started_per_process_and_reset_clears_them() {
+        let _table = table_lock();
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let home = isolated_home("start-listener");
+        std::env::set_var("TANGO_HOME", &home);
+
+        reset();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        on_start(Arc::new(move |p: &BgProcess| {
+            assert!(!p.done, "started is a live row, not a finish");
+            seen.fetch_add(1, Ordering::SeqCst);
+        }));
+        let id = start_process("exit 0", ".").expect("spawn exit 0");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "started fired before start_process returned"
+        );
+        wait_for_test(&id, Duration::from_secs(10));
+
+        // reset clears the listener lists with the table: a later test sees none of these
+        reset();
+        let id2 = start_process("exit 0", ".").expect("spawn exit 0 after reset");
+        wait_for_test(&id2, Duration::from_secs(10));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "reset dropped the listener: no second emission"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        reset();
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -124,6 +124,12 @@ impl Serve {
                                 .unwrap_or_else(|p| p.into_inner())
                                 .insert(id, prompt);
                         }
+                        // The item's one started frame, real time, the same shape every kind
+                        // uses (a restart replays nothing: only a task this serve created
+                        // emits one). Its finished counterpart comes from the checks below.
+                        let item = crate::background::registry_item(&task);
+                        self.out
+                            .send(crate::background::background_frame("started", &item));
                         self.ok(cmd, json!({"task": task}));
                     }
                     Err(e) => self.fail(cmd, e),
@@ -211,6 +217,10 @@ impl Serve {
     /// /bg tasks this serve started: TaskCompleted fires once each one stops running.
     /// A finished shell background process is announced to the UI at once (the 2s idle poll),
     /// not only on the next prompt: the user sees ✓/✗ without typing anything.
+    ///
+    /// This is the NOTICE fallback only — the human-readable chat line. The typed `background`
+    /// finished frame is emitted by the process book's own `on_finish` listener exactly once
+    /// per live exit (registered at serve start), so the two channels never double-emit.
     fn announce_finished_processes(&self) {
         let procs = crate::processes::list_processes();
         let mut seen = self.seen_bg_procs.lock().unwrap_or_else(|p| p.into_inner());
@@ -254,6 +264,14 @@ impl Serve {
                 .and_then(|t| t["status"].as_str())
                 .unwrap_or("failed")
                 .to_string();
+            // The watched task's one finished frame — the watch list holds only ids this serve
+            // created, and the entry is removed below, so this fires exactly once per task and
+            // never replays for tasks of a previous serve.
+            if let Some(t) = t {
+                let item = crate::background::registry_item(t);
+                self.out
+                    .send(crate::background::background_frame("finished", &item));
+            }
             self.emit_sync("task_completed", json!({"agentType": "bg", "description": prompt, "taskId": id, "success": status == "done", "status": status}));
         }
     }
@@ -309,6 +327,13 @@ impl Serve {
 
     fn see_subtask(&self, t: &Value) -> (String, Option<String>, bool) {
         let id = t["id"].as_str().unwrap_or("").to_string();
+        // This subagent's one finished frame: see_subtask runs at most once per id per serve
+        // (the registry's `reported` flag and the parent==me check keep a restart from
+        // replaying old history), so the frame fires exactly once, at the first live
+        // observation of the finished subagent of this serve.
+        let item = crate::background::registry_item(t);
+        self.out
+            .send(crate::background::background_frame("finished", &item));
         let name = t["name"]
             .as_str()
             .filter(|n| !n.is_empty())

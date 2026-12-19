@@ -19,6 +19,9 @@ struct Srv {
     child: Child,
     stdin: ChildStdin,
     rx: mpsc::Receiver<Value>,
+    /// every frame the serve wrote, in arrival order (the rx channel is consumed by waits;
+    /// this log keeps everything for counting a frame type exactly)
+    log: Arc<std::sync::Mutex<Vec<Value>>>,
     next: u64,
 }
 
@@ -57,9 +60,12 @@ fn start(home: &Path) -> Srv {
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (tx, rx) = mpsc::channel();
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log2 = log.clone();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                log2.lock().unwrap().push(v.clone());
                 let _ = tx.send(v);
             }
         }
@@ -68,6 +74,7 @@ fn start(home: &Path) -> Srv {
         child,
         stdin,
         rx,
+        log,
         next: 0,
     };
     let hello = s.wait(|v| v["type"] == "hello", "hello");
@@ -76,6 +83,17 @@ fn start(home: &Path) -> Srv {
 }
 
 impl Srv {
+    /// Every `background` frame so far, in arrival order.
+    fn background_frames(&self) -> Vec<Value> {
+        self.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"] == "background")
+            .cloned()
+            .collect()
+    }
+
     fn wait(&self, mut is: impl FnMut(&Value) -> bool, what: &str) -> Value {
         loop {
             let v = self
@@ -104,15 +122,18 @@ impl Srv {
 }
 
 /// An OpenAI-compatible endpoint that ends every turn with "ok" (or, on the first request of a
-/// prompt containing `start it`, launches one background sleep). `hits` counts model requests.
-fn fake_model(hits: Arc<AtomicUsize>) -> String {
+/// prompt containing `start it`, launches one background `bg_command`). `hits` counts model
+/// requests.
+fn fake_model(hits: Arc<AtomicUsize>, bg_command: &str) -> String {
     use std::io::Read;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let bg_args = json!({"command": bg_command, "background": true}).to_string();
     std::thread::spawn(move || {
         for s in listener.incoming() {
             let Ok(mut s) = s else { break };
             let hits = hits.clone();
+            let bg_args = bg_args.clone();
             std::thread::spawn(move || {
                 let mut req = Vec::new();
                 let mut buf = [0u8; 65536];
@@ -136,7 +157,7 @@ fn fake_model(hits: Arc<AtomicUsize>) -> String {
                 let body_text = String::from_utf8_lossy(&req).into_owned();
                 let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
                 let delta = if body_text.contains("start it") && first {
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 30", "background": true}).to_string()}}]})
+                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": bg_args}}]})
                 } else {
                     json!({"content": "ok"})
                 };
@@ -159,12 +180,17 @@ fn fake_model(hits: Arc<AtomicUsize>) -> String {
 }
 
 /// A fresh tango home of its own (tests run in parallel): models.json + config.json pointing at
-/// the fake endpoint, nothing else. Fixtures are written into it by each test.
+/// the fake endpoint, nothing else. Fixtures are written into it by each test. The model's
+/// background launch is a `sleep 30` unless the test asks for its own command.
 fn home(tag: &str) -> PathBuf {
+    home_bg(tag, "sleep 30")
+}
+
+fn home_bg(tag: &str, bg_command: &str) -> PathBuf {
     let h = std::env::temp_dir().join(format!("tango-bgcenter-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&h);
     std::fs::create_dir_all(&h).unwrap();
-    let url = fake_model(Arc::new(AtomicUsize::new(0)));
+    let url = fake_model(Arc::new(AtomicUsize::new(0)), bg_command);
     let models = json!([{"id": "mock/mock", "provider": "mock", "model": "mock", "api": "openai-completions",
         "baseUrl": url, "apiKey": "k", "contextWindow": 128000, "retries": 0}]);
     std::fs::write(h.join("models.json"), models.to_string()).unwrap();
@@ -678,6 +704,185 @@ fn background_stop_kills_a_live_shell_process_by_uid() {
     let r = s.cmd(json!({"cmd": "background_stop", "uid": uid}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(r["data"]["status"], "stopped", "the process was stopped: {r}");
+
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// A short command for the live-process frames test: it must exit 0 by itself within seconds.
+#[cfg(windows)]
+fn short_process_command() -> &'static str {
+    "Write-Output done"
+}
+#[cfg(not(windows))]
+fn short_process_command() -> &'static str {
+    "printf done"
+}
+
+/// A git repository with one commit: a `/bg` task creates its worktree inside the serve's cwd,
+/// which is the test's home here.
+fn git_repo(dir: &Path) {
+    let g = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git")
+    };
+    g(&["init", "-q"]);
+    g(&["config", "user.email", "tango-test@example.com"]);
+    g(&["config", "user.name", "tango-test"]);
+    let c = g(&["commit", "--allow-empty", "-q", "-m", "init"]);
+    assert!(c.status.success(), "git commit failed: {:?}", c.stderr);
+}
+
+/// A live shell process emits its started frame when the book takes it and its finished frame
+/// when it exits — real time, without a second prompt. Each fires exactly once (the 2s poll's
+/// ✓/✗ notice is a separate channel and adds no frame), and the item carries the uid/kind/
+/// status a client files it under.
+#[test]
+fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
+    let h = home_bg("frames", short_process_command());
+    let mut s = start(&h);
+
+    // one turn: the model launches a short background process and answers
+    let r = s.cmd(json!({"cmd": "prompt", "text": "start it in the background"}));
+    assert_eq!(r["ok"], true, "{r}");
+
+    // no second prompt: the process is short, so its finished frame arrives on its own. Give
+    // it (and two idle-poll cycles) time, then drive the poll path once via an immediate
+    // command and take stock of everything the serve wrote.
+    std::thread::sleep(Duration::from_secs(5));
+    let r = s.cmd(json!({"cmd": "background_list"}));
+    assert_eq!(r["ok"], true, "{r}");
+    std::thread::sleep(Duration::from_secs(2));
+
+    let frames = s.background_frames();
+    assert_eq!(
+        frames.len(),
+        2,
+        "exactly one started + one finished, no replay: {frames:?}"
+    );
+    let started = frames
+        .iter()
+        .find(|f| f["event"] == "started")
+        .expect("a started frame");
+    let finished = frames
+        .iter()
+        .find(|f| f["event"] == "finished")
+        .expect("a finished frame");
+    assert_eq!(started["item"]["kind"], "process");
+    assert_eq!(started["item"]["status"], "running");
+    assert_eq!(
+        started["pendingReconcile"], json!(true),
+        "a shell process's onComplete is continue"
+    );
+    let uid = started["item"]["uid"].as_str().expect("uid").to_string();
+    assert!(uid.starts_with("process:"), "{started}");
+    assert_eq!(started["item"]["title"], short_process_command());
+    assert_eq!(
+        finished["item"]["uid"], started["item"]["uid"],
+        "one uid, two transitions"
+    );
+    assert_eq!(finished["item"]["kind"], "process");
+    assert_eq!(
+        finished["item"]["status"],
+        "done",
+        "the short process exits 0: {finished}"
+    );
+    assert_eq!(finished["pendingReconcile"], json!(true));
+
+    // the finished item is in the catalog under the same uid
+    let list = s.cmd(json!({"cmd": "background_list"}));
+    let it = item(&list["data"], &uid).expect("finished item still listed");
+    assert_eq!(it["status"], "done");
+
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// A `/bg` task emits its started frame at creation and one finished frame when the 2s check
+/// sees the child serve's finish — never twice, and `pendingReconcile` stays false (a bg
+/// task's completion policy is notify).
+#[test]
+fn a_bg_task_emits_its_started_and_finished_frames_once_each() {
+    let h = home("bgevents");
+    git_repo(&h);
+    let mut s = start(&h);
+
+    let r = s.cmd(json!({"cmd": "bg", "prompt": "count to three", "name": "counter"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let tid = r["data"]["task"]["id"].as_str().unwrap_or("").to_string();
+    assert!(!tid.is_empty(), "{r}");
+
+    // started fired before the command even replied
+    let frames = s.background_frames();
+    assert_eq!(frames.len(), 1, "only the started frame so far: {frames:?}");
+    assert_eq!(frames[0]["event"], "started");
+    assert_eq!(frames[0]["item"]["uid"], format!("task:{tid}"));
+    assert_eq!(frames[0]["item"]["kind"], "bg");
+    assert_eq!(frames[0]["item"]["status"], "running");
+    assert_eq!(
+        frames[0]["pendingReconcile"], json!(false),
+        "a bg task's onComplete is notify"
+    );
+
+    // the child serve answers "ok" and exits; the 2s check diff emits the finished frame
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    loop {
+        if s.background_frames().iter().any(|f| f["event"] == "finished")
+            || std::time::Instant::now() > deadline
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let frames = s.background_frames();
+    assert_eq!(frames.len(), 2, "exactly one of each: {frames:?}");
+    let finished = frames
+        .iter()
+        .find(|f| f["event"] == "finished")
+        .expect("a finished frame within 40s");
+    assert_eq!(finished["item"]["uid"], format!("task:{tid}"));
+    assert_eq!(
+        finished["item"]["status"], "done",
+        "the mock model answered ok: {finished}"
+    );
+    assert_eq!(finished["pendingReconcile"], json!(false));
+
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+/// Old history is not an event: a serve that starts with `bgresults` lines and finished
+/// registry rows lists them, but replays no started/finished frame for any of them.
+#[test]
+fn restart_replays_no_background_frames_for_old_history() {
+    let h = home("replay");
+    let cwd = h.to_string_lossy().into_owned();
+    let pid = 4242u32;
+    let started = 1_700_000_000_000u64;
+    write_bg_results(
+        &h,
+        &cwd,
+        &[bg_result_line(&cwd, pid, started, started + 5_000, 0, "echo old")],
+    );
+    write_registry(&h, &[registry_row("bg0001", "done", "old task", &cwd, None)]);
+    write_coordination(&h, &[&format!("process:{pid}:{started}")]);
+
+    let mut s = start(&h);
+    // the catalog lists the old history…
+    let r = s.cmd(json!({"cmd": "background_list"}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert!(
+        item(&r["data"], &format!("process:{pid}:{started}")).is_some(),
+        "history listed: {r}"
+    );
+    assert!(item(&r["data"], "task:bg0001").is_some(), "registry listed: {r}");
+    // …two idle-poll cycles later, still not one background frame
+    std::thread::sleep(Duration::from_secs(5));
+    let frames = s.background_frames();
+    assert!(frames.is_empty(), "restart replay is quiet: {frames:?}");
 
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);

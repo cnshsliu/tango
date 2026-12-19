@@ -3232,6 +3232,25 @@ fn run_serve(
         .project
         .as_ref()
         .and_then(|p| p["root"].as_str().map(String::from));
+    // Live Background Center transitions reach the UI in real time as typed `background`
+    // frames. Registration happens once, at serve start, and fires only on live transitions:
+    // a restart replays nothing for old history (the book is cache-only at startup, and only
+    // a live spawn or exit is an event). The ✓/✗ chat notice for a finished process stays with
+    // the 2s poll (`announce_finished_processes`); the frame is this listener's, exactly once.
+    crate::processes::on_start({
+        let out = sv.out.clone();
+        Arc::new(move |p: &crate::processes::BgProcess| {
+            let item = crate::background::process_item(p);
+            out.send(crate::background::background_frame("started", &item));
+        })
+    });
+    crate::processes::on_finish({
+        let out = sv.out.clone();
+        Arc::new(move |p: &crate::processes::BgProcess| {
+            let item = crate::background::process_item(p);
+            out.send(crate::background::background_frame("finished", &item));
+        })
+    });
     sv.perm.lock().unwrap().ask = Some(sv.ask_fn());
     let max_turns = crate::host::resolve_max_turns(args.max_tool_rounds, &config);
     let sub = {
@@ -3551,6 +3570,10 @@ impl Serve {
 
     fn on_task_event(&self, name: &str, p: Value) {
         match name {
+            // a typed Background Center transition frame (built by
+            // `background::background_frame`, from the process listeners and the task runner):
+            // sent through as it is
+            "background" => self.out.send(p),
             "task_progress" => {
                 let mut f = json!({"type": "task_progress"});
                 for (k, v) in p.as_object().unwrap() {

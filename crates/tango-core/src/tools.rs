@@ -1056,6 +1056,7 @@ mod more_tests {
     use super::*;
     #[test]
     fn background_start_logs_stop_list() {
+        let _table = crate::processes::TEST_TABLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         crate::processes::reset();
         let id = crate::processes::start_process("echo bg-hi", ".").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(500));
