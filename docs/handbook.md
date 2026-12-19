@@ -738,7 +738,9 @@ What carries over, and where:
 Not carried over yet: the `?choice` question panel (`?choice` / `?todos` markers appear in the
 answer as text), steering a prompt that is already running (the new prompt waits), and anything
 without an ACP equivalent — it is sent as a `_tango/event` notification, which editors that do
-not know it simply ignore.
+not know it simply ignore. ACP has no retract either: if a hub retries mid-stream (a `reset`),
+the discarded partial or an in-progress tool card may stay visible in the editor, and the
+retried answer arrives as a new message.
 
 ## The desktop window
 

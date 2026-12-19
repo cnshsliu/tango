@@ -654,25 +654,63 @@ fn out_write(s: &str) {
     let _ = o.flush();
 }
 
-/// What to write so a discarded partial stops being part of the answer. On a terminal the lines
-/// it printed are stepped over upwards and cleared; on a pipe nothing can be taken back, so the
-/// retry at least starts on a line of its own instead of continuing the sentence.
-fn erase_partial(newlines: usize, tty: bool) -> String {
+/// The terminal's width in columns for the wrap-aware erase: `COLUMNS` when set to a positive
+/// number, 80 otherwise.
+fn terminal_columns() -> usize {
+    std::env::var("COLUMNS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(80)
+}
+
+/// How many physical rows `text` occupies when printed on a terminal `cols` columns wide: each
+/// logical line wraps to ceil(display_width / cols) rows, at least one. A trailing newline ends
+/// the last content line and leaves the cursor on the next row; it is not a row by itself.
+fn wrapped_rows(text: &str, cols: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let line_rows = |line: &str| {
+        use unicode_width::UnicodeWidthStr;
+        UnicodeWidthStr::width(line).div_ceil(cols).max(1)
+    };
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    body.split('\n').map(line_rows).sum()
+}
+
+/// What to write so a discarded partial stops being part of the answer. On a terminal the rows
+/// it printed are stepped over upwards and cleared (wrapping included); on a pipe nothing can be
+/// taken back, so the retry at least starts on a line of its own instead of continuing the
+/// sentence.
+fn erase_partial(text: &str, cols: usize, tty: bool) -> String {
     if !tty {
         return "\n".to_string();
     }
-    if newlines == 0 {
+    let rows = wrapped_rows(text, cols);
+    // a trailing newline leaves the cursor on a fresh row below the text; otherwise the cursor
+    // rests on the text's last printed row, so one row fewer is stepped over
+    let up = if rows == 0 {
+        0
+    } else if text.ends_with('\n') {
+        rows
+    } else {
+        rows - 1
+    };
+    if up == 0 {
         return "\r\x1b[J".to_string();
     }
-    format!("\r\x1b[{newlines}A\x1b[J")
+    format!("\r\x1b[{up}A\x1b[J")
 }
 
 /// `tango "<prompt>"`: stream the answer's text, then close the session.
 pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     let mut streamed = false;
     // what the answer being printed has written: `reset` (transport.rs) throws it away and the
-    // retry starts again, so the lines it printed have to be taken back off the terminal
-    let mut shown = 0usize;
+    // retry starts again, so the rows it printed have to be taken back off the terminal
+    let mut shown = String::new();
+    let cols = terminal_columns();
     let tty = std::io::stdout().is_terminal();
     agent.flow_once = agent.live.lock().unwrap().flow.enabled();
     let r = agent.prompt(input, vec![], None, &mut |ev: &Value| {
@@ -680,13 +718,13 @@ pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
             "text" => {
                 let d = ev["delta"].as_str().unwrap_or("");
                 streamed = true;
-                shown += d.matches('\n').count();
+                shown.push_str(d);
                 out_write(d);
             }
             "reset" if streamed => {
-                out_write(&erase_partial(shown, tty));
+                out_write(&erase_partial(&shown, cols, tty));
                 streamed = false;
-                shown = 0;
+                shown.clear();
             }
             _ => {}
         }
@@ -1770,16 +1808,48 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_line, erase_partial, parse_args, JsonRun};
+    use super::{bg_line, erase_partial, parse_args, wrapped_rows, JsonRun};
     use serde_json::json;
 
-    /// A discarded partial must leave the terminal clean: back over the lines it printed and
+    /// A logical line wider than the terminal wraps onto more physical rows, so the erase has
+    /// to count those rows too — otherwise the earlier wrapped rows stay on screen.
+    #[test]
+    fn wrapped_rows_counts_terminal_wrapping() {
+        assert_eq!(wrapped_rows("", 20), 0);
+        assert_eq!(wrapped_rows("short", 20), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(50), 20), 3, "50 chars at 20 columns");
+        assert_eq!(wrapped_rows(&"x".repeat(20), 20), 1, "exactly one row");
+        assert_eq!(wrapped_rows(&"x".repeat(21), 20), 2);
+        // a wrapped first line, a short second line, and a trailing partial line
+        assert_eq!(
+            wrapped_rows(&format!("{}\nshort\nxy", "x".repeat(50)), 20),
+            3 + 1 + 1
+        );
+        // a trailing newline ends the last content line; it is not a row of its own
+        assert_eq!(wrapped_rows(&format!("{}\n", "x".repeat(50)), 20), 3);
+        assert_eq!(wrapped_rows("a\nb\n", 20), 2);
+        assert_eq!(wrapped_rows("a\n\nb", 20), 3);
+        // display width, not bytes: CJK takes two cells
+        assert_eq!(wrapped_rows(&"中".repeat(11), 20), 2, "22 cells wrap to two rows");
+    }
+
+    /// A discarded partial must leave the terminal clean: back over the rows it printed and
     /// clear them; through a pipe, where nothing can be taken back, at least break the line.
     #[test]
     fn a_discarded_partial_is_erased_on_a_terminal_and_broken_on_a_pipe() {
-        assert_eq!(erase_partial(2, true), "\r\x1b[2A\x1b[J");
-        assert_eq!(erase_partial(0, true), "\r\x1b[J", "one line, not yet ended");
-        assert_eq!(erase_partial(3, false), "\n");
+        // 50 chars on a 20-column terminal: 3 rows, cursor on the third -> step up 2
+        assert_eq!(erase_partial(&"x".repeat(50), 20, true), "\r\x1b[2A\x1b[J");
+        // two complete lines: cursor on the fresh third row -> step up 2
+        assert_eq!(erase_partial("a\nb\n", 20, true), "\r\x1b[2A\x1b[J");
+        // one line, no newline: cursor sits on it, just clear to the end
+        assert_eq!(erase_partial("hello", 20, true), "\r\x1b[J");
+        assert_eq!(erase_partial("", 20, true), "\r\x1b[J", "nothing printed");
+        assert_eq!(erase_partial("a\nb", 20, false), "\n");
+        // wrapped line with a newline: 3 rows plus cursor on the next row -> step up 3
+        assert_eq!(
+            erase_partial(&format!("{}\n", "x".repeat(50)), 20, true),
+            "\r\x1b[3A\x1b[J"
+        );
     }
 
     /// P0-3 names `step_finish` specifically: the step's own cost and the session total, in CNY

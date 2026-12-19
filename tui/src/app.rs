@@ -7032,6 +7032,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// whole new one — the half sentence, the thinking and the ⚙ rows of calls that never ran
     /// (tools run only after the message commits) must not stay above it.
     fn discard_partial(&mut self) {
+        // the discarded partial no longer counts toward this turn's output (the ↓ counter)
+        let dropped = self.stream.chars().count() as u64 + self.thinking.chars().count() as u64;
+        self.turn_chars = self.turn_chars.saturating_sub(dropped);
         std::mem::take(&mut self.stream);
         std::mem::take(&mut self.thinking);
         self.tool_args.clear();
@@ -14535,13 +14538,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ServeFrame::BtwStream(bs) => {
                 let btw_title = self.btw_title.clone();
                 if self.btw_id == bs.id
-                    && bs.event.kind.as_deref() == Some("text")
                     && let Some(viewer) = self.viewer.as_mut()
                     && btw_title.as_deref() == Some(viewer.title.as_str())
                 {
-                    viewer
-                        .text
-                        .push_str(bs.event.delta.as_deref().unwrap_or(""));
+                    match bs.event.kind.as_deref() {
+                        Some("text") => viewer
+                            .text
+                            .push_str(bs.event.delta.as_deref().unwrap_or("")),
+                        // side questions share the transport's hub retry (serve_ask.rs forwards
+                        // every non-done event): the partial is void, show only the retried answer
+                        Some("reset") => viewer.text.clear(),
+                        _ => {}
+                    }
                 }
             }
             ServeFrame::Result(r) => {
@@ -24706,6 +24714,46 @@ mod tests {
         assert!(app.lines.is_empty());
     }
 
+    /// Side questions (/btw, /recap) stream over the same transport as a turn, so a hub retry
+    /// sends `reset` between the discarded partial and the retried answer. The viewer must drop
+    /// the partial, or the retry is appended under it.
+    #[test]
+    fn a_btw_reset_clears_the_partial_so_the_retry_is_not_duplicated() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/btw why did it fail?", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "text", "delta": "half an"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "half an");
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "reset", "reason": "api_error: unavailable"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "", "the partial is void");
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "text", "delta": "the real answer"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(
+            app.viewer.as_ref().unwrap().text,
+            "the real answer",
+            "only the retried answer is shown, no duplicated half"
+        );
+        assert!(app.lines.is_empty());
+    }
+
     #[test]
     fn ctrl_c_interrupts_while_a_vim_command_line_is_active() {
         let mut app = App::new();
@@ -33211,6 +33259,7 @@ mod tests {
         );
         assert!(app.stream.is_empty(), "{:?}", app.stream);
         assert!(app.thinking.is_empty(), "{:?}", app.thinking);
+        assert_eq!(app.turn_chars, 0, "the discarded partial is no longer counted");
         assert!(app.tool_args.is_empty() && app.running_tools.is_empty());
         let gears: Vec<&str> = app
             .lines

@@ -753,6 +753,7 @@ The ones tango reads (beyond the model keys above):
 | `COLORFGBG`, `COLORTERM` | terminal background / colour capability detection (`/theme auto`, truecolor) |
 | `APPDATA`, `USERPROFILE`, `PATH`, `GOPATH` | Windows paths, the executable search, the Go toolchain (`lsp`) |
 | `EDITOR`, `VISUAL` | the external editor `/editor` opens |
+| `COLUMNS` | terminal width for the wrap-aware erase of a discarded partial in a one-shot `tango "<prompt>"` run (default 80) |
 | `TMUX`, `TERM` | terminal identification (the TUI's own detection) |
 
 ## Observability
@@ -1154,7 +1155,9 @@ fixes its own mistakes inside the same turn instead of ending a turn broken.
 
 `tango acp` speaks the Agent Client Protocol (ACP v1) on stdin/stdout: Zed and other editors drive
 a tango session in their own UI — prompts in, the editor's file system and terminal as the tools'
-backdrop, permission requests as the editor's own dialogs.
+backdrop, permission requests as the editor's own dialogs. ACP has no retract, so when a
+mid-stream `reset` discards a partial (see "Serve protocol"), the adapter starts the retry as a
+new message while the discarded partial or an in-progress tool card may remain visible in the client.
 
 ## Desktop app (Tauri)
 
