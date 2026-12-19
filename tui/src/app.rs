@@ -2213,8 +2213,10 @@ enum BgPanelRow {
 enum BgStopTarget {
     /// Stop this uid (the exact uid, or the row a display id uniquely names).
     Uid(String),
-    /// Several rows share the id and no single one is running: stop nothing.
+    /// Several rows share the id and more than one is running: stop nothing.
     Ambiguous,
+    /// Several rows share the id but none is running: nothing to stop.
+    NoRunning,
     /// Nothing cached carries the arg: keep the `stop_task` registry path.
     Uncached,
 }
@@ -5406,6 +5408,7 @@ impl App {
                 let mut running = by_id.iter().filter(|i| i.status == BgStatus::Running);
                 match (running.next(), running.next()) {
                     (Some(one), None) => BgStopTarget::Uid(one.uid.clone()),
+                    (None, None) => BgStopTarget::NoRunning,
                     _ => BgStopTarget::Ambiguous,
                 }
             }
@@ -9673,6 +9676,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 tr!(
                                     "id {arg} 不唯一 · 在 /tasks 面板选中目标行按 s 停止"
                                         | "id {arg} is ambiguous · select the target row in the /tasks panel and press s to stop",
+                                    arg = arg
+                                ),
+                                Tone::Muted,
+                            );
+                        }
+                        BgStopTarget::NoRunning => {
+                            // several finished rows share the id: there is nothing running
+                            // to stop, so do not point at the panel's stop key (it is inert
+                            // on finished rows)
+                            self.push(
+                                tr!(
+                                    "id {arg} 没有运行中的匹配项 · 无需停止"
+                                        | "no running item matches id {arg} · nothing to stop",
                                     arg = arg
                                 ),
                                 Tone::Muted,
@@ -32816,6 +32832,42 @@ mod tests {
                 .any(|l| l.text.contains("不唯一") && l.text.contains("按 s")),
             "the refusal points at the panel's stop, not an invisible uid: {:?}",
             app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stop_of_a_reused_id_with_no_running_row_says_nothing_to_stop() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // two FINISHED rows share the display id p1: there is no running item to
+        // stop, so the notice must not point at the panel's stop key (inert here)
+        for (uid, status) in [("process:100:1", "done"), ("process:900:2", "failed")] {
+            app.background_items.insert(
+                uid.into(),
+                serde_json::from_value::<BgWorkItem>(json!({
+                    "uid": uid, "id": "p1", "kind": "process", "title": "tail -f x",
+                    "cwd": "/w", "status": status, "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "continue"
+                }))
+                .unwrap(),
+            );
+        }
+        app.run_slash("/stop p1", &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "no running match stops nothing: {:?}",
+            serve.sent
+        );
+        let last = app.lines.last().unwrap();
+        assert!(
+            last.text.contains("没有运行中的匹配项"),
+            "the notice says there is nothing running to stop: {:?}",
+            last.text
+        );
+        assert!(
+            !last.text.contains("按 s"),
+            "it must not point at the stop key, which is inert on finished rows: {:?}",
+            last.text
         );
     }
 
