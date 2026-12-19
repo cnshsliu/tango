@@ -361,7 +361,8 @@ stops it with `process_stop` and lists everything with `process_list`. Up to 8 c
 and all of them are killed when tango exits, so nothing keeps running after you quit.
 
 When a background process ends, what became of it is written down (`~/.tango/bg-results/`,
-keyed by the directory it ran in: the command, how it ended, its last 40 lines) and **the next
+keyed by the directory it ran in: the command, how it ended, its last 40 lines). You see a `✓`/`✗`
+notice in the chat within ~2s **without typing anything**, and **the next
 prompt in that directory is told**, as a `[background results]` line before your message — so
 a CI watch started in the background needs no polling and no `process_logs` to be useful:
 push, start the watch, end the turn, and the answer is in the conversation next time. Results
