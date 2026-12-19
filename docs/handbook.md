@@ -139,6 +139,10 @@ text is kept: short reasoning shows in full, a long block collapses to its first
 the double-click; the rest just end in `…（还有 N 字 · 共 M 行）`. Double-click any block to expand or collapse it; Ctrl+T's transcript always shows thinking in full. While the
 turn runs, that bar's color scrolls down the newest thinking block (in 256 colors on
 terminals without 24-bit color; once idle, or with `/animations off`, it is a flat dim bar).
+A model that wraps its reasoning inside the reply in XML `<think>` tags is handled the
+same way: the reasoning is split out into a `🤖` block and the tags never show. A session
+saved before that fix still carries them in its text, and resuming it splits them too — the
+reasoning shows as a collapsed `🤖` block, the answer clean.
 
 While a turn runs, Enter queues your next prompt instead of interrupting. Queued prompts
 are sent in order when the turn ends. A prompt that arrives while a turn runs **opens the

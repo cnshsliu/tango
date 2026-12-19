@@ -588,7 +588,11 @@ A model that writes its reasoning inside the `content` field wrapped in XML thin
 inside the tags goes out as `thinking` deltas (shown collapsed like any reasoning) and the tags
 themselves never reach the reply — the tags may be cut across deltas, and a stray closing tag with
 no opener is dropped. The folded message carries the reasoning as a `thinking` block and the
-answer as `text`, so history is clean too; already-persisted messages are not rewritten.
+answer as `text`, so history is clean too. Already-persisted messages are not rewritten, but a
+`history` reply splits an old `text` block the same way: the reasoning goes out as its own
+`{"kind":"thinking","text":…}` item ahead of the clean `{"kind":"assistant","text":…}` item,
+`transcript` prefixes it with `(thinking):`, and `session_preview` previews the answer. A TUI
+resuming such a session shows the reasoning as the collapsed `🤖` block instead of the tags.
 
 Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
