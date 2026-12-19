@@ -259,7 +259,13 @@ impl ToolExec for Toolset {
             }));
         }
         if !self.readonly {
-            out.extend(self.mcp.lock().unwrap().iter().map(|t| t.schema.clone()));
+            out.extend(
+                self.mcp
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .iter()
+                    .map(|t| t.schema.clone()),
+            );
         }
         out
     }
@@ -523,7 +529,7 @@ impl HostBus {
             .map(|s| vec![s.to_string()])
             .unwrap_or_default();
         after_chain.extend(plugins.after_tool);
-        let resumed = store.lock().unwrap().message_count() > 0;
+        let resumed = store.lock().unwrap_or_else(|p| p.into_inner()).message_count() > 0;
         HostBus {
             hooks: crate::hooks::merge_hook_configs(&sources),
             before_chain,
@@ -548,10 +554,10 @@ impl HostBus {
     }
 
     fn cwd(&self) -> String {
-        self.live.lock().unwrap().cwd.clone()
+        self.live.lock().unwrap_or_else(|p| p.into_inner()).cwd.clone()
     }
     fn session_id(&self) -> String {
-        self.store.lock().unwrap().id.clone()
+        self.store.lock().unwrap_or_else(|p| p.into_inner()).id.clone()
     }
     fn has(&self, ev: &str) -> bool {
         self.hooks.get(ev).map(|v| !v.is_empty()).unwrap_or(false)
@@ -773,7 +779,7 @@ impl HostBus {
         let name = call["name"].as_str().unwrap_or("");
         let veto = |r: String| Some(json!({"block": true, "reason": r}));
         let (plan, mode) = {
-            let p = self.perm.lock().unwrap();
+            let p = self.perm.lock().unwrap_or_else(|p| p.into_inner());
             (
                 p.plan,
                 if self.sub_readonly == Some(true) {
@@ -795,12 +801,12 @@ impl HostBus {
             }
             return None;
         }
-        let refresh = self.perm.lock().unwrap().refresh.clone();
+        let refresh = self.perm.lock().unwrap_or_else(|p| p.into_inner()).refresh.clone();
         if let Some(f) = refresh {
             f();
         }
         let (rules, mut dirs, ask) = {
-            let p = self.perm.lock().unwrap();
+            let p = self.perm.lock().unwrap_or_else(|p| p.into_inner());
             (p.parsed_rules(), p.extra_dirs.clone(), p.ask.clone())
         };
         dirs.push(
@@ -1069,7 +1075,7 @@ impl HostBus {
             512 * 1024 * 1024,
             self.abort.as_ref(),
         ) {
-            let mut st = self.store.lock().unwrap();
+            let mut st = self.store.lock().unwrap_or_else(|p| p.into_inner());
             let mut e = json!({"kind": "checkpoint", "ts": crate::session::iso_of(std::time::SystemTime::now()), "hash": hash});
             if let Some(n) = note {
                 e["note"] = json!(n);
@@ -1244,7 +1250,7 @@ fn freeze_child_accounting(
     ok: bool,
     timeout: bool,
 ) -> Value {
-    let st = child_usage.lock().unwrap();
+    let st = child_usage.lock().unwrap_or_else(|p| p.into_inner());
     let (usage, cost) = (st["usage"].clone(), st["costUsd"].clone());
     json!({
         "id": id, "agent": "reasoner",
@@ -1317,7 +1323,7 @@ fn run_sub(
     child_usage: &Shared<Value>,
 ) -> (String, bool, String, Value) {
     let (pcwd, pmodel, psuffix, skipped) = {
-        let l = ctx.live.lock().unwrap();
+        let l = ctx.live.lock().unwrap_or_else(|p| p.into_inner());
         (
             l.cwd.clone(),
             l.model.clone(),
@@ -1335,7 +1341,7 @@ fn run_sub(
     };
     let chain = crate::config::model_chain(&raw, &models, &groups)
         .unwrap_or_else(|_| vec![pmodel.clone()]);
-    let skipped_ids = skipped.lock().unwrap().clone();
+    let skipped_ids = skipped.lock().unwrap_or_else(|p| p.into_inner()).clone();
     let model = chain
         .iter()
         .find(|m| {
@@ -1350,7 +1356,7 @@ fn run_sub(
     let desc = input["description"].as_str().unwrap_or("").to_string();
     let label = crate::jsstr::take16(&format!("task:{} {desc}", def.name), 80);
     let (pid, branch) = {
-        let st = ctx.store.lock().unwrap();
+        let st = ctx.store.lock().unwrap_or_else(|p| p.into_inner());
         (
             st.id.clone(),
             st.meta()
@@ -1375,25 +1381,28 @@ fn run_sub(
             )
         }
     };
-    let sid = sub_store.lock().unwrap().id.clone();
+    let sid = sub_store.lock().unwrap_or_else(|p| p.into_inner()).id.clone();
     // Which model this sub-agent actually ran on, in its own session record. Without it there is
     // no way to answer, after the fact, whether a handoff really moved up the ladder or silently
     // stayed on `roles.subagent` — the whole point of a definition that names a model.
     if let Some(mid) = model["id"].as_str().filter(|s| !s.is_empty()) {
-        let _ = sub_store.lock().unwrap().set_model(mid);
+        let _ = sub_store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .set_model(mid);
     }
     // The worker is live from this point until this function returns, by whatever path: the
     // shared book holds it Running under `worker:<parent>:<sid>`, and the guard writes its final
     // status back (`Done` when the child reported `ok`, `Failed` otherwise) with an end time.
     // Placed after the session exists, so a store that never opened records no worker.
     let worker_uid = format!("worker:{pid}:{sid}");
-    let log_file = sub_store.lock().unwrap().file();
+    let log_file = sub_store.lock().unwrap_or_else(|p| p.into_inner()).file();
     let _worker = WorkerMark {
         workers: ctx.workers.clone(),
         uid: worker_uid.clone(),
         ok: false,
     };
-    ctx.workers.lock().unwrap().insert(
+    ctx.workers.lock().unwrap_or_else(|p| p.into_inner()).insert(
         worker_uid.clone(),
         crate::background::BgWorkItem {
             uid: worker_uid,
@@ -1476,7 +1485,7 @@ fn run_sub(
         let snap = child_usage.clone();
         bus.listeners.push(Box::new(move |ev: &str, p: &mut Value| {
             if ev == "turn_end" {
-                let mut st = snap.lock().unwrap();
+                let mut st = snap.lock().unwrap_or_else(|p| p.into_inner());
                 let mut u = st["usage"].clone();
                 for key in ["input", "output", "cacheRead", "cacheWrite"] {
                     u[key] = json!(u[key].as_u64().unwrap_or(0) + p["usage"][key].as_u64().unwrap_or(0));
@@ -1501,7 +1510,7 @@ fn run_sub(
             "before_tool" => {
                 step += 1;
                 let (tool, full) = task_log_step(p);
-                let model = current_model.lock().unwrap().clone();
+                let model = current_model.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 emit("task_progress", json!({
                     "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "step",
                     "tool": tool, "detail": redact_log(&call_gist(&p["call"]["input"]), &secrets),
@@ -1510,7 +1519,7 @@ fn run_sub(
             }
             "after_tool" => {
                 if let Some(text) = task_log_result(&p["result"]) {
-                    let model = current_model.lock().unwrap().clone();
+                    let model = current_model.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     emit("task_progress", json!({
                         "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "output",
                         "tool": p["call"]["name"], "detail": "", "model": model,
@@ -1521,7 +1530,7 @@ fn run_sub(
             // the child's public words: text blocks only, never its private reasoning
             "message" => {
                 if let Some(text) = task_log_message(&p["message"]) {
-                    let model = current_model.lock().unwrap().clone();
+                    let model = current_model.lock().unwrap_or_else(|p| p.into_inner()).clone();
                     emit("task_progress", json!({
                         "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "text",
                         "tool": "text", "detail": "", "model": model,
@@ -1533,7 +1542,7 @@ fn run_sub(
                 let from = p["from"].as_str().unwrap_or("");
                 let to = p["to"].as_str().unwrap_or("");
                 // the failover's new model is the one to show from now on, not the one we started on
-                *current_model.lock().unwrap() = to.to_string();
+                *current_model.lock().unwrap_or_else(|p| p.into_inner()) = to.to_string();
                 emit("task_progress", json!({
                     "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "model",
                     "tool": "model", "detail": format!("{from} → {to}"), "model": to
@@ -1587,7 +1596,13 @@ fn run_sub(
             let ok = msg["stopReason"] != "aborted" && msg["stopReason"] != "error"
                 && (def.name != "reasoner" || (!text.is_empty() && msg["stopReason"] == "stop"));
             if !ok && text.is_empty() {
-                let partial = partial_report(&sub_store.lock().unwrap().all_messages(), 8000);
+                let partial = partial_report(
+                    &sub_store
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .all_messages(),
+                    8000,
+                );
                 (
                     if partial.is_empty() {
                         "aborted".to_string()
@@ -1606,7 +1621,11 @@ fn run_sub(
     let cost = agent.total_cost_usd();
     // Include turns before compaction as well. Only numerical usage leaves the child.
     let mut usage = json!({"input":0,"output":0,"cacheRead":0,"cacheWrite":0});
-    for e in sub_store.lock().unwrap().entries() {
+    for e in sub_store
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .entries()
+    {
         if e["kind"] == "message" && e["message"]["role"] == "assistant" {
             for key in ["input", "output", "cacheRead", "cacheWrite"] {
                 let tokens = e["message"]["usage"][key].as_u64().unwrap_or(0);
@@ -1618,7 +1637,7 @@ fn run_sub(
     // them; this keeps it exact even if the final report differs from the per-turn sums).
     // Whoever ends the wait emits the child's single `task_done` with these.
     {
-        let mut st = child_usage.lock().unwrap();
+        let mut st = child_usage.lock().unwrap_or_else(|p| p.into_inner());
         st["usage"] = usage.clone();
         st["costUsd"] = json!(cost);
     }
@@ -1630,7 +1649,7 @@ fn run_sub(
 /// is delivered to the parent's inbox.
 pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
     let cfg = {
-        let l = ctx.live.lock().unwrap();
+        let l = ctx.live.lock().unwrap_or_else(|p| p.into_inner());
         crate::project_config::resolve_config(&l.cwd).0
     };
     Arc::new(
@@ -1663,7 +1682,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                         done["model"].as_str().unwrap_or("?")
                     );
                     let busy = {
-                        let mut ib = c.inbox.lock().unwrap();
+                        let mut ib = c.inbox.lock().unwrap_or_else(|p| p.into_inner());
                         if ib.is_busy() {
                             ib.push_raw(&note);
                             true
@@ -1672,7 +1691,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
                         }
                     };
                     if !busy {
-                        let _ = c.store.lock().unwrap().append_message(
+                        let _ = c.store.lock().unwrap_or_else(|p| p.into_inner()).append_message(
                             json!({"role":"user","content":[{"type":"text","text":note}]}),
                             None,
                         );
@@ -1785,7 +1804,7 @@ pub fn task_runner(ctx: Arc<SubCtx>) -> TaskRunner {
 pub struct SharedBus(pub Arc<std::sync::Mutex<HostBus>>);
 impl EventSink for SharedBus {
     fn emit(&mut self, name: &str, payload: &mut Value) -> Option<Value> {
-        self.0.lock().unwrap().emit(name, payload)
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).emit(name, payload)
     }
 }
 

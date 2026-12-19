@@ -584,7 +584,7 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
 `rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
-`background_list` (every Background Center item — live shell processes, `bgresults` history, the `bg`/subagent task registry, persisted `task` worker sessions — one entry per `uid`, with `running` and `unread` counts; `allDirs: true` widens the read to every directory), `background_show` (one item by `uid` plus a bounded, redacted log tail in `log`), `background_mark_read` (`uid`, or every unread item when omitted; saved before replying), `background_stop` (one item by `uid`; a finished process or a task worker is a no-op that returns its status, a reused pid is never killed),
+`background_list` (every Background Center item — live shell processes, `bgresults` history, the `bg`/subagent task registry, persisted `task` worker sessions — one entry per `uid`, with `running` and `unread` counts; `allDirs: true` widens the read to every directory — and is the only one that assembles the whole catalog: show, mark-read and stop resolve just the one `uid`), `background_show` (one item by `uid` plus a bounded, redacted log tail in `log`: at most the last 40 lines from at most the last 64 KB of the item's own log; a shell process's tail is its own `bgresults` output, never the shared per-directory history file), `background_mark_read` (`uid`, or every unread item when omitted; saved before replying, and a save failure leaves the marker in memory too), `background_stop` (one item by `uid`; a finished process or a task worker is a no-op that returns its status, a running process no longer in the live book says it is no longer live, a reused pid is never killed),
 `worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
 `debug_zip`, `context`, `config_show`, `permissions_add`/`permissions_list`/`permissions_remove`,
@@ -647,6 +647,10 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
 | `sessions/*.jsonl`       | append-only sessions, one line per entry                                                                                                                 |
 | `trusted.json`           | your trust decision per project (keyed by the main checkout), see below                                                                                  |
+| `tasks-bg.json`          | the `bg`/subagent task registry (the Background Center's `Bg`/`Subagent` rows: pid, worktree, log file, status)                                          |
+| `bg-results/<key>.jsonl` | what became of each finished shell background process, keyed by its directory; the last 200 per directory, each with the last 40 lines of output            |
+| `bg-logs/`               | logs of `bg`/subagent serve children                                                                                                                     |
+| `background-state.json`  | Background Center coordination per uid: `unread`, `handledAt`, `policy`; written owner-only, merged per uid/field, a corrupt file backed up to `.corrupt` |
 
 `config.json` is created readable by its owner only (mode `600`), since it can hold
 `feishuWebhook`; a file that already exists keeps the mode its owner gave it.

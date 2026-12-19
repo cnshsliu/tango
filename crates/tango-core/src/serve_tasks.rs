@@ -114,9 +114,15 @@ impl Serve {
                     Ok(task) => {
                         let id = task["id"].as_str().unwrap_or("").to_string();
                         if name == "bg" {
-                            self.bg_watch.lock().unwrap().push((id, prompt));
+                            self.bg_watch
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .push((id, prompt));
                         } else {
-                            self.subagent_prompts.lock().unwrap().insert(id, prompt);
+                            self.subagent_prompts
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .insert(id, prompt);
                         }
                         self.ok(cmd, json!({"task": task}));
                     }
@@ -207,7 +213,7 @@ impl Serve {
     /// not only on the next prompt: the user sees ✓/✗ without typing anything.
     fn announce_finished_processes(&self) {
         let procs = crate::processes::list_processes();
-        let mut seen = self.seen_bg_procs.lock().unwrap();
+        let mut seen = self.seen_bg_procs.lock().unwrap_or_else(|p| p.into_inner());
         for p in crate::processes::newly_finished(&mut seen, &procs) {
             let state = if let Some(sig) = &p.signal {
                 format!("killed ({sig})")
@@ -228,19 +234,22 @@ impl Serve {
     }
 
     fn check_bg_tasks(&self) {
-        if self.bg_watch.lock().unwrap().is_empty() {
+        if self.bg_watch.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             return;
         }
         let Ok(tasks) = crate::bgtask::reconcile_tasks() else {
             return;
         };
-        let watch = self.bg_watch.lock().unwrap().clone();
+        let watch = self.bg_watch.lock().unwrap_or_else(|p| p.into_inner()).clone();
         for (id, prompt) in watch {
             let t = tasks.iter().find(|x| x["id"] == id.as_str());
             if t.map(|t| t["status"] == "running").unwrap_or(false) {
                 continue;
             }
-            self.bg_watch.lock().unwrap().retain(|w| w.0 != id);
+            self.bg_watch
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .retain(|w| w.0 != id);
             let status = t
                 .and_then(|t| t["status"].as_str())
                 .unwrap_or("failed")
@@ -266,17 +275,28 @@ impl Serve {
                 continue;
             }
             let id = t["id"].as_str().unwrap_or("").to_string();
-            let known = self.seen_subtasks.lock().unwrap().get(&id).cloned();
+            let known = self
+                .seen_subtasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&id)
+                .cloned();
             let mut s = known.unwrap_or_else(|| self.see_subtask(&t));
             if self.flow.lock().unwrap().in_flight {
                 if !s.2 {
                     self.notify_subtask(&t, &mut s, true);
-                    self.seen_subtasks.lock().unwrap().insert(id, s);
+                    self.seen_subtasks
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(id, s);
                 }
                 continue;
             }
             let _ = crate::bgtask::update_task(&id, &json!({"reported": true}));
-            self.seen_subtasks.lock().unwrap().remove(&id);
+            self.seen_subtasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&id);
             if let Some(sum) = &s.1 {
                 let _ = self.st().append_message(json!({"role": "assistant", "content": [{"type": "text", "text": format!("⑂ subagent {} 完成：{sum}", s.0)}]}), None);
             }
@@ -298,7 +318,7 @@ impl Serve {
         let prompt = self
             .subagent_prompts
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .remove(&id)
             .unwrap_or_else(|| {
                 t["prompt"]
@@ -345,7 +365,7 @@ impl Serve {
         let s = (name, summary, false);
         self.seen_subtasks
             .lock()
-            .unwrap()
+            .unwrap_or_else(|p| p.into_inner())
             .insert(id.clone(), s.clone());
         self.emit_sync("subagent_stop", json!({"agentType": "subtask", "description": prompt, "taskId": id, "success": t["status"] == "done", "status": t["status"]}));
         s

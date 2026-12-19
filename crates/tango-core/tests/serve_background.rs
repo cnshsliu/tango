@@ -64,7 +64,7 @@ fn start(home: &Path) -> Srv {
             }
         }
     });
-    let mut s = Srv {
+    let s = Srv {
         child,
         stdin,
         rx,
@@ -136,7 +136,7 @@ fn fake_model(hits: Arc<AtomicUsize>) -> String {
                 let body_text = String::from_utf8_lossy(&req).into_owned();
                 let first = hits.fetch_add(1, Ordering::SeqCst) == 0;
                 let delta = if body_text.contains("start it") && first {
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 5", "background": true}).to_string()}}]})
+                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": "sleep 30", "background": true}).to_string()}}]})
                 } else {
                     json!({"content": "ok"})
                 };
@@ -424,6 +424,45 @@ fn background_show_returns_the_item_with_a_bounded_redacted_log_tail() {
 }
 
 #[test]
+fn background_show_of_a_history_process_returns_only_its_own_output() {
+    let h = home("showhist");
+    let cwd = h.to_string_lossy().into_owned();
+    // two finished processes share the per-directory history file
+    let one = (1111u32, 1_700_003_000_000u64);
+    let two = (2222u32, 1_700_003_100_000u64);
+    write_bg_results(
+        &h,
+        &cwd,
+        &[
+            bg_result_line(&cwd, one.0, one.1, one.1 + 1_000, 0, "echo one"),
+            bg_result_line(&cwd, two.0, two.1, two.1 + 1_000, 0, "echo two"),
+        ],
+    );
+
+    let mut s = start(&h);
+    let uid_one = format!("process:{}:{}", one.0, one.1);
+    let r = s.cmd(json!({"cmd": "background_show", "uid": uid_one}));
+    assert_eq!(r["ok"], true, "{r}");
+    let log = r["data"]["log"].as_str().expect("log is a string");
+    assert_eq!(
+        log, "output of echo one",
+        "the show log is this process's own output: {log}"
+    );
+    assert!(
+        !log.contains("output of echo two"),
+        "another process's output bled in: {log}"
+    );
+
+    let uid_two = format!("process:{}:{}", two.0, two.1);
+    let r = s.cmd(json!({"cmd": "background_show", "uid": uid_two}));
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(r["data"]["log"], "output of echo two");
+
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
 fn background_mark_read_clears_and_persists_before_returning() {
     let h = home("markread");
     let cwd = h.to_string_lossy().into_owned();
@@ -484,6 +523,41 @@ fn background_mark_read_clears_and_persists_before_returning() {
         "untouched marker stays: {state}"
     );
 
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(&h);
+}
+
+#[test]
+fn background_mark_read_keeps_the_marker_when_the_state_cannot_be_saved() {
+    let h = home("markreadfail");
+    let cwd = h.to_string_lossy().into_owned();
+    let pid = 5555;
+    let started = 1_700_004_000_000u64;
+    write_bg_results(
+        &h,
+        &cwd,
+        &[bg_result_line(&cwd, pid, started, started + 1_000, 0, "echo hi")],
+    );
+    let uid = format!("process:{pid}:{started}");
+    write_coordination(&h, &[&uid]);
+
+    let mut s = start(&h);
+    // Make the state path unwritable: replace it with a directory, so the next save fails
+    // before it can write anything.
+    std::fs::remove_file(h.join("background-state.json")).unwrap();
+    std::fs::create_dir(h.join("background-state.json")).unwrap();
+
+    let r = s.cmd(json!({"cmd": "background_mark_read", "uid": uid}));
+    assert_eq!(r["ok"], false, "the failed save is reported: {r}");
+
+    // Nothing changes in memory either: the marker is still unread.
+    let r = s.cmd(json!({"cmd": "background_list"}));
+    assert_eq!(r["ok"], true, "{r}");
+    let it = item(&r["data"], &uid).expect("item still listed");
+    assert_eq!(it["unread"], json!(true), "a failed mark-read rolls back: {r}");
+    assert_eq!(r["data"]["unread"], json!(1), "{r}");
+
+    let _ = std::fs::remove_dir_all(h.join("background-state.json"));
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
 }

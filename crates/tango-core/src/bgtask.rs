@@ -83,14 +83,13 @@ fn alive(t: &Value) -> bool {
 
 /// The live process still looks like our child: a `serve` command line naming the worktree.
 pub(crate) fn is_our_child(t: &Value) -> bool {
-    if !t["command"]
-        .as_str()
-        .map(|c| !c.is_empty())
-        .unwrap_or(false)
-    {
+    let command = t["command"].as_str().unwrap_or("");
+    let wt = t["worktree"].as_str().unwrap_or("");
+    // Both must be present: an empty worktree makes `contains("")` match every serve process,
+    // and a row with no command line proves nothing about what the pid is.
+    if command.is_empty() || wt.is_empty() {
         return false;
     }
-    let wt = t["worktree"].as_str().unwrap_or("");
     crate::liveness::process_command_line(pid_of(t))
         .iter()
         .any(|c| c.contains("serve") && c.contains(wt))
@@ -283,4 +282,46 @@ pub fn stop_by_id(id: &str) -> Result<Value, String> {
     }
     update_task(id, &json!({ "status": "stopped", "endedAt": now_iso() }))?;
     find_by_id(id).ok_or_else(|| format!("no such task: {id}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn is_our_child_never_matches_a_row_without_a_worktree_or_command() {
+        // A process whose command line contains `serve` (as every tango serve does) but is not
+        // the child of any worktree.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30; echo tango serve"])
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i64;
+        let row = |worktree: Value, command: &str| {
+            json!({"pid": pid, "command": command, "worktree": worktree})
+        };
+        // Wait for ps to show the child's command line.
+        let mut seen = false;
+        for _ in 0..20 {
+            if crate::liveness::process_command_line(child.id())
+                .iter()
+                .any(|c| c.contains("serve"))
+            {
+                seen = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(seen, "fixture process command line should contain serve");
+        assert!(
+            !is_our_child(&row(json!(""), "tango serve --cwd /x")),
+            "an empty worktree must not match every serve process"
+        );
+        assert!(!is_our_child(&row(Value::Null, "tango serve --cwd /x")));
+        assert!(!is_our_child(&row(json!("/w"), "")), "an empty command proves nothing");
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }

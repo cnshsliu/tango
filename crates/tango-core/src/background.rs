@@ -470,6 +470,58 @@ impl Coordination {
         self.prune(uid);
     }
 
+    /// The uids currently marked unread, sorted, without assembling the Background Center list.
+    pub fn unread_uids(&self) -> Vec<String> {
+        self.state
+            .items
+            .iter()
+            .filter(|(_, e)| e.unread)
+            .map(|(uid, _)| uid.clone())
+            .collect()
+    }
+
+    /// Clear the unread marker for each of `uids` and persist immediately.
+    ///
+    /// On a save failure nothing changes in memory either: every uid's unread flag stays as it
+    /// was, so a failed mark-read is not mistaken for a stored one. Other pending
+    /// [`set_unread`] / [`set_policy`] changes are persisted by this call too, and stay pending
+    /// if it fails.
+    ///
+    /// [`set_unread`]: Coordination::set_unread
+    /// [`set_policy`]: Coordination::set_policy
+    pub fn clear_unread(&mut self, uids: &[String]) -> io::Result<()> {
+        let mut prev: Vec<(String, Option<Entry>, Dirty)> = Vec::with_capacity(uids.len());
+        for uid in uids {
+            let prev_entry = self.state.items.get(uid).cloned();
+            let prev_dirty = self.dirty.get(uid).copied().unwrap_or_default();
+            self.set_unread(uid, false);
+            prev.push((uid.clone(), prev_entry, prev_dirty));
+        }
+        match self.save() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                for (uid, prev_entry, prev_dirty) in prev.into_iter().rev() {
+                    match prev_entry {
+                        Some(entry) => {
+                            self.state.items.insert(uid.clone(), entry);
+                        }
+                        None => {
+                            self.state.items.remove(&uid);
+                        }
+                    }
+                    let mut d = self.dirty.get(&uid).copied().unwrap_or_default();
+                    d.unread = prev_dirty.unread;
+                    if d.any() {
+                        self.dirty.insert(uid, d);
+                    } else {
+                        self.dirty.remove(&uid);
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Set (or with `None`, clear) the completion policy in memory. Nothing is persisted until
     /// [`save`](Coordination::save) is called (or a later
     /// [`mark_handled`](Coordination::mark_handled) succeeds).
@@ -1642,5 +1694,41 @@ mod tests {
         // With no live workers, history passes through untouched.
         let merged = merge_workers(&BTreeMap::new(), vec![hist_old.clone()]);
         assert_eq!(merged, vec![hist_old]);
+    }
+
+    #[test]
+    fn clear_unread_persists_and_rolls_back_on_save_failure() {
+        let root = temp_root("markread");
+        let a = "process:42:1000";
+        let b = "process:7:2000";
+        let mut co = Coordination::load(&root);
+        co.set_unread(a, true);
+        co.set_unread(b, true);
+        co.save().unwrap();
+        assert_eq!(co.unread_uids(), vec![a.to_string(), b.to_string()]);
+
+        co.clear_unread(&[a.to_string()]).unwrap();
+        assert!(!co.is_unread(a));
+        assert!(co.is_unread(b));
+        assert_eq!(co.unread_uids(), vec![b.to_string()]);
+        let reloaded = Coordination::load(&root);
+        assert!(!reloaded.is_unread(a));
+        assert!(reloaded.is_unread(b));
+
+        // A save that fails (the state path is a directory, so reading it fails) leaves the
+        // in-memory state as it was: the marker and its pending dirty bit stay.
+        let state_path = root.join("background-state.json");
+        std::fs::remove_file(&state_path).unwrap();
+        std::fs::create_dir(&state_path).unwrap();
+        let err = co.clear_unread(&[b.to_string()]).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(
+            co.is_unread(b),
+            "a failed clear must keep the unread marker in memory: {err}"
+        );
+        assert_eq!(co.unread_uids(), vec![b.to_string()]);
+
+        let _ = std::fs::remove_dir_all(&state_path);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
