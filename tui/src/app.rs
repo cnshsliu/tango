@@ -3474,6 +3474,8 @@ pub struct App {
     choices_collapsed: bool,
     /// clickable option rows of the choices panel (rect → option index), rebuilt every draw
     choice_rows: Vec<(Rect, usize)>,
+    /// first option index drawn when the choices panel is taller than the space available
+    choice_scroll: usize,
     /// unanswered choices + side suggestions, handled per-item via /todo
     todos: Vec<TodoItem>,
     /// the note sent to be worked: it stays in the list until the model's reply carries
@@ -3805,6 +3807,7 @@ impl App {
             choices: None,
             choices_collapsed: false,
             choice_rows: Vec::new(),
+            choice_scroll: 0,
             todos: Vec::new(),
             working_todo: None,
             notes_loaded: false,
@@ -19665,7 +19668,53 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     y += 1;
                 }
             }
-            for (i, opt) in c.options.iter().enumerate() {
+            // keep the selected option reachable when the panel is taller than the space:
+            // scroll by option index, never silently leave the highlighted row off-screen
+            let reserve = 1 + u16::from(!c.predicted && !c.quick);
+            let budget = inner.bottom().saturating_sub(y).saturating_sub(reserve);
+            let opt_height = |opt: &ChoiceOption| {
+                let head_w = (5 + usize::from(c.options.len() >= 10)) as u16;
+                let mut h = wrap_chat_rows(
+                    &[opt.label.clone()],
+                    inner.width.saturating_sub(head_w).max(1) as usize,
+                )
+                .len() as u16;
+                if let Some(note) = &opt.note {
+                    h += wrap_chat_rows(
+                        &[note.clone()],
+                        inner.width.saturating_sub(6).max(1) as usize,
+                    )
+                    .len() as u16;
+                }
+                h
+            };
+            let mut scroll = self.choice_scroll.min(c.options.len().saturating_sub(1));
+            if c.sel < scroll {
+                scroll = c.sel;
+            }
+            if budget > 0 && !c.options.is_empty() {
+                loop {
+                    let mut used = 0u16;
+                    let mut visible = 0usize;
+                    for opt in c.options.iter().skip(scroll) {
+                        let h = opt_height(opt);
+                        if used + h > budget && visible > 0 {
+                            break;
+                        }
+                        used = used.saturating_add(h);
+                        visible += 1;
+                        if used >= budget {
+                            break;
+                        }
+                    }
+                    if visible == 0 || c.sel < scroll + visible {
+                        break;
+                    }
+                    scroll += 1;
+                }
+            }
+            self.choice_scroll = scroll;
+            for (i, opt) in c.options.iter().enumerate().skip(self.choice_scroll) {
                 let style = if i == c.sel {
                     self.theme.style(Tone::Badge)
                 } else {
@@ -33326,6 +33375,95 @@ mod tests {
             1,
         );
         assert!(app.prompt_menu.is_none(), "click outside closes");
+    }
+
+    #[test]
+    fn predicted_panel_scrolls_to_keep_the_selected_branch_visible() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.choices = Some(Choices {
+            question: "Likely next replies".into(),
+            preview: Vec::new(),
+            options: (1..=20)
+                .map(|i| ChoiceOption { label: format!("好，分支 {i}"), note: None, act: None })
+                .collect(),
+            sel: 0,
+            suggest: None,
+            predicted: true,
+            quick: false,
+        });
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..18 {
+            app.key(
+                crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                &mut serve,
+            );
+        }
+        term.draw(|f| app.draw(f)).unwrap();
+        let sel = app.choices.as_ref().unwrap().sel;
+        assert!(
+            app.choice_rows.iter().any(|(_, i)| *i == sel),
+            "the selected branch must stay visible: sel={sel}, rows={:?}",
+            app.choice_rows
+        );
+    }
+
+    #[test]
+    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    fn predict_branch_panel_screenshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.choices = Some(Choices {
+            question: "Likely next replies · picking one sends it".into(),
+            preview: Vec::new(),
+            options: vec![
+                ChoiceOption { label: "好，现在接着做 P1".into(), note: None, act: None },
+                ChoiceOption { label: "好，先起栈把 E2E 跑一遍验收 P0".into(), note: None, act: None },
+            ],
+            sel: 0,
+            suggest: None,
+            predicted: true,
+            quick: false,
+        });
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let css = |c: ratatui::style::Color, default: &str| -> String {
+            match c {
+                ratatui::style::Color::Black => "#000000",
+                ratatui::style::Color::White => "#ffffff",
+                ratatui::style::Color::Gray => "#aaaaaa",
+                ratatui::style::Color::DarkGray => "#555555",
+                ratatui::style::Color::Red => "#ff5555",
+                ratatui::style::Color::Green => "#55ff55",
+                ratatui::style::Color::Yellow => "#ffff55",
+                ratatui::style::Color::Blue => "#5555ff",
+                ratatui::style::Color::Magenta => "#ff55ff",
+                ratatui::style::Color::Cyan => "#55ffff",
+                _ => default,
+            }
+            .to_string()
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..24 {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..100 {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+        std::fs::write("/tmp/tango-shots/predict-branches.html", html).unwrap();
     }
 
     #[test]

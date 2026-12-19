@@ -2,7 +2,7 @@
 //! own process group, bounded output tail, SIGTERM→3s→SIGKILL stop, at most 8 running.
 use crate::env_file::child_env;
 use crate::shell::{kill_process_tree, shell_invocation};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -290,4 +290,51 @@ pub fn reset() {
         kill_process_tree(p.pid);
     }
     *PROCS.lock().unwrap() = None;
+}
+
+/// Processes that finished since the last call: the ones the UI should be told about now,
+/// without waiting for the next prompt. `seen` remembers what was already announced.
+pub fn newly_finished(seen: &mut HashSet<String>, procs: &[BgProcess]) -> Vec<BgProcess> {
+    let mut out = Vec::new();
+    for p in procs {
+        if p.done && seen.insert(p.id.clone()) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proc(id: &str, done: bool) -> BgProcess {
+        BgProcess {
+            id: id.into(),
+            pid: 1,
+            command: "echo hi".into(),
+            cwd: "/w".into(),
+            started_at: 0,
+            exit_code: if done { Some(0) } else { None },
+            signal: None,
+            done,
+            output: String::new(),
+            dropped: 0,
+        }
+    }
+
+    #[test]
+    fn newly_finished_reports_each_done_process_once() {
+        let mut seen = HashSet::new();
+        let procs = vec![proc("p1", true), proc("p2", false)];
+        let first = newly_finished(&mut seen, &procs);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "p1");
+        // running p2 finishes later; p1 is not re-announced
+        let procs = vec![proc("p1", true), proc("p2", true)];
+        let second = newly_finished(&mut seen, &procs);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].id, "p2");
+        assert!(newly_finished(&mut seen, &procs).is_empty());
+    }
 }

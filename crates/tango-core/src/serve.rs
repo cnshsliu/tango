@@ -108,6 +108,8 @@ pub struct Serve {
     bg_watch: Shared<Vec<(String, String)>>,
     subagent_prompts: Shared<HashMap<String, String>>,
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
+    /// shell background processes already announced as finished (so the live notice fires once)
+    seen_bg_procs: Shared<std::collections::HashSet<String>>,
     checking_subtasks: AtomicBool,
     warming: Shared<tools2::Warming>,
     /// how the last finished turn stopped (a prediction follows only a clean one)
@@ -2030,6 +2032,7 @@ pub fn run(mut args: Args) -> i32 {
         bg_watch: Default::default(),
         subagent_prompts: Default::default(),
         seen_subtasks: Default::default(),
+        seen_bg_procs: Default::default(),
         checking_subtasks: AtomicBool::new(false),
         warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
         last_stop: Mutex::new(String::new()),

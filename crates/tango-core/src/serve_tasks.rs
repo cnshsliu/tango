@@ -203,6 +203,30 @@ impl Serve {
 
 impl Serve {
     /// /bg tasks this serve started: TaskCompleted fires once each one stops running.
+    /// A finished shell background process is announced to the UI at once (the 2s idle poll),
+    /// not only on the next prompt: the user sees ✓/✗ without typing anything.
+    fn announce_finished_processes(&self) {
+        let procs = crate::processes::list_processes();
+        let mut seen = self.seen_bg_procs.lock().unwrap();
+        for p in crate::processes::newly_finished(&mut seen, &procs) {
+            let state = if let Some(sig) = &p.signal {
+                format!("killed ({sig})")
+            } else {
+                format!(
+                    "exit {}",
+                    p.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "null".into())
+                )
+            };
+            let ok = p.exit_code == Some(0) && p.signal.is_none();
+            let mark = if ok { "✓" } else { "✗" };
+            let text = self.ui(
+                &format!("{mark} 后台 {} 完成（{state}）· process_logs {} 查看输出", p.id, p.id),
+                &format!("{mark} background {} finished ({state}) · process_logs {} for output", p.id, p.id),
+            );
+            self.out.send(json!({"type": "notice", "text": text}));
+        }
+    }
+
     fn check_bg_tasks(&self) {
         if self.bg_watch.lock().unwrap().is_empty() {
             return;
@@ -228,6 +252,7 @@ impl Serve {
     /// A finished subagent is seen (SubagentStop) once; idle, its summary is written into the
     /// session and shown; mid-turn it is shown at once and written when the turn ends.
     pub(super) fn check_subtasks(&self) {
+        self.announce_finished_processes();
         self.check_bg_tasks();
         if self.checking_subtasks.swap(true, Ordering::SeqCst) {
             return;

@@ -387,23 +387,16 @@ jobs:
           chmod +x "$app"
           "$app" --appimage-extract >/dev/null
           ./squashfs-root/usr/bin/tango --version || fail "the AppImage sidecar does not run"
+      # one artifact per platform: upload-artifact@v7 rejects a second artifact with the
+      # same name (409 Conflict), so the deb, AppImage and rpm travel in a single upload
       - uses: actions/upload-artifact@v7
         if: startsWith(matrix.platform, 'linux')
         with:
           name: Tango-desktop-${{ matrix.platform }}
-          path: desktop/dist/*.deb
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        if: startsWith(matrix.platform, 'linux')
-        with:
-          name: Tango-desktop-${{ matrix.platform }}
-          path: desktop/dist/*.AppImage
-          retention-days: 14
-      - uses: actions/upload-artifact@v7
-        if: startsWith(matrix.platform, 'linux')
-        with:
-          name: Tango-desktop-${{ matrix.platform }}
-          path: desktop/dist/*.rpm
+          path: |
+            desktop/dist/*.deb
+            desktop/dist/*.AppImage
+            desktop/dist/*.rpm
           retention-days: 14
 
   release:

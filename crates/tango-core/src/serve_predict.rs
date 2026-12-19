@@ -399,11 +399,14 @@ fn list_item(orig: &str, masked: &str) -> Option<String> {
     let o = orig.trim_start();
     let m = masked.trim_start();
     if crate::markers::option_label(o).is_some() {
-        return Some(trim_action(o));
+        let off = strip_leading_decor(o);
+        return Some(trim_action(&o[off..]));
     }
     for p in ["- ", "* ", "• ", "· "] {
         if m.starts_with(p) {
-            return Some(trim_action(&o[p.len()..]));
+            let rest = &o[p.len()..];
+            let off = strip_leading_decor(rest);
+            return Some(trim_action(&rest[off..]));
         }
     }
     None
@@ -418,11 +421,177 @@ fn push_option(out: &mut Vec<String>, option: impl Into<String>) {
     if cleaned.is_empty() {
         return;
     }
+    push_option_uncapped(out, crate::jsstr::take16(cleaned, 80));
+}
+
+fn push_option_uncapped(out: &mut Vec<String>, option: impl Into<String>) {
+    let raw = option.into();
+    let cleaned = raw.trim();
+    if cleaned.is_empty() {
+        return;
+    }
     let key = crate::markers::option_key(cleaned);
     if key.is_empty() || out.iter().any(|o| crate::markers::option_key(o) == key) {
         return;
     }
-    out.push(crate::jsstr::take16(cleaned, 80).to_string());
+    out.push(cleaned.to_string());
+}
+
+/// Question-sized ranges: unlike `sentence_ranges`, commas do not split an "A，还是 B？" ask.
+fn question_ranges(s: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let end = match ch {
+            '。' | '！' | '？' | '!' | '?' => Some(idx + ch.len_utf8()),
+            '.' => {
+                let next = s[idx + 1..].chars().next();
+                if next.is_none() || next.is_some_and(|c| c.is_whitespace()) { Some(idx + 1) } else { None }
+            }
+            _ => None,
+        };
+        if let Some(e) = end {
+            if !s[start..e].trim().is_empty() {
+                out.push((start, e));
+            }
+            start = e;
+        }
+    }
+    if start < s.len() && !s[start..].trim().is_empty() {
+        out.push((start, s.len()));
+    }
+    out
+}
+
+fn zh_question_prefix() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"^(?:要不要我|是否要我|需要我|要我|要不要|是否|需要|我应该|应该|你想|你是想|你|我|是)\s*").unwrap()
+    })
+}
+
+fn en_question_prefix() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^(?:would you like me to|do you want me to|want me to|shall i|should i|may i|can i|do you want to|would you like to|should we|shall we)\s+",
+        )
+        .unwrap()
+    })
+}
+
+/// An explicit multi-branch question ("A 还是 B？", "Should I A or B?") becomes one full
+/// sendable reply per branch. Statements without a question/offer cue stay silent.
+fn branch_from_question(orig: &str, masked: &str) -> Vec<String> {
+    let off = strip_leading_decor(masked);
+    let m = masked[off..].trim_start();
+    let lead = masked[off..].len() - m.len();
+    let o = &orig[off + lead..];
+    if m.is_empty() {
+        return Vec::new();
+    }
+    let asks = m.trim_end().ends_with('?')
+        || m.trim_end().ends_with('？')
+        || zh_offer().is_match(m)
+        || en_offer().is_match(m);
+    if !asks {
+        return Vec::new();
+    }
+    let zh_sep = regex::Regex::new(r"还是|或者").unwrap();
+    let en_sep = regex::Regex::new(r"(?i)\bor\b").unwrap();
+    let (zh, sep) = if zh_sep.is_match(m) {
+        (true, regex::Regex::new(r"还是|或者|，|,|、").unwrap())
+    } else if en_sep.is_match(m) {
+        (false, regex::Regex::new(r"(?i)\bor\b|,").unwrap())
+    } else {
+        return Vec::new();
+    };
+    let prefix = if zh { zh_question_prefix() } else { en_question_prefix() };
+    let skip = prefix.find(m).map(|r| r.end()).unwrap_or(0);
+    let body_m = &m[skip..];
+    let body_o = &o[skip..];
+    let mut bounds = vec![0usize];
+    for r in sep.find_iter(body_m) {
+        bounds.push(r.start());
+        bounds.push(r.end());
+    }
+    bounds.push(body_m.len());
+    let mut out = Vec::new();
+    for pair in bounds.chunks_exact(2) {
+        let (s, e) = (pair[0], pair[1]);
+        if s >= e {
+            continue;
+        }
+        let action = trim_action(&body_o[s..e]);
+        if action.is_empty() || looks_completed(&action) {
+            continue;
+        }
+        out.push(yes_reply(&action, zh));
+    }
+    if out.len() < 2 {
+        return Vec::new();
+    }
+    out
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+}
+
+fn is_choice_question(masked: &str) -> bool {
+    let t = masked.trim();
+    if !(t.ends_with('?') || t.ends_with('？')) {
+        return false;
+    }
+    t.contains('哪')
+        || t.contains('选')
+        || t.contains("还是")
+        || t.contains("或者")
+        || regex::Regex::new(r"(?i)\b(?:which|or)\b").unwrap().is_match(t)
+}
+
+fn explicit_branch_options(prose: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in prose.lines() {
+        let masked = mask_inline_code(line);
+        for (s, e) in question_ranges(&masked) {
+            for reply in branch_from_question(&line[s..e], &masked[s..e]) {
+                push_option_uncapped(&mut out, reply);
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    let lines: Vec<&str> = prose.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let masked = mask_inline_code(line);
+        if !is_choice_question(&masked) {
+            continue;
+        }
+        let mut items = Vec::new();
+        for raw in lines.iter().skip(i + 1) {
+            let item_line = raw.trim();
+            if item_line.is_empty() {
+                break;
+            }
+            let item_masked = mask_inline_code(item_line);
+            match list_item(item_line, &item_masked) {
+                Some(item) => items.push(item),
+                None => break,
+            }
+        }
+        if items.len() >= 2 {
+            for item in items {
+                let action = trim_action(&item);
+                if action.is_empty() || looks_completed(&action) {
+                    continue;
+                }
+                push_option_uncapped(&mut out, yes_reply(&action, has_cjk(&action)));
+            }
+        }
+    }
+    out
 }
 
 fn local_options(reply: &str) -> Vec<String> {
@@ -432,6 +601,10 @@ fn local_options(reply: &str) -> Vec<String> {
     let prose = clean_prose(reply);
     if prose.is_empty() {
         return Vec::new();
+    }
+    let branches = explicit_branch_options(&prose);
+    if !branches.is_empty() {
+        return branches;
     }
     let mut out = Vec::new();
     if closing_suggestion(reply) {
@@ -602,6 +775,53 @@ mod tests {
         assert!(local_options("确认无误：").is_empty());
         // The colon-headed form is still a next step when its body names the action.
         assert_eq!(local_options("下一步：验证一下测试。"), ["验证一下测试"]);
+    }
+
+    #[test]
+    fn explicit_multi_branch_questions_offer_every_branch_as_a_full_reply() {
+        assert_eq!(
+            local_options("要我现在接着做 P1，还是先起栈把 E2E 跑一遍验收 P0?"),
+            ["好，现在接着做 P1", "好，先起栈把 E2E 跑一遍验收 P0"]
+        );
+        assert_eq!(
+            local_options("接着做 P1，还是先跑 E2E？"),
+            ["好，接着做 P1", "好，先跑 E2E"]
+        );
+        assert_eq!(
+            local_options("Should I run the tests or update the docs?"),
+            ["Yes, run the tests", "Yes, update the docs"]
+        );
+        assert_eq!(
+            local_options("要我补 A，补 B，还是补 C？"),
+            ["好，补 A", "好，补 B", "好，补 C"]
+        );
+    }
+
+    #[test]
+    fn explicit_branches_are_not_capped_at_four() {
+        assert_eq!(
+            local_options("要我补 A，补 B，补 C，补 D，还是补 E？"),
+            ["好，补 A", "好，补 B", "好，补 C", "好，补 D", "好，补 E"]
+        );
+    }
+
+    #[test]
+    fn numbered_alternatives_under_a_question_are_all_offered() {
+        assert_eq!(
+            local_options("选哪个？\n1. 提交\n2. 再看看"),
+            ["好，提交", "好，再看看"]
+        );
+        assert_eq!(
+            local_options("Which one?\n1. Commit\n2. Wait"),
+            ["Yes, commit", "Yes, wait"]
+        );
+    }
+
+    #[test]
+    fn statements_without_a_question_do_not_become_branch_filler() {
+        assert!(local_options("你可以运行测试或者更新文档。").is_empty());
+        assert!(local_options("You can run the tests or update the docs.").is_empty());
+        assert!(local_options("已完成，测试全部通过。").is_empty());
     }
 
     #[test]

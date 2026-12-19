@@ -491,13 +491,18 @@ suggestion** as the first predicted reply; Tango checks the last 300 characters 
 prose, ignoring fenced code, block quotes and inline-code examples. Offers become direct
 acceptances (for example `要不要我顺手补个回归测试？` → `好，顺手补个回归测试`, `Shall I run the
 tests?` → `Yes, run the tests`), and an explicit next-step cue (`下一步：运行测试`,
-`Next step: run cargo test`, or a `Next steps:` list) becomes a row with the action text. Bare
+`Next step: run cargo test`, or a `Next steps:` list) becomes a row with the action text. An
+explicit multi-branch question (`要我现在接着做 P1，还是先起栈把 E2E 跑一遍验收 P0?`,
+`Should I run the tests or update the docs?`, or numbered alternatives under a choice question)
+becomes **one full sendable reply per branch**, in the original order, with no four-row cap; the
+panel scrolls so the selected branch stays reachable. Bare
 imperatives (`Run the tests`), general advice (`You can run…`, `请检查…`) and recaps of finished
 work do **not** become rows: a turn with no genuine predicted reply leaves the panel hidden rather
 than filling it with generic actions. Replies with an explicit `?choice` block get no additions —
-the choice panel owns those rows. At most four rows are kept, deduplicated after filtering, and
-nothing is approved or sent until the user picks a reply. These rules add no model call, cost
-nothing, and cannot verify facts; the suggested replies never enter the context.
+the choice panel owns those rows. Ordinary offer/next-step rows are capped at four, deduplicated
+after filtering; explicit branches are all kept. Nothing is approved or sent until the user picks
+a reply. These rules add no model call, cost nothing, and cannot verify facts; the suggested
+replies never enter the context.
 
 ### Checking which model answered a judgment
 
@@ -673,7 +678,7 @@ Every key the core reads, what it does and what sets it:
 | `checkpoint` | git checkpoints before writes (time travel) | edit |
 | `warming` | idle keep-alives that keep the provider's prompt cache warm. They ride the **session model** on purpose: the cache being kept is that model's, so a cheap-end keep-alive would warm a cache no round hits | edit |
 | `escalationNudge` | the once-per-round 上交提醒 after repeated tool failures (default on; `false` keeps the transcript free of it) | edit |
-| `predictNext` | show Likely next replies after a turn, derived locally from the assistant's final message by rules only — no model or judge request and no fallback (default on; `false` turns it off). A closing suggestion pins **Go ahead with your suggestion**, offers and clear next steps become rows, and explicit `?choice` blocks get no additions | edit |
+| `predictNext` | show Likely next replies after a turn, derived locally from the assistant's final message by rules only — no model or judge request and no fallback (default on; `false` turns it off). A closing suggestion pins **Go ahead with your suggestion**, offers and clear next steps become rows, explicit multi-branch questions show every branch as a full sendable reply, and explicit `?choice` blocks get no additions | edit |
 | `discussModel` | the model a discussion runs on when `/discuss` names none: a model id or a group name. Missing or blank means the session's current model talks. An unresolvable value is refused with a message, never substituted silently; the model the discussion interrupted comes back when it ends | `/discuss` |
 | `snapshotAsk` | ask once per launch whether to prune stale snapshots | `/snapshot` |
 | `autoRun` | autorun policy for handoffs: `auto`/`ask`/`off` | `/autorun` |
@@ -861,7 +866,9 @@ back when they exit.
 ## Background processes
 
 Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` lists background work and
-`/stop <id>` ends it. After the fact, `tango bg` in a shell prints what became of background
+`/stop <id>` ends it. A finished shell background process is also announced to the UI at once (a
+`✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
+line. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,
 `--format json` for the stored lines).
 
