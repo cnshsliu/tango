@@ -9,6 +9,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 const STATE_FILE: &str = "background-state.json";
 const LOCK_FILE: &str = "background-state.lock";
@@ -77,6 +78,117 @@ impl BgWorkItem {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
     }
+}
+
+fn iso_ms(ms: u64) -> String {
+    crate::session::iso_of(UNIX_EPOCH + Duration::from_millis(ms))
+}
+
+fn process_status(exit: Option<i64>, signal: Option<&str>) -> BgStatus {
+    if signal.is_some_and(|s| !s.is_empty()) {
+        BgStatus::Stopped
+    } else if exit == Some(0) {
+        BgStatus::Done
+    } else {
+        BgStatus::Failed
+    }
+}
+
+/// Project a live shell background process (`processes::BgProcess`) into the unified item
+/// model. A running process is `Running`; a finished one is `Stopped` when it was killed by a
+/// signal, `Done` on exit 0, `Failed` otherwise. A live row has no end time yet.
+pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
+    let status = if !p.done {
+        BgStatus::Running
+    } else {
+        process_status(p.exit_code.map(i64::from), p.signal.as_deref())
+    };
+    BgWorkItem {
+        uid: process_uid(p.pid, p.started_at),
+        id: p.id.clone(),
+        kind: BgKind::Process,
+        title: p.command.clone(),
+        cwd: p.cwd.clone(),
+        status,
+        started_at: iso_ms(p.started_at),
+        ended_at: None,
+        pid: Some(p.pid),
+        session_id: None,
+        worktree: None,
+        log_file: Some(crate::bgresults::file_for(&p.cwd).to_string_lossy().into_owned()),
+        unread: false,
+        on_complete: OnComplete::Continue,
+    }
+}
+
+/// Project one persisted `bgresults` line into the unified item model. The line's identity
+/// is `process_uid(pid, startedAt)`, the same uid as the live process it came from, so the two
+/// collapse into one item in [`merge_process_history`]. A line without a pid or start time has
+/// no stable identity and is `Unknown`.
+pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
+    let pid = result.get("pid").and_then(|v| v.as_u64()).and_then(|n| u32::try_from(n).ok());
+    let started = result.get("startedAt").and_then(|v| v.as_u64());
+    let ended = result.get("endedAt").and_then(|v| v.as_u64());
+    let exit = result.get("exit").and_then(|v| v.as_i64());
+    let signal = result.get("signal").and_then(|v| v.as_str());
+    let cwd = result.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let id = result.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let status = match (pid, started) {
+        // A line without a final exit could not establish how the process ended.
+        (Some(_), Some(_)) if exit.is_none() && signal.is_none() => BgStatus::Unknown,
+        (Some(_), Some(_)) => process_status(exit, signal),
+        _ => BgStatus::Unknown,
+    };
+    let uid = match (pid, started) {
+        (Some(pid), Some(started_at)) => process_uid(pid, started_at),
+        _ => format!("process-result:{id}:{}", result.get("endedAt").and_then(|v| v.as_u64()).unwrap_or(0)),
+    };
+    BgWorkItem {
+        uid,
+        id,
+        kind: BgKind::Process,
+        title: result.get("command").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+        log_file: Some(crate::bgresults::file_for(&cwd).to_string_lossy().into_owned()),
+        cwd,
+        status,
+        started_at: started.map(iso_ms).unwrap_or_default(),
+        ended_at: ended.map(iso_ms),
+        pid,
+        session_id: None,
+        worktree: None,
+        unread: false,
+        on_complete: OnComplete::Continue,
+    }
+}
+
+/// Combine live processes with the persisted history (`bgresults::read`) into one list, one
+/// item per uid. A history line whose uid matches a live item fills in that item's `ended_at`
+/// (and, when the live row still says running but history recorded an exit, its final status);
+/// a history line with no live counterpart becomes its own item. Live items keep their order,
+/// history-only items follow in history order. Coordination (unread, policy) is applied later,
+/// so `unread` stays false here.
+pub fn merge_process_history(live: Vec<BgWorkItem>, results: Vec<serde_json::Value>) -> Vec<BgWorkItem> {
+    let mut items = live;
+    let mut index: BTreeMap<String, usize> = BTreeMap::new();
+    for (i, item) in items.iter().enumerate() {
+        index.entry(item.uid.clone()).or_insert(i);
+    }
+    for result in &results {
+        let projected = result_item(result);
+        if let Some(&i) = index.get(&projected.uid) {
+            let item = &mut items[i];
+            if item.ended_at.is_none() {
+                item.ended_at = projected.ended_at;
+            }
+            if item.status == BgStatus::Running && projected.status != BgStatus::Unknown {
+                item.status = projected.status;
+            }
+        } else if !index.contains_key(&projected.uid) {
+            index.insert(projected.uid.clone(), items.len());
+            items.push(projected);
+        }
+    }
+    items
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -959,5 +1071,167 @@ mod tests {
             & 0o777;
         assert_eq!(lock_mode, 0o600);
         let _ = std::fs::remove_dir_all(&root);
+    }
+    fn proc(id: &str, pid: u32, started_at: u64) -> crate::processes::BgProcess {
+        crate::processes::BgProcess {
+            id: id.into(),
+            pid,
+            command: "cargo test".into(),
+            cwd: "/tmp/project".into(),
+            started_at,
+            exit_code: None,
+            signal: None,
+            done: false,
+            output: String::new(),
+            dropped: 0,
+        }
+    }
+
+    fn result_line(id: &str, pid: u32, started_at: u64, exit: Option<i32>, signal: Option<&str>, ended_at: u64) -> serde_json::Value {
+        json!({
+            "id": id,
+            "pid": pid,
+            "cwd": "/tmp/project",
+            "command": "cargo test",
+            "exit": exit,
+            "signal": signal,
+            "startedAt": started_at,
+            "endedAt": ended_at,
+            "output": "ok",
+        })
+    }
+
+    #[test]
+    fn process_item_projects_a_running_process() {
+        let mut p = proc("p1", 42, 1_766_000_000_000);
+        let item = process_item(&p);
+        assert_eq!(item.uid, "process:42:1766000000000");
+        assert_eq!(item.id, "p1");
+        assert_eq!(item.kind, BgKind::Process);
+        assert_eq!(item.title, "cargo test");
+        assert_eq!(item.cwd, "/tmp/project");
+        assert_eq!(item.status, BgStatus::Running);
+        assert_eq!(item.started_at, iso_ms(1_766_000_000_000));
+        assert_eq!(item.started_at, "2025-12-17T19:33:20.000Z");
+        assert_eq!(item.ended_at, None);
+        assert_eq!(item.pid, Some(42));
+        assert_eq!(item.session_id, None);
+        assert_eq!(item.worktree, None);
+        assert_eq!(
+            item.log_file,
+            Some(crate::bgresults::file_for("/tmp/project").to_string_lossy().into_owned())
+        );
+        assert!(!item.unread);
+        assert_eq!(item.on_complete, OnComplete::Continue);
+
+        // A done row without a status set is not running.
+        p.done = true;
+        assert_eq!(process_item(&p).status, BgStatus::Failed);
+    }
+
+    #[test]
+    fn finished_process_status_maps_exit_and_signal() {
+        let mut p = proc("p1", 42, 1000);
+        p.done = true;
+        p.exit_code = Some(0);
+        assert_eq!(process_item(&p).status, BgStatus::Done);
+        assert_eq!(process_item(&p).ended_at, None);
+
+        p.exit_code = Some(2);
+        assert_eq!(process_item(&p).status, BgStatus::Failed);
+
+        // Killed by a signal: Stopped, even if no exit code was left behind.
+        p.exit_code = None;
+        p.signal = Some("SIGTERM".into());
+        assert_eq!(process_item(&p).status, BgStatus::Stopped);
+    }
+
+    #[test]
+    fn result_item_projects_a_history_line() {
+        let line = result_line("p3", 7, 1_766_000_000_000, Some(0), None, 1_766_000_005_000);
+        let item = result_item(&line);
+        assert_eq!(item.uid, "process:7:1766000000000");
+        assert_eq!(item.id, "p3");
+        assert_eq!(item.kind, BgKind::Process);
+        assert_eq!(item.title, "cargo test");
+        assert_eq!(item.cwd, "/tmp/project");
+        assert_eq!(item.status, BgStatus::Done);
+        assert_eq!(item.started_at, "2025-12-17T19:33:20.000Z");
+        assert_eq!(item.ended_at, Some(iso_ms(1_766_000_005_000)));
+        assert_eq!(item.pid, Some(7));
+        assert_eq!(item.session_id, None);
+        assert_eq!(item.worktree, None);
+        assert_eq!(
+            item.log_file,
+            Some(crate::bgresults::file_for("/tmp/project").to_string_lossy().into_owned())
+        );
+        assert!(!item.unread);
+        assert_eq!(item.on_complete, OnComplete::Continue);
+
+        let failed = result_item(&result_line("p4", 8, 1000, Some(1), None, 2000));
+        assert_eq!(failed.status, BgStatus::Failed);
+        let stopped = result_item(&result_line("p5", 9, 1000, None, Some("SIGKILL"), 2000));
+        assert_eq!(stopped.status, BgStatus::Stopped);
+        let no_end = result_item(&json!({"id": "p6", "pid": 10, "cwd": "/w", "command": "x", "exit": 0, "startedAt": 1000}));
+        assert_eq!(no_end.ended_at, None);
+        assert_eq!(no_end.status, BgStatus::Done);
+    }
+
+    #[test]
+    fn process_and_its_result_collapse_to_one_item_with_ended_at() {
+        let mut p = proc("p1", 42, 1_766_000_000_000);
+        p.done = true;
+        p.exit_code = Some(0);
+        let live = vec![process_item(&p)];
+        let results = vec![result_line("p1", 42, 1_766_000_000_000, Some(0), None, 1_766_000_005_000)];
+
+        let merged = merge_process_history(live, results);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].uid, "process:42:1766000000000");
+        assert_eq!(merged[0].status, BgStatus::Done);
+        assert_eq!(merged[0].ended_at, Some(iso_ms(1_766_000_005_000)));
+        assert!(!merged[0].unread);
+        assert_eq!(merged[0].on_complete, OnComplete::Continue);
+    }
+
+    #[test]
+    fn merge_fills_end_time_and_final_status_for_a_still_running_live_row() {
+        let live = vec![process_item(&proc("p1", 42, 1000))];
+        let results = vec![result_line("p1", 42, 1000, None, Some("SIGTERM"), 5000)];
+        let merged = merge_process_history(live, results);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, BgStatus::Stopped);
+        assert_eq!(merged[0].ended_at, Some(iso_ms(5000)));
+    }
+
+    #[test]
+    fn result_only_line_becomes_an_item_and_duplicates_collapse() {
+        let live = vec![process_item(&proc("p1", 42, 1000))];
+        let results = vec![
+            result_line("p1", 42, 1000, Some(0), None, 2000),
+            // Same process written twice (e.g. re-recorded): one item.
+            result_line("p1", 42, 1000, Some(0), None, 2000),
+            result_line("p2", 43, 3000, Some(3), None, 4000),
+            result_line("p2", 43, 3000, Some(3), None, 4000),
+            // Same pid, different start time: a different process, not a duplicate.
+            result_line("p9", 42, 9000, Some(0), None, 9500),
+        ];
+        let merged = merge_process_history(live, results);
+        let uids: Vec<&str> = merged.iter().map(|i| i.uid.as_str()).collect();
+        assert_eq!(
+            uids,
+            vec!["process:42:1000", "process:43:3000", "process:42:9000"]
+        );
+        assert_eq!(merged[0].ended_at, Some(iso_ms(2000)));
+        assert_eq!(merged[1].id, "p2");
+        assert_eq!(merged[1].status, BgStatus::Failed);
+        assert_eq!(merged[1].ended_at, Some(iso_ms(4000)));
+        assert_eq!(merged[2].id, "p9");
+        assert_eq!(merged[2].status, BgStatus::Done);
+
+        // A live-only running process with no history stays as it is.
+        let merged = merge_process_history(vec![process_item(&proc("p1", 44, 1000))], vec![]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].status, BgStatus::Running);
     }
 }
