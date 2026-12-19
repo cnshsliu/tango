@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use tango_client::frame::Frame as ServeFrame;
 // the chat's marker grammar (?choice / ?todos / ?suggest / ?done), shared with the other faces
 use std::cmp::min;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -3593,6 +3593,12 @@ pub struct App {
     background_filter: BgFilter,
     /// the Background Center asks for every directory's history (toggle with `d`)
     background_all_dirs: bool,
+    /// uids whose live `started` frame this session saw: only a finish of live work
+    /// marks an item unread (a `finished` frame for old history stays quiet)
+    background_live: BTreeSet<String>,
+    /// uids whose `finished` frame was already handled: a repeated frame never appends
+    /// a second notice and never re-marks an item the user already read
+    background_finished: BTreeSet<String>,
     /// the history emoji at the left end of the status bar, rebuilt every draw (a click
     /// opens /history)
     history_area: Rect,
@@ -3909,6 +3915,8 @@ impl App {
             background_rows: Vec::new(),
             background_filter: BgFilter::All,
             background_all_dirs: false,
+            background_live: BTreeSet::new(),
+            background_finished: BTreeSet::new(),
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
             snapshot_asked: false,
@@ -5383,6 +5391,119 @@ impl App {
         self.background_sel = self.background_sel.min(n.saturating_sub(1));
     }
 
+    /// Put the ❯ back on the row it was on (by uid) after a cache change reordered the
+    /// panel, or clamp the index when that row is gone.
+    fn background_keep_selection(&mut self, uid: Option<String>) {
+        let uids = self.background_visible_uids();
+        self.background_sel = match uid.and_then(|u| uids.iter().position(|x| *x == u)) {
+            Some(pos) => pos,
+            None => self.background_sel.min(uids.len().saturating_sub(1)),
+        };
+    }
+
+    /// The one-line chat notice for a live finish: ✓ for Done, ✗ for Failed/Stopped/Unknown,
+    /// the display id and the redacted title — never the log. Redacted like the other
+    /// notices serve sends, so a title that echoed a secret is not shown raw.
+    fn background_finish_notice(item: &BgWorkItem) -> String {
+        let id = if item.id.is_empty() {
+            item.uid.as_str()
+        } else {
+            item.id.as_str()
+        };
+        let title = item.title.as_str();
+        let text = match item.status {
+            BgStatus::Done => tr!(
+                "✓ 后台 {id} 完成：{title}" | "✓ background {id} done: {title}",
+                id = id,
+                title = title
+            ),
+            BgStatus::Failed => tr!(
+                "✗ 后台 {id} 失败：{title}" | "✗ background {id} failed: {title}",
+                id = id,
+                title = title
+            ),
+            BgStatus::Stopped => tr!(
+                "✗ 后台 {id} 已停止：{title}" | "✗ background {id} stopped: {title}",
+                id = id,
+                title = title
+            ),
+            _ => tr!(
+                "✗ 后台 {id} 已结束（状态未知）：{title}"
+                    | "✗ background {id} ended (unknown status): {title}",
+                id = id,
+                title = title
+            ),
+        };
+        let secrets = tango_core::redact::known_secrets();
+        tango_core::redact::redact_text(&text, &secrets)
+    }
+
+    /// A live Background Center transition from serve's `background` frame. The item is in
+    /// the cache, the badge and the panel at once — no prompt is sent, and model
+    /// reconciliation (`pendingReconcile` / `onComplete`) is a separate channel that never
+    /// runs here:
+    /// - `started`: the item (running) appears, no chat notice;
+    /// - `finished`: a finish of live work (its `started` frame was seen this session, or
+    ///   the cache knew it as Running) becomes unread and appends one ✓/✗ notice; a finish
+    ///   for old history, or a repeated `finished` frame for the same uid, updates the
+    ///   cache quietly — no unread mark, no notice.
+    fn handle_background_event(&mut self, bg: &tango_client::frame::Background) {
+        let event = bg.event.as_deref().unwrap_or("");
+        if event != "started" && event != "finished" {
+            return;
+        }
+        let Ok(mut item) = serde_json::from_value::<BgWorkItem>(bg.item.clone()) else {
+            // a malformed frame is a serve hiccup: keep the cache and the chat as they are
+            return;
+        };
+        if item.uid.is_empty() {
+            return;
+        }
+        let sel = self
+            .background_visible_uids()
+            .get(self.background_sel)
+            .cloned();
+        let uid = item.uid.clone();
+        if event == "started" {
+            item.unread = false;
+            self.background_items.insert(uid.clone(), item);
+            self.background_live.insert(uid.clone());
+            self.background_finished.remove(&uid);
+            self.background_keep_selection(sel);
+            return;
+        }
+        // finished: only a live transition marks the item unread — the item was known
+        // Running in the cache, or its `started` frame was seen this session
+        let was_live = self.background_live.remove(&uid)
+            || self
+                .background_items
+                .get(&uid)
+                .is_some_and(|i| i.status == BgStatus::Running);
+        // a repeated `finished` frame for the same uid: keep the unread state as it is
+        // now (a row the user read stays read) and never append a second notice
+        let duplicate = !self.background_finished.insert(uid.clone());
+        item.unread = if duplicate {
+            self.background_items.get(&uid).is_some_and(|i| i.unread)
+        } else {
+            was_live
+        };
+        // only a live finish pairs with a chat notice: an old-history replay updates the
+        // cache quietly (a duplicate frame is never live again)
+        let notice = (was_live && !duplicate).then(|| Self::background_finish_notice(&item));
+        let done = item.status == BgStatus::Done;
+        self.background_items.insert(uid, item);
+        self.background_keep_selection(sel);
+        if let Some(text) = notice {
+            let from = self.lines.len();
+            let tone = if done { Tone::Success } else { Tone::Warning };
+            self.push(text, tone);
+            for line in &mut self.lines[from..] {
+                line.notice = true;
+            }
+            self.jump_to_bottom();
+        }
+    }
+
     /// Where a typed `/stop <arg>` should go, judged against the cached Background
     /// Center list — the same model the panel's 停止 stops from:
     /// - an exact uid wins (uids are the map's keys, so at most one);
@@ -5536,6 +5657,22 @@ impl App {
                 self.pending.push((id, Pending::BackgroundStop));
             }
             BgAction::MarkRead(uid) => {
+                // clear locally at once: the row leaves 新的完成 and the badge drops without
+                // waiting for the reply (the reply confirms the uids serve saved). When the
+                // ❯ sat on this row, follow it to its new place (新的完成 → 历史).
+                let selected = self
+                    .background_visible_uids()
+                    .get(self.background_sel)
+                    .cloned();
+                if let Some(item) = self.background_items.get_mut(&uid) {
+                    item.unread = false;
+                }
+                if selected.as_deref() == Some(uid.as_str()) {
+                    // the ❯ sat on the row that just moved (新的完成 → 历史): follow it
+                    self.background_keep_selection(Some(uid.clone()));
+                } else {
+                    self.background_normalize_sel();
+                }
                 let id =
                     serve.command("background_mark_read", vec![("uid", Value::String(uid))]);
                 self.pending.push((id, Pending::BackgroundMarkRead));
@@ -17675,9 +17812,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 self.open_cwd_picker(&cm.dirs);
             }
-            // Live Background Center transitions (started/finished): Task 8 fills in the
-            // immediate TUI updates; for now the frame is accepted and ignored.
-            ServeFrame::Background(_bg) => {}
+            // Live Background Center transitions (started/finished): the cache, the badge,
+            // the panel and a one-line ✓/✗ notice update at once, without a prompt. Model
+            // reconciliation (`pendingReconcile` / `onComplete`) is a separate channel and
+            // never runs here.
+            ServeFrame::Background(bg) => self.handle_background_event(&bg),
             ServeFrame::Unknown { .. } => {}
         }
     }
@@ -34558,6 +34697,293 @@ mod tests {
         assert!(rule.contains("BG 1"), "busy rule carries the badge: {rule}");
     }
 
+    /// A started frame lands in the cache and raises the running badge at once — no
+    /// prompt is sent and a start is not a chat notice.
+    #[test]
+    fn bg_started_frame_shows_in_the_badge_without_a_prompt() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut started = bg_item("task:t8a", "t8a", "bg", "后台巡检", "/w", "running");
+        started["sessionId"] = json!("sess-8");
+        app.frame(
+            json!({"type": "background", "event": "started", "item": started,
+                "pendingReconcile": false}),
+            &mut serve,
+        );
+        let it = app
+            .background_items
+            .get("task:t8a")
+            .expect("the item is cached");
+        assert_eq!(it.status, BgStatus::Running);
+        assert!(
+            !it.unread,
+            "a running item is never unread"
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert!(
+            serve.sent.is_empty(),
+            "no prompt went out for a frame: {:?}",
+            serve.sent
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("t8a")),
+            "a start is not a chat notice: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// A finished frame for an item this session saw running updates it, marks it unread,
+    /// raises `BG ✓1` and appends exactly one ✓/✗ notice — still without a prompt and
+    /// without waiting for model reconciliation (`pendingReconcile` only rides the frame).
+    #[test]
+    fn bg_finished_frame_marks_a_live_item_unread_and_announces_once() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("task:t8b", "t8b", "bg", "补完发布说明", "/w", "running"),
+                "pendingReconcile": true}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8b", "t8b", "bg", "补完发布说明", "/w", "done"),
+                "pendingReconcile": true}),
+            &mut serve,
+        );
+        let it = app.background_items.get("task:t8b").expect("item kept");
+        assert_eq!(it.status, BgStatus::Done);
+        assert!(it.unread, "a live finish is unread");
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        let notices: Vec<_> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.contains("t8b"))
+            .collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one notice: {:?}",
+            notices.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        let text = &notices[0].text;
+        assert!(text.starts_with('✓'), "done gets ✓: {text}");
+        assert!(
+            text.contains("t8b") && text.contains("补完发布说明"),
+            "id + title: {text}"
+        );
+        assert!(
+            serve.sent.is_empty(),
+            "no prompt and no reconcile request for a finished frame: {:?}",
+            serve.sent
+        );
+
+        // a failed finish gets ✗ the same way, and running outranks unread on the badge
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "running")}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "failed")}),
+            &mut serve,
+        );
+        let failed: Vec<_> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.contains("t8f"))
+            .collect();
+        assert_eq!(failed.len(), 1, "one notice");
+        assert!(
+            failed[0].text.starts_with('✗'),
+            "failed gets ✗: {}",
+            failed[0].text
+        );
+        assert!(failed[0].text.contains("部署预发"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓2"));
+        assert!(serve.sent.is_empty());
+    }
+
+    /// A repeated finished frame for the same uid never appends a second notice and never
+    /// re-marks an item unread after the user read it.
+    #[test]
+    fn bg_duplicate_finished_frame_is_quiet() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        let started = bg_item("task:t8d", "t8d", "bg", "重复帧检查", "/w", "running");
+        let finished = bg_item("task:t8d", "t8d", "bg", "重复帧检查", "/w", "done");
+        app.frame(
+            json!({"type": "background", "event": "started", "item": started}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "background", "event": "finished", "item": finished.clone()}),
+            &mut serve,
+        );
+        let notices = |app: &App| app.lines.iter().filter(|l| l.text.contains("t8d")).count();
+        assert_eq!(notices(&app), 1);
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        // the duplicate frame leaves one notice and the unread mark as they were
+        app.frame(
+            json!({"type": "background", "event": "finished", "item": finished.clone()}),
+            &mut serve,
+        );
+        assert_eq!(notices(&app), 1, "no double notice");
+        assert!(app.background_items["task:t8d"].unread);
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        // mark read, then a stray duplicate frame: it must not re-mark the item unread
+        app.background_manage = true;
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        assert!(!app.background_items["task:t8d"].unread);
+        assert_eq!(app.background_badge_text(), None);
+        app.frame(
+            json!({"type": "background", "event": "finished", "item": finished}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_items["task:t8d"].unread,
+            "a read item stays read on a repeated frame"
+        );
+        assert_eq!(app.background_badge_text(), None);
+        assert_eq!(notices(&app), 1);
+    }
+
+    /// A finished frame for an item never seen running (old history at startup) updates
+    /// the cache quietly: no unread mark, no ✓ badge, no notice.
+    #[test]
+    fn bg_finished_frame_for_old_history_stays_quiet() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8h", "t8h", "bg", "上次的完成", "/w", "done")}),
+            &mut serve,
+        );
+        let it = app
+            .background_items
+            .get("task:t8h")
+            .expect("the history item is cached");
+        assert_eq!(it.status, BgStatus::Done);
+        assert!(!it.unread, "old history is not unread");
+        assert_eq!(
+            app.background_badge_text(),
+            None,
+            "no ✓ badge for old history"
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("t8h")),
+            "no notice for old history: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(serve.sent.is_empty());
+
+        // an item the cache already knew as Running IS a live finish
+        app.background_items.insert(
+            "task:t8r".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item(
+                "task:t8r",
+                "t8r",
+                "bg",
+                "缓存里的在跑",
+                "/w",
+                "running",
+            ))
+            .unwrap(),
+        );
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8r", "t8r", "bg", "缓存里的在跑", "/w", "done")}),
+            &mut serve,
+        );
+        assert!(
+            app.background_items["task:t8r"].unread,
+            "a finish of a known-running item marks unread"
+        );
+        assert_eq!(app.lines.iter().filter(|l| l.text.contains("t8r")).count(), 1);
+        assert!(serve.sent.is_empty());
+    }
+
+    /// The row 已读 action clears the marker locally and on the badge at once and sends
+    /// `background_mark_read` with the uid.
+    #[test]
+    fn bg_mark_read_row_clears_the_badge_and_sends_the_uid() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("task:t8m", "t8m", "bg", "看完就消", "/w", "running")}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8m", "t8m", "bg", "看完就消", "/w", "done")}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        assert!(serve.sent.is_empty());
+        // the unread row is the only one; `r` is the row's 已读 action
+        app.background_manage = true;
+        app.background_sel = 0;
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        assert!(
+            !app.background_items["task:t8m"].unread,
+            "cleared locally at once"
+        );
+        assert_eq!(app.background_badge_text(), None, "the badge drops at once");
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_mark_read");
+        assert_eq!(req["uid"], "task:t8m");
+        // the reply confirms; the state stays cleared
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"marked": ["task:t8m"], "unread": 0}}),
+            &mut serve,
+        );
+        assert!(!app.background_items["task:t8m"].unread);
+        assert_eq!(app.background_badge_text(), None);
+    }
+
+    /// Malformed background frames are ignored: the cache, the badge and the chat stay as
+    /// they were and nothing panics.
+    #[test]
+    fn bg_malformed_frame_is_ignored() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let lines_before = app.lines.len();
+        for bad in [
+            json!({"type": "background"}),
+            json!({"type": "background", "event": "started"}),
+            json!({"type": "background", "event": "finished", "item": null}),
+            json!({"type": "background", "event": "finished", "item": "nope"}),
+            json!({"type": "background", "event": "finished", "item": {"uid": "task:x"}}),
+            json!({"type": "background", "event": "started",
+                "item": {"uid": "task:y", "kind": "bogus", "status": "weird"}}),
+            json!({"type": "background", "event": "finished",
+                "item": {"uid": "", "id": "z", "kind": "bg", "title": "没有 uid", "cwd": "/w",
+                    "status": "done", "startedAt": "2026-12-19T00:00:00Z", "unread": false,
+                    "onComplete": "notify"}}),
+            json!({"type": "background", "event": "sideways",
+                "item": bg_item("task:q", "q", "bg", "怪事件", "/w", "running")}),
+        ] {
+            app.frame(bad, &mut serve);
+        }
+        assert!(
+            app.background_items.is_empty(),
+            "{:?}",
+            app.background_items.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(app.background_badge_text(), None);
+        assert_eq!(app.lines.len(), lines_before, "no notice from a bad frame");
+        assert!(serve.sent.is_empty());
+    }
+
     #[test]
     #[ignore = "writes local UI screenshot aids under /tmp/tango-shots"]
     fn background_center_panel_screenshot() {
@@ -34632,21 +35058,35 @@ mod tests {
         assert!(app.background_manage);
         shot("background-center-running", &mut app);
 
-        // unread: one finished completion nobody has looked at
+        // unread: one live completion nobody has looked at, driven through the real
+        // frame path — `started` then `finished` — not a hand-inserted done row
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/tasks", &mut serve);
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
-        let mut unread = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "done");
-        unread["unread"] = json!(true);
-        unread["sessionId"] = json!("a1b2c3d4e5f67890");
         app.frame(
-            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
-                unread
-            ], "running": 0, "unread": 1}}),
+            json!({"type": "result", "id": sent["id"], "ok": true,
+                "data": {"items": [], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        let mut started = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "running");
+        started["sessionId"] = json!("a1b2c3d4e5f67890");
+        app.frame(
+            json!({"type": "background", "event": "started", "item": started,
+                "pendingReconcile": false}),
+            &mut serve,
+        );
+        let mut finished = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "done");
+        finished["sessionId"] = json!("a1b2c3d4e5f67890");
+        finished["endedAt"] = json!("2026-12-19T00:05:00Z");
+        app.frame(
+            json!({"type": "background", "event": "finished", "item": finished,
+                "pendingReconcile": false}),
             &mut serve,
         );
         assert!(app.background_manage);
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        assert!(app.background_items["task:s2"].unread);
         shot("background-center-unread", &mut app);
 
         // history: finished rows from before (one of them from another directory)

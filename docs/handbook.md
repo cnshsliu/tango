@@ -344,6 +344,19 @@ stop (its reply refreshes the badge at once). A `task` worker has no stop comman
 note (the row and badge stay running) instead of a success claim; a row that was already
 finished answers 无需操作 the same quiet way.
 
+A background item that finishes while tango is open shows up in the badge and the panel at once,
+without typing a prompt: the running count drops, the row moves to unread finished (`BG ✓1` on
+the input rule), and one chat line says what happened — `✓ 后台 <id> 完成：<title>` for a done
+item, `✗ 后台 <id> 失败：<title>` for a failed one (已停止 / 状态未知 for the other endings, the
+title redacted like every other notice, never the log). That is the UI channel only: whether the
+model is told or asked to continue (`onComplete`: `notify` / `continue`) is a separate channel
+(Phase 3 reconciliation) and never delays the badge, the panel or the notice. Unread rules: only
+a live finish — an item this session saw running — becomes unread; a finished frame for old
+history at startup updates the cache quietly, with no unread mark, no `✓` badge and no notice;
+and a repeated finished frame for the same uid adds no second notice and never re-marks a row
+you already read. Mark a row read with its 已读 button (or `r` in `/tasks`): the cache and the
+badge clear at once and `background_mark_read` goes out with the uid.
+
 The task's file changes stay in its worktree. To bring them into your checkout, run
 `/worktree merge bg-<id>` (see below). Merging only picks up committed changes, so if the
 task left uncommitted edits, commit them in the worktree first. Set role models with
@@ -385,7 +398,9 @@ and all of them are killed when tango exits, so nothing keeps running after you 
 
 When a background process ends, what became of it is written down (`~/.tango/bg-results/`,
 keyed by the directory it ran in: the command, how it ended, its last 40 lines). You see a `✓`/`✗`
-notice in the chat within ~2s **without typing anything**, and **the next
+notice in the chat within ~2s **without typing anything** (the Background Center's badge, panel
+and its own ✓/✗ line update at once, from the live `started`/`finished` frames — see
+`/tasks` below), and **the next
 prompt in that directory is told**, as a `[background results]` line before your message — so
 a CI watch started in the background needs no polling and no `process_logs` to be useful:
 push, start the watch, end the turn, and the answer is in the conversation next time. Results
@@ -956,7 +971,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/bg <prompt>` | Run a prompt in a new worktree as a detached background session |
 | `/bg --long <prompt>` | Same, on the `longContext` role model |
 | `/subagent <task>` (`/subtask`) | Run a small task in a new worktree. Its summary is written back into this session |
-| `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one |
+| `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one. A live finish shows in the badge and panel at once and as a one-line ✓/✗ notice, without a prompt — model continuation (`onComplete`) is a separate channel; only a live finish is unread (old history is not), and 已读 (`r`) clears it |
 | `/stop <id or uid>` | Stop a background task — resolved through the Background Center's list (the same request the panel's stop sends; an exact uid wins, a display id shared by several rows stops the uniquely running one, and an ambiguous id stops nothing and points to the panel: select the target row and press `s`); an uncached id keeps the registry stop. A `task` worker has no stop command: its row comes back still running with the note, shown as an informational line — never a success claim — and an already-finished row answers 无需操作 |
 | `/worktree` | The worktree dialog: enter goes there, `m` merge, `d` remove, `n` new, type to filter |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |

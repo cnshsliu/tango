@@ -574,10 +574,20 @@ transition — `{type: "background", event: "started"|"finished", item: <the ite
 process, a `bg`/`subagent` task, a `task` worker): the started frame when the book takes the item,
 the finished frame when it lands its final status. Each fires exactly once per item (a shell
 process's frames come from the process book's own listeners, real time; a task's completion is
-diffed by the 2s check; the ✓/✗ chat notice is a separate channel and adds no frame), and a serve
-restart replays nothing for old history — only a live transition is an event. `pendingReconcile`
-is true when the item's `onComplete` is `continue`, i.e. the model channel still owes the item its
-reconciliation; the frame only carries the flag, the reconciliation is serve's. Accepting a
+diffed by the 2s check; the ✓/✗ chat notice for a shell process is a separate channel and adds no
+frame), and a serve restart replays nothing for old history — only a live transition is an event.
+The TUI applies the frame at once, without a prompt: `started` puts the item (running) in the
+cache, the badge and the panel (no notice); `finished` updates it, and only for a live finish —
+one this session saw start, or that the cache knew as Running — marks it unread (badge `BG ✓1`,
+新的完成) and appends one chat notice, `✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
+with the display id and the redacted title, never the log. A `finished` frame for an item not
+seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
+for the same uid adds no second notice and never re-marks a row already read. Unread changes only
+on a live finish and on an explicit `background_mark_read` (the row's 已读 / `r`, which clears the
+cache and the badge at once). `pendingReconcile` is true when the item's `onComplete` is
+`continue`, i.e. the model channel still owes the item its reconciliation; the frame only carries
+the flag, the reconciliation is serve's, and the badge, the panel and the notice never wait for
+it. Accepting a
 discussion is an ordinary `prompt`, not a `discuss off`
 command, so its successful hand-back first emits a `notice` with `discuss: false` and the restored
 `mode`, `model`, `effort` and `efforts`; clients leave read-only and clear the discussion badge before
@@ -899,7 +909,11 @@ exception, switches sessions as above); a row
 missing its log file, session or worktree says so in a muted notice and sends nothing. A finished
 shell background process is also announced to the UI at once (a
 `✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
-line. After the fact, `tango bg` in a shell prints what became of background
+line. The Center itself is driven live by the `background` frame: a started item joins the badge
+and the panel at once, a live finish marks the row unread and appends one ✓/✗ chat notice (id and
+redacted title, never the log) with no prompt and no wait for model reconciliation; old history
+replayed as a finished frame stays quiet (no unread, no notice), and `已读` / `r` clears the row and
+the badge at once and sends `background_mark_read` with the uid. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,
 `--format json` for the stored lines).
 
