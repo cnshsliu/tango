@@ -58,7 +58,10 @@ The log is append-only; nothing is lost going back.
 
 **🤖 Sub-agents and background work** — `task` runs a reviewer (or any role) in a fresh context and
 returns only its report; `/bg` and `/subagent` work in a separate worktree while you keep typing;
-`/tasks` and `/stop` manage what's running. Model roles (`/agents`) put each on a model of its own.
+the Background Center (`/tasks`) gathers all background work — shell processes, `/bg`,
+`/subagent`, task workers — into one panel with running/unread/history sections, a restart-proof
+history and an unread badge; `/stop` stops what you point it at. Model roles (`/agents`) put each
+on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in
 `~/.tango/tasks.json`, run by `tango task run --loop` (or the launchd wrapper), reported to a

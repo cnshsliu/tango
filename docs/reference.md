@@ -871,8 +871,16 @@ back when they exit.
 ## Background processes
 
 Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` opens the Background
-Center over all of it (running, unread finished, history) and `/stop <id>` ends a task. A
-finished shell background process is also announced to the UI at once (a
+Center over all of it (running, unread finished, history) and `/stop <id or uid>` ends a task —
+resolved through the same list the Center shows, so command and panel send the same
+`background_stop`; an id the list has not cached keeps the `stop_task` registry path. The
+Center's keys: `d` toggles all directories (history defaults to the session cwd; running always
+shows), `f` cycles all/running/failed, ↑↓ or the wheel pick a row, `enter`/`l` open its log
+tail, `c` resumes the row's session (`/resume <id>`; `/back` returns), `s` stops a running row,
+`r` marks an unread row read, `w` opens the row's worktree in the file manager, `esc`/`q` close,
+`/` steps aside for the input box. The log/session/worktree actions are read-only views; a row
+missing its log file, session or worktree says so in a muted notice and sends nothing. A finished
+shell background process is also announced to the UI at once (a
 `✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
 line. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,

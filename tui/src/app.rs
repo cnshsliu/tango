@@ -5438,8 +5438,21 @@ impl App {
     fn background_action(&mut self, serve: &mut Serve, action: BgAction) {
         match action {
             BgAction::Log(uid) => {
-                let id = serve.command("background_show", vec![("uid", Value::String(uid))]);
-                self.pending.push((id, Pending::BackgroundShow));
+                // a shell process always carries a log file (its bgresults file; serve
+                // reads the live buffer first), and a bg/subagent row carries its log.
+                // A task row whose registry line lost its logFile has nothing to show:
+                // say so instead of sending background_show for an empty tail
+                let logged = self
+                    .background_items
+                    .get(&uid)
+                    .and_then(|i| i.log_file.as_deref())
+                    .is_some_and(|l| !l.is_empty());
+                if logged {
+                    let id = serve.command("background_show", vec![("uid", Value::String(uid))]);
+                    self.pending.push((id, Pending::BackgroundShow));
+                } else {
+                    self.push(t("该任务没有日志", "This item has no log"), Tone::Muted);
+                }
             }
             BgAction::Session(uid) => {
                 let session = self
@@ -5448,9 +5461,11 @@ impl App {
                     .and_then(|i| i.session_id.clone())
                     .filter(|s| !s.is_empty());
                 if let Some(session) = session {
-                    let id =
-                        serve.command("session_preview", vec![("session", Value::String(session))]);
-                    self.pending.push((id, Pending::SessionPreview));
+                    // the plan's surface: open the session itself (/resume), not a
+                    // static preview. serve resolves the id first, so a miss or an
+                    // ambiguous prefix is an error line instead of a dead child, and
+                    // /back walks back to the session you came from
+                    self.run_slash(&format!("/resume {session}"), serve);
                 } else {
                     self.push(
                         t("该任务没有关联会话", "This item has no session"),
@@ -5468,16 +5483,17 @@ impl App {
                 self.pending.push((id, Pending::BackgroundMarkRead));
             }
             BgAction::Worktree(uid) => {
-                // no worktree recorded: fall back to the item's own cwd — intentional,
-                // the row's work ran somewhere and that somewhere is what `w` reveals
-                let path = self.background_items.get(&uid).and_then(|i| {
-                    i.worktree
-                        .clone()
-                        .filter(|w| !w.is_empty())
-                        .or_else(|| (!i.cwd.is_empty()).then(|| i.cwd.clone()))
-                });
-                if let Some(path) = path {
-                    self.open_dir(&path);
+                match self
+                    .background_items
+                    .get(&uid)
+                    .and_then(|i| i.worktree.clone())
+                    .filter(|w| !w.is_empty())
+                {
+                    Some(path) => self.open_dir(&path),
+                    None => self.push(
+                        t("该任务没有工作树", "This item has no worktree"),
+                        Tone::Muted,
+                    ),
                 }
             }
         }
@@ -9581,10 +9597,31 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         Tone::Muted,
                     );
                 } else {
-                    let id =
-                        // the task id rides under "task": "id" is the request's own, which the reply carries back
-                        serve.command("stop_task", vec![("task", Value::String(rest.trim().into()))]);
-                    self.pending.push((id, Pending::StopTask));
+                    let arg = rest.trim();
+                    // resolve through the SAME item model the panel stops from, so
+                    // /stop <id or uid> and the panel's 停止 agree; an id the list has
+                    // not cached yet keeps the registry stop (what `tango bg` tasks
+                    // answer to)
+                    let uid = self
+                        .background_items
+                        .values()
+                        .find(|i| i.uid == arg || i.id == arg)
+                        .map(|i| i.uid.clone());
+                    match uid {
+                        Some(uid) => {
+                            let id =
+                                serve.command("background_stop", vec![("uid", Value::String(uid))]);
+                            self.pending.push((id, Pending::BackgroundStop));
+                        }
+                        None => {
+                            let id = serve.command(
+                                "stop_task",
+                                // the task id rides under "task": "id" is the request's own, which the reply carries back
+                                vec![("task", Value::String(arg.into()))],
+                            );
+                            self.pending.push((id, Pending::StopTask));
+                        }
+                    }
                 }
             }
             "/worktree" => {
@@ -32451,6 +32488,7 @@ mod tests {
         json!({
             "uid": uid, "id": id, "kind": kind, "title": title, "cwd": cwd,
             "status": status, "startedAt": "2026-12-19T00:00:00Z",
+            "logFile": format!("/tmp/{uid}.log"),
             "sessionId": Value::Null, "unread": false, "onComplete": "notify"
         })
     }
@@ -32502,43 +32540,61 @@ mod tests {
         assert!(app.background_items.contains_key("task:abc"));
         assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
 
+        // /stop abc resolves through the SAME item model the panel stops from: the
+        // cached item (uid task:abc, id abc) is hit, so background_stop with the uid
+        // goes out — the same request the panel's 停止 button sends
         app.run_slash("/stop abc", &mut serve);
         let sent3: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent3["cmd"], "stop_task");
-        assert_eq!(sent3["task"], "abc", "the task id has its own field");
+        assert_eq!(sent3["cmd"], "background_stop");
+        assert_eq!(
+            sent3["uid"], "task:abc",
+            "resolved to the uid, like the panel stop"
+        );
         assert!(
             sent3["id"].is_u64(),
             "the request id stays the request's: {}",
             sent3["id"]
         );
-        // and so the reply finds its request — which then asks for a fresh
-        // cache-only list, so the badge stops counting the stopped task
-        app.frame(
-            json!({"type": "result", "id": sent3["id"], "ok": true, "data": {"task": {"id": "abc", "status": "stopped"}}}),
-            &mut serve,
-        );
-        assert!(
-            app.lines.iter().any(|l| l.text.contains("后台任务已停止")),
-            "and said so"
-        );
-        assert!(
-            app.background_manage,
-            "the cache-only refresh leaves the already-open panel as it is"
-        );
-        let refresh: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(refresh["cmd"], "background_list");
+        // the reply is the item itself: the cache updates from it directly, so no
+        // refresh request follows
         let mut stopped = bg_item("task:abc", "abc", "bg", "后台检查", "/w", "stopped");
         stopped["unread"] = json!(true);
         app.frame(
-            json!({"type": "result", "id": refresh["id"], "ok": true,
-                "data": {"items": [stopped], "running": 0, "unread": 1}}),
+            json!({"type": "result", "id": sent3["id"], "ok": true, "data": stopped.clone()}),
             &mut serve,
         );
-        assert!(app.pending.is_empty(), "the refresh reply was matched too");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("已停止后台项 abc")),
+            "and said so: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(
+            app.background_manage,
+            "the direct reply leaves the already-open panel as it is"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(serve.sent.last().unwrap()).unwrap()["cmd"],
+            "background_stop",
+            "no refresh request: the stop reply updated the cache itself"
+        );
         assert_eq!(
             app.background_badge_text().as_deref(),
             Some("BG ✓1"),
             "the stopped task left the running count; its unread result stays"
+        );
+
+        // the uid form resolves too: /stop task:abc and the panel agree on one surface
+        serve.sent.clear();
+        app.run_slash("/stop task:abc", &mut serve);
+        let sent4: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent4["cmd"], "background_stop");
+        assert_eq!(sent4["uid"], "task:abc");
+        stopped["note"] = json!("already stopped");
+        app.frame(
+            json!({"type": "result", "id": sent4["id"], "ok": true, "data": stopped}),
+            &mut serve,
         );
     }
 
@@ -32853,26 +32909,29 @@ mod tests {
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
     }
 
-    /// `/stop <id>` success refreshes the badge cache (cache-only: the panel stays as
-    /// it is), so a stopped task stops counting at once instead of at the next /bg.
+    /// An id the item model has never cached keeps the old registry stop (`stop_task`,
+    /// what a `tango bg` task not yet in the TUI's cache answers to), and its success
+    /// still refreshes the badge cache cache-only: the panel stays as it is.
     #[test]
-    fn bg_stop_task_success_refreshes_the_badge_cache() {
+    fn bg_stop_falls_back_to_the_registry_stop_for_uncached_ids() {
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.background_items.insert(
-            "task:t1".into(),
+            "task:zz".into(),
             serde_json::from_value::<BgWorkItem>(bg_item(
-                "task:t1", "t1", "bg", "跑测试", "/w", "running",
+                "task:zz", "zz7", "bg", "跑测试", "/w", "running",
             ))
             .unwrap(),
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
-        app.run_slash("/stop t1", &mut serve);
+        // t9 is in no registry row of this cache: the old path stops it
+        app.run_slash("/stop t9", &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(sent["cmd"], "stop_task");
+        assert_eq!(sent["cmd"], "stop_task", "uncached ids keep the registry stop");
+        assert_eq!(sent["task"], "t9");
         app.frame(
             json!({"type": "result", "id": sent["id"], "ok": true,
-                "data": {"task": {"id": "t1", "status": "stopped"}}}),
+                "data": {"task": {"id": "t9", "status": "stopped"}}}),
             &mut serve,
         );
         let last: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -32887,12 +32946,257 @@ mod tests {
         // the stopped item arrives: the badge empties
         app.frame(
             json!({"type": "result", "id": last["id"], "ok": true, "data": {"items": [
-                bg_item("task:t1", "t1", "bg", "跑测试", "/w", "stopped")
+                bg_item("task:zz", "zz7", "bg", "跑测试", "/w", "stopped")
             ], "running": 0, "unread": 0}}),
             &mut serve,
         );
         assert_eq!(app.background_badge_text(), None, "the badge went quiet");
         assert!(!app.background_manage);
+    }
+
+    /// A row without the thing an action needs says so quietly and sends nothing:
+    /// no log file → no background_show, no worktree → no file-manager open (and no
+    /// fall-back to the item's cwd), no session → no /resume. A worktree that IS
+    /// there opens as a read-only path view without any serve command.
+    #[test]
+    fn bg_unavailable_rows_say_so_and_send_nothing() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut nolog = bg_item("task:n1", "n1", "task", "没日志的", "/w", "done");
+        nolog["logFile"] = Value::Null;
+        let mut nowt = bg_item("task:n2", "n2", "task", "没工作树的", "/w", "done");
+        nowt["worktree"] = Value::Null;
+        let mut wt = bg_item("task:n3", "n3", "task", "有工作树的", "/other", "done");
+        wt["worktree"] = json!("/other/bg-n3");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                nolog, nowt, wt
+            ], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        let idx = |app: &App, uid: &str| {
+            app.background_visible_uids()
+                .iter()
+                .position(|u| u == uid)
+                .unwrap()
+        };
+
+        // 日志 on a row with no log file: a muted notice, no command
+        app.background_sel = idx(&app, "task:n1");
+        serve.sent.clear();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::Muted && l.text.contains("没有日志")),
+            "the missing log is said quietly: {:?}",
+            app.lines.iter().map(|l| (&l.text, l.tone)).collect::<Vec<_>>()
+        );
+        assert!(
+            serve.sent.is_empty(),
+            "no log file, no command: {:?}",
+            serve.sent
+        );
+
+        // 工作树 on a row with no worktree: a muted notice, no command, and NO
+        // fall-back open of the item's own cwd
+        app.background_sel = idx(&app, "task:n2");
+        app.key(KeyCode::Char('w').into(), &mut serve);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::Muted && l.text.contains("没有工作树")),
+            "the missing worktree is said quietly"
+        );
+        assert!(
+            serve.sent.is_empty(),
+            "no worktree, no command: {:?}",
+            serve.sent
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("📂")),
+            "the cwd is not opened as a stand-in"
+        );
+
+        // 工作树 on a row WITH one: the read-only path view (file manager), still
+        // without any serve command
+        serve.sent.clear();
+        app.background_sel = idx(&app, "task:n3");
+        app.key(KeyCode::Char('w').into(), &mut serve);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("📂") && l.text.contains("/other/bg-n3")),
+            "the worktree path view opened: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(
+            serve.sent.is_empty(),
+            "revealing a worktree sends nothing: {:?}",
+            serve.sent
+        );
+    }
+
+    /// Restarting tango replays the persisted list through the quiet cache-only
+    /// refresh: a finished item from before lands under History (never Running),
+    /// the badge stays quiet, the panel stays closed and no reconcile goes out
+    /// (auto-reconcile is Phase 3).
+    #[test]
+    fn bg_restart_history_is_quiet_and_stays_out_of_running() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.frame(
+            json!({"type": "hello", "sessionId": "12345678", "model": "mock/mock", "mode": "ask"}),
+            &mut serve,
+        );
+        let a: Value = serde_json::from_str(
+            serve
+                .sent
+                .iter()
+                .find(|s| s.contains("background_list"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut stale = bg_item("task:p1", "p1", "bg", "上次的构建", "/w", "done");
+        stale["endedAt"] = json!("2026-12-18T23:00:00Z");
+        let mut stale_fail = bg_item("task:p2", "p2", "bg", "上次的部署", "/w", "failed");
+        stale_fail["endedAt"] = json!("2026-12-18T23:30:00Z");
+        app.frame(
+            json!({"type": "result", "id": a["id"], "ok": true, "data": {"items": [
+                stale, stale_fail
+            ], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            !app.background_manage,
+            "the restart replay never opens the panel"
+        );
+        assert_eq!(
+            app.background_badge_text(),
+            None,
+            "a persisted finished item is no running count and nothing unread"
+        );
+        let rows = app.background_panel_rows();
+        assert!(
+            matches!(&rows[0], BgPanelRow::Section(s) if s.contains("历史") || s.contains("History")),
+            "the persisted items sit under History, not Running: {rows:?}"
+        );
+        assert_eq!(rows.len(), 3, "one section header, two history rows: {rows:?}");
+        assert!(
+            serve
+                .sent
+                .iter()
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                .all(|v| v["cmd"] != "background_reconcile"),
+            "reconcile stays unwired: {:?}",
+            serve.sent
+        );
+    }
+
+    /// Stopping the last visible row shrinks the selection to the empty list safely:
+    /// the index clamps to 0 and the wheel (or a stray enter) can do nothing wrong.
+    #[test]
+    fn bg_stopping_the_last_visible_row_empties_the_selection_safely() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:y1", "y1", "bg", "唯一的在跑", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        app.key(KeyCode::Char('f').into(), &mut serve);
+        assert_eq!(app.background_filter, BgFilter::Running);
+        assert_eq!(app.background_visible_uids(), vec!["task:y1"]);
+        app.key(KeyCode::Char('s').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_stop");
+        assert_eq!(req["uid"], "task:y1");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"uid": "task:y1", "id": "y1", "kind": "bg", "title": "唯一的在跑",
+                    "cwd": "/w", "status": "stopped", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_visible_uids().is_empty(),
+            "the Running filter has nothing left"
+        );
+        assert_eq!(app.background_sel, 0, "the empty list holds the selection at 0");
+        for kind in [MouseEventKind::ScrollUp, MouseEventKind::ScrollDown] {
+            app.handle(
+                Event::Mouse(crossterm::event::MouseEvent {
+                    kind,
+                    column: 5,
+                    row: 5,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                &mut serve,
+            );
+            assert_eq!(app.background_sel, 0, "the wheel stays inside the empty list");
+        }
+        serve.sent.clear();
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(
+            serve.sent.is_empty(),
+            "an empty list acts on nothing: {:?}",
+            serve.sent
+        );
+    }
+
+    /// `d` asks for every directory and its refresh reply (cache-only) can bring an
+    /// item the cache never had: it appears at once, while the manager stays open.
+    #[test]
+    fn bg_dir_toggle_refresh_pulls_in_previously_uncached_items() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:r1", "r1", "bg", "这边的", "/w", "running")
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        assert_eq!(app.background_visible_uids(), vec!["task:r1"]);
+        app.key(KeyCode::Char('d').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_list");
+        assert_eq!(req["allDirs"], true);
+        // the wide reply carries a remote history row the narrow reply never had
+        let mut remote = bg_item("task:r2", "r2", "bg", "那边的", "/other", "done");
+        remote["worktree"] = json!("/other");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true, "data": {"items": [
+                bg_item("task:r1", "r1", "bg", "这边的", "/w", "running"),
+                remote
+            ], "running": 1, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_manage,
+            "the cache-only refresh keeps the manager open"
+        );
+        assert_eq!(
+            app.background_visible_uids(),
+            vec!["task:r1", "task:r2"],
+            "the uncached remote item appeared"
+        );
+        assert_eq!(app.background_sel, 0);
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG 1"),
+            "a remote finished item is no running count"
+        );
     }
 
     /// A list reply without an items array keeps the last good cache and says what
@@ -33411,7 +33715,8 @@ mod tests {
         let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
         term.draw(|f| app.draw(f)).unwrap();
 
-        // click [会话] on the running row → session_preview goes out
+        // click [会话] on the running row → /resume resolves the session first (the
+        // plan's open-this-session surface), then the switch rides its answer
         let (rect, _) = app
             .background_buttons
             .iter()
@@ -33428,8 +33733,17 @@ mod tests {
             &mut serve,
         );
         let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
-        assert_eq!(req["cmd"], "session_preview");
+        assert_eq!(req["cmd"], "session_resolve");
         assert_eq!(req["session"], "sess-77");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true, "data": {"id": "sess-77"}}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.respawn.take(),
+            Some(Some("sess-77".into())),
+            "the resolve reply switches to the session; /back returns here"
+        );
 
         // click [已读] on the unread row → background_mark_read
         term.draw(|f| app.draw(f)).unwrap();
@@ -33495,7 +33809,7 @@ mod tests {
             serde_json::from_value::<BgWorkItem>(json!({
                 "uid": "task:i1", "id": "i1", "kind": "bg", "title": "跑测试", "cwd": "/w",
                 "status": "running", "startedAt": "2026-12-19T00:00:00Z",
-                "unread": false, "onComplete": "notify"
+                "logFile": "/tmp/i1.log", "unread": false, "onComplete": "notify"
             }))
             .unwrap(),
         );
@@ -33504,7 +33818,7 @@ mod tests {
             serde_json::from_value::<BgWorkItem>(json!({
                 "uid": "task:i2", "id": "i2", "kind": "bg", "title": "跑第二次", "cwd": "/w",
                 "status": "running", "startedAt": "2026-12-19T00:01:00Z",
-                "unread": false, "onComplete": "notify"
+                "logFile": "/tmp/i2.log", "unread": false, "onComplete": "notify"
             }))
             .unwrap(),
         );
@@ -33624,9 +33938,80 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    #[ignore = "writes local UI screenshot aids under /tmp/tango-shots"]
     fn background_center_panel_screenshot() {
         use ratatui::{Terminal, backend::TestBackend};
+
+        // the capture aid: one full-frame draw, one HTML file per state. The committed
+        // tests assert the Ratatui buffer; this only renders what the buffer looks like.
+        let shot = |name: &str, app: &mut App| {
+            let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let buf = term.backend().buffer();
+            let css = |c: ratatui::style::Color, default: &str| -> String {
+                match c {
+                    ratatui::style::Color::Black => "#000000",
+                    ratatui::style::Color::White => "#ffffff",
+                    ratatui::style::Color::Gray => "#aaaaaa",
+                    ratatui::style::Color::DarkGray => "#555555",
+                    ratatui::style::Color::Red => "#ff5555",
+                    ratatui::style::Color::Green => "#55ff55",
+                    ratatui::style::Color::Yellow => "#ffff55",
+                    ratatui::style::Color::Blue => "#5555ff",
+                    ratatui::style::Color::Magenta => "#ff55ff",
+                    ratatui::style::Color::Cyan => "#55ffff",
+                    _ => default,
+                }
+                .to_string()
+            };
+            let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+            let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+            for y in 0..24 {
+                html.push_str("<div style='white-space:pre'>");
+                for x in 0..100 {
+                    let cell = &buf[(x, y)];
+                    html.push_str(&format!(
+                        "<span style='color:{};background:{}'>{}</span>",
+                        css(cell.fg, "#ddd"),
+                        css(cell.bg, "#000"),
+                        esc(cell.symbol())
+                    ));
+                }
+                html.push_str("</div>");
+            }
+            html.push_str("</body></html>");
+            std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+            std::fs::write(format!("/tmp/tango-shots/{name}.html"), html).unwrap();
+        };
+
+        // empty: the panel is open and nothing is in it
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        shot("background-center-empty", &mut app);
+
+        // running: two live rows
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                bg_item("task:s1", "s1", "bg", "跑 cargo test 全量回归", "/w", "running"),
+                bg_item("process:7712:1766100000", "7712", "process", "aria2c weights.tar", "/w", "running")
+            ], "running": 2, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
+        shot("background-center-running", &mut app);
+
+        // unread: one finished completion nobody has looked at
         let mut app = App::new();
         let mut serve = Serve::mock();
         app.run_slash("/tasks", &mut serve);
@@ -33634,59 +34019,35 @@ mod tests {
         let mut unread = bg_item("task:s2", "s2", "bg", "把发布说明补完", "/w", "done");
         unread["unread"] = json!(true);
         unread["sessionId"] = json!("a1b2c3d4e5f67890");
-        let mut failed = bg_item("task:s3", "s3", "bg", "跑 e2e 验收", "/w", "failed");
-        failed["unread"] = json!(true);
-        let mut history = bg_item("task:s4", "s4", "bg", "整理依赖", "/w", "done");
-        history["worktree"] = json!("/w/bg-s4");
         app.frame(
             json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
-                bg_item("task:s1", "s1", "bg", "跑 cargo test 全量回归", "/w", "running"),
-                bg_item("process:7712:1766100000", "7712", "process", "aria2c weights.tar", "/w", "running"),
-                unread,
-                failed,
-                history,
-                bg_item("task:s5", "s5", "bg", "上周的索引", "/other", "stopped")
-            ], "running": 2, "unread": 2}}),
+                unread
+            ], "running": 0, "unread": 1}}),
             &mut serve,
         );
+        assert!(app.background_manage);
+        shot("background-center-unread", &mut app);
+
+        // history: finished rows from before (one of them from another directory)
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/tasks", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let mut history = bg_item("task:s4", "s4", "bg", "整理依赖", "/w", "done");
+        history["worktree"] = json!("/w/bg-s4");
+        let mut failed = bg_item("task:s3", "s3", "bg", "跑 e2e 验收", "/w", "failed");
+        failed["endedAt"] = json!("2026-12-18T23:30:00Z");
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"items": [
+                history,
+                failed,
+                bg_item("task:s5", "s5", "bg", "上周的索引", "/other", "stopped")
+            ], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(app.background_manage);
         app.background_all_dirs = true;
-        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        term.draw(|f| app.draw(f)).unwrap();
-        let buf = term.backend().buffer();
-        let css = |c: ratatui::style::Color, default: &str| -> String {
-            match c {
-                ratatui::style::Color::Black => "#000000",
-                ratatui::style::Color::White => "#ffffff",
-                ratatui::style::Color::Gray => "#aaaaaa",
-                ratatui::style::Color::DarkGray => "#555555",
-                ratatui::style::Color::Red => "#ff5555",
-                ratatui::style::Color::Green => "#55ff55",
-                ratatui::style::Color::Yellow => "#ffff55",
-                ratatui::style::Color::Blue => "#5555ff",
-                ratatui::style::Color::Magenta => "#ff55ff",
-                ratatui::style::Color::Cyan => "#55ffff",
-                _ => default,
-            }
-            .to_string()
-        };
-        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
-        for y in 0..24 {
-            html.push_str("<div style='white-space:pre'>");
-            for x in 0..100 {
-                let cell = &buf[(x, y)];
-                html.push_str(&format!(
-                    "<span style='color:{};background:{}'>{}</span>",
-                    css(cell.fg, "#ddd"),
-                    css(cell.bg, "#000"),
-                    esc(cell.symbol())
-                ));
-            }
-            html.push_str("</div>");
-        }
-        html.push_str("</body></html>");
-        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
-        std::fs::write("/tmp/tango-shots/background-center.html", html).unwrap();
+        shot("background-center-history", &mut app);
     }
 
     #[test]
