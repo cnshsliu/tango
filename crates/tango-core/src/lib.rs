@@ -53,6 +53,7 @@ pub mod shell;
 pub mod skills;
 pub mod spin;
 pub mod task;
+pub mod thinktag;
 pub mod tool_brief;
 pub mod toolbox;
 pub mod tools;

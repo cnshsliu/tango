@@ -263,6 +263,10 @@ pub struct Folder {
     usage: Value,
     stop_reason: &'static str,
     saw_event: bool,
+    /// Inline `&lt;think&gt;…&lt;/think&gt;` tags inside text blocks (see [`crate::thinktag`]).
+    inline: std::cell::RefCell<crate::thinktag::ThinkSplitter>,
+    /// Thinking text split out of inline tags; emitted as a leading thinking block on finish.
+    inline_thinking: std::cell::RefCell<String>,
     /// set when feed() failed on an `error` event: (retry class, reason, blocked detail)
     pub api_error: Option<(&'static str, String, Option<String>)>,
 }
@@ -276,6 +280,8 @@ impl Folder {
             usage: json!({"input": 0, "output": 0}),
             stop_reason: "stop",
             saw_event: false,
+            inline: std::cell::RefCell::new(crate::thinktag::ThinkSplitter::new()),
+            inline_thinking: std::cell::RefCell::new(String::new()),
             api_error: None,
         }
     }
@@ -319,11 +325,18 @@ impl Folder {
                     match (d["type"].as_str().unwrap_or(""), btype.as_str()) {
                         ("text_delta", "text") => {
                             let t = d["text"].as_str().unwrap_or("");
-                            if let Some(b) = blocks.get_mut(&idx) {
-                                let cur = b["text"].as_str().unwrap_or("").to_string();
-                                b["text"] = json!(format!("{cur}{t}"));
+                            let (more_thinking, more_text) = self.inline.borrow_mut().push(t);
+                            if !more_thinking.is_empty() {
+                                self.inline_thinking.borrow_mut().push_str(&more_thinking);
+                                events.push(json!({"type": "thinking", "delta": more_thinking}));
                             }
-                            events.push(json!({"type": "text", "delta": d["text"]}));
+                            if !more_text.is_empty() {
+                                if let Some(b) = blocks.get_mut(&idx) {
+                                    let cur = b["text"].as_str().unwrap_or("").to_string();
+                                    b["text"] = json!(format!("{cur}{more_text}"));
+                                }
+                                events.push(json!({"type": "text", "delta": more_text}));
+                            }
                         }
                         ("thinking_delta", "thinking") => {
                             let t = d["thinking"].as_str().unwrap_or("");
@@ -385,7 +398,19 @@ impl Folder {
         if !self.saw_event {
             return Err(format!("{}: endpoint returned no SSE events (HTTP 200) — likely a wrong baseUrl or model name for this gateway", self.spec_id));
         }
-        let content: Vec<Value> = self.blocks.values().cloned().collect();
+        let (tail_thinking, tail_text) = self.inline.borrow_mut().finish();
+        if !tail_thinking.is_empty() {
+            self.inline_thinking.borrow_mut().push_str(&tail_thinking);
+        }
+        let mut content: Vec<Value> = Vec::new();
+        let inline = self.inline_thinking.borrow().clone();
+        if !inline.is_empty() {
+            content.push(json!({"type": "thinking", "text": inline}));
+        }
+        content.extend(self.blocks.values().cloned());
+        if !tail_text.is_empty() {
+            content.push(json!({"type": "text", "text": tail_text}));
+        }
         Ok(
             json!({"role": "assistant", "content": content, "usage": self.usage, "model": self.spec_id, "stopReason": self.stop_reason}),
         )
@@ -530,6 +555,25 @@ mod tests {
         let out = to_anthropic_messages(ms.as_array().unwrap());
         assert_eq!(out.len(), 4);
         assert_eq!(blocks(&out[2]), [("tool_result".into(), "a".into())], "no stub added");
+    }
+
+    #[test]
+    fn fold_splits_inline_think_tags_out_of_text_blocks() {
+        let body = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"<think>reasoning</think>hello\"}}\n\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}";
+        let ev = stream_events("m", body).unwrap();
+        assert_eq!(ev[0]["type"], "thinking");
+        assert_eq!(ev[0]["delta"], "reasoning");
+        assert_eq!(ev[1]["type"], "text");
+        assert_eq!(ev[1]["delta"], "hello");
+        let done = ev.last().unwrap();
+        assert_eq!(
+            done["message"]["content"][0],
+            json!({"type":"thinking","text":"reasoning"})
+        );
+        assert_eq!(
+            done["message"]["content"][1],
+            json!({"type":"text","text":"hello"})
+        );
     }
 
     #[test]

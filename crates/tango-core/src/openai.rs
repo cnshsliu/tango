@@ -231,6 +231,8 @@ pub struct Folder {
     rfield: String,
     text: String,
     thinking: String,
+    /// Inline `&lt;think&gt;…&lt;/think&gt;` tags inside `content` (see [`crate::thinktag`]).
+    inline: std::cell::RefCell<crate::thinktag::ThinkSplitter>,
     calls: Vec<(i64, String, String, String, Option<Value>)>,
     usage: Value,
     finish: Option<String>,
@@ -250,6 +252,7 @@ impl Folder {
                 .to_string(),
             text: String::new(),
             thinking: String::new(),
+            inline: std::cell::RefCell::new(crate::thinktag::ThinkSplitter::new()),
             calls: Vec::new(),
             usage: json!({"input":0,"output":0}),
             finish: None,
@@ -299,8 +302,15 @@ impl Folder {
         }
         if let Some(c) = d["content"].as_str() {
             if !c.is_empty() {
-                self.text += c;
-                events.push(json!({"type":"text","delta":c}));
+                let (more_thinking, more_text) = self.inline.borrow_mut().push(c);
+                if !more_thinking.is_empty() {
+                    self.thinking += &more_thinking;
+                    events.push(json!({"type":"thinking","delta":more_thinking}));
+                }
+                if !more_text.is_empty() {
+                    self.text += &more_text;
+                    events.push(json!({"type":"text","delta":more_text}));
+                }
             }
         }
         if let Some(tcs) = d["tool_calls"].as_array() {
@@ -348,12 +358,15 @@ impl Folder {
 
     /// The final assistant message.
     pub fn finish(&self) -> Value {
+        let (tail_thinking, tail_text) = self.inline.borrow_mut().finish();
+        let thinking = format!("{}{}", self.thinking, tail_thinking);
+        let text = format!("{}{}", self.text, tail_text);
         let mut content: Vec<Value> = Vec::new();
-        if !self.thinking.is_empty() {
-            content.push(json!({"type":"thinking","text":self.thinking}));
+        if !thinking.is_empty() {
+            content.push(json!({"type":"thinking","text":thinking}));
         }
-        if !self.text.is_empty() {
-            content.push(json!({"type":"text","text":self.text}));
+        if !text.is_empty() {
+            content.push(json!({"type":"text","text":text}));
         }
         for (_, id, name, args, extra) in &self.calls {
             let mut c = json!({"type":"tool_call","id":id,"name":name,"input":parse_args(args)});
@@ -526,6 +539,34 @@ mod tests {
         assert_eq!(msg["content"][2]["input"], json!({"command":"echo hi"}));
         assert_eq!(msg["usage"], json!({"input":5,"output":2}));
     }
+    #[test]
+    fn stream_splits_inline_think_tags_out_of_the_reply() {
+        // some gateways wrap reasoning in inline think tags inside `content`
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"nk>reasoning</think>hello\"}}]}\n\ndata: [DONE]\n\n";
+        let (events, msg) = stream_events(&json!({"id":"m/x"}), body).unwrap();
+        assert_eq!(events[0]["type"], "thinking");
+        assert_eq!(events[0]["delta"], "reasoning");
+        assert_eq!(events[1]["type"], "text");
+        assert_eq!(events[1]["delta"], "hello");
+        assert_eq!(
+            msg["content"],
+            json!([
+                {"type":"thinking","text":"reasoning"},
+                {"type":"text","text":"hello"}
+            ])
+        );
+    }
+
+    #[test]
+    fn stream_drops_a_stray_closing_think_tag() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"answer</think>\"}}]}\n\ndata: [DONE]\n\n";
+        let (events, msg) = stream_events(&json!({"id":"m/x"}), body).unwrap();
+        assert_eq!(events.len(), 2, "one text event + done: {:?}", events);
+        assert_eq!(events[0]["type"], "text");
+        assert_eq!(events[0]["delta"], "answer");
+        assert_eq!(msg["content"], json!([{"type":"text","text":"answer"}]));
+    }
+
     #[test]
     fn messages_flatten_tool_results_and_images() {
         let msgs = vec![
