@@ -310,16 +310,21 @@ impl Serve {
                 }
                 continue;
             }
-            let _ = crate::bgtask::update_task(&id, &json!({"reported": true}));
-            self.seen_subtasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .remove(&id);
-            if let Some(sum) = &s.1 {
-                let _ = self.st().append_message(json!({"role": "assistant", "content": [{"type": "text", "text": format!("⑂ subagent {} 完成：{sum}", s.0)}]}), None);
-            }
-            if !s.2 {
-                self.notify_subtask(&t, &mut s, false);
+            // Exactly-once: the finished frame is emitted by `see_subtask`, which runs only
+            // while the id is absent from `seen_subtasks`. Keep the entry unless the registry
+            // write succeeds, so a failed write retries on the next poll without re-emitting
+            // the frame (and the message/notice) for the same subagent.
+            if crate::bgtask::update_task(&id, &json!({"reported": true})).is_ok() {
+                self.seen_subtasks
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&id);
+                if let Some(sum) = &s.1 {
+                    let _ = self.st().append_message(json!({"role": "assistant", "content": [{"type": "text", "text": format!("⑂ subagent {} 完成：{sum}", s.0)}]}), None);
+                }
+                if !s.2 {
+                    self.notify_subtask(&t, &mut s, false);
+                }
             }
         }
         self.checking_subtasks.store(false, Ordering::SeqCst);

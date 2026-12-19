@@ -773,6 +773,7 @@ fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
         .expect("a finished frame");
     assert_eq!(started["item"]["kind"], "process");
     assert_eq!(started["item"]["status"], "running");
+    assert_eq!(started["item"]["endedAt"], json!(null));
     assert_eq!(
         started["pendingReconcile"], json!(true),
         "a shell process's onComplete is continue"
@@ -789,6 +790,10 @@ fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
         finished["item"]["status"],
         "done",
         "the short process exits 0: {finished}"
+    );
+    assert!(
+        finished["item"]["endedAt"].as_str().is_some_and(|s| !s.is_empty()),
+        "a finished frame carries its end time: {finished}"
     );
     assert_eq!(finished["pendingReconcile"], json!(true));
 

@@ -99,6 +99,13 @@ fn iso_ms(ms: u64) -> String {
     crate::session::iso_of(UNIX_EPOCH + Duration::from_millis(ms))
 }
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn process_status(exit: Option<i64>, signal: Option<&str>) -> BgStatus {
     if signal.is_some_and(|s| !s.is_empty()) {
         BgStatus::Stopped
@@ -136,6 +143,16 @@ pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
         unread: false,
         on_complete: OnComplete::Continue,
     }
+}
+
+/// Project a finished shell process for its live `finished` event. Same item as
+/// [`process_item`], with `ended_at` stamped at exit time: the event is emitted as the process
+/// exits and never goes through [`merge_process_history`], which would otherwise fill the end
+/// time from `bgresults`.
+pub fn finished_process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
+    let mut item = process_item(p);
+    item.ended_at = Some(iso_ms(now_ms()));
+    item
 }
 
 /// Project one persisted `bgresults` line into the unified item model. The line's identity
@@ -1321,6 +1338,26 @@ mod tests {
         p.exit_code = None;
         p.signal = Some("SIGTERM".into());
         assert_eq!(process_item(&p).status, BgStatus::Stopped);
+    }
+
+    #[test]
+    fn finished_process_item_carries_the_end_time() {
+        let mut p = proc("p1", 42, 1000);
+        // A live started row has no end time yet.
+        assert_eq!(process_item(&p).ended_at, None);
+
+        p.done = true;
+        p.exit_code = Some(0);
+        let done = finished_process_item(&p);
+        assert_eq!(done.status, BgStatus::Done);
+        let ended = done.ended_at.as_deref().expect("finished item carries endedAt");
+        assert!(ended.ends_with('Z') && ended.len() == 24, "ISO ms timestamp: {ended}");
+        assert!(ended > done.started_at.as_str());
+
+        p.exit_code = Some(2);
+        let failed = finished_process_item(&p);
+        assert_eq!(failed.status, BgStatus::Failed);
+        assert!(failed.ended_at.is_some());
     }
 
     #[test]

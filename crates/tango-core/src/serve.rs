@@ -3247,7 +3247,7 @@ fn run_serve(
     crate::processes::on_finish({
         let out = sv.out.clone();
         Arc::new(move |p: &crate::processes::BgProcess| {
-            let item = crate::background::process_item(p);
+            let item = crate::background::finished_process_item(p);
             out.send(crate::background::background_frame("finished", &item));
         })
     });

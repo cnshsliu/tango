@@ -17675,6 +17675,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 self.open_cwd_picker(&cm.dirs);
             }
+            // Live Background Center transitions (started/finished): Task 8 fills in the
+            // immediate TUI updates; for now the frame is accepted and ignored.
+            ServeFrame::Background(_bg) => {}
             ServeFrame::Unknown { .. } => {}
         }
     }
