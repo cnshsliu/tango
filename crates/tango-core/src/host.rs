@@ -1199,27 +1199,7 @@ pub struct SubCtx {
     pub workers: Shared<BTreeMap<String, BgWorkItem>>,
 }
 
-/// Combine the live worker book with persisted worker sessions ([`BgWorkItem`] rows projected
-/// from `task` worker session files). A live worker replaces the history row with the same
-/// session id (`session_id`, or `id` when a row carries none); live workers come first in uid
-/// order, history-only rows follow in their given order.
-pub fn merge_workers(
-    live: &BTreeMap<String, BgWorkItem>,
-    sessions: Vec<BgWorkItem>,
-) -> Vec<BgWorkItem> {
-    let live_keys: std::collections::BTreeSet<&str> = live
-        .values()
-        .map(|w| w.session_id.as_deref().unwrap_or(w.id.as_str()))
-        .collect();
-    let mut items: Vec<BgWorkItem> = live.values().cloned().collect();
-    for row in sessions {
-        let key = row.session_id.as_deref().unwrap_or(row.id.as_str());
-        if !live_keys.contains(key) {
-            items.push(row);
-        }
-    }
-    items
-}
+pub use crate::background::merge_workers;
 
 /// Resolve the model→tool round cap the same way the parent CLI/serve agent does:
 /// `--max-tool-rounds` wins over `maxTurns`, accepted only as a number in 1-500 (floor),

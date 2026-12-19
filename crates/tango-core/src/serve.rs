@@ -108,7 +108,7 @@ pub struct Serve {
     bg_watch: Shared<Vec<(String, String)>>,
     subagent_prompts: Shared<HashMap<String, String>>,
     /// live `task` workers by uid, shared with the `SubCtx` the task runner holds; the
-    /// Background Center overlays it on the worker session history (see `host::merge_workers`)
+    /// Background Center overlays it on the worker session history (see `background::merge_workers`)
     background_workers: Shared<std::collections::BTreeMap<String, crate::background::BgWorkItem>>,
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
     /// shell background processes already announced as finished (so the live notice fires once)
