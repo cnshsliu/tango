@@ -329,16 +329,18 @@ session itself, like `/resume <id>` — `/back` returns here), 停止, 已读 an
 worktree in your file manager). 日志 and 工作树 are read-only: they open a view, they change
 nothing. 会话 is the exception — it switches this window into that session (recoverable with
 `/back`), so while a turn is running it is refused with a quiet notice (`回合进行中，结束后再切换会话`)
-instead of tearing down the running round. A row missing the thing an action needs (no log file,
+instead of tearing down the running round; the same check runs again when serve's answer arrives,
+so a turn started while the resolve was in flight cancels the switch too (`回合进行中，已取消切换会话`)
+instead of killing the round that just began. A row missing the thing an action needs (no log file,
 no session, no worktree) says so in a quiet notice and sends nothing. The same list drives the
 `BG 2` / `BG ✓1` label on the input rule — the running count everywhere (running ignores the
 directory filter, like the panel), then unread finished ones in this directory, exactly what the
 panel's unread section shows by default; `d` widens the panel, not the badge. Click the label to
 open the Center. `/stop <id or uid>` resolves through the same list, so it and the panel's 停止
 send the same request: an exact uid wins, a display id several rows share stops the running row
-when exactly one is running, and when that is ambiguous nothing is stopped — the notice asks for
-the uid; an id the list has not cached yet keeps the registry stop (its reply refreshes the badge
-at once). A `task` worker has no stop command, so stopping it comes back still running with a
+when exactly one is running, and when that is ambiguous nothing is stopped — the notice points to
+the panel (select the target row, press `s`); an id the list has not cached yet keeps the registry
+stop (its reply refreshes the badge at once). A `task` worker has no stop command, so stopping it comes back still running with a
 note (the row and badge stay running) instead of a success claim; a row that was already
 finished answers 无需操作 the same quiet way.
 
@@ -955,7 +957,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/bg --long <prompt>` | Same, on the `longContext` role model |
 | `/subagent <task>` (`/subtask`) | Run a small task in a new worktree. Its summary is written back into this session |
 | `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one |
-| `/stop <id or uid>` | Stop a background task — resolved through the Background Center's list (the same request the panel's stop sends; an exact uid wins, a display id shared by several rows stops the uniquely running one, and an ambiguous id stops nothing and asks for the uid); an uncached id keeps the registry stop. A `task` worker has no stop command: its row comes back still running with the note, shown as an informational line — never a success claim — and an already-finished row answers 无需操作 |
+| `/stop <id or uid>` | Stop a background task — resolved through the Background Center's list (the same request the panel's stop sends; an exact uid wins, a display id shared by several rows stops the uniquely running one, and an ambiguous id stops nothing and points to the panel: select the target row and press `s`); an uncached id keeps the registry stop. A `task` worker has no stop command: its row comes back still running with the note, shown as an informational line — never a success claim — and an already-finished row answers 无需操作 |
 | `/worktree` | The worktree dialog: enter goes there, `m` merge, `d` remove, `n` new, type to filter |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |
 | `/cd <dir>` | Move the session's working directory. Tools and snapshots follow. Bare `/cd` (or `/cd` + Tab) lists directories you have used and lets you type a `/path` or `~/path`. Typing `/cd <partial path>` + Tab completes the path shell-style and shows a selection list of matching directories (remembered ones first, then filesystem dirs); Tab cycles, Enter switches to the highlighted one. A turn does not start when that directory is gone; the same picker opens |

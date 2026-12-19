@@ -874,7 +874,8 @@ Backgrounded `bash` runs and `/bg` work survive a turn ending; `/tasks` opens th
 Center over all of it (running, unread finished, history) and `/stop <id or uid>` ends a task —
 resolved through the same list the Center shows, so command and panel send the same
 `background_stop`: an exact uid wins; a display id several rows share stops the uniquely running
-row, or nothing at all (the notice asks for the uid) when that is ambiguous; an id the list has
+row, or nothing at all (the notice points to the panel: select the target row and press `s`) when
+that is ambiguous; an id the list has
 not cached keeps the `stop_task` registry path. A `task` worker has no stop command — the reply
 comes back still running with the note, shown as an informational line (row and badge stay
 running), never as a success; a row already finished answers 无需操作. The

@@ -9667,10 +9667,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.pending.push((id, Pending::BackgroundStop));
                         }
                         BgStopTarget::Ambiguous => {
+                            // the panel's rows show status/kind/title, never a uid:
+                            // point at the actionable way out — select the row, stop it
                             self.push(
                                 tr!(
-                                    "id {arg} 不唯一（多个后台项同名），请用 uid 停止 · /tasks 里看"
-                                        | "id {arg} is ambiguous (several items share it); stop by uid instead · see /tasks",
+                                    "id {arg} 不唯一 · 在 /tasks 面板选中目标行按 s 停止"
+                                        | "id {arg} is ambiguous · select the target row in the /tasks panel and press s to stop",
                                     arg = arg
                                 ),
                                 Tone::Muted,
@@ -15427,6 +15429,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::ResumeResolve, true) => {
                             if let Some(full) = d["id"].as_str() {
+                                // the busy gate ran when the resolve was sent, but the
+                                // reply lands later: a turn started in between must not
+                                // be torn down by switch_session (it wipes the stream,
+                                // pending replies and serve child). Re-check at the
+                                // reply boundary — busy now drops the resolve entirely,
+                                // leaving the nav history and the turn alone.
+                                if self.busy {
+                                    self.push(
+                                        t(
+                                            "回合进行中，已取消切换会话",
+                                            "A turn is running; the session switch was cancelled",
+                                        ),
+                                        Tone::Muted,
+                                    );
+                                    return;
+                                }
                                 self.push(
                                     tr!("↻ 恢复会话 {full} …" | "↻ resuming session {full} …"),
                                     Tone::Muted,
@@ -17150,35 +17168,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             }
                         }
                         (Pending::BackgroundShow, true) => {
-                            if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
-                                self.background_items.insert(item.uid.clone(), item.clone());
-                                // a reply without a string `log` is a protocol break — an
-                                // error, not a silently blank viewer; `log: ""` is a real,
-                                // legitimate empty tail
-                                let log = match d["log"].as_str() {
-                                    Some(log) => log,
-                                    None => {
-                                        self.push(
-                                            t(
-                                                "error: background_show 回复缺 log 字段",
-                                                "error: background_show reply has no log string",
-                                            ),
-                                            Tone::Error,
-                                        );
-                                        return;
-                                    }
-                                };
-                                let title = tr!(
-                                    "日志 · {}" | "Log · {}",
-                                    if item.id.is_empty() { &item.uid } else { &item.id }
-                                );
-                                let text = if log.is_empty() {
-                                    t("没有输出", "(no output)").to_string()
-                                } else {
-                                    log.to_string()
-                                };
-                                self.viewer = Some(Viewer::read_only(title, text));
-                            } else {
+                            // validate the reply BEFORE replacing the cached row: a
+                            // malformed reply (no item object, no log string) must
+                            // not wipe the cache's valid log path, or the next 日志
+                            // press refuses locally instead of retrying
+                            let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) else {
                                 self.push(
                                     t(
                                         "error: background_show 回复缺任务对象",
@@ -17187,7 +17181,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     .to_string(),
                                     Tone::Error,
                                 );
-                            }
+                                return;
+                            };
+                            // a reply without a string `log` is a protocol break — an
+                            // error, not a silently blank viewer; `log: ""` is a real,
+                            // legitimate empty tail
+                            let log = match d["log"].as_str() {
+                                Some(log) => log,
+                                None => {
+                                    self.push(
+                                        t(
+                                            "error: background_show 回复缺 log 字段",
+                                            "error: background_show reply has no log string",
+                                        ),
+                                        Tone::Error,
+                                    );
+                                    return;
+                                }
+                            };
+                            self.background_items.insert(item.uid.clone(), item.clone());
+                            let title = tr!(
+                                "日志 · {}" | "Log · {}",
+                                if item.id.is_empty() { &item.uid } else { &item.id }
+                            );
+                            let text = if log.is_empty() {
+                                t("没有输出", "(no output)").to_string()
+                            } else {
+                                log.to_string()
+                            };
+                            self.viewer = Some(Viewer::read_only(title, text));
                         }
                         (Pending::BackgroundStop, true) => {
                             if let Ok(item) = serde_json::from_value::<BgWorkItem>(d.clone()) {
@@ -32791,8 +32813,8 @@ mod tests {
         assert!(
             app.lines
                 .iter()
-                .any(|l| l.text.contains("不唯一") && l.text.contains("uid")),
-            "the refusal names the way out: {:?}",
+                .any(|l| l.text.contains("不唯一") && l.text.contains("按 s")),
+            "the refusal points at the panel's stop, not an invisible uid: {:?}",
             app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
         );
     }
@@ -32847,6 +32869,73 @@ mod tests {
             app.respawn.take(),
             Some(Some("sess-parent".into())),
             "/back walks back to the session the panel was opened from"
+        );
+    }
+
+    /// The busy gate runs at request time, but the resolve reply lands later: a
+    /// turn started in between must not be torn down by the late switch. The
+    /// reply handler re-checks and refuses at the reply boundary instead.
+    #[test]
+    fn resolve_reply_arriving_after_a_turn_started_leaves_the_turn_alone() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let mut item = bg_item("task:c4", "c4", "bg", "写文档", "/w", "done");
+        item["sessionId"] = json!("sess-7");
+        app.background_items.insert(
+            "task:c4".into(),
+            serde_json::from_value::<BgWorkItem>(item).unwrap(),
+        );
+        app.background_manage = true;
+        app.session_full = "sess-parent".into();
+
+        // idle: the panel's 会话 sends the resolve (the request-time gate passes)
+        app.key(KeyCode::Char('c').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "session_resolve");
+        assert_eq!(req["session"], "sess-7");
+
+        // before the reply lands, the user starts a turn
+        app.busy = true;
+        app.pending.push((7777, Pending::Status));
+        app.stream = "部分输出".into();
+
+        // the successful resolve reply arrives: it must NOT switch — no respawn,
+        // no nav-history mutation, the running turn's stream and pending replies
+        // intact, and a muted refusal saying the switch was dropped
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true, "data": {"id": "sess-7"}}),
+            &mut serve,
+        );
+        assert_eq!(app.respawn, None, "no respawn while a turn runs");
+        assert_eq!(app.session_full, "sess-parent", "no switch happened");
+        assert!(app.nav_back.is_empty(), "nav history untouched");
+        assert!(app.nav_forward.is_empty(), "nav history untouched");
+        assert!(
+            app.pending.iter().any(|(id, _)| *id == 7777),
+            "the turn's pending replies survive"
+        );
+        assert_eq!(app.stream, "部分输出", "the turn's stream survives");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("回合进行中") && l.text.contains("取消切换")),
+            "a muted refusal drops the resolve: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+
+        // idle again: the same panel action still switches (the normal flow)
+        app.busy = false;
+        app.key(KeyCode::Char('c').into(), &mut serve);
+        let req2: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req2["cmd"], "session_resolve");
+        app.frame(
+            json!({"type": "result", "id": req2["id"], "ok": true, "data": {"id": "sess-7"}}),
+            &mut serve,
+        );
+        assert_eq!(
+            app.respawn.take(),
+            Some(Some("sess-7".into())),
+            "idle at reply time, the switch happens as before"
         );
     }
 
@@ -32960,14 +33049,9 @@ mod tests {
             app.lines.last().unwrap().text
         );
 
-        // log:"" is a legitimate empty tail: the viewer opens and says so
-        // (the malformed reply above re-cached the item without its log path, so put
-        // the item back the way the panel lists it)
-        app.background_items.insert(
-            "task:m1".into(),
-            serde_json::from_value::<BgWorkItem>(bg_item("task:m1", "m1", "bg", "跑", "/w", "done"))
-                .unwrap(),
-        );
+        // log:"" is a legitimate empty tail: the viewer opens and says so.
+        // No fixture restore needed — the malformed reply above left the
+        // cached row (and its log path) untouched, so this press re-asks serve.
         app.background_action(&mut serve, BgAction::Log("task:m1".into()));
         let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         app.frame(
@@ -32980,6 +33064,51 @@ mod tests {
         let v = app.viewer.as_ref().expect("the empty tail still opens");
         assert!(v.read_only);
         assert!(v.text.contains("没有输出"), "{:?}", v.text);
+    }
+
+    /// A malformed show reply must not poison the cached row: the previous log
+    /// path stays, so the next 日志 press retries serve instead of refusing
+    /// locally on a cache the bad reply emptied.
+    #[test]
+    fn malformed_log_reply_keeps_the_cached_log_path_retryable() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.background_items.insert(
+            "task:m2".into(),
+            serde_json::from_value::<BgWorkItem>(bg_item("task:m2", "m2", "bg", "跑", "/w", "done"))
+                .unwrap(),
+        );
+
+        // a reply with no `log` string is a protocol break: an error, no viewer
+        app.background_action(&mut serve, BgAction::Log("task:m2".into()));
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_show");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"uid": "task:m2", "id": "m2", "kind": "bg", "title": "跑",
+                    "cwd": "/w", "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                    "unread": false, "onComplete": "notify"}}),
+            &mut serve,
+        );
+        assert!(app.viewer.is_none(), "no blank viewer on a malformed reply");
+        assert!(
+            app.lines.last().unwrap().text.contains("log"),
+            "the error names the missing log: {:?}",
+            app.lines.last().unwrap().text
+        );
+        assert_eq!(
+            app.background_items
+                .get("task:m2")
+                .and_then(|i| i.log_file.as_deref()),
+            Some("/tmp/task:m2.log"),
+            "the malformed reply left the cached log path alone"
+        );
+
+        // the next 日志 press retries serve — no fixture restore in between
+        app.background_action(&mut serve, BgAction::Log("task:m2".into()));
+        let retry: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(retry["cmd"], "background_show", "the retry asked serve again");
+        assert_eq!(retry["uid"], "task:m2");
     }
 
     #[test]
