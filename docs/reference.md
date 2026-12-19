@@ -584,7 +584,11 @@ with the display id and the redacted title, never the log. A `finished` frame fo
 seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
 for the same uid adds no second notice and never re-marks a row already read. Unread changes only
 on a live finish and on an explicit `background_mark_read` (the row's 已读 / `r`, which clears the
-cache and the badge at once). `pendingReconcile` is true when the item's `onComplete` is
+cache and the badge at once). When serve emits a live `finished` frame it also marks the item
+unread in persisted coordination (`background-state.json`) before sending the frame, so
+`background_list`/`background_show` carry `unread: true` too: a TUI cache refresh (`d`, `/tasks`,
+a new `/bg`) and a serve/TUI restart keep the marker, and `background_mark_read` clears it both
+in memory and on disk. Old history (a restart) is never marked unread by serve. `pendingReconcile` is true when the item's `onComplete` is
 `continue`, i.e. the model channel still owes the item its reconciliation; the frame only carries
 the flag, the reconciliation is serve's, and the badge, the panel and the notice never wait for
 it. Accepting a

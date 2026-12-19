@@ -34950,6 +34950,72 @@ mod tests {
         assert_eq!(app.background_badge_text(), None);
     }
 
+    /// The persisted serve state is the source of truth across a cache refresh: a live
+    /// finish shows `BG ✓1` at once, a `background_list` reply whose item carries serve's
+    /// `unread: true` keeps the badge (it does not clobber the local mark), and after
+    /// mark-read the next reply with `unread: false` clears it.
+    #[test]
+    fn bg_list_refresh_keeps_serve_unread_and_mark_read_clears_it() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "running")}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "done")}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+
+        // a cache refresh (as `d`, /tasks or a new /bg would trigger): serve now persists
+        // unread for the live finish, so the reply carries unread:true and the badge stays
+        app.request_background_list(&mut serve, false);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_list");
+        let mut listed = bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "done");
+        listed["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"items": [listed], "running": 0, "unread": 1}}),
+            &mut serve,
+        );
+        assert!(
+            app.background_items["task:t8s"].unread,
+            "the refresh keeps the serve-side unread marker"
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+
+        // mark read: the reply confirms nothing is unread; a following refresh with
+        // unread:false clears the badge
+        app.background_manage = true;
+        app.background_sel = 0;
+        app.key(KeyCode::Char('r').into(), &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_mark_read");
+        assert_eq!(req["uid"], "task:t8s");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"marked": ["task:t8s"], "unread": 0}}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text(), None);
+
+        app.request_background_list(&mut serve, false);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        let cleared = bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "done");
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"items": [cleared], "running": 0, "unread": 0}}),
+            &mut serve,
+        );
+        assert!(!app.background_items["task:t8s"].unread);
+        assert_eq!(app.background_badge_text(), None);
+    }
+
     /// Malformed background frames are ignored: the cache, the badge and the chat stay as
     /// they were and nothing panics.
     #[test]

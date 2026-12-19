@@ -512,6 +512,47 @@ impl Coordination {
             .collect()
     }
 
+    /// Mark `uid` unread and persist immediately (a live finish). Idempotent: marking an
+    /// already-unread uid just persists again.
+    ///
+    /// On a save failure nothing changes in memory either: the unread flag stays as it was,
+    /// and a restored marker stays pending so a later save re-persists it. Other pending
+    /// [`set_unread`] / [`set_policy`] changes are persisted by this call too, and stay
+    /// pending if it fails.
+    ///
+    /// [`set_unread`]: Coordination::set_unread
+    /// [`set_policy`]: Coordination::set_policy
+    pub fn mark_unread(&mut self, uid: &str) -> io::Result<()> {
+        let prev_entry = self.state.items.get(uid).cloned();
+        let prev_dirty = self.dirty.get(uid).copied().unwrap_or_default();
+        self.set_unread(uid, true);
+        match self.save() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let restored = prev_entry.is_some();
+                match prev_entry {
+                    Some(entry) => {
+                        self.state.items.insert(uid.to_string(), entry);
+                    }
+                    None => {
+                        self.state.items.remove(uid);
+                    }
+                }
+                let mut d = self.dirty.get(uid).copied().unwrap_or_default();
+                // Keep the restored entry pending so the next save writes it back rather
+                // than trusting disk state the failed save may not have kept; a missing
+                // entry has nothing to re-persist for unread.
+                d.unread = prev_dirty.unread || restored;
+                if d.any() {
+                    self.dirty.insert(uid.to_string(), d);
+                } else {
+                    self.dirty.remove(uid);
+                }
+                Err(e)
+            }
+        }
+    }
+
     /// Clear the unread marker for each of `uids` and persist immediately.
     ///
     /// On a save failure nothing changes in memory either: every uid's unread flag stays as it

@@ -805,10 +805,35 @@ fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
     );
     assert_eq!(finished["pendingReconcile"], json!(true));
 
-    // the finished item is in the catalog under the same uid
+    // the finished item is in the catalog under the same uid, and the live finish made it
+    // unread — persisted, so a cache refresh and a restart both keep the marker
     let list = s.cmd(json!({"cmd": "background_list"}));
     let it = item(&list["data"], &uid).expect("finished item still listed");
     assert_eq!(it["status"], "done");
+    assert_eq!(it["unread"], json!(true), "a live finish is unread: {list}");
+    assert_eq!(list["data"]["unread"], json!(1), "{list}");
+    let state: Value =
+        serde_json::from_str(&std::fs::read_to_string(h.join("background-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        state["items"][&uid]["unread"],
+        json!(true),
+        "the live finish is persisted in background-state.json: {state}"
+    );
+
+    // a refresh (another background_list, what `d` / /tasks triggers) keeps it unread
+    let again = s.cmd(json!({"cmd": "background_list"}));
+    let it = item(&again["data"], &uid).expect("still listed");
+    assert_eq!(it["unread"], json!(true), "refresh keeps unread: {again}");
+    assert_eq!(again["data"]["unread"], json!(1), "{again}");
+
+    // mark read clears it in memory and on disk; the next list reports unread false, count 0
+    let r = s.cmd(json!({"cmd": "background_mark_read", "uid": uid}));
+    assert_eq!(r["ok"], true, "{r}");
+    let list = s.cmd(json!({"cmd": "background_list"}));
+    let it = item(&list["data"], &uid).expect("finished item still listed");
+    assert_eq!(it["unread"], json!(false), "marked read: {list}");
+    assert_eq!(list["data"]["unread"], json!(0), "{list}");
 
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
@@ -875,10 +900,24 @@ fn restart_replays_no_background_frames_for_old_history() {
     let cwd = h.to_string_lossy().into_owned();
     let pid = 4242u32;
     let started = 1_700_000_000_000u64;
+    // one history process was already marked unread before the start; the other was not and
+    // restart must not turn it unread either
+    let quiet_pid = 4343u32;
+    let quiet_started = 1_700_000_001_000u64;
     write_bg_results(
         &h,
         &cwd,
-        &[bg_result_line(&cwd, pid, started, started + 5_000, 0, "echo old")],
+        &[
+            bg_result_line(&cwd, pid, started, started + 5_000, 0, "echo old"),
+            bg_result_line(
+                &cwd,
+                quiet_pid,
+                quiet_started,
+                quiet_started + 5_000,
+                0,
+                "echo quiet",
+            ),
+        ],
     );
     write_registry(&h, &[registry_row("bg0001", "done", "old task", &cwd, None)]);
     write_coordination(&h, &[&format!("process:{pid}:{started}")]);
@@ -887,10 +926,16 @@ fn restart_replays_no_background_frames_for_old_history() {
     // the catalog lists the old history…
     let r = s.cmd(json!({"cmd": "background_list"}));
     assert_eq!(r["ok"], true, "{r}");
-    assert!(
-        item(&r["data"], &format!("process:{pid}:{started}")).is_some(),
-        "history listed: {r}"
+    let seeded = item(&r["data"], &format!("process:{pid}:{started}")).expect("history listed");
+    assert_eq!(seeded["unread"], json!(true), "the seeded marker stays: {r}");
+    let quiet =
+        item(&r["data"], &format!("process:{quiet_pid}:{quiet_started}")).expect("history listed");
+    assert_eq!(
+        quiet["unread"],
+        json!(false),
+        "a pre-seeded old history item is not unread on restart: {r}"
     );
+    assert_eq!(r["data"]["unread"], json!(1), "only the seeded marker: {r}");
     assert!(item(&r["data"], "task:bg0001").is_some(), "registry listed: {r}");
     // …two idle-poll cycles later, still not one background frame
     std::thread::sleep(Duration::from_secs(5));

@@ -354,8 +354,10 @@ model is told or asked to continue (`onComplete`: `notify` / `continue`) is a se
 a live finish — an item this session saw running — becomes unread; a finished frame for old
 history at startup updates the cache quietly, with no unread mark, no `✓` badge and no notice;
 and a repeated finished frame for the same uid adds no second notice and never re-marks a row
-you already read. Mark a row read with its 已读 button (or `r` in `/tasks`): the cache and the
-badge clear at once and `background_mark_read` goes out with the uid.
+you already read. Serve persists the unread mark when it emits a live `finished` frame
+(`background-state.json`), so a cache refresh (`d`, `/tasks`, a new `/bg`) or a serve/TUI restart
+keeps the `BG ✓` badge and the row's unread state. Mark a row read with its 已读 button (or `r` in
+`/tasks`): the cache and the badge clear at once and `background_mark_read` goes out with the uid.
 
 The task's file changes stay in its worktree. To bring them into your checkout, run
 `/worktree merge bg-<id>` (see below). Merging only picks up committed changes, so if the

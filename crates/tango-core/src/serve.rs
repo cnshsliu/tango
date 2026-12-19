@@ -3246,8 +3246,15 @@ fn run_serve(
     });
     crate::processes::on_finish({
         let out = sv.out.clone();
+        let coordination = sv.background.coordination.clone();
         Arc::new(move |p: &crate::processes::BgProcess| {
             let item = crate::background::finished_process_item(p);
+            // a live finish is unread in persisted coordination (the source of truth for
+            // list/show replies and restarts), then the frame goes out
+            {
+                let mut co = coordination.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = co.mark_unread(&item.uid);
+            }
             out.send(crate::background::background_frame("finished", &item));
         })
     });
@@ -3572,8 +3579,16 @@ impl Serve {
         match name {
             // a typed Background Center transition frame (built by
             // `background::background_frame`, from the process listeners and the task runner):
-            // sent through as it is
-            "background" => self.out.send(p),
+            // a live finished frame also marks the item unread in persisted coordination,
+            // then the frame is sent through as it is
+            "background" => {
+                if p["event"] == "finished" {
+                    if let Some(uid) = p["item"]["uid"].as_str() {
+                        self.background.note_finished_unread(uid);
+                    }
+                }
+                self.out.send(p)
+            }
             "task_progress" => {
                 let mut f = json!({"type": "task_progress"});
                 for (k, v) in p.as_object().unwrap() {

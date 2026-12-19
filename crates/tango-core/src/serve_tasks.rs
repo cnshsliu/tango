@@ -273,6 +273,7 @@ impl Serve {
             // never replays for tasks of a previous serve.
             if let Some(t) = t {
                 let item = crate::background::registry_item(t);
+                self.background.note_finished_unread(&item.uid);
                 self.out
                     .send(crate::background::background_frame("finished", &item));
             }
@@ -344,6 +345,7 @@ impl Serve {
         // replaying old history), so the frame fires exactly once, at the first live
         // observation of the finished subagent of this serve.
         let item = crate::background::registry_item(t);
+        self.background.note_finished_unread(&item.uid);
         self.out
             .send(crate::background::background_frame("finished", &item));
         let name = t["name"]

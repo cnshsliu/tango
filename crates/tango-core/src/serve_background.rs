@@ -23,16 +23,26 @@ pub const LOG_TAIL_BYTES: u64 = 64 * 1024;
 /// The Background Center's two sources the serve owns: durable coordination (unread marks,
 /// completion policy, receipts) and the live `task` worker book shared with the task runner.
 pub struct BackgroundCenter {
-    pub coordination: Mutex<Coordination>,
+    pub coordination: Shared<Coordination>,
     pub workers: Shared<BTreeMap<String, BgWorkItem>>,
 }
 
 impl BackgroundCenter {
     pub fn new(workers: Shared<BTreeMap<String, BgWorkItem>>) -> BackgroundCenter {
         BackgroundCenter {
-            coordination: Mutex::new(Coordination::load(&crate::paths::tango_dir())),
+            coordination: Arc::new(Mutex::new(Coordination::load(&crate::paths::tango_dir()))),
             workers,
         }
+    }
+
+    /// Mark a live finish unread in persisted coordination and save — called when a live
+    /// `background` finished frame is emitted, so `background_list`/`background_show` (and a
+    /// restart) carry the unread marker: persisted state is the source of truth across a TUI
+    /// cache refresh. Best-effort: a listener thread must not panic, and a save failure rolls
+    /// the in-memory marker back (`Coordination::mark_unread`).
+    pub fn note_finished_unread(&self, uid: &str) {
+        let mut co = self.coordination.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = co.mark_unread(uid);
     }
 }
 
@@ -647,6 +657,48 @@ mod tests {
         assert!(
             same_cwd(&l, &r),
             "a symlink to the directory is the same directory"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `note_finished_unread`: a live finish's marker is persisted at once (and is idempotent);
+    /// when the state cannot be saved the in-memory marker rolls back and nothing panics.
+    #[test]
+    fn note_finished_unread_persists_and_rolls_back_on_save_failure() {
+        let root = temp_root("note-unread");
+        let center = BackgroundCenter {
+            coordination: Arc::new(Mutex::new(Coordination::load(&root))),
+            workers: Default::default(),
+        };
+        center.note_finished_unread("process:1:2");
+        assert!(center
+            .coordination
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_unread("process:1:2"));
+        assert!(
+            Coordination::load(&root).is_unread("process:1:2"),
+            "the live-finish marker is persisted to background-state.json"
+        );
+        // a repeat mark is idempotent
+        center.note_finished_unread("process:1:2");
+        assert_eq!(
+            Coordination::load(&root).unread_uids(),
+            vec!["process:1:2".to_string()]
+        );
+
+        // make the state path unwritable (a directory): save fails, the in-memory marker
+        // rolls back, and the listener thread does not panic
+        std::fs::remove_file(root.join("background-state.json")).unwrap();
+        std::fs::create_dir(root.join("background-state.json")).unwrap();
+        center.note_finished_unread("process:3:4");
+        assert!(
+            !center
+                .coordination
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_unread("process:3:4"),
+            "a failed save rolls the in-memory marker back"
         );
         let _ = std::fs::remove_dir_all(&root);
     }
