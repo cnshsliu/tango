@@ -24754,6 +24754,54 @@ mod tests {
         assert!(app.lines.is_empty());
     }
 
+    /// A btw_stream belongs to one side question: a reset for another id, or arriving while a
+    /// different dialog owns the viewer, must leave that viewer's text untouched.
+    #[test]
+    fn a_btw_reset_for_another_id_or_title_does_not_clear_the_viewer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/btw why did it fail?", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "text", "delta": "half an answer"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "half an answer");
+
+        // a stale reset from another side question: wrong id
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"].as_u64().unwrap() + 999,
+                "event": {"type": "reset", "reason": "api_error: unavailable"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(
+            app.viewer.as_ref().unwrap().text,
+            "half an answer",
+            "a reset with a mismatched id leaves the viewer alone"
+        );
+
+        // the viewer now belongs to a different dialog: title mismatch
+        let title = app.viewer.as_ref().unwrap().title.clone();
+        app.btw_title = Some(format!("{title} (another)"));
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "reset", "reason": "api_error: unavailable"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(
+            app.viewer.as_ref().unwrap().text,
+            "half an answer",
+            "a reset whose title does not match the viewer leaves it alone"
+        );
+    }
+
     #[test]
     fn ctrl_c_interrupts_while_a_vim_command_line_is_active() {
         let mut app = App::new();

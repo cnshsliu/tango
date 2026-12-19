@@ -753,7 +753,7 @@ The ones tango reads (beyond the model keys above):
 | `COLORFGBG`, `COLORTERM` | terminal background / colour capability detection (`/theme auto`, truecolor) |
 | `APPDATA`, `USERPROFILE`, `PATH`, `GOPATH` | Windows paths, the executable search, the Go toolchain (`lsp`) |
 | `EDITOR`, `VISUAL` | the external editor `/editor` opens |
-| `COLUMNS` | terminal width for the wrap-aware erase of a discarded partial in a one-shot `tango "<prompt>"` run (default 80) |
+| `COLUMNS` | terminal width override for the wrap-aware erase of a discarded partial in a one-shot `tango "<prompt>"` run: a real terminal uses its own size (`TIOCGWINSZ`); `COLUMNS` (a positive integer) applies when stdout is not a terminal; fallback 80 |
 | `TMUX`, `TERM` | terminal identification (the TUI's own detection) |
 
 ## Observability

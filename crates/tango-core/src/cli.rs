@@ -654,11 +654,41 @@ fn out_write(s: &str) {
     let _ = o.flush();
 }
 
-/// The terminal's width in columns for the wrap-aware erase: `COLUMNS` when set to a positive
-/// number, 80 otherwise.
+/// The terminal's width in columns for the wrap-aware erase. On a real terminal the kernel's
+/// answer (`TIOCGWINSZ` on stdout) is authoritative; `COLUMNS` is only the test/non-tty override
+/// (bash and zsh do not export it, and a stale one would over-count rows and over-erase into the
+/// shell's earlier output); 80 is the last resort.
 fn terminal_columns() -> usize {
-    std::env::var("COLUMNS")
-        .ok()
+    let tty_cols = if std::io::stdout().is_terminal() {
+        tty_columns()
+    } else {
+        0
+    };
+    pick_columns(tty_cols, std::env::var("COLUMNS").ok().as_deref())
+}
+
+/// The width the terminal itself reports for stdout, or 0 when that cannot be known (ioctl
+/// failed, zero columns, or a non-unix platform — then `COLUMNS`/80 decide).
+#[cfg(unix)]
+fn tty_columns() -> usize {
+    // SAFETY: `winsize` is plain data, zeroed first; TIOCGWINSZ writes into it and nothing else
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if r == 0 { ws.ws_col as usize } else { 0 }
+}
+
+#[cfg(not(unix))]
+fn tty_columns() -> usize {
+    0
+}
+
+/// Choose a width: a positive kernel tty width first, then `COLUMNS` when it is a positive
+/// integer, then 80.
+fn pick_columns(tty_cols: usize, columns_env: Option<&str>) -> usize {
+    if tty_cols > 0 {
+        return tty_cols;
+    }
+    columns_env
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(80)
@@ -1808,7 +1838,9 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_line, erase_partial, parse_args, wrapped_rows, JsonRun};
+    use super::{
+        bg_line, erase_partial, parse_args, pick_columns, terminal_columns, wrapped_rows, JsonRun,
+    };
     use serde_json::json;
 
     /// A logical line wider than the terminal wraps onto more physical rows, so the erase has
@@ -1850,6 +1882,23 @@ mod tests {
             erase_partial(&format!("{}\n", "x".repeat(50)), 20, true),
             "\r\x1b[3A\x1b[J"
         );
+    }
+
+    /// A real tty's kernel width wins over `COLUMNS` (which bash/zsh do not export, so a stale 80
+    /// fallback would over-count rows on a wide terminal and erase too far); `COLUMNS` is the
+    /// override for a non-tty run (tests, pipes) when it is a positive integer; 80 otherwise.
+    #[test]
+    fn terminal_width_prefers_the_tty_then_columns_then_80() {
+        assert_eq!(pick_columns(132, Some("20")), 132, "the tty width is authoritative");
+        assert_eq!(pick_columns(0, Some("20")), 20, "COLUMNS pins a non-tty width");
+        assert_eq!(pick_columns(0, Some(" 40 ")), 40);
+        assert_eq!(pick_columns(0, Some("0")), 80, "zero is not a width");
+        assert_eq!(pick_columns(0, Some("wide")), 80);
+        assert_eq!(pick_columns(0, None), 80);
+        assert!(terminal_columns() > 0, "always a usable width");
+        // forced COLUMNS feeds straight into the erase math: 50 chars on 20 columns -> step up 2
+        let cols = pick_columns(0, Some("20"));
+        assert_eq!(erase_partial(&"x".repeat(50), cols, true), "\r\x1b[2A\x1b[J");
     }
 
     /// P0-3 names `step_finish` specifically: the step's own cost and the session total, in CNY
