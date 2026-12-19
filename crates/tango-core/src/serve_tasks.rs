@@ -243,6 +243,10 @@ impl Serve {
         }
     }
 
+    /// Allow-once invariant: the caller holds `checking_subtasks` (the serialization guard in
+    /// `check_subtasks`), so only one thread runs this at a time. Without the guard, the 2s
+    /// idle poll and a `check_subtasks_later` thread could both observe a finished watched
+    /// task and both emit its finished frame + `task_completed` hook.
     fn check_bg_tasks(&self) {
         if self.bg_watch.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
             return;
@@ -279,11 +283,14 @@ impl Serve {
     /// A finished subagent is seen (SubagentStop) once; idle, its summary is written into the
     /// session and shown; mid-turn it is shown at once and written when the turn ends.
     pub(super) fn check_subtasks(&self) {
-        self.announce_finished_processes();
-        self.check_bg_tasks();
+        // Take the guard BEFORE touching the shared bg-watch/process state: only the guard
+        // holder may run announce_finished_processes/check_bg_tasks, otherwise two concurrent
+        // callers both emit the bg finished frame and the task_completed hook.
         if self.checking_subtasks.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.announce_finished_processes();
+        self.check_bg_tasks();
         let me = self.st().id.clone();
         for t in crate::bgtask::reconcile_tasks().unwrap_or_default() {
             if t["parent"] != me.as_str()

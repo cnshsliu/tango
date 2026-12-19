@@ -1358,6 +1358,13 @@ mod tests {
         let failed = finished_process_item(&p);
         assert_eq!(failed.status, BgStatus::Failed);
         assert!(failed.ended_at.is_some());
+
+        // Killed by a signal: Stopped, with the end time still filled in.
+        p.exit_code = None;
+        p.signal = Some("SIGTERM".into());
+        let stopped = finished_process_item(&p);
+        assert_eq!(stopped.status, BgStatus::Stopped);
+        assert!(stopped.ended_at.is_some());
     }
 
     #[test]

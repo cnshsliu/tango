@@ -791,9 +791,17 @@ fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
         "done",
         "the short process exits 0: {finished}"
     );
+    let ended_at = finished["item"]["endedAt"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a finished frame carries its end time: {finished}"));
     assert!(
-        finished["item"]["endedAt"].as_str().is_some_and(|s| !s.is_empty()),
-        "a finished frame carries its end time: {finished}"
+        ended_at.len() == 24 && ended_at.ends_with('Z'),
+        "endedAt is an ISO ms timestamp: {ended_at}"
+    );
+    let started_at = started["item"]["startedAt"].as_str().expect("startedAt");
+    assert!(
+        ended_at >= started_at,
+        "endedAt {ended_at} >= startedAt {started_at}"
     );
     assert_eq!(finished["pendingReconcile"], json!(true));
 
