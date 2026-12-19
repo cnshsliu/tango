@@ -575,6 +575,14 @@ the implementation turn starts. A `steered` frame's `text` is the new sentence a
 keeps the work already done, and that sentence is the next user message. `steer` stops the
 running model call so the sentence is handled now.
 
+A `stream` frame's `event.type` is `text`, `thinking`, `tool_call_start`, `tool_call_delta` or
+`reset`. `reset` (carrying `reason`) says the request is being sent again after the model had
+already begun answering — `transport::stream` emits it for a transient error that lands mid-stream
+on `hub.tknet.ai` / `hub.ruaara.com` (or any model whose `models.json` row sets
+`"retryMidStream": true`). Whatever that attempt showed is void: a client drops the text and
+thinking it has buffered and the tool rows whose call never ran, then shows the retry's answer on
+its own. A model spec's `retryMidStream` bool overrides the host check either way.
+
 Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,

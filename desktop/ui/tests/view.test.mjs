@@ -88,6 +88,22 @@ test('turn_end carries cost and context, notice and error become lines', () => {
   assert.equal(s.lastError, 'boom');
 });
 
+test('a reset throws the discarded partial and the unfinished tool rows away', () => {
+  const s = new Session();
+  s.promptSent(1, 'run it');
+  s.apply({ type: 'stream', event: { type: 'text', delta: 'half an answer' } });
+  s.apply({ type: 'stream', event: { type: 'thinking', delta: 'hm' } });
+  s.apply({ type: 'stream', event: { type: 'tool_call_start', id: 'c1', name: 'bash' } });
+  s.apply({ type: 'tool_result', call: { id: 'c1', name: 'bash', input: { command: 'ls' } }, ms: 7, isError: false, output: 'a' });
+  s.apply({ type: 'stream', event: { type: 'tool_call_start', id: 'c2', name: 'read' } });
+  s.apply({ type: 'stream', event: { type: 'reset', reason: 'api_error: temporarily unavailable' } });
+  assert.deepEqual(s.stream, { text: '', thinking: '' }, 'nothing of the discarded attempt is left');
+  assert.equal(s.tool('c1').status, 'done', 'a call that finished is history');
+  assert.equal(s.tool('c2'), null, 'the row of a call that never ran is gone');
+  s.apply({ type: 'stream', event: { type: 'text', delta: 'fresh' } });
+  assert.equal(s.stream.text, 'fresh', 'the retry writes over a clean screen');
+});
+
 test('steering keeps the answer so far and adds the new sentence', () => {
   const s = new Session();
   s.promptSent(1, 'first');

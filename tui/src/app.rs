@@ -7026,6 +7026,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         Self::split_tab_lead(text).0
     }
 
+    /// Throw away everything the attempt that just failed showed on screen. `transport::stream`
+    /// emits this for the hubs that answer a transient failure mid-stream: it sends the request
+    /// again, and a session stores a message only when it completes, so the retry's answer is a
+    /// whole new one — the half sentence, the thinking and the ⚙ rows of calls that never ran
+    /// (tools run only after the message commits) must not stay above it.
+    fn discard_partial(&mut self) {
+        std::mem::take(&mut self.stream);
+        std::mem::take(&mut self.thinking);
+        self.tool_args.clear();
+        let open = std::mem::take(&mut self.running_tools);
+        self.lines
+            .retain(|l| !l.tool_id.as_deref().is_some_and(|id| open.contains(id)));
+        self.push_retry(tr!("⟳ 临时错误，重试…" | "⟳ transient error, retrying…"));
+        self.output_arrived("retry");
+        self.jump_to_bottom();
+    }
+
     fn commit_stream(&mut self) {
         if !self.thinking.is_empty() {
             // the whole block is kept; chat_lines shows a collapsed preview until
@@ -14157,6 +14174,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         self.output_arrived("tool_call");
                     }
+                    // a mid-stream transient error on the tknet/ruaara hubs: the attempt that
+                    // showed this partial is over and the request goes out again, so what is on
+                    // screen for it comes down (see `discard_partial`)
+                    Some("reset") => self.discard_partial(),
                     _ => {}
                 }
             }
@@ -21392,6 +21413,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// A turn begins: whatever the last one left of "what arrived" is gone.
     fn turn_begun(&mut self) {
+        // a turn that died after its first token left its partial on screen with nothing
+        // committed (`error` does not clear it, and the transport only resets a stream it
+        // retries): the next answer must not be written onto the end of that
+        std::mem::take(&mut self.stream);
+        std::mem::take(&mut self.thinking);
         self.last_output = None;
         self.last_kind = None;
         self.last_retry = None;
@@ -33144,6 +33170,109 @@ mod tests {
         assert_eq!(retries.len(), 1, "{retries:?}");
         assert!(retries[0].contains("第 3/10 次重试"), "{}", retries[0]);
         assert!(retries[0].contains(reason), "{}", retries[0]);
+    }
+
+    /// The hubs behind tknet.ai answer a transient failure *after* the first token. The transport
+    /// throws that partial away and asks again; the screen has to do the same, or the retry's
+    /// answer lands under a half an answer that was never real.
+    #[test]
+    fn a_reset_frame_discards_the_partial_and_its_unfinished_tool_rows() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.frame(
+            json!({"type":"stream","event":{"type":"text","delta":"half an"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"thinking","delta":"some thinking"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"t1","name":"bash"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_delta","id":"t1","delta":"{\"command\":\"ls\"}"}}),
+            &mut serve,
+        );
+        // one call did finish: its row is history and stays
+        app.frame(
+            json!({"type":"tool_result","call":{"id":"t1","name":"bash","input":{"command":"ls"}},"ms":5,"output":"ok"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"t2","name":"read"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"reset","reason":"api_error: The model service is temporarily unavailable"}}),
+            &mut serve,
+        );
+        assert!(app.stream.is_empty(), "{:?}", app.stream);
+        assert!(app.thinking.is_empty(), "{:?}", app.thinking);
+        assert!(app.tool_args.is_empty() && app.running_tools.is_empty());
+        let gears: Vec<&str> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.starts_with("⚙"))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(gears, vec!["⚙ bash ls · 5ms"], "{gears:?}");
+        assert!(
+            app.lines.iter().all(|l| l.tool_id.is_none()),
+            "nothing keeps spinning"
+        );
+        let last = app.lines.last().unwrap();
+        assert!(last.text.starts_with("⟳ "), "{:?}", last.text);
+        assert_eq!(last.tone, Tone::Muted);
+        // and the retry line that follows takes that note's place instead of stacking
+        app.frame(
+            json!({"type":"retry","attempt":1,"max":3,"reason":"api_error","text":"⟳ retry 1/3: api_error"}),
+            &mut serve,
+        );
+        let notes: Vec<&str> = app
+            .lines
+            .iter()
+            .filter(|l| l.text.starts_with("⟳ "))
+            .map(|l| l.text.as_str())
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+    }
+
+    /// A turn that dies after its first token leaves the partial on screen and nothing committed.
+    /// The next prompt must not write its answer onto the end of it.
+    #[test]
+    fn a_new_prompt_after_a_started_error_does_not_append_to_the_old_partial() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.busy = true;
+        app.frame(
+            json!({"type":"stream","event":{"type":"text","delta":"the old"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"error","message":"the model service is temporarily unavailable"}),
+            &mut serve,
+        );
+        app.busy = false;
+        app.submit_prompt_display(&mut serve, "and now?".into(), None, vec![]);
+        assert!(
+            app.stream.is_empty() && app.thinking.is_empty(),
+            "the failed turn's partial is gone with the turn: {:?}",
+            app.stream
+        );
+        app.frame(
+            json!({"type":"stream","event":{"type":"text","delta":"fresh answer"}}),
+            &mut serve,
+        );
+        app.frame(json!({"type":"message"}), &mut serve);
+        let texts: Vec<&str> = app.lines.iter().map(|l| l.text.as_str()).collect();
+        assert!(texts.contains(&"fresh answer"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|t| t.contains("the old")),
+            "the discarded partial never merges in: {texts:?}"
+        );
     }
 
     #[test]

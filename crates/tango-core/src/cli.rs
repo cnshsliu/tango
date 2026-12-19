@@ -654,14 +654,41 @@ fn out_write(s: &str) {
     let _ = o.flush();
 }
 
+/// What to write so a discarded partial stops being part of the answer. On a terminal the lines
+/// it printed are stepped over upwards and cleared; on a pipe nothing can be taken back, so the
+/// retry at least starts on a line of its own instead of continuing the sentence.
+fn erase_partial(newlines: usize, tty: bool) -> String {
+    if !tty {
+        return "\n".to_string();
+    }
+    if newlines == 0 {
+        return "\r\x1b[J".to_string();
+    }
+    format!("\r\x1b[{newlines}A\x1b[J")
+}
+
 /// `tango "<prompt>"`: stream the answer's text, then close the session.
 pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     let mut streamed = false;
+    // what the answer being printed has written: `reset` (transport.rs) throws it away and the
+    // retry starts again, so the lines it printed have to be taken back off the terminal
+    let mut shown = 0usize;
+    let tty = std::io::stdout().is_terminal();
     agent.flow_once = agent.live.lock().unwrap().flow.enabled();
     let r = agent.prompt(input, vec![], None, &mut |ev: &Value| {
-        if ev["type"] == "text" {
-            streamed = true;
-            out_write(ev["delta"].as_str().unwrap_or(""));
+        match ev["type"].as_str().unwrap_or("") {
+            "text" => {
+                let d = ev["delta"].as_str().unwrap_or("");
+                streamed = true;
+                shown += d.matches('\n').count();
+                out_write(d);
+            }
+            "reset" if streamed => {
+                out_write(&erase_partial(shown, tty));
+                streamed = false;
+                shown = 0;
+            }
+            _ => {}
         }
     });
     out_write("\n");
@@ -1743,8 +1770,17 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_line, parse_args, JsonRun};
+    use super::{bg_line, erase_partial, parse_args, JsonRun};
     use serde_json::json;
+
+    /// A discarded partial must leave the terminal clean: back over the lines it printed and
+    /// clear them; through a pipe, where nothing can be taken back, at least break the line.
+    #[test]
+    fn a_discarded_partial_is_erased_on_a_terminal_and_broken_on_a_pipe() {
+        assert_eq!(erase_partial(2, true), "\r\x1b[2A\x1b[J");
+        assert_eq!(erase_partial(0, true), "\r\x1b[J", "one line, not yet ended");
+        assert_eq!(erase_partial(3, false), "\n");
+    }
 
     /// P0-3 names `step_finish` specifically: the step's own cost and the session total, in CNY
     /// beside the USD the accounting uses. A script reading the JSONL sees what it has spent

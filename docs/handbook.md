@@ -437,7 +437,11 @@ before, with "gave up after 3 retries". The count is configurable: `"retries": 5
 default 3; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
 fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` and send again: the file is
 re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
-because tango would have to throw away the text it already showed.
+because tango would have to throw away the text it already showed — with one exception:
+`hub.tknet.ai` and `hub.ruaara.com` answer a busy upstream with `service_unavailable` *after* the
+first token, and that half an answer is worth nothing, so there tango clears what it showed
+(a `reset` stream event), says so on the retry line, and asks again. Any other model can opt in
+with `"retryMidStream": true` in its `models.json` row, or opt out with `false`.
 
 Work you did not ask for is quiet about all of this: session warming and a goal's done-check
 retry on their own without a retry line in the conversation — they are not your turn, and their

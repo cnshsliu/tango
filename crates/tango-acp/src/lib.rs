@@ -416,6 +416,18 @@ impl Adapter {
                     let summary = tango_core::tool_brief::call_summary(&input).text;
                     vec![self.tool_call_update(&id, &summary, None, Some(&input))]
                 }
+                // a transient error mid-stream on the tknet/ruaara hubs (transport.rs): that
+                // partial is thrown away and the request goes out again. Dropping the message ids
+                // makes the retry a NEW message instead of the tail of the discarded one. ACP has
+                // no way to retract a chunk already sent, so the half an answer may still be
+                // sitting in the client's transcript — a known limitation of this face.
+                Some("reset") => {
+                    if let Some(turn) = self.turn.as_mut() {
+                        turn.message.clear();
+                        turn.thought.clear();
+                    }
+                    Vec::new()
+                }
                 _ => Vec::new(),
             },
             Frame::ToolResult(tr) => self.on_tool_result(tr),
@@ -959,6 +971,24 @@ mod tests {
         let l = lines(&a.on_result(Pending::Prompt { acp_id: json!(10) }, 1, true, json!({"stopReason": "stop"}), None));
         assert_eq!(l[0]["id"], 10);
         assert_eq!(l[0]["result"]["stopReason"], "end_turn");
+    }
+
+    /// The hubs answer a transient failure after the first token; the transport discards that
+    /// partial and asks again. ACP cannot retract a chunk, but the retry must not be appended to
+    /// the half an answer the client is already showing.
+    #[test]
+    fn a_reset_makes_the_retry_a_new_message() {
+        let mut a = started();
+        client(&mut a, json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {"prompt": [{"type": "text", "text": "x"}]}}));
+        let before = lines(&a.on_frame(&Frame::from_json(json!({"type": "stream", "event": {"type": "text", "delta": "half"}}))));
+        let first = before[0]["params"]["update"]["messageId"].as_str().unwrap_or("").to_string();
+        assert_eq!(first, "m1");
+        // nothing goes out for the reset itself: there is no retract in this protocol
+        let quiet = a.on_frame(&Frame::from_json(json!({"type": "stream", "event": {"type": "reset", "reason": "api_error: unavailable"}})));
+        assert!(quiet.is_empty(), "{quiet:?}");
+        let after = lines(&a.on_frame(&Frame::from_json(json!({"type": "stream", "event": {"type": "text", "delta": "fresh"}}))));
+        let second = after[0]["params"]["update"]["messageId"].as_str().unwrap_or("").to_string();
+        assert_eq!(second, "m2", "the retry starts its own message");
     }
 
     #[test]
