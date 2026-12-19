@@ -1551,13 +1551,27 @@ impl Serve {
                     for b in m["content"].as_array().unwrap_or(&vec![]) {
                         match b["type"].as_str().unwrap_or("") {
                             "text" if !crate::jsstr::trim(b["text"].as_str().unwrap_or("")).is_empty() => {
-                                let mut it = json!({"kind": role, "text": b["text"]});
-                                if role == "user" {
-                                    if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
-                                        it["display"] = json!(d);
+                                // an old assistant text block may still carry inline think tags
+                                // written before the stream fold split them: the reasoning becomes
+                                // its own thinking item and the answer stays clean
+                                let raw = b["text"].as_str().unwrap_or("");
+                                if role == "assistant" {
+                                    let (thinking, answer) = crate::thinktag::split_text(raw);
+                                    if !crate::jsstr::trim(&thinking).is_empty() {
+                                        items.push(json!({"kind": "thinking", "text": thinking}));
                                     }
+                                    if !crate::jsstr::trim(&answer).is_empty() {
+                                        items.push(json!({"kind": role, "text": answer}));
+                                    }
+                                } else {
+                                    let mut it = json!({"kind": role, "text": raw});
+                                    if role == "user" {
+                                        if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
+                                            it["display"] = json!(d);
+                                        }
+                                    }
+                                    items.push(it);
                                 }
-                                items.push(it);
                             }
                             "image" => items.push(json!({"kind": role, "text": match b["path"].as_str() { Some(p) if !p.is_empty() => format!("[图片 {p}]"), _ => format!("[图片 {}]", b["mimeType"].as_str().unwrap_or("")) }})),
                             "tool_call" => {

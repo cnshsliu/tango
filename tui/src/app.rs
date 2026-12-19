@@ -17158,7 +17158,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.push(text, Tone::Subagent);
                 }
                 Some("assistant") => {
-                    self.stream = text.to_string();
+                    // an old text block may keep inline think tags: split them out the same way
+                    // the live stream fold does, so the reasoning shows collapsed and never as
+                    // literal `<thinking>` text
+                    let (thinking, answer) = tango_core::thinktag::split_text(text);
+                    self.thinking = thinking;
+                    self.stream = answer;
+                    self.commit_stream();
+                }
+                Some("thinking") => {
+                    self.thinking = text.to_string();
                     self.commit_stream();
                 }
                 Some("mail") => {
@@ -17168,7 +17177,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         tr!("✉ 来自会话 {short} 的消息：" | "✉ Message from session {short}:"),
                         Tone::Muted,
                     );
-                    self.stream = it["text"].as_str().unwrap_or("").to_string();
+                    let (thinking, answer) =
+                        tango_core::thinktag::split_text(it["text"].as_str().unwrap_or(""));
+                    self.thinking = thinking;
+                    self.stream = answer;
                     self.commit_stream();
                 }
                 Some("handoff") => {
@@ -17191,7 +17203,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         tr!("⇠ 收到会话 {short} 的进展摘要：" | "⇠ Brief from session {short}:")
                     };
                     self.push(head, Tone::Muted);
-                    self.stream = text.to_string();
+                    let (thinking, answer) =
+                        tango_core::thinktag::split_text(it["text"].as_str().unwrap_or(""));
+                    self.thinking = thinking;
+                    self.stream = answer;
                     self.commit_stream();
                 }
                 Some("tool") => {
@@ -35676,6 +35691,35 @@ mod tests {
         assert_eq!(app.scroll_back, 1);
         app.key(alt_down, &mut serve);
         assert_eq!(app.scroll_back, 0, "no prompt below → back to the bottom");
+    }
+
+    #[test]
+    fn resumed_old_think_tags_become_a_thinking_row_not_text() {
+        let mut app = App::new();
+        app.load_history(&json!({"total": 4, "items": [
+            {"kind": "user", "text": "做"},
+            {"kind": "assistant", "text": "现在开始\n<thinking>先看代码"},
+            {"kind": "thinking", "text": "再想一下"},
+            {"kind": "assistant", "text": "完成"}
+        ]}));
+        assert!(
+            app.lines.iter().all(|l| !l.text.contains("<thinking>")),
+            "the tag never shows as text: {:?}",
+            app.lines.iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+        );
+        let thinking: Vec<&ChatLine> = app
+            .lines
+            .iter()
+            .filter(|l| l.tone == Tone::Thinking)
+            .collect();
+        assert_eq!(thinking.len(), 2, "two thinking rows: {:?}", thinking.iter().map(|l| &l.text).collect::<Vec<_>>());
+        assert!(thinking.iter().any(|l| l.text.contains("先看代码")));
+        assert!(thinking.iter().any(|l| l.text.contains("再想一下")));
+        assert!(app
+            .lines
+            .iter()
+            .any(|l| l.tone == Tone::Text && l.text.contains("现在开始")));
+        assert!(app.lines.iter().any(|l| l.text.contains("完成")));
     }
 
     #[test]

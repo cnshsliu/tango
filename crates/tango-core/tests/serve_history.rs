@@ -228,3 +228,97 @@ fn a_history_the_api_would_reject_is_repaired_before_it_is_sent() {
     let _ = child.wait();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// An old assistant text block may still carry inline `<thinking>…</thinking>` reasoning written
+/// before the stream fold split it out. The history and transcript views must not show the tag:
+/// the reasoning becomes its own thinking item and the answer stays clean.
+#[test]
+fn history_and_transcript_split_old_inline_think_tags() {
+    let home = std::env::temp_dir().join(format!("tango-history-think-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("sessions")).unwrap();
+    let model = json!([{"id": "mock/mock", "provider": "mock", "model": "mock",
+        "api": "anthropic-messages", "baseUrl": format!("http://127.0.0.1:9/v1"),
+        "apiKey": "k", "contextWindow": 128000, "maxTokens": 4096, "retries": 0}]);
+    std::fs::write(home.join("models.json"), model.to_string()).unwrap();
+    let cfg = json!({"model": "mock/mock", "predictNext": false, "warming": false,
+        "snapshotAsk": false, "language": "en", "mcpServers": {}, "hooks": {}});
+    std::fs::write(home.join("config.json"), cfg.to_string()).unwrap();
+    let lines = [
+        json!({"kind": "meta", "id": SESSION, "cwd": home.to_string_lossy(), "model": "mock/mock"}),
+        json!({"kind": "message", "message": {"role": "user",
+            "content": [{"type": "text", "text": "做"}]}}),
+        json!({"kind": "message", "message": {"role": "assistant",
+            "content": [{"type": "text", "text": "answer\n<thinking>secret reasoning"}]}}),
+    ];
+    let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    std::fs::write(home.join("sessions").join(format!("{SESSION}.jsonl")), text).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_tango-serve"));
+    cmd.arg("--cwd")
+        .arg(&home)
+        .args(["-m", "mock/mock", "-r", SESSION])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("TANGO_HOME", &home)
+        .env("TANGO_MODE", "auto")
+        .env_remove("TANGO_RESUME")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    platform_env(&mut cmd);
+    let mut child = cmd.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel::<Value>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if let Ok(v) = serde_json::from_str(&line) {
+                let _ = tx.send(v);
+            }
+        }
+    });
+    let wait = |is: &dyn Fn(&Value) -> bool, what: &str| loop {
+        let v = rx
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+        if is(&v) {
+            return v;
+        }
+    };
+    let _hello = wait(&|v| v["type"] == "hello", "hello");
+
+    writeln!(stdin, "{}", json!({"id": 1, "cmd": "history", "limit": 100})).unwrap();
+    let h = wait(&|v| v["type"] == "result" && v["id"] == 1, "history");
+    assert_eq!(h["ok"], true, "{h}");
+    let items = h["data"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["kind"] == "thinking" && i["text"] == "secret reasoning"),
+        "the reasoning becomes a thinking item: {items:?}"
+    );
+    assert!(
+        items.iter().any(|i| i["kind"] == "assistant"
+            && i["text"].as_str().unwrap_or("").trim() == "answer"),
+        "the answer stays clean: {items:?}"
+    );
+    assert!(
+        !items.iter().any(|i| i.to_string().contains("<thinking>")),
+        "the tags must never reach the history view: {items:?}"
+    );
+
+    writeln!(stdin, "{}", json!({"id": 2, "cmd": "transcript"})).unwrap();
+    let t = wait(&|v| v["type"] == "result" && v["id"] == 2, "transcript");
+    assert_eq!(t["ok"], true, "{t}");
+    let body = t["data"]["text"].as_str().unwrap_or("");
+    assert!(body.contains("(thinking): secret reasoning"), "{body}");
+    assert!(body.contains("assistant: answer"), "{body}");
+    assert!(!body.contains("<thinking>"), "the transcript hides the tag: {body}");
+
+    writeln!(stdin, "{}", json!({"id": 3, "cmd": "shutdown"})).unwrap();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&home);
+}

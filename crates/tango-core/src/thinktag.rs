@@ -123,6 +123,17 @@ fn tag_prefix_tail(lower: &str, tags: &[&str]) -> usize {
     best
 }
 
+/// Split a complete text block into (thinking, answer). Convenience for non-streaming callers
+/// (persisted history, transcripts): a text block written before the stream fold split tags.
+pub fn split_text(text: &str) -> (String, String) {
+    let mut s = ThinkSplitter::new();
+    let (mut th, mut tx) = s.push(text);
+    let (tail_th, tail_tx) = s.finish();
+    th.push_str(&tail_th);
+    tx.push_str(&tail_tx);
+    (th, tx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +151,19 @@ mod tests {
         th.push_str(&a);
         tx.push_str(&b);
         (th, tx)
+    }
+
+    #[test]
+    fn split_text_handles_a_whole_persisted_block() {
+        assert_eq!(
+            split_text("answer\n<thinking>later reasoning"),
+            ("later reasoning".to_string(), "answer\n".to_string())
+        );
+        assert_eq!(
+            split_text("<think>why</think>done"),
+            ("why".to_string(), "done".to_string())
+        );
+        assert_eq!(split_text("plain"), (String::new(), "plain".to_string()));
     }
 
     #[test]
