@@ -16032,7 +16032,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     short_session(det.get("id").and_then(|v| v.as_str()).unwrap_or(""))
                                 );
                                 let v = crate::viewer::Viewer::read_only(title, text);
-                                self.request_viewer(v);
+                                // the built-in viewer, always (see the preview comment)
+                                self.viewer = Some(v);
                             }
                         }
                         (Pending::SessionOp, true) => {
@@ -16249,7 +16250,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     tr!("会话预览 · {head}" | "Session preview · {head}"),
                                     preview.to_string(),
                                 );
-                                self.request_viewer(v);
+                                // the built-in viewer, always: a peek at a session is not
+                                // worth an editor launch (nobody wants nvim for this)
+                                self.viewer = Some(v);
                             }
                         }
                         (Pending::Model, false) => {
@@ -18534,11 +18537,34 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .count()
             .min(filtered.len());
         let line_count = filtered.len() * per + headers;
-        let pagination = usize::from(line_count > 14);
         let query_rows = usize::from(p.filterable());
-        let window = if two_line { 14 / per } else { 14 };
         let iw = width.saturating_sub(INPUT_X + 2).max(20);
         let hint_rows = crate::dialog::hint_block_rows(&self.picker_hint(), iw).min(2) as usize;
+        if p.kind == PickerKind::Session {
+            // the session manager is the tall one: 80% of the terminal height (the other
+            // pickers stay compact — half the screen at most)
+            let budget = ((term_h as usize) * 80 / 100).max(3);
+            let base = query_rows + hint_rows;
+            // reserve the "a–b / n" counter row only when the list really overflows
+            let mut pagination = 1usize;
+            let mut window = budget.saturating_sub(base + pagination) / per;
+            if line_count <= window * per {
+                pagination = 0;
+                window = budget.saturating_sub(base) / per;
+            }
+            let window = window.max(1);
+            let rows = (window * per).min(line_count);
+            let total = (rows + pagination + base) as u16;
+            return Some((
+                window,
+                query_rows,
+                pagination,
+                hint_rows,
+                total.min(budget as u16).max(3),
+            ));
+        }
+        let pagination = usize::from(line_count > 14);
+        let window = if two_line { 14 / per } else { 14 };
         // the window counts display rows; a two-line item takes `per` terminal rows, so the
         // box must budget the expanded height (counting display rows here left it short and
         // the hint row overlapped the last item)
@@ -21937,11 +21963,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .sum::<usize>();
             let pagination = usize::from(line_count > 14);
             let query_rows = usize::from(p.filterable());
-            let (win_rows, _, _, hint_rows, _) = self
+            let (win_rows, _, pag_rows, hint_rows, _) = self
                 .picker_metrics(area.width, area.height)
                 .unwrap_or((14, query_rows, pagination, 0, 14));
+            let pagination = pag_rows;
             let shown = win_rows;
-            let h = (line_count.min(14) + pagination + query_rows + 2) as u16 + HINT_ROWS;
+            let h = (line_count.min(shown * per) + pagination + query_rows + 2) as u16
+                + HINT_ROWS;
             let w = dialog_width(area.width);
             let pop = if p.kind == PickerKind::Mode || p.kind == PickerKind::Model {
                 // a dropdown anchored to the label that opens it (the input info row),
@@ -22214,7 +22242,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let found = crate::dialog::draw_hint_row(f, hint, at, self.theme);
                 self.hint_buttons.extend(found);
             }
-            if line_count > 14 {
+            if pagination > 0 && line_count > shown * per {
                 let nums: Vec<usize> = win
                     .iter()
                     .filter_map(|r| match r {
@@ -27553,6 +27581,96 @@ mod tests {
         assert!(app.picker.is_some(), "Esc leaves the picker open");
         assert!(app.picker.as_ref().unwrap().tagging.is_none());
         assert_eq!(app.picker.as_ref().unwrap().query, "");
+    }
+
+    #[test]
+    fn session_manager_panel_is_eighty_percent_of_the_screen() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let rows: Vec<Value> = (0..60)
+            .map(|i| {
+                json!({"id": format!("s-{i}"), "createdAt": "2026-12-01T09:00", "messages": 1,
+                       "cwd": "/w", "name": "", "topic": format!("topic {i}"), "current": false,
+                       "branch": ""})
+            })
+            .collect();
+        manager_picker(&mut serve, &mut app, json!({"total": 60, "sessions": rows}));
+        let (window, query, pag, hint, total) = app.picker_metrics(100, 40).unwrap();
+        assert_eq!(total, 32, "80% of 40 rows");
+        assert_eq!(query, 1);
+        assert_eq!(pag, 1, "the counter row is budgeted when the list overflows");
+        assert_eq!(hint, 2);
+        assert_eq!(window, 14, "two-line rows: 14 items in the remaining 28 rows");
+        // the other managers stay compact (half the screen at most)
+        app.open_hygiene_picker(&[], 14, false);
+        let (_, _, _, _, ht) = app.picker_metrics(100, 40).unwrap();
+        assert!(ht <= 20, "hygiene stays at most half: {ht}");
+        // a 24-row terminal draws the tall list without panicking
+        manager_picker(&mut serve, &mut app, json!({"total": 60, "sessions": (0..60)
+            .map(|i| json!({"id": format!("s-{i}"), "createdAt": "x", "messages": 1, "cwd": "/w",
+                            "name": "", "topic": format!("topic {i}"), "current": false, "branch": ""}))
+            .collect::<Vec<_>>()}));
+        let mut term = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let screen: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("topic 0"), "the rows are on screen at 24 rows");
+        assert!(screen.contains("1–"), "the counter row shows");
+    }
+
+    #[test]
+    fn session_preview_and_detail_use_the_builtin_viewer_not_nvim() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.nvim_preference = "readonly".into(); // nvim configured for other viewers
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 1, "sessions": [
+                {"id": "pv-1", "createdAt": "x", "messages": 2, "cwd": "/w", "name": "",
+                 "topic": "看一眼", "current": false, "branch": ""}
+            ]}),
+        );
+        // space: preview goes straight to the built-in viewer
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_preview");
+        let pid = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": pid, "ok": true, "data": {"preview": "❯ 看一眼\n• 好的"}}),
+            &mut serve,
+        );
+        assert!(app.viewer.as_ref().is_some_and(|v| v.read_only));
+        assert!(app.pending_viewer.is_none(), "no nvim ask dialog was queued");
+        assert_eq!(app.picker.as_ref().map(|p| p.kind), Some(PickerKind::Session));
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut serve);
+
+        // ctrl+v: detail goes straight to the built-in viewer too
+        ctrl_key(&mut app, 'v', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_detail");
+        let did = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": did, "ok": true, "data": {"session": {
+                "id": "pv-1", "name": "n", "cwd": "/w", "branch": "main", "messages": 2,
+                "tokens": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0},
+                "costKnown": true, "costUsd": 0.0, "snapshots": 0, "tags": [], "pinned": false,
+                "archived": false, "live": false, "hasGoal": false, "path": "/w/pv-1.jsonl"
+            }}}),
+            &mut serve,
+        );
+        assert!(app.viewer.as_ref().is_some_and(|v| v.read_only && v.text.contains("pv-1")));
+        assert!(app.pending_viewer.is_none());
     }
 
     #[test]
@@ -35829,6 +35947,23 @@ mod tests {
             ]}}),
             &mut serve,
         );
+        // more rows so the list fills 80% of the screen (like the real store)
+        let mut more: Vec<Value> = vec![];
+        for i in 5..=18 {
+            more.push(json!({
+                "id": format!("aa11bb22-cc33-4c55-9a0e-{i:012}"),
+                "createdAt": "2026-11-01T10:00", "ago": "50 天前", "messages": 6,
+                "cwd": "/Users/lucas/tango", "name": "", "topic": format!("session {i}: a longer first prompt"),
+                "current": false, "branch": "main", "live": false, "pinned": false,
+                "archived": false, "tags": [], "idleDays": 50.0, "costKnown": true,
+                "costUsd": 0.01, "hasGoal": false
+            }));
+        }
+        let extra = session_pick_items(&json!({"sessions": more}));
+        if let Some(p) = app.picker.as_mut() {
+            p.items.extend(extra);
+            p.session_total = 1265;
+        }
         // set the idle threshold so the chip line shows it
         app.picker.as_mut().unwrap().session_idle = Some(7);
         let (w, h) = (110u16, 30u16);

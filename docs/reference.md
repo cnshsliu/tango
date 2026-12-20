@@ -662,6 +662,9 @@ run, then confirm), `ctrl+z` undo, `ctrl+a` all projects, `ctrl+b` this branch, 
 rename, `space` preview, `enter` switch. Idle means the newest `ts` in the log (a rename adds
 a meta line with no `ts` and does not count). A bulk trim never touches the current session,
 a live one, a pinned one, one with a goal, or the newest session of each project.
+The `/resume` panel takes 80% of the terminal height; its preview (`space`) and detail
+(`ctrl+v`) panes always use the built-in read-only viewer — they never launch Neovim, whatever
+`nvimViewer` is set to (that setting still applies to `/transcript`, `/diff` and file views).
 `/storage` opens the storage cleanup manager on the same data (empty sessions, expired
 recycle bin, orphan snapshots/locks/goals; the list is the dry run, Enter cleans the picked
 row). From the shell: `tango sessions cleanup [--apply] [bucket…|all]`, `tango sessions list`, `tango sessions gc --idle 7d [--dry-run | --trash |
