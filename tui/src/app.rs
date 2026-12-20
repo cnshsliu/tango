@@ -5485,11 +5485,21 @@ impl App {
         item.unread = if duplicate {
             self.background_items.get(&uid).is_some_and(|i| i.unread)
         } else {
+            // a `background_list` reply may have carried serve's persisted unread:true for
+            // this item before the frame landed (the list reply replaces the cache): never
+            // drop that marker on a non-duplicate finish
             was_live
+                || self
+                    .background_items
+                    .get(&uid)
+                    .is_some_and(|i| i.unread)
         };
-        // only a live finish pairs with a chat notice: an old-history replay updates the
-        // cache quietly (a duplicate frame is never live again)
-        let notice = (was_live && !duplicate).then(|| Self::background_finish_notice(&item));
+        // one completion notice per item: the serve still sends its own richer chat notice
+        // for /subagent (`notify_subtask`) and task workers (`task_done`), so the frame
+        // notice is only for the kinds that have none — a shell process and a /bg task
+        let frame_notice = matches!(item.kind, BgKind::Process | BgKind::Bg);
+        let notice = (was_live && !duplicate && frame_notice)
+            .then(|| Self::background_finish_notice(&item));
         let done = item.status == BgStatus::Done;
         self.background_items.insert(uid, item);
         self.background_keep_selection(sel);
@@ -34907,6 +34917,68 @@ mod tests {
         );
         assert_eq!(app.lines.iter().filter(|l| l.text.contains("t8r")).count(), 1);
         assert!(serve.sent.is_empty());
+    }
+
+    /// A `background_list` reply may carry serve's persisted unread:true for an item before
+    /// its `finished` frame lands: the frame must not clear that marker (the list reply
+    /// replaced the cache with a Done row, so `was_live` is false and only the existing
+    /// marker saves it).
+    #[test]
+    fn bg_list_unread_survives_a_late_finished_frame() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/tasks", &mut serve);
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        let mut done = bg_item("process:42:1000", "p1", "process", "tail -f x", "/w", "done");
+        done["unread"] = json!(true);
+        app.frame(
+            json!({"type": "result", "id": req["id"], "ok": true,
+                "data": {"items": [done], "running": 0, "unread": 1}}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("process:42:1000", "p1", "process", "tail -f x", "/w", "done")}),
+            &mut serve,
+        );
+        assert!(
+            app.background_items["process:42:1000"].unread,
+            "the serve-persisted marker must not be cleared by the late frame"
+        );
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ✓1"),
+            "the badge keeps the unread count"
+        );
+    }
+
+    /// One completion notice per item: the serve still sends its own richer chat notice for
+    /// `/subagent` and `task` workers, so the frame notice is only for the kinds that have
+    /// none (shell process, `/bg`). A subagent frame still marks unread and updates the badge.
+    #[test]
+    fn bg_subagent_finish_leaves_the_rich_notice_to_serve() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("task:sub1", "sub1", "subagent", "查一下", "/w", "running")}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("task:sub1", "sub1", "subagent", "查一下", "/w", "done")}),
+            &mut serve,
+        );
+        assert!(app.background_items["task:sub1"].unread, "still unread");
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        assert!(
+            !app.lines.iter().any(|l| l.text.contains("sub1")),
+            "no second notice: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
     }
 
     /// The row 已读 action clears the marker locally and on the badge at once and sends

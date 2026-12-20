@@ -348,7 +348,9 @@ A background item that finishes while tango is open shows up in the badge and th
 without typing a prompt: the running count drops, the row moves to unread finished (`BG ✓1` on
 the input rule), and one chat line says what happened — `✓ 后台 <id> 完成：<title>` for a done
 item, `✗ 后台 <id> 失败：<title>` for a failed one (已停止 / 状态未知 for the other endings, the
-title redacted like every other notice, never the log). That is the UI channel only: whether the
+title redacted like every other notice, never the log). That line is the shell process's / `/bg`
+task's; a `/subagent` or `task` worker keeps its own `⑂` notice (the summary / the report line)
+as the one completion line, so nothing prints twice. That is the UI channel only: whether the
 model is told or asked to continue (`onComplete`: `notify` / `continue`) is a separate channel
 (Phase 3 reconciliation) and never delays the badge, the panel or the notice. Unread rules: only
 a live finish — an item this session saw running — becomes unread; a finished frame for old
@@ -400,7 +402,7 @@ and all of them are killed when tango exits, so nothing keeps running after you 
 
 When a background process ends, what became of it is written down (`~/.tango/bg-results/`,
 keyed by the directory it ran in: the command, how it ended, its last 40 lines). You see a `✓`/`✗`
-notice in the chat within ~2s **without typing anything** (the Background Center's badge, panel
+notice in the chat at once **without typing anything** (the Background Center's badge, panel
 and its own ✓/✗ line update at once, from the live `started`/`finished` frames — see
 `/tasks` below), and **the next
 prompt in that directory is told**, as a `[background results]` line before your message — so

@@ -112,8 +112,6 @@ pub struct Serve {
     /// session history, see `background::merge_workers`).
     background: background::BackgroundCenter,
     seen_subtasks: Shared<HashMap<String, (String, Option<String>, bool)>>,
-    /// shell background processes already announced as finished (so the live notice fires once)
-    seen_bg_procs: Shared<std::collections::HashSet<String>>,
     checking_subtasks: AtomicBool,
     warming: Shared<tools2::Warming>,
     /// how the last finished turn stopped (a prediction follows only a clean one)
@@ -2037,7 +2035,6 @@ pub fn run(mut args: Args) -> i32 {
         subagent_prompts: Default::default(),
         background: background::BackgroundCenter::new(Default::default()),
         seen_subtasks: Default::default(),
-        seen_bg_procs: Default::default(),
         checking_subtasks: AtomicBool::new(false),
         warming: Arc::new(Mutex::new(tools2::Warming::from_config(&config))),
         last_stop: Mutex::new(String::new()),
@@ -3235,8 +3232,9 @@ fn run_serve(
     // Live Background Center transitions reach the UI in real time as typed `background`
     // frames. Registration happens once, at serve start, and fires only on live transitions:
     // a restart replays nothing for old history (the book is cache-only at startup, and only
-    // a live spawn or exit is an event). The ✓/✗ chat notice for a finished process stays with
-    // the 2s poll (`announce_finished_processes`); the frame is this listener's, exactly once.
+    // a live spawn or exit is an event). The finished frame is this listener's, exactly once,
+    // and the TUI turns it into the one chat notice for a shell process; the ✓/✗ notice is
+    // never a second message from the 2s poll.
     crate::processes::on_start({
         let out = sv.out.clone();
         Arc::new(move |p: &crate::processes::BgProcess| {

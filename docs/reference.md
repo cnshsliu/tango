@@ -574,13 +574,16 @@ transition — `{type: "background", event: "started"|"finished", item: <the ite
 process, a `bg`/`subagent` task, a `task` worker): the started frame when the book takes the item,
 the finished frame when it lands its final status. Each fires exactly once per item (a shell
 process's frames come from the process book's own listeners, real time; a task's completion is
-diffed by the 2s check; the ✓/✗ chat notice for a shell process is a separate channel and adds no
-frame), and a serve restart replays nothing for old history — only a live transition is an event.
+diffed by the 2s check; for a shell process the finished frame is its one chat notice — the 2s
+poll sends no second one), and a serve restart replays nothing for old history — only a live
+transition is an event.
 The TUI applies the frame at once, without a prompt: `started` puts the item (running) in the
 cache, the badge and the panel (no notice); `finished` updates it, and only for a live finish —
 one this session saw start, or that the cache knew as Running — marks it unread (badge `BG ✓1`,
 新的完成) and appends one chat notice, `✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
-with the display id and the redacted title, never the log. A `finished` frame for an item not
+with the display id and the redacted title, never the log (only for a shell process or a `/bg`
+task: `/subagent` and `task` workers keep the serve's own richer notice — `⑂ subagent … 完成：…`
+summary, `⑂ 后台 … 完成 · … /resume …` — as the single line, so a completion never prints two). A `finished` frame for an item not
 seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
 for the same uid adds no second notice and never re-marks a row already read. Unread changes only
 on a live finish and on an explicit `background_mark_read` (the row's 已读 / `r`, which clears the
@@ -911,11 +914,12 @@ while a turn runs, so it cannot tear down the running round), `s` stops a runnin
 `/` steps aside for the input box. The log/worktree actions are read-only views (会话, the
 exception, switches sessions as above); a row
 missing its log file, session or worktree says so in a muted notice and sends nothing. A finished
-shell background process is also announced to the UI at once (a
-`✓`/`✗` notice within ~2s, no prompt needed), in addition to the next-prompt `[background results]`
-line. The Center itself is driven live by the `background` frame: a started item joins the badge
+shell background process also shows its `✓`/`✗` chat notice at once (from the live `background`
+frame, no prompt needed), in addition to the next-prompt `[background results]` line. The Center itself is driven live by the `background` frame: a started item joins the badge
 and the panel at once, a live finish marks the row unread and appends one ✓/✗ chat notice (id and
-redacted title, never the log) with no prompt and no wait for model reconciliation; old history
+redacted title, never the log) with no prompt and no wait for model reconciliation — `/subagent`
+and `task` workers instead keep their own richer notice as the single line, so a completion never
+prints two; old history
 replayed as a finished frame stays quiet (no unread, no notice), and `已读` / `r` clears the row and
 the badge at once and sends `background_mark_read` with the uid. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,

@@ -215,34 +215,6 @@ impl Serve {
 
 impl Serve {
     /// /bg tasks this serve started: TaskCompleted fires once each one stops running.
-    /// A finished shell background process is announced to the UI at once (the 2s idle poll),
-    /// not only on the next prompt: the user sees ✓/✗ without typing anything.
-    ///
-    /// This is the NOTICE fallback only — the human-readable chat line. The typed `background`
-    /// finished frame is emitted by the process book's own `on_finish` listener exactly once
-    /// per live exit (registered at serve start), so the two channels never double-emit.
-    fn announce_finished_processes(&self) {
-        let procs = crate::processes::list_processes();
-        let mut seen = self.seen_bg_procs.lock().unwrap_or_else(|p| p.into_inner());
-        for p in crate::processes::newly_finished(&mut seen, &procs) {
-            let state = if let Some(sig) = &p.signal {
-                format!("killed ({sig})")
-            } else {
-                format!(
-                    "exit {}",
-                    p.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "null".into())
-                )
-            };
-            let ok = p.exit_code == Some(0) && p.signal.is_none();
-            let mark = if ok { "✓" } else { "✗" };
-            let text = self.ui(
-                &format!("{mark} 后台 {} 完成（{state}）· process_logs {} 查看输出", p.id, p.id),
-                &format!("{mark} background {} finished ({state}) · process_logs {} for output", p.id, p.id),
-            );
-            self.out.send(json!({"type": "notice", "text": text}));
-        }
-    }
-
     /// Allow-once invariant: the caller holds `checking_subtasks` (the serialization guard in
     /// `check_subtasks`), so only one thread runs this at a time. Without the guard, the 2s
     /// idle poll and a `check_subtasks_later` thread could both observe a finished watched
@@ -284,13 +256,12 @@ impl Serve {
     /// A finished subagent is seen (SubagentStop) once; idle, its summary is written into the
     /// session and shown; mid-turn it is shown at once and written when the turn ends.
     pub(super) fn check_subtasks(&self) {
-        // Take the guard BEFORE touching the shared bg-watch/process state: only the guard
-        // holder may run announce_finished_processes/check_bg_tasks, otherwise two concurrent
-        // callers both emit the bg finished frame and the task_completed hook.
+        // Take the guard BEFORE touching the shared bg-watch state: only the guard holder may
+        // run check_bg_tasks, otherwise two concurrent callers both emit the bg finished frame
+        // and the task_completed hook.
         if self.checking_subtasks.swap(true, Ordering::SeqCst) {
             return;
         }
-        self.announce_finished_processes();
         self.check_bg_tasks();
         let me = self.st().id.clone();
         for t in crate::bgtask::reconcile_tasks().unwrap_or_default() {
