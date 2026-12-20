@@ -19,6 +19,17 @@ usage:
   tango [prompt...]      run one prompt and exit (scripts, pipes)
   tango --models         list models and which have keys
   tango --sessions       list sessions, newest first
+    [--idle 7d] [--since 7d] [--state live|closed|archived|trash|pinned]
+    [--cwd <dir>] [--search <text>] [--sort created|activity|messages|size]
+    [--limit N] [--offset N] [--json]
+  tango sessions list    same as --sessions, as a subcommand
+  tango sessions gc --idle 7d [--cwd <dir>] [--dry-run | --trash | --purge --yes]
+                         [--no-keep-latest]
+                         the idle-session collector: dry run by default; --trash moves
+                         matches to the recycle bin (recoverable), --purge deletes them
+  tango sessions trash <id|alias>…  move sessions to the recycle bin
+  tango sessions restore --last | <id>  take back the last trash/archive or one session
+  tango sessions purge --trash <id>…    permanently delete from the recycle bin
   tango task             list scheduled tasks
   tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
   tango task rm <name>   remove a task
@@ -101,6 +112,22 @@ pub struct Args {
     pub budget: Option<f64>,
     /// `--budget-hard`: a headless run stops at the pause line instead of only warning
     pub budget_hard: bool,
+    /// `tango sessions …`: the session manager subcommands (list | gc | trash | restore | purge)
+    pub sessions: Option<Vec<String>>,
+    /// `--sessions` / `sessions list`: print the rows as one JSON array
+    pub json: bool,
+    /// only sessions whose last activity is at least N days old (`--idle 7d`)
+    pub idle: Option<f64>,
+    /// only sessions whose last activity is within N days (`--since 7d`)
+    pub since: Option<f64>,
+    /// metadata search: name, alias, topic, cwd, branch, id
+    pub search: Option<String>,
+    /// state filter: live | closed | archived | trash | pinned
+    pub state: Option<String>,
+    /// sort: created (default) | activity | messages | size
+    pub sort: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -154,6 +181,63 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-V" | "--version" => a.version = true,
             "--models" => a.list_models = true,
             "--sessions" => a.list_sessions = true,
+            "--json" => a.json = true,
+            "--idle" | "--since" => {
+                let d = next.and_then(crate::session_index::parse_days);
+                if d.is_none() {
+                    return Err(format!(
+                        "{v}: expected days like 7d (or 7), got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                if v == "--idle" {
+                    a.idle = d.map(|n| n as f64);
+                } else {
+                    a.since = d.map(|n| n as f64);
+                }
+                i += 1;
+            }
+            "--search" => {
+                a.search = next.map(String::from);
+                i += 1;
+            }
+            "--state" => {
+                let s = next.unwrap_or("");
+                if !["live", "closed", "archived", "trash", "pinned"].contains(&s) {
+                    return Err(format!(
+                        "--state: expected live, closed, archived, trash or pinned, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                a.state = next.map(String::from);
+                i += 1;
+            }
+            "--sort" => {
+                let s = next.unwrap_or("");
+                if !["created", "activity", "recent", "messages", "size"].contains(&s) {
+                    return Err(format!(
+                        "--sort: expected created, activity, messages or size, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                a.sort = next.map(String::from);
+                i += 1;
+            }
+            "--limit" | "--offset" => {
+                let n = next.and_then(|s| s.trim().parse::<usize>().ok());
+                if n.is_none() {
+                    return Err(format!(
+                        "{v}: expected a non-negative integer, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                if v == "--limit" {
+                    a.limit = n;
+                } else {
+                    a.offset = n;
+                }
+                i += 1;
+            }
             "-c" | "--continue" => a.cont = true,
             "-r" | "--resume" => {
                 // a bare -r picks from the session list first
@@ -208,6 +292,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     match rest.first() {
         Some(&"task") => a.task = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
+        Some(&"sessions") => a.sessions = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"serve") => a.serve = true,
         Some(&"tui") => a.tui = true,
         Some(&"doctor") => a.doctor = true,
@@ -1683,12 +1768,10 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         return Ok(0);
     }
     if args.list_sessions {
-        let list: Vec<Value> = crate::session::SessionStore::list(&sessions_dir(), false)
-            .into_iter()
-            .filter(|x| x["parent"].is_null())
-            .collect();
-        print_sessions(&list);
-        return Ok(0);
+        return crate::session_cli::list_cmd(&args);
+    }
+    if let Some(rest) = &args.sessions {
+        return crate::session_cli::sessions_cmd(&args, rest);
     }
     if args.doctor {
         return print_doctor(&args).map(|_| 0);
@@ -1948,8 +2031,8 @@ mod tests {
         assert_eq!(a.format.as_deref(), Some("json"));
         let e = parse_args(&["bg".into(), "foo".into()]).unwrap_err();
         assert!(e.contains("expected `tango bg [results]"), "{e}");
-        let e = parse_args(&["bg".into(), "--json".into()]).unwrap_err();
-        assert!(e.contains("--json") || e.contains("unknown"), "no --json flag: {e}");
+        let e = parse_args(&["bg".into(), "--nope".into()]).unwrap_err();
+        assert!(e.contains("expected `tango bg [results]"), "unknown flag: {e}");
         // the word on its own is still a prompt
         let a = parse_args(&["bgresult".into()]).unwrap();
         assert!(!a.bg && a.input.is_some());

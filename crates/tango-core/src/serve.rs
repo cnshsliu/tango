@@ -1488,36 +1488,6 @@ impl Serve {
         }));
     }
 
-    fn sessions(&self, cmd: &Value) {
-        let mut list: Vec<Value> = SessionStore::list(&sessions_dir(), false)
-            .into_iter()
-            .filter(|s| s["parent"].is_null())
-            .collect();
-        if cmd["live"] == json!(true) {
-            let live: Vec<String> = crate::session_lock::live_session_locks()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            list.retain(|s| live.iter().any(|l| Some(l.as_str()) == s["id"].as_str()));
-        }
-        let me = self.st().id.clone();
-        let now = now_ms() as f64;
-        let mut rows: Vec<Value> = list.iter().take(40).map(|s| {
-            let created = s["createdAt"].as_str().unwrap_or("");
-            json!({
-                "id": s["id"], "createdAt": crate::jsstr::take16(created, 16), "ago": crate::session::relative_time(created, now),
-                "branch": s["branch"].as_str().unwrap_or(""), "messages": s["messages"], "cwd": s["cwd"],
-                "name": s["name"].as_str().unwrap_or(""), "topic": s["topic"].as_str().unwrap_or(""), "current": s["id"].as_str() == Some(me.as_str()),
-            })
-        }).collect();
-        // Rust-only field: present just for a session that has one
-        for (r, s) in rows.iter_mut().zip(list.iter()) {
-            if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
-                r["alias"] = json!(a);
-            }
-        }
-        self.ok(cmd, json!({"sessions": rows}));
-    }
 }
 
 impl Serve {
@@ -3122,6 +3092,7 @@ impl Serve {
                     || self.tool_cmds(cmd, other)
                     || self.more_cmds(cmd, other)
                     || self.session_cmds(cmd, other)
+                    || self.manager_cmds(cmd, other)
                     || self.setting(cmd, other)
                     || self.config_cmds(cmd, other)
                     || self.dir_cmds(cmd, other)
@@ -3832,6 +3803,8 @@ mod ask;
 mod cmds;
 #[path = "serve_more.rs"]
 mod more;
+#[path = "serve_manager.rs"]
+mod manager;
 #[path = "serve_sessions.rs"]
 mod sessions_cmds;
 #[path = "serve_tasks.rs"]
