@@ -686,9 +686,21 @@ enum Slot {
     Summary(usize, usize),
 }
 
+/// A clickable markdown link committed into a chat line: the label as displayed
+/// (the `[..](..)` syntax stripped) and the target a double-click opens. Ranges
+/// are re-found by label in the displayed text at draw/click time, so view
+/// rewrites (timestamp prefix, asciify) never shift them.
+#[derive(Clone, Debug, PartialEq)]
+struct LinkRef {
+    label: String,
+    target: String,
+}
+
 struct ChatLine {
     text: String,
     tone: Tone,
+    /// clickable markdown links on this line (empty for most lines)
+    links: Vec<LinkRef>,
     /// wall time recorded when the line was pushed ([HH:MM] for /timestamps)
     ts: Option<String>,
     /// full tool output or collapsed user prompt; shown in the independent viewer
@@ -2344,6 +2356,82 @@ fn ime_switch(id: &str) -> bool {
 /// Only keyboard layouts named ABC (any variant) count as "no switch needed".
 fn ime_should_switch(current: &str) -> bool {
     !(current == "com.apple.keylayout.ABC" || current == "com.apple.keylayout.US")
+}
+
+/// Rewrite markdown links for display: `[text](target)` becomes the bare label,
+/// `![alt](target)` becomes an `[image: alt]` chip (the attachment-chip convention,
+/// ASCII-safe). Returns the displayed text plus one LinkRef per rewrite, in order.
+/// The label is what draw/click re-find in the displayed text, so no char ranges
+/// need to survive view rewrites. Empty link text falls back to the target itself.
+fn take_links(text: &str) -> (String, Vec<LinkRef>) {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut links = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let image = chars[i] == '!' && i + 1 < chars.len() && chars[i + 1] == '[';
+        let open = if image { i + 1 } else { i };
+        if chars[open] == '[' {
+            if let Some(close) = chars[open + 1..].iter().position(|&c| c == ']') {
+                let close = open + 1 + close;
+                if close + 1 < chars.len() && chars[close + 1] == '(' {
+                    if let Some(paren) = chars[close + 2..].iter().position(|&c| c == ')') {
+                        let paren = close + 2 + paren;
+                        let inner: String = chars[open + 1..close].iter().collect();
+                        let target: String =
+                            chars[close + 2..paren].iter().collect::<String>().trim().to_string();
+                        if !target.is_empty() {
+                            let label = if image {
+                                let alt = inner.trim();
+                                if alt.is_empty() {
+                                    tr!("[图片]" | "[image]").to_string()
+                                } else {
+                                    tr!("[图片: {alt}]" | "[image: {alt}]").to_string()
+                                }
+                            } else if inner.trim().is_empty() {
+                                target.clone()
+                            } else {
+                                inner
+                            };
+                            out.push_str(&label);
+                            links.push(LinkRef {
+                                label,
+                                target,
+                            });
+                            i = paren + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    (out, links)
+}
+
+/// Where each LinkRef's label sits in `text`, as char ranges, searched in order
+/// (each search starts after the previous match). `None` for a label the view
+/// rewrite dropped (e.g. asciify); the ref index travels with the range so a
+/// missing label never misaligns the rest.
+fn link_label_ranges(text: &str, links: &[LinkRef]) -> Vec<(usize, usize, usize)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ranges = Vec::new();
+    let mut from = 0usize;
+    for (ri, link) in links.iter().enumerate() {
+        let label: Vec<char> = link.label.chars().collect();
+        if label.is_empty() || from + label.len() > chars.len() {
+            continue;
+        }
+        if let Some(pos) = (from..=chars.len() - label.len())
+            .find(|&s| chars[s..s + label.len()] == label[..])
+        {
+            ranges.push((pos, pos + label.len(), ri));
+            from = pos + label.len();
+        }
+    }
+    ranges
 }
 
 /// Scan a rendered chat line for the first token that looks like and IS an existing
@@ -4515,6 +4603,10 @@ impl App {
                 self.open_image(&path);
                 return;
             }
+            if let Some(target) = self.link_at(li, &full, click_idx) {
+                self.open_link(&target);
+                return;
+            }
             if let Some(path) = find_existing_file_path(&full, click_idx) {
                 self.open_file_viewer(&path);
                 return;
@@ -4693,6 +4785,60 @@ impl App {
             }
         }
         None
+    }
+
+    /// The markdown link whose displayed label covers char index `click_idx` of a
+    /// line. View lines carry their LinkRefs; the live stream pseudo-line re-parses.
+    fn link_at(&self, li: usize, full: &str, click_idx: usize) -> Option<String> {
+        let refs = match self.chat_lines().get(li) {
+            Some(l) => l.links.clone(),
+            None => take_links(&self.stream.replace("**", "").replace('`', "")).1,
+        };
+        if refs.is_empty() {
+            return None;
+        }
+        link_label_ranges(full, &refs)
+            .into_iter()
+            .find(|(s, e, _)| click_idx >= *s && click_idx < *e)
+            .map(|(_, _, ri)| refs[ri].target.clone())
+    }
+
+    /// Open a markdown link target: http(s) in the system browser, an existing
+    /// image path in the system viewer, any other path in the read-only viewer.
+    fn open_link(&mut self, target: &str) {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            if cfg!(test) {
+                self.push(
+                    tr!("🔗 打开链接 {target}" | "🔗 Opening link {target}"),
+                    Tone::Muted,
+                );
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            let program = "open";
+            #[cfg(not(target_os = "macos"))]
+            let program = "xdg-open";
+            match Command::new(program)
+                .arg(target)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(_) => self.push(
+                    tr!("🔗 已在浏览器打开：{target}" | "🔗 Opened in the browser: {target}"),
+                    Tone::Muted,
+                ),
+                Err(e) => self.push(
+                    tr!("无法打开链接 {target}：{e}" | "Cannot open link {target}: {e}"),
+                    Tone::Error,
+                ),
+            }
+        } else if image_path_from_paste(target).is_some() {
+            self.open_image(target);
+        } else {
+            self.open_file_viewer(target);
+        }
     }
 
     /// Map a click in the input box to an image chip, if it lands on one. Uses the same
@@ -6645,6 +6791,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.lines.push(ChatLine {
                 text: line.to_string(),
                 tone,
+                links: Vec::new(),
                 ts: Some(ts.clone()),
                 output: None,
                 prompt_state: None,
@@ -6659,6 +6806,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 fold: None,
             });
         }
+    }
+
+    /// One committed line carrying clickable links (commit_stream's markdown
+    /// fallthrough). The text is already a single line — no `\n` split.
+    fn push_linked(&mut self, text: String, tone: Tone, links: Vec<LinkRef>) {
+        self.lines.push(ChatLine {
+            text,
+            tone,
+            links,
+            ts: Some(self.hhmm()),
+            output: None,
+            prompt_state: None,
+            tool_id: None,
+            task_id: None,
+            source_index: usize::MAX,
+            notice: false,
+            expanded: false,
+            call: None,
+            frame: None,
+            wordmark: false,
+            fold: None,
+        });
     }
 
     /// A retry line is the newest thing shown: the next attempt replaces it in place, so a
@@ -6678,6 +6847,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.lines.push(ChatLine {
             text: text.into(),
             tone,
+            links: Vec::new(),
             ts: Some(self.hhmm()),
             output,
             prompt_state: None,
@@ -7144,8 +7314,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// Lightweight markdown commit: fences become indented gray blocks (markers stripped),
     /// headings turn bold, ** and ` markers vanish, `|` tables are kept as rows and drawn
-    /// later with ratatui's `Table` (each cell wraps inside its column). No inline spans —
-    /// one style per line.
+    /// later with ratatui's `Table` (each cell wraps inside its column). One style per line,
+    /// except markdown link labels, which draw in the accent + underline and open on
+    /// double-click (see take_links / link_at).
     /// The language the conversation is written in, from the newest user prompt
     /// that has letters: CJK ideographs alone → Chinese, kana → Japanese, hangul →
     /// Korean, otherwise English. Chat lines the TUI itself wrote (tools, notices,
@@ -7611,13 +7782,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 continue;
             }
             if line.starts_with('#') {
-                self.push(line.trim_start_matches('#').trim(), Tone::Selected);
+                let (t, links) = take_links(line.trim_start_matches('#').trim());
+                self.push_linked(t, Tone::Selected, links);
                 i += 1;
                 continue;
             }
             let t = line.replace("**", "").replace('`', "");
+            let (t, links) = take_links(&t);
             last_text = t.chars().take(60).collect();
-            self.push(t, Tone::Text);
+            self.push_linked(t, Tone::Text, links);
             i += 1;
         }
         if !choice_options.is_empty() {
@@ -18716,6 +18889,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         ChatLine {
             text,
             tone: Tone::Muted,
+            links: Vec::new(),
             ts: None,
             output: None,
             prompt_state: None,
@@ -18741,6 +18915,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         ChatLine {
             text: "─".repeat(width.saturating_sub(2).max(10)),
             tone: Tone::Muted,
+            links: Vec::new(),
             ts: None,
             output: None,
             prompt_state: None,
@@ -18842,6 +19017,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         ChatLine {
             text,
             tone: Tone::Muted,
+            links: Vec::new(),
             ts: None,
             output: None,
             prompt_state: None,
@@ -19289,6 +19465,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 Some(ChatLine {
                     text,
                     tone: line.tone,
+                    links: line.links.clone(),
                     ts: line.ts.clone(),
                     output: line.output.clone(),
                     prompt_state: line.prompt_state,
@@ -19318,6 +19495,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 ChatLine {
                     text,
                     tone: Tone::Text,
+                    links: Vec::new(),
                     ts: None,
                     output: None,
                     prompt_state: None,
@@ -19764,7 +19942,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let mut texts: Vec<String> = chat_lines.iter().map(|l| l.text.clone()).collect();
         if !self.stream.is_empty() {
             // live assistant text (not committed yet) hangs off the last line, markdown stripped
-            texts.push(self.stream.replace("**", "").replace('`', ""));
+            let (stream_text, _) = take_links(&self.stream.replace("**", "").replace('`', ""));
+            texts.push(stream_text);
         }
         let tones: Vec<Tone> = chat_lines.iter().map(|l| l.tone).collect();
         let user_flags: Vec<bool> = tones.iter().map(|t| *t == Tone::User).collect();
@@ -19901,6 +20080,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if let Some(splash) = self.splash_lines(chat_a.width as usize, chat_h) {
             shown = splash;
         } else {
+            // Clickable markdown links: label ranges per view line, re-found in the
+            // displayed text so timestamp/asciify rewrites never shift them. The live
+            // stream pseudo-line (index chat_lines.len()) gets the same treatment.
+            let mut link_ranges: Vec<Vec<(usize, usize, usize)>> = chat_lines
+                .iter()
+                .map(|l| link_label_ranges(&l.text, &l.links))
+                .collect();
+            if !self.stream.is_empty() {
+                let (t, refs) = take_links(&self.stream.replace("**", "").replace('`', ""));
+                link_ranges.push(link_label_ranges(&t, &refs));
+            }
             for g in offset..total.min(offset + chat_h as usize) {
                 let Some(row) = self.chat_rows.get(g) else {
                     continue;
@@ -20082,7 +20272,60 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     spans.push(Span::styled(rest, style));
                     shown.push(Line::from(spans));
                 } else {
-                    shown.push(Line::from(Span::styled(row.text.clone(), style)));
+                    // clickable link labels draw in the accent + underline; the rest
+                    // keeps the line's tone. Ranges are char indices into the source
+                    // view line; map them into this wrap row, skipping the '\n' the
+                    // wrapper drops.
+                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
+                    if ranges.is_empty() {
+                        shown.push(Line::from(Span::styled(row.text.clone(), style)));
+                    } else {
+                        let src: Vec<char> = texts
+                            .get(row.line)
+                            .map(|t| t.chars().collect())
+                            .unwrap_or_default();
+                        let local = |idx: usize| {
+                            src[row.cs..idx.min(src.len())]
+                                .iter()
+                                .filter(|&&c| c != '\n')
+                                .count()
+                        };
+                        let link_style = self
+                            .theme
+                            .style(Tone::Button)
+                            .add_modifier(Modifier::UNDERLINED);
+                        let mut spans: Vec<Span> = Vec::new();
+                        let mut pos = 0usize;
+                        for &(ls, le, _) in ranges {
+                            let s = ls.max(row.cs);
+                            let e = le.min(row.ce);
+                            if s >= e {
+                                continue;
+                            }
+                            let a = local(s).min(chars.len());
+                            let b = local(e).min(chars.len());
+                            if a > pos {
+                                spans.push(Span::styled(
+                                    chars[pos..a].iter().collect::<String>(),
+                                    style,
+                                ));
+                            }
+                            if b > a {
+                                spans.push(Span::styled(
+                                    chars[a..b].iter().collect::<String>(),
+                                    link_style,
+                                ));
+                                pos = b;
+                            }
+                        }
+                        if pos < chars.len() {
+                            spans.push(Span::styled(
+                                chars[pos..].iter().collect::<String>(),
+                                style,
+                            ));
+                        }
+                        shown.push(Line::from(spans));
+                    }
                 }
             }
         }
@@ -35767,6 +36010,189 @@ mod tests {
             cont.text
         );
         assert!(display_width(&cont.text) <= 40);
+    }
+
+    #[test]
+    fn take_links_rewrites_links_and_images() {
+        with_lang(crate::lang::Lang::En, || {
+            let (t, links) = take_links("see [docs](https://x.dev) and ![shot](/tmp/a.png) ok");
+            assert_eq!(t, "see docs and [image: shot] ok");
+            assert_eq!(links.len(), 2);
+            assert_eq!(links[0].label, "docs");
+            assert_eq!(links[0].target, "https://x.dev");
+            assert_eq!(links[1].label, "[image: shot]");
+            assert_eq!(links[1].target, "/tmp/a.png");
+            // empty alt falls back to a bare chip; empty link text shows the target
+            let (t, links) = take_links("![](/tmp/b.png) [](https://y.dev)");
+            assert_eq!(t, "[image] https://y.dev");
+            assert_eq!(links[1].label, "https://y.dev");
+            // not a link: no paren, or empty target — left verbatim
+            let (t, links) = take_links("a [b] c [x]() [y]( )");
+            assert_eq!(t, "a [b] c [x]() [y]( )");
+            assert!(links.is_empty());
+        });
+    }
+
+    #[test]
+    fn markdown_link_draws_underlined_in_the_accent() {
+        use ratatui::{Terminal, backend::TestBackend};
+        with_lang(crate::lang::Lang::En, || {
+            let mut app = App::new();
+            app.stream = "see [docs](https://x.dev) now".into();
+            app.commit_stream();
+            let mut t = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let b = t.backend().buffer();
+            let row_text = |y: u16| -> String {
+                (0..60).map(|x| b[(x, y)].symbol()).collect()
+            };
+            let y = (0..20)
+                .find(|&y| row_text(y).contains("see docs now"))
+                .expect("the link label is drawn, syntax stripped");
+            assert!(!row_text(y).contains("]("));
+            let x = (0..60).find(|&x| b[(x, y)].symbol() == "d").unwrap();
+            for dx in 0..4 {
+                assert!(
+                    b[(x + dx, y)].modifier.contains(Modifier::UNDERLINED),
+                    "link label underlined at dx={dx}"
+                );
+            }
+            assert!(!b[(x - 1, y)].modifier.contains(Modifier::UNDERLINED));
+            assert!(!b[(x + 4, y)].modifier.contains(Modifier::UNDERLINED));
+        });
+    }
+
+    #[test]
+    fn double_clicking_a_markdown_link_opens_it() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            app.stream = "see [docs](https://x.dev) now".into();
+            app.commit_stream();
+            let mut t = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let row = app.chat_rows.iter().find(|r| r.text.contains("docs")).unwrap();
+            let y = app.chat_rows.iter().position(|r| r.text.contains("docs")).unwrap() as u16
+                - app.chat_scroll_offset as u16;
+            let x = row.text.find("docs").unwrap() as u16;
+            dblclick(&mut app, y, x);
+            assert!(
+                texts(&app).iter().any(|t| t.contains("Opening link https://x.dev")),
+                "{:?}",
+                texts(&app)
+            );
+        });
+    }
+
+    #[test]
+    fn double_clicking_an_image_link_opens_the_image() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let dir = std::env::temp_dir().join(format!("tango-link-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let img = dir.join("shot.png");
+        std::fs::write(&img, b"x").unwrap();
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            app.stream = format!("![shot]({})", img.display());
+            app.commit_stream();
+            let mut t = Terminal::new(TestBackend::new(60, 20)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let y = app.chat_rows.iter().position(|r| r.text.contains("[image: shot]")).unwrap() as u16
+                - app.chat_scroll_offset as u16;
+            let x = app.chat_rows.iter().find(|r| r.text.contains("[image: shot]")).unwrap()
+                .text.find("[image: shot]").unwrap() as u16;
+            dblclick(&mut app, y, x);
+            assert!(
+                texts(&app).iter().any(|t| t.contains("Opening image")),
+                "{:?}",
+                texts(&app)
+            );
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn render_link_scene_to_html() {
+        use ratatui::{Terminal, backend::TestBackend};
+        with_lang(crate::lang::Lang::En, || {
+            let mut app = App::new();
+            app.stream = "Verified with the real labor duplicate pair:\n\n![jump destination](/tmp/rufang-shots/grouping-jump-return.png)\n\nsee [the docs](https://example.dev) and [return](https://example.dev/back) for details".into();
+            app.commit_stream();
+            let (w, h) = (72u16, 14u16);
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let b = t.backend().buffer();
+            let color = |c: ratatui::style::Color| match c {
+                ratatui::style::Color::Cyan => "#56b6c2".to_string(),
+                ratatui::style::Color::Blue => "#61afef".to_string(),
+                ratatui::style::Color::DarkGray => "#5c6370".to_string(),
+                ratatui::style::Color::White => "#dcdfe4".to_string(),
+                ratatui::style::Color::Black => "#282c34".to_string(),
+                ratatui::style::Color::Green => "#98c379".to_string(),
+                ratatui::style::Color::Yellow => "#e5c07b".to_string(),
+                ratatui::style::Color::Red => "#e06c75".to_string(),
+                ratatui::style::Color::Rgb(r, g, bb) => format!("#{r:02x}{g:02x}{bb:02x}"),
+                _ => "#abb2bf".to_string(),
+            };
+            let mut html = String::from("<html><head><meta charset='utf-8'><style>body{background:#282c34;margin:0;padding:16px}pre{font:14px/1.5 'SF Mono',Menlo,monospace;margin:0}</style></head><body><pre>");
+            for y in 0..h {
+                for x in 0..w {
+                    let cell = &b[(x, y)];
+                    let sym = cell.symbol();
+                    let sym = if sym == " " { "&nbsp;" } else { sym };
+                    let mut css = format!("color:{}", color(cell.fg));
+                    if cell.modifier.contains(Modifier::UNDERLINED) {
+                        css.push_str(";text-decoration:underline");
+                    }
+                    if cell.modifier.contains(Modifier::BOLD) {
+                        css.push_str(";font-weight:bold");
+                    }
+                    if cell.modifier.contains(Modifier::ITALIC) {
+                        css.push_str(";font-style:italic");
+                    }
+                    html.push_str(&format!("<span style='{css}'>{sym}</span>"));
+                }
+                html.push('\n');
+            }
+            html.push_str("</pre></body></html>");
+            std::fs::write("/tmp/tango-shots/link-render.html", html).unwrap();
+        });
+    }
+
+    #[test]
+    fn a_wrapped_link_label_stays_styled_and_clickable_on_every_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            app.stream = "[a very long link label that wraps](https://x.dev)".into();
+            app.commit_stream();
+            let mut t = Terminal::new(TestBackend::new(20, 20)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let rows: Vec<_> = app
+                .chat_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.text.contains("link") || r.text.contains("label") || r.text.contains("wraps"))
+                .collect();
+            assert!(rows.len() >= 2, "the label wraps: {:?}", app.chat_rows.iter().map(|r| &r.text).collect::<Vec<_>>());
+            let b = t.backend().buffer();
+            for (g, r) in &rows {
+                let y = *g as u16 - app.chat_scroll_offset as u16;
+                let under = (0..20).filter(|&x| b[(x, y)].modifier.contains(Modifier::UNDERLINED)).count();
+                assert!(under > 0, "row {y} carries link styling: {}", r.text);
+            }
+            // clicking the second row's piece still resolves the whole label
+            let (g, r) = rows.last().unwrap();
+            let y = *g as u16 - app.chat_scroll_offset as u16;
+            let x = r.text.chars().position(|c| c.is_alphabetic()).unwrap() as u16;
+            dblclick(&mut app, y, x);
+            assert!(
+                texts(&app).iter().any(|t| t.contains("Opening link https://x.dev")),
+                "{:?}",
+                texts(&app)
+            );
+        });
     }
 
     #[test]
