@@ -47,6 +47,7 @@ pub mod remote_presets;
 pub mod scheduler;
 pub mod serve;
 pub mod session;
+pub mod session_index;
 pub mod session_lock;
 pub mod session_search;
 pub mod shell;

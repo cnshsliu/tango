@@ -843,6 +843,13 @@ impl SessionStore {
     }
 
     pub fn list(dir: &Path, include_empty: bool) -> Vec<Value> {
+        // The index (`session_index`) caches these rows and refreshes them by stat; a missing
+        // or stale index is rebuilt from the files, so the result is the same as scanning.
+        crate::session_index::list(dir, include_empty)
+    }
+
+    #[allow(dead_code)]
+    fn list_scan(dir: &Path, include_empty: bool) -> Vec<Value> {
         let mut out: Vec<Value> = Vec::new();
         let Ok(rd) = std::fs::read_dir(dir) else {
             return out;
