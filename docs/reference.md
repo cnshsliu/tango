@@ -594,7 +594,7 @@ answer as `text`, so history is clean too. Already-persisted messages are not re
 `transcript` prefixes it with `(thinking):`, and `session_preview` previews the answer. A TUI
 resuming such a session shows the reasoning as the collapsed `🤖` block instead of the tags.
 
-Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
+Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
@@ -642,7 +642,7 @@ the handbook's reference by a cargo test):
 
 TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`, `/resume`, `/back`, `/forward`, `/new`, `/restart`, `/rename`, `/alias`, `/someday`, `/login`, `/logout`, `/send`, `/mode`, `/auto`, `/plan`, `/goal`,
 `/loop`, `/effort`, `/flow`, `/review`, `/security-review`, `/commit-push`, `/commit-push-test`, `/test`, `/commit-pr`, `/bg`, `/tasks`, `/stop`, `/subagent`,
-`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/solo`, `/cut`, `/diff`, `/todo`, `/cache`, `/budget`, `/sessions`, `/interrupt`, `/discuss`, `/editlast`, `/bubble`, `/bubble-fill`,
+`/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/solo`, `/solo-sys`, `/cut`, `/diff`, `/todo`, `/cache`, `/budget`, `/sessions`, `/interrupt`, `/discuss`, `/editlast`, `/bubble`, `/bubble-fill`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,

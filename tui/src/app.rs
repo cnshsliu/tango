@@ -1134,6 +1134,7 @@ const WAITS_FOR_TURN: &[&str] = &[
     "/compact",
     "/btw",
     "/solo",
+    "/solo-sys",
     "/recap",
     "/review",
     "/security-review",
@@ -1380,6 +1381,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/solo <prompt>",
         "无上下文单独发送这条提示词：不带历史、系统提示词和工具，答案在只读查看器里，不写入会话",
         "Send just this prompt with no context at all — no history, system prompt or tools; the answer opens in a read-only viewer and is not saved",
+    ),
+    (
+        "/solo-sys <prompt>",
+        "带系统提示词、但不带对话历史单独发送这条提示词（仍不带工具），答案在只读查看器里，不写入会话",
+        "Send just this prompt with the system prompt but no conversation history or tools; the answer opens in a read-only viewer and is not saved",
     ),
     (
         "/todo [text|编号|rm 编号|clear|update|show|hide]",
@@ -10195,6 +10201,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.btw_id = Some(id);
                     let title = tr!(
                         "单独提问 · {}" | "Solo · {}",
+                        rest.chars().take(40).collect::<String>()
+                    );
+                    self.btw_title = Some(title.clone());
+                    self.viewer = Some(Viewer::read_only(title, ""));
+                    self.busy = true; // ctrl+c must be able to abort a slow side question
+                }
+            }
+            "/solo-sys" => {
+                if rest.is_empty() {
+                    self.push(
+                        t("用法：/solo-sys <prompt>", "usage: /solo-sys <prompt>"),
+                        Tone::Muted,
+                    );
+                } else {
+                    let id = serve.command("solo_sys", vec![("text", Value::String(rest.into()))]);
+                    self.pending.push((id, Pending::Btw));
+                    self.btw_id = Some(id);
+                    let title = tr!(
+                        "带系统提示词 · {}" | "Solo (system) · {}",
                         rest.chars().take(40).collect::<String>()
                     );
                     self.btw_title = Some(title.clone());
@@ -24820,6 +24845,33 @@ mod tests {
         // bare: usage only, no command
         serve.sent.clear();
         app.run_slash("/solo", &mut serve);
+        assert!(serve.sent.is_empty(), "{:?}", serve.sent);
+        assert!(app
+            .lines
+            .iter()
+            .any(|l| l.text.contains("用法") || l.text.contains("usage")));
+    }
+
+    /// `/solo-sys <prompt>`: with the system prompt but still no history or tools — served by
+    /// `solo_sys`, rendered in the same read-only side viewer.
+    #[test]
+    fn solo_sys_sends_the_prompt_with_the_system_prompt_in_the_side_viewer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/solo-sys what is tango?", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "solo_sys");
+        assert_eq!(sent["text"], "what is tango?");
+        assert!(app.viewer.as_ref().unwrap().read_only);
+        assert!(app.lines.is_empty());
+        app.frame(
+            json!({"type": "result", "id": sent["id"], "ok": true, "data": {"text": "a work agent"}}),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "a work agent");
+        assert!(app.lines.is_empty());
+        serve.sent.clear();
+        app.run_slash("/solo-sys", &mut serve);
         assert!(serve.sent.is_empty(), "{:?}", serve.sent);
         assert!(app
             .lines

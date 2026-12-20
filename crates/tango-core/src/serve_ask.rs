@@ -20,7 +20,7 @@ const NO_DIFF: &str = "(no diff for those paths)";
 impl Serve {
     pub(super) fn ask_cmds(&self, agent: &mut A, cmd: &Value, name: &str) -> bool {
         match name {
-            "btw" | "recap" | "solo" => {
+            "btw" | "recap" | "solo" | "solo_sys" => {
                 let text = if name == "recap" {
                     "用一两句话总结当前对话到目前为止的要点，直接给出总结，不要任何前缀。"
                         .to_string()
@@ -35,6 +35,8 @@ impl Serve {
                     "/recap".into()
                 } else if name == "solo" {
                     "/solo".into()
+                } else if name == "solo_sys" {
+                    "/solo-sys".into()
                 } else {
                     text.clone()
                 });
@@ -44,10 +46,10 @@ impl Serve {
                         out.send(json!({"type": "btw_stream", "id": id, "event": ev}));
                     }
                 };
-                let r = if name == "solo" {
-                    agent.ask_solo(&text, &mut on_event)
-                } else {
-                    agent.ask(&text, &mut on_event)
+                let r = match name {
+                    "solo" => agent.ask_solo(&text, &mut on_event),
+                    "solo_sys" => agent.ask_solo_sys(&text, &mut on_event),
+                    _ => agent.ask(&text, &mut on_event),
                 };
                 match r {
                     Ok(m) if name == "recap" => self.ok(cmd, json!({"text": texts(&m)})),

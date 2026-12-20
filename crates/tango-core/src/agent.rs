@@ -2715,8 +2715,30 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         text: &str,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
+        self.ask_solo_with(text, on_event, false)
+    }
+
+    /// `/solo-sys <prompt>`: the same bare request — no history, no tools — but WITH the system
+    /// prompt (the model's working rules and environment), so it knows what tango is.
+    pub fn ask_solo_sys(
+        &mut self,
+        text: &str,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        self.ask_solo_with(text, on_event, true)
+    }
+
+    fn ask_solo_with(
+        &mut self,
+        text: &str,
+        on_event: &mut dyn FnMut(&Value),
+        with_system: bool,
+    ) -> Result<Value, ModelError> {
         let messages = vec![json!({"role":"user","content":[{"type":"text","text":text}]})];
         let mut req = json!({"messages": messages, "tools": []});
+        if with_system {
+            req["system"] = json!(self.ctx.system_prompt(&self.cwd()));
+        }
         if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
             req["maxTokens"] = mt.clone();
         }
@@ -3285,6 +3307,74 @@ mod tests {
         assert_eq!(m["stopReason"], "stop");
         assert!(text_of(&m).contains("stops here"), "{}", text_of(&m));
         assert!(text_of(&m).contains("continue"));
+    }
+
+    /// `/solo` and `/solo-sys`: the request carries only the user's text — no history, no tools —
+    /// and the system prompt only when asked.
+    #[test]
+    fn solo_requests_carry_no_history_and_the_system_prompt_only_when_asked() {
+        struct Capture(Arc<Mutex<Vec<Value>>>);
+        impl ModelStream for Capture {
+            fn stream(
+                &mut self,
+                _spec: &Value,
+                req: &Value,
+                _: &Arc<AtomicBool>,
+                _: &mut dyn FnMut(&Value),
+                _: &mut dyn FnMut(Value),
+            ) -> Result<Value, ModelError> {
+                self.0.lock().unwrap().push(req.clone());
+                Ok(done(json!([{"type":"text","text":"ok"}]), "stop"))
+            }
+        }
+        struct SysCtx;
+        impl ContextSource for SysCtx {
+            fn system_prompt(&self, _c: &str) -> String {
+                "SYS".into()
+            }
+            fn agents_files(&self, _c: &str) -> Vec<String> {
+                vec![]
+            }
+            fn redact(&self, c: Value) -> Value {
+                c
+            }
+        }
+        let cap = Arc::new(Mutex::new(Vec::new()));
+        let st = store();
+        st.lock()
+            .unwrap()
+            .append_message(
+                json!({"role":"user","content":[{"type":"text","text":"earlier"}]}),
+                None,
+            )
+            .unwrap();
+        let mut a = Agent::new(
+            st,
+            Capture(cap.clone()),
+            EchoTools(false),
+            Names::default(),
+            SysCtx,
+            json!({"id":"m/x"}),
+            ".",
+        );
+        a.ask_solo("solo prompt", &mut |_| {}).unwrap();
+        a.ask_solo_sys("solo sys prompt", &mut |_| {}).unwrap();
+        let reqs = cap.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        for r in &reqs {
+            let msgs = r["messages"].as_array().unwrap();
+            assert_eq!(msgs.len(), 1, "only the user's prompt, never the history: {r}");
+            assert_eq!(msgs[0]["role"], json!("user"));
+            assert_eq!(r["tools"], json!([]), "no tools: {r}");
+        }
+        assert!(
+            reqs[0].get("system").is_none() || reqs[0]["system"].is_null(),
+            "solo sends no system prompt: {:?}",
+            reqs[0]
+        );
+        assert_eq!(reqs[1]["system"], json!("SYS"));
+        assert_eq!(reqs[0]["messages"][0]["content"][0]["text"], json!("solo prompt"));
+        assert_eq!(reqs[1]["messages"][0]["content"][0]["text"], json!("solo sys prompt"));
     }
 
     /// A keep-alive is not the user's turn: when it retries, nothing is said.
