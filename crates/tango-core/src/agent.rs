@@ -479,6 +479,17 @@ pub trait ContextSource: Send {
     fn background_results(&self, _cwd: &str, _since_ms: u64) -> Option<String> {
         None
     }
+    /// The live serve's `[background results]` note for `cwd` since `since_ms`, or `None` to use
+    /// the default (`bgresults::announce`). A serve overrides it to skip shell processes whose
+    /// completion was already reconciled as Background Center context.
+    fn serve_background_results(&self, _cwd: &str, _since_ms: u64) -> Option<Option<String>> {
+        None
+    }
+    /// The serve whose background lane this agent belongs to (the Background Center completion
+    /// policy). `None` for every other agent: then every shell result is `continue`, as before.
+    fn background_serve(&self) -> Option<Arc<crate::serve::Serve>> {
+        None
+    }
 }
 
 /// The real context: build_context + AGENTS.md + known secrets.
@@ -1734,11 +1745,27 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
 
 impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E, C> {
     /// Append a user message and loop (model → tools → model) until the model stops.
+    ///
+    /// `display_kind` tags the user message entry (`"background"` for a Background Center
+    /// reconciliation, drawn as a muted system notice rather than a user bubble); `None` for an
+    /// ordinary prompt.
     pub fn prompt(
         &mut self,
         text: &str,
         images: Vec<Value>,
         display: Option<&str>,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        self.prompt_with_kind(text, images, display, None, on_event)
+    }
+
+    /// [`Agent::prompt`] with the display kind of the user message entry.
+    pub fn prompt_with_kind(
+        &mut self,
+        text: &str,
+        images: Vec<Value>,
+        display: Option<&str>,
+        display_kind: Option<&str>,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let flow = self.flow_once;
@@ -1765,16 +1792,49 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        if let Some(note) = self.ctx.background_results(&cwd, self.bg_told_at) {
+        let results_note = match self.ctx.serve_background_results(&cwd, self.bg_told_at) {
+            // under a serve: each ended process is announced only when its completion policy
+            // is `continue` (the process's own `onComplete`, coordination's override; a fresh
+            // finish still being recorded counts as continue) — a `notify` process never asks
+            // the model for a turn or a note
+            Some(note) => note.and_then(|n| {
+                let serve = self.ctx.background_serve()?;
+                if !serve.any_continue_results(&cwd, self.bg_told_at) {
+                    return None;
+                }
+                Some(n)
+            }),
+            None => self.ctx.background_results(&cwd, self.bg_told_at),
+        };
+        if let Some(note) = results_note {
             self.append_wait_note(&note);
             self.bg_told_at = now_ms;
+        }
+        if let Some(sv) = self.ctx.background_serve() {
+            // the first prompt of this serve: the pending continue completions ride it
+            // (claimed in `prompt_body` before this call); nothing here starts a turn
+            sv.mark_background_prompted();
+        }
+        // a user prompt that carries a claimed Background Center batch gets the same
+        // enumeration a reconcile turn would send (a reconcile claim itself already has it as
+        // its text, so `claimed_ride_context` returns None there)
+        if let Some(ctx) = self
+            .ctx
+            .background_serve()
+            .and_then(|sv| sv.claimed_ride_context())
+        {
+            self.append_wait_note(&ctx);
         }
         let mut content = vec![json!({"type":"text","text":text})];
         content.extend(images);
         let prompt_at = {
             let mut st = self.st();
-            st.append_message(json!({"role":"user","content":content}), display)
-                .map_err(|e| ModelError::Other(e.to_string()))?;
+            st.append_message_with_kind(
+                json!({"role":"user","content":content}),
+                display,
+                display_kind,
+            )
+            .map_err(|e| ModelError::Other(e.to_string()))?;
             st.entry_count() - 1
         };
         self.emit("prompt_start", json!({"text": text}));
@@ -1813,6 +1873,14 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.flush_supplements();
         self.emit("prompt_end", json!({}));
         result
+    }
+
+    /// Advance the background-results watermark (`bg_told_at`) past `at_ms`, so `[background
+    /// results]` does not repeat what a completed reconciliation has already delivered.
+    pub fn mark_background_told(&mut self, at_ms: u64) {
+        if at_ms > self.bg_told_at {
+            self.bg_told_at = at_ms;
+        }
     }
 
     fn prompt_loop(

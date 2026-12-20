@@ -177,6 +177,12 @@ pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
     let ended = result.get("endedAt").and_then(|v| v.as_u64());
     let exit = result.get("exit").and_then(|v| v.as_i64());
     let signal = result.get("signal").and_then(|v| v.as_str());
+    // The process's completion policy as recorded when it ended; a line without it (older
+    // history) defaults to `continue`, the historical default for a shell background process.
+    let on_complete = match result.get("onComplete").and_then(|v| v.as_str()) {
+        Some("notify") => OnComplete::Notify,
+        _ => OnComplete::Continue,
+    };
     let cwd = result.get("cwd").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let id = result.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let status = match (pid, started) {
@@ -204,7 +210,7 @@ pub fn result_item(result: &serde_json::Value) -> BgWorkItem {
         session_id: None,
         worktree: None,
         unread: false,
-        on_complete: OnComplete::Continue,
+        on_complete,
     }
 }
 

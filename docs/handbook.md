@@ -352,7 +352,14 @@ title redacted like every other notice, never the log). That line is the shell p
 task's; a `/subagent` or `task` worker keeps its own `⑂` notice (the summary / the report line)
 as the one completion line, so nothing prints twice. That is the UI channel only: whether the
 model is told or asked to continue (`onComplete`: `notify` / `continue`) is a separate channel
-(Phase 3 reconciliation) and never delays the badge, the panel or the notice. Unread rules: only
+and never delays the badge, the panel or the notice. With `continue` (the default), serve's
+`background_reconcile` runs ONE normal model turn at a safe boundary (idle, no prompt queued)
+with the finished work enumerated — command, status, timestamps, a bounded redacted result
+tail — so the model can follow up or reply `…` for nothing; `notify` (e.g. a dev server's
+`onComplete: "notify"`) only updates the Center. A batch is offered once: receipts live in
+`background-state.json` and are marked handled only when that turn succeeds; a restart never
+starts an automatic turn, and an unhandled result rides the next prompt you send instead.
+Unread rules: only
 a live finish — an item this session saw running — becomes unread; a finished frame for old
 history at startup updates the cache quietly, with no unread mark, no `✓` badge and no notice;
 and a repeated finished frame for the same uid adds no second notice and never re-marks a row

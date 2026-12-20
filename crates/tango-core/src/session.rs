@@ -299,9 +299,24 @@ impl SessionStore {
     }
 
     pub fn append_message(&mut self, message: Value, display: Option<&str>) -> std::io::Result<()> {
+        self.append_message_with_kind(message, display, None)
+    }
+
+    /// [`SessionStore::append_message`] with the display kind of the entry (`"background"` for a
+    /// Background Center reconciliation: a muted harness notice, not a user bubble). Absent for
+    /// an ordinary message; old logs have no such field and read as `None`.
+    pub fn append_message_with_kind(
+        &mut self,
+        message: Value,
+        display: Option<&str>,
+        display_kind: Option<&str>,
+    ) -> std::io::Result<()> {
         let mut e = json!({ "kind": "message", "ts": self.now(), "message": message });
         if let Some(d) = display {
             e["display"] = json!(d);
+        }
+        if let Some(k) = display_kind.filter(|k| !k.is_empty()) {
+            e["displayKind"] = json!(k);
         }
         self.append(e)
     }

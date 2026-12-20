@@ -308,6 +308,7 @@ pub fn start_process_with_policy(command: &str, cwd: &str, policy: &str) -> Resu
                 pr.signal.as_deref(),
                 pr.started_at,
                 &pr.output,
+                &pr.on_complete,
             );
             // one live finish transition: the serve's ✓/✗ notice poll and the typed
             // `background` finished frame both hang off this

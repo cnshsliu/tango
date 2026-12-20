@@ -9,7 +9,7 @@
 use super::*;
 use crate::background::{
     merge_process_history, process_item, registry_item, worker_session_item, BgKind, BgStatus,
-    BgWorkItem, Coordination,
+    BgWorkItem, Coordination, OnComplete,
 };
 use crate::agent::Shared;
 use std::collections::BTreeMap;
@@ -19,12 +19,53 @@ use std::io::{BufRead, Read, Seek, SeekFrom};
 pub const LOG_TAIL_LINES: usize = 40;
 /// Bytes `background_show` reads from the end of a log file at most: a log is never read whole.
 pub const LOG_TAIL_BYTES: u64 = 64 * 1024;
+/// The longest a result tail inside `reconcile_prompt` may be (characters); the full log is one
+/// `background_show` away.
+pub const RECONCILE_TAIL_CHARS: usize = 1200;
+/// The most items one `reconcile_prompt` text enumerates; the rest are counted.
+pub const RECONCILE_MAX_ITEMS: usize = 12;
+/// The exact final sentence of `reconcile_prompt`. The model answers `…` (or nothing) when
+/// no user-facing note is needed; the TUI suppresses a final response of exactly `…`.
+pub const RECONCILE_CLOSING: &str =
+    "Evaluate whether follow-up work is needed. Reply … when no user-facing note is needed.";
 
 /// The Background Center's two sources the serve owns: durable coordination (unread marks,
 /// completion policy, receipts) and the live `task` worker book shared with the task runner.
 pub struct BackgroundCenter {
     pub coordination: Shared<Coordination>,
     pub workers: Shared<BTreeMap<String, BgWorkItem>>,
+    /// The reconcile batch claimed by a turn that is running or queued on the worker lane:
+    /// `(uids, endedAt ms of each uid, whether the turn is a background reconcile)`. Only the
+    /// worker that runs the claimed turn settles it — on success the uids are marked handled
+    /// (and the watermark advanced past their end times); on failure or interruption they are
+    /// dropped unmarked and stay pending. An ordinary user prompt claims the pending continue
+    /// completions it rides with the same mechanism, so a receipt is marked only when the turn
+    /// that carried it succeeded. Guarded by the worker lane, which is serial.
+    pub claimed: Mutex<Option<ClaimedBatch>>,
+    /// Set once this serve start finished its first prompt: a restart never starts an automatic
+    /// reconcile turn (the pending results ride the next user prompt), so before that a
+    /// `background_reconcile` is declined.
+    pub prompted: AtomicBool,
+}
+
+/// A batch claimed by the turn currently running (or the next one queued): see
+/// [`BackgroundCenter::claimed`].
+#[derive(Clone, Debug, Default)]
+pub struct ClaimedBatch {
+    pub uids: Vec<String>,
+    /// Each claimed uid's end time in ms since the epoch (0 when unknown), for the
+    /// `[background results]` watermark.
+    pub ended: BTreeMap<String, u64>,
+    /// True: the turn is the background reconcile itself; its reply is the turn's result
+    /// (`{started: true, batch}`). False: an ordinary prompt that rides the batch.
+    pub reconcile: bool,
+}
+
+impl ClaimedBatch {
+    /// The latest end time among the batch's items, 0 when none is known.
+    pub fn latest_end(&self) -> u64 {
+        self.ended.values().copied().max().unwrap_or(0)
+    }
 }
 
 impl BackgroundCenter {
@@ -32,6 +73,8 @@ impl BackgroundCenter {
         BackgroundCenter {
             coordination: Arc::new(Mutex::new(Coordination::load(&crate::paths::tango_dir()))),
             workers,
+            claimed: Mutex::new(None),
+            prompted: AtomicBool::new(false),
         }
     }
 
@@ -117,6 +160,177 @@ fn coordinate(mut item: BgWorkItem, co: &Coordination) -> BgWorkItem {
         item.on_complete = p;
     }
     item
+}
+
+/// An item's effective completion policy: coordination's explicit policy wins, else the item's
+/// own default (a live shell process's recorded `onComplete`, `notify` for `/bg`, `/subagent`
+/// and `task` workers).
+pub fn effective_policy(item: &BgWorkItem, co: &Coordination) -> OnComplete {
+    co.policy(&item.uid).unwrap_or(item.on_complete)
+}
+
+/// The finished `continue`-policy items still owed a reconciliation: status is not `Running`
+/// (finished means done, failed, stopped or unknown), effective policy is `continue` (a `notify`
+/// item is never in this batch — a later explicit policy in coordination can override a process
+/// default both ways), and the receipt is not already handled (or held by a turn in flight:
+/// `claimed` is the batch already riding a running/queued prompt or reconcile). `only` restricts
+/// the selection to those uids when given. Sorted by uid, so a batch is deterministic.
+pub fn pending_continue(
+    items: Vec<BgWorkItem>,
+    co: &Coordination,
+    claimed: &[String],
+    only: Option<&[String]>,
+) -> Vec<BgWorkItem> {
+    let mut kept: Vec<BgWorkItem> = items
+        .into_iter()
+        .filter(|i| i.status != BgStatus::Running)
+        .filter(|i| effective_policy(i, co) == OnComplete::Continue)
+        .filter(|i| !co.is_handled(&i.uid))
+        .filter(|i| !claimed.iter().any(|c| c == &i.uid))
+        .filter(|i| only.map_or(true, |u| u.iter().any(|x| x == &i.uid)))
+        .collect();
+    kept.sort_by(|a, b| a.uid.cmp(&b.uid));
+    kept
+}
+
+/// Milliseconds since the epoch of an ISO-8601 UTC timestamp (`2026-12-19T01:00:00.000Z`), 0
+/// when it is not that shape.
+pub fn iso_ms_value(iso: &str) -> u64 {
+    // YYYY-MM-DDTHH:MM:SS(.mmm)Z
+    let b = iso.as_bytes();
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return 0;
+    }
+    let n = |r: std::ops::Range<usize>| -> Option<i64> { iso.get(r)?.parse::<i64>().ok() };
+    let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) =
+        (n(0..4), n(5..7), n(8..10), n(11..13), n(14..16), n(17..19))
+    else {
+        return 0;
+    };
+    let ms: i64 = if b.len() >= 24 && b[19] == b'.' {
+        n(20..23).unwrap_or(0)
+    } else {
+        0
+    };
+    // days from civil (Howard Hinnant's algorithm)
+    let y = if mo <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (mo + if mo > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + h * 3600 + mi * 60 + s;
+    if secs < 0 {
+        return 0;
+    }
+    (secs as u64) * 1000 + ms.clamp(0, 999) as u64
+}
+
+fn ms_iso(ms: u64) -> String {
+    crate::session::iso_of(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms))
+}
+
+fn kind_label(kind: BgKind) -> &'static str {
+    match kind {
+        BgKind::Process => "shell process",
+        BgKind::Bg => "/bg task",
+        BgKind::Subagent => "/subagent task",
+        BgKind::Task => "task worker",
+    }
+}
+
+fn status_label(status: BgStatus) -> &'static str {
+    match status {
+        BgStatus::Running => "running",
+        BgStatus::Done => "done",
+        BgStatus::Failed => "failed",
+        BgStatus::Stopped => "stopped",
+        BgStatus::Unknown => "unknown",
+    }
+}
+
+/// Cut a text to at most `max` characters (UTF-8 safe), marking the cut.
+fn take_chars(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}…")
+}
+
+/// How the model opens the full log/session of `item`.
+fn open_hint(item: &BgWorkItem) -> String {
+    match item.kind {
+        BgKind::Process => format!(
+            "full log: background_show {{\"uid\": \"{}\"}}",
+            item.uid
+        ),
+        BgKind::Bg | BgKind::Subagent => match &item.worktree {
+            Some(w) => format!(
+                "full log: background_show {{\"uid\": \"{}\"}}; worktree {w}; session {} (open with /resume)",
+                item.uid,
+                item.session_id.as_deref().unwrap_or("unknown")
+            ),
+            None => format!(
+                "full log: background_show {{\"uid\": \"{}\"}}; session {} (open with /resume)",
+                item.uid,
+                item.session_id.as_deref().unwrap_or("unknown")
+            ),
+        },
+        BgKind::Task => format!(
+            "full log: background_show {{\"uid\": \"{}\"}}; session {} (open with /resume)",
+            item.uid,
+            item.session_id.as_deref().unwrap_or("unknown")
+        ),
+    }
+}
+
+/// The reconciliation prompt for a batch: every item's kind, redacted command/prompt title,
+/// status, start and end times, and a bounded redacted result tail (`tails` maps uid → the
+/// item's tail, already bounded and redacted by the caller — the item's own log), plus how to
+/// open the full log, and the closing instruction ([`RECONCILE_CLOSING`]).
+pub fn reconcile_prompt(items: &[BgWorkItem], tails: &BTreeMap<String, String>) -> String {
+    let mut out = String::from(
+        "[background results] Background work finished since the last prompt. Their results are below; do not poll for them. Evaluate whether follow-up work is needed.\n",
+    );
+    for (n, item) in items.iter().take(RECONCILE_MAX_ITEMS).enumerate() {
+        let title = take_chars(item.title.trim(), 300);
+        let status = if item.status == BgStatus::Failed { "failed" } else { status_label(item.status) };
+        out.push_str(&format!("\n{}. {} ({}) · {} · \"{}\"\n", n + 1, kind_label(item.kind), item.uid, status, title));
+        let ended = item
+            .ended_at
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|iso| format!("ended at {iso}"))
+            .unwrap_or_else(|| "end time unknown".to_string());
+        let started = if item.started_at.is_empty() { "start time unknown" } else { &item.started_at };
+        out.push_str(&format!("   started {started}, {ended}\n"));
+        if let Some(pid) = item.pid {
+            out.push_str(&format!("   pid {pid}\n"));
+        }
+        let tail = tails.get(&item.uid).map(|t| t.trim()).unwrap_or("");
+        if tail.is_empty() {
+            out.push_str("   (no output available)\n");
+        } else {
+            out.push_str("   result tail:\n");
+            for line in tail.lines() {
+                out.push_str("     ");
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+        out.push_str(&format!("   {}\n", open_hint(item)));
+    }
+    if items.len() > RECONCILE_MAX_ITEMS {
+        out.push_str(&format!(
+            "\n(and {} more finished items; background_list shows them)\n",
+            items.len() - RECONCILE_MAX_ITEMS
+        ));
+    }
+    out.push('\n');
+    out.push_str(RECONCILE_CLOSING);
+    out.push('\n');
+    out
 }
 
 /// The list reply: coordinated items relevant to `cwd` (Running always; a finished item when
@@ -251,6 +465,18 @@ fn find_result(uid: &str) -> Option<Value> {
         }
     }
     None
+}
+
+/// The end time (ms since the epoch) of the item whose uid is `uid`, for the watermark: a
+/// shell process's own `bgresults` line `endedAt` when one exists (the exact number the default
+/// `[background results]` compares against), else the item's ISO `endedAt`.
+fn result_line_ended_at(uid: &str, iso_ended: Option<&str>) -> u64 {
+    if uid.starts_with("process:") {
+        if let Some(t) = find_result(uid).and_then(|l| l.get("endedAt").and_then(|v| v.as_u64())) {
+            return t;
+        }
+    }
+    iso_ended.map(iso_ms_value).unwrap_or(0)
 }
 
 /// The meta entry of one session file, read without loading its transcript: the last `meta`
@@ -422,6 +648,316 @@ impl Serve {
         let mut v = item.to_json();
         v["log"] = json!(log);
         Some(v)
+    }
+
+    /// The finished `continue`-policy items still owed a reconciliation, assembled from this
+    /// serve's catalog (`all_dirs`: every directory; else the serve's own cwd), coordinated and
+    /// minus the receipts already handled or riding a turn in flight. `only` restricts it to
+    /// those uids.
+    pub fn background_pending(&self, only: Option<&[String]>) -> Vec<BgWorkItem> {
+        let cwd = self.cwd();
+        let mut items = assemble(&self.background_sources(&cwd, only.is_some()));
+        if only.is_none() {
+            items.retain(|i| i.status == BgStatus::Running || same_cwd(&i.cwd, &cwd));
+        }
+        // the caller may already hold the claim lock (claim_fresh): `claimed_uids_locked` and
+        // the coordination lock are never taken in the opposite order
+        let claimed = self
+            .background
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| c.uids.clone())
+            .unwrap_or_default();
+        let co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+        pending_continue(items, &co, &claimed, only)
+    }
+
+    /// [`background_pending`] from a caller that already holds the claim lock: it takes the
+    /// claimed-uids exclusion from the lock it was handed instead of re-locking (claiming is
+    /// what is about to happen, so nothing is excluded yet).
+    fn background_pending_unclaimed(&self, only: Option<&[String]>) -> Vec<BgWorkItem> {
+        let cwd = self.cwd();
+        let mut items = assemble(&self.background_sources(&cwd, only.is_some()));
+        if only.is_none() {
+            items.retain(|i| i.status == BgStatus::Running || same_cwd(&i.cwd, &cwd));
+        }
+        let co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+        pending_continue(items, &co, &[], only)
+    }
+
+    /// The reconciliation prompt text for a batch: each item's own bounded, redacted log tail
+    /// (the same tail `background_show` returns), capped at [`RECONCILE_TAIL_CHARS`] and redacted
+    /// once more so a title or a path cannot leak a known secret either, rendered by
+    /// [`reconcile_prompt`].
+    pub fn reconcile_prompt_for(&self, items: &[BgWorkItem]) -> String {
+        let secrets = crate::redact::known_secrets();
+        let tails: BTreeMap<String, String> = items
+            .iter()
+            .map(|i| {
+                let tail = take_chars(&Self::item_log(i), RECONCILE_TAIL_CHARS);
+                (i.uid.clone(), crate::redact::redact_text(&tail, &secrets))
+            })
+            .collect();
+        let clean: Vec<BgWorkItem> = items
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i.title = crate::redact::redact_text(&i.title, &secrets);
+                i
+            })
+            .collect();
+        crate::redact::redact_text(&reconcile_prompt(&clean, &tails), &secrets)
+    }
+
+    /// The claimed batch's claim record (uids → end time ms) for `uids`.
+    fn claim_of(&self, uids: &[String], items: &[BgWorkItem], reconcile: bool) -> ClaimedBatch {
+        let mut ended = BTreeMap::new();
+        for uid in uids {
+            let at = items
+                .iter()
+                .find(|i| &i.uid == uid)
+                .map(|i| result_line_ended_at(uid, i.ended_at.as_deref()))
+                .unwrap_or(0);
+            ended.insert(uid.clone(), at);
+        }
+        ClaimedBatch {
+            uids: uids.to_vec(),
+            ended,
+            reconcile,
+        }
+    }
+
+    /// Claim the pending continue completions (or `only`, checked against the same rule) for the
+    /// turn about to run. Returns the batch and its claim so the worker can settle it: the uids
+    /// become handled only when that turn's outcome is recorded (Ok). A turn already claimed a
+    /// batch: nothing new is claimed, and the existing claim is returned when `only` differs
+    /// from it — the batch already riding that turn wins, the same rule as a user prompt riding
+    /// a queued reconcile. `None`: nothing eligible (notify-only / handled / running).
+    pub fn claim_background(
+        &self,
+        only: Option<&[String]>,
+        reconcile: bool,
+    ) -> Option<(Vec<BgWorkItem>, ClaimedBatch)> {
+        let existing;
+        {
+            // one guard, one check: a fresh claim is made under THIS lock (a fresh claim never
+            // re-locks `claimed` — that would deadlock on the non-reentrant mutex)
+            let mut cur = self.background.claimed.lock().unwrap_or_else(|p| p.into_inner());
+            match cur.as_ref() {
+                Some(c) => {
+                    let same = match only {
+                        Some(o) => o == c.uids.as_slice(),
+                        None => c.reconcile,
+                    };
+                    existing = same.then(|| c.clone());
+                }
+                None => {
+                    let items = self.background_pending_unclaimed(only);
+                    if items.is_empty() {
+                        return None;
+                    }
+                    let uids: Vec<String> = items.iter().map(|i| i.uid.clone()).collect();
+                    let claim = self.claim_of(&uids, &items, reconcile);
+                    *cur = Some(claim.clone());
+                    return Some((items, claim));
+                }
+            }
+        }
+        let c = existing?;
+        let co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+        let items = c
+            .uids
+            .iter()
+            .filter_map(|uid| self.item_by_uid(uid))
+            .map(|it| coordinate(it, &co))
+            .collect();
+        Some((items, c))
+    }
+
+    /// The harness context for a user prompt that rides a claimed batch (a claim taken by the
+    /// prompt itself, not a reconcile command): the same enumeration the reconcile turn would
+    /// send, appended before the user's message. `None` for a reconcile claim (its own text is
+    /// already that prompt) or when nothing is claimed.
+    pub fn claimed_ride_context(&self) -> Option<String> {
+        let claimed = self
+            .background
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        if claimed.reconcile {
+            return None;
+        }
+        let co = self
+            .background
+            .coordination
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let items: Vec<BgWorkItem> = claimed
+            .uids
+            .iter()
+            .filter_map(|uid| self.item_by_uid(uid))
+            .map(|it| coordinate(it, &co))
+            .collect();
+        drop(co);
+        if items.is_empty() {
+            return None;
+        }
+        Some(self.reconcile_prompt_for(&items))
+    }
+
+    /// Settle the claimed batch after its turn's outcome is known. `ok`: mark every claimed uid
+    /// handled (at `at`, one save) and advance the agent's `[background results]` watermark past
+    /// the batch's latest end time, so the next prompt does not repeat them. Not ok: drop the
+    /// claim unmarked; the items stay pending and are offered again. Idempotent: a uid already
+    /// handled is skipped.
+    pub fn settle_background(&self, agent: &mut A, ok: bool) {
+        let claim = self
+            .background
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        let Some(claim) = claim else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        let at = ms_iso(now_ms());
+        {
+            let mut co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+            for uid in &claim.uids {
+                if co.is_handled(uid) {
+                    continue;
+                }
+                // mark_handled persists each time; a failed save rolls that uid back and leaves
+                // it pending (retried by the next prompt), the rest still get their receipt
+                let _ = co.mark_handled(uid, at.clone());
+            }
+        }
+        agent.mark_background_told(claim.latest_end());
+    }
+
+    /// Drop the claim itself (no receipt written, no outcome known): a user prompt was queued
+    /// behind the reconcile turn that owned it, so that turn's reply is not the batch's result —
+    /// the batch rides the queued prompt, whose own turn re-claims it. The uid list and end
+    /// times are kept as `pending_carry` so a failure of that prompt still leaves them to be
+    /// offered again (only `is_handled` matters for that: nothing was marked).
+    pub fn settle_background_claim(&self) {
+        let _ = self
+            .background
+            .claimed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+    }
+
+    /// True when the directory's ended processes after `since_ms` include one still owed the
+    /// model (`continue` policy and not already reconciled): then `[background results]` is
+    /// worth telling; when every one of them is `notify` or already handled, there is nothing
+    /// the model should be told.
+    pub fn any_continue_results(&self, cwd: &str, since_ms: u64) -> bool {
+        let co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+        crate::bgresults::read(cwd).iter().any(|l| {
+            l["endedAt"].as_u64().is_some_and(|t| t > since_ms)
+                && co.policy(&crate::background::result_item(l).uid) != Some(OnComplete::Notify)
+        })
+    }
+
+    /// This serve has run its first prompt: from now on `background_reconcile` may start a
+    /// turn (a restart never does before a prompt).
+    pub fn mark_background_prompted(&self) {
+        self.background.prompted.store(true, Ordering::SeqCst);
+    }
+
+    /// The `[background results]` note for the live serve's agent: the default
+    /// `bgresults::announce` minus processes whose completion was already reconciled (a
+    /// `continue` result claimed by a reconcile or riding a prompt marks its uid handled and
+    /// advances the watermark past its end time), so a result is never delivered twice.
+    pub fn background_results_note(&self, cwd: &str, since_ms: u64) -> Option<String> {
+        let handled: std::collections::BTreeSet<String> = {
+            let co = self.background.coordination.lock().unwrap_or_else(|p| p.into_inner());
+            crate::bgresults::read(cwd)
+                .iter()
+                .filter_map(|l| {
+                    let uid = crate::background::result_item(l).uid;
+                    co.is_handled(&uid).then_some(uid)
+                })
+                .collect()
+        };
+        crate::bgresults::announce_filtered(cwd, since_ms, &|l: &Value| {
+            !handled.contains(&crate::background::result_item(l).uid)
+        })
+    }
+
+    /// `background_reconcile`: the model channel's request (from a TUI at a safe boundary, or a
+    /// client) to reconcile the finished `continue` completions in ONE normal prompt turn on the
+    /// worker lane. `only` (`uids`) restricts the batch to those uids (still checked against the
+    /// rule: finished, `continue`, unhandled). The reply is `{started: false, reason}` when
+    /// nothing can start — `"notify-only"` (no eligible continue item: only notify items,
+    /// already handled, still running, or nothing at all; nothing is marked), `"busy"` (a turn
+    /// in flight, queued prompts, or the agent busy — a user prompt racing this wins and the
+    /// batch rides that prompt), or `"restart"` (no user prompt yet since this serve started: a
+    /// restart never starts an automatic turn; the results ride the first prompt). Otherwise the
+    /// batch is claimed and ONE prompt job is queued (text = `reconcile_prompt`, display
+    /// "后台结果处理", `displayKind: "background"`, `auto: true`, `reconcile: [uids]`) and the
+    /// reply is `{started: true, batch: [uids]}`; receipts are marked handled only when that
+    /// turn's outcome is recorded.
+    pub fn background_reconcile(&self, cmd: &Value, only: Option<Vec<String>>) -> Value {
+        // a declined reply is still a reply: send it, or the client waits forever
+        let decline = |reason: &str| {
+            let data = json!({"started": false, "reason": reason});
+            self.ok(cmd, data.clone());
+            data
+        };
+        if !self.background.prompted.load(Ordering::SeqCst) {
+            return decline("restart");
+        }
+        let only_ref = only.as_deref();
+        // busy: a turn in flight, queued prompts, or the agent's inbox busy. Checked before
+        // claiming: nothing is claimed (or marked) for a turn that will not start.
+        {
+            let f = self.flow.lock().unwrap_or_else(|p| p.into_inner());
+            if f.in_flight || !f.queued.is_empty() {
+                return decline("busy");
+            }
+            drop(f);
+            if self.inbox.lock().unwrap_or_else(|p| p.into_inner()).is_busy() {
+                return decline("busy");
+            }
+        }
+        // idle: claim under the flow lock (the same lock `dispatch` holds when it decides
+        // whether a user prompt is queued), so a concurrent prompt cannot slip in between the
+        // check above and the claim.
+        let claimed = {
+            let f = self.flow.lock().unwrap_or_else(|p| p.into_inner());
+            if f.in_flight || !f.queued.is_empty() {
+                return decline("busy");
+            }
+            self.claim_background(only_ref, true)
+        };
+        let Some((items, claim)) = claimed else {
+            return decline("notify-only");
+        };
+        let text = self.reconcile_prompt_for(&items);
+        let uids: Vec<Value> = claim.uids.iter().map(|u| json!(u)).collect();
+        self.ok(
+            cmd,
+            json!({"started": true, "batch": uids, "count": claim.uids.len()}),
+        );
+        let job = json!({
+            "cmd": "prompt",
+            "text": text,
+            "display": "后台结果处理",
+            "displayKind": "background",
+            "auto": true,
+            "reconcile": uids,
+        });
+        self.enqueue_prompt(job);
+        json!({"started": true, "batch": uids})
     }
 
     /// `background_mark_read`: clear the unread marker of `uid`, or of every item currently
@@ -669,6 +1205,8 @@ mod tests {
         let center = BackgroundCenter {
             coordination: Arc::new(Mutex::new(Coordination::load(&root))),
             workers: Default::default(),
+            claimed: Mutex::new(None),
+            prompted: AtomicBool::new(false),
         };
         center.note_finished_unread("process:1:2");
         assert!(center
@@ -952,5 +1490,162 @@ mod tests {
         assert_eq!(w_live.status, BgStatus::Running, "the live worker replaces its persisted row");
         assert_eq!(w_live.log_file.as_deref(), Some("/logs/live.jsonl"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+    /// `reconcile_prompt`: enumerates every item's kind, status, timestamps and bounded tail,
+    /// says how to open the full log, and ends with the exact closing sentence.
+    #[test]
+    fn reconcile_prompt_enumerates_items_and_ends_with_the_exact_sentence() {
+        let mut a = item("process:1:2", "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        a.title = "gh run watch 1".into();
+        a.ended_at = Some("2026-12-19T01:02:03.000Z".into());
+        a.pid = Some(4242);
+        let mut b = item("task:bg9", "/w", BgStatus::Failed, "2026-12-19T00:00:00.000Z");
+        b.kind = BgKind::Bg;
+        b.title = "write the report".into();
+        b.session_id = Some("s9".into());
+        let mut tails = BTreeMap::new();
+        tails.insert("process:1:2".to_string(), "line one\nALL TESTS PASSED".to_string());
+        let text = reconcile_prompt(&[a, b], &tails);
+        for needle in [
+            "shell process (process:1:2)",
+            "done",
+            "gh run watch 1",
+            "started 2026-12-19T01:00:00.000Z",
+            "ended at 2026-12-19T01:02:03.000Z",
+            "pid 4242",
+            "1. shell process (process:1:2) · done · \"gh run watch 1\"",
+        ] {
+            assert!(text.contains(needle), "missing {needle:?} in:\n{text}");
+        }
+        assert!(text.contains("line one") && text.contains("ALL TESTS PASSED"), "{text}");
+        assert!(text.contains("2. /bg task (task:bg9) · failed · \"write the report\""), "{text}");
+        assert!(text.contains("background_show {\"uid\": \"process:1:2\"}"), "open hint: {text}");
+        assert!(text.contains("/resume"), "session hint for a task: {text}");
+        assert!(text.contains("(no output available)"), "empty tail is said: {text}");
+        assert!(
+            text.trim_end().ends_with(RECONCILE_CLOSING),
+            "ends with the exact closing sentence:\n{text}"
+        );
+        assert!(RECONCILE_CLOSING.ends_with("Reply … when no user-facing note is needed."));
+        assert!(RECONCILE_CLOSING.starts_with("Evaluate whether follow-up work is needed."));
+    }
+
+    /// The reconcile prompt is bounded and redacted: a huge tail is cut, and a secret is
+    /// replaced by its redaction marker rather than sent to the model.
+    #[test]
+    fn reconcile_prompt_redacts_and_bounds_tails() {
+        let mut a = item("process:7:8", "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        a.title = "echo weird-data".into();
+        let long: String = std::iter::repeat("x").take(5000).collect();
+        let mut tails = BTreeMap::new();
+        tails.insert("process:7:8".to_string(), long);
+        let text = reconcile_prompt(&[a.clone()], &tails);
+        assert!(
+            text.len() < RECONCILE_MAX_ITEMS * (RECONCILE_TAIL_CHARS * 4 + 2000),
+            "bounded: {}",
+            text.len()
+        );
+        assert!(text.contains("xxxx") , "the tail is there: {text}");
+        // the caller's bounded, redacted tail path: a secret in the output never reaches the text
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let root = temp_root("reconcile-redact");
+        std::env::set_var("TANGO_HOME", &root);
+        let cwd = root.to_string_lossy().into_owned();
+        std::fs::write(root.join("env"), "RECONCILE_TEST_TOKEN=SUPERSECRETVALUE123456\n").unwrap();
+        let dir = root.join("bg-results");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pid = 6161u32;
+        let started = 1_700_006_000_000u64;
+        let mut line = json!({
+            "id": "p6161", "pid": pid, "startedAt": started, "endedAt": started + 1_000,
+            "exit": 0, "cwd": cwd, "command": "deploy", "output": "",
+        });
+        line["output"] = json!(format!("using SUPERSECRETVALUE123456 to deploy\n{}", "y".repeat(5000)));
+        std::fs::write(dir.join("h.jsonl"), format!("{line}\n")).unwrap();
+        let uid = crate::background::process_uid(pid, started);
+        let mut it = item(&uid, &cwd, BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        it.title = "deploy".into();
+        let mut co = Coordination::load(&root);
+        let pending = pending_continue(vec![it], &co, &[], None);
+        let secrets = crate::redact::known_secrets();
+        let tails: BTreeMap<String, String> = pending
+            .iter()
+            .map(|i| {
+                let tail = take_chars(&Serve::item_log(i), RECONCILE_TAIL_CHARS);
+                (i.uid.clone(), crate::redact::redact_text(&tail, &secrets))
+            })
+            .collect();
+        let text = crate::redact::redact_text(&reconcile_prompt(&pending, &tails), &secrets);
+        assert!(!text.contains("SUPERSECRETVALUE123456"), "secret leaked: {text}");
+        assert!(text.contains("[REDACTED"), "the redaction marker is there: {text}");
+        let tail_part = text.split("result tail:").nth(1).unwrap_or("");
+        // the tail is cut at RECONCILE_TAIL_CHARS (1200) chars, not the 5000-char output
+        assert!(tail_part.len() < RECONCILE_TAIL_CHARS + 800, "tail not bounded: {}", tail_part.len());
+        assert!(tail_part.contains('…'), "the cut is marked: {tail_part}");
+        co.set_policy(&uid, Some(OnComplete::Notify));
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The batch selection: `notify` excluded, `Running` excluded, handled excluded, an
+    /// explicit coordination policy overrides the item default, and a claim removes the uid.
+    #[test]
+    fn pending_continue_selects_only_finished_unhandled_continue_items() {
+        let root = temp_root("pending");
+        let mut co = Coordination::load(&root);
+        let mut notify = item("process:1:1", "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        notify.on_complete = OnComplete::Notify;
+        let mut running = item("process:2:2", "/w", BgStatus::Running, "2026-12-19T01:00:00.000Z");
+        running.on_complete = OnComplete::Continue;
+        let handled = item("process:3:3", "/w", BgStatus::Failed, "2026-12-19T01:00:00.000Z");
+        co.mark_handled("process:3:3", "2026-12-19T01:05:00.000Z").unwrap();
+        let cont = item("process:4:4", "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        // coordination policy overrides the item default in both directions
+        let mut overridden_to_notify = item("process:5:5", "/w", BgStatus::Done, "2026-12-19T01:00:00.000Z");
+        overridden_to_notify.on_complete = OnComplete::Continue;
+        co.set_policy("process:5:5", Some(OnComplete::Notify));
+        let overridden_to_continue = item("process:6:6", "/w", BgStatus::Stopped, "2026-12-19T01:00:00.000Z");
+        let mut overridden_to_continue = overridden_to_continue;
+        overridden_to_continue.on_complete = OnComplete::Notify;
+        co.set_policy("process:6:6", Some(OnComplete::Continue));
+        let all = vec![notify, running, handled, cont, overridden_to_notify, overridden_to_continue];
+        let batch: Vec<String> = pending_continue(all.clone(), &co, &[], None)
+            .into_iter()
+            .map(|i| i.uid)
+            .collect();
+        assert_eq!(batch, vec!["process:4:4".to_string(), "process:6:6".to_string()]);
+        // a claimed uid is not offered again
+        let claimed = vec!["process:4:4".to_string()];
+        let batch2: Vec<String> = pending_continue(all.clone(), &co, &claimed, None)
+            .into_iter()
+            .map(|i| i.uid)
+            .collect();
+        assert_eq!(batch2, vec!["process:6:6".to_string()]);
+        // restricted to uids naming only notify items: nothing eligible
+        let only = vec!["process:1:1".to_string(), "process:5:5".to_string()];
+        assert!(pending_continue(all.clone(), &co, &[], Some(&only)).is_empty());
+        let only = vec!["process:4:4".to_string()];
+        assert_eq!(
+            pending_continue(all, &co, &[], Some(&only)).len(),
+            1,
+            "uids restrict the batch"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// ISO timestamps round-trip to the same ms `iso_of` produced.
+    #[test]
+    fn iso_ms_value_parses_iso_timestamps() {
+        let ms = 1_700_005_000_123u64;
+        let iso = ms_iso(ms);
+        assert_eq!(iso_ms_value(&iso), ms);
+        assert_eq!(iso_ms_value("not a time"), 0);
+        let other = iso_ms_value("2026-12-19T01:02:03.000Z");
+        assert!(other > 0);
+        assert_eq!(ms_iso(other), "2026-12-19T01:02:03.000Z");
     }
 }

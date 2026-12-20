@@ -45,26 +45,21 @@ pub fn file_for(cwd: &str) -> PathBuf {
     file_under(&crate::paths::tango_dir(), cwd)
 }
 
-/// A process ended: write it down. Never fails the caller — a result that cannot be written
-/// is lost, not a reason to break the process that ended.
-pub fn record(cwd: &str, id: &str, pid: u32, command: &str, exit: Option<i32>, signal: Option<&str>, started_at: u64, output: &str) {
-    record_under(&crate::paths::tango_dir(), cwd, id, pid, command, exit, signal, started_at, output);
+/// A process ended: write it down with its completion policy (`onComplete`: `continue` or
+/// `notify`), so a later reconciliation — after a restart too — can tell a process meant to be
+/// offered to the model from one that only updates the Background Center. Never fails the
+/// caller — a result that cannot be written is lost, not a reason to break the process that
+/// ended.
+#[allow(clippy::too_many_arguments)]
+pub fn record(cwd: &str, id: &str, pid: u32, command: &str, exit: Option<i32>, signal: Option<&str>, started_at: u64, output: &str, on_complete: &str) {
+    record_under(&crate::paths::tango_dir(), cwd, id, pid, command, exit, signal, started_at, output, on_complete);
 }
 
-pub fn record_under(root: &std::path::Path, cwd: &str, id: &str, pid: u32, command: &str, exit: Option<i32>, signal: Option<&str>, started_at: u64, output: &str) {
+#[allow(clippy::too_many_arguments)]
+pub fn record_under(root: &std::path::Path, cwd: &str, id: &str, pid: u32, command: &str, exit: Option<i32>, signal: Option<&str>, started_at: u64, output: &str, on_complete: &str) {
     let tail: Vec<&str> = output.trim_end().split('\n').collect();
     let n = TAIL_LINES.min(tail.len());
-    let line = json!({
-        "id": id,
-        "pid": pid,
-        "cwd": cwd,
-        "command": command,
-        "exit": exit,
-        "signal": signal,
-        "startedAt": started_at,
-        "endedAt": now_ms(),
-        "output": tail[tail.len() - n..].join("\n"),
-    });
+    let line = line_json(id, pid, cwd, command, exit, signal, started_at, now_ms(), &tail[tail.len() - n..].join("\n"), on_complete);
     let path = file_under(root, cwd);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -78,6 +73,25 @@ pub fn record_under(root: &std::path::Path, cwd: &str, id: &str, pid: u32, comma
         lines = lines.split_off(lines.len() - KEEP);
     }
     let _ = std::fs::write(&path, lines.join("\n") + "\n");
+}
+
+/// One `bgresults` line. Always written by [`record_under`] and by the tests; a line that
+/// predates the `onComplete` field has none — [`crate::background::result_item`] then falls back
+/// to `continue`, its historical default.
+#[allow(clippy::too_many_arguments)]
+fn line_json(id: &str, pid: u32, cwd: &str, command: &str, exit: Option<i32>, signal: Option<&str>, started_at: u64, ended_at: u64, output: &str, on_complete: &str) -> Value {
+    json!({
+        "id": id,
+        "pid": pid,
+        "cwd": cwd,
+        "command": command,
+        "exit": exit,
+        "signal": signal,
+        "startedAt": started_at,
+        "endedAt": ended_at,
+        "output": output,
+        "onComplete": on_complete,
+    })
 }
 
 /// The lines of `cwd`, oldest first.
@@ -103,10 +117,26 @@ pub fn announce(cwd: &str, since_ms: u64) -> Option<String> {
 }
 
 pub fn announce_under(root: &std::path::Path, cwd: &str, since_ms: u64) -> Option<String> {
+    announce_filtered_under(root, cwd, since_ms, &|_| true)
+}
+
+/// [`announce_under`] keeping only the lines `keep` accepts: the serve skips a process whose
+/// completion was already reconciled (handled receipt), so a result is never delivered twice.
+pub fn announce_filtered(cwd: &str, since_ms: u64, keep: &dyn Fn(&Value) -> bool) -> Option<String> {
+    announce_filtered_under(&crate::paths::tango_dir(), cwd, since_ms, keep)
+}
+
+pub fn announce_filtered_under(
+    root: &std::path::Path,
+    cwd: &str,
+    since_ms: u64,
+    keep: &dyn Fn(&Value) -> bool,
+) -> Option<String> {
     let all = read_under(root, cwd);
     let fresh: Vec<&Value> = all
         .iter()
         .filter(|l| l["endedAt"].as_u64().is_some_and(|t| t > since_ms))
+        .filter(|l| keep(l))
         .collect();
     if fresh.is_empty() {
         return None;
@@ -170,7 +200,7 @@ mod tests {
         let cwd = dir("once");
         let before = now_ms();
         std::thread::sleep(std::time::Duration::from_millis(5));
-        record_under(&home, &cwd, "p1", 4242, "gh run watch 1", Some(0), None, before, "a\nb\nc\ndone");
+        record_under(&home, &cwd, "p1", 4242, "gh run watch 1", Some(0), None, before, "a\nb\nc\ndone", "continue");
         let t = now_ms();
         let said = announce_under(&home, &cwd, before).expect("it ended after `before`");
         assert!(said.contains("p1 pid 4242"), "{said}");
@@ -189,7 +219,7 @@ mod tests {
         let a = dir("kill-a");
         let b = dir("kill-b");
         let t = now_ms();
-        record_under(&home, &a, "p1", 1, "sleep 100", None, Some("SIGTERM"), t, "");
+        record_under(&home, &a, "p1", 1, "sleep 100", None, Some("SIGTERM"), t, "", "continue");
         let said = announce_under(&home, &a, t.saturating_sub(1)).unwrap();
         assert!(said.contains("killed (SIGTERM)"), "{said}");
         assert!(!said.contains("last lines"), "no output, no tail: {said}");
@@ -203,13 +233,13 @@ mod tests {
         let home = home("prune");
         let cwd = dir("prune");
         let long: String = (1..=500).map(|i| i.to_string()).collect::<Vec<_>>().join("\n");
-        record_under(&home, &cwd, "p1", 1, "x", Some(0), None, 0, &long);
+        record_under(&home, &cwd, "p1", 1, "x", Some(0), None, 0, &long, "continue");
         let lines = read_under(&home, &cwd);
         let out = lines[0]["output"].as_str().unwrap();
         assert!(out.lines().count() == TAIL_LINES, "{}", out.lines().count());
         assert!(out.ends_with("500"), "the tail, not the head: {out}");
         for _ in 0..(KEEP + 20) {
-            record_under(&home, &cwd, "p1", 1, "x", Some(0), None, 0, "");
+            record_under(&home, &cwd, "p1", 1, "x", Some(0), None, 0, "", "continue");
         }
         assert!(read_under(&home, &cwd).len() == KEEP, "pruned to KEEP");
         let _ = std::fs::remove_dir_all(&cwd);

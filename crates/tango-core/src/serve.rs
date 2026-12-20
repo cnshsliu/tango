@@ -13,7 +13,36 @@ use std::sync::{mpsc, Arc, Mutex};
 pub const PROTOCOL: u64 = 1;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-type A = Agent<HttpModel, Toolset, crate::host::SharedBus, LiveContext>;
+type A = Agent<HttpModel, Toolset, crate::host::SharedBus, ServeLiveContext>;
+
+/// The serve's live context: [`LiveContext`] plus the Background Center's reconciliation lane.
+/// `[background results]` skips shell processes already reconciled (a handled receipt), and the
+/// agent can reach the serve's completion policy (only `continue` processes are announced).
+pub struct ServeLiveContext {
+    inner: LiveContext,
+    serve: Arc<Serve>,
+}
+
+impl crate::agent::ContextSource for ServeLiveContext {
+    fn system_prompt(&self, cwd: &str) -> String {
+        crate::agent::ContextSource::system_prompt(&self.inner, cwd)
+    }
+    fn agents_files(&self, cwd: &str) -> Vec<String> {
+        crate::agent::ContextSource::agents_files(&self.inner, cwd)
+    }
+    fn redact(&self, content: Value) -> Value {
+        crate::agent::ContextSource::redact(&self.inner, content)
+    }
+    fn background_results(&self, cwd: &str, since_ms: u64) -> Option<String> {
+        crate::agent::ContextSource::background_results(&self.inner, cwd, since_ms)
+    }
+    fn serve_background_results(&self, cwd: &str, since_ms: u64) -> Option<Option<String>> {
+        Some(self.serve.background_results_note(cwd, since_ms))
+    }
+    fn background_serve(&self) -> Option<Arc<crate::serve::Serve>> {
+        Some(self.serve.clone())
+    }
+}
 
 /// A number the way JSON.stringify writes it (integral floats without ".0").
 pub fn jsnum(x: f64) -> Value {
@@ -1554,6 +1583,12 @@ impl Serve {
                                     if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
                                         it["display"] = json!(d);
                                     }
+                                    // the message's display kind ("background": a muted harness
+                                    // notice, not a user bubble) drives how a resumed session
+                                    // draws it
+                                    if let Some(k) = e["displayKind"].as_str().filter(|k| !k.is_empty()) {
+                                        it["displayKind"] = json!(k);
+                                    }
                                 }
                                 items.push(it);
                             }
@@ -2847,12 +2882,24 @@ impl Serve {
             .map(crate::jsstr::trim)
             .filter(|d| !d.is_empty())
             .map(String::from);
+        let display_kind = cmd["displayKind"]
+            .as_str()
+            .map(crate::jsstr::trim)
+            .filter(|k| !k.is_empty())
+            .map(String::from);
         let out = self.out.clone();
-        let (mut text, mut images, mut display) = (text, images, display);
+        let (mut text, mut images, mut display, mut display_kind) = (text, images, display, display_kind);
         // a continuation is the steered sentence alone, so /flow on does not plan it
         let mut continued = false;
         if !auto {
             self.flow.lock().unwrap().steer_open = true;
+        }
+        // Background Center: when no turn has claimed a batch yet (a reconcile replay already
+        // claimed its own, and one running concurrently wins), this turn claims the pending
+        // `continue` completions now. The claim is settled below: marked handled (and the
+        // watermark advanced) only when this turn's outcome is recorded as Ok.
+        if self.background.claimed.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+            let _ = self.claim_background(None, false);
         }
         let r = loop {
             let flow_level = self.live.lock().unwrap().flow;
@@ -2861,11 +2908,17 @@ impl Serve {
             agent.readonly = self.perm.lock().unwrap().mode == "readonly";
             agent.flow_once = !continued && flow_level.enabled()
                 && !(flow_level == crate::session::FlowLevel::AutoModel && self.perm.lock().unwrap().plan);
-            let r = agent.prompt(&text, images.clone(), display.as_deref(), &mut |ev: &Value| {
-                if ev["type"] != "done" {
-                    out.send(json!({"type": "stream", "event": ev}));
-                }
-            });
+            let r = agent.prompt_with_kind(
+                &text,
+                images.clone(),
+                display.as_deref(),
+                display_kind.as_deref(),
+                &mut |ev: &Value| {
+                    if ev["type"] != "done" {
+                        out.send(json!({"type": "stream", "event": ev}));
+                    }
+                },
+            );
             // Steer: the model call stopped for it. Keep the turn. The new sentence is the
             // next user message, same result id. The model already has the work so far.
             let steers = {
@@ -2906,6 +2959,7 @@ impl Serve {
             text = next;
             images = next_images;
             display = None;
+            display_kind = None;
             self.deny_pending();
             self.abort.store(false, Ordering::SeqCst);
             out.send(json!({"type": "steered", "text": text}));
@@ -2921,6 +2975,14 @@ impl Serve {
             }
             Err(_) => *self.last_stop.lock().unwrap() = String::new(),
         }
+        // The claimed background batch's receipt: recorded only when this turn succeeded and
+        // was not interrupted. An error, a content block, an abort or a hook-blocked prompt
+        // leaves every uid pending, to be offered again.
+        let bg_ok = matches!(
+            &r,
+            Ok(m) if m["stopReason"].as_str() != Some("aborted") && !self.abort.load(Ordering::SeqCst)
+        );
+        self.settle_background(agent, bg_ok);
         if !auto {
             match r {
                 Ok(msg) => {
@@ -3311,7 +3373,10 @@ fn run_serve(
         HttpModel,
         tools,
         bus,
-        LiveContext,
+        ServeLiveContext {
+            inner: LiveContext,
+            serve: sv.clone(),
+        },
         model,
         &cwd,
     );
@@ -3392,10 +3457,36 @@ fn run_serve(
             match job {
                 Job::Cmd(cmd, gen, was_queued) => {
                     if was_queued && gen != svw.flow.lock().unwrap().gen {
+                        // an interrupted-away queued prompt: whatever it claimed (if anything)
+                        // never ran — drop the claim unmarked so its uids stay pending
+                        svw.settle_background(&mut agent, false);
                         if !cmd["id"].is_null() {
                             svw.out.send(json!({"type": "result", "id": cmd["id"], "ok": false, "error": "interrupted (dropped from queue)"}));
                         }
                         continue;
+                    }
+                    // A background reconcile whose claim was settled before it started (a
+                    // user-turn race the reader lane resolved): the batch already rode that
+                    // turn, so no second turn starts here.
+                    if cmd["reconcile"].is_array()
+                        && svw.background.claimed.lock().unwrap_or_else(|p| p.into_inner()).is_none()
+                    {
+                        let uids = cmd["reconcile"]
+                            .as_array()
+                            .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect::<Vec<_>>())
+                            .unwrap_or_default();
+                        svw.ok(&cmd, json!({"started": false, "reason": "busy", "batch": uids}));
+                        continue;
+                    }
+                    if cmd["cmd"].as_str() == Some("prompt") {
+                        // replay: a reconcile replay re-derives its own batch (`only` = its uids,
+                        // already claimed); an ordinary prompt re-claims when its claim was
+                        // settled or taken meanwhile (the same idempotent claim `prompt_body` makes)
+                        let only: Option<Vec<String>> = cmd["reconcile"]
+                            .as_array()
+                            .map(|a| a.iter().map(|v| v.as_str().unwrap_or("").to_string()).collect());
+                        let is_reconcile = cmd["reconcile"].is_array();
+                        let _ = svw.claim_background(only.as_deref(), is_reconcile);
                     }
                     // A turn starts with a clean abort flag — unless an interrupt landed since
                     // the command was dispatched (it bumped flow.gen on the reader lane): then
@@ -3747,6 +3838,24 @@ impl Serve {
                 self.abort.store(true, Ordering::SeqCst);
                 self.ok(&cmd, json!({"steered": true}));
             }
+            "background_reconcile" => {
+                // The model channel's Background Center request: never immediate (not in
+                // IMMEDIATE). `uids` (an array) restricts the batch; absent = every eligible
+                // continue completion. `background_reconcile` replies itself and enqueues the
+                // single prompt job when it starts one.
+                let only: Option<Vec<String>> = match &cmd["uids"] {
+                    Value::Array(a) => Some(
+                        a.iter()
+                            .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(String::from))
+                            .collect(),
+                    ),
+                    _ if cmd["uids"].is_null() => None,
+                    _ => {
+                        return self.fail(&cmd, "background_reconcile: uids must be an array of uid strings");
+                    }
+                };
+                let _ = self.background_reconcile(&cmd, only);
+            }
             "editlast" => {
                 // one-key "edit my last prompt": interrupt the running turn (wait for the abort to
                 // settle so the rewind lands clean), rewind to before the turn, and return its
@@ -3828,6 +3937,13 @@ impl Serve {
             }
             _ => {
                 let mut was_queued = false;
+                let mut bg_claimed = false;
+                // The flow lock is held from the busy/queue decision through `tx.send`, and the
+                // background claim is taken under it: a `background_reconcile` on the reader lane
+                // takes the same lock to decide, so a user prompt either sees the reconcile's
+                // claim (and rides its batch) or the reconcile sees this prompt queued/in flight
+                // and declines with "busy" — never two turns, never a lost batch.
+                let mut f = self.flow.lock().unwrap();
                 if name == "prompt" {
                     let text = cmd["text"].as_str().unwrap_or("").to_string();
                     let has = !crate::jsstr::trim(&text).is_empty()
@@ -3835,7 +3951,6 @@ impl Serve {
                             .as_array()
                             .map(|a| !a.is_empty())
                             .unwrap_or(false);
-                    let mut f = self.flow.lock().unwrap();
                     if f.in_flight && has {
                         f.queued.push((text, now_ms()));
                         was_queued = true;
@@ -3843,9 +3958,22 @@ impl Serve {
                         f.in_flight = true;
                         f.running_text = Some(text);
                     }
+                    // this prompt may claim (or already owns) the pending background batch
+                    bg_claimed = self
+                        .background
+                        .claimed
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .is_some();
                 }
-                let gen = self.flow.lock().unwrap().gen;
+                let gen = f.gen;
                 let _ = tx.send(Job::Cmd(cmd, gen, was_queued));
+                drop(f);
+                // settled after the send: a worker that emptied the queue meanwhile (its `prompt`
+                // tail) also holds the flow lock, so it cannot miss a queued prompt this way
+                if bg_claimed && was_queued {
+                    self.settle_background_claim();
+                }
             }
         }
     }
