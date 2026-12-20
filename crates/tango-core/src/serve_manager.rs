@@ -11,6 +11,14 @@ fn s_arg(cmd: &Value, key: &str) -> String {
     cmd[key].as_str().unwrap_or("").to_string()
 }
 
+/// `[(reason, count)]` as the JSON the frames carry: `[{"reason": …, "count": …}]`.
+fn ex_json(excluded: &[(String, usize)]) -> Value {
+    json!(excluded
+        .iter()
+        .map(|(r, n)| json!({"reason": r, "count": n}))
+        .collect::<Vec<_>>())
+}
+
 impl Serve {
     fn live_ids(&self) -> Vec<String> {
         crate::session_lock::live_session_locks()
@@ -403,7 +411,7 @@ impl Serve {
                     match sidx::purge_sessions(&sessions_dir(), &kept_ids) {
                         Ok((n, b)) => self.ok(
                             cmd,
-                            json!({"purged": n, "bytes": b, "excluded": excluded}),
+                            json!({"purged": n, "bytes": b, "excluded": ex_json(&excluded)}),
                         ),
                         Err(e) => self.fail(cmd, e),
                     }
@@ -444,7 +452,7 @@ impl Serve {
                 let bytes: u64 = kept.iter().filter_map(|r| r["size"].as_u64()).sum();
                 let plan = json!({
                     "action": action, "matched": targets.len(), "selected": ids.len(), "bytes": bytes,
-                    "excluded": excluded.clone(), "dryRun": dry,
+                    "excluded": ex_json(&excluded), "dryRun": dry,
                     "sample": ids.iter().take(5).collect::<Vec<_>>(),
                 });
                 if dry {
@@ -454,7 +462,7 @@ impl Serve {
                 let dir = sessions_dir();
                 match action.as_str() {
                     "trash" => match sidx::trash(&dir, &ids) {
-                        Ok(v) => self.ok(cmd, json!({"action": "trash", "trashed": v["moved"], "bytes": v["bytes"], "excluded": excluded})),
+                        Ok(v) => self.ok(cmd, json!({"action": "trash", "trashed": v["moved"], "bytes": v["bytes"], "excluded": ex_json(&excluded)})),
                         Err(e) => self.fail(cmd, e),
                     },
                     "archive" | "unarchive" => {
@@ -472,10 +480,10 @@ impl Serve {
                             self.fail(cmd, e);
                             return true;
                         }
-                        self.ok(cmd, json!({"action": action, "archived": ids.len(), "excluded": excluded}))
+                        self.ok(cmd, json!({"action": action, "archived": ids.len(), "excluded": ex_json(&excluded)}))
                     }
                     "purge" => match sidx::purge_sessions(&dir, &ids) {
-                        Ok((n, b)) => self.ok(cmd, json!({"action": "purge", "purged": n, "bytes": b, "excluded": excluded})),
+                        Ok((n, b)) => self.ok(cmd, json!({"action": "purge", "purged": n, "bytes": b, "excluded": ex_json(&excluded)})),
                         Err(e) => self.fail(cmd, e),
                     },
                     other => {
