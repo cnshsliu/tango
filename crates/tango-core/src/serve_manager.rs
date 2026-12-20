@@ -491,6 +491,34 @@ impl Serve {
                     }
                 }
             }
+            "cleanup_plan" => {
+                // the /storage panel's dry-run: empty sessions, expired trash, orphan
+                // snapshots/locks/goals, with counts, bytes and the first items
+                let p = crate::cleanup::plan(
+                    &sessions_dir(),
+                    Some(&self.st().id),
+                    crate::cleanup::now_ms(),
+                );
+                self.ok(cmd, p);
+            }
+            "cleanup_run" => {
+                let cats: Vec<String> = cmd["categories"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .filter(|v: &Vec<String>| !v.is_empty())
+                    .unwrap_or_else(|| vec!["all".to_string()]);
+                let r = crate::cleanup::apply(
+                    &sessions_dir(),
+                    Some(&self.st().id),
+                    &cats,
+                    crate::cleanup::now_ms(),
+                );
+                self.ok(cmd, r);
+            }
             "sessions_rebuild" => {
                 let n = sidx::rebuild(&sessions_dir());
                 self.ok(cmd, json!({"entries": n}));

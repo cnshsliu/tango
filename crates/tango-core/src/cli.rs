@@ -32,6 +32,10 @@ usage:
   tango sessions purge --trash <id>…    permanently delete from the recycle bin
   tango sessions purge --expired [--days N]  remove what has sat in the recycle bin for
                          trashRetentionDays (default 30) or more
+  tango sessions cleanup [--apply] [empty|trash|snapshots|locks|goals|all]
+                         the /storage panel from the shell: empty sessions, expired
+                         recycle-bin files, orphan snapshots/locks/goals; dry run
+                         unless --apply
   tango task             list scheduled tasks
   tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
   tango task rm <name>   remove a task

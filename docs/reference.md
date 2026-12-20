@@ -616,7 +616,7 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
 `budget` (bare: the lines and what the session has spent, in CNY; `value` as a number sets the pause line and `hard on|off` the headless behavior), `cache` (the prompt-cache hit-rate curve over the recent requests, the totals, and the verdict), `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
-`rename`, `recap`, `sessions` (the manager's list: `limit`, `offset`, `idleDays`, `sinceDays`, `state` = `live`/`closed`/`archived`/`pinned`/`trash` (the recycle bin), `cwdFilter`, `branchFilter`, `modelFilter`, `tagFilter`, `search`, `sort` = `created`/`activity`/`messages`/`cost`/`size`, `includeArchived`; rows carry `idleDays`, `lastActivityAt`, `tokens`, `costUsd`, `costKnown`, `pinned`, `archived`, `tags`, `live`, `hasGoal`, `size`, `health`; replies with `total`/`limit`/`offset`), `session_detail` (the detail pane: row plus `models`, `usageByModel`, `forkOf`, `parent`, `model`, `snapshots`, `goalText`, `lockPid`, `path`), `session_pin` (`pinned`), `session_tags` (`tags`, at most 16 of up to 24 chars), `session_archive` (`archived`), `session_trash` (`sessions`: ids moved to the recycle bin), `session_restore` (an id back from the trash, or bare: undo the last trash/archive), `session_undo` (undo the last trash/archive), `session_purge` (`sessions`, `fromTrash`; live ids always pass the guard rails), `sessions_bulk` (`action` = `trash` | `archive` | `unarchive` | `purge`, the list filters as above, `dryRun` default true, `keepLatest` default true; never the current session, a live one, a pinned one, one with a goal, or the newest per cwd), `sessions_rebuild` (throw the index away and rescan), `history`, `save_skill`, `queue`, `review`, `flow_review`,
+`rename`, `recap`, `cleanup_plan` (the `/storage` dry run: `categories` — `empty`, `trash`, `snapshots`, `locks`, `goals` — each with `count`, `bytes` and up to 20 `items`, plus `count`, `bytes`, `trashRetentionDays`), `cleanup_run` (`categories`: a list of bucket ids or `["all"]`; replies `removed` per bucket with `count`/`bytes`, plus totals), `sessions` (the manager's list: `limit`, `offset`, `idleDays`, `sinceDays`, `state` = `live`/`closed`/`archived`/`pinned`/`trash` (the recycle bin), `cwdFilter`, `branchFilter`, `modelFilter`, `tagFilter`, `search`, `sort` = `created`/`activity`/`messages`/`cost`/`size`, `includeArchived`; rows carry `idleDays`, `lastActivityAt`, `tokens`, `costUsd`, `costKnown`, `pinned`, `archived`, `tags`, `live`, `hasGoal`, `size`, `health`; replies with `total`/`limit`/`offset`), `session_detail` (the detail pane: row plus `models`, `usageByModel`, `forkOf`, `parent`, `model`, `snapshots`, `goalText`, `lockPid`, `path`), `session_pin` (`pinned`), `session_tags` (`tags`, at most 16 of up to 24 chars), `session_archive` (`archived`), `session_trash` (`sessions`: ids moved to the recycle bin), `session_restore` (an id back from the trash, or bare: undo the last trash/archive), `session_undo` (undo the last trash/archive), `session_purge` (`sessions`, `fromTrash`; live ids always pass the guard rails), `sessions_bulk` (`action` = `trash` | `archive` | `unarchive` | `purge`, the list filters as above, `dryRun` default true, `keepLatest` default true; never the current session, a live one, a pinned one, one with a goal, or the newest per cwd), `sessions_rebuild` (throw the index away and rescan), `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
 `worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
@@ -634,7 +634,8 @@ The per-frame field tables and the per-command result tables are long; the shape
 client (`crates/tango-client/src/frame.rs`), emitted in `crates/tango-core/src/serve*.rs`, and
 `--format json` one-shot runs and the TUI are working examples of both ends. Commands served
 mid-turn (immediately, without waiting for the running turn) are the ones a turn cannot answer:
-`interrupt`, `shutdown`, `status`, `queue`, the `set_*` family, `on`/`off` and `true`/`false`.
+`interrupt`, `shutdown`, `status`, `queue`, the `set_*` family, `hygiene*`, `cleanup_plan`,
+`cleanup_run`, `on`/`off` and `true`/`false`.
 
 ### The TUI's key actions
 
@@ -661,7 +662,9 @@ run, then confirm), `ctrl+z` undo, `ctrl+a` all projects, `ctrl+b` this branch, 
 rename, `space` preview, `enter` switch. Idle means the newest `ts` in the log (a rename adds
 a meta line with no `ts` and does not count). A bulk trim never touches the current session,
 a live one, a pinned one, one with a goal, or the newest session of each project.
-From the shell: `tango sessions list`, `tango sessions gc --idle 7d [--dry-run | --trash |
+`/storage` opens the storage cleanup manager on the same data (empty sessions, expired
+recycle bin, orphan snapshots/locks/goals; the list is the dry run, Enter cleans the picked
+row). From the shell: `tango sessions cleanup [--apply] [bucket…|all]`, `tango sessions list`, `tango sessions gc --idle 7d [--dry-run | --trash |
 --purge --yes] [--no-keep-latest]`, `tango sessions trash <id…>`, `tango sessions restore
 --last | <id>`, `tango sessions purge --trash <id…> | --expired [--days N]`; the trash holds
 moved files under `sessions/.trash/` with a manifest (`manifest.json`) that undo replays.
@@ -681,7 +684,7 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
-`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
+`/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/storage`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
 (aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
 `/help`, `/exit` (with `--discard` the session goes to the recycle bin on the way out, `--purge`
 deletes it for good; both are the `shutdown` frame's `discard` field; `:q` is the same command).

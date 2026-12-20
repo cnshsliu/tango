@@ -904,6 +904,10 @@ enum Pending {
     BubbleFill,
     Hygiene,
     HygieneAck,
+    /// /storage: the cleanup plan arrived — open (or refresh) the panel
+    StoragePlan,
+    /// /storage: a cleanup ran — toast its numbers, then ask for a new plan
+    StorageDone,
     Takeover,
     Branch,
     Tree,
@@ -1013,6 +1017,9 @@ enum PickerKind {
     /// /hygiene: the skills/MCP manager — every item grouped idle/closed/active; pick a row to
     /// close/reopen it, or an action row (close all, reopen all, threshold ←→, reminder toggle)
     Hygiene,
+    /// /storage: the storage cleanup manager — one row per bucket (empty sessions, expired
+    /// trash, orphan snapshots/locks/goals) with its count and size, plus run/refresh rows
+    Storage,
 }
 
 #[derive(Clone)]
@@ -1771,6 +1778,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/hygiene",
         "技能/MCP 管理：全部列出（闲置/已关闭/活跃）· 过滤、关闭/重开、调阈值、开关提醒",
         "Skills/MCP manager: everything grouped idle/closed/active · filter, close/reopen, threshold, reminders",
+    ),
+    (
+        "/storage",
+        "存储清理：空会话、回收站过期、孤儿快照/锁/goal 的清单与清理（清单即 dry-run，enter 清理所选行）",
+        "Storage cleanup: empty sessions, expired recycle bin, orphan snapshots/locks/goals — the list is the dry run, Enter cleans the highlighted row",
     ),
     (
         "/bubble-fill [on|off]",
@@ -3758,6 +3770,8 @@ pub struct App {
     picker_rows: Vec<Option<usize>>,
     /// /hygiene: the row id to reselect after the list refreshes (a toggle keeps your place)
     hygiene_keep: Option<String>,
+    /// /storage: the row id to reselect after the plan refreshes
+    storage_keep: Option<String>,
     popup_area: Rect,
     jump_area: Rect,
     /// scrolled up: dim top row naming the latest prompt above the view; click → (area, scroll_back to set)
@@ -4157,6 +4171,7 @@ impl App {
             picker_area: Rect::default(),
             picker_rows: Vec::new(),
             hygiene_keep: None,
+            storage_keep: None,
             popup_area: Rect::default(),
             jump_area: Rect::default(),
             prompt_header: None,
@@ -9184,6 +9199,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let id = serve.command("hygiene", vec![]);
                 self.pending.push((id, Pending::Hygiene));
             }
+            "/storage" => {
+                // the cleanup manager: a dry-run first, always — nothing is removed until a
+                // row is picked in the panel
+                let id = serve.command("cleanup_plan", vec![]);
+                self.pending.push((id, Pending::StoragePlan));
+            }
             "/autorun" => {
                 let want = rest.trim();
                 let mut extra = vec![];
@@ -12147,6 +12168,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.pending.push((id, Pending::HygieneAck));
                     }
                 }
+                PickerKind::Storage => match item.id.as_str() {
+                    "run:all" => {
+                        let id = serve.command(
+                            "cleanup_run",
+                            vec![("categories", json!(["all"]))],
+                        );
+                        self.pending.push((id, Pending::StorageDone));
+                    }
+                    "refresh" => {
+                        let id = serve.command("cleanup_plan", vec![]);
+                        self.pending.push((id, Pending::StoragePlan));
+                    }
+                    id if id.starts_with("cat:") => {
+                        if !item.warn {
+                            let cat = &id[4..];
+                            let rid = serve.command(
+                                "cleanup_run",
+                                vec![("categories", json!([cat]))],
+                            );
+                            self.pending.push((rid, Pending::StorageDone));
+                        }
+                    }
+                    _ => {}
+                },
                 PickerKind::IdleActions => match item.id.as_str() {
                     "commit" => self.commit_prompt(serve, COMMIT_PROMPT, Some("/commit".into())),
                     "push" => {
@@ -14466,6 +14511,100 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// (each header carries its count and token cost), biggest savings first inside a group.
     /// Picking an item closes it (or reopens a closed one) — reversible; the action rows close
     /// all idle, reopen all closed, step the idle threshold (←→) and toggle the reminder.
+    /// `/storage`: the cleanup manager. Each bucket is one selectable row (count + bytes +
+    /// what it is), then the "clean everything" and "rescan" action rows. Two-line rows, same
+    /// as the other managers. Nothing is removed until a row is picked.
+    fn open_storage_picker(&mut self, d: &Value) {
+        let keep = self.storage_keep.take();
+        let mut rows: Vec<PickItem> = Vec::new();
+        let cats = d["categories"].as_array().cloned().unwrap_or_default();
+        for c in &cats {
+            let id = c["id"].as_str().unwrap_or("");
+            let n = c["count"].as_u64().unwrap_or(0);
+            let bytes = c["bytes"].as_u64().unwrap_or(0) as f64 / 1e6;
+            let (name, what) = match id {
+                "empty" => (
+                    t("空会话", "Empty sessions"),
+                    t(
+                        "什么都没说过的会话文件（10 分钟以上、非当前、无活锁）",
+                        "session files nothing was ever said in (10+ min old, not the open one, no live lock)",
+                    ),
+                ),
+                "trash" => (
+                    t("回收站过期", "Expired recycle bin"),
+                    t(
+                        "在回收站待满保留期的文件（trashRetentionDays）",
+                        "files that sat in the recycle bin past trashRetentionDays",
+                    ),
+                ),
+                "snapshots" => (
+                    t("孤儿快照", "Orphan snapshots"),
+                    t("会话文件已不存在的 git 快照", "git snapshots whose session file is gone"),
+                ),
+                "locks" => (
+                    t("孤儿锁", "Orphan locks"),
+                    t("进程已退出的会话锁文件", "lock files of processes that exited"),
+                ),
+                "goals" => (
+                    t("孤儿 goal", "Orphan goals"),
+                    t("会话文件已不存在的 goal 文件", "goal files whose session file is gone"),
+                ),
+                other => (other, ""),
+            };
+            let label = if n > 0 {
+                tr!("{name} · {n} 个" | "{name} · {n}", name = name, n = n)
+            } else {
+                tr!("{name} · 无" | "{name} · none", name = name)
+            };
+            rows.push(PickItem {
+                group: t("清理项", "buckets").to_string(),
+                id: format!("cat:{id}"),
+                label,
+                note: format!("{bytes:.1} MB · {what}"),
+                warn: n == 0,
+                current: keep.as_deref() == Some(format!("cat:{id}").as_str()),
+            });
+        }
+        let total = d["count"].as_u64().unwrap_or(0);
+        let bytes = d["bytes"].as_u64().unwrap_or(0) as f64 / 1e6;
+        let action = |id: &str, label: String, note: String, warn: bool| PickItem {
+            group: t("动作", "actions").to_string(),
+            id: id.into(),
+            label,
+            note,
+            warn,
+            current: false,
+        };
+        rows.push(action(
+            "run:all",
+            if total > 0 {
+                tr!("清理以上全部 · {total} 项 · {bytes:.1} MB" | "Clean everything · {total} item(s) · {bytes:.1} MB")
+            } else {
+                t("清理以上全部 · 没有可清理的", "Clean everything · nothing to clean").to_string()
+            },
+            t(
+                "立即删除 · 不可恢复 · 想清一类就选上面那行",
+                "deletes now, permanent · pick a bucket above to clean just one",
+            )
+            .to_string(),
+            total == 0,
+        ));
+        rows.push(action(
+            "refresh",
+            t("重新扫描", "Rescan").to_string(),
+            t("重新统计（过期判断会按当前时间重算）", "count again with the current time")
+                .to_string(),
+            false,
+        ));
+        let mut picker = Picker::new(PickerKind::Storage, rows);
+        if let Some(keep) = keep {
+            if let Some(i) = picker.items.iter().position(|r| r.id == keep) {
+                picker.sel = i;
+            }
+        }
+        self.picker = Some(picker);
+    }
+
     fn open_hygiene_picker(&mut self, items: &[Value], days: u64, snoozed: bool) {
         // (sort key, row): idle and closed sort by cost, active by recency
         let mut idle: Vec<(u64, PickItem)> = Vec::new();
@@ -16489,6 +16628,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let snoozed = d["snoozed"].as_bool().unwrap_or(false);
                             self.open_hygiene_picker(&items, days, snoozed);
                         }
+                        (Pending::StoragePlan, true) => {
+                            self.open_storage_picker(d);
+                        }
+                        (Pending::StorageDone, true) => {
+                            let n = d["count"].as_u64().unwrap_or(0);
+                            let bytes = d["bytes"].as_u64().unwrap_or(0) as f64 / 1e6;
+                            self.push(
+                                if n > 0 {
+                                    tr!(
+                                        "🧹 已清理 {n} 项，释放 {bytes:.1} MB" | "🧹 Cleaned {n} item(s), freed {bytes:.1} MB"
+                                    )
+                                } else {
+                                    t("🧹 没有可清理的（可能刚被清理过）", "🧹 Nothing to clean (it may have just been cleaned)").to_string()
+                                },
+                                if n > 0 { Tone::Success } else { Tone::Muted },
+                            );
+                            let rid = serve.command("cleanup_plan", vec![]);
+                            self.pending.push((rid, Pending::StoragePlan));
+                        }
                         (Pending::HygieneAck, true) => {
                             // one short line per action, then the list refreshes in place
                             if let Some(on) = d["snoozed"].as_bool() {
@@ -18365,7 +18523,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let p = self.picker.as_ref()?;
         let filtered = p.filtered_items();
         let two_line =
-            Picker::session_scoped(p.kind) || p.kind == PickerKind::Worktree || p.kind == PickerKind::Hygiene;
+            Picker::session_scoped(p.kind)
+                || p.kind == PickerKind::Worktree
+                || p.kind == PickerKind::Hygiene
+                || p.kind == PickerKind::Storage;
         let per = if two_line { 2usize } else { 1 };
         let headers = filtered
             .iter()
@@ -18423,6 +18584,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 "输入 过滤 · ↑↓/滚轮 选择 · enter 关闭/重开或动作 · 阈值行 ←→ 调天数 · esc 完成",
                 "Type to filter · ↑↓/wheel pick · enter close/reopen or run an action · ←→ on the threshold row changes days · esc done",
             )
+        } else if p.kind == PickerKind::Storage {
+            t(
+                "↑↓ 选 · enter 清理该行（清单即 dry-run，删了不可恢复）· esc 关闭",
+                "↑↓ pick · enter cleans that row (this list is the dry run; deletion is permanent) · esc close",
+            )
         } else if p.filterable() {
             t(
                 "输入 过滤 · ↑↓/滚轮 选择 · enter 确认 · esc 取消",
@@ -18464,6 +18630,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return t(
                 "输入 过滤 · ↑↓ 选 · enter 关闭/重开 · 阈值行 ←→ · esc 完成",
                 "type to filter · ↑↓ pick · enter close/reopen · ←→ threshold · esc done",
+            )
+            .to_string();
+        }
+        if p.kind == PickerKind::Storage {
+            return t(
+                "↑↓ 选 · enter 清理该行 · esc 关闭",
+                "↑↓ pick · enter cleans that row · esc close",
             )
             .to_string();
         }
@@ -18514,6 +18687,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             PickerKind::Hygiene => t(
                 "上下文卫生 · 技能/MCP 管理 · enter 关闭或重开",
                 "Context hygiene · skills/MCP manager · enter closes or reopens",
+            ),
+            PickerKind::Storage => t(
+                "存储清理 · 清单即 dry-run · enter 清理所选行（不可恢复）",
+                "Storage cleanup · the list is the dry run · Enter cleans the highlighted row (permanent)",
             ),
             PickerKind::Timeline => t(
                 "时间轴 · 选中即回滚到该回合之前",
@@ -21748,7 +21925,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             let two_line = Picker::session_scoped(p.kind)
                 || p.kind == PickerKind::Worktree
-                || p.kind == PickerKind::Hygiene;
+                || p.kind == PickerKind::Hygiene
+                || p.kind == PickerKind::Storage;
             let per = if two_line { 2usize } else { 1 };
             let line_count = display
                 .iter()
@@ -27375,6 +27553,107 @@ mod tests {
         assert!(app.picker.is_some(), "Esc leaves the picker open");
         assert!(app.picker.as_ref().unwrap().tagging.is_none());
         assert_eq!(app.picker.as_ref().unwrap().query, "");
+    }
+
+    #[test]
+    fn storage_panel_lists_buckets_and_cleans_the_picked_one() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/storage", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "cleanup_plan");
+        let id = sent["id"].as_u64().unwrap();
+        let plan = |empty: u64, snap: u64| {
+            json!({"type": "result", "id": id, "ok": true, "data": {
+                "categories": [
+                    {"id": "empty", "count": empty, "bytes": 2000, "items": []},
+                    {"id": "trash", "count": 0, "bytes": 0, "items": []},
+                    {"id": "snapshots", "count": snap, "bytes": 5_000_000, "items": []},
+                    {"id": "locks", "count": 0, "bytes": 0, "items": []},
+                    {"id": "goals", "count": 0, "bytes": 0, "items": []}
+                ], "count": empty + snap, "bytes": 2000 + 5_000_000,
+                "trashRetentionDays": 30
+            }})
+        };
+        app.frame(plan(0, 2), &mut serve);
+        let p = app.picker.as_ref().expect("storage picker");
+        assert_eq!(p.kind, PickerKind::Storage);
+        let ids: Vec<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, vec!["cat:empty", "cat:trash", "cat:snapshots", "cat:locks", "cat:goals", "run:all", "refresh"]);
+        let snap = p.items.iter().find(|i| i.id == "cat:snapshots").unwrap();
+        assert!(snap.label.contains('2'), "{}", snap.label);
+        assert!(snap.note.contains("5.0 MB"), "{}", snap.note);
+        let empty = p.items.iter().find(|i| i.id == "cat:empty").unwrap();
+        assert!(empty.warn, "an empty bucket is a muted row");
+        let all = p.items.iter().find(|i| i.id == "run:all").unwrap();
+        assert!(all.label.contains('2'), "{}", all.label);
+        assert!(all.label.contains("5.0 MB"), "{}", all.label);
+
+        // Enter on a bucket with nothing to clean sends nothing
+        app.picker.as_mut().unwrap().sel = 0;
+        let before = serve.sent.len();
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        assert_eq!(serve.sent.len(), before, "an empty bucket is a no-op");
+
+        // pick the plan again and clean just the snapshots bucket
+        app.run_slash("/storage", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        let id2 = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id2, "ok": true, "data": {
+                "categories": [
+                    {"id": "empty", "count": 0, "bytes": 0, "items": []},
+                    {"id": "trash", "count": 0, "bytes": 0, "items": []},
+                    {"id": "snapshots", "count": 2, "bytes": 5_000_000, "items": []},
+                    {"id": "locks", "count": 0, "bytes": 0, "items": []},
+                    {"id": "goals", "count": 0, "bytes": 0, "items": []}
+                ], "count": 2, "bytes": 5_000_000, "trashRetentionDays": 30
+            }}),
+            &mut serve,
+        );
+        app.picker.as_mut().unwrap().sel = 2; // cat:snapshots
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        let run: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(run["cmd"], "cleanup_run");
+        assert_eq!(run["categories"], json!(["snapshots"]));
+        let rid = run["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": rid, "ok": true, "data": {
+                "removed": {"snapshots": {"count": 2, "bytes": 5_000_000}}, "count": 2, "bytes": 5_000_000
+            }}),
+            &mut serve,
+        );
+        assert!(app.lines.last().unwrap().text.contains("2"), "a toast reports the count");
+        let refresh: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(refresh["cmd"], "cleanup_plan", "the plan is fetched again after cleaning");
+
+        // and Enter on run:all asks for every bucket
+        let id3 = refresh["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id3, "ok": true, "data": {
+                "categories": [
+                    {"id": "empty", "count": 1, "bytes": 100, "items": []},
+                    {"id": "trash", "count": 0, "bytes": 0, "items": []},
+                    {"id": "snapshots", "count": 0, "bytes": 0, "items": []},
+                    {"id": "locks", "count": 0, "bytes": 0, "items": []},
+                    {"id": "goals", "count": 0, "bytes": 0, "items": []}
+                ], "count": 1, "bytes": 100, "trashRetentionDays": 30
+            }}),
+            &mut serve,
+        );
+        let all_idx = app
+            .picker
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .position(|i| i.id == "run:all")
+            .unwrap();
+        app.picker.as_mut().unwrap().sel = all_idx;
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &mut serve);
+        let run: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(run["cmd"], "cleanup_run");
+        assert_eq!(run["categories"], json!(["all"]));
     }
 
     #[test]
@@ -35452,6 +35731,67 @@ mod tests {
             "the selected branch must stay visible: sel={sel}, rows={:?}",
             app.choice_rows
         );
+    }
+
+    #[test]
+    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    fn storage_panel_screenshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/storage", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {
+                "categories": [
+                    {"id": "empty", "count": 12, "bytes": 48_000, "items": []},
+                    {"id": "trash", "count": 3, "bytes": 1_200_000, "items": []},
+                    {"id": "snapshots", "count": 41, "bytes": 384_000_000, "items": []},
+                    {"id": "locks", "count": 2, "bytes": 600, "items": []},
+                    {"id": "goals", "count": 5, "bytes": 900, "items": []}
+                ], "count": 63, "bytes": 385_249_500, "trashRetentionDays": 30
+            }}),
+            &mut serve,
+        );
+        let (w, h) = (110u16, 26u16);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let css = |c: ratatui::style::Color, default: &str| -> String {
+            match c {
+                ratatui::style::Color::Black => "#000000",
+                ratatui::style::Color::White => "#ffffff",
+                ratatui::style::Color::Gray => "#aaaaaa",
+                ratatui::style::Color::DarkGray => "#555555",
+                ratatui::style::Color::Red => "#ff5555",
+                ratatui::style::Color::Green => "#55ff55",
+                ratatui::style::Color::Yellow => "#ffff55",
+                ratatui::style::Color::Blue => "#5555ff",
+                ratatui::style::Color::Magenta => "#ff55ff",
+                ratatui::style::Color::Cyan => "#55ffff",
+                _ => default,
+            }
+            .to_string()
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..h {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+        std::fs::write("/tmp/tango-shots/storage-panel.html", html).unwrap();
     }
 
     #[test]

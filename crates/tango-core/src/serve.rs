@@ -3154,6 +3154,8 @@ const IMMEDIATE: &[&str] = &[
     "hygiene_open_all",
     "hygiene_days",
     "hygiene_snooze",
+    "cleanup_plan",
+    "cleanup_run",
     "config_show",
     "trust_status",
     "set_trust",

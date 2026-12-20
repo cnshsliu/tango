@@ -613,16 +613,16 @@ pub fn purge_expired(dir: &Path, retention_days: u64) -> (usize, u64) {
     purge_expired_at(dir, now_ms(), retention_days)
 }
 
-pub fn purge_expired_at(dir: &Path, now_ms: i64, retention_days: u64) -> (usize, u64) {
+/// The trash files whose age has reached `retention_days` — `(id, path, bytes, days)`.
+fn expired_entries(dir: &Path, now_ms: i64, retention_days: u64) -> Vec<(String, std::path::PathBuf, u64, f64)> {
     if retention_days == 0 {
-        return (0, 0);
+        return Vec::new();
     }
     let Ok(rd) = std::fs::read_dir(trash_dir(dir)) else {
-        return (0, 0);
+        return Vec::new();
     };
     let times = trash_times(dir);
-    let mut removed: Vec<String> = Vec::new();
-    let mut bytes = 0u64;
+    let mut out = Vec::new();
     for f in rd.flatten() {
         let name = f.file_name().to_string_lossy().to_string();
         let Some(id) = name.strip_suffix(".jsonl") else {
@@ -641,21 +641,42 @@ pub fn purge_expired_at(dir: &Path, now_ms: i64, retention_days: u64) -> (usize,
                 crate::session::iso_of(UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64))
             }
         };
-        if days_since(&stamp, now_ms).is_some_and(|d| d >= retention_days as f64) {
-            let b = file_bytes(&f.path());
-            if std::fs::remove_file(f.path()).is_ok() {
-                bytes += b;
-                removed.push(id.to_string());
-            }
+        if let Some(days) = days_since(&stamp, now_ms).filter(|d| *d >= retention_days as f64) {
+            out.push((id.to_string(), f.path(), file_bytes(&f.path()), days));
+        }
+    }
+    out.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    out
+}
+
+/// What the recycle bin's retention would remove right now (the dry-run list for the
+/// cleanup panel and `sessions purge --expired`).
+pub fn trash_expired(dir: &Path, now_ms: i64, retention_days: u64) -> Vec<Value> {
+    expired_entries(dir, now_ms, retention_days)
+        .into_iter()
+        .map(|(id, _, bytes, days)| {
+            json!({"id": id, "bytes": bytes, "days": (days * 10.0).round() / 10.0})
+        })
+        .collect()
+}
+
+pub fn purge_expired_at(dir: &Path, now_ms: i64, retention_days: u64) -> (usize, u64) {
+    let gone = expired_entries(dir, now_ms, retention_days);
+    let mut removed: Vec<String> = Vec::new();
+    let mut bytes = 0u64;
+    for (id, path, b, _) in gone {
+        if std::fs::remove_file(&path).is_ok() {
+            bytes += b;
+            removed.push(id);
         }
     }
     if removed.is_empty() {
         return (0, 0);
     }
     // keep the manifest honest: the gone ids leave their trash ops, empty ops disappear
-    let mut ops = trash_ops(dir);
+    let ops = trash_ops(dir);
     let mut kept_ops = Vec::with_capacity(ops.len());
-    for mut op in ops.drain(..) {
+    for mut op in ops {
         if op["op"] == "trash" {
             if let Some(arr) = op["ids"].as_array_mut() {
                 arr.retain(|e| {

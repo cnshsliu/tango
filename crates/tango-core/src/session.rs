@@ -958,7 +958,7 @@ impl SessionStore {
     }
 }
 
-fn file_holds_content(file: &Path) -> bool {
+pub(crate) fn file_holds_content(file: &Path) -> bool {
     let Ok(raw) = std::fs::read_to_string(file) else {
         return false;
     };

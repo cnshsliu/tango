@@ -381,6 +381,80 @@ pub fn sessions_cmd(args: &Args, rest: &[String]) -> Result<i32, String> {
             println!("permanently deleted {n} session(s), {:.1} MB", b as f64 / 1e6);
             Ok(0)
         }
+        "cleanup" => {
+            // the /storage panel from the shell: dry-run by default, --apply deletes
+            let mut apply = false;
+            let mut cats: Vec<String> = Vec::new();
+            for a in &rest[1..] {
+                if a == "--apply" {
+                    apply = true;
+                } else if a == "--dry-run" {
+                    apply = false;
+                } else if !a.starts_with('-') {
+                    cats.push(a.clone());
+                }
+            }
+            if cats.is_empty() {
+                cats.push("all".to_string());
+            }
+            let dir = sessions_dir();
+            let now = crate::cleanup::now_ms();
+            if !apply {
+                let p = crate::cleanup::plan(&dir, None, now);
+                if args.json {
+                    println!("{}", serde_json::to_string(&p).unwrap_or_default());
+                    return Ok(0);
+                }
+                for c in p["categories"].as_array().cloned().unwrap_or_default() {
+                    let id = c["id"].as_str().unwrap_or("");
+                    if !cats.contains(&"all".to_string()) && !cats.contains(&id.to_string()) {
+                        continue;
+                    }
+                    println!(
+                        "  {:<10} {:>4}  {:>7.1} MB",
+                        id,
+                        c["count"].as_u64().unwrap_or(0),
+                        c["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                    );
+                    for it in c["items"].as_array().cloned().unwrap_or_default() {
+                        println!(
+                            "      {}  {:.1} MB",
+                            it["id"].as_str().unwrap_or(""),
+                            it["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                        );
+                    }
+                }
+                println!(
+                    "{}",
+                    dim(&format!(
+                        "dry run: {} item(s), {:.1} MB — add --apply to delete",
+                        p["count"].as_u64().unwrap_or(0),
+                        p["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                    ))
+                );
+                return Ok(0);
+            }
+            let r = crate::cleanup::apply(&dir, None, &cats, now);
+            if args.json {
+                println!("{}", serde_json::to_string(&r).unwrap_or_default());
+            } else {
+                for (k, v) in r["removed"].as_object().into_iter().flatten() {
+                    let n = v["count"].as_u64().unwrap_or(0);
+                    if n > 0 {
+                        println!(
+                            "  cleaned {k}: {n} item(s), {:.1} MB",
+                            v["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                        );
+                    }
+                }
+                println!(
+                    "cleaned {} item(s), {:.1} MB",
+                    r["count"].as_u64().unwrap_or(0),
+                    r["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                );
+            }
+            Ok(0)
+        }
         "help" | "--help" | "-h" => {
             println!("tango sessions — the session manager from the shell");
             println!("  tango sessions list [--idle 7d] [--since 7d] [--state live|closed|archived|trash|pinned] [--cwd dir] [--search text] [--sort activity|created|messages|size] [--json]");
@@ -388,10 +462,11 @@ pub fn sessions_cmd(args: &Args, rest: &[String]) -> Result<i32, String> {
             println!("  tango sessions trash <id|alias>…");
             println!("  tango sessions restore --last | <id>");
             println!("  tango sessions purge --trash <id>… | --expired [--days N]");
+            println!("  tango sessions cleanup [--apply] [empty|trash|snapshots|locks|goals|all…]");
             Ok(0)
         }
         other => Err(format!(
-            "sessions: unknown subcommand \"{other}\" (list | gc | trash | restore | purge | help)"
+            "sessions: unknown subcommand \"{other}\" (list | gc | trash | restore | purge | cleanup | help)"
         )),
     }
 }
