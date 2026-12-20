@@ -609,7 +609,7 @@ answer as `text`, so history is clean too. Already-persisted messages are not re
 `transcript` prefixes it with `(thinking):`, and `session_preview` previews the answer. A TUI
 resuming such a session shows the reasoning as the collapsed `🤖` block instead of the tags.
 
-Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown`, `permission`, `models`, `set_language`,
+Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown` (may carry `discard`: `trash` moves the session file to the recycle bin, `purge` deletes it — applied after the session is closed and its lock released; `/exit --discard` / `/exit --purge` send it), `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
@@ -655,7 +655,7 @@ returns with ↓ past the newest.
 The panel is served by the `sessions` command on the index (`~/.tango/sessions/.index.json`,
 a cache rebuilt on demand) and the overlay marks (`sessions/overlay.json`). Keys are Ctrl
 combos so typing still filters: `ctrl+l` idle threshold, `ctrl+f` state, `ctrl+s` sort,
-`ctrl+v` detail, `ctrl+d` archive, `ctrl+k` pin, `ctrl+y` copy id, `ctrl+x` recycle bin,
+`ctrl+v` detail, `ctrl+d` archive, `ctrl+k` pin, `ctrl+t` edit tags (space/comma separated in the query line; Enter saves, empty clears), `ctrl+y` copy id, `ctrl+x` recycle bin,
 `ctrl+e` permanent delete (two presses), `ctrl+u` restore from the bin, `ctrl+g` bulk (dry
 run, then confirm), `ctrl+z` undo, `ctrl+a` all projects, `ctrl+b` this branch, `ctrl+r`
 rename, `space` preview, `enter` switch. Idle means the newest `ts` in the log (a rename adds
@@ -680,7 +680,8 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
 `/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
 (aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
-`/help`, `/exit`.
+`/help`, `/exit` (with `--discard` the session goes to the recycle bin on the way out, `--purge`
+deletes it for good; both are the `shutdown` frame's `discard` field; `:q` is the same command).
 
 ## Config
 

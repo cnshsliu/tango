@@ -1042,6 +1042,9 @@ struct Picker {
     branch_only: bool,
     /// Ctrl+R in progress: the session id being renamed (query holds the name)
     renaming: Option<String>,
+    /// Ctrl+T in progress: the session id whose tags are being edited (query holds them,
+    /// space- or comma-separated)
+    tagging: Option<String>,
     /// model picker: the reasoning levels each model takes (id → levels, from serve), and the
     /// level chosen for it with ←→ (id → level; absent = off, the endpoint's default). The
     /// choice rides along with Enter: `set_model { modelId, effort }`.
@@ -1077,6 +1080,7 @@ impl Picker {
             all_projects: false,
             branch_only: false,
             renaming: None,
+            tagging: None,
             efforts: std::collections::HashMap::new(),
             effort_pick: std::collections::HashMap::new(),
             session_rows: std::collections::HashMap::new(),
@@ -1709,7 +1713,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "查看/设置推理力度 · 档位随当前模型而定",
         "Show or set the reasoning effort · the levels are the current model's",
     ),
-    ("/exit", "退出", "Exit"),
+    (
+        "/exit [--discard|--purge]",
+        "退出 · --discard 把会话移入回收站，--purge 永久删除",
+        "Exit · --discard moves the session to the recycle bin, --purge deletes it for good",
+    ),
     (
         "/export [md|html]",
         "导出完整会话（含被回滚的未来）为本地文件",
@@ -4036,6 +4044,9 @@ pub struct App {
     pub restart: Option<RestartRequest>,
     /// serve respawn request for the main loop: Some(Some(id)) resumes, Some(None) starts fresh
     pub respawn: Option<Option<String>>,
+    /// `/exit --discard` / `/exit --purge`: what serve does with this session's file on the
+    /// way out — `"trash"` (the recycle bin, restorable) or `"purge"` (deleted for good)
+    pub discard_on_exit: Option<&'static str>,
     /// set while a /handoff or /takeover session list is in flight: picker purpose
     session_pick: Option<PickerKind>,
     /// `/handoff --full` without a session: the picked target gets the full transcript
@@ -4260,6 +4271,7 @@ impl App {
             context_window: 0,
             quit: false,
             respawn: None,
+            discard_on_exit: None,
             restart: None,
             session_holds_content: false,
             prompt_sent: false,
@@ -8916,7 +8928,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return;
         }
         match head {
-            "/exit" | "/quit" | ":q" => self.quit = true,
+            "/exit" | "/quit" | ":q" => match rest.trim().to_lowercase().as_str() {
+                "" => self.quit = true,
+                "--discard" | "--trash" => {
+                    self.discard_on_exit = Some("trash");
+                    self.quit = true;
+                }
+                "--purge" => {
+                    self.discard_on_exit = Some("purge");
+                    self.quit = true;
+                }
+                _ => self.push(
+                    t(
+                        "/exit [--discard|--purge] · --discard 退出并把此会话移入回收站（tango sessions restore --last 恢复） · --purge 退出并永久删除",
+                        "/exit [--discard|--purge] · --discard exits and moves this session to the recycle bin (tango sessions restore --last restores it) · --purge exits and deletes it for good",
+                    ),
+                    Tone::Error,
+                ),
+            },
             "/restart" => {
                 // `/restart now` is the one-keystroke version of "esc, then /restart": it cancels
                 // the running round and restarts on the new binary without waiting for the turn to
@@ -12882,7 +12911,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 return;
             }
         }
-        if ctrl && k.code == KeyCode::Char('t') {
+        if ctrl
+            && k.code == KeyCode::Char('t')
+            && !self
+                .picker
+                .as_ref()
+                .is_some_and(|p| p.kind == PickerKind::Session)
+        {
             self.open_transcript();
             return;
         }
@@ -13096,7 +13131,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         && c != 'r'
                         && scoped
                         && self.picker.as_ref().is_some_and(|p| {
-                            p.kind == PickerKind::Session && p.renaming.is_none()
+                            p.kind == PickerKind::Session
+                                && p.renaming.is_none()
+                                && p.tagging.is_none()
                         }) =>
                 {
                     let id = self
@@ -13182,6 +13219,29 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                     ],
                                 );
                                 self.pending.push((rid, Pending::SessionOp));
+                            }
+                        }
+                        // ctrl+t: edit the tags — the query starts with the current ones
+                        // (space- or comma-separated); Enter saves, empty clears
+                        't' => {
+                            if let Some(id) = id {
+                                let existing = self
+                                    .picker
+                                    .as_ref()
+                                    .and_then(|p| p.session_rows.get(&id))
+                                    .and_then(|r| r["tags"].as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|t| t.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join(" ")
+                                    })
+                                    .unwrap_or_default();
+                                if let Some(p) = self.picker.as_mut() {
+                                    p.tagging = Some(id);
+                                    p.query = existing;
+                                    p.sel = 0;
+                                }
                             }
                         }
                         // ctrl+k: pin / unpin
@@ -13339,7 +13399,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 KeyCode::Char(' ')
                     if !ctrl
                         && scoped
-                        && self.picker.as_ref().is_some_and(|p| p.renaming.is_none()) =>
+                        && self
+                            .picker
+                            .as_ref()
+                            .is_some_and(|p| p.renaming.is_none() && p.tagging.is_none()) =>
                 {
                     if let Some(id) = self
                         .picker
@@ -13435,9 +13498,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 KeyCode::Esc => {
                     self.editlast_armed = false;
-                    // cancel an in-progress rename without closing the picker
+                    // cancel an in-progress rename or tag edit without closing the picker
                     if let Some(p) = self.picker.as_mut()
-                        && p.renaming.take().is_some()
+                        && (p.renaming.take().is_some() || p.tagging.take().is_some())
                     {
                         p.query.clear();
                         return;
@@ -13453,6 +13516,31 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.picker = None;
                 }
                 KeyCode::Enter | KeyCode::Tab => {
+                    // commit a tag edit: comma- or space-separated tags; empty clears them
+                    let tagging = self.picker.as_ref().and_then(|p| p.tagging.clone());
+                    if let Some(session) = tagging {
+                        let tags: Vec<String> = self
+                            .picker
+                            .as_ref()
+                            .map(|p| {
+                                p.query
+                                    .split(|c: char| c == ',' || c.is_whitespace())
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        self.picker = None;
+                        let rid = serve.command(
+                            "session_tags",
+                            vec![
+                                ("session", Value::String(session)),
+                                ("tags", json!(tags)),
+                            ],
+                        );
+                        self.pending.push((rid, Pending::SessionOp));
+                        return;
+                    }
                     // commit a rename instead of accepting the pick
                     let rename = self.picker.as_ref().and_then(|p| p.renaming.clone());
                     if let Some(session) = rename {
@@ -15803,6 +15891,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                         if kept > 0 { Tone::Warning } else { Tone::Muted },
                                     );
                                 }
+                            } else if d.get("tags").is_some() {
+                                let tags: Vec<&str> = d["tags"]
+                                    .as_array()
+                                    .map(|a| a.iter().filter_map(|t| t.as_str()).collect())
+                                    .unwrap_or_default();
+                                self.push(
+                                    if tags.is_empty() {
+                                        t("🏷 标签已清空", "🏷 Tags cleared").to_string()
+                                    } else {
+                                        tr!(
+                                            "🏷 标签已更新：{}" | "🏷 Tags updated: {}",
+                                            tags.join(" ")
+                                        )
+                                    },
+                                    Tone::Success,
+                                );
                             } else if let Some(v) = d.get("restored").and_then(|v| v.as_u64()) {
                                 self.push(
                                     tr!("↩ 已恢复 {} 个会话" | "↩ Restored {} session(s)", v),
@@ -18235,8 +18339,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         };
         if p.kind == PickerKind::Session {
             t(
-                "输入 过滤 · ↑↓ 选 · enter 打开 · space 预览 · ctrl+v 详情 · ctrl+l 闲置 · ctrl+f 状态 · ctrl+s 排序 · ctrl+x 回收站 · ctrl+e 永久删除 · ctrl+d 归档 · ctrl+k 置顶 · ctrl+g 批量 · ctrl+z 撤销 · ctrl+a 全部项目 · ctrl+b 本分支 · ctrl+r 改名 · ctrl+y 复制 id · esc 取消",
-                "Type to filter · ↑↓ pick · enter open · space preview · ctrl+v detail · ctrl+l idle · ctrl+f state · ctrl+s sort · ctrl+x trash · ctrl+e delete forever · ctrl+d archive · ctrl+k pin · ctrl+g bulk · ctrl+z undo · ctrl+a all projects · ctrl+b this branch · ctrl+r rename · ctrl+y copy id · esc cancel",
+                "输入 过滤 · ↑↓ 选 · enter 打开 · space 预览 · ctrl+v 详情 · ctrl+l 闲置 · ctrl+f 状态 · ctrl+s 排序 · ctrl+x 回收站 · ctrl+e 永久删除 · ctrl+d 归档 · ctrl+k 置顶 · ctrl+t 标签 · ctrl+g 批量 · ctrl+z 撤销 · ctrl+a 全部项目 · ctrl+b 本分支 · ctrl+r 改名 · ctrl+y 复制 id · esc 取消",
+                "Type to filter · ↑↓ pick · enter open · space preview · ctrl+v detail · ctrl+l idle · ctrl+f state · ctrl+s sort · ctrl+x trash · ctrl+e delete forever · ctrl+d archive · ctrl+k pin · ctrl+t tags · ctrl+g bulk · ctrl+z undo · ctrl+a all projects · ctrl+b this branch · ctrl+r rename · ctrl+y copy id · esc cancel",
             )
         } else if p.kind == PickerKind::Cwd {
             t(
@@ -21814,15 +21918,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 })
                 .collect();
             if p.filterable() {
-                let mut search = format!(
-                    " {}: {}",
-                    if p.kind == PickerKind::Cwd {
-                        t("目录", "Directory")
-                    } else {
-                        t("搜索", "Search")
-                    },
-                    p.query
-                );
+                let label = if p.tagging.is_some() {
+                    t("标签 (空格/逗号分隔)", "Tags (space/comma separated)")
+                } else if p.renaming.is_some() {
+                    t("重命名", "Rename")
+                } else if p.kind == PickerKind::Cwd {
+                    t("目录", "Directory")
+                } else {
+                    t("搜索", "Search")
+                };
+                let mut search = format!(" {label}: {}", p.query);
                 if p.kind == PickerKind::Session {
                     // the manager's chips ride on the search line: idle · state · sort · total
                     if let Some(d) = p.session_idle {
@@ -23085,14 +23190,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     pub fn exit_note(&self) -> Option<String> {
         if self.session_full.is_empty() {
-            None
-        } else {
-            Some(tr!(
+            return None;
+        }
+        match self.discard_on_exit {
+            Some("purge") => None,
+            Some("trash") => Some(tr!(
+                "session {} · 已移入回收站 · 恢复：tango sessions restore --last"
+                    | "session {} · moved to the recycle bin · restore: tango sessions restore --last",
+                self.session_full
+            )),
+            _ => Some(tr!(
                 "session {} · 恢复：tango --resume {}"
                     | "session {} · to resume: tango --resume {}",
                 self.session_full,
                 short_session(&self.session_full)
-            ))
+            )),
         }
     }
 
@@ -27148,6 +27260,65 @@ mod tests {
         assert_eq!(sent["cmd"], "session_purge");
         assert_eq!(sent["sessions"], json!(["trash-1"]));
         assert_eq!(sent["fromTrash"], false);
+    }
+
+    #[test]
+    fn session_manager_ctrl_t_edits_tags() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 1, "sessions": [
+                {"id": "tag-1", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "x", "current": false, "branch": "", "tags": ["tknet"]}
+            ]}),
+        );
+        // ctrl+t starts editing with the current tags in the query
+        ctrl_key(&mut app, 't', &mut serve);
+        assert_eq!(app.picker.as_ref().unwrap().tagging.as_deref(), Some("tag-1"));
+        assert_eq!(app.picker.as_ref().unwrap().query, "tknet");
+        // type more tags and commit with Enter
+        for c in " old,api".chars() {
+            app.key(
+                crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE),
+                &mut serve,
+            );
+        }
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            &mut serve,
+        );
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_tags");
+        assert_eq!(sent["session"], "tag-1");
+        assert_eq!(sent["tags"], json!(["tknet", "old", "api"]));
+        assert!(app.picker.is_none(), "the picker closes after saving tags");
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"session": "tag-1", "tags": ["tknet", "old", "api"]}}),
+            &mut serve,
+        );
+        assert!(app.lines.last().unwrap().text.contains("tknet"), "a toast names the tags");
+        let refresh: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(refresh["cmd"], "sessions", "the list refreshes after saving");
+
+        // Esc cancels editing without sending anything
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 1, "sessions": [
+                {"id": "tag-2", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "x", "current": false, "branch": "", "tags": ["a"]}
+            ]}),
+        );
+        ctrl_key(&mut app, 't', &mut serve);
+        let before = serve.sent.len();
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut serve);
+        assert_eq!(serve.sent.len(), before, "Esc sends nothing");
+        assert!(app.picker.is_some(), "Esc leaves the picker open");
+        assert!(app.picker.as_ref().unwrap().tagging.is_none());
+        assert_eq!(app.picker.as_ref().unwrap().query, "");
     }
 
     #[test]
@@ -35247,7 +35418,7 @@ mod tests {
                 {"id": "0ad2040a-8182-4c55-9a0e-000000000002", "createdAt": "2026-12-19T09:00",
                  "ago": "昨天", "messages": 120, "cwd": "/Users/lucas/tango", "name": "Model 列表按分组展示",
                  "topic": "x", "current": false, "branch": "main",
-                 "live": false, "pinned": true, "archived": false, "tags": [], "idleDays": 1.2,
+                 "live": false, "pinned": true, "archived": false, "tags": ["tknet", "ui"], "idleDays": 1.2,
                  "costKnown": true, "costUsd": 3.10, "hasGoal": false},
                 {"id": "7c1e9b0a-33f1-4c55-9a0e-000000000003", "createdAt": "2026-12-10T09:00",
                  "ago": "10 天前", "messages": 8, "cwd": "/Users/lucas/dev/token-gen", "name": "",
@@ -35302,6 +35473,35 @@ mod tests {
         html.push_str("</body></html>");
         std::fs::create_dir_all("/tmp/tango-shots").unwrap();
         std::fs::write("/tmp/tango-shots/session-manager.html", html).unwrap();
+
+        // the tag edit state: ctrl+t on the pinned row (its tags fill the query line)
+        app.picker.as_mut().unwrap().sel = 1;
+        app.key(
+            crossterm::event::KeyEvent::new(
+                KeyCode::Char('t'),
+                KeyModifiers::CONTROL,
+            ),
+            &mut serve,
+        );
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..h {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::write("/tmp/tango-shots/session-manager-tags.html", html).unwrap();
     }
 
     #[test]
@@ -39754,6 +39954,49 @@ mod tests {
         let note = app.exit_note().expect("note once serve handshook");
         assert!(note.contains("a1b2c3d4e5f67890"), "full session id: {note}");
         assert!(note.contains("tango --resume a1b2c3d4e5f67890"), "{note}");
+    }
+
+    #[test]
+    fn exit_discard_and_purge_arm_the_fate_and_quit() {
+        for cmd in ["/exit --discard", "/quit --discard", ":q --discard", "/exit --trash"] {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            app.session_full = "a1b2c3d4e5f67890".into();
+            app.run_slash(cmd, &mut serve);
+            assert!(app.quit, "{cmd} quits");
+            assert_eq!(app.discard_on_exit, Some("trash"), "{cmd}");
+            let note = app.exit_note().expect("a note: the session went to the recycle bin");
+            assert!(note.contains("tango sessions restore --last"), "{cmd}: {note}");
+        }
+        for cmd in ["/exit --purge", "/quit --purge", ":q --purge"] {
+            let mut app = App::new();
+            let mut serve = Serve::mock();
+            app.session_full = "a1b2c3d4e5f67890".into();
+            app.run_slash(cmd, &mut serve);
+            assert!(app.quit, "{cmd} quits");
+            assert_eq!(app.discard_on_exit, Some("purge"), "{cmd}");
+            assert!(app.exit_note().is_none(), "{cmd}: nothing to resume");
+        }
+        // bare /exit keeps the session, exactly as before
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/exit", &mut serve);
+        assert!(app.quit && app.discard_on_exit.is_none());
+    }
+
+    #[test]
+    fn exit_rejects_an_unknown_flag_instead_of_quitting() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/exit --bogus", &mut serve);
+        assert!(!app.quit, "an unknown flag must not quit silently");
+        assert!(app.discard_on_exit.is_none());
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("/exit [--discard|--purge]")),
+            "{:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        assert!(serve.sent.is_empty(), "nothing sent to serve");
     }
 
     #[test]
