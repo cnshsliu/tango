@@ -223,10 +223,14 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
     let mut body = json!({
         "model": spec["model"],
         "max_tokens": max_tokens,
-        "system": [{"type": "text", "text": req["system"], "cache_control": {"type": "ephemeral"}}],
         "messages": to_anthropic_messages(req["messages"].as_array().unwrap_or(&vec![])),
         "stream": true
     });
+    // a request with no system prompt (the /solo side question: the user's text alone) sends no
+    // system block at all instead of an empty one the API would reject
+    if let Some(s) = req["system"].as_str() {
+        body["system"] = json!([{"type": "text", "text": s, "cache_control": {"type": "ephemeral"}}]);
+    }
     if req["flowJudge"] == true {
         body["thinking"] = json!({"type":"disabled"});
     } else if let Some(effort) = req.get("effort").and_then(Value::as_str) {
@@ -441,6 +445,19 @@ mod tests {
         assert!(b.get("flowJudge").is_none());
         req.as_object_mut().unwrap().remove("flowJudge");
         assert!(request_body(&spec, &req).get("thinking").is_none());
+    }
+
+    /// A request with no `system` (the /solo side question: the text alone) sends no system
+    /// block — not one with a null text the API would reject.
+    #[test]
+    fn a_request_without_a_system_prompt_has_no_system_block() {
+        let spec = json!({"model":"claude-sonnet-4-5"});
+        let req = json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[]});
+        let b = request_body(&spec, &req);
+        assert!(b.get("system").is_none(), "{b}");
+        assert_eq!(b["messages"][0]["role"], json!("user"));
+        let with_system = request_body(&spec, &json!({"system":"s","messages":[],"tools":[]}));
+        assert_eq!(with_system["system"][0]["text"], json!("s"));
     }
 
     #[test]

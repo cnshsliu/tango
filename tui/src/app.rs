@@ -1133,6 +1133,7 @@ fn slash_pairs() -> Vec<(&'static str, &'static str)> {
 const WAITS_FOR_TURN: &[&str] = &[
     "/compact",
     "/btw",
+    "/solo",
     "/recap",
     "/review",
     "/security-review",
@@ -1376,6 +1377,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Ask a side question about the current context; it is not written to the session",
     ),
     (
+        "/solo <prompt>",
+        "无上下文单独发送这条提示词：不带历史、系统提示词和工具，答案在只读查看器里，不写入会话",
+        "Send just this prompt with no context at all — no history, system prompt or tools; the answer opens in a read-only viewer and is not saved",
+    ),
+    (
         "/todo [text|编号|rm 编号|clear|update|show|hide]",
         "记一条**明确的待办事项**（/todo 买菜）· /todo 2 直接去做第 2 条 · /todo rm 2 移出第 2 条 · /todo clear 清空全部（再发一次确认）· /todo update 让模型复核整份清单 · 只收要做的事：提问和「要不要我…」式的提议不入列",
         "Add an explicit to-do (/todo buy milk) · /todo 2 works that row · /todo rm 2 drops row 2 · /todo clear empties the list (send it twice) · /todo update has the model review the list · tasks only: a question, or a “shall I…?” offer, never lands on the list",
@@ -1394,6 +1400,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/clear",
         "开始新会话并清空上下文",
         "Start a new session with cleared context",
+    ),
+    (
+        "/cut <prompt>",
+        "先 /clear 开始新会话，再把 <prompt> 作为新会话的第一条发出去",
+        "Run /clear first (a new session), then send <prompt> as its first prompt",
     ),
     (
         "/compact",
@@ -3452,6 +3463,9 @@ pub struct App {
     /// slash commands serve runs only once the running turn is over (WAITS_FOR_TURN), typed
     /// while it ran: sent in the order typed when it ends
     deferred: Vec<String>,
+    /// `/cut <prompt>`: the prompt to send once the fresh session's `hello` arrives (the first
+    /// prompt of the session `/clear` just opened)
+    cut_prompt: Option<String>,
     /// /queue manager open, inside the input box (clickable per-item actions)
     queue_manage: bool,
     /// keyboard-selected row in the /queue manager
@@ -3806,6 +3820,7 @@ impl App {
             local_queue: Vec::new(),
             steering: std::collections::HashMap::new(),
             deferred: Vec::new(),
+            cut_prompt: None,
             queue_manage: false,
             queue_sel: 0,
             todo_sel: 0,
@@ -8481,6 +8496,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 );
                 self.switch_session(None);
             }
+            "/cut" => {
+                if rest.is_empty() {
+                    self.push(
+                        t("用法：/cut <prompt>", "usage: /cut <prompt>"),
+                        Tone::Muted,
+                    );
+                } else {
+                    // the new session's serve is respawned below; the prompt goes out with its
+                    // first `hello`, so it is the first turn of the session /clear just opened
+                    self.cut_prompt = Some(rest.to_string());
+                    self.push(
+                        t(
+                            "↻ 新会话（已清空上下文）…",
+                            "↻ new session (context cleared)…",
+                        ),
+                        Tone::Muted,
+                    );
+                    self.switch_session(None);
+                }
+            }
             "/focus" => {
                 self.focus = !self.focus;
                 self.last_visual_total = 0;
@@ -10141,6 +10176,25 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.btw_id = Some(id);
                     let title = tr!(
                         "临时提问 · {}" | "By the way · {}",
+                        rest.chars().take(40).collect::<String>()
+                    );
+                    self.btw_title = Some(title.clone());
+                    self.viewer = Some(Viewer::read_only(title, ""));
+                    self.busy = true; // ctrl+c must be able to abort a slow side question
+                }
+            }
+            "/solo" => {
+                if rest.is_empty() {
+                    self.push(
+                        t("用法：/solo <prompt>", "usage: /solo <prompt>"),
+                        Tone::Muted,
+                    );
+                } else {
+                    let id = serve.command("solo", vec![("text", Value::String(rest.into()))]);
+                    self.pending.push((id, Pending::Btw));
+                    self.btw_id = Some(id);
+                    let title = tr!(
+                        "单独提问 · {}" | "Solo · {}",
                         rest.chars().take(40).collect::<String>()
                     );
                     self.btw_title = Some(title.clone());
@@ -14113,6 +14167,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 // the idle rule's commit/push labels start from the real state
                 self.refresh_git_state(serve);
+                // `/cut <prompt>`: the fresh session just said hello — send the prompt it was
+                // cut for as that session's first prompt
+                if let Some(prompt) = self.cut_prompt.take() {
+                    self.submit_text(serve, prompt, Vec::new());
+                }
             }
             ServeFrame::Stream(s) => {
                 let ev = s.event;
@@ -24727,6 +24786,90 @@ mod tests {
         );
         assert_eq!(app.viewer.as_ref().unwrap().text, "complete side answer");
         assert!(app.lines.is_empty());
+    }
+
+    /// `/solo <prompt>`: the prompt alone, no context — served by the `solo` command, streamed
+    /// into the same read-only side viewer as /btw and never written to the session.
+    #[test]
+    fn solo_sends_only_the_prompt_and_renders_in_the_side_viewer() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/solo what is 2+2?", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "solo");
+        assert_eq!(sent["text"], "what is 2+2?");
+        assert!(app.viewer.as_ref().unwrap().read_only);
+        assert!(app.lines.is_empty());
+        app.frame(
+            json!({
+                "type": "btw_stream", "id": sent["id"],
+                "event": {"type": "text", "delta": "4"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "4");
+        app.frame(
+            json!({
+                "type": "result", "id": sent["id"], "ok": true,
+                "data": {"text": "4"}
+            }),
+            &mut serve,
+        );
+        assert_eq!(app.viewer.as_ref().unwrap().text, "4");
+        assert!(app.lines.is_empty());
+        // bare: usage only, no command
+        serve.sent.clear();
+        app.run_slash("/solo", &mut serve);
+        assert!(serve.sent.is_empty(), "{:?}", serve.sent);
+        assert!(app
+            .lines
+            .iter()
+            .any(|l| l.text.contains("用法") || l.text.contains("usage")));
+    }
+
+    /// `/cut <prompt>`: /clear first (a fresh session), then the prompt goes out as its first
+    /// turn only once the new serve's `hello` is in.
+    #[test]
+    fn cut_clears_first_then_sends_the_prompt_with_the_new_session_hello() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.session_full = "old-0001".into();
+        app.push("old context", Tone::Muted);
+        app.run_slash("/cut hello there", &mut serve);
+        assert_eq!(app.respawn, Some(None), "cut clears first (a new session)");
+        assert!(
+            serve.sent.iter().all(|s| {
+                serde_json::from_str::<Value>(s).unwrap()["cmd"].as_str() != Some("prompt")
+            }),
+            "no prompt before the new serve is up: {:?}",
+            serve.sent
+        );
+        assert_eq!(app.cut_prompt.as_deref(), Some("hello there"));
+        app.frame(
+            json!({
+                "type": "hello", "sessionId": "new-0002", "model": "mock/mock",
+                "mode": "ask", "editor": "vim", "keys": {}, "tools": []
+            }),
+            &mut serve,
+        );
+        assert!(app.cut_prompt.is_none(), "consumed once");
+        let prompt = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["cmd"] == "prompt")
+            .expect("the prompt went out after hello");
+        assert_eq!(prompt["text"], "hello there");
+        // bare: usage only, no respawn
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/cut", &mut serve);
+        assert_eq!(app.respawn, None);
+        assert!(serve.sent.is_empty(), "{:?}", serve.sent);
+        assert!(app
+            .lines
+            .iter()
+            .any(|l| l.text.contains("用法") || l.text.contains("usage")));
     }
 
     /// Side questions (/btw, /recap) stream over the same transport as a turn, so a hub retry

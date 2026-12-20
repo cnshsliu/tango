@@ -20,7 +20,7 @@ const NO_DIFF: &str = "(no diff for those paths)";
 impl Serve {
     pub(super) fn ask_cmds(&self, agent: &mut A, cmd: &Value, name: &str) -> bool {
         match name {
-            "btw" | "recap" => {
+            "btw" | "recap" | "solo" => {
                 let text = if name == "recap" {
                     "用一两句话总结当前对话到目前为止的要点，直接给出总结，不要任何前缀。"
                         .to_string()
@@ -28,20 +28,27 @@ impl Serve {
                     arg(cmd, "text")
                 };
                 if crate::jsstr::trim(&text).is_empty() {
-                    self.fail(cmd, "btw: empty text");
+                    self.fail(cmd, format!("{name}: empty text"));
                     return true;
                 }
                 self.flow.lock().unwrap().running_text = Some(if name == "recap" {
                     "/recap".into()
+                } else if name == "solo" {
+                    "/solo".into()
                 } else {
                     text.clone()
                 });
                 let (out, id) = (self.out.clone(), cmd["id"].clone());
-                let r = agent.ask(&text, &mut |ev: &Value| {
+                let mut on_event = |ev: &Value| {
                     if ev["type"] != "done" {
                         out.send(json!({"type": "btw_stream", "id": id, "event": ev}));
                     }
-                });
+                };
+                let r = if name == "solo" {
+                    agent.ask_solo(&text, &mut on_event)
+                } else {
+                    agent.ask(&text, &mut on_event)
+                };
                 match r {
                     Ok(m) if name == "recap" => self.ok(cmd, json!({"text": texts(&m)})),
                     Ok(m) => self.ok(cmd, json!({"text": texts(&m), "stopReason": m["stopReason"].as_str().unwrap_or("stop")})),

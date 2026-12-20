@@ -2708,6 +2708,42 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         self.ask_with(text, &mut |_| {}, false)
     }
 
+    /// A side question with NO context at all (`/solo <prompt>`): the prompt alone — no history,
+    /// no system prompt, no tools. The request carries only the user's text.
+    pub fn ask_solo(
+        &mut self,
+        text: &str,
+        on_event: &mut dyn FnMut(&Value),
+    ) -> Result<Value, ModelError> {
+        let messages = vec![json!({"role":"user","content":[{"type":"text","text":text}]})];
+        let mut req = json!({"messages": messages, "tools": []});
+        if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
+            req["maxTokens"] = mt.clone();
+        }
+        match self.stream_model(&req, on_event) {
+            Ok(message) => {
+                let usage = if message["usage"].is_object() {
+                    message["usage"].clone()
+                } else {
+                    json!({"input":0,"output":0})
+                };
+                let cost = cost_usd(&self.model(), &usage);
+                self.add_cost(cost);
+                let (model_id, seconds) = self.request_sample.take().unwrap_or_default();
+                let te = json!({"stopReason": message["stopReason"].as_str().unwrap_or("stop"), "usage": usage, "costUsd": cost, "main": false, "seconds": seconds, "modelId": model_id});
+                self.emit("turn_end", te);
+                Ok(message)
+            }
+            Err(e) => {
+                if self.aborted() || matches!(e, ModelError::Aborted) {
+                    return Ok(json!({"role":"assistant","content":[],"stopReason":"aborted"}));
+                }
+                self.emit("error", json!({"error": e.message()}));
+                Err(e)
+            }
+        }
+    }
+
     fn ask_with(
         &mut self,
         text: &str,

@@ -424,9 +424,21 @@ pub fn request_body(spec: &Value, req: &Value) -> Value {
         .and_then(Value::as_u64)
         .or_else(|| spec.get("maxTokens").and_then(Value::as_u64))
         .unwrap_or(8192);
+    let mut msgs = to_openai_messages(
+        req["system"].as_str().unwrap_or(""),
+        req["messages"].as_array().unwrap_or(&vec![]),
+        system_role,
+    );
+    // a request with no system prompt (the /solo side question: the user's text alone) sends no
+    // system message at all — an empty one is still a message the model has to read
+    if !req["system"].is_string()
+        && msgs.first().is_some_and(|m| m["role"] == json!(system_role))
+    {
+        msgs.remove(0);
+    }
     let mut body = json!({
         "model": spec["model"],
-        "messages": to_openai_messages(req["system"].as_str().unwrap_or(""), req["messages"].as_array().unwrap_or(&vec![]), system_role),
+        "messages": msgs,
         "stream": true,
         "stream_options": {"include_usage": true}
     });
@@ -494,6 +506,22 @@ mod tests {
         let unsupported = request_body(&json!({"model":"o3"}), &judge);
         assert!(unsupported.get("reasoning_effort").is_none());
         assert!(unsupported.get("thinking").is_none());
+    }
+
+    /// A request with no `system` (the /solo side question: the text alone) sends no system
+    /// message at all; a request with one keeps it as before.
+    #[test]
+    fn a_request_without_a_system_prompt_sends_no_system_message() {
+        let spec = json!({"id":"m","model":"gpt-x","baseUrl":"https://gw.example/v1"});
+        let req = json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[]});
+        let b = request_body(&spec, &req);
+        let msgs = b["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 1, "{b}");
+        assert_eq!(msgs[0]["role"], json!("user"));
+        assert_eq!(msgs[0]["content"][0]["text"], json!("hi"));
+        let with_system = request_body(&spec, &json!({"system":"s","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"tools":[]}));
+        assert_eq!(with_system["messages"][0]["role"], json!("system"));
+        assert_eq!(with_system["messages"][0]["content"], json!("s"));
     }
 
     #[test]
