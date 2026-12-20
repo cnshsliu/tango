@@ -1821,8 +1821,10 @@ fn connect_mcp(
 /// Jobs for the worker thread (the serial queue).
 pub enum Job {
     Cmd(Value, u64, bool),
-    /// close: SessionEnd hooks, then (for `shutdown`) answer and exit
-    End(String, Option<Value>),
+    /// close: SessionEnd hooks, then (for `shutdown`) answer and exit. The third field is the
+    /// session's fate on the way out: `Some("trash")` moves its file to the recycle bin,
+    /// `Some("purge")` deletes it — after the session is closed and its lock released.
+    End(String, Option<Value>, Option<String>),
     /// signalled when the queue reaches it (the /loop timer re-arms after its tick ran)
     Notify(mpsc::Sender<()>),
     /// a keep-alive ask on the worker (session warming)
@@ -3333,7 +3335,7 @@ fn run_serve(
                 f.gen += 1;
             }
             sv2.stop_loop();
-            let _ = tx2.send(Job::End("sigterm".into(), None));
+            let _ = tx2.send(Job::End("sigterm".into(), None, None));
         });
     }
     let svw = sv.clone();
@@ -3371,7 +3373,7 @@ fn run_serve(
                 }
                 Job::Warm => svw.warm(&mut agent),
                 Job::Predict => svw.predict(),
-                Job::End(reason, id) => {
+                Job::End(reason, id, discard) => {
                     // P0-3: the session's bill, so a long session ends by saying what it cost
                     // rather than leaving the number to the provider's statement. Only when
                     // something was actually spent, and never for an unpriced model (a confident
@@ -3393,6 +3395,21 @@ fn run_serve(
                     }
                     agent.end(&reason);
                     cleanup();
+                    // `/exit --discard` / `/exit --purge`: the session is closed and its lock
+                    // released, so the file can be trashed or deleted now
+                    if let Some(fate) = discard {
+                        let sid = svw.st().id.clone();
+                        let dir = sessions_dir();
+                        let done = if fate == "purge" {
+                            crate::session_index::purge_sessions(&dir, std::slice::from_ref(&sid))
+                                .map(|_| ())
+                        } else {
+                            crate::session_index::trash(&dir, std::slice::from_ref(&sid)).map(|_| ())
+                        };
+                        if let Err(e) = done {
+                            svw.out.send(json!({"type": "error", "message": format!("session {fate}: {e}")}));
+                        }
+                    }
                     if let Some(id) = id {
                         svw.out
                             .send(json!({"type": "result", "id": id, "ok": true, "data": {}}));
@@ -3406,7 +3423,7 @@ fn run_serve(
     sv.read_loop(&tx);
     sv.warming.lock().unwrap().closing = true;
     sv.stop_loop();
-    let _ = tx.send(Job::End("eof".into(), None));
+    let _ = tx.send(Job::End("eof".into(), None, None));
     let _ = worker.join();
     0
 }
@@ -3659,7 +3676,13 @@ impl Serve {
                 self.interrupt();
                 let reason = cmd["reason"].as_str().unwrap_or("exit").to_string();
                 let id = cmd.get("id").filter(|v| !v.is_null()).cloned();
-                let _ = tx.send(Job::End(reason, id));
+                // `discard`: what happens to this session's file once it is closed —
+                // "trash" moves it to the recycle bin, "purge" deletes it (anything else: keep)
+                let discard = cmd["discard"]
+                    .as_str()
+                    .filter(|d| matches!(*d, "trash" | "purge"))
+                    .map(String::from);
+                let _ = tx.send(Job::End(reason, id, discard));
             }
             "interrupt" => {
                 self.interrupt();

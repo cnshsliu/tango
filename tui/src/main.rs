@@ -463,7 +463,7 @@ fn run(
             model: app.model().to_string(),
         })
     } else {
-        serve.shutdown("exit");
+        serve.shutdown_with("exit", app.discard_on_exit);
         // hand the user the way back before the process goes away
         Ok(Exit::Quit(app.exit_note()))
     }
