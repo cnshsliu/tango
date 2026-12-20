@@ -3499,8 +3499,6 @@ pub struct App {
     choices_collapsed: bool,
     /// clickable option rows of the choices panel (rect → option index), rebuilt every draw
     choice_rows: Vec<(Rect, usize)>,
-    /// first option index drawn when the choices panel is taller than the space available
-    choice_scroll: usize,
     /// unanswered choices + side suggestions, handled per-item via /todo
     todos: Vec<TodoItem>,
     /// the note sent to be worked: it stays in the list until the model's reply carries
@@ -3834,7 +3832,6 @@ impl App {
             choices: None,
             choices_collapsed: false,
             choice_rows: Vec::new(),
-            choice_scroll: 0,
             todos: Vec::new(),
             working_todo: None,
             notes_loaded: false,
@@ -19994,9 +19991,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     y += 1;
                 }
             }
-            // keep the selected option reachable when the panel is taller than the space:
-            // scroll by option index, never silently leave the highlighted row off-screen
-            let reserve = 1 + u16::from(!c.predicted && !c.quick);
+            // keep the selected row reachable when the panel is taller than the space:
+            // scroll by option index, never silently leave the highlighted row off-screen.
+            // The explain row below the options is selectable too (index `options.len()`):
+            // it lies below them, so it is on screen only when the options above it fit
+            // (the budget already reserves its row and the own-answer line under it).
+            // The scroll is derived from the selection every frame — starting from the
+            // top — so a taller terminal (or picking the explain row) brings the options
+            // back instead of keeping an old, deeper window.
+            let show_explain = !c.predicted && !c.quick;
+            let reserve = 1 + u16::from(show_explain);
             let budget = inner.bottom().saturating_sub(y).saturating_sub(reserve);
             let opt_height = |opt: &ChoiceOption| {
                 let head_w = (5 + usize::from(c.options.len() >= 10)) as u16;
@@ -20014,10 +20018,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 }
                 h
             };
-            let mut scroll = self.choice_scroll.min(c.options.len().saturating_sub(1));
-            if c.sel < scroll {
-                scroll = c.sel;
-            }
+            let n_opt = c.options.len();
+            let mut scroll = 0usize;
             if budget > 0 && !c.options.is_empty() {
                 loop {
                     let mut used = 0u16;
@@ -20033,14 +20035,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             break;
                         }
                     }
-                    if visible == 0 || c.sel < scroll + visible {
+                    // rows on screen counting the explain row: it appears after the options
+                    // only when all of them (from `scroll` on) fit
+                    let all_options = scroll + visible >= n_opt;
+                    let rows_shown = scroll + visible + usize::from(all_options && show_explain);
+                    if visible == 0 || c.sel < rows_shown {
                         break;
                     }
                     scroll += 1;
                 }
             }
-            self.choice_scroll = scroll;
-            for (i, opt) in c.options.iter().enumerate().skip(self.choice_scroll) {
+            for (i, opt) in c.options.iter().enumerate().skip(scroll) {
                 let style = if i == c.sel {
                     self.theme.style(Tone::Badge)
                 } else {
@@ -37069,6 +37074,101 @@ mod tests {
             sent[0]["text"], opts[8],
             "the ninth option went out although its row was clipped"
         );
+    }
+
+    #[test]
+    fn selecting_the_explain_row_keeps_every_option_on_screen() {
+        // the user's repro: ↓ to the fourth row (the built-in explain row) collapsed the
+        // list to that row alone — the options above it vanished into a blank panel
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.todo_persist = false;
+        let mut serve = Serve::mock();
+        app.stream = "下一步\n?choice\n1. 先去查 sybyra / augis / pneia 的商标库\n   名字的最后一关\n2. 就定 sybyra，我列改名清单\n   直接开工\n3. 我再多跑一轮造词候选\n   先不锁定名字".into();
+        app.commit_stream();
+        let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let shown = |app: &App| -> Vec<usize> {
+            let mut v: Vec<usize> = app.choice_rows.iter().map(|(_, i)| *i).collect();
+            v.sort();
+            v.dedup();
+            v
+        };
+        assert_eq!(shown(&app), vec![0, 1, 2, 3], "all three options + explain");
+        // ↓ to the explain row (index == options.len())
+        for _ in 0..3 {
+            app.key(KeyCode::Down.into(), &mut serve);
+        }
+        assert_eq!(app.choices.as_ref().unwrap().sel, 3, "on the explain row");
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(
+            shown(&app),
+            vec![0, 1, 2, 3],
+            "selecting the explain row must not scroll the options away"
+        );
+        // back up to the first option and down again: still everything
+        for _ in 0..3 {
+            app.key(KeyCode::Up.into(), &mut serve);
+        }
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(shown(&app), vec![0, 1, 2, 3]);
+        // the same through a mouse hover on the explain row (the panel opens under the
+        // pointer, a trackpad nudge lights the row — the list used to collapse then too)
+        let ex = app
+            .choice_rows
+            .iter()
+            .find(|(_, i)| *i == 3)
+            .map(|(r, _)| *r)
+            .expect("the explain row is clickable");
+        mouse(&mut app, &mut serve, MouseEventKind::Moved, ex.x + 2, ex.y);
+        assert_eq!(app.choices.as_ref().unwrap().sel, 3);
+        t.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(shown(&app), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_short_panel_scrolled_to_the_explain_row_shows_it_below_its_options() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.todo_persist = false;
+        let mut serve = Serve::mock();
+        let opts: Vec<String> = (1..=12)
+            .map(|i| format!("选项 {i}，带一段足够长的说明文字让它占满一行"))
+            .collect();
+        app.stream = format!(
+            "选哪个？?choice\n{}",
+            opts.iter()
+                .map(|o| format!("1. {o}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        app.commit_stream();
+        let mut t = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        for _ in 0..12 {
+            app.key(KeyCode::Down.into(), &mut serve);
+        }
+        assert_eq!(app.choices.as_ref().unwrap().sel, 12, "on the explain row");
+        t.draw(|f| app.draw(f)).unwrap();
+        let shown: Vec<usize> = app.choice_rows.iter().map(|(_, i)| *i).collect();
+        assert!(shown.contains(&12), "the explain row is on screen: {shown:?}");
+        assert!(
+            shown.contains(&11),
+            "the option right above it stays on screen: {shown:?}"
+        );
+        assert!(
+            shown.iter().any(|i| *i < 11),
+            "not just the last row: {shown:?}"
+        );
+        // the chat-side contract still holds: nothing is drawn over the box's border
+        let border_row = app.input_area.y + app.input_area.height - 1;
+        let bottom = app
+            .choice_rows
+            .iter()
+            .map(|(r, _)| r.y + r.height)
+            .max()
+            .unwrap();
+        assert!(bottom <= border_row, "rows end at {bottom} > {border_row}");
     }
 
     #[test]
