@@ -35,13 +35,6 @@ pub fn trash_dir(dir: &Path) -> PathBuf {
     dir.join(TRASH_DIR)
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 /// `7d`, `7d`, `7` → 7 (days). `0d` → 0. Anything else → None.
 pub fn parse_days(s: &str) -> Option<u64> {
     let t = s.trim().to_ascii_lowercase();
@@ -226,12 +219,6 @@ fn file_ino(_md: &std::fs::Metadata) -> u64 {
 struct Index {
     entries: Map<String, Value>,
     dirty: bool,
-}
-
-impl Index {
-    fn path(&self, dir: &Path) -> PathBuf {
-        index_path(dir)
-    }
 }
 
 fn load_index(dir: &Path) -> Index {

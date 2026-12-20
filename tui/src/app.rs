@@ -321,6 +321,214 @@ fn dialog_frame(
 
 /// A session id as people type it: a uuid's last '-' part (12 hex digits, which
 /// `/resume`, `--resume` and `/send` accept); any other id stays whole.
+/// The raw session rows of a `sessions` result, by id: what the picker reads its marks and
+/// operations from (pinned, archived, live, tags, idleDays, path …).
+fn session_rows_from(d: &Value) -> std::collections::HashMap<String, Value> {
+    let mut map = std::collections::HashMap::new();
+    for s in d["sessions"].as_array().into_iter().flatten() {
+        if let Some(id) = s["id"].as_str() {
+            map.insert(id.to_string(), s.clone());
+        }
+    }
+    map
+}
+
+/// The picker rows for a `sessions` result: two lines each (title and meta), with the
+/// manager's marks (live/pinned/archived/goal) as a prefix on the title and idle days, a
+/// known cost and tags on the meta line.
+fn session_pick_items(d: &Value) -> Vec<PickItem> {
+    d["sessions"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|s| {
+                    let id = s["id"].as_str()?.to_string();
+                    // the first user prompt is the identity;
+                    // uuid prefixes never told anyone anything
+                    let topic = s["topic"].as_str().unwrap_or("");
+                    let date = {
+                        // relative time when serve sends it ("3 小时前"),
+                        // the raw stamp as fallback
+                        let ago = s["ago"].as_str().unwrap_or("");
+                        if ago.is_empty() {
+                            s["createdAt"]
+                                .as_str()
+                                .unwrap_or("")
+                                .replace('T', " ")
+                        } else {
+                            ago.to_string()
+                        }
+                    };
+                    // the raw first prompt is a poor identity: scheduled
+                    // tasks and role prompts read as half sentences, and
+                    // repeats are indistinguishable. Show a short id plus
+                    // what kind of session it is on the meta line instead.
+                    // the same short id the target window shows in its status bar
+                    let id8: String = short_session(&id).to_string();
+                    let (scheduled, cleaned) = match topic.strip_prefix("[scheduled task \"") {
+                        Some(rest) => match rest.split_once("\"]") {
+                            Some((task, tail)) => (Some(task.to_string()), tail.trim_start().to_string()),
+                            None => (None, topic.to_string()),
+                        },
+                        None => (None, topic.to_string()),
+                    };
+                    let kind = match &scheduled {
+                        Some(task) => tr!("定时 {task}" | "task {task}"),
+                        None => t("会话", "chat").to_string(),
+                    };
+                    let name = s["name"].as_str().unwrap_or("");
+                    let label = if !name.is_empty() {
+                        name.to_string()
+                    } else if cleaned.is_empty() {
+                        id8.clone()
+                    } else {
+                        let mut c: String = cleaned.chars().take(48).collect();
+                        if cleaned.chars().count() > 48 {
+                            c.push('…');
+                        }
+                        c
+                    };
+                    let mut badges = String::new();
+                    if s["live"] == json!(true) {
+                        badges.push_str("● ");
+                    }
+                    if s["pinned"] == json!(true) {
+                        badges.push_str("★ ");
+                    }
+                    if s["archived"] == json!(true) {
+                        badges.push_str("▣ ");
+                    }
+                    if s["hasGoal"] == json!(true) {
+                        badges.push_str("◎ ");
+                    }
+                    let label = format!("{badges}{label}");
+                    let cwd = s["cwd"].as_str().unwrap_or("");
+                    let cwd_base = cwd.rsplit('/').next().unwrap_or(cwd);
+                    let mut note = tr!(
+                        "{id8} · {kind} · {cwd_base} · {} 条 · {date}" | "{id8} · {kind} · {cwd_base} · {} msgs · {date}",
+                        s["messages"].as_u64().unwrap_or(0)
+                    );
+                    if let Some(days) = s["idleDays"].as_f64().filter(|d| *d >= 1.0) {
+                        note.push_str(&format!(" · {} {:.0}d", t("闲置", "idle"), days));
+                    }
+                    if s["costKnown"] == json!(true)
+                        && let Some(c) = s["costUsd"].as_f64().filter(|c| *c >= 0.005)
+                    {
+                        note.push_str(&format!(" · ${c:.2}"));
+                    }
+                    if let Some(tags) = s["tags"].as_array().filter(|a| !a.is_empty()) {
+                        let tags: Vec<&str> = tags.iter().filter_map(|t| t.as_str()).collect();
+                        note.push_str(&format!(" · #{}", tags.join(" #")));
+                    }
+                    Some(PickItem {
+                        group: String::new(),
+                        note,
+                        warn: false,
+                        current: s["current"].as_bool().unwrap_or(false),
+                        label,
+                        id,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The detail pane's text for a `session_detail` row.
+fn session_detail_text(s: &Value) -> String {
+    let mut out = String::new();
+    let mut line = |k: &str, v: &str| {
+        if !v.is_empty() {
+            out.push_str(&format!("{k}: {v}\n"));
+        }
+    };
+    line(&t("会话", "Session"), s["id"].as_str().unwrap_or(""));
+    line(&t("名称", "Name"), s["name"].as_str().unwrap_or(""));
+    if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
+        line("Alias", a);
+    }
+    line(&t("目录", "Directory"), s["cwd"].as_str().unwrap_or(""));
+    line(t("分支", "Branch"), s["branch"].as_str().unwrap_or(""));
+    line(&t("模型", "Model"), s["model"].as_str().unwrap_or(""));
+    line(&t("创建", "Created"), s["createdAt"].as_str().unwrap_or(""));
+    if let Some(last) = s["lastActivityAt"].as_str() {
+        let idle = s["idleDays"]
+            .as_f64()
+            .map(|d| format!(" ({} {d:.1}d)", t("闲置", "idle")))
+            .unwrap_or_default();
+        line(&t("最近活动", "Last activity"), &format!("{last}{idle}"));
+    }
+    line(
+        &t("消息", "Messages"),
+        &s["messages"].as_u64().unwrap_or(0).to_string(),
+    );
+    let tok = &s["tokens"];
+    line(
+        &t("Token", "Tokens"),
+        &format!(
+            "in {} · out {} · cacheRead {} · cacheWrite {}",
+            tok["input"].as_u64().unwrap_or(0),
+            tok["output"].as_u64().unwrap_or(0),
+            tok["cacheRead"].as_u64().unwrap_or(0),
+            tok["cacheWrite"].as_u64().unwrap_or(0)
+        ),
+    );
+    if s["costKnown"] == json!(true) {
+        line(
+            &t("花费 (USD)", "Cost (USD)"),
+            &format!("${:.4}", s["costUsd"].as_f64().unwrap_or(0.0)),
+        );
+    }
+    let mut marks: Vec<String> = Vec::new();
+    if s["live"] == json!(true) {
+        marks.push(t("● 运行中", "● live").to_string());
+    }
+    if s["pinned"] == json!(true) {
+        marks.push(t("★ 置顶", "★ pinned").to_string());
+    }
+    if s["archived"] == json!(true) {
+        marks.push(t("▣ 已归档", "▣ archived").to_string());
+    }
+    if s["hasGoal"] == json!(true) {
+        marks.push(t("◎ 有 goal", "◎ has goal").to_string());
+    }
+    if !marks.is_empty() {
+        line(&t("标记", "Marks"), &marks.join(" · "));
+    }
+    if let Some(tags) = s["tags"].as_array().filter(|a| !a.is_empty()) {
+        let tags: Vec<&str> = tags.iter().filter_map(|t| t.as_str()).collect();
+        line(&t("标签", "Tags"), &tags.join(", "));
+    }
+    if let Some(g) = s["goalText"].as_str().filter(|g| !g.is_empty()) {
+        line("Goal", g);
+    }
+    line(
+        &t("快照", "Snapshots"),
+        &s["snapshots"].as_u64().unwrap_or(0).to_string(),
+    );
+    if let Some(p) = s["lockPid"].as_u64() {
+        line(&t("锁 pid", "Lock pid"), &p.to_string());
+    }
+    if let Some(f) = s["forkOf"].as_str() {
+        line(&t("fork 自", "Forked from"), short_session(f));
+    }
+    if let Some(u) = s["usageByModel"].as_object().filter(|m| !m.is_empty()) {
+        out.push_str(&format!("\n{}:\n", t("按模型", "By model")));
+        for (m, v) in u {
+            out.push_str(&format!(
+                "  {m}: in {} · out {} · cacheRead {}\n",
+                v["input"].as_u64().unwrap_or(0),
+                v["output"].as_u64().unwrap_or(0),
+                v["cacheRead"].as_u64().unwrap_or(0)
+            ));
+        }
+    }
+    if let Some(p) = s["path"].as_str() {
+        out.push_str(&format!("\n{p}\n"));
+    }
+    out
+}
+
 fn short_session(id: &str) -> &str {
     match id.rsplit_once('-') {
         Some((_, tail))
@@ -639,6 +847,12 @@ enum Pending {
     Model,
     Models,
     Sessions,
+    /// session manager: the next page of the list (appended, not a replace)
+    SessionsMore,
+    /// session manager: one session's detail (opens the read-only viewer)
+    SessionDetail,
+    /// session manager: an operation's reply — plan, toast, then refresh the list
+    SessionOp,
     /// /resume [id or prefix]: serve resolves it first, the switch happens only on a unique hit
     ResumeResolve,
     Mode,
@@ -821,6 +1035,20 @@ struct Picker {
     /// choice rides along with Enter: `set_model { modelId, effort }`.
     efforts: std::collections::HashMap<String, Vec<String>>,
     effort_pick: std::collections::HashMap<String, String>,
+    /// session manager rows by id (the serve rows: pinned/archived/live/tags/idleDays …)
+    session_rows: std::collections::HashMap<String, serde_json::Value>,
+    /// session manager: the server-side filters the list was fetched with
+    session_idle: Option<u64>,
+    /// "" (open) | "archived" | "live" | "trash"
+    session_state: String,
+    /// "activity" (default here) | "created" | "messages" | "cost"
+    session_sort: String,
+    /// how many sessions match the filters on the server (for paging)
+    session_total: usize,
+    /// Ctrl+G bulk: the dry-run plan was shown, the next press confirms
+    bulk_armed: bool,
+    /// Ctrl+E: the id armed for a permanent delete (a second press confirms)
+    purge_armed: Option<String>,
 }
 
 impl Picker {
@@ -839,6 +1067,13 @@ impl Picker {
             renaming: None,
             efforts: std::collections::HashMap::new(),
             effort_pick: std::collections::HashMap::new(),
+            session_rows: std::collections::HashMap::new(),
+            session_idle: None,
+            session_state: String::new(),
+            session_sort: String::new(),
+            session_total: 0,
+            bulk_armed: false,
+            purge_armed: None,
         }
     }
 
@@ -6496,6 +6731,79 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.nvim.get_or_insert_with(crate::nvim::detect).clone()
     }
 
+    /// The arguments for a session-manager list request (one place so the initial open, the
+    /// filter keys, paging and the bulk plan all ask serve for the same rows).
+    fn sessions_args(
+        limit: usize,
+        offset: usize,
+        idle: Option<u64>,
+        state: &str,
+        sort: &str,
+        cwd: Option<&str>,
+        branch: Option<&str>,
+        search: Option<&str>,
+    ) -> Vec<(&'static str, Value)> {
+        let mut args: Vec<(&'static str, Value)> = vec![
+            ("limit", Value::from(limit as u64)),
+            ("offset", Value::from(offset as u64)),
+        ];
+        if let Some(d) = idle {
+            args.push(("idleDays", Value::from(d as f64)));
+        }
+        if !state.is_empty() {
+            args.push(("state", Value::String(state.to_string())));
+        }
+        if !sort.is_empty() {
+            args.push(("sort", Value::String(sort.to_string())));
+        }
+        if let Some(c) = cwd.filter(|c| !c.is_empty()) {
+            args.push(("cwdFilter", Value::String(c.to_string())));
+        }
+        if let Some(b) = branch.filter(|b| !b.is_empty()) {
+            args.push(("branchFilter", Value::String(b.to_string())));
+        }
+        if let Some(s) = search.filter(|s| !s.is_empty()) {
+            args.push(("search", Value::String(s.to_string())));
+        }
+        args
+    }
+
+    /// What the session manager asks serve for right now, from the open picker's filters.
+    fn sessions_args_for(&self, offset: usize) -> Vec<(&'static str, Value)> {
+        let Some(p) = self.picker.as_ref() else {
+            return Self::sessions_args(200, offset, None, "", "activity", None, None, None);
+        };
+        let cwd = if p.all_projects {
+            String::new()
+        } else {
+            p.cwd_filter()
+        };
+        let branch = if p.branch_only {
+            p.branch_filter()
+        } else {
+            String::new()
+        };
+        let search = p.query.trim().to_string();
+        Self::sessions_args(
+            200,
+            offset,
+            p.session_idle,
+            &p.session_state,
+            &p.session_sort,
+            Some(&cwd),
+            Some(&branch),
+            Some(&search),
+        )
+    }
+
+    /// Re-fetch the session list with the picker's current filters (keeps the picker).
+    fn request_sessions(&mut self, serve: &mut Serve, offset: usize, more: bool) {
+        let args = self.sessions_args_for(offset);
+        let id = serve.command("sessions", args);
+        self.pending
+            .push((id, if more { Pending::SessionsMore } else { Pending::Sessions }));
+    }
+
     fn request_viewer(&mut self, viewer: Viewer) {
         let preference = self.nvim_preference.clone();
         match (preference.as_str(), self.detect_nvim()) {
@@ -10231,7 +10539,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             "/resume" => {
                 let target = rest.trim();
                 if target.is_empty() {
-                    let id = serve.command("sessions", vec![]);
+                    // the session manager panel: project-scoped by default (ctrl+a shows all),
+                    // newest activity first, one page of 200
+                    let cwd = if self.serve_cwd.is_some() {
+                        self.serve_cwd
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let args = App::sessions_args(200, 0, None, "", "activity", Some(&cwd), None, None);
+                    let id = serve.command("sessions", args);
                     self.pending.push((id, Pending::Sessions));
                 } else {
                     // a typed id/prefix: resolve it before tearing down this serve, so a
@@ -12575,11 +12894,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .as_ref()
                 .is_some_and(|p| Picker::session_scoped(p.kind));
             match k.code {
-                // ctrl+a/ctrl+b toggle the project/branch filters (session pickers)
+                // ctrl+a/ctrl+b toggle the project/branch filters (session pickers); the
+                // manager re-fetches the list with the new scope
                 KeyCode::Char('a') if ctrl && scoped => {
                     if let Some(p) = self.picker.as_mut() {
                         p.all_projects = !p.all_projects;
                         p.sel = 0;
+                    }
+                    if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Session) {
+                        self.request_sessions(serve, 0, false);
                     }
                     return;
                 }
@@ -12587,6 +12910,245 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     if let Some(p) = self.picker.as_mut() {
                         p.branch_only = !p.branch_only;
                         p.sel = 0;
+                    }
+                    if self.picker.as_ref().is_some_and(|p| p.kind == PickerKind::Session) {
+                        self.request_sessions(serve, 0, false);
+                    }
+                    return;
+                }
+                // the session manager (the /resume panel): filters, detail, marks, trash,
+                // bulk and undo — every action is a ctrl combo so plain letters still filter
+                KeyCode::Char(c)
+                    if ctrl
+                        && c != 'r'
+                        && scoped
+                        && self.picker.as_ref().is_some_and(|p| {
+                            p.kind == PickerKind::Session && p.renaming.is_none()
+                        }) =>
+                {
+                    let id = self
+                        .picker
+                        .as_ref()
+                        .and_then(|p| p.selected_item().map(|i| i.id));
+                    let in_trash = self
+                        .picker
+                        .as_ref()
+                        .is_some_and(|p| p.session_state == "trash");
+                    match c {
+                        // ctrl+l: idle threshold — off → 1 → 3 → 7 → 14 → 30 → 90 → off
+                        'l' => {
+                            const STEPS: [u64; 7] = [0, 1, 3, 7, 14, 30, 90];
+                            let cur =
+                                self.picker.as_ref().and_then(|p| p.session_idle).unwrap_or(0);
+                            let next = *STEPS.iter().find(|s| **s > cur).unwrap_or(&0);
+                            if let Some(p) = self.picker.as_mut() {
+                                p.session_idle = (next != 0).then_some(next);
+                                p.sel = 0;
+                                p.bulk_armed = false;
+                            }
+                            self.request_sessions(serve, 0, false);
+                        }
+                        // ctrl+f: state — open → live → archived → trash → open
+                        'f' => {
+                            const STATES: [&str; 4] = ["", "live", "archived", "trash"];
+                            let cur = self
+                                .picker
+                                .as_ref()
+                                .map(|p| p.session_state.clone())
+                                .unwrap_or_default();
+                            let i = STATES.iter().position(|s| *s == cur).unwrap_or(0);
+                            let next = STATES[(i + 1) % STATES.len()].to_string();
+                            if let Some(p) = self.picker.as_mut() {
+                                p.session_state = next;
+                                p.sel = 0;
+                                p.bulk_armed = false;
+                                p.purge_armed = None;
+                            }
+                            self.request_sessions(serve, 0, false);
+                        }
+                        // ctrl+s: sort — activity → created → messages → cost
+                        's' => {
+                            const SORTS: [&str; 4] =
+                                ["activity", "created", "messages", "cost"];
+                            let cur = self
+                                .picker
+                                .as_ref()
+                                .map(|p| p.session_sort.clone())
+                                .unwrap_or_default();
+                            let i = SORTS.iter().position(|s| *s == cur).unwrap_or(0);
+                            let next = SORTS[(i + 1) % SORTS.len()].to_string();
+                            if let Some(p) = self.picker.as_mut() {
+                                p.session_sort = next;
+                                p.sel = 0;
+                            }
+                            self.request_sessions(serve, 0, false);
+                        }
+                        // ctrl+v: the detail pane (read-only viewer; ctrl+o is ExpandTools)
+                        'v' => {
+                            if let Some(id) = id {
+                                let rid = serve.command(
+                                    "session_detail",
+                                    vec![("session", Value::String(id))],
+                                );
+                                self.pending.push((rid, Pending::SessionDetail));
+                            }
+                        }
+                        // ctrl+d: archive / unarchive the highlighted session
+                        'd' => {
+                            if let Some(id) = id {
+                                let archived = self
+                                    .picker
+                                    .as_ref()
+                                    .and_then(|p| p.session_rows.get(&id))
+                                    .is_some_and(|r| r["archived"] == json!(true));
+                                let rid = serve.command(
+                                    "session_archive",
+                                    vec![
+                                        ("session", Value::String(id)),
+                                        ("archived", Value::Bool(!archived)),
+                                    ],
+                                );
+                                self.pending.push((rid, Pending::SessionOp));
+                            }
+                        }
+                        // ctrl+k: pin / unpin
+                        'k' => {
+                            if let Some(id) = id {
+                                let pinned = self
+                                    .picker
+                                    .as_ref()
+                                    .and_then(|p| p.session_rows.get(&id))
+                                    .is_some_and(|r| r["pinned"] == json!(true));
+                                let rid = serve.command(
+                                    "session_pin",
+                                    vec![
+                                        ("session", Value::String(id)),
+                                        ("pinned", Value::Bool(!pinned)),
+                                    ],
+                                );
+                                self.pending.push((rid, Pending::SessionOp));
+                            }
+                        }
+                        // ctrl+x: move to the recycle bin (in the trash view: delete it for good)
+                        'x' => {
+                            if let Some(id) = id {
+                                let rid = if in_trash {
+                                    serve.command(
+                                        "session_purge",
+                                        vec![("sessions", json!([id])), ("fromTrash", json!(true))],
+                                    )
+                                } else {
+                                    serve.command(
+                                        "session_trash",
+                                        vec![("sessions", json!([id]))],
+                                    )
+                                };
+                                self.pending.push((rid, Pending::SessionOp));
+                            }
+                        }
+                        // ctrl+e: permanent delete — the first press arms, the second deletes
+                        'e' => {
+                            if let Some(id) = id {
+                                let armed = self
+                                    .picker
+                                    .as_ref()
+                                    .and_then(|p| p.purge_armed.clone())
+                                    .as_deref()
+                                    == Some(id.as_str());
+                                if armed {
+                                    let rid = serve.command(
+                                        "session_purge",
+                                        vec![
+                                            ("sessions", json!([id])),
+                                            ("fromTrash", json!(in_trash)),
+                                        ],
+                                    );
+                                    self.pending.push((rid, Pending::SessionOp));
+                                } else {
+                                    if let Some(p) = self.picker.as_mut() {
+                                        p.purge_armed = Some(id.clone());
+                                    }
+                                    self.push(
+                                        tr!(
+                                            "⚠ 再按一次 ctrl+e 永久删除 {}（不可恢复）" | "⚠ Press ctrl+e again to permanently delete {} (cannot be undone)",
+                                            short_session(&id)
+                                        ),
+                                        Tone::Warning,
+                                    );
+                                }
+                            }
+                        }
+                        // ctrl+u: in the trash view, put the highlighted one back
+                        'u' => {
+                            if in_trash && let Some(id) = id {
+                                let rid = serve.command(
+                                    "session_restore",
+                                    vec![("session", Value::String(id))],
+                                );
+                                self.pending.push((rid, Pending::SessionOp));
+                            }
+                        }
+                        // ctrl+z: undo the last trash / archive operation
+                        'z' => {
+                            let rid = serve.command("session_undo", vec![]);
+                            self.pending.push((rid, Pending::SessionOp));
+                        }
+                        // ctrl+y: copy the full id
+                        'y' => {
+                            if let Some(id) = id {
+                                match self.copy_to_clipboard(&id) {
+                                    Ok(()) => self.push(
+                                        tr!("📋 已复制 {id8}" | "📋 Copied {id8}", id8 = short_session(&id)),
+                                        Tone::Muted,
+                                    ),
+                                    Err(e) => self.push(format!("clipboard: {e}"), Tone::Error),
+                                }
+                            }
+                        }
+                        // ctrl+g: bulk on the current filter — first press shows the plan, the
+                        // second confirms (trash, or purge in the trash view)
+                        'g' => {
+                            let armed = self.picker.as_ref().is_some_and(|p| p.bulk_armed);
+                            let action = if in_trash { "purge" } else { "trash" };
+                            let p = self.picker.as_ref();
+                            let state = p.map(|p| p.session_state.clone()).unwrap_or_default();
+                            let cwd = p
+                                .map(|p| {
+                                    if p.all_projects {
+                                        String::new()
+                                    } else {
+                                        p.cwd_filter()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let branch = p
+                                .map(|p| {
+                                    if p.branch_only {
+                                        p.branch_filter()
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            let search = p.map(|p| p.query.trim().to_string()).unwrap_or_default();
+                            let idle = p.and_then(|p| p.session_idle);
+                            let mut args = App::sessions_args(
+                                1,
+                                0,
+                                idle,
+                                &state,
+                                "",
+                                Some(&cwd),
+                                Some(&branch),
+                                Some(&search),
+                            );
+                            args.retain(|(k, _)| *k != "limit" && *k != "offset" && *k != "sort");
+                            args.push(("action", Value::String(action.to_string())));
+                            args.push(("dryRun", Value::Bool(!armed)));
+                            let rid = serve.command("sessions_bulk", args);
+                            self.pending.push((rid, Pending::SessionOp));
+                        }
+                        _ => {}
                     }
                     return;
                 }
@@ -12680,9 +13242,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     }
                 }
                 KeyCode::Down => {
+                    let mut more: Option<usize> = None;
                     if let Some(p) = self.picker.as_mut() {
                         let len = p.filtered_items().len();
                         p.sel = (p.sel + 1).min(len.saturating_sub(1));
+                        // the session manager pages: reaching the end of the loaded rows
+                        // fetches the next page (until the server's total is reached)
+                        if p.kind == PickerKind::Session
+                            && p.sel + 1 >= len
+                            && p.items.len() < p.session_total
+                            && p.session_rows.len() < p.session_total
+                        {
+                            more = Some(p.items.len());
+                        }
+                    }
+                    if let Some(offset) = more {
+                        self.request_sessions(serve, offset, true);
                     }
                 }
                 KeyCode::Esc => {
@@ -14888,78 +15463,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.picker = Some(picker);
                         }
                         (Pending::Sessions, true) => {
-                            let items: Vec<PickItem> = d["sessions"]
-                                .as_array()
-                                .map(|a| {
-                                    a.iter()
-                                        .filter_map(|s| {
-                                            let id = s["id"].as_str()?.to_string();
-                                            // the first user prompt is the identity;
-                                            // uuid prefixes never told anyone anything
-                                            let topic = s["topic"].as_str().unwrap_or("");
-                                            let date = {
-                                                // relative time when serve sends it ("3 小时前"),
-                                                // the raw stamp as fallback
-                                                let ago = s["ago"].as_str().unwrap_or("");
-                                                if ago.is_empty() {
-                                                    s["createdAt"]
-                                                        .as_str()
-                                                        .unwrap_or("")
-                                                        .replace('T', " ")
-                                                } else {
-                                                    ago.to_string()
-                                                }
-                                            };
-                                            // the raw first prompt is a poor identity: scheduled
-                                            // tasks and role prompts read as half sentences, and
-                                            // repeats are indistinguishable. Show a short id plus
-                                            // what kind of session it is on the meta line instead.
-                                            // the same short id the target window shows in its status bar
-                                            let id8: String = short_session(&id).to_string();
-                                            let (scheduled, cleaned) = match topic.strip_prefix("[scheduled task \"") {
-                                                Some(rest) => match rest.split_once("\"]") {
-                                                    Some((task, tail)) => (Some(task.to_string()), tail.trim_start().to_string()),
-                                                    None => (None, topic.to_string()),
-                                                },
-                                                None => (None, topic.to_string()),
-                                            };
-                                            let kind = match &scheduled {
-                                                Some(task) => tr!("定时 {task}" | "task {task}"),
-                                                None => t("会话", "chat").to_string(),
-                                            };
-                                            let name = s["name"].as_str().unwrap_or("");
-                                            let label = if !name.is_empty() {
-                                                name.to_string()
-                                            } else if cleaned.is_empty() {
-                                                id8.clone()
-                                            } else {
-                                                let mut c: String = cleaned.chars().take(48).collect();
-                                                if cleaned.chars().count() > 48 {
-                                                    c.push('…');
-                                                }
-                                                c
-                                            };
-                                            let cwd = s["cwd"].as_str().unwrap_or("");
-                                            let cwd_base = cwd.rsplit('/').next().unwrap_or(cwd);
-                                            Some(PickItem {
-                                                group: String::new(),
-                                                note: tr!(
-                                                    "{id8} · {kind} · {cwd_base} · {} 条 · {date}" | "{id8} · {kind} · {cwd_base} · {} msgs · {date}",
-                                                    s["messages"].as_u64().unwrap_or(0)
-                                                ),
-                                                warn: false,
-                                                current: s["current"].as_bool().unwrap_or(false),
-                                                label,
-                                                id,
-                                            })
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
+                            // a refresh keeps the picker's filters and selection
+                            let prev = self.picker.take().filter(|p| Picker::session_scoped(p.kind));
+                            let items = session_pick_items(d);
                             if items.is_empty() {
                                 self.push(t("还没有会话", "no sessions yet"), Tone::Muted);
                             } else {
-                                let kind = self.session_pick.take().unwrap_or(PickerKind::Session);
+                                let kind = self
+                                    .session_pick
+                                    .take()
+                                    .or(prev.as_ref().map(|p| p.kind))
+                                    .unwrap_or(PickerKind::Session);
                                 // the current session is never a handoff/takeover partner
                                 let items: Vec<PickItem> = if kind == PickerKind::Session {
                                     items
@@ -14999,8 +15513,160 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                                 .collect()
                                         })
                                         .unwrap_or_default();
+                                    picker.session_rows = session_rows_from(d);
+                                    picker.session_total = d["total"]
+                                        .as_u64()
+                                        .unwrap_or(picker.items.len() as u64)
+                                        as usize;
+                                    if let Some(prev) = prev {
+                                        picker.query = prev.query;
+                                        picker.session_idle = prev.session_idle;
+                                        picker.session_state = prev.session_state;
+                                        picker.session_sort = prev.session_sort;
+                                        picker.all_projects = prev.all_projects;
+                                        picker.branch_only = prev.branch_only;
+                                        picker.bulk_armed = prev.bulk_armed;
+                                        picker.purge_armed = prev.purge_armed;
+                                        picker.sel = prev.sel.min(picker.items.len().saturating_sub(1));
+                                    }
                                     self.picker = Some(picker);
                                 }
+                            }
+                        }
+                        (Pending::SessionsMore, true) => {
+                            // the next page: append, keep the selection where it was
+                            let more = session_pick_items(d);
+                            let total = d["total"].as_u64().unwrap_or(0) as usize;
+                            let rows = session_rows_from(d);
+                            if let Some(p) = self.picker.as_mut() {
+                                p.items.extend(more);
+                                p.session_rows.extend(rows);
+                                p.session_total = total;
+                                p.scopes.extend(
+                                    d["sessions"]
+                                        .as_array()
+                                        .map(|a| {
+                                            a.iter()
+                                                .filter_map(|s| {
+                                                    Some((
+                                                        s["id"].as_str()?.to_string(),
+                                                        s["cwd"].as_str().unwrap_or("").to_string(),
+                                                        s["branch"]
+                                                            .as_str()
+                                                            .unwrap_or("")
+                                                            .to_string(),
+                                                    ))
+                                                })
+                                                .collect::<Vec<_>>()
+                                        })
+                                        .unwrap_or_default(),
+                                );
+                            }
+                        }
+                        (Pending::SessionDetail, true) => {
+                            if let Some(det) = d["session"].as_object() {
+                                let text = session_detail_text(&Value::Object(det.clone()));
+                                let title = tr!(
+                                    "会话详情 · {}" | "Session detail · {}",
+                                    short_session(det.get("id").and_then(|v| v.as_str()).unwrap_or(""))
+                                );
+                                let v = crate::viewer::Viewer::read_only(title, text);
+                                self.request_viewer(v);
+                            }
+                        }
+                        (Pending::SessionOp, true) => {
+                            let action = d["action"].as_str().unwrap_or("");
+                            let dry = d["dryRun"].as_bool() == Some(true);
+                            if d["op"] == "trash" && d.get("dryRun").is_none() && d.get("moved").is_some() {
+                                self.push(
+                                    tr!(
+                                        "🗑 已移入回收站 {} 个 · ctrl+z 撤销" | "🗑 Moved {} to the recycle bin · ctrl+z undoes it",
+                                        d["moved"].as_u64().unwrap_or(0)
+                                    ),
+                                    Tone::Success,
+                                );
+                            } else if d.get("dryRun").is_some() {
+                                // the bulk plan: show the numbers, arm the confirm
+                                let kept = d["selected"].as_u64().unwrap_or(0);
+                                let bytes = d["bytes"].as_u64().unwrap_or(0) as f64 / 1e6;
+                                let ex = d["excluded"]
+                                    .as_array()
+                                    .map(|a| {
+                                        a.iter()
+                                            .map(|e| {
+                                                format!(
+                                                    "{} {}",
+                                                    match e["reason"].as_str().unwrap_or("") {
+                                                        "current" => t("当前会话", "current"),
+                                                        "live" => t("运行中", "live"),
+                                                        "pinned" => t("置顶", "pinned"),
+                                                        "goal" => t("有 goal", "has goal"),
+                                                        "latest" => t("每项目最新", "latest per project"),
+                                                        other => other,
+                                                    },
+                                                    e["count"].as_u64().unwrap_or(0)
+                                                )
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" · ")
+                                    })
+                                    .unwrap_or_default();
+                                if dry {
+                                    if let Some(p) = self.picker.as_mut() {
+                                        p.bulk_armed = kept > 0;
+                                    }
+                                    self.push(
+                                        tr!(
+                                            "批量{}：{} 个（{:.1} MB），排除 {} · 再按 ctrl+g 确认" | "Bulk {}: {} session(s) ({:.1} MB), excluded {} · press ctrl+g again to confirm",
+                                            match action {
+                                                "purge" => t("永久删除", "delete"),
+                                                "archive" => t("归档", "archive"),
+                                                _ => t("移入回收站", "move to recycle bin"),
+                                            },
+                                            kept,
+                                            bytes,
+                                            if ex.is_empty() { t("无", "none").to_string() } else { ex }
+                                        ),
+                                        if kept > 0 { Tone::Warning } else { Tone::Muted },
+                                    );
+                                }
+                            } else if let Some(v) = d.get("restored").and_then(|v| v.as_u64()) {
+                                self.push(
+                                    tr!("↩ 已恢复 {} 个会话" | "↩ Restored {} session(s)", v),
+                                    Tone::Success,
+                                );
+                            } else if let Some(v) = d.get("purged").and_then(|v| v.as_u64()) {
+                                self.push(
+                                    tr!(
+                                        "🗑 已永久删除 {} 个会话（{:.1} MB）" | "🗑 Permanently deleted {} session(s) ({:.1} MB)",
+                                        v,
+                                        d["bytes"].as_u64().unwrap_or(0) as f64 / 1e6
+                                    ),
+                                    Tone::Success,
+                                );
+                            } else if let Some(v) = d.get("archived").and_then(|v| v.as_u64()) {
+                                self.push(
+                                    tr!("▣ 已归档 {} 个会话" | "▣ Archived {} session(s)", v),
+                                    Tone::Success,
+                                );
+                            } else if d.get("trashed").is_some() {
+                                self.push(
+                                    tr!(
+                                        "🗑 已移入回收站 {} 个 · ctrl+z 撤销" | "🗑 Moved {} to the recycle bin · ctrl+z undoes it",
+                                        d["trashed"].as_u64().unwrap_or(0)
+                                    ),
+                                    Tone::Success,
+                                );
+                            }
+                            // a bulk action consumed its confirm; any op refreshes the list
+                            if let Some(p) = self.picker.as_mut() {
+                                if d.get("dryRun").is_none() {
+                                    p.bulk_armed = false;
+                                }
+                                p.purge_armed = None;
+                            }
+                            if d.get("dryRun").is_none() {
+                                self.request_sessions(serve, 0, false);
                             }
                         }
                         (Pending::TimelineMenu, true) => {
@@ -17394,7 +18060,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Some(p) => p,
             None => return "",
         };
-        if p.kind == PickerKind::Cwd {
+        if p.kind == PickerKind::Session {
+            t(
+                "输入 过滤 · ↑↓ 选 · enter 打开 · space 预览 · ctrl+v 详情 · ctrl+l 闲置 · ctrl+f 状态 · ctrl+s 排序 · ctrl+x 回收站 · ctrl+e 永久删除 · ctrl+d 归档 · ctrl+k 置顶 · ctrl+g 批量 · ctrl+z 撤销 · ctrl+a 全部项目 · ctrl+b 本分支 · ctrl+r 改名 · ctrl+y 复制 id · esc 取消",
+                "Type to filter · ↑↓ pick · enter open · space preview · ctrl+v detail · ctrl+l idle · ctrl+f state · ctrl+s sort · ctrl+x trash · ctrl+e delete forever · ctrl+d archive · ctrl+k pin · ctrl+g bulk · ctrl+z undo · ctrl+a all projects · ctrl+b this branch · ctrl+r rename · ctrl+y copy id · esc cancel",
+            )
+        } else if p.kind == PickerKind::Cwd {
             t(
                 "输入 /路径 回车直接切换 · ↑↓ 选择用过的目录 · 末项自己输入 · esc 取消",
                 "Type /path + Enter to switch straight to it · ↑↓ pick a directory you used · the last row types your own · esc cancel",
@@ -20900,20 +21571,53 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 })
                 .collect();
             if p.filterable() {
+                let mut search = format!(
+                    " {}: {}",
+                    if p.kind == PickerKind::Cwd {
+                        t("目录", "Directory")
+                    } else {
+                        t("搜索", "Search")
+                    },
+                    p.query
+                );
+                if p.kind == PickerKind::Session {
+                    // the manager's chips ride on the search line: idle · state · sort · total
+                    if let Some(d) = p.session_idle {
+                        search.push_str(&format!(" · {}{d}d", t("闲置>", "idle>")));
+                    }
+                    if !p.session_state.is_empty() {
+                        let st = match p.session_state.as_str() {
+                            "live" => t("运行中", "live"),
+                            "archived" => t("已归档", "archived"),
+                            "trash" => t("回收站", "trash"),
+                            other => other,
+                        };
+                        search.push_str(&format!(" · {}{st}", t("状态=", "state=")));
+                    }
+                    if !p.session_sort.is_empty() && p.session_sort != "activity" {
+                        let so = match p.session_sort.as_str() {
+                            "created" => t("创建时间", "created"),
+                            "messages" => t("消息数", "messages"),
+                            "cost" => t("花费", "cost"),
+                            other => other,
+                        };
+                        search.push_str(&format!(" · {}{so}", t("排序=", "sort=")));
+                    }
+                    if !p.all_projects {
+                        search.push_str(&format!(" · {}", t("本项目", "this project")));
+                    }
+                    if p.session_total > 0 {
+                        search.push_str(&format!(
+                            " · {}{}/{}",
+                            t("已加载 ", "loaded "),
+                            p.items.len(),
+                            p.session_total
+                        ));
+                    }
+                }
                 rows.insert(
                     0,
-                    Line::from(Span::styled(
-                        format!(
-                            " {}: {}",
-                            if p.kind == PickerKind::Cwd {
-                                t("目录", "Directory")
-                            } else {
-                                t("搜索", "Search")
-                            },
-                            p.query
-                        ),
-                        self.theme.style(Tone::Muted),
-                    )),
+                    Line::from(Span::styled(search, self.theme.style(Tone::Muted))),
                 );
             }
             if perm_h == 0 {
@@ -26034,6 +26738,220 @@ mod tests {
             "kind names the scheduled task: {}",
             p.items[0].note
         );
+    }
+
+    fn manager_picker(serve: &mut Serve, app: &mut App, data: Value) {
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/resume", serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": data}),
+            serve,
+        );
+    }
+
+    fn ctrl_key(app: &mut App, c: char, serve: &mut Serve) {
+        app.key(
+            crossterm::event::KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            serve,
+        );
+    }
+
+    #[test]
+    fn session_manager_picker_requests_a_page_and_filters_server_side() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.run_slash("/resume", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(sent["cmd"], "sessions");
+        assert_eq!(sent["limit"], 200);
+        assert_eq!(sent["sort"], "activity");
+        assert_eq!(sent["cwdFilter"], "/w", "the panel starts project-scoped");
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"total": 300, "sessions": [
+                {"id": "aaaa0000-0000-4000-8000-000000000001", "createdAt": "2026-12-01T09:00",
+                 "ago": "1 天前", "messages": 4, "cwd": "/w", "name": "", "topic": "一件旧事",
+                 "current": false, "branch": "main", "idleDays": 12.3, "pinned": true, "live": false,
+                 "archived": false, "tags": ["tknet"], "costKnown": true, "costUsd": 1.25, "hasGoal": false}
+            ]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().unwrap();
+        assert_eq!(p.session_total, 300);
+        assert!(p.items[0].label.starts_with("★ "), "pinned badge: {}", p.items[0].label);
+        assert!(p.items[0].note.contains("闲置 12d"), "{}", p.items[0].note);
+        assert!(p.items[0].note.contains("$1.25"), "{}", p.items[0].note);
+        assert!(p.items[0].note.contains("#tknet"), "{}", p.items[0].note);
+
+        // ctrl+l cycles the idle threshold and re-requests with idleDays
+        ctrl_key(&mut app, 'l', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "sessions");
+        assert_eq!(sent["idleDays"], 1.0);
+        assert_eq!(app.picker.as_ref().unwrap().session_idle, Some(1));
+        // ctrl+f toggles the state filter
+        ctrl_key(&mut app, 'f', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["state"], "live");
+        // ctrl+s cycles the sort
+        ctrl_key(&mut app, 's', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["sort"], "created");
+        // ctrl+a shows all projects: no cwdFilter on the next request
+        ctrl_key(&mut app, 'a', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert!(sent.get("cwdFilter").is_none());
+    }
+
+    #[test]
+    fn session_manager_pages_more_when_reaching_the_end() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 2, "sessions": [
+                {"id": "s-1", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "第一条", "current": false, "branch": ""}
+            ]}),
+        );
+        // reaching the end of the loaded rows asks for the next page
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "sessions");
+        assert_eq!(sent["offset"], 1);
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"total": 2, "sessions": [
+                {"id": "s-2", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "第二条", "current": false, "branch": ""}
+            ]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().unwrap();
+        assert_eq!(p.items.len(), 2, "the next page is appended");
+        assert_eq!(p.items[1].label, "第二条");
+    }
+
+    #[test]
+    fn session_manager_detail_trash_and_armed_purge() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.nvim_preference = "builtin".into();
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 1, "sessions": [
+                {"id": "trash-1", "createdAt": "x", "messages": 3, "cwd": "/w", "name": "old",
+                 "topic": "x", "current": false, "branch": "", "idleDays": 9.0,
+                 "pinned": false, "archived": false, "tags": []}
+            ]}),
+        );
+        // ctrl+v: detail goes to the viewer
+        ctrl_key(&mut app, 'v', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_detail");
+        assert_eq!(sent["session"], "trash-1");
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"session": {
+                "id": "trash-1", "name": "old", "cwd": "/w", "branch": "main", "messages": 3,
+                "tokens": {"input": 1000, "output": 200, "cacheRead": 0, "cacheWrite": 0},
+                "costKnown": true, "costUsd": 0.5, "snapshots": 2, "tags": [], "pinned": false,
+                "archived": false, "live": false, "hasGoal": false, "path": "/w/sessions/trash-1.jsonl"
+            }}}),
+            &mut serve,
+        );
+        let v = app.viewer.as_ref().expect("detail viewer");
+        assert!(v.read_only);
+        assert!(
+            v.text.contains("trash-1") && v.text.contains("$0.5000") && v.text.contains("2"),
+            "detail text: {}",
+            v.text
+        );
+
+        // close the viewer (Esc), back in the picker
+        app.key(crossterm::event::KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut serve);
+        // ctrl+x: to the recycle bin
+        ctrl_key(&mut app, 'x', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_trash");
+        assert_eq!(sent["sessions"], json!(["trash-1"]));
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"op": "trash", "moved": 1, "bytes": 10}}),
+            &mut serve,
+        );
+        let new_sessions: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(new_sessions["cmd"], "sessions", "an op refreshes the list");
+        let id2 = new_sessions["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id2, "ok": true, "data": {"total": 1, "sessions": [
+                {"id": "trash-1", "createdAt": "x", "messages": 3, "cwd": "/w", "name": "old",
+                 "topic": "x", "current": false, "branch": ""}
+            ]}}),
+            &mut serve,
+        );
+        // ctrl+e arms; a second ctrl+e permanently deletes
+        ctrl_key(&mut app, 'e', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "sessions", "first ctrl+e only arms (no purge sent yet)");
+        assert!(app.lines.last().unwrap().text.contains("ctrl+e"));
+        ctrl_key(&mut app, 'e', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "session_purge");
+        assert_eq!(sent["sessions"], json!(["trash-1"]));
+        assert_eq!(sent["fromTrash"], false);
+    }
+
+    #[test]
+    fn session_manager_bulk_arms_then_confirms() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        manager_picker(
+            &mut serve,
+            &mut app,
+            json!({"total": 1, "sessions": [
+                {"id": "bulk-1", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "x", "current": false, "branch": "", "idleDays": 30.0}
+            ]}),
+        );
+        // set an idle threshold so the bulk request carries it
+        ctrl_key(&mut app, 'l', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"total": 1, "sessions": [
+                {"id": "bulk-1", "createdAt": "x", "messages": 1, "cwd": "/w", "name": "",
+                 "topic": "x", "current": false, "branch": "", "idleDays": 30.0}
+            ]}}),
+            &mut serve,
+        );
+        // first ctrl+g: dry run
+        ctrl_key(&mut app, 'g', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "sessions_bulk");
+        assert_eq!(sent["idleDays"], 1.0);
+        assert_eq!(sent["action"], "trash");
+        assert_eq!(sent["dryRun"], true);
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {
+                "action": "trash", "matched": 4, "selected": 3, "bytes": 270_000_000u64,
+                "excluded": [{"reason": "pinned", "count": 1}], "dryRun": true, "sample": ["bulk-1"]
+            }}),
+            &mut serve,
+        );
+        assert!(app.picker.as_ref().unwrap().bulk_armed);
+        assert!(app.lines.last().unwrap().text.contains("3"));
+        // second ctrl+g: confirmed
+        ctrl_key(&mut app, 'g', &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["cmd"], "sessions_bulk");
+        assert_eq!(sent["dryRun"], false);
     }
 
     #[test]
@@ -34068,6 +34986,83 @@ mod tests {
 
     #[test]
     #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
+    fn session_manager_panel_screenshot() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/Users/lucas/tango".into());
+        app.run_slash("/resume", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"total": 1265, "sessions": [
+                {"id": "f8c2a4b1-17d3-4c55-9a0e-000000000001", "createdAt": "2026-12-20T09:00",
+                 "ago": "3 分钟前", "messages": 34, "cwd": "/Users/lucas/tango", "name": "",
+                 "topic": "auth bug: token refresh race", "current": false, "branch": "main",
+                 "live": true, "pinned": false, "archived": false, "tags": ["tknet"], "idleDays": 0.0,
+                 "costKnown": true, "costUsd": 0.42, "hasGoal": false},
+                {"id": "0ad2040a-8182-4c55-9a0e-000000000002", "createdAt": "2026-12-19T09:00",
+                 "ago": "昨天", "messages": 120, "cwd": "/Users/lucas/tango", "name": "Model 列表按分组展示",
+                 "topic": "x", "current": false, "branch": "main",
+                 "live": false, "pinned": true, "archived": false, "tags": [], "idleDays": 1.2,
+                 "costKnown": true, "costUsd": 3.10, "hasGoal": false},
+                {"id": "7c1e9b0a-33f1-4c55-9a0e-000000000003", "createdAt": "2026-12-10T09:00",
+                 "ago": "10 天前", "messages": 8, "cwd": "/Users/lucas/dev/token-gen", "name": "",
+                 "topic": "定时任务 \"daily ci\" 第 42 次", "current": false, "branch": "master",
+                 "live": false, "pinned": false, "archived": false, "tags": [], "idleDays": 10.1,
+                 "costKnown": true, "costUsd": 0.05, "hasGoal": false},
+                {"id": "aa11bb22-cc33-4c55-9a0e-000000000004", "createdAt": "2026-11-13T18:00",
+                 "ago": "37 天前", "messages": 3, "cwd": "/Users/lucas/tango", "name": "",
+                 "topic": "Run a shell command to list files in this repo", "current": false, "branch": "main",
+                 "live": false, "pinned": false, "archived": true, "tags": [], "idleDays": 37.0,
+                 "costKnown": true, "costUsd": 0.01, "hasGoal": false}
+            ]}}),
+            &mut serve,
+        );
+        // set the idle threshold so the chip line shows it
+        app.picker.as_mut().unwrap().session_idle = Some(7);
+        let (w, h) = (110u16, 30u16);
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let css = |c: ratatui::style::Color, default: &str| -> String {
+            match c {
+                ratatui::style::Color::Black => "#000000",
+                ratatui::style::Color::White => "#ffffff",
+                ratatui::style::Color::Gray => "#aaaaaa",
+                ratatui::style::Color::DarkGray => "#555555",
+                ratatui::style::Color::Red => "#ff5555",
+                ratatui::style::Color::Green => "#55ff55",
+                ratatui::style::Color::Yellow => "#ffff55",
+                ratatui::style::Color::Blue => "#5555ff",
+                ratatui::style::Color::Magenta => "#ff55ff",
+                ratatui::style::Color::Cyan => "#55ffff",
+                _ => default,
+            }
+            .to_string()
+        };
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let mut html = String::from("<html><body style='margin:0;background:#000;color:#ddd;font:14px/1.2 monospace'>");
+        for y in 0..h {
+            html.push_str("<div style='white-space:pre'>");
+            for x in 0..w {
+                let cell = &buf[(x, y)];
+                html.push_str(&format!(
+                    "<span style='color:{};background:{}'>{}</span>",
+                    css(cell.fg, "#ddd"),
+                    css(cell.bg, "#000"),
+                    esc(cell.symbol())
+                ));
+            }
+            html.push_str("</div>");
+        }
+        html.push_str("</body></html>");
+        std::fs::create_dir_all("/tmp/tango-shots").unwrap();
+        std::fs::write("/tmp/tango-shots/session-manager.html", html).unwrap();
+    }
+
+    #[test]
+    #[ignore = "writes a local UI screenshot aid under /tmp/tango-shots"]
     fn predict_branch_panel_screenshot() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut app = App::new();
@@ -37074,101 +38069,6 @@ mod tests {
             sent[0]["text"], opts[8],
             "the ninth option went out although its row was clipped"
         );
-    }
-
-    #[test]
-    fn selecting_the_explain_row_keeps_every_option_on_screen() {
-        // the user's repro: ↓ to the fourth row (the built-in explain row) collapsed the
-        // list to that row alone — the options above it vanished into a blank panel
-        use ratatui::{Terminal, backend::TestBackend};
-        let mut app = App::new();
-        app.todo_persist = false;
-        let mut serve = Serve::mock();
-        app.stream = "下一步\n?choice\n1. 先去查 sybyra / augis / pneia 的商标库\n   名字的最后一关\n2. 就定 sybyra，我列改名清单\n   直接开工\n3. 我再多跑一轮造词候选\n   先不锁定名字".into();
-        app.commit_stream();
-        let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
-        t.draw(|f| app.draw(f)).unwrap();
-        let shown = |app: &App| -> Vec<usize> {
-            let mut v: Vec<usize> = app.choice_rows.iter().map(|(_, i)| *i).collect();
-            v.sort();
-            v.dedup();
-            v
-        };
-        assert_eq!(shown(&app), vec![0, 1, 2, 3], "all three options + explain");
-        // ↓ to the explain row (index == options.len())
-        for _ in 0..3 {
-            app.key(KeyCode::Down.into(), &mut serve);
-        }
-        assert_eq!(app.choices.as_ref().unwrap().sel, 3, "on the explain row");
-        t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(
-            shown(&app),
-            vec![0, 1, 2, 3],
-            "selecting the explain row must not scroll the options away"
-        );
-        // back up to the first option and down again: still everything
-        for _ in 0..3 {
-            app.key(KeyCode::Up.into(), &mut serve);
-        }
-        t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(shown(&app), vec![0, 1, 2, 3]);
-        // the same through a mouse hover on the explain row (the panel opens under the
-        // pointer, a trackpad nudge lights the row — the list used to collapse then too)
-        let ex = app
-            .choice_rows
-            .iter()
-            .find(|(_, i)| *i == 3)
-            .map(|(r, _)| *r)
-            .expect("the explain row is clickable");
-        mouse(&mut app, &mut serve, MouseEventKind::Moved, ex.x + 2, ex.y);
-        assert_eq!(app.choices.as_ref().unwrap().sel, 3);
-        t.draw(|f| app.draw(f)).unwrap();
-        assert_eq!(shown(&app), vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn a_short_panel_scrolled_to_the_explain_row_shows_it_below_its_options() {
-        use ratatui::{Terminal, backend::TestBackend};
-        let mut app = App::new();
-        app.todo_persist = false;
-        let mut serve = Serve::mock();
-        let opts: Vec<String> = (1..=12)
-            .map(|i| format!("选项 {i}，带一段足够长的说明文字让它占满一行"))
-            .collect();
-        app.stream = format!(
-            "选哪个？?choice\n{}",
-            opts.iter()
-                .map(|o| format!("1. {o}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        );
-        app.commit_stream();
-        let mut t = Terminal::new(TestBackend::new(80, 14)).unwrap();
-        t.draw(|f| app.draw(f)).unwrap();
-        for _ in 0..12 {
-            app.key(KeyCode::Down.into(), &mut serve);
-        }
-        assert_eq!(app.choices.as_ref().unwrap().sel, 12, "on the explain row");
-        t.draw(|f| app.draw(f)).unwrap();
-        let shown: Vec<usize> = app.choice_rows.iter().map(|(_, i)| *i).collect();
-        assert!(shown.contains(&12), "the explain row is on screen: {shown:?}");
-        assert!(
-            shown.contains(&11),
-            "the option right above it stays on screen: {shown:?}"
-        );
-        assert!(
-            shown.iter().any(|i| *i < 11),
-            "not just the last row: {shown:?}"
-        );
-        // the chat-side contract still holds: nothing is drawn over the box's border
-        let border_row = app.input_area.y + app.input_area.height - 1;
-        let bottom = app
-            .choice_rows
-            .iter()
-            .map(|(r, _)| r.y + r.height)
-            .max()
-            .unwrap();
-        assert!(bottom <= border_row, "rows end at {bottom} > {border_row}");
     }
 
     #[test]

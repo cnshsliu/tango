@@ -650,6 +650,22 @@ sent history — prompts and sent slash commands alike (left out: exits and cont
 a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`); the unsent draft is stashed and
 returns with ↓ past the newest.
 
+### The session manager (the `/resume` panel and `tango sessions`)
+
+The panel is served by the `sessions` command on the index (`~/.tango/sessions/.index.json`,
+a cache rebuilt on demand) and the overlay marks (`sessions/overlay.json`). Keys are Ctrl
+combos so typing still filters: `ctrl+l` idle threshold, `ctrl+f` state, `ctrl+s` sort,
+`ctrl+v` detail, `ctrl+d` archive, `ctrl+k` pin, `ctrl+y` copy id, `ctrl+x` recycle bin,
+`ctrl+e` permanent delete (two presses), `ctrl+u` restore from the bin, `ctrl+g` bulk (dry
+run, then confirm), `ctrl+z` undo, `ctrl+a` all projects, `ctrl+b` this branch, `ctrl+r`
+rename, `space` preview, `enter` switch. Idle means the newest `ts` in the log (a rename adds
+a meta line with no `ts` and does not count). A bulk trim never touches the current session,
+a live one, a pinned one, one with a goal, or the newest session of each project.
+From the shell: `tango sessions list`, `tango sessions gc --idle 7d [--dry-run | --trash |
+--purge --yes] [--no-keep-latest]`, `tango sessions trash <id…>`, `tango sessions restore
+--last | <id>`, `tango sessions purge --trash <id…>`; the trash holds moved files under
+`sessions/.trash/` with a manifest (`manifest.json`) that undo replays.
+
 ### The command list
 
 The full command list the TUI offers (kept in step with `SLASH` in `tui/src/app.rs`, `/help` and
