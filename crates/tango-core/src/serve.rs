@@ -611,6 +611,15 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
         .map_err(|e| e.to_string())?
     };
     SessionStore::sweep_empty(&dir, Some(&store.id), 10 * 60_000);
+    // the recycle bin's retention: whatever has been in there 30 days (trashRetentionDays)
+    // goes, off the startup path so it never delays opening a session
+    {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let days = crate::session_index::trash_retention_days();
+            crate::session_index::purge_expired(&dir, days);
+        });
+    }
     let mut moved_from = None;
     let mut cwd = args
         .cwd

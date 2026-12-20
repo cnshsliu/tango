@@ -663,8 +663,11 @@ a meta line with no `ts` and does not count). A bulk trim never touches the curr
 a live one, a pinned one, one with a goal, or the newest session of each project.
 From the shell: `tango sessions list`, `tango sessions gc --idle 7d [--dry-run | --trash |
 --purge --yes] [--no-keep-latest]`, `tango sessions trash <id…>`, `tango sessions restore
---last | <id>`, `tango sessions purge --trash <id…>`; the trash holds moved files under
-`sessions/.trash/` with a manifest (`manifest.json`) that undo replays.
+--last | <id>`, `tango sessions purge --trash <id…> | --expired [--days N]`; the trash holds
+moved files under `sessions/.trash/` with a manifest (`manifest.json`) that undo replays.
+Trashed sessions are kept for `trashRetentionDays` (default 30 days; 0 = forever) and are
+removed for good after that by the background cleanup that runs when a session opens; the
+expired ids leave their trash ops, so undo never promises a file that is already gone.
 
 ### The command list
 
@@ -725,6 +728,7 @@ Every key the core reads, what it does and what sets it:
 | `bubbleFill` | tint the user bubble's background | `/bubble-fill` |
 | `bubble` | user messages as right-aligned bubbles (default `true`) | `/bubble` |
 | `hygieneDays` | days without use before a skill/MCP is flagged by `/hygiene` (default 14); ←→ on the manager's 闲置阈值 row steps it (7/14/30/60/90) | `/hygiene` |
+| `trashRetentionDays` | days a session moved to the recycle bin (`~/.tango/sessions/.trash/`) is kept before it is deleted for good (default 30; 0 = keep forever). Checked in the background when a session opens, and on demand with `tango sessions purge --expired [--days N]` | edit |
 | `hygieneSnooze` | stop the idle context-hygiene reminder; the manager's 自动提醒 row toggles it both ways | `/hygiene` |
 | `disabledSkills` | skills kept out of the system prompt by `/hygiene` (reversible) | `/hygiene` |
 | `lspDiagnostics` | the problems badge in the status bar fed by language servers | `/config` |

@@ -567,6 +567,113 @@ pub fn undo_last(dir: &Path) -> Result<Value, String> {
     }
 }
 
+/// How long a trashed session is kept before the automatic cleanup deletes it
+/// (`trashRetentionDays` in `config.json`; 0 = keep forever).
+pub const TRASH_RETENTION_DAYS: u64 = 30;
+
+/// `trashRetentionDays` from `config.json` (default [`TRASH_RETENTION_DAYS`]).
+pub fn trash_retention_days() -> u64 {
+    let cfg = crate::config::load_config();
+    match cfg.get("trashRetentionDays").and_then(Value::as_u64) {
+        Some(n) => n,
+        None => TRASH_RETENTION_DAYS,
+    }
+}
+
+/// When each id still in the trash went in, from the manifest (newest `trash` op wins).
+fn trash_times(dir: &Path) -> std::collections::HashMap<String, String> {
+    let mut times = std::collections::HashMap::new();
+    for op in trash_ops(dir) {
+        if op["op"] != "trash" {
+            continue;
+        }
+        let at = op["at"].as_str().unwrap_or("").to_string();
+        for e in op["ids"].as_array().into_iter().flatten() {
+            if let Some(id) = e["id"].as_str() {
+                times.insert(id.to_string(), at.clone());
+            }
+        }
+    }
+    times
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Delete what has sat in the recycle bin for `retention_days` or more (0 = keep forever).
+/// A trashed file's age comes from the manifest's `trash` op for it, falling back to the
+/// file's mtime. The deleted ids are dropped from those ops and ops left empty are removed,
+/// so a later `undo_last` never promises to restore a file that is gone; purge/archive ops
+/// stay as they are. Returns `(removed, bytes)`.
+pub fn purge_expired(dir: &Path, retention_days: u64) -> (usize, u64) {
+    purge_expired_at(dir, now_ms(), retention_days)
+}
+
+pub fn purge_expired_at(dir: &Path, now_ms: i64, retention_days: u64) -> (usize, u64) {
+    if retention_days == 0 {
+        return (0, 0);
+    }
+    let Ok(rd) = std::fs::read_dir(trash_dir(dir)) else {
+        return (0, 0);
+    };
+    let times = trash_times(dir);
+    let mut removed: Vec<String> = Vec::new();
+    let mut bytes = 0u64;
+    for f in rd.flatten() {
+        let name = f.file_name().to_string_lossy().to_string();
+        let Some(id) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let stamp = match times.get(id) {
+            Some(t) => t.clone(),
+            None => {
+                let ms = f
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(now_ms);
+                crate::session::iso_of(UNIX_EPOCH + std::time::Duration::from_millis(ms.max(0) as u64))
+            }
+        };
+        if days_since(&stamp, now_ms).is_some_and(|d| d >= retention_days as f64) {
+            let b = file_bytes(&f.path());
+            if std::fs::remove_file(f.path()).is_ok() {
+                bytes += b;
+                removed.push(id.to_string());
+            }
+        }
+    }
+    if removed.is_empty() {
+        return (0, 0);
+    }
+    // keep the manifest honest: the gone ids leave their trash ops, empty ops disappear
+    let mut ops = trash_ops(dir);
+    let mut kept_ops = Vec::with_capacity(ops.len());
+    for mut op in ops.drain(..) {
+        if op["op"] == "trash" {
+            if let Some(arr) = op["ids"].as_array_mut() {
+                arr.retain(|e| {
+                    e["id"]
+                        .as_str()
+                        .is_none_or(|id| !removed.iter().any(|r| r == id))
+                });
+            }
+            if op["ids"].as_array().is_none_or(|a| a.is_empty()) {
+                continue;
+            }
+        }
+        kept_ops.push(op);
+    }
+    let _ = save_ops(dir, &kept_ops);
+    (removed.len(), bytes)
+}
+
 /// Permanently delete files in the trash (by id). Missing files are skipped. The purge
 /// is recorded in the manifest (audit), so a following `undo_last` knows it cannot help.
 pub fn purge_trash(dir: &Path, ids: &[String]) -> Result<(usize, u64), String> {
@@ -820,6 +927,55 @@ mod tests {
         assert!(trash_list(&dir).is_empty());
         // the purge is the last op: undo says so instead of resurrecting anything
         assert_eq!(undo_last(&dir).unwrap()["op"], "purge");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trash_retention_purges_only_what_expired_and_keeps_undo_honest() {
+        let dir = tmp("retention");
+        let old_id = "11111111-0000-4000-8000-000000000001".to_string();
+        let new_id = "22222222-0000-4000-8000-000000000002".to_string();
+        make(&dir, &old_id, "/a", "2026-01-01T00:00:00Z");
+        make(&dir, &new_id, "/b", "2026-01-01T00:00:00Z");
+        trash(&dir, &[old_id.clone(), new_id.clone()]).unwrap();
+        // age the trash op: the manifest says both went in 40 days ago
+        let mut ops = trash_ops(&dir);
+        let old_at = crate::session::iso_of(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(40 * 86_400),
+        );
+        ops[0]["at"] = json!(old_at);
+        save_ops(&dir, &ops).unwrap();
+        // 60-day retention keeps everything; 30-day removes both
+        assert_eq!(purge_expired(&dir, 60), (0, 0));
+        assert_eq!(trash_list(&dir).len(), 2);
+        let (n, _b) = purge_expired(&dir, 30);
+        assert_eq!(n, 2);
+        assert!(trash_list(&dir).is_empty());
+        assert!(trash_ops(&dir).iter().all(|o| o["op"] != "trash"), "the emptied op is gone");
+        // nothing left for undo to claim
+        assert_eq!(undo_last(&dir).unwrap()["op"], Value::Null);
+
+        // a second pair: one old, one fresh -> only the old one goes
+        let old_id2 = "33333333-0000-4000-8000-000000000003".to_string();
+        make(&dir, &old_id2, "/c", "2026-01-01T00:00:00Z");
+        trash(&dir, &[old_id2.clone()]).unwrap();
+        let mut ops = trash_ops(&dir);
+        let last = ops.last_mut().unwrap();
+        *last = json!({"op": "trash", "at": old_at, "ids": [{"id": old_id2, "bytes": 1}], "bytes": 1});
+        save_ops(&dir, &ops).unwrap();
+        make(&dir, &new_id, "/d", "2026-01-01T00:00:00Z");
+        trash(&dir, &[new_id.clone()]).unwrap();
+        let (removed, _bytes) = purge_expired(&dir, 30);
+        assert_eq!(removed, 1);
+        assert_eq!(trash_list(&dir).len(), 1);
+        assert_eq!(trash_list(&dir)[0]["id"], new_id.as_str());
+        // an older, newer trash op still points at the surviving id: undo restores it
+        assert_eq!(undo_last(&dir).unwrap()["restored"], 1);
+        assert!(dir.join(format!("{new_id}.jsonl")).exists());
+        // 0 days = keep forever
+        trash(&dir, &[new_id.clone()]).unwrap();
+        assert_eq!(purge_expired(&dir, 0), (0, 0));
+        assert_eq!(trash_list(&dir).len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

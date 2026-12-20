@@ -340,18 +340,39 @@ pub fn sessions_cmd(args: &Args, rest: &[String]) -> Result<i32, String> {
         }
         "purge" => {
             let mut from_trash = false;
+            let mut expired = false;
+            let mut days: Option<u64> = None;
             let mut ids: Vec<String> = Vec::new();
-            for a in &rest[1..] {
+            let mut it = rest[1..].iter();
+            while let Some(a) = it.next() {
                 if a == "--trash" {
                     from_trash = true;
+                } else if a == "--expired" {
+                    expired = true;
+                } else if a == "--days" {
+                    days = it.next().and_then(|v| sidx::parse_days(v));
+                    if days.is_none() {
+                        return Err("sessions purge: --days expects a day count like 30d".into());
+                    }
                 } else if a == "--yes" || a == "-y" {
                     // already confirmed by passing --yes
                 } else if !a.starts_with('-') {
                     ids.push(a.clone());
                 }
             }
+            if expired {
+                // the retention cleanup by hand: default is trashRetentionDays (30), 0 = keep
+                let d = days.unwrap_or_else(sidx::trash_retention_days);
+                let (n, b) = sidx::purge_expired(&sessions_dir(), d);
+                println!(
+                    "removed {n} expired session(s), {:.1} MB (kept {} days)",
+                    b as f64 / 1e6,
+                    d
+                );
+                return Ok(0);
+            }
             if ids.is_empty() {
-                return Err("sessions purge: give session id(s) in the recycle bin (--trash) or --idle… via gc --purge".into());
+                return Err("sessions purge: give session id(s) in the recycle bin (--trash), or --expired [--days N]".into());
             }
             if !from_trash {
                 return Err("sessions purge: name the ids with --trash (they are in the recycle bin)".into());
@@ -366,7 +387,7 @@ pub fn sessions_cmd(args: &Args, rest: &[String]) -> Result<i32, String> {
             println!("  tango sessions gc --idle 7d [--cwd dir] [--dry-run | --trash | --purge --yes] [--no-keep-latest]");
             println!("  tango sessions trash <id|alias>…");
             println!("  tango sessions restore --last | <id>");
-            println!("  tango sessions purge --trash <id>…");
+            println!("  tango sessions purge --trash <id>… | --expired [--days N]");
             Ok(0)
         }
         other => Err(format!(
