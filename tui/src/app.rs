@@ -701,6 +701,9 @@ struct ChatLine {
     tone: Tone,
     /// clickable markdown links on this line (empty for most lines)
     links: Vec<LinkRef>,
+    /// the user prompt exactly as typed, when `text` is its rendered preview (markdown
+    /// links shown as labels); menu copy / resend / edit use the original
+    original_prompt: Option<String>,
     /// wall time recorded when the line was pushed ([HH:MM] for /timestamps)
     ts: Option<String>,
     /// full tool output or collapsed user prompt; shown in the independent viewer
@@ -2440,6 +2443,50 @@ fn link_label_ranges(text: &str, links: &[LinkRef]) -> Vec<(usize, usize, usize)
         }
     }
     ranges
+}
+
+/// One wrapped row's displayed chars as spans: the parts covered by markdown-link
+/// `ranges` (char indices into the source line) draw in `link_style`, the rest in
+/// `base`. `src` is the source line's chars and `row_cs` where this row starts in it;
+/// ranges reaching outside the row are clipped to its chars (a label may wrap).
+fn link_row_spans(
+    chars: &[char],
+    src: &[char],
+    row_cs: usize,
+    ranges: &[(usize, usize, usize)],
+    base: Style,
+    link_style: Style,
+) -> Vec<Span<'static>> {
+    if ranges.is_empty() {
+        return vec![Span::styled(chars.iter().collect::<String>(), base)];
+    }
+    let local = |idx: usize| {
+        src[row_cs..idx.min(src.len())]
+            .iter()
+            .filter(|&&c| c != '\n')
+            .count()
+    };
+    let mut spans: Vec<Span> = Vec::new();
+    let mut pos = 0usize;
+    for &(ls, le, _) in ranges {
+        if le <= row_cs || ls >= row_cs + src.len() {
+            continue;
+        }
+        let a = local(ls.max(row_cs)).min(chars.len());
+        let b = local(le).min(chars.len());
+        if a >= b || a < pos {
+            continue;
+        }
+        if a > pos {
+            spans.push(Span::styled(chars[pos..a].iter().collect::<String>(), base));
+        }
+        spans.push(Span::styled(chars[a..b].iter().collect::<String>(), link_style));
+        pos = b;
+    }
+    if pos < chars.len() {
+        spans.push(Span::styled(chars[pos..].iter().collect::<String>(), base));
+    }
+    spans
 }
 
 /// Scan a rendered chat line for the first token that looks like and IS an existing
@@ -4662,7 +4709,11 @@ impl App {
     /// real newlines from the ⏎ flattening push_user applied.
     fn prompt_original(&self) -> Option<String> {
         let idx = self.prompt_menu?;
-        let text = &self.lines.get(idx)?.text;
+        let line = self.lines.get(idx)?;
+        if let Some(original) = &line.original_prompt {
+            return Some(original.clone());
+        }
+        let text = &line.text;
         let body = text.strip_prefix("❯ ").unwrap_or(text);
         Some(body.replace(" ⏎ ", "\n"))
     }
@@ -6804,6 +6855,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 text: line.to_string(),
                 tone,
                 links: Vec::new(),
+                original_prompt: None,
                 ts: Some(ts.clone()),
                 output: None,
                 prompt_state: None,
@@ -6827,6 +6879,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             text,
             tone,
             links,
+            original_prompt: None,
             ts: Some(self.hhmm()),
             output: None,
             prompt_state: None,
@@ -6860,6 +6913,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             text: text.into(),
             tone,
             links: Vec::new(),
+            original_prompt: None,
             ts: Some(self.hhmm()),
             output,
             prompt_state: None,
@@ -6887,8 +6941,15 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 Some(text.to_string()),
             );
         } else {
-            // one ChatLine (one bubble) whose newlines the wrapper turns into real rows
-            self.push_tool(format!("❯ {text}"), Tone::User, None);
+            // one ChatLine (one bubble) whose newlines the wrapper turns into real rows;
+            // markdown links and images render as styled chips here too, with the syntax
+            // stripped from the display text (the prompt itself is unchanged)
+            let (body, links) = take_links(text);
+            self.push_tool(format!("❯ {body}"), Tone::User, None);
+            if let Some(line) = self.lines.last_mut() {
+                line.links = links;
+                line.original_prompt = Some(text.to_string());
+            }
         }
         if let Some(line) = self.lines.last_mut() {
             line.prompt_state = Some(PromptState::Draft);
@@ -18994,6 +19055,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             text,
             tone: Tone::Muted,
             links: Vec::new(),
+            original_prompt: None,
             ts: None,
             output: None,
             prompt_state: None,
@@ -19020,6 +19082,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             text: "─".repeat(width.saturating_sub(2).max(10)),
             tone: Tone::Muted,
             links: Vec::new(),
+            original_prompt: None,
             ts: None,
             output: None,
             prompt_state: None,
@@ -19122,6 +19185,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             text,
             tone: Tone::Muted,
             links: Vec::new(),
+            original_prompt: None,
             ts: None,
             output: None,
             prompt_state: None,
@@ -19570,6 +19634,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     text,
                     tone: line.tone,
                     links: line.links.clone(),
+                    original_prompt: line.original_prompt.clone(),
                     ts: line.ts.clone(),
                     output: line.output.clone(),
                     prompt_state: line.prompt_state,
@@ -19600,6 +19665,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     text,
                     tone: Tone::Text,
                     links: Vec::new(),
+                    original_prompt: None,
                     ts: None,
                     output: None,
                     prompt_state: None,
@@ -20324,10 +20390,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     shown.push(Line::from(spans));
                 } else if row.user && !self.user_bubble {
                     // Claude Code mode: same theme, left-aligned, full-width bg
-                    let text = format!(" {} ", row.text);
-                    let fill = (inner_w as usize).saturating_sub(display_width(&text));
-                    let line = format!("{}{}", text, " ".repeat(fill));
-                    shown.push(Line::from(Span::styled(line, base)));
+                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
+                    let src: Vec<char> = texts
+                        .get(row.line)
+                        .map(|t| t.chars().collect())
+                        .unwrap_or_default();
+                    let fill = (inner_w as usize).saturating_sub(display_width(&row.text) + 2);
+                    let mut spans = vec![Span::styled(" ".to_string(), base)];
+                    spans.extend(link_row_spans(
+                        &chars,
+                        &src,
+                        row.cs,
+                        ranges,
+                        base,
+                        self.theme.link(),
+                    ));
+                    spans.push(Span::styled(format!("{}", " ".repeat(fill + 1)), base));
+                    shown.push(Line::from(spans));
                 } else if row.user {
                     // │ text │ — the interior padded so the right bar closes the block.
                     // The frame is x + max_row_width + 4 wide (layout_user_bubbles), so the
@@ -20338,9 +20417,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // on a terminal too narrow for the frame, clip rather than push the │ past it
                     let text = clip_to_width(&row.text, maxw);
                     let fill = maxw.saturating_sub(display_width(&text));
+                    let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
+                    let src: Vec<char> = texts
+                        .get(row.line)
+                        .map(|t| t.chars().collect())
+                        .unwrap_or_default();
+                    let clipped: Vec<char> = text.chars().collect();
                     let mut spans = pad;
                     spans.push(Span::styled("│ ".to_string(), base));
-                    spans.push(Span::styled(text, base));
+                    spans.extend(link_row_spans(
+                        &clipped,
+                        &src,
+                        row.cs,
+                        ranges,
+                        base,
+                        self.theme.link(),
+                    ));
                     spans.push(Span::styled(format!("{} │", " ".repeat(fill)), base));
                     shown.push(Line::from(spans));
                 } else if row.think {
@@ -20376,60 +20468,24 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     spans.push(Span::styled(rest, style));
                     shown.push(Line::from(spans));
                 } else {
-                    // clickable link labels draw in the accent + underline; the rest
+                    // clickable link labels draw as filled accent chips; the rest
                     // keeps the line's tone. Ranges are char indices into the source
                     // view line; map them into this wrap row, skipping the '\n' the
                     // wrapper drops.
                     let ranges = link_ranges.get(row.line).map(Vec::as_slice).unwrap_or(&[]);
-                    if ranges.is_empty() {
-                        shown.push(Line::from(Span::styled(row.text.clone(), style)));
-                    } else {
-                        let src: Vec<char> = texts
-                            .get(row.line)
-                            .map(|t| t.chars().collect())
-                            .unwrap_or_default();
-                        let local = |idx: usize| {
-                            src[row.cs..idx.min(src.len())]
-                                .iter()
-                                .filter(|&&c| c != '\n')
-                                .count()
-                        };
-                        let link_style = self
-                            .theme
-                            .style(Tone::Button)
-                            .add_modifier(Modifier::UNDERLINED);
-                        let mut spans: Vec<Span> = Vec::new();
-                        let mut pos = 0usize;
-                        for &(ls, le, _) in ranges {
-                            let s = ls.max(row.cs);
-                            let e = le.min(row.ce);
-                            if s >= e {
-                                continue;
-                            }
-                            let a = local(s).min(chars.len());
-                            let b = local(e).min(chars.len());
-                            if a > pos {
-                                spans.push(Span::styled(
-                                    chars[pos..a].iter().collect::<String>(),
-                                    style,
-                                ));
-                            }
-                            if b > a {
-                                spans.push(Span::styled(
-                                    chars[a..b].iter().collect::<String>(),
-                                    link_style,
-                                ));
-                                pos = b;
-                            }
-                        }
-                        if pos < chars.len() {
-                            spans.push(Span::styled(
-                                chars[pos..].iter().collect::<String>(),
-                                style,
-                            ));
-                        }
-                        shown.push(Line::from(spans));
-                    }
+                    let src: Vec<char> = texts
+                        .get(row.line)
+                        .map(|t| t.chars().collect())
+                        .unwrap_or_default();
+                    let spans = link_row_spans(
+                        &chars,
+                        &src,
+                        row.cs,
+                        ranges,
+                        style,
+                        self.theme.link(),
+                    );
+                    shown.push(Line::from(spans));
                 }
             }
         }
@@ -36259,6 +36315,70 @@ mod tests {
             }
             assert!(!b[(x - 1, y)].modifier.contains(Modifier::UNDERLINED));
             assert!(!b[(x + 4, y)].modifier.contains(Modifier::UNDERLINED));
+            // and it is a filled chip, not only coloured text: bg set, contrasting fg
+            for dx in 0..4 {
+                let c = &b[(x + dx, y)];
+                assert_eq!(c.bg, ratatui::style::Color::Cyan, "chip background at dx={dx}");
+                assert_eq!(c.fg, ratatui::style::Color::Black, "chip text at dx={dx}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_user_prompt_link_is_a_styled_chip_that_opens_on_double_click() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        with_lang(crate::lang::Lang::En, || {
+            app.push_user("see [the docs](https://x.dev) now");
+            let mut t = Terminal::new(TestBackend::new(70, 20)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let b = t.backend().buffer();
+            let row_text = |y: u16| -> String { (0..70).map(|x| b[(x, y)].symbol()).collect() };
+            let y = (0..20)
+                .find(|&y| row_text(y).contains("see the docs now"))
+                .unwrap_or_else(|| panic!("raw link syntax must be rendered: {:?}", app.chat_rows.iter().map(|r| &r.text).collect::<Vec<_>>()));
+            assert!(!row_text(y).contains("]("), "markdown syntax stripped");
+            // the label is `the docs`: the chip covers all of it and stops at `see `
+            let label: Vec<char> = "the docs".chars().collect();
+            let x = (0..70)
+                .find(|&x| {
+                    (0..label.len()).all(|d| b[(x + d as u16, y)].symbol() == label[d].to_string())
+                })
+                .expect("the label is drawn");
+            for dx in 0..label.len() as u16 {
+                let c = &b[(x + dx, y)];
+                assert!(c.modifier.contains(Modifier::UNDERLINED), "chip underlined at dx={dx}");
+                assert_eq!(c.bg, ratatui::style::Color::Cyan, "chip background at dx={dx}");
+            }
+            assert_ne!(
+                b[(x - 1, y)].bg,
+                ratatui::style::Color::Cyan,
+                "the chip stops at the label"
+            );
+            assert_eq!(
+                b[(x + label.len() as u16, y)].bg,
+                ratatui::style::Color::Reset,
+                "and not the word after it"
+            );
+            // double-click the label opens the target, like a link in a reply
+            let g = app
+                .chat_rows
+                .iter()
+                .position(|r| r.text.contains("the docs"))
+                .unwrap() as u16;
+            let y = g - app.chat_scroll_offset as u16;
+            dblclick(&mut app, y, x + 4);
+            assert!(
+                texts(&app).iter().any(|t| t.contains("Opening link https://x.dev")),
+                "{:?}",
+                texts(&app)
+            );
+            // the menu still sees the prompt exactly as typed, markdown included
+            app.prompt_menu = app.lines.iter().position(|l| l.tone == Tone::User);
+            assert_eq!(
+                app.prompt_original().as_deref(),
+                Some("see [the docs](https://x.dev) now")
+            );
         });
     }
 
@@ -36319,7 +36439,8 @@ mod tests {
             let mut app = App::new();
             app.stream = "Verified with the real labor duplicate pair:\n\n![jump destination](/tmp/rufang-shots/grouping-jump-return.png)\n\nsee [the docs](https://example.dev) and [return](https://example.dev/back) for details".into();
             app.commit_stream();
-            let (w, h) = (72u16, 14u16);
+            app.push_user("check ![成本折扣](/tmp/token-gen-shots/groups-cost-discount.png) and [the docs](https://example.dev) please");
+            let (w, h) = (72u16, 18u16);
             let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
             let b = t.backend().buffer();
@@ -36342,6 +36463,9 @@ mod tests {
                     let sym = cell.symbol();
                     let sym = if sym == " " { "&nbsp;" } else { sym };
                     let mut css = format!("color:{}", color(cell.fg));
+                    if cell.bg != ratatui::style::Color::Reset {
+                        css.push_str(&format!(";background:{}", color(cell.bg)));
+                    }
                     if cell.modifier.contains(Modifier::UNDERLINED) {
                         css.push_str(";text-decoration:underline");
                     }

@@ -43,6 +43,10 @@ the [README](../README.md) and the [reference](reference.md).
 3. Type a request and press Enter. Answers stream in, and tool calls appear as status lines
    with their durations. A markdown table in an answer is drawn as columns: each cell wraps
    inside its own column, and the columns stay put when the terminal is narrower than the row.
+   A markdown link `[text](target)` or image `![alt](target)` draws as a filled accent chip in
+   an answer **and in your own prompt** (only the label; the chip catches the eye on every
+   line tone), and double-clicking it opens the target — an http(s) URL in the browser, an
+   image path in the system viewer, any other path in the read-only viewer.
 4. When tango wants to do something risky (delete files, `git push`, write outside the
    project — the temp directories `$TMPDIR` and `/tmp` excepted: a draft written there is
    never asked for), a dialog asks first. Press `y` to allow, `n` to refuse, or `a` to allow
