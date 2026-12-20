@@ -30,8 +30,8 @@ pub fn writes_workspace(
     }
 }
 
-fn bash_background(cwd: &str, command: &str) -> Value {
-    let id = match crate::processes::start_process(command, cwd) {
+fn bash_background(cwd: &str, command: &str, on_complete: &str) -> Value {
+    let id = match crate::processes::start_process_with_policy(command, cwd, on_complete) {
         Ok(id) => id,
         Err(e) => return tools::error(e),
     };
@@ -88,7 +88,17 @@ pub fn execute(
         "read" => tools::read_tool(cwd, &s("path"), n("offset", 1), n("limit", 2000)),
         "write" => tools::write_tool(cwd, &s("path"), &s("content")),
         "edit" => tools::edit_tool(cwd, &s("path"), &s("old"), &s("new")),
-        "bash" if i["background"] == json!(true) => bash_background(cwd, &s("command")),
+        "bash" if i["background"] == json!(true) => bash_background(
+            cwd,
+            &s("command"),
+            // absent (or JSON null) means the default; anything else goes through as given so
+            // an invalid policy — a wrong string or a non-string — is refused before any spawn
+            i["onComplete"].as_str().unwrap_or(if i["onComplete"].is_null() {
+                "continue"
+            } else {
+                ""
+            }),
+        ),
         "bash" => tools::bash_tool_until(
             cwd,
             &s("command"),
@@ -178,5 +188,81 @@ mod tests {
         assert_eq!(bash_timeout(Some(-3.0)), 120.0);
         assert_eq!(bash_timeout(Some(f64::NAN)), 120.0);
         assert_eq!(bash_timeout(Some(f64::INFINITY)), 120.0);
+    }
+
+    /// The schema the model sees names `onComplete` with the two policies the handler accepts.
+    #[test]
+    fn the_bash_schema_lists_on_complete() {
+        let schemas = builtin_schemas();
+        let bash = schemas
+            .iter()
+            .find(|t| t["name"] == "bash")
+            .expect("bash schema");
+        let oc = &bash["input"]["properties"]["onComplete"];
+        assert_eq!(oc["type"], "string");
+        assert_eq!(oc["enum"], json!(["notify", "continue"]));
+        let desc = oc["description"].as_str().expect("onComplete description");
+        assert!(desc.contains("Default: continue"), "{desc}");
+    }
+
+    /// `background: true` + `onComplete` through the real dispatch: the value lands on the
+    /// process row, an absent one is `continue`, and an invalid one is a tool error that starts
+    /// nothing. `sleep` keeps the rows from finishing before the assertions read them.
+    #[test]
+    fn background_bash_on_complete_policy_through_the_tool() {
+        let _table = crate::processes::TEST_TABLE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        crate::processes::reset();
+        let call = |args: Value| {
+            execute("bash", &args, ".", "s", None, None).expect("bash is a built-in")
+        };
+
+        let r = call(json!({"command": "sleep 5", "background": true, "onComplete": "notify"}));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let text = r["content"][0]["text"].as_str().expect("text");
+        let id = text
+            .strip_prefix("started p")
+            .and_then(|rest| rest.split_whitespace().next())
+            .map(|n| format!("p{n}"))
+            .unwrap_or_else(|| panic!("started line names the process: {text}"));
+        assert_eq!(
+            crate::processes::get_process(&id).expect("row").on_complete,
+            "notify"
+        );
+
+        let r = call(json!({"command": "sleep 5", "background": true}));
+        assert_ne!(r["isError"], json!(true), "{r}");
+        let text = r["content"][0]["text"].as_str().expect("text");
+        let id2 = format!(
+            "p{}",
+            text.strip_prefix("started p")
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or_else(|| panic!("started line names the process: {text}"))
+        );
+        assert_eq!(
+            crate::processes::get_process(&id2).expect("row").on_complete,
+            "continue",
+            "an absent onComplete defaults to continue"
+        );
+
+        let before = crate::processes::list_processes().len();
+        let r = call(json!({"command": "sleep 5", "background": true, "onComplete": "loud"}));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert_eq!(
+            r["content"][0]["text"],
+            "bash: onComplete must be notify or continue"
+        );
+        // a non-string policy is refused the same way, not silently treated as the default
+        let r = call(json!({"command": "sleep 5", "background": true, "onComplete": 5}));
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert_eq!(
+            r["content"][0]["text"],
+            "bash: onComplete must be notify or continue"
+        );
+        assert_eq!(
+            crate::processes::list_processes().len(),
+            before,
+            "an invalid policy starts no process"
+        );
+        crate::processes::reset();
     }
 }

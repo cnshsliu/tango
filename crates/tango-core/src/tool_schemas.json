@@ -83,6 +83,11 @@
         "background": {
           "type": "boolean",
           "description": "Run detached and return a process id immediately"
+        },
+        "onComplete": {
+          "type": "string",
+          "enum": ["notify", "continue"],
+          "description": "What happens when a background command finishes: notify updates the Background Center only; continue also offers the result to the model at a safe boundary. Default: continue."
         }
       },
       "required": [

@@ -120,7 +120,9 @@ fn process_status(exit: Option<i64>, signal: Option<&str>) -> BgStatus {
 /// model. A running process is `Running`; a finished one is `Stopped` when it was killed by a
 /// signal, `Done` on exit 0, `Failed` otherwise. A live row has no end time yet: `ended_at` is
 /// always `None` here (`BgProcess` carries no end timestamp) and is filled from the persisted
-/// `bgresults` line by [`merge_process_history`] when one exists.
+/// `bgresults` line by [`merge_process_history`] when one exists. The item's completion policy
+/// is the process's own `on_complete` (`"notify"` → [`OnComplete::Notify`], anything else →
+/// [`OnComplete::Continue`]), so a finished frame's `pendingReconcile` reflects it.
 pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
     let status = if !p.done {
         BgStatus::Running
@@ -141,7 +143,11 @@ pub fn process_item(p: &crate::processes::BgProcess) -> BgWorkItem {
         worktree: None,
         log_file: Some(crate::bgresults::file_for(&p.cwd).to_string_lossy().into_owned()),
         unread: false,
-        on_complete: OnComplete::Continue,
+        on_complete: if p.on_complete == "notify" {
+            OnComplete::Notify
+        } else {
+            OnComplete::Continue
+        },
     }
 }
 
@@ -1319,6 +1325,7 @@ mod tests {
             done: false,
             output: String::new(),
             dropped: 0,
+            on_complete: "continue".into(),
         }
     }
 
@@ -1362,6 +1369,32 @@ mod tests {
         // A done row without a status set is not running.
         p.done = true;
         assert_eq!(process_item(&p).status, BgStatus::Failed);
+    }
+
+    /// The item's completion policy is the process's own: a `notify` process projects as
+    /// `OnComplete::Notify` and its frame does not claim a pending reconciliation; the default
+    /// `continue` still does.
+    #[test]
+    fn process_item_carries_the_process_completion_policy_into_the_frame() {
+        let mut p = proc("p1", 42, 1000);
+        p.done = true;
+        p.exit_code = Some(0);
+        p.on_complete = "notify".into();
+        assert_eq!(process_item(&p).on_complete, OnComplete::Notify);
+        let finished = finished_process_item(&p);
+        assert_eq!(finished.on_complete, OnComplete::Notify);
+        assert_eq!(
+            background_frame("finished", &finished)["pendingReconcile"],
+            json!(false),
+            "a notify process owes the model channel nothing"
+        );
+
+        p.on_complete = "continue".into();
+        assert_eq!(process_item(&p).on_complete, OnComplete::Continue);
+        assert_eq!(
+            background_frame("finished", &process_item(&p))["pendingReconcile"],
+            json!(true)
+        );
     }
 
     #[test]

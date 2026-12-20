@@ -398,7 +398,10 @@ ends and says what it is waiting on. For `npm run dev`,
 ("start the dev server in the background"). It calls `bash` with `background: true` and gets an
 id like `p1` straight away, so the turn goes on. Later it reads the output with `process_logs`,
 stops it with `process_stop` and lists everything with `process_list`. Up to 8 can run at once,
-and all of them are killed when tango exits, so nothing keeps running after you quit.
+and all of them are killed when tango exits, so nothing keeps running after you quit. A
+backgrounded call can also pass `onComplete: "notify"` — for a dev server you want running but
+never talked about, its finish only updates the Background Center and the ✓/✗ notice, with no
+model turn offered; the default is `"continue"` (the next prompt is told about the result).
 
 When a background process ends, what became of it is written down (`~/.tango/bg-results/`,
 keyed by the directory it ran in: the command, how it ended, its last 40 lines). You see a `✓`/`✗`

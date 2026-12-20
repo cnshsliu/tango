@@ -21,6 +21,21 @@ pub struct BgProcess {
     pub done: bool,
     pub output: String,
     pub dropped: usize,
+    /// What a completion does on the model channel: `"continue"` (default) or `"notify"`.
+    pub on_complete: String,
+}
+
+/// The completion policies a background process accepts.
+pub const ON_COMPLETE_POLICIES: [&str; 2] = ["notify", "continue"];
+
+/// Refuse anything but the two policies; this is checked before any spawn so a bad value
+/// never starts a process.
+fn validate_policy(policy: &str) -> Result<(), String> {
+    if ON_COMPLETE_POLICIES.contains(&policy) {
+        Ok(())
+    } else {
+        Err("bash: onComplete must be notify or continue".into())
+    }
 }
 
 static PROCS: Mutex<Option<BTreeMap<String, BgProcess>>> = Mutex::new(None);
@@ -95,11 +110,22 @@ impl Clone for BgProcess {
             done: self.done,
             output: self.output.clone(),
             dropped: self.dropped,
+            on_complete: self.on_complete.clone(),
         }
     }
 }
 
+/// Start a background command on the default policy (`continue`).
 pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
+    start_process_with_policy(command, cwd, "continue")
+}
+
+/// Start a background command with an explicit completion policy (`"notify"` or `"continue"`).
+/// The policy is validated before the spawn (an invalid one starts nothing) and stored on the
+/// row at insertion time, never patched on afterwards: an immediate `exit 0` could finish and
+/// be reported before a later patch landed.
+pub fn start_process_with_policy(command: &str, cwd: &str, policy: &str) -> Result<String, String> {
+    validate_policy(policy)?;
     if running().len() >= MAX_RUNNING {
         return Err(format!(
             "already {MAX_RUNNING} background processes running; stop one with process_stop first"
@@ -133,6 +159,7 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
             done: false,
             output: String::new(),
             dropped: 0,
+            on_complete: policy.to_string(),
         };
         g.get_or_insert_with(BTreeMap::new).insert(id.clone(), p.clone());
         p
@@ -394,7 +421,61 @@ mod tests {
             done,
             output: String::new(),
             dropped: 0,
+            on_complete: "continue".into(),
         }
+    }
+
+    /// The completion policy is stored on the row at insertion time: it is set with the row,
+    /// never patched onto a started process after the fact (an instant `exit 0` could finish
+    /// and be reported before a patch landed).
+    #[test]
+    fn background_bash_defaults_to_continue_but_accepts_notify() {
+        let _table = table_lock();
+        let _guard = crate::ENV_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+        let prev = std::env::var_os("TANGO_HOME");
+        let home = isolated_home("on-complete");
+        std::env::set_var("TANGO_HOME", &home);
+
+        reset();
+        let id = start_process("exit 0", ".").expect("spawn exit 0");
+        assert_eq!(
+            get_process(&id).expect("row").on_complete,
+            "continue",
+            "start_process is the continue policy"
+        );
+        let id2 = start_process_with_policy("exit 0", ".", "notify").expect("spawn notify exit 0");
+        assert_eq!(get_process(&id2).expect("row").on_complete, "notify");
+        wait_for_test(&id, Duration::from_secs(10));
+        wait_for_test(&id2, Duration::from_secs(10));
+        assert_eq!(
+            get_process(&id2).expect("row").on_complete,
+            "notify",
+            "the policy survives the exit path"
+        );
+
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        reset();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_invalid_on_complete_policy_is_refused_before_spawning() {
+        let _table = table_lock();
+        reset();
+        let err = start_process_with_policy("exit 0", ".", "loud").expect_err("invalid policy");
+        assert_eq!(err, "bash: onComplete must be notify or continue");
+        assert!(
+            list_processes().is_empty(),
+            "no process was started for an invalid policy"
+        );
+        // an empty policy is not "unset": the caller passes "continue" for the default
+        let err = start_process_with_policy("exit 0", ".", "").expect_err("empty policy");
+        assert_eq!(err, "bash: onComplete must be notify or continue");
+        assert!(list_processes().is_empty());
+        reset();
     }
 
     #[test]

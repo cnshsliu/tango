@@ -879,7 +879,11 @@ cap, 797,689 tokens spent on the two that never passed (`escalating-a-hard-work`
 with a timeout (default 120s, raised up to 600s), the project env loaded (`.env` and friends) and
 the `~/.tango/env` values exported. Long-running commands can be backgrounded (`background: true`):
 `process_logs`, `process_stop` and `process_list` read and end them; the output a backgrounded run
-prints shows up in `process_logs` and in `tango bg`.
+prints shows up in `process_logs` and in `tango bg`. A backgrounded call may carry `onComplete`
+(the bash tool's parameter): `"continue"` (default) offers the result to the model at a safe
+boundary; `"notify"` only updates the Background Center (and its ✓/✗ notice), with
+`pendingReconcile: false` on its `background` frame. Anything else is refused before any process
+starts (`bash: onComplete must be notify or continue`); a foreground call ignores it.
 
 Every command the tool starts — and every hook, background process, `/bg` child, `!cmd`, and
 language server or MCP server — runs in its **own session with no controlling terminal**
@@ -921,7 +925,12 @@ redacted title, never the log) with no prompt and no wait for model reconciliati
 and `task` workers instead keep their own richer notice as the single line, so a completion never
 prints two; old history
 replayed as a finished frame stays quiet (no unread, no notice), and `已读` / `r` clears the row and
-the badge at once and sends `background_mark_read` with the uid. After the fact, `tango bg` in a shell prints what became of background
+the badge at once and sends `background_mark_read` with the uid. A backgrounded `bash` call sets
+its own `onComplete`: a dev server started with `{"command": "npm run dev", "background": true,
+"onComplete": "notify"}` updates the Center only and never asks the model for a turn; without it
+the default is `continue`. The shell command's `onComplete` is recorded on the process row at
+start (schema in "The shell behind the `bash` tool"), so its `started` and `finished` frames
+carry it. After the fact, `tango bg` in a shell prints what became of background
 processes in this directory (`--cwd <dir>` for another, `--all` for every directory,
 `--format json` for the stored lines).
 
