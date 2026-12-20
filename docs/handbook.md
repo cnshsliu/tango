@@ -201,6 +201,8 @@ are swept on the next start.
 | Keep an idea for later | `/someday <text>` |
 | Log in to Grok: the session switches to the login's flagship model (`xai/…`, the dearest reasoning model of `api.x.ai/v1/models`) unless it is on an `xai/…` model already; the config default stays — `/model <id> save` makes one the default, `/model` lists the rest under **Grok login** | `/login grok` |
 | Search all past conversations | `/find <text>` |
+| Trim old sessions from the shell | `tango --sessions --idle 7d` lists what has been unused for 7+ days; `tango sessions gc --idle 7d` shows what it would trim (dry run), `--trash` moves those to the recycle bin (`~/.tango/sessions/.trash/`, undo with `tango sessions restore --last`), `--purge --yes` deletes them permanently. Bulk trims never touch the current session, a live one, a pinned one, one with a goal, or the newest session of each project (unless `--no-keep-latest`). "Idle" is the newest timestamp in the log — renaming a session does not reset it |
+| Filter and page the session list | `tango --sessions --state live\|closed\|archived\|pinned\|trash --since 7d --search <text> --cwd <dir> --sort activity\|messages\|size --limit N --offset N --json`; `archived`/`pinned` are marks the session manager sets |
 | Ask the model about an earlier chat | Just ask ("what did we decide last time about X?"). It searches past sessions itself |
 | Export a transcript | `/export md` or `/export html` (written to `~/.tango/exports/`) |
 

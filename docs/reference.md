@@ -48,6 +48,14 @@ tango -m <model> -y    TUI options: model, auto mode (or --readonly)
 tango [prompt...]      run one prompt and exit (also when stdin is a pipe)
 tango --format json [prompt...]   same, but JSON lines on stdout for scripts and CI
 tango --models         list models   tango --sessions   list sessions   --cwd <dir>
+tango --sessions [--idle 7d] [--since 7d] [--state live|closed|archived|trash|pinned]
+       [--cwd <dir>] [--search <text>] [--sort created|activity|messages|size]
+       [--limit N] [--offset N] [--json]
+tango sessions list    the same list as a subcommand
+tango sessions gc --idle 7d [--cwd <dir>] [--dry-run | --trash | --purge --yes] [--no-keep-latest]
+tango sessions trash <id|alias>…      move sessions to the recycle bin
+tango sessions restore --last | <id>  take back the last trash/archive, or one session
+tango sessions purge --trash <id>…    permanently delete from the recycle bin
 tango doctor           the /doctor checks in the shell (git, home, key, proxy, servers); no session
 tango login [grok]      log in to a provider in the browser (grok: a PKCE session shared with the Grok CLI);
                         no argument shows who is logged in
@@ -88,7 +96,14 @@ key, `--cwd <dir>` another directory.
 | `--cwd <dir>` | | working directory for the session |
 | `--format json\|text` | | one-shot output: JSON lines (see "Headless JSON") or text (default) |
 | `--max-tool-rounds <n>` | | cap model→tool rounds for this run (1-500); overrides `maxTurns` |
-| `--models` / `--sessions` | | list models with key status / list sessions |
+| `--models` / `--sessions` | | list models with key status / list sessions (newest 40, as always) |
+| `--idle <days>` | | with `--sessions` / `sessions list` / `sessions gc`: only sessions whose last activity is at least that many days old (`7d` or `7`). Activity is the newest `ts` in the log — a rename (a meta line with no `ts`) does not count |
+| `--since <days>` | | only sessions active within that many days |
+| `--state <s>` | | `live` (holding a lock), `closed` (neither live nor archived), `archived`, `pinned`, `trash` (the recycle bin) |
+| `--search <text>` | | metadata search over name, alias, topic, cwd, branch and id (case-insensitive) |
+| `--sort <s>` | | `created` (default), `activity`, `messages`, `size` |
+| `--limit <n>` / `--offset <n>` | | page the list |
+| `--json` | | with the session commands: one JSON array / object on stdout |
 | `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
 | `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
 | `--budget <CNY>` | | this run's session cap in CNY: the pause line (warn line = half of it). Overrides `budget` in `config.json` |
@@ -601,7 +616,7 @@ Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups
 `set_autocompact`, `set_nvim_viewer`, `set_snapshot_ask`, `set_trust`, `cd`, `cwd`, `cwds`, `pwd`,
 `budget` (bare: the lines and what the session has spent, in CNY; `value` as a number sets the pause line and `hard on|off` the headless behavior), `cache` (the prompt-cache hit-rate curve over the recent requests, the totals, and the verdict), `shell`, `rewind`/`undo`/`redo`, `fork`/`branch`/`tree`, `send`, `handoff` (alias `share`) /
 `takeover`, `handoff_list`, `handoff_cancel`, `autorun`, `flow`, `find`, `export`, `transcript`,
-`rename`, `recap`, `sessions`, `history`, `save_skill`, `queue`, `review`, `flow_review`,
+`rename`, `recap`, `sessions` (the manager's list: `limit`, `offset`, `idleDays`, `sinceDays`, `state` = `live`/`closed`/`archived`/`pinned`/`trash` (the recycle bin), `cwdFilter`, `branchFilter`, `modelFilter`, `tagFilter`, `search`, `sort` = `created`/`activity`/`messages`/`cost`/`size`, `includeArchived`; rows carry `idleDays`, `lastActivityAt`, `tokens`, `costUsd`, `costKnown`, `pinned`, `archived`, `tags`, `live`, `hasGoal`, `size`, `health`; replies with `total`/`limit`/`offset`), `session_detail` (the detail pane: row plus `models`, `usageByModel`, `forkOf`, `parent`, `model`, `snapshots`, `goalText`, `lockPid`, `path`), `session_pin` (`pinned`), `session_tags` (`tags`, at most 16 of up to 24 chars), `session_archive` (`archived`), `session_trash` (`sessions`: ids moved to the recycle bin), `session_restore` (an id back from the trash, or bare: undo the last trash/archive), `session_undo` (undo the last trash/archive), `session_purge` (`sessions`, `fromTrash`; live ids always pass the guard rails), `sessions_bulk` (`action` = `trash` | `archive` | `unarchive` | `purge`, the list filters as above, `dryRun` default true, `keepLatest` default true; never the current session, a live one, a pinned one, one with a goal, or the newest per cwd), `sessions_rebuild` (throw the index away and rescan), `history`, `save_skill`, `queue`, `review`, `flow_review`,
 `security_review`, `goal`, `loop`, `bg`, `tasks`, `stop_task`, `subtask`, `supplement`, `steer`,
 `worktree_create`/`worktree_list`/`worktree_merge`/`worktree_remove`, `mcp_list`, `mcp_add`,
 `plugins_list`, `agents_show`, `agents_set`, `usage`, `stats`, `insights`, `doctor`, `snapshot`,
