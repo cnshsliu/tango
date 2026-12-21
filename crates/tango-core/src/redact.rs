@@ -153,8 +153,14 @@ pub fn known_secrets() -> Vec<Secret> {
     if cfg["redactSecrets"] == Value::Bool(false) {
         return vec![];
     }
-    let env_file =
+    let mut env_file =
         std::fs::read_to_string(crate::paths::tango_dir().join("env")).unwrap_or_default();
+    if let Some(project) = crate::env_file::project_env_file_path() {
+        if let Ok(text) = std::fs::read_to_string(project) {
+            env_file.push('\n');
+            env_file.push_str(&text);
+        }
+    }
     let env: serde_json::Map<String, Value> = std::env::vars()
         .map(|(k, v)| (k, Value::String(v)))
         .collect();

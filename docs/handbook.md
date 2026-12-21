@@ -24,8 +24,10 @@ the [README](../README.md) and the [reference](reference.md).
      <https://tknet.ai>), **TokenHub** (`HUB_TKNET_API_KEY`, <https://hub.tknet.ai>) and **Ruaara**
      (`HUB_RUAARA_API_KEY`, <https://hub.ruaara.com>). Set the variable either in your system
      environment (`export TKNET_API_KEY=...`, e.g. a line in `~/.zshrc`) or in tango's own env file
-     (a `TKNET_API_KEY=...` line in `~/.tango/env`; `KEY=VALUE` lines, chmod 600). That file is read
-     whenever a key is used and again whenever it changed, so an edited key needs no restart. With no
+     (a `TKNET_API_KEY=...` line in `~/.tango/env`, or in a `.env` in the project folder, which
+     takes precedence; `KEY=VALUE` lines, chmod 600). Those files are read
+     whenever a key is used and again whenever they changed, so an edited key needs no restart.
+     Priority is project `.env` first, then `~/.tango/env`, then the system environment. With no
      key at all, tango prints this table (sites, variables, both places to set them). Any other
      provider is your own entry in `~/.tango/models.json` (docs/reference.md, "Model presets").
    `tango --models` shows every preset and which variable it reads.
@@ -449,8 +451,8 @@ limit 429, gateway 502/503/504) is retried automatically. The chat shows
 stays on screen. Press Esc to stop waiting. After the last retry the error is shown as
 before, with "gave up after 3 retries". The count is configurable: `"retries": 5` in `~/.tango/config.json` (0-10,
 default 3; `0` turns it off), or per model with `retries` in `models.json`. A wrong key (401/403)
-fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` and send again: the file is
-re-read whenever it changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
+fails at once, since retrying cannot fix it — fix the key in `~/.tango/env` (or the project's `.env`) and send again: the files are
+re-read whenever they changed, so a running tango picks it up without a restart. A reply that breaks off midway is not retried,
 because tango would have to throw away the text it already showed — with one exception:
 `hub.tknet.ai` and `hub.ruaara.com` answer a busy upstream with `service_unavailable` *after* the
 first token, and that half an answer is worth nothing, so there tango clears what it showed
@@ -658,7 +660,7 @@ It reads `.claude/settings.json` in the project, `~/.grok/settings.json`, or
 
 If a command prints one of your API keys or the Feishu webhook (say, `cat ~/.tango/models.json`),
 tango replaces it with `[REDACTED <name>]` before the output reaches the screen, the session file
-or the model. It knows the values from `~/.tango/env`, the config and `models.json`, and from
+or the model. It knows the values from `~/.tango/env`, the project's `.env`, the config and `models.json`, and from
 environment variables with names like `*_API_KEY` or `*_TOKEN`. To use a credential, the model has
 the shell read it instead of seeing it. `/doctor` shows whether it is on and how many values it
 watches; `"redactSecrets": false` turns it off. It matches only whole values of 16 characters or

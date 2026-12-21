@@ -1,6 +1,6 @@
 //! Background shell processes (bash background: true). Mirrors src/core/processes.ts:
 //! own process group, bounded output tail, SIGTERM→3s→SIGKILL stop, at most 8 running.
-use crate::env_file::child_env;
+use crate::env_file::child_env_at;
 use crate::shell::{kill_process_tree, shell_invocation};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
@@ -76,7 +76,7 @@ pub fn start_process(command: &str, cwd: &str) -> Result<String, String> {
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env(&Default::default()))
+        .envs(child_env_at(cwd, &Default::default()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

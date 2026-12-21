@@ -74,7 +74,8 @@ pub fn key_env_name(spec: &Value) -> Option<String> {
         .then(|| k.to_string())
 }
 
-/// The spec's key: the named variable (user env first, then ~/.tango/env) or the literal apiKey.
+/// The spec's key: the named variable (project `.env`, then `~/.tango/env`, then the
+/// environment) or the literal apiKey.
 pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
     let id = spec["id"].as_str().unwrap_or("?");
     // a login session owns its provider: while logged in, that is the only credential its
@@ -100,7 +101,7 @@ pub fn resolve_api_key(spec: &Value) -> Result<String, String> {
                 msg.push_str(&format!(" — {h}"));
             } else {
                 msg.push_str(&format!(
-                    " (export it, or add a {env}=… line to {})",
+                    " (export it, add a {env}=… line to {}, or put {env}=… in a .env in this project)",
                     crate::paths::env_file_path().display()
                 ));
             }

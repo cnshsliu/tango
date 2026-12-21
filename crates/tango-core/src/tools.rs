@@ -1,6 +1,6 @@
 //! Built-in file/search/shell tools. Mirrors src/core/tools/{fs,search,bash}.ts (foreground bash;
 //! background process management lands with M4b). Outputs are byte-identical to the TS tools.
-use crate::env_file::child_env;
+use crate::env_file::child_env_at;
 use crate::shell::{kill_process_tree, shell_invocation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -407,7 +407,7 @@ pub fn bash_tool_until(
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env(&Default::default()))
+        .envs(child_env_at(cwd, &Default::default()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

@@ -725,7 +725,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | file                     | purpose                                                                                                                                                  |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
-| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task workers without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
+| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task workers without a restart. A `.env` in the current project folder takes precedence over this file, and the file beats a variable you exported yourself. The bash tool, hooks and MCP servers get the layered values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the files, not that copy |
 | `models.json`            | your own model specs; an id here replaces a built-in preset or adds a new id, but a keyed gateway's live `/models` row with the same id replaces your row whole (the file itself is never edited). `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
 | `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
@@ -790,8 +790,9 @@ letters, digits and underscores (`"DEEPSEEK_API_KEY"`) is read from that variabl
 used as the literal key — unless it is **neither**: too short, or holding characters no key uses, to
 fail every request the session makes and leave the model looking broken. `tango` then refuses the
 whole `models.json` by name. Nothing is inferred.
-The variable is looked up in the environment first and then in `~/.tango/env`, each time a request
-is made; a changed file is read again, so fixing a key there takes effect on the next turn.
+The variable is looked up in the project folder's `.env` first, then `~/.tango/env`, then the
+process environment, each time a request is made; a changed file is read again, so fixing a key
+there takes effect on the next turn.
 
 ### Project config and trust
 
@@ -827,7 +828,7 @@ The ones tango reads (beyond the model keys above):
 | `TANGO_GATEWAYS_JSON` | replace the three built-in gateway sources |
 | `TANGO_LAUNCH_NOTICE` | a notice the launcher hands the TUI |
 | `TANGO_KITTY_KEYS` | the Kitty keyboard protocol switch the terminal reports |
-| `TANGO_ENV_FROM_FILE` | names the variables tango itself took from `~/.tango/env` (the child runs trust the file, not a copy of it) |
+| `TANGO_ENV_FROM_FILE` | names the variables tango itself took from the project `.env` or `~/.tango/env` (the child runs trust the files, not a copy of it) |
 | `TKNET_API_KEY`, `HUB_TKNET_API_KEY`, `HUB_RUAARA_API_KEY` | the three gateway keys (see "Model presets") |
 | `TANGO_VERSION`, `TANGO_INSTALL_DIR`, `TANGO_RELEASES_URL`, `TANGO_NO_SHA`, `GITHUB_TOKEN` | the installers (README, "Install") |
 | `COLORFGBG`, `COLORTERM` | terminal background / colour capability detection (`/theme auto`, truecolor) |

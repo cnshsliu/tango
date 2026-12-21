@@ -88,12 +88,12 @@ pub fn key_help(env: &str) -> Option<String> {
     let env_file = crate::paths::env_file_path();
     Some(if g.site.is_empty() {
         format!(
-            "set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            "set it as an environment variable (export {env}=...), put {env}=... in a .env in the project folder, or add a line {env}=... to {}",
             env_file.display()
         )
     } else {
         format!(
-            "create a key at {} and set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            "create a key at {} and set it as an environment variable (export {env}=...), put {env}=... in a .env in the project folder, or add a line {env}=... to {}",
             g.site,
             env_file.display()
         )

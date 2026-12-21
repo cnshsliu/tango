@@ -13,7 +13,7 @@ Tango 内置三个网关源。它们是**三个独立服务、三套独立密钥
 
 ## 1. 配置密钥
 
-把密钥写进 `~/.tango/env`（每行 `KEY=VALUE`，文件权限 600），或自行 export：
+把密钥写进 `~/.tango/env`（每行 `KEY=VALUE`，文件权限 600），或项目目录下的 `.env`（优先级最高），或自行 export：
 
 ```
 TKNET_API_KEY=…

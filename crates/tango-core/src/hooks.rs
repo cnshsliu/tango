@@ -1,7 +1,7 @@
 //! Lifecycle hooks: config parsing, matcher, and the ordered runner with exit-2 blocking,
 //! stdout JSON (decision/additionalContext/continue), timeouts that kill the process tree.
 //! Mirrors src/core/hooks.ts.
-use crate::env_file::child_env;
+use crate::env_file::child_env_at;
 use crate::shell::{hook_stdin, kill_process_tree, shell_invocation};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
@@ -324,7 +324,7 @@ pub fn run_hooks(
         "TANGO_PROJECT_DIR".to_string(),
         project_dir.unwrap_or(cwd).to_string(),
     );
-    let env = child_env(&extra);
+    let env = child_env_at(project_dir.unwrap_or(cwd), &extra);
     let mut context: Vec<String> = Vec::new();
     let empty = Vec::new();
     for cmd in cfg.get(event).unwrap_or(&empty) {
