@@ -395,6 +395,11 @@ pub fn cwd_missing_message(cwd: &str) -> String {
 
 const COMPACT_TOOL_CHARS: usize = 2000;
 const COMPACT_FORMAT: &str = "Use exactly these markdown sections: ## Goal, ## Constraints, ## Progress, ## Key Decisions (with reasons), ## Next Steps, ## Critical Context (exact paths, commands, ids, error messages, numbers). Omit a section only when it is empty. Be dense and factual. This is data for a successor model that will NOT see the original messages, not a reply to a human. Write in the language the user used. The most recent messages stay in context verbatim after this summary, so focus on what came before them.";
+
+/// The harness note after a reply that carried only reasoning: the model wrote its thinking
+/// and stopped, with no answer text and no tool call. One such nudge per turn asks for the
+/// answer itself; a second reasoning-only reply fails the turn (an empty end looks like a hang).
+const EMPTY_REPLY_NUDGE: &str = "[harness] Your last reply carried reasoning only — no answer text and no tool call. Now write the answer itself, or make the tool call you meant to make; do not reply with reasoning alone.";
 const HANDOFF_INSTRUCTION: &str = "Write a handoff brief for ANOTHER session that will continue this work without seeing the messages above. Use these markdown sections: ## Goal, ## Done so far, ## Key decisions (with reasons), ## Files touched (paths and what changed), ## Current state (what works, what is broken, last command results), ## Next steps (ordered, concrete), ## Open questions. Omit empty sections. Be dense and factual; quote exact paths, commands, ids and error messages. Write in the language the user used.";
 
 /// A model failure the loop distinguishes: aborted, a content-policy refusal, anything else.
@@ -1822,6 +1827,9 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
     ) -> Result<Value, ModelError> {
         let mut continued = 0u32;
+        // a reply that carried only reasoning (no text, no tool call): one nudge asks for the
+        // answer, a second such reply fails the turn rather than ending it silently
+        let mut empty_replies = 0u32;
         // the round's own stumble count: identical failures in a row, failures of any kind in a
         // row, and whether the 上交提醒 has already been said (one per round, never a refrain)
         let mut same_fail = 0usize;
@@ -1919,6 +1927,19 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
                 // and do not ask a Stop hook to continue it
                 if self.aborted() || message["stopReason"] == "aborted" {
                     return Ok(message);
+                }
+                // reasoning only, no answer and no tool call: the model wrote its thinking and
+                // stopped. One nudge asks for the answer; a second one fails the turn out loud
+                // instead of ending it with nothing on screen.
+                if text_of(&message).trim().is_empty() {
+                    if empty_replies >= 1 {
+                        return Err(ModelError::Other(
+                            "model replied with reasoning only (no answer text and no tool call); continue to retry, or switch with /model".into(),
+                        ));
+                    }
+                    empty_replies += 1;
+                    self.append_wait_note(EMPTY_REPLY_NUDGE);
+                    continue;
                 }
                 let (keep, _) = self.emit(
                     "before_stop",
@@ -3375,6 +3396,44 @@ mod tests {
         assert_eq!(reqs[1]["system"], json!("SYS"));
         assert_eq!(reqs[0]["messages"][0]["content"][0]["text"], json!("solo prompt"));
         assert_eq!(reqs[1]["messages"][0]["content"][0]["text"], json!("solo sys prompt"));
+    }
+
+    /// A reply that carries only reasoning (no answer text, no tool call) is not an answer: one
+    /// nudge asks for the answer itself; a second reasoning-only reply fails the turn instead of
+    /// ending it with nothing on screen.
+    #[test]
+    fn a_reasoning_only_reply_is_nudged_once_then_answered() {
+        let reasoning_only = || Ok(done(json!([{"type":"thinking","text":"hmm"}]), "stop"));
+        let mut a = rec_agent(
+            vec![
+                reasoning_only(),
+                Ok(done(json!([{"type":"text","text":"the answer"}]), "stop")),
+            ],
+            vec![json!({"id":"m/x"})],
+        );
+        let m = a.prompt("do it", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(m["content"][0]["text"], "the answer");
+        let reqs = a.model_stream.reqs.clone();
+        assert_eq!(reqs.len(), 2, "one nudge retry: {reqs:?}");
+        assert!(
+            reqs[1].contains("reasoning only"),
+            "the nudge reached the model: {}",
+            reqs[1]
+        );
+    }
+
+    #[test]
+    fn a_second_reasoning_only_reply_fails_the_turn() {
+        let reasoning_only = || Ok(done(json!([{"type":"thinking","text":"hmm"}]), "stop"));
+        let mut a = rec_agent(
+            vec![reasoning_only(), reasoning_only()],
+            vec![json!({"id":"m/x"})],
+        );
+        let e = a
+            .prompt("do it", vec![], None, &mut |_| {})
+            .unwrap_err();
+        assert!(e.message().contains("reasoning only"), "{}", e.message());
+        assert_eq!(a.model_stream.reqs.len(), 2, "two calls at most");
     }
 
     /// A keep-alive is not the user's turn: when it retries, nothing is said.

@@ -462,6 +462,10 @@ away, so it never counts. A rejection that says the prompt exceeds the context l
 (`maximum context`, `context length`, `prompt is too long`) compacts once and sends the request
 again — a quota or validation 400 that merely mentions a token count is not treated as one. The
 turn ends when that second request is also rejected, or when compaction itself fails.
+A model answer with no tool call ends the turn, but a reply that carried only reasoning — no
+answer text and no tool call — is not taken as an answer: the harness appends one nudge note
+asking for the answer itself and sends the request once more; a second such reply fails the turn
+with `model replied with reasoning only …` instead of ending it silently with nothing on screen.
 `/transcript` always shows the raw log, orphans and all; `/export` writes it out as Markdown or
 HTML; nothing is ever deleted from the session file — compaction only changes what is *sent*.
 So does a stuck model: five reads of one file region stay in the log and on screen, and are

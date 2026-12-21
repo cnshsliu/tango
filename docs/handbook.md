@@ -90,6 +90,7 @@ exactly the row that is lit; each row shows its number — press it (1-9, no Ent
 | See a full tool output | Ctrl+O, or double-click the tool line: a built-in dialog, `y` copies, Esc closes |
 | See what a still-running tool is doing | Its `⚙` line shows the command as soon as the model has finished writing it (a long `bash` no longer reads as `bash …` for minutes); double-click the line to open the whole command while it runs. The elapsed time is on the idle rule |
 | See what a turn produced at a glance | Each finished turn ends with a muted `✓ 本轮：…` line: the answer's whole first line, wrapped when long, never cut. `/recap` instead summarizes the whole conversation |
+| A turn ends with no answer | The model wrote only reasoning (a 🤖 block, no answer text, no tool call). Tango nudges it once for the real answer automatically; if the retry is empty too the turn ends with a visible `model replied with reasoning only …` error — press continue to retry, or switch with `/model` |
 | Fold a whole turn to one line, or open it | Alt+F, or double-click its `Worked for 35s ⌄` line: folded, only `Worked for 35s ›` stays under your prompt |
 | Open or fold a run of tool calls | Alt+G (the newest run), or double-click its `🔧 Used 1 tool, searched 1 time, and ran 3 commands ✓` line |
 | Read the model's full reasoning | Double-click a thinking block to expand / collapse it |
