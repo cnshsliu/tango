@@ -61,12 +61,16 @@ HUB_RUAARA_API_KEY=sk-tg-…
   拉取失败保留上一次好的清单；断网时仍可用缓存与内置表。
 - 内置 presets（Tknet 的三条 Claude 线等）是**离线、核对过价格**的推荐层，也是默认模型来源。
 - 动态条目没有列表价：成本显示 0；上下文默认 128k（接口给了就用接口的）。
-  已被内置或 `models.json` 描述过的模型保留其核对过的价格与上下文。
+  与内置同 id 的模型保留内置核对过的价格与上下文；`models.json` 里同一 id 的条目会被动态目录整行替换（见 §4）。
 - 实际账单以各网关为准；Tknet 按列表价计费（定价组折扣 Tango 看不到）。
 
 ## 4. 覆盖与新增（models.json）
 
-`~/.tango/models.json` 与内置同 id 的条目会覆盖价格/上下文等字段；新 id 则新增：
+`~/.tango/models.json` 与内置同 id 的条目会覆盖价格/上下文等字段；新 id 则新增。
+但有一个例外：某个有密钥的网关源（Tknet / TokenHub / Ruaara）拉到 `/models` 之后，
+动态目录里同 id 的行会**整行替换** `models.json` 的那条（key 自己列出的答案优先；你在
+那一行写的 baseUrl、apiKey、价格等都不参与，也不会回填它）；拉到的清单里没有的 id 才保留
+你的条目。`models.json` 文件本身不会被改动。例子：
 
 ```json
 [

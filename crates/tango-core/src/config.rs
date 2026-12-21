@@ -168,7 +168,9 @@ pub fn fuzzy_match(haystack: &str, needle: &str) -> bool {
     false
 }
 
-/// Built-ins (shared/builtin-models.json) then ~/.tango/models.json; later layer wins on id.
+/// Built-ins (shared/builtin-models.json) then ~/.tango/models.json; later layer wins on id
+/// (until a keyed gateway's live `/models` row replaces a `models.json` row whole — see
+/// `fold_live_catalog`).
 /// loadModels, lenient: an unreadable models.json yields an empty list (TS callers' `.catch(() => [])`).
 pub fn load_models() -> Vec<Value> {
     try_load_models().unwrap_or_default()
@@ -212,7 +214,7 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
         .iter()
         .filter_map(|m| m["id"].as_str().map(String::from))
         .collect();
-    let models = fold_live_catalog(base, &user_ids, &crate::gateways::catalog_specs());
+    let models = fold_live_catalog(base, &builtin, &user_ids, &crate::gateways::catalog_specs());
     // then the Grok login session's own list, appended rather than folded in: a login is all it
     // takes (no preset has to name those models), and an xai entry that is not in the session's
     // list (one that takes XAI_API_KEY) stays; a preset or models.json entry wins on id
@@ -221,19 +223,19 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
     Ok(models.into_iter().chain(extra).collect())
 }
 
-/// A gateway that has a cached `/models` list is listed from that cache alone.
-/// A preset with the same id only fills in price, context and reasoning — the
-/// fields `/models` does not send. With no cache, the presets stay so a start
-/// still has the offline default. `models.json` entries are never replaced.
+/// A gateway source that has a cached `/models` list is listed from that cache alone.
+/// Every fetched row replaces a `models.json` row with the same id **whole**: the key's own
+/// answer wins, and the user's fields neither win nor backfill it. An offline preset with the
+/// same id only adds the fields `/models` does not send — price, context and reasoning. A
+/// `models.json` row whose id the fetched list does not name stays untouched, as do entries
+/// for providers with no live catalog; with no cache, the presets stay so a start still has
+/// the offline default.
 ///
-/// A `models.json` row that names a gateway model keeps winning (the user meant it), but a field
-/// it does not set is now **backfilled from the gateway's row** rather than silently lost. The
-/// failure this fixes: a hand-added row missing `contextWindow` fell back to 128K, so a 1M-window
-/// model auto-compacted at ~96K; missing `cost` made every amount show 0 and hid the spend
-/// entirely. The user could not see that their own row had dropped those fields.
-/// Fields a gateway row can supply when the row that wins on id does not set them. These are the
-/// ones whose absence changes behaviour silently: a wrong window compacts too early, a missing
-/// price hides every amount, a missing `maxTokens` truncates long replies.
+/// Fetched rows are backfilled from the built-in presets only (`presets` is the stamped
+/// built-in table): those carry the price-checked numbers `/models` does not send. A
+/// `models.json` row never backfills a fetched row. The fields a preset can supply:
+/// a `contextWindow` without one falls back to 128K and auto-compacts too early, a missing
+/// `cost` hides every amount, and a missing `maxTokens` truncates long replies.
 pub const BACKFILL_KEYS: &[&str] = &[
     "contextWindow",
     "maxTokens",
@@ -245,6 +247,7 @@ pub const BACKFILL_KEYS: &[&str] = &[
 
 pub fn fold_live_catalog(
     base: Vec<Value>,
+    presets: &[Value],
     user_ids: &std::collections::HashSet<String>,
     catalog: &[Value],
 ) -> Vec<Value> {
@@ -265,10 +268,12 @@ pub fn fold_live_catalog(
     if by_provider.is_empty() {
         return base;
     }
-    let prior: std::collections::HashMap<String, Value> = base
+    let prior: std::collections::HashMap<String, Value> = presets
         .iter()
         .filter_map(|m| m["id"].as_str().map(|id| (id.to_string(), m.clone())))
         .collect();
+    let live_ids: std::collections::HashSet<&str> =
+        catalog.iter().filter_map(|s| s["id"].as_str()).collect();
     let mut emitted = std::collections::HashSet::new();
     let mut out = Vec::new();
     let mut emit = |provider: &str, out: &mut Vec<Value>| {
@@ -277,9 +282,6 @@ pub fn fold_live_catalog(
         }
         for spec in by_provider.get(provider).into_iter().flatten() {
             let id = spec["id"].as_str().unwrap_or("");
-            if user_ids.contains(id) {
-                continue;
-            }
             let mut row = (*spec).clone();
             if let Some(prev) = prior.get(id) {
                 for key in BACKFILL_KEYS {
@@ -294,26 +296,17 @@ pub fn fold_live_catalog(
     for m in &base {
         let provider = m["provider"].as_str().unwrap_or("");
         let id = m["id"].as_str().unwrap_or("");
+        let shadowed = user_ids.contains(id) && live_ids.contains(id);
         if by_provider.contains_key(provider) {
             emit(provider, &mut out);
-            if user_ids.contains(id) {
-                // the user's own row wins, but not by dropping fields it never set
-                let mut row = m.clone();
-                if let Some(spec) = by_provider
-                    .get(provider)
-                    .into_iter()
-                    .flatten()
-                    .find(|s| s["id"].as_str() == Some(id))
-                {
-                    for key in BACKFILL_KEYS {
-                        let missing = row.get(key).is_none_or(|v| v.is_null());
-                        if missing && spec.get(key).is_some_and(|v| !v.is_null()) {
-                            row[key] = spec[key].clone();
-                        }
-                    }
-                }
-                out.push(row);
+            if user_ids.contains(id) && !shadowed {
+                // the fetched list does not name this user row: it stays untouched
+                out.push(m.clone());
             }
+            continue;
+        }
+        if shadowed {
+            // fetched under another provider: the fetched row already won on id
             continue;
         }
         out.push(m.clone());
@@ -694,48 +687,74 @@ mod tests {
         assert!(!reads_like_a_label("ghp_abcDEF123"), "an opaque key");
     }
 
-    /// The failure this fixes: a hand-added `models.json` row that names a gateway model but
-    /// omits `contextWindow`/`cost`/`maxTokens` used to shadow the gateway row *entirely*, so a
-    /// 1M-window model silently auto-compacted at ~96K and every amount showed 0. The user's row
-    /// still wins on the fields it sets; the ones it leaves out come from the gateway.
+    /// The live `/models` answer of a keyed source wins over a `models.json` row with the same id
+    /// **whole**: the user's own host, key and prices neither win nor backfill it. Only the
+    /// built-in, price-checked preset fills the fields `/models` does not send.
     #[test]
-    fn a_user_row_backfills_what_it_does_not_set_from_the_gateway_row() {
+    fn a_fetched_gateway_row_replaces_a_models_json_row_whole() {
+        let presets = vec![json!({
+            "id":"tkhub/claude-opus-5-5","provider":"tkhub",
+            "contextWindow":1000000,"cost":{"input":9.0,"output":18.0}
+        })];
         let base = vec![json!({
             "id":"tkhub/claude-opus-5-5","provider":"tkhub",
-            // the user set only the price — window, maxTokens and vision are missing
-            "cost":{"input":3.46,"output":17.3}
+            "baseUrl":"https://other.example/v1","apiKey":"OTHER_KEY",
+            "contextWindow":200000,"cost":{"input":3.46,"output":17.3}
         })];
         let catalog = vec![json!({
             "id":"tkhub/claude-opus-5-5","provider":"tkhub",
-            "contextWindow":1048576,"maxTokens":128000,"vision":true,
-            "cost":{"input":9.9,"output":9.9}
+            "baseUrl":"https://hub.tknet.ai/v1","apiKey":"HUB_TKNET_API_KEY",
+            "contextWindow":128000,"maxTokens":128000
         })];
         let user = std::collections::HashSet::from(["tkhub/claude-opus-5-5".to_string()]);
-        let folded = fold_live_catalog(base, &user, &catalog);
-        let row = folded.iter().find(|m| m["id"] == "tkhub/claude-opus-5-5").unwrap();
-        // the user's own values win where they were set
-        assert_eq!(row["cost"]["input"], 3.46, "the user's price is kept");
-        assert_eq!(row["cost"]["output"], 17.3);
-        // and the fields they never set are filled from the gateway, not left absent
-        assert_eq!(row["contextWindow"], 1048576, "the real window, not the 128K fallback");
+        let folded = fold_live_catalog(base, &presets, &user, &catalog);
+        assert_eq!(folded.len(), 1, "the models.json row is replaced, not kept beside it");
+        let row = &folded[0];
+        assert_eq!(row["baseUrl"], "https://hub.tknet.ai/v1", "the fetched row's host wins");
+        assert_eq!(row["apiKey"], "HUB_TKNET_API_KEY", "the fetched row's key wins");
+        // the built-in checked numbers fill what /models does not send
+        assert_eq!(row["contextWindow"], 1000000);
+        assert_eq!(row["cost"]["input"], 9.0);
         assert_eq!(row["maxTokens"], 128000);
-        assert_eq!(row["vision"], true);
+    }
+
+    /// A `models.json` row is only shadowed when the fetched list names its id.
+    #[test]
+    fn a_models_json_row_the_live_list_does_not_name_stays_untouched() {
+        let base = vec![
+            json!({"id":"ruaara/qwen4-35b-a3b","provider":"ruaara","baseUrl":"https://l40s.ruaara.com/v1","apiKey":"L40S_API_KEY"}),
+            json!({"id":"zhipu-plan/glm-5.4","provider":"zhipu-plan"}),
+        ];
+        let catalog = vec![json!({"id":"ruaara/deepseek-v4.1-flash","provider":"ruaara"})];
+        let user = std::collections::HashSet::from([
+            "ruaara/qwen4-35b-a3b".to_string(),
+            "zhipu-plan/glm-5.4".to_string(),
+        ]);
+        let folded = fold_live_catalog(base, &[], &user, &catalog);
+        let ids: Vec<&str> = folded.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.contains(&"ruaara/deepseek-v4.1-flash"));
+        let qwen = folded.iter().find(|m| m["id"] == "ruaara/qwen4-35b-a3b").unwrap();
+        assert_eq!(qwen["baseUrl"], "https://l40s.ruaara.com/v1");
+        assert_eq!(qwen["apiKey"], "L40S_API_KEY");
+        assert!(folded.iter().any(|m| m["id"] == "zhipu-plan/glm-5.4"));
     }
 
     #[test]
     fn live_catalog_replaces_presets_and_keeps_their_price() {
-        let base = vec![
+        let presets = vec![
             json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":1000000,"cost":{"input":1.73,"output":8.65}}),
             json!({"id":"tknet/claude-fable-5-1","provider":"tknet","contextWindow":1000000}),
-            json!({"id":"zhipu-plan/glm-5.4","provider":"zhipu-plan"}),
         ];
+        let mut base = presets.clone();
+        base.push(json!({"id":"zhipu-plan/glm-5.4","provider":"zhipu-plan"}));
         let catalog = vec![
             json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":128000}),
             json!({"id":"tknet/claude-haiku-5-5","provider":"tknet","contextWindow":128000}),
             json!({"id":"tkhub/gpt-6-sol","provider":"tkhub","contextWindow":128000}),
         ];
         let user = std::collections::HashSet::from(["zhipu-plan/glm-5.4".to_string()]);
-        let ids: Vec<String> = fold_live_catalog(base, &user, &catalog)
+        let ids: Vec<String> = fold_live_catalog(base, &presets, &user, &catalog)
             .iter()
             .map(|m| m["id"].as_str().unwrap().to_string())
             .collect();
@@ -752,6 +771,7 @@ mod tests {
             vec![
                 json!({"id":"tknet/claude-sonnet-5-5","provider":"tknet","contextWindow":1000000,"cost":{"input":1.73,"output":8.65}}),
             ],
+            &presets,
             &std::collections::HashSet::new(),
             &catalog,
         );

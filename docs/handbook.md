@@ -30,7 +30,9 @@ the [README](../README.md) and the [reference](reference.md).
      provider is your own entry in `~/.tango/models.json` (docs/reference.md, "Model presets").
    `tango --models` shows every preset and which variable it reads.
    The shipped table is `shared/builtin-models.json`, compiled into the binary. Tango does not
-   fetch a remote model file. Your own `models.json` always wins.
+   fetch a remote model file. Your own `models.json` wins over a built-in preset — but when a
+   keyed gateway source (Tknet / TokenHub / Ruaara) answers `/models`, a fetched row with the
+   same id replaces your `models.json` row whole (your file is not edited).
    If the saved model is gone, tango still opens and names it: pick another with `/model`, or add
    one in `~/.tango/models.json`. With nothing to fall back to, that same line is what it prints
    as it exits. Typing `/model` rereads `models.json`, so a model added while tango is open can

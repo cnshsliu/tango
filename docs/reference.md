@@ -187,7 +187,9 @@ The default model is the first available preset with a key, normally `tknet/clau
 If the saved model is no longer in the catalog, tango still starts on another available model and
 says so: choose one with `/model`, or add a custom model in `~/.tango/models.json`. When none can
 be selected, that same message is the line tango prints as it exits.
-A user entry can override a built-in with the same id or add any new provider/model id.
+A user entry can override a built-in with the same id or add any new provider/model id —
+except an id named by a keyed gateway source's live `/models` answer, which wins over the
+`models.json` row whole (see "Gateway sources" below).
 
 Aliyun Token Plan (`token-plan.<region>.maas.aliyuncs.com`, and the retired host
 `token-plan.maas.qianwenaiapi.com`) is rewritten to the protocol path before the request.
@@ -208,8 +210,11 @@ Tango knows three gateway sources out of the box — separate services, separate
 on each keyed source is asked in the background (cache-first, 10 min): the picker, and the model list the TUI asks for at
 start, are answered from the cache at once, and a stale or missing catalog is refetched behind them, so a slow
 or unreachable source never holds up startup or other commands. `tango --models` still waits for the fetch. Once that
-answer is cached, it is the list for that source; a built-in or remote preset with the same id
-only adds price, context, reasoning and vision. `models.json` still overrides by id. A source
+answer is cached, it is the list for that source: a fetched row **replaces a `models.json`
+row with the same id whole** (the key's own answer wins; the user's fields neither win nor
+backfill it), while a built-in or remote preset with the same id only adds price, context,
+reasoning and vision. A `models.json` row whose id the fetched list does not name stays
+untouched. The `models.json` file itself is never edited. A source
 without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
 good catalog, so the picker still works offline. A source's `/api/v1/pricing` metadata (when it
 answers) fills each live row's context window, max output, USD price and `vision` mark; without
@@ -248,11 +253,12 @@ the binary. There is no remote model file: `https://tknet.ai/tango/presets.json`
 the site's HTML, not a model list, and tango does not fetch it. When a gateway's `/models`
 cache exists, that cache is the list for that source; a built-in row with the same id only
 fills in price, context, reasoning and vision. With no cache yet, this table is the list, so a start
-still has a default. Your `models.json` overrides by id.
+still has a default. Your `models.json` overrides by id, except an id a keyed gateway's live
+`/models` list names — the fetched row wins there.
 
 When a gateway key is set, the picker asks that source's own `/models` (cache-first). A
-successful cache replaces the built-in rows for that source; the built-in price and context
-stay on ids the cache still contains. A failed fetch hides nothing and keeps the previous
+successful cache replaces the built-in rows for that source; the built-in price, context,
+reasoning and vision stay on ids the cache still contains. A failed fetch hides nothing and keeps the previous
 list. `tango --models` marks a described model the gateway no longer lists as `网关上已没有`
 only when the answer was good. `TANGO_GATEWAYS_JSON` replaces the three built-in gateway
 sources with a JSON array of `{id,label,baseUrl,keyEnv,site}` (tests and private gateways).
@@ -710,7 +716,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
 | `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task daemon without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
-| `models.json`            | your own model specs; an id here replaces a preset or a live catalog entry. `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
+| `models.json`            | your own model specs; an id here replaces a built-in preset or adds a new id, but a keyed gateway's live `/models` row with the same id replaces your row whole (the file itself is never edited). `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
 | `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
 | `gateway-catalog.json`   | the last `/models` id list per gateway. When present, that list is what `/model` shows for the source |
