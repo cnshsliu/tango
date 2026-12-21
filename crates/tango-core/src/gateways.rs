@@ -229,6 +229,9 @@ pub fn catalog_specs() -> Vec<Value> {
             if let Some(cost) = meta.and_then(|m| price_from_meta(m, rate)) {
                 spec["cost"] = cost;
             }
+            if meta.is_some_and(vision_from_meta) {
+                spec["vision"] = json!(true);
+            }
             out.push(spec);
         }
     }
@@ -276,6 +279,12 @@ pub fn limits_from_meta(m: &Value) -> (Option<u64>, Option<u64>) {
         m["meta"]["context_window"].as_u64(),
         m["max_output_tokens"].as_u64(),
     )
+}
+
+/// The pricing row's `meta.vision` flag. Absent or not `true` means unmarked — tango still
+/// sends images, and the TUI only skips the "not marked vision-capable" notice when this is set.
+pub fn vision_from_meta(m: &Value) -> bool {
+    m["meta"]["vision"].as_bool() == Some(true)
 }
 
 /// The pricing endpoint for a gateway.
@@ -470,6 +479,8 @@ mod tests {
         let (window, max_out) = limits_from_meta(&m);
         assert_eq!(window, Some(1_048_576));
         assert_eq!(max_out, Some(128_000));
+        assert!(vision_from_meta(&m), "the pricing row's meta.vision is the mark");
+        assert!(!vision_from_meta(&json!({"type":"llm"})));
     }
 
     /// An image model, or a row with no price at all, yields no table rather than a zero one:
@@ -640,6 +651,58 @@ mod tests {
             catalog_specs().len(),
             2,
             "gatewayShown lists the gpt-image model again; seedream stays hidden"
+        );
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ruaara's pricing feed already sets `meta.vision`; the live catalog row has to carry it
+    /// or the TUI treats a vision model as unmarked (`ruaara/deepseek-v4.1-flash-1214-test`).
+    #[test]
+    fn catalog_specs_copy_vision_from_pricing_meta() {
+        let dir = std::env::temp_dir().join(format!("tango-gw-rs-vision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        std::fs::write(
+            cache_file(),
+            r#"{
+ "ruaara": {
+  "fetchedAt": "2026-12-20T00:00:00.000Z",
+  "ids": ["deepseek-v4.1-flash-1214-test", "text-only-chat"],
+  "meta": {
+   "deepseek-v4.1-flash-1214-test": {
+    "type": "llm",
+    "max_output_tokens": 128000,
+    "meta": {"context_window": 1048576, "vision": true}
+   },
+   "text-only-chat": {
+    "type": "llm",
+    "meta": {"context_window": 128000}
+   }
+  }
+ }
+}"#,
+        )
+        .unwrap();
+        let specs = catalog_specs();
+        let vision = specs
+            .iter()
+            .find(|m| m["id"] == "ruaara/deepseek-v4.1-flash-1214-test")
+            .expect("the test id is in the catalog");
+        assert_eq!(vision["vision"], true, "pricing meta.vision becomes the catalog mark");
+        let text = specs
+            .iter()
+            .find(|m| m["id"] == "ruaara/text-only-chat")
+            .expect("the unmarked id stays listed");
+        assert!(
+            text.get("vision").is_none() || text["vision"] != true,
+            "no vision flag when the pricing row omitted it: {text}"
         );
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),

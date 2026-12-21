@@ -198,7 +198,7 @@ are swept on the next start.
 | Continue the latest session | `tango -c` |
 | Check the environment from the shell | `tango doctor`: the `/doctor` checks — git, tango home writable, the model's key (never the key itself), proxy, node, secret redaction, language servers and how to install a missing one — printed, then back to the shell; no session is opened. `-m <id>` checks another model, `--cwd <dir>` another directory |
 | Pick a session from a list, then resume it | `tango -r` with no id: the TUI opens with the session picker; pick one and it resumes that session, Esc leaves you in a new session. `tango --sessions` lists them in the shell instead (id, date, messages, directory, name or first prompt) |
-| Open a specific session | `tango -r <id or prefix>` (the id's last `-` part also works, e.g. `tango -r 0ad2040a8182`), or `/resume` inside the TUI for a picker. If the session's directory no longer exists, it runs in the directory you start tango from, for that run, and says so |
+| Open a specific session | `tango -r <id or prefix>` (the id's last `-` part also works, e.g. `tango -r 0ad2040a8182`; a unique prefix of that last part, or extra characters after it, still resolve), or `/resume` inside the TUI for a picker. If the session's directory no longer exists, it runs in the directory you start tango from, for that run, and says so |
 | Start fresh, same model and mode | `/clear` (also `/new`) |
 | Go back to the previous session (e.g. from a subagent's session to its parent) | `/back`; `/forward` undoes it |
 | Name the session | `/rename <name>` |

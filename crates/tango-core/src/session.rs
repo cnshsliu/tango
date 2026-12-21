@@ -115,6 +115,26 @@ pub fn short_id(id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
+/// Whether `id` answers a typed `--resume` / `/resume` token: the full id or a prefix
+/// of it, the last `-` part (exact or a prefix of it), or extra characters after a
+/// unique last `-` part (a copied short id with a wrap leftover). Hyphenated tokens
+/// only match the full id. Case-insensitive.
+pub fn session_id_answers(id: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
+    let id_l = id.to_lowercase();
+    let p = prefix.to_lowercase();
+    if id_l.starts_with(&p) {
+        return true;
+    }
+    if p.contains('-') {
+        return false;
+    }
+    let tail = short_id(id).to_lowercase();
+    tail == p || tail.starts_with(&p) || (tail.len() == 12 && p.starts_with(&tail))
+}
+
 pub fn iso_of(t: SystemTime) -> String {
     let ms = t
         .duration_since(UNIX_EPOCH)
@@ -1072,6 +1092,22 @@ mod tests {
             "0ad2040a8182"
         );
         assert_eq!(short_id("task-x"), "task-x");
+        let id = "f487db7c-df70-4381-a3c7-31ca81c59e2f";
+        assert!(session_id_answers(id, id), "full id");
+        assert!(session_id_answers(id, "f487db7c"), "prefix of the full id");
+        assert!(session_id_answers(id, "31ca81c59e2f"), "exact last '-' part");
+        assert!(session_id_answers(id, "31ca81c59e"), "prefix of the last '-' part");
+        assert!(
+            session_id_answers(id, "31ca81c59e2fa3b"),
+            "extra characters after a unique last '-' part"
+        );
+        assert!(session_id_answers(id, "31CA81C59E2F"), "case-insensitive");
+        assert!(!session_id_answers(id, "deadbeefcafeb"));
+        assert!(!session_id_answers(id, ""));
+        assert!(
+            !session_id_answers(id, "f487-31ca81c59e2f"),
+            "a hyphenated token is only a full-id prefix"
+        );
         let now = crate::liveness::parse_iso_ms("2026-12-04T12:00:00Z").unwrap();
         assert_eq!(relative_time("2026-12-04T11:00:00Z", now), "1 小时前");
         assert_eq!(relative_time("2026-12-04T11:59:30Z", now), "刚刚");

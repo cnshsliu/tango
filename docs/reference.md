@@ -88,7 +88,7 @@ key, `--cwd <dir>` another directory.
 | flag | short | meaning |
 | --- | --- | --- |
 | `--continue` | `-c` | continue the most recent session started in the current directory (one nothing was said in does not count; a session of another directory is never picked, however recent) |
-| `--resume [id]` | `-r` | continue a given session (id, id prefix, or the id's last `-` part, e.g. `0ad2040a8182`). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
+| `--resume [id]` | `-r` | continue a given session (id, a unique prefix of the id or of its last `-` part, e.g. `0ad2040a8182`; extra characters after a unique last part still resolve). Without an id the TUI opens with the session picker: pick one and it resumes that session; Esc leaves you in a new session (the launcher sets `TANGO_PICK_SESSION` for the TUI) |
 | `--model <id>` | `-m` | model for this run (fuzzy: `sonnet` finds `tknet/claude-sonnet-5-5`; a name with no `/` that is a `groups` entry selects the whole list) |
 | `--language <lang>` | | the TUI's own text in `zh` or `en` for this run, or `auto` (the first of `LC_ALL`, `LC_MESSAGES`, `LANG` that names a locale: `zh*` is Chinese, anything else English). Not saved — `/language` saves — and nothing to a one-shot prompt |
 | `--yes` | `-y` | auto mode: tools run without asking |
@@ -209,11 +209,13 @@ on each keyed source is asked in the background (cache-first, 10 min): the picke
 start, are answered from the cache at once, and a stale or missing catalog is refetched behind them, so a slow
 or unreachable source never holds up startup or other commands. `tango --models` still waits for the fetch. Once that
 answer is cached, it is the list for that source; a built-in or remote preset with the same id
-only adds price, context and reasoning. `models.json` still overrides by id. A source
+only adds price, context, reasoning and vision. `models.json` still overrides by id. A source
 without a key shows a "set <VAR>" row instead of an empty group; a failed fetch keeps the last
-good catalog, so the picker still works offline. Dynamic entries carry no list price (cost shows
-0) and a 128k context default; described presets keep their checked prices. The built-in tknet
-presets above remain the offline, price-checked recommendation and the default.
+good catalog, so the picker still works offline. A source's `/api/v1/pricing` metadata (when it
+answers) fills each live row's context window, max output, USD price and `vision` mark; without
+it the row stays at a 128k context default and no list price. Described presets keep their
+checked prices. The built-in tknet presets above remain the offline, price-checked recommendation
+and the default.
 A source's `/models` carries no type field, so a model that is not a chat model is recognised by
 its name: an id containing one of `image`, `imagine`, `seedream`, `dall-e`, `flux`, `sdxl`,
 `stable-diffusion`, `sora`, `veo`, `kling`, `tts`, `whisper`, `speech`, `audio`, `embed`, `rerank`,
@@ -245,7 +247,7 @@ TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and
 the binary. There is no remote model file: `https://tknet.ai/tango/presets.json` answers with
 the site's HTML, not a model list, and tango does not fetch it. When a gateway's `/models`
 cache exists, that cache is the list for that source; a built-in row with the same id only
-fills in price, context and reasoning. With no cache yet, this table is the list, so a start
+fills in price, context, reasoning and vision. With no cache yet, this table is the list, so a start
 still has a default. Your `models.json` overrides by id.
 
 When a gateway key is set, the picker asks that source's own `/models` (cache-first). A
@@ -1286,6 +1288,14 @@ target/debug/tango-guard hook-guard --check   # hook coverage + the hook tests (
 target/debug/tango-guard docs-check           # docs coverage (see below)
 (cd tui && cargo build --release)             # the TUI binary: tui/target/release/tango-tui
 ```
+
+On macOS, `tui/build.rs` unlinks the previous `tango-tui` before each link so a
+rebuild while tango is running does not overwrite the live Mach-O in place.
+Overwriting it in place SIGKILLs the process and poisons the path (`killed`,
+crash report "Code Signature Invalid") until the file is replaced or
+`codesign --force -s - tui/target/release/tango-tui`. `scripts/macos-cc-fresh-output.sh`
+does the same unlink as a linker wrapper if you point `CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER`
+at it.
 
 Build the guards once with `cargo build -p tango-guard` (the commands below assume it). There is
 no Node and no npm in the repo: the guards are the `crates/tango-guard` crate. Among the TUI

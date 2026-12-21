@@ -1383,10 +1383,7 @@ fn resolve_session(live: &[String], want: &str) -> Result<String, String> {
     let q = want.to_lowercase();
     let hits: Vec<&String> = live
         .iter()
-        .filter(|id| {
-            let l = id.to_lowercase();
-            l == q || crate::session::short_id(id).to_lowercase() == q || l.starts_with(&q)
-        })
+        .filter(|id| crate::session::session_id_answers(id, &q))
         .collect();
     match hits.as_slice() {
         [one] => Ok((*one).clone()),

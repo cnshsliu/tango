@@ -179,8 +179,9 @@ pub fn sessions_dir() -> std::path::PathBuf {
     crate::paths::tango_dir().join("sessions")
 }
 
-/// An id prefix, the id's last '-' part, or an alias (case-insensitive, whole or prefix);
-/// empty sessions count (a /send target just opened).
+/// An id prefix, the last '-' part (exact, a prefix of it, or extra characters after a
+/// unique last part), or an alias (case-insensitive, whole or prefix); empty sessions
+/// count (a /send target just opened).
 pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let all = SessionStore::list(&sessions_dir(), true);
     let p = prefix.to_lowercase();
@@ -188,9 +189,7 @@ pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let mut by_alias: Vec<String> = Vec::new();
     for s in &all {
         let Some(id) = s["id"].as_str() else { continue };
-        if id.starts_with(prefix)
-            || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}")))
-        {
+        if crate::session::session_id_answers(id, prefix) {
             hits.push(id.to_string());
         } else if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
             let a = a.to_lowercase();
