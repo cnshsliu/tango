@@ -7687,7 +7687,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             if !in_choice && let Some(pos) = markers::directive_pos(line, "?choice", true) {
                 let before = line[..pos].trim_end();
                 if !before.is_empty() {
-                    last_text = before.chars().take(60).collect();
+                    last_text = before.to_string();
                     self.push(before.to_string(), Tone::Text);
                 }
                 in_choice = true;
@@ -7885,7 +7885,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             let t = line.replace("**", "").replace('`', "");
             let (t, links) = take_links(&t);
-            last_text = t.chars().take(60).collect();
+            last_text = t.clone();
             self.push_linked(t, Tone::Text, links);
             i += 1;
         }
@@ -18796,7 +18796,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     /// `framed` (a permission request holds the input box at the same time): the panel keeps
     /// its own border and its hint block below, as it did before it moved into the box.
     /// Height of the choices panel as a layout row: 0 when hidden. The panel has no frame
-    fn choices_panel_height(&self, width: u16, term_h: u16, max_h: u16, framed: bool) -> u16 {
+    fn choices_panel_height(&self, width: u16, _term_h: u16, max_h: u16, framed: bool) -> u16 {
         let Some(c) = &self.choices else { return 0 };
         if self.choices_collapsed {
             return 0;
@@ -18838,11 +18838,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if framed {
             let iw = (Self::choice_panel_width(width) as usize).saturating_sub(2);
             let hint = crate::dialog::hint_block_rows(&self.choice_hint(), iw as u16);
-            return (content + 2 + hint).min(term_h / 2).min(max_h).max(3);
+            return (content + 2 + hint).min(max_h).max(3);
         }
         // the title and the keys ride on the box's rule, so no frame and no hint rows are
-        // counted; capped so the chat keeps at least half the screen
-        content.min(term_h / 2).min(max_h)
+        // counted; every row shows as long as the screen can give it room (`max_h` already
+        // leaves the chat its min rows and the input/footer/status their own) — text,
+        // every option, the explain row and the answer line are never dropped for a
+        // half-screen cap
+        content.min(max_h)
     }
 
     /// Width of the framed choices panel / permission dialog: a fixed column at the left
@@ -40142,6 +40145,80 @@ mod tests {
             1,
             "a typed digit did not pick"
         );
+    }
+
+    /// The choices panel grows to show every line it owns — the question text, every option,
+    /// the explain row and the own-answer input line — instead of a half-screen cap dropping
+    /// the last rows when there are many options.
+    #[test]
+    fn a_choice_panel_shows_all_lines_with_many_options() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.todo_persist = false;
+        let opts: Vec<String> = (1..=12).map(|i| format!("{i}. 选项{i}")).collect();
+        app.stream = format!("?choice\n{}", opts.join("\n"));
+        app.commit_stream();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..24)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for i in 1..=12 {
+            assert!(
+                screen.contains(&format!("选项{i}")),
+                "option {i} missing: {screen}"
+            );
+        }
+        assert!(screen.contains("详细解释各选项"), "the explain row: {screen}");
+        assert!(
+            screen.contains("其他：直接写你的回答"),
+            "the answer line: {screen}"
+        );
+    }
+
+    /// The question parsed from a `?choice` block is kept whole (no 60-char cut); the panel
+    /// wraps it, never truncates it.
+    #[test]
+    fn a_long_choice_question_is_parsed_whole() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        app.todo_persist = false;
+        let long = "这是一个非常长的问题需要多行才能显示完整".repeat(4);
+        app.stream = format!("{long}\n?choice\n1. 好\n2. 不");
+        app.commit_stream();
+        assert_eq!(app.choices.as_ref().unwrap().question, long);
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = (0..40)
+            .map(|y| {
+                (0..80)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail: String = long
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert!(screen.contains(&tail), "question tail missing: {screen}");
     }
 
     #[test]
