@@ -64,7 +64,7 @@ tango tui              start the TUI in this process (an interactive launch does
 tango serve            JSONL protocol on stdin/stdout for UIs (see "Serve protocol")
 tango acp              Agent Client Protocol (ACP v1) on stdin/stdout — Zed and other editors
 tango task list        scheduled tasks (also `tango task` alone)
-tango task add <name> <interval> <prompt...> [--mode auto|readonly]
+tango task add <name> <interval> <prompt...> [--mode auto|readonly] [--timeout 30m|2h]
 tango task rm <name>   delete a task
 tango task run [--loop]  run due tasks once, or keep running in the foreground
 tango bg [results]     what became of background processes in this directory (--cwd <dir>: another;
@@ -730,7 +730,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
 | `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
 | `gateway-catalog.json`   | the last `/models` id list per gateway. When present, that list is what `/model` shows for the source |
-| `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok } }`), written by every run; `tango task list` reads it |
+| `task-runs.json`         | when each scheduled task last ran (`{ [name]: { ts, ok, timedOut } }`; older records omit `timedOut`), written by every run; `tango task list` reads it |
 | `AGENTS.md`              | global instructions appended to the system prompt. Project ones are read from cwd up to `/`; an `AGENTS.override.md` replaces the `AGENTS.md` of its own directory |
 | `skills/<name>/SKILL.md` | global skills (project-level: `<cwd>/.tango/skills/`)                                                                                                    |
 | `sessions/*.jsonl`       | append-only sessions, one line per entry                                                                                                                 |
@@ -1224,6 +1224,16 @@ is `…` had nothing to say: no card, no session, only the timestamp. Headless t
 prompts, so they default to `readonly` (reads, web, writes files); `--mode auto` also allows
 bash. The model manages the same list with `schedule_list`, `schedule_create` and
 `schedule_remove`.
+
+A task may set `timeoutMinutes` (a positive number up to 1440) in `tasks.json` or through
+`schedule_create`; the CLI writes it with `--timeout 30m` (also hours, days or plain minutes).
+Without it the task inherits `waitGuard.turnMinutes` (30 by default; `waitGuard: false` or a zero
+turn limit disables that default). The timer starts after agent setup and covers the prompt, not
+startup, cleanup or notification delivery. At the deadline the worker requests cancellation of
+model calls and foreground tools. It keeps the lock until the call returns, records `ok:false`
+and `timedOut:true` in `task-runs.json`, and ends the batch. Remaining tasks stay due for the
+next sweep; the timed-out task waits its normal interval. This is cooperative cancellation, not
+a forced process kill: an unresponsive tool can still delay the next sweep.
 
 ## Skills
 

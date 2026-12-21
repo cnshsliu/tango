@@ -37,7 +37,7 @@ usage:
                          recycle-bin files, orphan snapshots/locks/goals; dry run
                          unless --apply
   tango task             list scheduled tasks
-  tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
+  tango task add <name> <interval:30m|2h> <prompt...> [--mode auto] [--timeout 30m|2h]
   tango task rm <name>   remove a task
   tango task run [--loop]  run due tasks once, or keep running in the foreground
   tango bg [results]     what became of background processes (bash background: true) in this
@@ -1167,17 +1167,13 @@ fn now_ms() -> u64 {
 
 struct RunOutcome {
     ok: bool,
+    timed_out: bool,
     output: String,
     quiet: bool,
 }
 
 /// One scheduled task: a headless prompt in its own session; a quiet run leaves no session.
-fn run_task(
-    t: &Value,
-    args: &Args,
-    perm: &Shared<PermState>,
-    abort: &Arc<AtomicBool>,
-) -> Result<RunOutcome, String> {
+fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>) -> Result<RunOutcome, String> {
     perm.lock().unwrap().mode = if t["mode"] == "auto" {
         "auto".into()
     } else {
@@ -1193,17 +1189,50 @@ fn run_task(
         .map(String::from)
         .or_else(|| args.cwd.clone());
     a.yes = t["mode"] == "auto";
-    let o = open_cli_agent(&a, perm, abort)?;
+    let timeout = crate::scheduler::task_timeout(t)?;
+    let task_abort = Arc::new(AtomicBool::new(false));
+    let o = open_cli_agent(&a, perm, &task_abort)?;
     let mut agent = o.agent;
-    let msg = agent
-        .prompt(
-            t["prompt"].as_str().unwrap_or(""),
-            vec![],
-            None,
-            &mut |_| {},
-        )
-        .map_err(|e| e.message())?;
+    let timeout = timeout.or_else(|| {
+        agent.wait_guard.as_ref().and_then(|guard| {
+            let minutes = guard.turn_minutes();
+            (minutes > 0.0).then_some(minutes)
+        })
+    });
+    if let Some(minutes) = timeout {
+        if let Some(guard) = agent.wait_guard.as_mut() {
+            guard.set_turn_minutes(minutes);
+        } else {
+            agent.wait_guard = Some(crate::waitguard::WaitGuard::new(crate::waitguard::Limits {
+                sleep_seconds: 0.0,
+                minutes: 0.0,
+                repeats: 0,
+                turn_minutes: minutes,
+            }));
+        }
+    }
+    // Start only once agent setup is complete: startup time is not task execution time.
+    let timeout_timer = timeout.map(|minutes| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(minutes * 60.0);
+        if let Some(guard) = agent.wait_guard.as_mut() {
+            guard.align_deadline(deadline);
+        }
+        crate::scheduler::abort_at(task_abort.clone(), deadline)
+    });
+    let prompt = agent.prompt(t["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {});
+    let timed_out = timeout_timer.is_some_and(|timer| timer.finish());
+    let _ = task_abort.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
+    if timed_out {
+        agent.end("timeout");
+        return Ok(RunOutcome {
+            ok: false,
+            timed_out: true,
+            output: format!("[task timed out after {} minutes]", timeout.unwrap()),
+            quiet: false,
+        });
+    }
     agent.end("exit");
+    let msg = prompt.map_err(|e| e.message())?;
     let text = crate::jsstr::trim(&text_of(&msg)).to_string();
     let quiet = crate::scheduler::is_quiet(&text);
     if quiet {
@@ -1234,6 +1263,7 @@ fn run_task(
     }
     Ok(RunOutcome {
         ok: stop != "error" && stop != "aborted",
+        timed_out: false,
         output,
         quiet,
     })
@@ -1404,7 +1434,7 @@ fn task_main(
     args: &Args,
     rest: &[String],
     perm: &Shared<PermState>,
-    abort: &Arc<AtomicBool>,
+    _abort: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
     let a = rest;
     let sub = a.first().map(String::as_str).unwrap_or("");
@@ -1462,22 +1492,36 @@ fn task_main(
         let (Some(name), Some(every)) = (name, every) else {
             return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
         };
-        let mut prompt: Vec<&str> = a[3..].iter().map(String::as_str).collect();
-        if prompt.is_empty() {
-            return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
-        }
-        let mut mode = "readonly".to_string();
-        if let Some(mi) = prompt.iter().position(|p| *p == "--mode") {
-            let v = prompt.get(mi + 1).copied();
-            if v != Some("auto") && v != Some("readonly") {
-                return Err("--mode must be auto or readonly (headless tasks never ask)".into());
+        let mut words = a[3..].iter().map(String::as_str);
+        let mut prompt = Vec::new();
+        let mut mode = "readonly";
+        let mut timeout = None;
+        while let Some(word) = words.next() {
+            match word {
+                "--mode" => {
+                    mode = words.next().filter(|v| matches!(*v, "auto" | "readonly"))
+                        .ok_or("--mode must be auto or readonly (headless tasks never ask)")?;
+                }
+                "--timeout" => {
+                    let v = words.next().ok_or("--timeout requires a duration (e.g. 30m)")?;
+                    timeout = Some(crate::scheduler::parse_timeout(v)?);
+                }
+                _ => prompt.push(word),
             }
-            mode = v.unwrap_or_default().to_string();
-            prompt.drain(mi..mi + 2);
         }
-        crate::scheduler::add_task(
-            json!({"name": name, "prompt": prompt.join(" "), "everyMinutes": crate::scheduler::parse_interval(every)?, "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "mode": mode}),
-        )?;
+        let prompt = prompt.join(" ");
+        if prompt.trim().is_empty() {
+            return Err("task add requires a non-empty prompt".into());
+        }
+        let mut task = json!({
+            "name": name, "prompt": prompt, "mode": mode,
+            "everyMinutes": crate::scheduler::parse_interval(every)?,
+            "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        });
+        if let Some(minutes) = timeout {
+            task["timeoutMinutes"] = json!(minutes);
+        }
+        crate::scheduler::add_task(task)?;
         print(&dim(&format!(
             "task \"{name}\" added; runs while a tango window is open (now: tango task run)"
         )));
@@ -1496,13 +1540,13 @@ fn task_main(
     }
     if sub == "run" {
         let p = perm.clone();
-        let ab = abort.clone();
         let args2 = args.clone();
         let mut runner = move |t: &Value| {
-            run_task(t, &args2, &p, &ab).map(|r| crate::scheduler::RunResult {
+            run_task(t, &args2, &p).map(|r| crate::scheduler::RunResult {
                 ok: r.ok,
                 output: r.output,
                 quiet: r.quiet,
+                timed_out: r.timed_out,
             })
         };
         if !a.iter().any(|x| x == "--loop") {

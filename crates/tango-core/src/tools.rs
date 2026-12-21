@@ -1159,7 +1159,14 @@ pub fn schedule_list_tool() -> Value {
     }
 }
 
-pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, cwd: &str) -> Value {
+pub fn schedule_create_tool(
+    name: &str,
+    every: &str,
+    prompt: &str,
+    mode: &str,
+    cwd: &str,
+    timeout_minutes: Option<f64>,
+) -> Value {
     if name.trim().is_empty() || prompt.trim().is_empty() {
         return error("name and prompt must not be empty".into());
     }
@@ -1170,10 +1177,21 @@ pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, c
         Ok(m) => m,
         Err(e) => return error(e),
     };
-    let t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
+    let mut t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
+    if let Some(v) = timeout_minutes {
+        if !v.is_finite() || v <= 0.0 || v > 1440.0 {
+            return error("timeoutMinutes must be > 0 and <= 1440".into());
+        }
+        t["timeoutMinutes"] = json!(v);
+    }
     match scheduler::add_task(t) {
         Err(e) => error(e),
-        Ok(()) => text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}. It runs while any tango window (or `tango serve`) is open.", name.trim())),
+        Ok(()) => {
+            let timeout = timeout_minutes
+                .map(|v| format!(" · timeout {v}m"))
+                .unwrap_or_default();
+            text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}{timeout}. It runs while any tango window (or `tango serve`) is open.", name.trim()))
+        }
     }
 }
 

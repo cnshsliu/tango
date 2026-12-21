@@ -407,6 +407,10 @@
             "readonly",
             "auto"
           ]
+        },
+        "timeoutMinutes": {
+          "type": "number",
+          "description": "Optional wall-clock limit for one run, greater than 0 and at most 1440 minutes"
         }
       },
       "required": [

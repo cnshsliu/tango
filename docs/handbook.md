@@ -523,7 +523,9 @@ They run while any tango window (or `tango serve`) is open — one process elect
 lock so several windows never run the same task twice — and a task that came due while tango was
 closed runs as soon as one is open again. They run without a TUI: `readonly` by default, `auto` only if you asked for it. Each run posts its
 final text to Feishu — unless the text is exactly `…`, which means nothing to report: no card, no
-session file, just the time it ran. Say so when you ask for a task that polls ("没事就只回复 …"),
+session file, just the time it ran. Add `timeoutMinutes` when creating a task to cap one run;
+the CLI equivalent is `--timeout 30m`. A timeout cancels cooperative model/tool work, records a
+failed timed-out run, and leaves the remaining due tasks for the next sweep. Say so when you ask for a task that polls ("没事就只回复 …"),
 or a 15-minute check becomes a message every 15 minutes.
 
 ### Worktrees

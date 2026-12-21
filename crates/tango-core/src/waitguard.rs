@@ -55,6 +55,7 @@ pub struct Tick {
 pub struct WaitGuard {
     limits: Limits,
     start: Instant,
+    deadline_override: Option<Instant>,
     slept: f64,
     slept_said: bool,
     last: Option<String>,
@@ -72,6 +73,7 @@ impl WaitGuard {
         WaitGuard {
             limits,
             start: Instant::now(),
+            deadline_override: None,
             slept: 0.0,
             slept_said: false,
             last: None,
@@ -112,7 +114,9 @@ impl WaitGuard {
     }
 
     pub fn start_at(&mut self, now: Instant) {
-        self.start = now;
+        self.start = self.deadline_override
+            .map(|end| end - Duration::from_secs_f64(self.limits.turn_minutes * 60.0))
+            .unwrap_or(now);
         self.slept = 0.0;
         self.slept_said = false;
         self.last = None;
@@ -121,6 +125,26 @@ impl WaitGuard {
         self.poll_said = false;
         self.failing = None;
         self.next_mark = self.limits.minutes;
+    }
+
+    /// Set the start of the current turn so the tool watchdog shares the scheduled task deadline.
+    pub fn align_deadline(&mut self, deadline: Instant) {
+        if self.limits.turn_minutes > 0.0 {
+            self.deadline_override = Some(deadline);
+            self.start = deadline - Duration::from_secs_f64(self.limits.turn_minutes * 60.0);
+        }
+    }
+
+    /// The configured turn-wide stop budget in minutes; 0 disables it.
+    pub fn turn_minutes(&self) -> f64 {
+        self.limits.turn_minutes
+    }
+
+    /// Set the same turn-wide budget for a scheduled task's cooperative timeout.
+    pub fn set_turn_minutes(&mut self, minutes: f64) {
+        if minutes.is_finite() && (0.0..=1440.0).contains(&minutes) {
+            self.limits.turn_minutes = minutes;
+        }
     }
 
     /// When this turn's time budget runs out, if it has one: a tool that outlives it is killed
@@ -812,6 +836,16 @@ mod tests {
         g.start_at(t0);
         assert_eq!(g.at(t0 + Duration::from_secs(70 * 60)).notes.len(), 1);
         assert!(g.at(t0 + Duration::from_secs(71 * 60)).notes.is_empty());
+    }
+
+    #[test]
+    fn task_deadline_survives_prompt_hooks() {
+        let mut guard = WaitGuard::new(Limits::default());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        guard.align_deadline(deadline);
+        guard.start_at(deadline - Duration::from_secs(50));
+        assert_eq!(guard.deadline(), Some(deadline));
+        assert!(guard.at(deadline).stop.is_some());
     }
 
     #[test]

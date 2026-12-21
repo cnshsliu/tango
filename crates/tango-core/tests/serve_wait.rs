@@ -235,6 +235,85 @@ fn a_background_process_result_is_told_at_the_next_prompt() {
 }
 
 #[test]
+fn scheduled_timeout_child() {
+    if std::env::var_os("TANGO_TIMEOUT_TEST").is_none() {
+        return;
+    }
+    assert_eq!(
+        std::env::var_os("TANGO_HOME"),
+        std::env::var_os("TANGO_TIMEOUT_TEST")
+    );
+    let run =
+        |args: &[&str]| tango_core::cli::run(args.iter().map(|s| s.to_string()).collect(), None);
+    assert_eq!(
+        run(&["task", "add", "slow", "1h", "wait", "--timeout", "0.02m"]),
+        0
+    );
+    let create = |timeout: Value| {
+        let input = json!({"name":"next","every":"1h","prompt":"second","timeoutMinutes":timeout});
+        tango_core::toolbox::execute("schedule_create", &input, ".", "test", None, None).unwrap()
+    };
+    assert_eq!(create(json!("30"))["isError"], true);
+    assert_ne!(create(json!(30))["isError"], true);
+    let tasks: Value = serde_json::from_slice(&std::fs::read("tasks.json").unwrap()).unwrap();
+    assert_eq!(tasks[1]["timeoutMinutes"].as_f64(), Some(30.0));
+    assert_ne!(run(&["task", "add", "empty", "1h", "--timeout", "5m"]), 0);
+    assert_eq!(run(&["task", "run"]), 0);
+}
+
+#[test]
+fn a_model_request_is_aborted_at_the_task_deadline() {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            let _ = tx.send(());
+            std::thread::sleep(Duration::from_secs(5));
+        }
+    });
+    let h = std::env::temp_dir().join(format!("tango-task-timeout-worker-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&h);
+    std::fs::create_dir_all(&h).unwrap();
+    let model = json!([{"id":"mock/mock","provider":"mock","model":"mock","api":"openai-completions","baseUrl":format!("http://{addr}/v1"),"apiKey":"k","contextWindow":128000,"retries":0}]);
+    std::fs::write(h.join("models.json"), model.to_string()).unwrap();
+    std::fs::write(
+        h.join("config.json"),
+        r#"{"model":"mock/mock","waitGuard":{"turnMinutes":0},"retries":0}"#,
+    )
+    .unwrap();
+    let mut child = Command::new(std::env::current_exe().unwrap());
+    child
+        .env_clear()
+        .env("HOME", &h)
+        .env("TANGO_HOME", &h)
+        .env("TANGO_TIMEOUT_TEST", &h)
+        .env("PATH", "/usr/bin:/bin")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .current_dir(&h)
+        .args(["--exact", "scheduled_timeout_child", "--nocapture"]);
+    let started = std::time::Instant::now();
+    let out = child.output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("the request reached the local mock");
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "abort interrupts the stalled request"
+    );
+    let records: Value =
+        serde_json::from_slice(&std::fs::read(h.join("task-runs.json")).unwrap()).unwrap();
+    assert_eq!(records["slow"]["ok"], false);
+    assert_eq!(records["slow"]["timedOut"], true);
+    assert!(records.get("next").is_none());
+    let _ = std::fs::remove_dir_all(h);
+}
+
+#[test]
 fn a_turn_past_its_budget_stops_and_says_so() {
     let hits = Arc::new(AtomicUsize::new(0));
     // 0.02 minutes = 1.2 s: the 2 s `sleep` alone is past it
