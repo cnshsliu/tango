@@ -476,13 +476,27 @@ mod tests {
     }
 
     #[test]
-    fn the_discussion_brief_carries_the_verbatim_confirm_row_and_only_that_row_confirms() {
+    fn the_discussion_brief_gates_the_confirm_row_on_a_settled_understanding() {
         for zh in [true, false] {
             let d = discuss_directive(zh);
             let confirm = if zh { DISCUSS_CONFIRM_ZH } else { DISCUSS_CONFIRM_EN };
             assert!(d.contains("?choice"), "{d}");
             assert!(d.contains(confirm), "the row the model must reproduce: {d}");
             assert!(d.contains(if zh { "只读" } else { "read-only" }), "{d}");
+            // the confirm block is tied to having no open questions; while questions remain the
+            // brief forbids it (and forbids a go-ahead option)
+            assert!(
+                d.contains(if zh { "没有任何悬而未决的问题" } else { "nothing is left open" }),
+                "the confirm block needs its condition: {d}"
+            );
+            assert!(
+                d.contains(if zh { "不要输出下面的确认块" } else { "Do not output the confirm block" }),
+                "open questions must suppress the confirm block: {d}"
+            );
+            assert!(
+                d.contains(if zh { "确认动作列为选项" } else { "confirmation as an option" }),
+                "open questions must not get a go-ahead option: {d}"
+            );
             assert!(discuss_confirm(confirm));
             assert!(discuss_confirm(&format!("  {confirm}  ")), "picked text may be padded");
             assert!(!discuss_exec(zh).is_empty());
@@ -837,15 +851,17 @@ pub(crate) fn discuss_confirm(text: &str) -> bool {
 }
 
 /// The brief every discussion turn carries. The model must not act (read-only backs that
-/// up), must say what it understood and ask whether it got it right, and must end with the
-/// confirm row verbatim — the harness recognises that row, not a paraphrase.
+/// up), must say what it understood, and — only once nothing is left open — ask whether it got
+/// it right and end with the confirm row verbatim (the harness recognises that row, not a
+/// paraphrase). While open questions or contradictions remain it asks those instead: the
+/// confirm row is a closing signal, never a fixed ending.
 pub(crate) fn discuss_directive(zh: bool) -> String {
     if zh {
         format!(
             "[讨论模式 /discuss] 现在不是执行阶段：不要修改任何文件，也不要运行有副作用的命令（只读权限已开启）。\n\
              1. 用你自己的话复述你对用户需求的理解：目标、范围、约束，以及你不确定或觉得矛盾的地方。\n\
-             2. 有必要时提出最关键的 1-3 个澄清问题。\n\
-             3. 结尾必须问“我的理解是否正确？”，并原样输出下面这个 ?choice 块（不要增加或改写选项）：\n\n\
+             2. 如果还有悬而未决的问题或矛盾：提出最关键的 1-3 个疑问，并以这些提问结尾——不要输出下面的确认块，也不要把“理解正确，请执行”或“开始执行”之类的确认动作列为选项。某个疑问有明确的候选答案时，可以把候选答案做成带真实选项的 ?choice（2-4 个）；开放问题直接以文字提问即可。\n\
+             3. 只有当你的理解已经完整、没有任何悬而未决的问题时：结尾才问“我的理解是否正确？”，并原样输出下面这个 ?choice 块（不要增加或改写选项）：\n\n\
              ?choice\n\
              1. {DISCUSS_CONFIRM_ZH}\n\
              \x20  讨论结束，按刚才达成的理解开始执行\n\n\
@@ -855,8 +871,8 @@ pub(crate) fn discuss_directive(zh: bool) -> String {
         format!(
             "[Discussion mode /discuss] This is not the execution stage: change no files and run nothing with side effects (read-only is on).\n\
              1. In your own words, say what you understand of the request: the goal, the scope, the constraints, and anything unclear or contradictory.\n\
-             2. Ask the one to three questions that matter most, if any.\n\
-             3. End by asking \"Did I get that right?\", and reproduce this ?choice block verbatim (no extra or reworded options):\n\n\
+             2. If anything is still unresolved — open questions or contradictions: ask the one to three questions that matter most and end on those questions. Do not output the confirm block below, and do not offer \"go ahead\"/\"understood\"-style confirmation as an option. When a question has concrete candidate answers, put those answers in a ?choice (2-4 options); an open question can simply be asked in prose.\n\
+             3. Only when your understanding is complete and nothing is left open: end by asking \"Did I get that right?\", and reproduce this ?choice block verbatim (no extra or reworded options):\n\n\
              ?choice\n\
              1. {DISCUSS_CONFIRM_EN}\n\
              \x20  End the discussion and act on what we agreed\n\n\

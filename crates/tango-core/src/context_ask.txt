@@ -29,6 +29,10 @@ For minor suggestions raised while other work continues (nothing blocking), emit
 
 These collect into the user's review list and may be acted on much later. Never use ?choice
 for rhetorical questions, and never propose a ?choice whose options all mean "keep waiting".
+Never offer a confirmation option ("Go ahead", "Understood — go ahead", "Yes, proceed") while
+you still have open questions the user has not answered: it presumes agreement that does not
+exist yet. Either put the real candidate answers to the open question in the ?choice (2-4
+options), or leave the floor in plain prose ending on the question.
 
 When you identify problems or follow-up work that must not be lost — especially several at once —
 record every one as a to-do block:

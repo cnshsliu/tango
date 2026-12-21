@@ -1145,6 +1145,12 @@ arms from such a block, so the ask stays answerable; the options also remain in 
 `is_not_a_task` in `tui/src/app.rs` is the single place that decides the shape, applied to the blocks
 too.
 
+A confirmation row ("Go ahead", "Understood — go ahead") is a closing signal, not a reply format: the
+ask protocol (`context_ask.txt`) forbids offering one while the turn still has open questions the
+user has not answered. In that state the `?choice` may only carry the real candidate answers to the
+open question, or the turn simply ends on the question in prose. `/discuss` follows the same rule —
+its verbatim confirm row is emitted only when nothing is left open.
+
 ## Permissions rules
 
 `permissions` in `config.json` (global or trusted project) holds `allow` rules that skip the ask
