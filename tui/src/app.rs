@@ -3808,6 +3808,11 @@ pub struct App {
     vim_override: Option<bool>,
     /// full texts of recent assistant replies, newest last (for /copy)
     assistant_replies: Vec<String>,
+    /// how many assistant text replies have been committed (monotonic); the turn recap uses it
+    /// to tell whether THIS turn produced any answer text at all
+    reply_seq: u64,
+    /// `reply_seq` when the current turn began: equal means the turn has committed no text yet
+    turn_reply_mark: u64,
     /// show [HH:MM] prefixes on chat lines (/timestamps)
     timestamps: bool,
     /// custom status bar template with {model} {mode} {cost} {ctx} {pct} {session} {tokens}
@@ -4197,6 +4202,8 @@ impl App {
             btw_title: None,
             vim_override: None,
             assistant_replies: Vec::new(),
+            reply_seq: 0,
+            turn_reply_mark: 0,
             timestamps: false,
             density: 1,
             statusline: None,
@@ -7647,6 +7654,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         let s = std::mem::take(&mut self.stream);
         self.assistant_replies.push(s.trim_end().to_string());
+        self.reply_seq += 1;
         if self.assistant_replies.len() > 20 {
             self.assistant_replies.remove(0);
         }
@@ -15691,11 +15699,30 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         .as_str()
                         .map(|s| s == "fixed")
                         .unwrap_or(true);
-                    if recap && let Some(last) = self.assistant_replies.last() {
-                        let first = last.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-                        let head = first.trim();
-                        if !head.is_empty() {
-                            self.push(tr!("✓ 本轮：{head}" | "✓ This turn: {head}"), Tone::Muted);
+                    if recap {
+                        // only THIS turn's text counts: a final reply with no answer text
+                        // (only reasoning, or nothing) must not borrow the previous reply's
+                        // first line as if this turn had produced it
+                        let fresh = self.reply_seq > self.turn_reply_mark;
+                        let head = if fresh {
+                            self.assistant_replies.last().and_then(|last| {
+                                let first =
+                                    last.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                                let head = first.trim();
+                                (!head.is_empty()).then(|| head.to_string())
+                            })
+                        } else {
+                            None
+                        };
+                        match head {
+                            Some(head) => self.push(
+                                tr!("✓ 本轮：{head}" | "✓ This turn: {head}"),
+                                Tone::Muted,
+                            ),
+                            None => self.push(
+                                tr!("（本轮没有正文）" | "(no answer text this turn)"),
+                                Tone::Muted,
+                            ),
                         }
                     }
                     for line in &mut self.lines {
@@ -22844,6 +22871,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // retries): the next answer must not be written onto the end of that
         std::mem::take(&mut self.stream);
         std::mem::take(&mut self.thinking);
+        self.turn_reply_mark = self.reply_seq;
         self.last_output = None;
         self.last_kind = None;
         self.last_retry = None;
@@ -41109,8 +41137,8 @@ mod tests {
         );
 
         // turn completes: recap line from the answer's first line, pin context ends
-        app.assistant_replies
-            .push("已将慢查询加了索引，延迟从 2s 降到 50ms。另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，结尾在这里\n细节略".into());
+        app.stream = "已将慢查询加了索引，延迟从 2s 降到 50ms。另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，另外把连接池从 10 调到 50，并给 orders 表的 user_id 和 created_at 建了联合索引，结尾在这里\n细节略".into();
+        app.commit_stream();
         app.frame(
             json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
             &mut serve,
@@ -41124,7 +41152,10 @@ mod tests {
             "auto recap pushed, whole first line however long"
         );
         assert!(
-            !app.lines.iter().any(|l| l.text.contains("细节略")),
+            !app.lines
+                .iter()
+                .any(|l| (l.text.contains("✓ 本轮：") || l.text.contains("This turn:"))
+                    && l.text.contains("细节略")),
             "only the first line"
         );
         // pinned prompt span stops showing after completion
@@ -41133,6 +41164,74 @@ mod tests {
         assert!(
             !text2.contains("▶ 帮我优化"),
             "pin cleared after completion: {text2}"
+        );
+    }
+
+    /// A turn whose final reply had no answer text (only reasoning) must not repeat the
+    /// previous reply's first line as "This turn": it says there was no answer text instead.
+    #[test]
+    fn recap_says_no_answer_text_when_the_turn_produced_none() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        let enter = || crossterm::event::KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        // turn 1: a normal answer
+        app.input = "第一问".chars().collect();
+        app.cursor = app.input.len();
+        app.key(enter(), &mut serve);
+        app.frame(
+            json!({"type": "stream", "event": {"type": "text", "delta": "old answer"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "message", "message": {"role":"assistant",
+                "content":[{"type":"text","text":"old answer"}],"stopReason":"stop"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+        assert!(
+            app.lines.iter().any(|l| l.text.contains("✓ 本轮：old answer")),
+            "turn 1 recaps its own answer"
+        );
+
+        // turn 2: the model sends only reasoning (no answer text, no tool call)
+        app.input = "第二问".chars().collect();
+        app.cursor = app.input.len();
+        app.key(enter(), &mut serve);
+        app.frame(
+            json!({"type": "stream", "event": {"type": "thinking", "delta": "hmm only thinking"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "message", "message": {"role":"assistant",
+                "content":[{"type":"thinking","text":"hmm only thinking"}],"stopReason":"stop"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type": "result", "id": app.prompt_id, "ok": true, "data": {}}),
+            &mut serve,
+        );
+
+        let last = app
+            .lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .filter(|t| t.contains("本轮") || t.contains("This turn"))
+            .last()
+            .unwrap_or("");
+        assert!(
+            last.contains("没有正文") || last.contains("no answer text"),
+            "the empty turn says so instead of borrowing the old line: {last}"
+        );
+        assert_eq!(
+            app.lines
+                .iter()
+                .filter(|l| l.text.contains("✓ 本轮：old answer"))
+                .count(),
+            1,
+            "the previous reply's recap is not repeated"
         );
     }
 
