@@ -1139,6 +1139,9 @@ fn open_cli_agent(
 ) -> Result<Open, String> {
     let o = open_agent(args, perm.clone(), abort.clone(), cli_listeners())?;
     stderr_lines(&o, true);
+    if let Some((zh, en)) = crate::gateways::hub_key_notice() {
+        eprintln!("{}", dim(if cli_lang_zh() { &zh } else { &en }));
+    }
     // a one-shot has no trust prompt: gated project keys stay off until trusted in the TUI
     if let Some(p) = o.project.as_ref().filter(|p| p["trusted"] != json!(true)) {
         let gated: Vec<&str> = p["gated"]

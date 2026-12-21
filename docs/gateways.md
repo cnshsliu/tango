@@ -27,6 +27,9 @@ HUB_RUAARA_API_KEY=sk-tg-…
 - 没配密钥的源不会报错：`/model` 里该分组显示一行「需设置 <变量名>」提示。
 - 完全没有密钥时，tango 会列出三个源的注册地址、变量名和两种设置方式（系统环境变量 `export …`，或写进 `~/.tango/env`）。
 - 只配了 hub 密钥的新安装也能启动：启动时若离线列表里没有可用模型，会先拉一次该源的 `/models` 再选模型；`tango --models` 同样会先拉取。
+- 启动提示：找到 `HUB_RUAARA_API_KEY` / `HUB_TKNET_API_KEY` 时，TUI 启动页（以及 one-shot 的 stderr）
+  会提示一行「Found env … — will load models from hub.ruaara.com / hub.tknet.ai automatically」
+  （中文界面为「检测到环境变量 … — 将自动从 … 加载模型」），说明这些 hub 的模型目录会被自动拉取。
 - 内置静态预设只有 Tknet 的三条 Claude 线；其他供应商不再内置，需要的话自己在 `models.json` 里添加。
 
 ## 2. 查看与选择模型

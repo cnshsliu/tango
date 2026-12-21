@@ -41,6 +41,42 @@ pub const GATEWAYS: &[Gateway] = &[
     },
 ];
 
+/// The two hub sources whose model catalog tango fetches automatically once their key is set:
+/// (key variable, hub host), in the order the startup notice names them.
+const HUB_KEYS: [(&str, &str); 2] = [
+    ("HUB_RUAARA_API_KEY", "hub.ruaara.com"),
+    ("HUB_TKNET_API_KEY", "hub.tknet.ai"),
+];
+
+/// The startup notice when a hub key is found: which hubs will load their models on their own.
+/// `(zh, en)`; `None` when neither hub key is set.
+pub fn hub_key_notice() -> Option<(String, String)> {
+    let found: Vec<(&str, &str)> = HUB_KEYS
+        .iter()
+        .copied()
+        .filter(|(env, _)| {
+            crate::env_file::env_value(env).is_some_and(|v| !v.trim().is_empty())
+        })
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let envs: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
+    let hosts: Vec<&str> = found.iter().map(|(_, h)| *h).collect();
+    Some((
+        format!(
+            "检测到环境变量 {} — 将自动从 {} 加载模型",
+            envs.join("、"),
+            hosts.join(" / ")
+        ),
+        format!(
+            "Found env {} — will load models from {} automatically",
+            envs.join(", "),
+            hosts.join(" / ")
+        ),
+    ))
+}
+
 pub fn gateways() -> Vec<Gateway> {
     if let Ok(raw) = std::env::var("TANGO_GATEWAYS_JSON") {
         if let Ok(v) = serde_json::from_str::<Vec<Value>>(&raw) {
@@ -761,6 +797,49 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the background fetch never landed");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup notice names the hub keys that are set — both, one, or none.
+    #[test]
+    fn hub_keys_found_give_the_startup_notice() {
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-hub-notice-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "TANGO_HOME",
+            "TANGO_ENV_FROM_FILE",
+            "HUB_TKNET_API_KEY",
+            "HUB_RUAARA_API_KEY",
+        ];
+        let saved: Vec<_> = names
+            .iter()
+            .map(|k| ((*k).to_string(), std::env::var_os(k)))
+            .collect();
+        std::env::set_var("TANGO_HOME", &dir);
+        std::env::remove_var("TANGO_ENV_FROM_FILE");
+        std::env::remove_var("HUB_TKNET_API_KEY");
+        std::env::remove_var("HUB_RUAARA_API_KEY");
+        assert!(hub_key_notice().is_none(), "no hub key: no notice");
+        std::env::set_var("HUB_TKNET_API_KEY", "sk-tg-one");
+        let (zh, en) = hub_key_notice().unwrap();
+        assert!(en.contains("Found env HUB_TKNET_API_KEY"), "{en}");
+        assert!(en.contains("load models from hub.tknet.ai automatically"), "{en}");
+        assert!(!en.contains("HUB_RUAARA_API_KEY") && !en.contains("hub.ruaara.com"), "{en}");
+        assert!(zh.contains("HUB_TKNET_API_KEY") && zh.contains("hub.tknet.ai"), "{zh}");
+        std::env::set_var("HUB_RUAARA_API_KEY", "sk-tg-two");
+        let (_, both) = hub_key_notice().unwrap();
+        assert_eq!(
+            both,
+            "Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY — will load models from hub.ruaara.com / hub.tknet.ai automatically"
+        );
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),

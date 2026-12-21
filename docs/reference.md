@@ -255,6 +255,10 @@ export TKNET_API_KEY=...
 TokenHub uses `HUB_TKNET_API_KEY` from [hub.tknet.ai](https://hub.tknet.ai), and Ruaara uses
 `HUB_RUAARA_API_KEY` from [hub.ruaara.com](https://hub.ruaara.com). Tknet keys are created at
 [tknet.ai](https://tknet.ai). The env file is reread when it changes; exported values win over it.
+When a hub key is found, tango says so at start — a TUI notice (under the splash) and a one-shot
+stderr line: `Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY — will load models from
+hub.ruaara.com / hub.tknet.ai automatically` — naming the keys present and the hubs whose
+catalogs will be fetched without further setup.
 
 ### Builtin models
 

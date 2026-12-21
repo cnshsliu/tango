@@ -3469,6 +3469,9 @@ impl Serve {
         if let Some(text) = model_note {
             self.notice(text);
         }
+        if let Some((zh, en)) = crate::gateways::hub_key_notice() {
+            self.notice(self.ui(&zh, &en));
+        }
         let idle: Vec<Value> = self
             .hygiene_items()
             .into_iter()
