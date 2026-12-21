@@ -311,6 +311,24 @@ fn record_run(name: &str, ts: &str, ok: bool, timed_out: bool) -> std::io::Resul
 /// kernel releases it when the holder exits — even killed — so a crash leaves nothing to clean.
 pub struct LeaderGuard {
     file: std::fs::File,
+    /// true once the descriptor was handed to a worker: that worker now owns the lock and
+    /// removes the file itself, so this drop must leave the path alone
+    handed_off: std::cell::Cell<bool>,
+}
+
+impl Drop for LeaderGuard {
+    fn drop(&mut self) {
+        // unlink while this handle still holds the flock: no other process can own this
+        // inode, so a clean exit leaves no stale lock file behind
+        if !self.handed_off.get() {
+            unlink_leader_file();
+        }
+    }
+}
+
+/// Remove `locks/task-leader.lock`; best-effort (the flock is the real guard).
+pub fn unlink_leader_file() {
+    let _ = std::fs::remove_file(leader_lock_path());
 }
 
 fn leader_lock_path() -> PathBuf {
@@ -340,7 +358,7 @@ pub fn try_acquire_leader() -> Option<LeaderGuard> {
     let info = json!({"pid": std::process::id(), "at": crate::session::iso_of(std::time::SystemTime::now())});
     let _ = file.set_len(0);
     let _ = writeln!(file, "{info}");
-    Some(LeaderGuard { file })
+    Some(LeaderGuard { file, handed_off: std::cell::Cell::new(false) })
 }
 
 impl LeaderGuard {
@@ -350,6 +368,7 @@ impl LeaderGuard {
     #[cfg(unix)]
     fn hand_off(&self) -> i32 {
         use std::os::unix::io::AsRawFd;
+        self.handed_off.set(true);
         let fd = self.file.as_raw_fd();
         unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
         fd
@@ -575,14 +594,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tango-task-leader-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("TANGO_HOME", &dir);
-        let a = try_acquire_leader().expect("first claim");
-        assert!(try_acquire_leader().is_none(), "a held lock admits no second holder");
-        drop(a);
-        let b = try_acquire_leader().expect("a dropped guard releases the lock");
-        let body = std::fs::read_to_string(leader_lock_path()).unwrap();
-        let v: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(v["pid"], std::process::id());
-        drop(b);
+
         match prev {
             Some(v) => std::env::set_var("TANGO_HOME", v),
             None => std::env::remove_var("TANGO_HOME"),

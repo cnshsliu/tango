@@ -3369,6 +3369,8 @@ fn run_serve(
     let cleanup = move || {
         crate::session_lock::release_session_lock(&svc.st().id);
         release_cwd_lock(&lock_file);
+        // nothing started by this session's bash background calls may outlive it
+        crate::processes::stop_all(crate::processes::STOP_ALL_GRACE_MS);
         for t in mcp.lock().unwrap().iter() {
             t.server.stop();
         }

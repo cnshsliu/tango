@@ -1555,7 +1555,8 @@ fn task_main(
         if !a.iter().any(|x| x == "--loop") {
             // TUI/serve-spawned workers arrive already holding the lock (TANGO_TASK_LOCK_FD);
             // a manual run takes it itself and steps aside when another tango is on it
-            let _leader = if crate::scheduler::take_inherited_leader() {
+            let inherited = crate::scheduler::take_inherited_leader();
+            let _leader = if inherited {
                 None
             } else {
                 match crate::scheduler::try_acquire_leader() {
@@ -1566,7 +1567,12 @@ fn task_main(
                     }
                 }
             };
-            crate::scheduler::run_due_once(&mut runner)?;
+            let done = crate::scheduler::run_due_once(&mut runner);
+            // the lock file goes away with this sweep; the inherited descriptor held it
+            if inherited {
+                crate::scheduler::unlink_leader_file();
+            }
+            done?;
             return Ok(0);
         }
         let _leader = match crate::scheduler::try_acquire_leader() {
@@ -1798,13 +1804,16 @@ pub fn run(argv: Vec<String>, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
             eprintln!("{}", dim(&format!("{rescued} — {tail}")));
         }
     }
-    match main_rest(args, tui) {
+    let code = match main_rest(args, tui) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{}", red(&e));
             1
         }
-    }
+    };
+    // a one-shot / task run ends here: stop every `bash` background process it started
+    crate::processes::stop_all(crate::processes::STOP_ALL_GRACE_MS);
+    code
 }
 
 fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, String> {

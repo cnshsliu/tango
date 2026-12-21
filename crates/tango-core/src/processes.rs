@@ -292,6 +292,30 @@ pub fn reset() {
     *PROCS.lock().unwrap() = None;
 }
 
+/// How long `stop_all` waits after SIGTERM before it SIGKILLs what is left.
+pub const STOP_ALL_GRACE_MS: u64 = 2000;
+
+/// Stop every background process this process started (its whole tree): SIGTERM first,
+/// then up to `grace_ms` in total for them to end, then SIGKILL the rest. Called when
+/// tango closes, so a `bash` background command never outlives the session that started it.
+pub fn stop_all(grace_ms: u64) {
+    let procs = running();
+    if procs.is_empty() {
+        return;
+    }
+    for p in &procs {
+        crate::shell::kill_process_tree_sig(p.pid, crate::shell::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(grace_ms);
+    while !running().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for p in running() {
+        kill_process_tree(p.pid);
+    }
+    *PROCS.lock().unwrap() = None;
+}
+
 /// Processes that finished since the last call: the ones the UI should be told about now,
 /// without waiting for the next prompt. `seen` remembers what was already announced.
 pub fn newly_finished(seen: &mut HashSet<String>, procs: &[BgProcess]) -> Vec<BgProcess> {

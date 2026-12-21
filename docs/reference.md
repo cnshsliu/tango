@@ -135,6 +135,10 @@ process that sees the lock taken leaves the work alone, so several open windows 
 same task twice; when the leader exits (or is killed) the kernel releases the lock and the next
 idle tick of another window takes over within seconds. A worker spawned by one window keeps
 running if that window closes.
+On a clean exit the holder removes `locks/task-leader.lock` while it still owns the flock — an
+inherited worker removes it at the end of its sweep. A holder killed hard leaves the small
+file behind; its flock died with the process, so the next tango takes the lock and overwrites
+the stale pid. Nothing needs cleaning up.
 
 Tasks only fire while at least one tango process is open. One that came due while tango was
 closed (or the machine was off) is still due when tango next starts and runs then, at most one
@@ -944,7 +948,9 @@ cap, 797,689 tokens spent on the two that never passed (`escalating-a-hard-work`
 with a timeout (default 120s, raised up to 600s), the project env loaded (`.env` and friends) and
 the `~/.tango/env` values exported. Long-running commands can be backgrounded (`background: true`):
 `process_logs`, `process_stop` and `process_list` read and end them; the output a backgrounded run
-prints shows up in `process_logs` and in `tango bg`.
+prints shows up in `process_logs` and in `tango bg`. When tango exits (serve shutdown, a
+one-shot or a task run ending) it stops every background process it started: SIGTERM to the
+whole tree, SIGKILL after 2 s for whatever is still running.
 
 Every command the tool starts — and every hook, background process, `/bg` child, `!cmd`, and
 language server or MCP server — runs in its **own session with no controlling terminal**
