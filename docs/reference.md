@@ -66,7 +66,7 @@ tango acp              Agent Client Protocol (ACP v1) on stdin/stdout — Zed an
 tango task list        scheduled tasks (also `tango task` alone)
 tango task add <name> <interval> <prompt...> [--mode auto|readonly]
 tango task rm <name>   delete a task
-tango task run [--loop]  run due tasks once, or keep running as a daemon
+tango task run [--loop]  run due tasks once, or keep running in the foreground
 tango bg [results]     what became of background processes in this directory (--cwd <dir>: another;
                        --all: every directory; --format json: the stored lines)
 tango restart [ids]    ask every running session to restart on the binary in PATH, each when its
@@ -125,14 +125,24 @@ reaches a session started with this feature: an older TUI cannot be told this wa
 in it). Sessions are matched against the ones tango knows are running (`~/.tango/locks`); a stale
 lock whose pid the kernel recycled is not taken for a live one.
 
-### Running the task daemon at login (macOS)
+### How scheduled tasks run
 
-Scheduled tasks need a process to run them. On macOS, `scripts/com.tango.task.plist` installs
-`tango task run --loop` as a launchd service (starts at login, respawns on crash): copy it to
-`~/Library/LaunchAgents/`, `launchctl bootstrap gui/$(id -u) <path>`. launchd gets no shell
-environment, and the wrapper needs none: the daemon reads API keys from `~/.tango/env` itself and
-re-reads the file when it changes; logs go to `~/Library/Logs/tango-task.log`. Cron works too —
-`tango task run` runs due tasks once and exits.
+Scheduled tasks need no daemon and no launchd/cron entry: the TUI's `serve` process (and a
+standalone `tango serve`) checks for due tasks on its idle poll. Whoever finds a task due takes
+the leader lock — an `flock` on `~/.tango/locks/task-leader.lock` — and starts `tango task run`
+as a detached worker that inherits the lock and holds it for the whole run. Any other tango
+process that sees the lock taken leaves the work alone, so several open windows never run the
+same task twice; when the leader exits (or is killed) the kernel releases the lock and the next
+idle tick of another window takes over within seconds. A worker spawned by one window keeps
+running if that window closes.
+
+Tasks only fire while at least one tango process is open. One that came due while tango was
+closed (or the machine was off) is still due when tango next starts and runs then, at most one
+run per task regardless of how long the gap was. `tango task run` runs what is due once and
+exits (it steps aside when another tango holds the lock); `--loop` does the same every minute in
+the foreground for scripts or tests. A worker started by the scheduler is found through
+`TANGO_BIN` or the binary itself (the standalone `tango-serve` face falls back to `tango` on
+`PATH`).
 
 ### Headless JSON
 
@@ -715,7 +725,7 @@ All user state lives in `~/.tango/` (override with `TANGO_HOME`):
 | file                     | purpose                                                                                                                                                  |
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `config.json`            | default model (`/model <id>` writes it); `feishuWebhook` for notify/tasks; `theme`: `dark` (default), `light`, or `auto` from the terminal's background (OSC 11, then `COLORFGBG`) |
-| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task daemon without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
+| `env`                    | API keys and other variables as `KEY=VALUE` lines (chmod 600), e.g. `TKNET_API_KEY=…`; read whenever a key is resolved and again whenever the file changed, so an edited key reaches a running tango, its child runs and the task workers without a restart. A variable you exported yourself wins over the file. The bash tool, hooks and MCP servers get the file's values too, with `TANGO_ENV_FROM_FILE` listing them so a child tango trusts the file, not that copy |
 | `models.json`            | your own model specs; an id here replaces a built-in preset or adds a new id, but a keyed gateway's live `/models` row with the same id replaces your row whole (the file itself is never edited). `efforts` names the reasoning levels `/effort` may take. A running tango rereads this file when you type `/model` |
 | `tasks.json`             | scheduled tasks (`tango task add`)                                                                                                                       |
 | `templates.json`         | `/preset` prompt templates (`{ name: text }`). An old `presets.json` with that shape is moved here the next time a template is read |
@@ -807,7 +817,8 @@ The ones tango reads (beyond the model keys above):
 | variable | what it does |
 | --- | --- |
 | `TANGO_HOME` | another tango home than `~/.tango` |
-| `TANGO_BIN` | the serve binary the TUI spawns (default: this binary with `serve`) |
+| `TANGO_BIN` | the serve binary the TUI spawns, and the command a task worker is started with (default: this binary; the standalone `tango-serve` face uses `tango`) |
+| `TANGO_TASK_LOCK_FD` | set by the scheduler on a task worker it started: the inherited descriptor that holds `~/.tango/locks/task-leader.lock` for the whole run |
 | `TANGO_TUI` | another TUI binary for an interactive launch |
 | `TANGO_RESUME`, `TANGO_MODE`, `TANGO_MODEL` | what a respawned serve opens (see "Serve protocol") |
 | `TANGO_PICK_SESSION` | set by a bare `tango -r`: the TUI opens the session picker |
@@ -1203,14 +1214,15 @@ bills the cache-read price.
 ## Scheduled tasks
 
 `tango task add 新闻摘要 2h 搜集今天的 AI 新闻，写成摘要发飞书 [--mode auto]` stores a task in
-`~/.tango/tasks.json`. `tango task run --loop` is the daemon: every minute it runs tasks whose
-interval has passed. When a task last ran is `~/.tango/task-runs.json`; a run that has something to
-show is also its own session (`task-<name>-<time>.jsonl`, visible in `--sessions`), and goes to the
-`feishuWebhook` in config as a card. A run whose whole final text is `…` had nothing to say: no
-card, no session, only the timestamp. Headless tasks can't answer prompts, so they default to
-`readonly` (reads, web, writes files); `--mode auto` also allows bash. The model manages the same
-list with `schedule_list`, `schedule_create` and `schedule_remove`. See "Running the task daemon at
-login (macOS)" above for the launchd wrapper.
+`~/.tango/tasks.json`. Any running tango — a TUI window or `tango serve` — runs the tasks whose
+interval has passed, electing one process with the leader lock so several windows never double-run
+(see "How scheduled tasks run" above). When a task last ran is `~/.tango/task-runs.json`; a run
+that has something to show is also its own session (`task-<name>-<time>.jsonl`, visible in
+`--sessions`), and goes to the `feishuWebhook` in config as a card. A run whose whole final text
+is `…` had nothing to say: no card, no session, only the timestamp. Headless tasks can't answer
+prompts, so they default to `readonly` (reads, web, writes files); `--mode auto` also allows
+bash. The model manages the same list with `schedule_list`, `schedule_create` and
+`schedule_remove`.
 
 ## Skills
 
@@ -1253,7 +1265,7 @@ crates/tango-core/src/        the core: a Rust library (tango-core), no UI
   context.rs      system prompt = base + AGENTS.md (upward + global) + skills + env
   skills.rs       /save-as-skill drafts → SKILL.md
   diagnostics.rs  after write/edit → project checker (tsc/pyright/ruff/go vet/cargo) → tool result
-  scheduler.rs    tango task: due-check, per-run sessions, Feishu webhook, daemon loop
+  scheduler.rs    tango task: due-check, leader lock, per-run sessions, Feishu webhook
   remote_presets.rs  the signed living preset file: fetch, verify, cache, merge
   gateways.rs     the three gateway sources and their live /models catalogs
   config.rs       ~/.tango loading, key resolution, model picking

@@ -39,7 +39,7 @@ usage:
   tango task             list scheduled tasks
   tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
   tango task rm <name>   remove a task
-  tango task run [--loop]  run due tasks once, or keep running as a daemon
+  tango task run [--loop]  run due tasks once, or keep running in the foreground
   tango bg [results]     what became of background processes (bash background: true) in this
                           directory — [--cwd <dir>] another one, --all every directory,
                           --format json the lines as they are stored; the next prompt is
@@ -1452,7 +1452,7 @@ fn task_main(
         let _ = writeln!(
             o,
             "{}",
-            dim("\ndaemon: tango task run --loop · run once now: tango task run")
+            dim("\ntasks run while any tango window or `tango serve` is open · run due now: tango task run")
         );
         return Ok(0);
     }
@@ -1479,7 +1479,7 @@ fn task_main(
             json!({"name": name, "prompt": prompt.join(" "), "everyMinutes": crate::scheduler::parse_interval(every)?, "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "mode": mode}),
         )?;
         print(&dim(&format!(
-            "task \"{name}\" added; starts on the next \"tango task run --loop\" tick"
+            "task \"{name}\" added; runs while a tango window is open (now: tango task run)"
         )));
         return Ok(0);
     }
@@ -1506,10 +1506,30 @@ fn task_main(
             })
         };
         if !a.iter().any(|x| x == "--loop") {
+            // TUI/serve-spawned workers arrive already holding the lock (TANGO_TASK_LOCK_FD);
+            // a manual run takes it itself and steps aside when another tango is on it
+            let _leader = if crate::scheduler::take_inherited_leader() {
+                None
+            } else {
+                match crate::scheduler::try_acquire_leader() {
+                    Some(g) => Some(g),
+                    None => {
+                        print(&dim("another tango is already running due tasks"));
+                        return Ok(0);
+                    }
+                }
+            };
             crate::scheduler::run_due_once(&mut runner)?;
             return Ok(0);
         }
-        print(&dim("tango task daemon: ctrl-c to stop"));
+        let _leader = match crate::scheduler::try_acquire_leader() {
+            Some(g) => g,
+            None => {
+                print(&dim("another tango is already running due tasks"));
+                return Ok(0);
+            }
+        };
+        print(&dim("tango task loop: ctrl-c to stop"));
         let stop = Arc::new(AtomicBool::new(false));
         daemon_signals(&stop);
         crate::scheduler::daemon_loop(runner, 1.0, &stop);
@@ -1520,7 +1540,7 @@ fn task_main(
     ))
 }
 
-/// ctrl-c / SIGTERM end the task daemon.
+/// ctrl-c / SIGTERM end the foreground task loop.
 #[cfg(unix)]
 fn daemon_signals(stop: &Arc<AtomicBool>) {
     use std::sync::atomic::AtomicPtr;

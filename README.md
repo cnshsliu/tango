@@ -61,8 +61,8 @@ returns only its report; `/bg` and `/subagent` work in a separate worktree while
 `/tasks` and `/stop` manage what's running. Model roles (`/agents`) put each on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in
-`~/.tango/tasks.json`, run by `tango task run --loop` (or the launchd wrapper), reported to a
-Feishu/Lark webhook. `cron` works too.
+`~/.tango/tasks.json`, run by any open tango window while it runs (one elected with a lock, so
+several windows never double-run), reported to a Feishu/Lark webhook.
 
 **🧠 Long sessions that stay sane** — automatic compaction that summarizes instead of truncating
 and continues after a context-length rejection,
@@ -101,7 +101,7 @@ can embed.
 | Interfaces | TUI + desktop (Tauri) + ACP + JSONL protocol | CLI (+ IDE plugins) | CLI |
 | Hooks | 17 lifecycle events, JSON steering | limited | none |
 | Time travel | git checkpoints, `/rewind` `/undo` `/redo` | session resume | git commits |
-| Scheduled tasks | built-in daemon + Feishu report | none | none |
+| Scheduled tasks | built-in leader among open windows + Feishu report | none | none |
 
 ## Docs
 

@@ -232,6 +232,170 @@ fn record_run(name: &str, ts: &str, ok: bool) -> std::io::Result<()> {
     )
 }
 
+/// The scheduler leader lock (`locks/task-leader.lock`, held with `flock`): whoever holds it
+/// runs the due tasks; any other tango process that finds it taken leaves the work alone. The
+/// kernel releases it when the holder exits — even killed — so a crash leaves nothing to clean.
+pub struct LeaderGuard {
+    file: std::fs::File,
+}
+
+fn leader_lock_path() -> PathBuf {
+    tango_dir().join("locks").join("task-leader.lock")
+}
+
+/// Try to become the one process running due tasks. None when another process holds the lock.
+pub fn try_acquire_leader() -> Option<LeaderGuard> {
+    let path = leader_lock_path();
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return None;
+        }
+    }
+    // who holds it: written only once the lock is ours (`tango task list`, debugging)
+    use std::io::Write;
+    let info = json!({"pid": std::process::id(), "at": crate::session::iso_of(std::time::SystemTime::now())});
+    let _ = file.set_len(0);
+    let _ = writeln!(file, "{info}");
+    Some(LeaderGuard { file })
+}
+
+impl LeaderGuard {
+    /// Hand the lock to the process about to be spawned: clear close-on-exec so the child
+    /// inherits this descriptor (and with it the lock) and name it in `TANGO_TASK_LOCK_FD`.
+    /// Once the parent closes its copy the child is the sole holder, with no gap in between.
+    #[cfg(unix)]
+    fn hand_off(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.file.as_raw_fd();
+        unsafe { libc::fcntl(fd, libc::F_SETFD, 0) };
+        fd
+    }
+}
+
+/// Did this process inherit the leader lock from the tango that started it
+/// (`TANGO_TASK_LOCK_FD`)? The inherited descriptor stays open for its lifetime, so the lock
+/// is held for the whole run and released by the kernel on exit: re-arm close-on-exec so the
+/// worker's own children (bash tools and the like) neither hold nor pass the lock, and drop
+/// the marker variable so nothing downstream mistakes itself for the leader.
+pub fn take_inherited_leader() -> bool {
+    let Ok(v) = std::env::var("TANGO_TASK_LOCK_FD") else {
+        return false;
+    };
+    if v.trim().is_empty() {
+        return false;
+    }
+    if let Ok(fd) = v.trim().parse::<i32>() {
+        #[cfg(unix)]
+        unsafe {
+            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+        }
+        #[cfg(not(unix))]
+        let _ = fd;
+    }
+    std::env::remove_var("TANGO_TASK_LOCK_FD");
+    true
+}
+
+/// The executable for a task worker: `TANGO_BIN` (may carry arguments) when set, else this
+/// binary — except the standalone `tango-serve` face, which has no `task` subcommand.
+fn task_bin() -> String {
+    let bin = std::env::var("TANGO_BIN").unwrap_or_default();
+    if !bin.trim().is_empty() {
+        return bin;
+    }
+    match std::env::current_exe() {
+        Ok(p) => {
+            let name = p
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.starts_with("tango-serve") {
+                "tango".into()
+            } else {
+                p.to_string_lossy().into_owned()
+            }
+        }
+        Err(_) => "tango".into(),
+    }
+}
+
+/// Start `tango task run` as a detached process (new session, no stdio): a run that the window
+/// which noticed it no longer waits for still finishes, and `leader` travels with it.
+pub fn spawn_task_run(leader: Option<&LeaderGuard>) -> bool {
+    let words: Vec<String> = task_bin()
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+    let Some(first) = words.first() else {
+        return false;
+    };
+    let mut cmd = std::process::Command::new(first);
+    cmd.args(&words[1..])
+        .args(["task", "run"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .env_remove("TANGO_RESUME")
+        .env_remove("TANGO_MODEL")
+        .env_remove("TANGO_MODE")
+        .env_remove("TANGO_TASK_LOCK_FD");
+    #[cfg(unix)]
+    {
+        if let Some(g) = leader {
+            cmd.env("TANGO_TASK_LOCK_FD", g.hand_off().to_string());
+        }
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = leader;
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // reap when it ends, so a long-lived serve never keeps a zombie
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// One scheduler tick for a long-lived tango process (the TUI's `serve`): when a task is due
+/// and no other tango holds the leader lock, take the lock and start a worker with it.
+/// Returns true when a worker was started.
+pub fn tick() -> bool {
+    if !matches!(due_tasks(now_ms()), Ok(d) if !d.is_empty()) {
+        return false;
+    }
+    let Some(leader) = try_acquire_leader() else {
+        return false;
+    };
+    spawn_task_run(Some(&leader))
+}
+
 /// Run every due task once: each run is a line in task-runs.json (that is what makes it due
 /// again later); a run with something to show is also recorded in its own session.
 pub fn run_due_once(
@@ -323,6 +487,83 @@ mod tests {
         assert!(is_quiet("  … \n"));
         assert!(!is_quiet("… more"));
         assert_eq!(summarize_output(" hi ", 10), "hi");
+    }
+    #[test]
+    fn leader_lock_is_exclusive_and_released_on_drop() {
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        let dir = std::env::temp_dir().join(format!("tango-task-leader-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("TANGO_HOME", &dir);
+        let a = try_acquire_leader().expect("first claim");
+        assert!(try_acquire_leader().is_none(), "a held lock admits no second holder");
+        drop(a);
+        let b = try_acquire_leader().expect("a dropped guard releases the lock");
+        let body = std::fs::read_to_string(leader_lock_path()).unwrap();
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pid"], std::process::id());
+        drop(b);
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    #[cfg(unix)]
+    fn tick_spawns_one_worker_that_carries_the_lock() {
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let saved: Vec<_> = ["TANGO_HOME", "TANGO_BIN"]
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        let dir = std::env::temp_dir().join(format!("tango-task-tick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("TANGO_HOME", &dir);
+        let tasks = json!([{"name": "t", "prompt": "x", "everyMinutes": 1, "cwd": dir.to_string_lossy(), "mode": "readonly"}]);
+        std::fs::write(dir.join("tasks.json"), tasks.to_string()).unwrap();
+        // a stand-in worker: records the inherited lock descriptor, then holds it for a moment
+        let marker = dir.join("fd");
+        let script = dir.join("worker.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$TANGO_TASK_LOCK_FD\" > '{}'\nsleep 2\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::env::set_var("TANGO_BIN", format!("/bin/sh {}", script.display()));
+        assert!(tick(), "a due task with a free lock starts a worker");
+        let mut waited = 0;
+        while !marker.exists() && waited < 50 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            waited += 1;
+        }
+        assert!(marker.exists(), "the worker ran");
+        assert!(!std::fs::read_to_string(&marker).unwrap().trim().is_empty());
+        assert!(
+            try_acquire_leader().is_none(),
+            "the lock lives in the worker, not the spawner"
+        );
+        assert!(!tick(), "a second tick leaves the running worker alone");
+        let mut freed = false;
+        for _ in 0..60 {
+            if try_acquire_leader().is_some() {
+                freed = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(freed, "the kernel releases the lock when the worker exits");
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn intervals() {

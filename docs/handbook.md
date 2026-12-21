@@ -517,8 +517,9 @@ every event field.
 Ask in plain words: "每两小时检查一下 CI，有失败就发飞书". The model creates the task with
 `schedule_create` (you approve it in `ask` mode); `schedule_list` and `schedule_remove` show and
 delete them. These are the same tasks as `tango task list/add/rm`, kept in `~/.tango/tasks.json`.
-They only run while `tango task run --loop` (or the launchd agent from docs/reference.md) is running, and
-they run without a TUI: `readonly` by default, `auto` only if you asked for it. Each run posts its
+They run while any tango window (or `tango serve`) is open — one process elects itself with a
+lock so several windows never run the same task twice — and a task that came due while tango was
+closed runs as soon as one is open again. They run without a TUI: `readonly` by default, `auto` only if you asked for it. Each run posts its
 final text to Feishu — unless the text is exactly `…`, which means nothing to report: no card, no
 session file, just the time it ran. Say so when you ask for a task that polls ("没事就只回复 …"),
 or a 15-minute check becomes a message every 15 minutes.

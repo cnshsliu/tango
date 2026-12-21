@@ -3561,16 +3561,25 @@ impl Serve {
         });
     }
 
-    /// The 2s idle poll: /send mail and queued briefs land while no turn runs.
+    /// The 2s idle poll: /send mail and queued briefs land while no turn runs, and every ~20s
+    /// the scheduler tick starts the due tasks if no other tango is already on them.
     fn idle_poll(self: Arc<Self>) {
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(2000));
-            if !self.flow.lock().unwrap().in_flight {
-                self.adopt_goal_file(true);
-                self.receive_mail();
-                self.merge_inbox();
+        std::thread::spawn(move || {
+            let mut ticks = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                if !self.flow.lock().unwrap().in_flight {
+                    self.adopt_goal_file(true);
+                    self.receive_mail();
+                    self.merge_inbox();
+                }
+                self.check_subtasks();
+                ticks += 1;
+                if ticks >= 10 {
+                    ticks = 0;
+                    crate::scheduler::tick();
+                }
             }
-            self.check_subtasks();
         });
     }
 

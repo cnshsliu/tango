@@ -1154,7 +1154,7 @@ pub fn schedule_list_tool() -> Value {
                     )
                 })
                 .collect();
-            text(rows.join("\n") + "\n\nThey run while `tango task run --loop` is running (or the launchd agent).")
+            text(rows.join("\n") + "\n\nThey run while any tango window (or `tango serve`) is open; a task missed while tango was closed runs as soon as one is open again.")
         }
     }
 }
@@ -1173,7 +1173,7 @@ pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, c
     let t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
     match scheduler::add_task(t) {
         Err(e) => error(e),
-        Ok(()) => text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}. It runs while `tango task run --loop` is running.", name.trim())),
+        Ok(()) => text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}. It runs while any tango window (or `tango serve`) is open.", name.trim())),
     }
 }
 
