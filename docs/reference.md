@@ -663,7 +663,11 @@ combos so typing still filters: `ctrl+l` idle threshold, `ctrl+f` state, `ctrl+s
 `ctrl+v` detail, `ctrl+d` archive, `ctrl+k` pin, `ctrl+t` edit tags (space/comma separated in the query line; Enter saves, empty clears), `ctrl+y` copy id, `ctrl+x` recycle bin,
 `ctrl+e` permanent delete (two presses), `ctrl+u` restore from the bin, `ctrl+g` bulk (dry
 run, then confirm), `ctrl+z` undo, `ctrl+a` all projects, `ctrl+b` this branch, `ctrl+r`
-rename, `space` preview, `enter` switch. Idle means the newest `ts` in the log (a rename adds
+rename, `space` preview, `enter` switch. The scope is spelled out on the search line: the
+first chip is `dir <path>` (the serve cwd, home shortened to `~`, long paths cut to their
+tail) or, once `ctrl+a` lifts it, `all projects`; `ctrl+b` adds a `branch <name>` chip (or
+`branch none (not a git repo)`), so the filtered directory and branch are always named
+rather than implied by "this project". Idle means the newest `ts` in the log (a rename adds
 a meta line with no `ts` and does not count). A bulk trim never touches the current session,
 a live one, a pinned one, one with a goal, or the newest session of each project.
 The `/resume` panel takes 80% of the terminal height; its preview (`space`) and detail

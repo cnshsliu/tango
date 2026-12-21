@@ -166,6 +166,15 @@ fn home_dir() -> Option<String> {
         .or_else(|| std::env::var("USERPROFILE").ok())
 }
 
+/// A path as the user writes it: the home prefix becomes `~` (it is also what the footer
+/// and the picker chips show, so the same directory always reads the same way).
+fn tilde_home(path: &str) -> String {
+    match home_dir().and_then(|h| path.strip_prefix(&h).map(|r| (h, r.to_string()))) {
+        Some((_, rest)) if !rest.is_empty() => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
 /// The prompt for a submission that leads with a path: name it as a file (or directory),
 /// and when nothing else was written, ask for what a bare path almost always means.
 fn file_prompt(text: &str) -> Option<String> {
@@ -22221,7 +22230,35 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 };
                 let mut search = format!(" {label}: {}", p.query);
                 if p.kind == PickerKind::Session {
-                    // the manager's chips ride on the search line: idle · state · sort · total
+                    // the manager's chips ride on the search line: scope · idle · state · sort ·
+                    // total. The scope chips spell out what the list is filtered to — the exact
+                    // directory (ctrl+a lifts it) and, with ctrl+b, the exact branch — so nobody
+                    // has to guess whether "this project" means here or everywhere.
+                    if p.all_projects || p.cwd_filter().is_empty() {
+                        search.push_str(&format!(" · {}", t("所有项目", "all projects")));
+                    } else {
+                        // deep paths would push the rest of the chips off the line: keep the
+                        // tail (the part that names the project) and mark the cut
+                        let mut dir = tilde_home(&p.cwd_filter());
+                        if display_width(&dir) > 48 {
+                            while display_width(&dir) > 47 {
+                                let mut it = dir.chars();
+                                it.next();
+                                dir = it.as_str().to_string();
+                            }
+                            dir = format!("…{dir}");
+                        }
+                        search.push_str(&format!(" · {}{}", t("目录 ", "dir "), dir));
+                    }
+                    if p.branch_only {
+                        let branch = p.branch_filter();
+                        let branch = if branch.is_empty() {
+                            t("无（不是 git 仓库）", "none (not a git repo)").to_string()
+                        } else {
+                            clip_to_width(&branch, 48)
+                        };
+                        search.push_str(&format!(" · {}{branch}", t("分支 ", "branch ")));
+                    }
                     if let Some(d) = p.session_idle {
                         search.push_str(&format!(" · {}{d}d", t("闲置>", "idle>")));
                     }
@@ -22242,9 +22279,6 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             other => other,
                         };
                         search.push_str(&format!(" · {}{so}", t("排序=", "sort=")));
-                    }
-                    if !p.all_projects {
-                        search.push_str(&format!(" · {}", t("本项目", "this project")));
                     }
                     if p.session_total > 0 {
                         search.push_str(&format!(
@@ -28128,6 +28162,71 @@ mod tests {
         assert_eq!(sent["session"], "ren-1");
         assert_eq!(sent["name"], "新名字");
         assert!(app.picker.is_none(), "picker closes after renaming");
+    }
+
+    #[test]
+    fn session_manager_search_line_names_the_scope_directory_and_branch() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/proj-a".into());
+        app.serve_branch = "main".into();
+        app.run_slash("/resume", &mut serve);
+        let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        let id = sent["id"].as_u64().unwrap();
+        app.frame(
+            json!({"type": "result", "id": id, "ok": true, "data": {"total": 1, "sessions": [
+                {"id": "a-main", "createdAt": "1", "messages": 1, "cwd": "/proj-a", "name": "",
+                 "topic": "A主分支", "current": false, "branch": "main"}
+            ]}}),
+            &mut serve,
+        );
+        // the picker's top row: the search line with its scope chips
+        let search_line = |app: &mut App| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .find(|r| r.contains("搜") || r.contains("Search"))
+                // wide CJK cells pad their second column: join without spaces to compare
+                .map(|r| r.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+                .unwrap_or_default()
+        };
+        let row = search_line(&mut app);
+        // the default scope names the exact directory, not a vague "this project"
+        assert!(
+            row.contains("目录/proj-a") || row.contains("dir/proj-a"),
+            "directory chip: {row}"
+        );
+        assert!(!row.contains("分支"), "no branch chip before ctrl+b: {row}");
+        // ctrl+b adds the branch, and names it
+        ctrl_key(&mut app, 'b', &mut serve);
+        let row = search_line(&mut app);
+        assert!(
+            row.contains("分支main") || row.contains("branchmain"),
+            "branch chip: {row}"
+        );
+        // ctrl+a lifts the directory filter and says so
+        ctrl_key(&mut app, 'a', &mut serve);
+        let row = search_line(&mut app);
+        assert!(
+            row.contains("所有项目") || row.contains("allprojects"),
+            "all-projects chip: {row}"
+        );
+        assert!(!row.contains("/proj-a"), "no directory chip when lifted: {row}");
+    }
+
+    #[test]
+    fn tilde_home_shortens_only_the_home_prefix() {
+        let home = home_dir().unwrap();
+        assert_eq!(tilde_home(&format!("{home}/proj/a")), "~/proj/a");
+        assert_eq!(tilde_home(&home), home, "home itself stays a real path");
+        assert_eq!(tilde_home("/elsewhere/x"), "/elsewhere/x");
     }
 
     #[test]
