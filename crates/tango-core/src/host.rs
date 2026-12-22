@@ -205,16 +205,26 @@ pub struct McpTool {
 pub type TaskRunner =
     Arc<dyn Fn(&crate::task::SubAgentDef, &Value, &str, &Arc<AtomicBool>) -> Value + Send + Sync>;
 
+/// Asks the person for a secret value in a masked prompt: (variable name, one-line prompt) →
+/// the typed value, or None when cancelled / no interactive client answered. The caller writes
+/// it to ~/.tango/env; the value is never put in a tool result or the transcript.
+pub type SecretAskFn = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
 pub struct Toolset {
     pub mcp: Shared<Vec<McpTool>>,
     pub sub_agents: Vec<Value>,
     /// None: a sub-agent's set (no task, maybe read-only)
     pub task: Option<TaskRunner>,
+    /// None: no interactive client attached (one-shot CLI, sub-agents): `ask_secret` is not offered
+    pub ask_secret: Option<SecretAskFn>,
     pub readonly: bool,
 }
 
 impl Toolset {
     fn builtin_allowed(&self, name: &str) -> bool {
+        if name == "ask_secret" && self.ask_secret.is_none() {
+            return false;
+        }
         !self.readonly || READ_TOOLS.contains(&name)
     }
     pub fn sub_agent_readonly(&self, name: &str) -> Option<bool> {
@@ -286,6 +296,35 @@ impl ToolExec for Toolset {
         abort: &Arc<AtomicBool>,
         deadline: Option<std::time::Instant>,
     ) -> Result<Value, String> {
+        if name == "ask_secret" {
+            let var = input["name"].as_str().unwrap_or("").trim();
+            if !crate::env_file::is_valid_env_name(var) {
+                return Ok(crate::tools::error(format!(
+                    "ask_secret: \"{var}\" is not a valid variable name (use letters, digits and _, e.g. LOCAL_192_168_1_20_11434_API_KEY)"
+                )));
+            }
+            let Some(ask) = &self.ask_secret else {
+                return Ok(crate::tools::error(
+                    "ask_secret: no interactive prompt is available here — ask the user to run /secret <VAR> or add the line to ~/.tango/env".to_string(),
+                ));
+            };
+            let prompt = input["prompt"].as_str().unwrap_or("");
+            return match ask(var, prompt) {
+                None => Ok(crate::tools::error(format!(
+                    "ask_secret: the user cancelled the prompt; {var} was not saved"
+                ))),
+                Some(v) if v.trim().is_empty() => Ok(crate::tools::error(format!(
+                    "ask_secret: empty value; {var} was not saved"
+                ))),
+                Some(v) => match crate::env_file::set_env_var(var, v.trim()) {
+                    Ok(path) => Ok(json!({"content":[{"type":"text","text":format!(
+                        "Saved {var} to {} (value hidden). Retry using the variable {var}; never ask for or print the value.",
+                        path.display()
+                    )}]})),
+                    Err(e) => Ok(crate::tools::error(format!("ask_secret: {e}"))),
+                },
+            };
+        }
         if name == "task" {
             if let Some(run) = &self.task {
                 return Ok(run_task(run, &self.sub_agents, input, call_id, abort));
@@ -1362,6 +1401,7 @@ fn run_sub(
         },
         sub_agents: vec![],
         task: None,
+        ask_secret: None,
         readonly: def.readonly,
     };
     let inbox: Shared<Inbox> = Default::default();
@@ -1784,5 +1824,84 @@ mod task_log_tests {
         assert!(text.contains("[REDACTED API_KEY]"), "named replacement: {text}");
         let long = "y".repeat(8000);
         assert_eq!(redact_log(&long, &[]).chars().count(), 8000);
+    }
+
+    #[test]
+    fn ask_secret_tool_saves_the_value_without_returning_it() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-ask-secret-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        let abort = Arc::new(AtomicBool::new(false));
+        let mut read_only = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: None,
+            readonly: false,
+        };
+        // no interactive client: not offered, and a direct call explains why
+        assert!(!read_only.has("ask_secret"));
+        assert!(!read_only.schemas().iter().any(|s| s["name"] == "ask_secret"));
+        let r = read_only
+            .execute_call("c0", "ask_secret", &json!({"name":"LOCAL_X_API_KEY"}), ".", "s", &abort, None)
+            .unwrap();
+        assert_eq!(r["isError"], true, "{r}");
+        // an interactive client answers: the value reaches ~/.tango/env, never the result
+        let seen = Arc::new(std::sync::Mutex::new((String::new(), String::new())));
+        let seen2 = seen.clone();
+        let mut tools = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: Some(Arc::new(move |name: &str, prompt: &str| {
+                *seen2.lock().unwrap() = (name.to_string(), prompt.to_string());
+                Some("sk-super-secret\n".to_string())
+            })),
+            readonly: false,
+        };
+        assert!(tools.has("ask_secret"));
+        assert!(tools.schemas().iter().any(|s| s["name"] == "ask_secret"));
+        let r = tools
+            .execute_call(
+                "c1",
+                "ask_secret",
+                &json!({"name":"LOCAL_X_API_KEY","prompt":"key for 10.0.0.2:11434"}),
+                ".",
+                "s",
+                &abort,
+                None,
+            )
+            .unwrap();
+        let text = r["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("LOCAL_X_API_KEY"), "{text}");
+        assert!(!text.contains("sk-super-secret"), "value leaked: {text}");
+        assert_eq!(r.get("isError"), None, "{r}");
+        let (asked_name, asked_prompt) = seen.lock().unwrap().clone();
+        assert_eq!((asked_name.as_str(), asked_prompt.as_str()), ("LOCAL_X_API_KEY", "key for 10.0.0.2:11434"));
+        assert_eq!(
+            crate::env_file::env_file_values().get("LOCAL_X_API_KEY").map(String::as_str),
+            Some("sk-super-secret")
+        );
+        // a cancelled prompt saves nothing and reports it
+        let mut cancelled = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: Some(Arc::new(|_: &str, _: &str| None)),
+            readonly: false,
+        };
+        let r = cancelled
+            .execute_call("c2", "ask_secret", &json!({"name":"OTHER_KEY"}), ".", "s", &abort, None)
+            .unwrap();
+        assert_eq!(r["isError"], true);
+        assert!(!crate::env_file::env_file_values().contains_key("OTHER_KEY"));
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

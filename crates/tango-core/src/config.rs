@@ -221,7 +221,43 @@ pub fn try_load_models() -> Result<Vec<Value>, String> {
     // list (one that takes XAI_API_KEY) stays; a preset or models.json entry wins on id
     let known: std::collections::HashSet<String> = models.iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
     let extra: Vec<Value> = crate::grok_auth::session_specs().into_iter().filter(|m| !known.contains(m["id"].as_str().unwrap_or(""))).collect();
-    Ok(models.into_iter().chain(extra).collect())
+    // local inference services: read from ~/.tango/local-models.json on every load, never
+    // merged into models.json; a row already named by another source is left out
+    let known: std::collections::HashSet<String> = known
+        .into_iter()
+        .chain(extra.iter().filter_map(|m| m["id"].as_str().map(String::from)))
+        .collect();
+    let local: Vec<Value> = local_models_from(&crate::paths::local_models_path())
+        .into_iter()
+        .filter(|m| !known.contains(m["id"].as_str().unwrap_or("")))
+        .collect();
+    Ok(models.into_iter().chain(extra).chain(local).collect())
+}
+
+/// Rows the local-models skill wrote to a local-models file. Lenient by design: a missing or
+/// unreadable file is no local models; malformed rows or ids outside `local/` are skipped.
+pub fn local_models_from(path: &std::path::Path) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return vec![];
+    };
+    let Ok(Value::Array(rows)) = serde_json::from_str::<Value>(&text) else {
+        return vec![];
+    };
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter()
+        .filter(|m| {
+            let Some(id) = m["id"].as_str() else { return false };
+            if !id.starts_with("local/") || id.len() <= "local/".len() {
+                return false;
+            }
+            if !m["model"].as_str().is_some_and(|s| !s.is_empty())
+                || !m["baseUrl"].as_str().is_some_and(|u| !u.trim().is_empty())
+            {
+                return false;
+            }
+            seen.insert(id.to_string())
+        })
+        .collect()
 }
 
 /// A gateway source that has a cached `/models` list is listed from that cache alone.
@@ -947,4 +983,60 @@ pub fn update_config(f: impl FnOnce(&mut Map<String, Value>)) -> std::io::Result
     }
     rename_retry(&tmp, &path)?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod local_model_tests {
+    use super::*;
+
+    #[test]
+    fn local_models_file_is_read_directly_and_leniently() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-local-models-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        // missing file: no local models, no error
+        assert!(local_models_from(&crate::paths::local_models_path()).is_empty());
+        let rows = serde_json::json!([
+            {"id":"local/qwen3-32b","provider":"local","platform":"Local","model":"qwen3-32b",
+             "api":"openai-completions","baseUrl":"http://192.168.1.20:11434/v1","apiKey":"local",
+             "contextWindow":128000,"cost":{"input":0,"output":0}},
+            {"id":"other/bad","model":"x","baseUrl":"http://x/v1"},
+            {"id":"local/no-base","model":"x"},
+            {"id":"local/qwen3-32b","model":"dup","baseUrl":"http://192.168.1.21:8000/v1"}
+        ]);
+        std::fs::write(dir.join("local-models.json"), rows.to_string()).unwrap();
+        let loaded = load_models();
+        let local: Vec<&Value> = loaded
+            .iter()
+            .filter(|m| m["id"].as_str().is_some_and(|id| id.starts_with("local/")))
+            .collect();
+        assert_eq!(local.len(), 1, "bad rows and duplicates dropped: {local:?}");
+        assert_eq!(local[0]["baseUrl"], "http://192.168.1.20:11434/v1");
+        // a models.json row with the same id wins; the local file still is not edited
+        std::fs::write(
+            dir.join("models.json"),
+            serde_json::json!([{"id":"local/qwen3-32b","provider":"local","model":"mine",
+                "api":"openai-completions","baseUrl":"http://10.0.0.5:8000/v1","apiKey":"local"}])
+            .to_string(),
+        )
+        .unwrap();
+        let loaded = load_models();
+        let hits: Vec<&Value> = loaded
+            .iter()
+            .filter(|m| m["id"] == "local/qwen3-32b")
+            .collect();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["model"], "mine");
+        // malformed JSON counts as none, never an error
+        std::fs::write(dir.join("local-models.json"), "{not json").unwrap();
+        assert!(local_models_from(&crate::paths::local_models_path()).is_empty());
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

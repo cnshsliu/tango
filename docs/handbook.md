@@ -38,7 +38,9 @@ the [README](../README.md) and the [reference](reference.md).
    If the saved model is gone, tango still opens and names it: pick another with `/model`, or add
    one in `~/.tango/models.json`. With nothing to fall back to, that same line is what it prints
    as it exits. Typing `/model` rereads `models.json`, so a model added while tango is open can
-   be selected without restarting.
+   be selected without restarting. Local inference services (Ollama, vLLM, llama.cpp, LM Studio …)
+   are discovered by the `local-models` skill and listed as `local/…` ids from
+   `~/.tango/local-models.json`, which tango reads directly (see the reference's "Model presets").
    A model whose `apiKey` is neither an environment-variable name nor a key (a model id pasted
    into the field, a note left in it) makes every request fail as "invalid key", which reads like
    a broken model. Tango refuses such a `models.json` at once and names the model and the field,
@@ -901,6 +903,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/forward` | Undo a `/back`. A new switch clears the forward history, as in a browser. The history lasts until the TUI quits or `/restart`s |
 | `/rename [name]` (`/name`) | Show or set the session name. In the picker, Ctrl+R renames any session |
 | `/login [grok]`, `/logout [grok]` | Log in to Grok in the browser (a PKCE session with `auth.x.ai`). The session is written to `~/.grok/auth.json` — the file the Grok CLI reads — so both share one login and refresh it under the same lock. While you are logged in, the `xai/…` models use **only** this session (an `XAI_API_KEY` is ignored until `/logout`), and only the models your Grok login offers are usable. A login that finds the session on another provider's model switches it to the login's flagship (`xai/…`, for this session only — the default in `config.json` is not rewritten; an effort the model does not take is dropped for the session). A bare `/login` shows who is logged in |
+| `/secret <VAR>` | Set a variable in `~/.tango/env` — an API key or token — through a **masked prompt**: the typed value shows as `•`, is never echoed in the transcript, never written to the session file and never sent to the model; only the variable name is printed. Accepts letters, digits and `_` (not starting with a digit), e.g. `LOCAL_192_168_1_20_11434_API_KEY`. Replacing an existing variable keeps other lines and comments; the file stays mode 600 and a running tango rereads it at once. A bare `/secret` lists the variable names in `~/.tango/env` without their values. The `ask_secret` tool uses the same masked prompt when a local service turns out to need a key |
 | `/someday [text \| rm <n>]` | Keep an idea for reference in `~/.tango/someday.json`. It is never added to the context and the model is never shown it. A bare `/someday` lists the entries (newest first) with the folder they were noted in; `/someday rm <n>` removes one |
 | `/alias <alias> [session]` | Give a session a short alias: the status bar shows it instead of the id, and every command that takes a session id (`/send`, `/share`, `/resume`…) accepts it, whole or as a prefix, case-insensitively. `/alias - [session]` clears it; a bare `/alias` shows the current one. At most 32 characters, no whitespace, one alias per session |
 | `/editlast` (Alt+E) | Interrupt the running turn, roll the conversation **and code** back to before your last prompt, and load that prompt verbatim into the input box for editing. Two presses: the first arms (rollback touches code), the second executes; Esc cancels |

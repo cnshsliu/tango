@@ -849,6 +849,16 @@ struct Permission {
     rules: Vec<String>,
 }
 
+/// A masked secret prompt. `request` is Some for a server `secret_request` (an `ask_secret`
+/// tool call waiting on a `secret_answer`), None for `/secret <VAR>` (written locally on submit).
+/// The typed value is never rendered, logged or put in the transcript.
+struct SecretPrompt {
+    request: Option<u64>,
+    name: String,
+    prompt: String,
+    value: String,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum PromptTimelineAction {
     Edit,
@@ -2038,6 +2048,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "/logout [grok]",
         "退出 Grok 登录：移除 ~/.grok/auth.json 里的会话",
         "Log out of Grok: removes the session from ~/.grok/auth.json",
+    ),
+    (
+        "/secret <VAR>",
+        "安全设置 ~/.tango/env 里的变量（API key 等）：掩码输入，值不回显也不写入会话；不带参数列出已设的变量名",
+        "Set a variable in ~/.tango/env (an API key) with masked input: the value is hidden and never written to the session; bare lists the variable names",
     ),
     (
         "/someday [text | rm <n>]",
@@ -4086,6 +4101,8 @@ pub struct App {
     density: u8,
     pending: Vec<(u64, Pending)>,
     permission: Option<Permission>,
+    /// masked secret prompt in front of everything else (never echoed or logged)
+    secret: Option<SecretPrompt>,
     model: String,
     /// first id of the session's list; empty until hello. The footer warns while `model` is not this.
     model_home: String,
@@ -4333,6 +4350,7 @@ impl App {
             goal_text: None,
             pending: Vec::new(),
             permission: None,
+            secret: None,
             model: "…".into(),
             model_home: String::new(),
             model_group: None,
@@ -4401,7 +4419,7 @@ impl App {
     /// opens mid-turn, so it outranks busy; a collapsed ?choice panel leaves a plain input box.
     pub fn program_status(&self) -> crate::status::ProgramStatus {
         use crate::status::ProgramStatus;
-        if self.permission.is_some() {
+        if self.permission.is_some() || self.secret.is_some() {
             ProgramStatus::BlockedPermission
         } else if self.busy {
             ProgramStatus::Working
@@ -4495,6 +4513,7 @@ impl App {
         self.btw_id = None;
         self.btw_title = None;
         self.permission = None;
+        self.secret = None;
         self.ime_restore_prev();
         self.viewer = None;
         self.pending_viewer = None;
@@ -10511,6 +10530,50 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 );
                 self.pending.push((id, Pending::Login));
             }
+            "/secret" => {
+                let name = rest.trim();
+                if name.is_empty() {
+                    let names: Vec<String> = tango_core::env_file::env_file_values()
+                        .keys()
+                        .cloned()
+                        .collect();
+                    let msg = if names.is_empty() {
+                        t(
+                            "~/.tango/env 里还没有变量 · /secret <变量名> 用掩码输入设置（例如 LOCAL_192_168_1_20_11434_API_KEY）",
+                            "No variables in ~/.tango/env yet · /secret <VAR> sets one with masked input (e.g. LOCAL_192_168_1_20_11434_API_KEY)",
+                        )
+                        .to_string()
+                    } else {
+                        tr!(
+                            "~/.tango/env 里的变量（值不显示）：{} · /secret <变量名> 设置或更新" |
+                            "Variables in ~/.tango/env (values hidden): {} · /secret <VAR> sets or replaces one",
+                            names.join(" · ")
+                        )
+                    };
+                    self.push(msg, Tone::Muted);
+                } else if !tango_core::env_file::is_valid_env_name(name) {
+                    self.push(
+                        tr!(
+                            "/secret：变量名 {} 无效 — 只能用字母、数字、下划线，且不以数字开头" |
+                            "/secret: {} is not a valid variable name — use letters, digits and _, not starting with a digit",
+                            name
+                        ),
+                        Tone::Error,
+                    );
+                } else {
+                    self.secret = Some(SecretPrompt {
+                        request: None,
+                        name: name.to_string(),
+                        prompt: t(
+                            "输入这个变量的值（掩码输入，不回显）",
+                            "Type the value for this variable (masked, not echoed)",
+                        )
+                        .to_string(),
+                        value: String::new(),
+                    });
+                    self.ime_for_dialog();
+                }
+            }
             "/someday" => {
                 // kept for reference only: never in the context, never picked up by the model
                 let id =
@@ -11730,7 +11793,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Event::Tick => self.poll_restart_request(),
             Event::Resized(_, _) => self.last_visual_total = 0,
             Event::Paste(s) => {
-                if self.permission.is_none()
+                if let Some(sp) = self.secret.as_mut() {
+                    // a pasted key: keep it out of the draft input; flatten stray newlines
+                    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+                    sp.value.push_str(clean.trim());
+                } else if self.permission.is_none()
                     && self.picker.is_none()
                     && self.viewer.is_none()
                     && (!self.vim || self.edit_mode == EditMode::Insert)
@@ -13015,6 +13082,28 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 KeyCode::PageDown => viewer.scroll_by(10, viewer.max_scroll),
                 KeyCode::Home => viewer.home(),
                 KeyCode::End => viewer.end(viewer.max_scroll),
+                _ => {}
+            }
+            return;
+        }
+        // masked secret prompt grabs the keyboard: the value is never echoed, stored in the
+        // transcript or shown in any pane
+        if self.secret.is_some() {
+            match k.code {
+                KeyCode::Esc => self.cancel_secret(serve),
+                KeyCode::Enter => self.submit_secret(serve),
+                KeyCode::Backspace => {
+                    if let Some(s) = self.secret.as_mut() {
+                        s.value.pop();
+                    }
+                }
+                KeyCode::Char(c)
+                    if !ctrl && !k.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if let Some(s) = self.secret.as_mut() {
+                        s.value.push(c);
+                    }
+                }
                 _ => {}
             }
             return;
@@ -14571,6 +14660,64 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
     }
 
+    /// Enter on the masked secret prompt: hand the value over (to the waiting tool, or write
+    /// it into ~/.tango/env for `/secret`). Only the variable name is printed.
+    fn submit_secret(&mut self, serve: &mut Serve) {
+        let Some(sp) = self.secret.take() else { return };
+        self.ime_restore_prev();
+        let value = sp.value.trim().to_string();
+        if value.is_empty() {
+            if let Some(req) = sp.request {
+                serve.notify(json!({ "cmd": "secret_answer", "request": req, "value": Value::Null }));
+            }
+            self.push(
+                tr!("未输入任何内容，{name} 未改动" | "Nothing entered — {name} is unchanged", name = sp.name),
+                Tone::Muted,
+            );
+            return;
+        }
+        if let Some(req) = sp.request {
+            serve.notify(json!({ "cmd": "secret_answer", "request": req, "value": value }));
+            self.push(
+                tr!(
+                    "🔒 已提交 {name}（值不回显，保存结果见工具结果）" |
+                    "🔒 Submitted {name} (value hidden; the tool result says whether it was saved)",
+                    name = sp.name
+                ),
+                Tone::Muted,
+            );
+            return;
+        }
+        match tango_core::env_file::set_env_var(&sp.name, &value) {
+            Ok(path) => self.push(
+                tr!(
+                    "🔒 已保存 {name} 到 {path}（值不回显，也不写入会话记录）" |
+                    "🔒 Saved {name} to {path} (value hidden and not written to the session)",
+                    name = sp.name,
+                    path = path.display()
+                ),
+                Tone::Muted,
+            ),
+            Err(e) => self.push(
+                tr!("保存 {name} 失败：{e}" | "Could not save {name}: {e}", name = sp.name),
+                Tone::Error,
+            ),
+        }
+    }
+
+    /// Esc on the masked secret prompt: tell a waiting tool there is no value.
+    fn cancel_secret(&mut self, serve: &mut Serve) {
+        let Some(sp) = self.secret.take() else { return };
+        self.ime_restore_prev();
+        if let Some(req) = sp.request {
+            serve.notify(json!({ "cmd": "secret_answer", "request": req, "value": Value::Null }));
+        }
+        self.push(
+            tr!("已取消 {name}（未保存）" | "Cancelled {name} (nothing saved)", name = sp.name),
+            Tone::Muted,
+        );
+    }
+
     /// The zcode-style permission-mode picker: plan, confirm, ask, auto, readonly,
     /// one line each, the current one marked.
     /// The idle rule's 下一步 label: the replies that end most turns — what's next, the
@@ -15876,6 +16023,34 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         line.call = Some(call);
                         line.frame = frame;
                     }
+                }
+            }
+            ServeFrame::SecretRequest(sr) => {
+                let name = sr.name.unwrap_or_default();
+                if !tango_core::env_file::is_valid_env_name(&name) {
+                    if let Some(req) = sr.request {
+                        serve.notify(json!({ "cmd": "secret_answer", "request": req, "value": Value::Null }));
+                    }
+                    self.push(
+                        tr!("安全输入：服务端要的变量名无效（{name}）" | "Secret prompt: the server asked for an invalid variable name ({name})"),
+                        Tone::Error,
+                    );
+                } else {
+                    self.push(
+                        tr!(
+                            "🔒 需要 {name}：请在下面的掩码输入里填写（值不回显、不写入记录）" |
+                            "🔒 {name} is needed: type it in the masked prompt below (hidden, never logged)",
+                            name = name
+                        ),
+                        Tone::Warning,
+                    );
+                    self.secret = Some(SecretPrompt {
+                        request: sr.request,
+                        name,
+                        prompt: sr.prompt.unwrap_or_default(),
+                        value: String::new(),
+                    });
+                    self.ime_for_dialog();
                 }
             }
             ServeFrame::PermissionRequest(pr) => {
@@ -19174,6 +19349,55 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
     }
 
+    /// The masked secret prompt inside the input box: title, keys, and the body rows
+    /// (prompt line, `VAR ••••`, the no-echo note).
+    fn secret_view(&self, width: u16) -> Option<(String, String, Vec<Line<'static>>, usize)> {
+        let s = self.secret.as_ref()?;
+        let inner_w = width.saturating_sub(INPUT_X + 2).max(20) as usize;
+        let mut body: Vec<Line> = Vec::new();
+        let prompt = if s.prompt.is_empty() {
+            t("输入变量的值（不回显）", "Type the value (not echoed)").to_string()
+        } else {
+            s.prompt.clone()
+        };
+        for r in wrap_chat_rows(&[prompt], inner_w) {
+            body.push(Line::from(Span::styled(r.text, self.theme.style(Tone::Warning))));
+        }
+        let masked = "•".repeat(s.value.chars().count());
+        let shown = if masked.is_empty() {
+            t("（空）", "(empty)").to_string()
+        } else {
+            masked
+        };
+        body.push(Line::from(vec![
+            Span::styled(format!("{} ", s.name), self.theme.style(Tone::Muted)),
+            Span::styled(shown, self.theme.style(Tone::Selected)),
+            Span::styled("▌", self.theme.style(Tone::Selected)),
+        ]));
+        body.push(Line::from(Span::styled(
+            t(
+                "值只写入 ~/.tango/env：不回显、不写入会话记录、不进模型上下文",
+                "The value goes only to ~/.tango/env: not echoed, not in the session log or model context",
+            ),
+            self.theme.style(Tone::Muted),
+        )));
+        let title = format!(
+            "🔒 {} · {}",
+            s.name,
+            t("安全输入（掩码）", "secret input (masked)")
+        );
+        let keys = t("enter 保存 · esc 取消", "enter save · esc cancel").to_string();
+        Some((title, keys, body, inner_w))
+    }
+
+    /// Rows the masked secret prompt takes inside the box (the rule row + body; 0 when none).
+    fn secret_panel_height(&self, width: u16) -> u16 {
+        match self.secret_view(width) {
+            None => 0,
+            Some((_, _, body, _)) => (body.len() + 1) as u16,
+        }
+    }
+
     /// What a permission request shows inside the input box: its title, the keys on the
     /// rule, and the body rows (what it wants, why, a window of the command, the other keys).
     fn perm_view(
@@ -20345,8 +20569,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let jump_h = u16::from(self.scroll_back > 0);
         // the permission request is the most urgent thing the box can hold: when it is up it
         // takes the rule, and the picker / choices panels fall back to their own framed look
+        // the masked secret prompt outranks everything else in the box
+        let secret_h = self.secret_panel_height(area.width);
         let perm_h = self.perm_panel_height(area.width, area.height);
-        let ack_h = if perm_h == 0 {
+        let ack_h = if secret_h == 0 && perm_h == 0 {
             self.ack_panel_height()
         } else {
             0
@@ -20355,7 +20581,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // request, the full-access card, a picker or a pending question wants it, the queue
         // collapses back to its line above rather than drawing a second frame beside them
         if self.queue_manage
-            && (perm_h > 0 || ack_h > 0 || self.picker.is_some() || self.choices_pending())
+            && (secret_h > 0 || perm_h > 0 || ack_h > 0 || self.picker.is_some() || self.choices_pending())
         {
             self.queue_manage = false;
             self.queue_buttons.clear();
@@ -20364,12 +20590,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // (/todo show) likewise, and the choices panel is the top of the input box itself
         let queue_h = self.queue_panel_height(area.height);
         let todo_h = self.todo_panel_height(area.height);
-        let manage_h = if perm_h == 0 && ack_h == 0 {
+        let manage_h = if secret_h == 0 && perm_h == 0 && ack_h == 0 {
             self.manage_height(area.height)
         } else {
             0
         };
-        let pick_h = if perm_h == 0 && ack_h == 0 && manage_h == 0 {
+        let pick_h = if secret_h == 0 && perm_h == 0 && ack_h == 0 && manage_h == 0 {
             self.picker_metrics(area.width, area.height)
                 .map(|m| m.4)
                 .unwrap_or(0)
@@ -20391,6 +20617,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     + jump_h
                     + queue_h
                     + note_h
+                    + secret_h
                     + perm_h
                     + ack_h
                     + manage_h
@@ -20398,13 +20625,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     + 3
                     + 1,
             ),
-            perm_h > 0 || ack_h > 0 || manage_h > 0 || pick_h > 0,
+            secret_h > 0 || perm_h > 0 || ack_h > 0 || manage_h > 0 || pick_h > 0,
         );
         let chat_h = self.chat_height(area, input_h).saturating_sub(
             panel_h as usize
                 + pick_h as usize
                 + manage_h as usize
                 + ack_h as usize
+                + secret_h as usize
                 + perm_h as usize
                 + todo_h as usize
                 + jump_h as usize
@@ -20418,6 +20646,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             queue_a,
             note_a,
             todo_a,
+            secret_a,
             perm_a,
             ack_a,
             manage_a,
@@ -20432,6 +20661,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Constraint::Length(queue_h),
             Constraint::Length(note_h),
             Constraint::Length(todo_h),
+            Constraint::Length(secret_h),
             Constraint::Length(perm_h),
             Constraint::Length(ack_h),
             Constraint::Length(manage_h),
@@ -20447,6 +20677,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.note_area = note_a;
         self.perm_area = perm_a;
         self.ack_area = ack_a;
+        if secret_h > 0 {
+            if let Some((_, _, body, inner_w)) = self.secret_view(area.width) {
+                let inner = Rect {
+                    x: INPUT_X,
+                    y: secret_a.y + 1,
+                    width: (inner_w as u16).max(2),
+                    height: secret_h.saturating_sub(1),
+                };
+                self.input_spines(
+                    f,
+                    Rect {
+                        x: 0,
+                        y: inner.y,
+                        width: area.width,
+                        height: inner.height,
+                    },
+                );
+                f.render_widget(Paragraph::new(body), inner);
+            }
+        }
         if perm_h > 0 {
             // inside the box: the rule (drawn with the input below) carries the title and
             // y/n/esc; the body sits between the box's spines, like the choices rows
@@ -21927,15 +22177,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             .as_ref()
             .is_some_and(|_| !self.choices_collapsed)
             && panel_h > 0
+            && secret_h == 0
             && perm_h == 0
             && pick_h == 0
             && manage_h == 0;
+        let secret_open = secret_h > 0;
         let perm_open = perm_h > 0;
         let ack_open = ack_h > 0 && self.full_access.is_some();
         let manage_open =
             manage_h > 0 && (self.todo_manage || self.queue_manage || self.problems_manage);
         let pick_open = pick_h > 0 && self.picker.is_some();
-        let rule_y = if perm_open {
+        let rule_y = if secret_open {
+            secret_a.y
+        } else if perm_open {
             perm_a.y
         } else if ack_open {
             ack_a.y
@@ -21949,7 +22203,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             input_a.y
         };
         let rule_right: Vec<Span<'static>> =
-            if perm_open || ack_open || manage_open || pick_open || panel_open {
+            if secret_open || perm_open || ack_open || manage_open || pick_open || panel_open {
                 Vec::new()
             } else if let Some(tp) = tip {
                 vec![Span::styled(format!(" {tp} ─"), dash)]
@@ -21984,8 +22238,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             "y allow · n deny · esc cancel",
         )
         .to_string();
+        let secret_keys = t("enter 保存 · esc 取消", "enter save · esc cancel").to_string();
         let mut rule_row = Self::rule_line(
-            &if perm_open {
+            &if secret_open {
+                self.secret_view(area.width)
+                    .map(|v| v.0)
+                    .unwrap_or_default()
+            } else if perm_open {
                 self.perm_view(area.width, area.height)
                     .map(|v| v.0)
                     .unwrap_or_default()
@@ -22050,6 +22309,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             },
         );
         // after the rule itself: drawn any earlier, the rule's dashes would cover it
+        if secret_open {
+            let w = (display_width(&secret_keys) as u16 + 1).min(area.width.saturating_sub(4));
+            if w >= 8 {
+                let at = Rect {
+                    x: area.width - 1 - w,
+                    y: rule_y,
+                    width: w,
+                    height: 1,
+                };
+                let found = crate::dialog::draw_hint_row(f, &secret_keys, at, self.theme);
+                self.hint_buttons.extend(found);
+            }
+        }
         if perm_open {
             // y / n / esc at the rule's right end, clickable like every other key hint
             let w = (display_width(&perm_keys) as u16 + 1).min(area.width.saturating_sub(4));
@@ -22223,8 +22495,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             _ => layout.lines.into_iter().map(Line::from).collect(),
         };
         let text_top = self.input_text_top();
-        // the choices panel carries the typing on its own-answer line: no draft here then
-        if !self.own_answer_focused() {
+        // the choices panel carries the typing on its own-answer line: no draft here then;
+        // a masked secret prompt hides the draft too
+        let hide_draft = self.own_answer_focused() || self.secret.is_some();
+        if !hide_draft {
             f.render_widget(
                 Paragraph::new(input_lines).scroll((input_scroll as u16, 0)),
                 Rect {
@@ -22235,7 +22509,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 },
             );
         }
-        if !self.own_answer_focused() {
+        if !hide_draft {
             f.set_cursor_position(Position::new(
                 INPUT_X + layout.cursor_col as u16,
                 text_top + (layout.cursor_row - input_scroll) as u16,
@@ -31148,6 +31422,74 @@ mod tests {
             "remove from docs/reference.md command list: {}",
             fmt(&stale)
         );
+    }
+
+    #[test]
+    fn secret_prompt_masks_input_and_answers_without_echo() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // a secret_request from the ask_secret tool opens the masked prompt
+        app.frame(
+            json!({"type":"secret_request","request":4,"name":"LOCAL_X_API_KEY","prompt":"key for 10.0.0.2:11434"}),
+            &mut serve,
+        );
+        assert!(app.secret.is_some(), "frame opens the prompt");
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for c in "sk-ab".chars() {
+            app.key(key(KeyCode::Char(c)), &mut serve);
+        }
+        let s = app.secret.as_ref().unwrap();
+        assert_eq!(s.value, "sk-ab");
+        assert!(app.input.is_empty(), "typing stays out of the chat draft");
+        let view = app.secret_view(80).unwrap();
+        let drawn: String = view
+            .2
+            .iter()
+            .flat_map(|l| l.spans.iter().map(|sp| sp.content.to_string()))
+            .collect();
+        assert!(drawn.contains("•••••"), "masked display: {drawn}");
+        assert!(!drawn.contains("sk-ab"), "value never rendered: {drawn}");
+        // the whole screen draws the bullets, the variable name, and never the value
+        let screen = {
+            use ratatui::{Terminal, backend::TestBackend};
+            let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+            let buf = terminal.backend().buffer();
+            let mut out = String::new();
+            for y in 0..24u16 {
+                for x in 0..100u16 {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+        assert!(screen.contains("•••••"), "panel drawn masked:\n{screen}");
+        assert!(screen.contains("LOCAL_X_API_KEY"), "panel names the variable:\n{screen}");
+        assert!(!screen.contains("sk-ab"), "value never drawn:\n{screen}");
+        // Enter hands the value to the waiting tool as a secret_answer command
+        app.key(key(KeyCode::Enter), &mut serve);
+        assert!(app.secret.is_none());
+        let sent = serve.sent.last().unwrap();
+        assert!(sent.contains("\"cmd\":\"secret_answer\"") && sent.contains("\"request\":4"));
+        assert!(sent.contains("\"value\":\"sk-ab\""));
+        // nothing shown or kept in the transcript carries the value
+        assert!(!app.lines.iter().any(|l| l.text.contains("sk-ab")));
+        // Esc cancels with a null value
+        app.frame(
+            json!({"type":"secret_request","request":5,"name":"OTHER_KEY"}),
+            &mut serve,
+        );
+        app.key(key(KeyCode::Esc), &mut serve);
+        assert!(app.secret.is_none());
+        let sent = serve.sent.last().unwrap();
+        assert!(sent.contains("\"request\":5") && sent.contains("\"value\":null"));
+        // /secret validates the variable name; a bad one never opens a prompt
+        app.run_slash("/secret bad name!", &mut serve);
+        assert!(app.secret.is_none());
+        app.run_slash("/secret LOCAL_10_0_0_2_11434_API_KEY", &mut serve);
+        assert!(app.secret.is_some());
     }
 
     #[test]

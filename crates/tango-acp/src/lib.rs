@@ -518,8 +518,9 @@ impl Adapter {
             Frame::CwdMissing(c) => self.extension("cwd_missing", json!({"cwd": c.cwd, "dirs": c.dirs})),
             Frame::TrustRequest(t) => self.extension("trust_request", json!({"root": t.root})),
             Frame::Steered(s) => self.extension("steered", json!({"display": s.display, "text": s.text})),
-            // a side question's deltas belong to a `btw` ask the adapter never sends
-            Frame::Message | Frame::BtwStream(_) | Frame::Unknown { .. } => Vec::new(),
+            // a side question's deltas belong to a `btw` ask the adapter never sends; a secret
+            // prompt needs the TUI, and the tool reports that itself when no client answers
+            Frame::Message | Frame::BtwStream(_) | Frame::SecretRequest(_) | Frame::Unknown { .. } => Vec::new(),
         }
     }
 

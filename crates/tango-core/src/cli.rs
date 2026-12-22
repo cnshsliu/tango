@@ -566,6 +566,7 @@ fn make_agent(
         mcp: Default::default(),
         sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
         task: Some(crate::host::task_runner(sub)),
+        ask_secret: None,
         readonly: false,
     };
     let mut bus = HostBus::new(

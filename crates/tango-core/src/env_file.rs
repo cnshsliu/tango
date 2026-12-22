@@ -196,6 +196,84 @@ fn child_env_for(cwd: Option<&str>, extra: &BTreeMap<String, String>) -> BTreeMa
     env
 }
 
+/// Whether `name` can be a variable in an env file or the process environment.
+pub fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Encode one value for a `NAME=VALUE` line, quoted only when the bare form would not parse
+/// back as the same value. Err when the value cannot be stored faithfully (a newline).
+fn encode_env_value(value: &str) -> Result<String, String> {
+    if value.contains(['\n', '\r']) {
+        return Err("value must be a single line".into());
+    }
+    let roundtrips = |written: &str| {
+        let line = format!("TEST_VAR={written}\n");
+        parse_env_file(&line)
+            .first()
+            .is_some_and(|(_, v)| v == value)
+    };
+    if roundtrips(value) {
+        return Ok(value.to_string());
+    }
+    for q in ['"', '\''] {
+        if !value.contains(q) {
+            let quoted = format!("{q}{value}{q}");
+            if roundtrips(&quoted) {
+                return Ok(quoted);
+            }
+        }
+    }
+    Err("value cannot be written to an env file (contains quotes/newlines)".into())
+}
+
+/// Write (or replace) one variable in `~/.tango/env`, creating the file mode 0600 when needed.
+/// Other lines — comments, other variables — are kept. The file is replaced atomically so a
+/// running tango sees a new stamp and rereads it on next use.
+pub fn set_env_var(name: &str, value: &str) -> Result<std::path::PathBuf, String> {
+    if !is_valid_env_name(name) {
+        return Err(format!(
+            "invalid variable name \"{name}\" (letters, digits and _, not starting with a digit)"
+        ));
+    }
+    let encoded = encode_env_value(value)?;
+    let path = env_file_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("{}: {e}", dir.to_string_lossy()))?;
+    }
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    let mut replaced = false;
+    for line in text.lines() {
+        let is_same = parse_env_file(line).first().is_some_and(|(k, _)| k == name);
+        if is_same {
+            if !replaced {
+                lines.push(format!("{name}={encoded}"));
+                replaced = true;
+            }
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    if !replaced {
+        lines.push(format!("{name}={encoded}"));
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    let tmp = path.with_extension("env.tmp");
+    std::fs::write(&tmp, out).map_err(|e| format!("{}: {e}", tmp.to_string_lossy()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.to_string_lossy()))?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,6 +401,63 @@ mod tests {
                 Some(v) => std::env::set_var(name, v),
                 None => std::env::remove_var(name),
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_env_var_writes_replaces_and_keeps_other_lines() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-env-set-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        let path = set_env_var("LOCAL_192_168_1_20_11434_API_KEY", "sk-local-1").unwrap();
+        assert_eq!(path, dir.join("env"));
+        assert_eq!(
+            env_file_values().get("LOCAL_192_168_1_20_11434_API_KEY").map(String::as_str),
+            Some("sk-local-1")
+        );
+        // a second write keeps the first line and adds another
+        set_env_var("OTHER_KEY", "two words").unwrap();
+        let values = env_file_values();
+        assert_eq!(
+            values.get("LOCAL_192_168_1_20_11434_API_KEY").map(String::as_str),
+            Some("sk-local-1")
+        );
+        assert_eq!(values.get("OTHER_KEY").map(String::as_str), Some("two words"));
+        // replacing does not duplicate the name, and preserves comments
+        let text = std::fs::read_to_string(dir.join("env")).unwrap();
+        std::fs::write(dir.join("env"), format!("# keep me\n{text}")).unwrap();
+        set_env_var("LOCAL_192_168_1_20_11434_API_KEY", "sk-local-2").unwrap();
+        let text = std::fs::read_to_string(dir.join("env")).unwrap();
+        assert_eq!(text.matches("LOCAL_192_168_1_20_11434_API_KEY").count(), 1);
+        assert!(text.contains("# keep me"));
+        assert_eq!(
+            env_file_values().get("LOCAL_192_168_1_20_11434_API_KEY").map(String::as_str),
+            Some("sk-local-2")
+        );
+        // round-trips the awkward shapes the encoder has to quote
+        for v in ["a\"b\"c", "it's", " padded ", "\"quoted\""] {
+            set_env_var("AWKWARD_KEY", v).unwrap();
+            assert_eq!(
+                env_file_values().get("AWKWARD_KEY").map(String::as_str),
+                Some(v),
+                "value {v:?}"
+            );
+        }
+        assert!(set_env_var("bad name", "x").is_err());
+        assert!(set_env_var("GOOD_NAME", "two\nlines").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("env")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

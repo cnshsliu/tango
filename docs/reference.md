@@ -205,6 +205,17 @@ A user entry can override a built-in with the same id or add any new provider/mo
 except an id named by a keyed gateway source's live `/models` answer, which wins over the
 `models.json` row whole (see "Gateway sources" below).
 
+**Local inference models** live in their own file, `~/.tango/local-models.json`: tango reads it on
+every model load (start, `/model`, `tango --models`) and never merges it into `models.json`. A
+missing, unreadable or malformed file simply means no local models. Rows use the `models.json`
+shape with ids under `local/` (`provider` `local`, `model` the served model name, `baseUrl`
+ending in `/v1`, `apiKey` either the literal `local` for open servers or the name of the variable
+holding the key, `cost` zero), e.g. `local/qwen3-32b`; when two discovered endpoints serve the
+same model name, each id carries its location after the name (`local/qwen3-32b@192.168.1.20:11434`).
+The local-models skill (`~/.tango/skills/local-models`) scans a subnet and writes this file;
+re-running it refreshes the list (unreachable services drop out, new ones are added). A hand
+written row with the same id in `models.json` wins over the local row.
+
 Aliyun Token Plan (`token-plan.<region>.maas.aliyuncs.com`, and the retired host
 `token-plan.maas.qianwenaiapi.com`) is rewritten to the protocol path before the request.
 OpenAI-compatible calls go to `https://<host>/compatible-mode/v1` (`/chat/completions`).
@@ -613,7 +624,10 @@ harness call on a borrowed lane — `seconds`, that model request's own wall tim
 tokens-per-second readout: the speed of one main-turn request, never of the whole turn (tool time
 between requests is not the model's). `task_done` carries the same `model`. Side questions use request-id-tagged `btw_stream` frames and never enter session
 history. Other frames: `notice`, `steered`, `retry`, `error`, `predict`, `diagnostics`,
-`trust_request`, `cwd_missing`. Accepting a discussion is an ordinary `prompt`, not a `discuss off`
+`trust_request`, `secret_request`, `cwd_missing`. A `secret_request` (from the `ask_secret` tool)
+carries `request`, `name` and an optional `prompt`: the client shows a masked input and answers
+with a `secret_answer` command (`request`, plus `value` — or null when cancelled). The value never
+appears in any other frame. Accepting a discussion is an ordinary `prompt`, not a `discuss off`
 command, so its successful hand-back first emits a `notice` with `discuss: false` and the restored
 `mode`, `model`, `effort` and `efforts`; clients leave read-only and clear the discussion badge before
 the implementation turn starts. A `steered` frame's `text` is the new sentence alone: the turn
@@ -639,7 +653,7 @@ answer as `text`, so history is clean too. Already-persisted messages are not re
 `transcript` prefixes it with `(thinking):`, and `session_preview` previews the answer. A TUI
 resuming such a session shows the reasoning as the collapsed `🤖` block instead of the tags.
 
-Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown` (may carry `discard`: `trash` moves the session file to the recycle bin, `purge` deletes it together with its `snapshots/<id>/` checkpoints and `goal/<id>.json` — applied after the session is closed and its lock released; `/exit --discard` / `/exit --purge` send it), `permission`, `models`, `set_language`,
+Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown` (may carry `discard`: `trash` moves the session file to the recycle bin, `purge` deletes it together with its `snapshots/<id>/` checkpoints and `goal/<id>.json` — applied after the session is closed and its lock released; `/exit --discard` / `/exit --purge` send it), `permission`, `secret_answer`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
@@ -719,7 +733,7 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/worktree`, `/mcp`, `/plugins`, `/vim`, `/nvim`, `/editor`, `/multiline`, `/btw`, `/solo`, `/solo-sys`, `/cut`, `/diff`, `/todo`, `/cache`, `/budget`, `/sessions`, `/interrupt`, `/discuss`, `/editlast`, `/bubble`, `/bubble-fill`,
 `/focus`, `/density`, `/mouse`, `/animations`, `/ascii`, `/clipboard`, `/theme`, `/compact`, `/autocompact`, `/skill`, `/skills`,
 `/memory`, `/remember`, `/cost`, `/usage`, `/stats`, `/insights`, `/context`, `/queue`, `/problems`, `/history`,
-`/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
+`/timestamps`, `/statusline`, `/preset`, `/permissions`, `/secret`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
 `/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/storage`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
 (aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/exit-purge` and `/purge` for `/exit --purge`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
@@ -822,7 +836,15 @@ handbook's workflows are where they show up day to day):
 
 `read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`, `web_search`, `web_fetch`, `office_read`,
 `office_write`, `notify`, `diff`, `session_search`, `process_logs`, `process_stop`, `process_list`,
-`schedule_list`, `schedule_create`, `schedule_remove`, `lsp`.
+`schedule_list`, `schedule_create`, `schedule_remove`, `lsp`, `ask_secret`.
+
+`ask_secret` asks the person to type a secret (an API key or token) into a masked prompt in the
+TUI and saves it to `~/.tango/env` under the given variable name: letters, digits and `_` only,
+e.g. `LOCAL_192_168_1_20_11434_API_KEY`. Only the variable name comes back — the value is never
+echoed, put in a tool result, the transcript, the session file or the model context. It needs an
+interactive TUI client; without one (one-shot CLI, ACP, sub-agents) it fails and the person has to
+run `/secret <VAR>` or write the line themselves. The value can then be referenced by its
+variable name as `apiKey` in `~/.tango/models.json` or `~/.tango/local-models.json`.
 
 ## Environment variables
 

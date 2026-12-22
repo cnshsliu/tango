@@ -82,6 +82,9 @@ pub struct Serve {
     flow: Shared<Flow>,
     stats: Shared<Stats>,
     pending: Shared<HashMap<u64, mpsc::Sender<bool>>>,
+    /// secret prompts waiting for a `secret_answer` command, keyed like `pending`
+    secret_pending: Shared<HashMap<u64, mpsc::Sender<Option<String>>>>,
+    secret_seq: AtomicU64,
     /// one `editlast` at a time: two rewinds racing would each compute from a session the other rewrites
     edit_last: Mutex<()>,
     req_seq: AtomicU64,
@@ -2032,6 +2035,8 @@ pub fn run(mut args: Args) -> i32 {
             ..Default::default()
         })),
         pending: Default::default(),
+        secret_pending: Default::default(),
+        secret_seq: AtomicU64::new(0),
         edit_last: Mutex::new(()),
         req_seq: AtomicU64::new(0),
         config: Arc::new(Mutex::new(config.clone())),
@@ -2394,9 +2399,36 @@ impl Serve {
         })
     }
 
+    /// The `ask_secret` tool's ask: a `secret_request` frame, answered by a `secret_answer`
+    /// command (a string value, or null/empty when cancelled). Blocking, like `ask_fn`.
+    fn ask_secret_fn(self: &Arc<Self>) -> crate::host::SecretAskFn {
+        let sv = self.clone();
+        Arc::new(move |name: &str, prompt: &str| {
+            let request = sv.secret_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let (tx, rx) = mpsc::channel();
+            sv.secret_pending.lock().unwrap().insert(request, tx);
+            sv.out.send(json!({
+                "type": "secret_request",
+                "request": request,
+                "name": name,
+                "prompt": if prompt.is_empty() { Value::Null } else { json!(prompt) },
+            }));
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(v) => break v,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !sv.abort.load(Ordering::SeqCst) => {}
+                    Err(_) => break None,
+                }
+            }
+        })
+    }
+
     fn deny_pending(&self) {
         for (_, tx) in self.pending.lock().unwrap().drain() {
             let _ = tx.send(false);
+        }
+        for (_, tx) in self.secret_pending.lock().unwrap().drain() {
+            let _ = tx.send(None);
         }
     }
 }
@@ -3274,6 +3306,7 @@ fn run_serve(
         mcp: mcp.clone(),
         sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
         task: Some(crate::host::task_runner(sub)),
+        ask_secret: Some(sv.ask_secret_fn()),
         readonly: false,
     };
     let mut bus = HostBus::new(
@@ -3821,6 +3854,19 @@ impl Serve {
                         _ => true,
                     };
                     let _ = tx.send(allow);
+                }
+            }
+            "secret_answer" => {
+                let req = cmd["request"]
+                    .as_f64()
+                    .map(|n| n as u64)
+                    .or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
+                if let Some(tx) = req.and_then(|r| self.secret_pending.lock().unwrap().remove(&r)) {
+                    let value = cmd["value"]
+                        .as_str()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(String::from);
+                    let _ = tx.send(value);
                 }
             }
             n if IMMEDIATE.contains(&n) => {
