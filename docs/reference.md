@@ -677,7 +677,7 @@ config file names): `send` (send the box as it is, in Vim mode too; queues while
 newest one. Each entry keeps its cursor, collapsed pastes and image chips; the stack is not persisted).
 Plain ↑/↓ in the input box walk the
 sent history — prompts and sent slash commands alike (left out: exits and context resets
-`/exit` `/quit` `:q` `/exit-purge` `/clear` `/restart` `/help` `/?`, and usage errors that change nothing —
+`/exit` `/quit` `:q` `/exit-purge` `/purge` `/clear` `/restart` `/help` `/?`, and usage errors that change nothing —
 a bare `/model`, `/effort`, `/smart`, `/fast`, `/lastmodel`); the unsent draft is stashed and
 returns with ↓ past the newest.
 
@@ -722,10 +722,10 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/timestamps`, `/statusline`, `/preset`, `/permissions`, `/import`, `/cd`, `/pwd`, `/add_dir`,
 `/config`, `/trust`, `/keymap`, `/init`, `/doctor`, `/snapshot`, `/debug-zip`, `/status`, `/version`, `/commit`, `/next`, `/clear`, `/rewind`, `/undo`,
 `/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/storage`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
-(aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/exit-purge` for `/exit --purge`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
+(aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/exit-purge` and `/purge` for `/exit --purge`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
 `/help`, `/exit` (with `--discard` the session goes to the recycle bin on the way out, `--purge`
-deletes it for good along with its snapshots and goal file; `/exit-purge` is the same as
-`/exit --purge`; both are the `shutdown` frame's `discard` field; `:q` is the same command).
+deletes it for good along with its snapshots and goal file; `/exit-purge` and `/purge` are the
+same as `/exit --purge`; both are the `shutdown` frame's `discard` field; `:q` is the same command).
 
 ## Config
 

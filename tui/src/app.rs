@@ -1743,6 +1743,11 @@ const SLASH: &[(&str, &str, &str)] = &[
         "Exit and delete this session for good (same as /exit --purge)",
     ),
     (
+        "/purge",
+        "同 /exit-purge",
+        "Same as /exit-purge",
+    ),
+    (
         "/export [md|html]",
         "导出完整会话（含被回滚的未来）为本地文件",
         "Export the whole session (abandoned futures included) to a local file",
@@ -9024,7 +9029,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
     fn slash_worth_recording(head: &str, rest: &str) -> bool {
         !matches!(
             head,
-            "/exit" | "/quit" | ":q" | "/exit-purge" | "/clear" | "/restart" | "/help" | "/?"
+            "/exit" | "/quit" | ":q" | "/exit-purge" | "/purge" | "/clear" | "/restart" | "/help" | "/?"
         ) && !(rest.is_empty()
             && matches!(
                 head,
@@ -9061,7 +9066,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return;
         }
         match head {
-            "/exit-purge" => {
+            "/exit-purge" | "/purge" => {
                 // shorthand for `/exit --purge`
                 self.discard_on_exit = Some("purge");
                 self.quit = true;
@@ -40888,7 +40893,7 @@ mod tests {
             let note = app.exit_note().expect("a note: the session went to the recycle bin");
             assert!(note.contains("tango sessions restore --last"), "{cmd}: {note}");
         }
-        for cmd in ["/exit --purge", "/quit --purge", ":q --purge", "/exit-purge"] {
+        for cmd in ["/exit --purge", "/quit --purge", ":q --purge", "/exit-purge", "/purge"] {
             let mut app = App::new();
             let mut serve = Serve::mock();
             app.session_full = "a1b2c3d4e5f67890".into();
