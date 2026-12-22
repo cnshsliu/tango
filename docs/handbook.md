@@ -920,7 +920,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/copy [N]` | Copy the last (or Nth-last) assistant reply to the clipboard. A copy is confirmed by a toast in the chat's top-right corner that goes away after 2 seconds; it never adds a chat line |
 | `/recap` | One-line summary of the conversation. Not saved to the session. *Waits for the turn* |
 | `/restart` \| `/restart now` | Restart the TUI and serve (picks up a new build) and reopen this session. Not during a turn — unless you say **`/restart now`**, which is the one-keystroke form of "esc, then /restart": it sends the same interrupt Esc would, cancels the round in flight, and restarts immediately. Anything queued will not run after it; the session keeps what had already finished writing. A session you have not said anything in yet is not reopened — it no longer exists once serve closes — a new one opens instead, with the same model. The same thing from outside: `tango restart` asks every running session to do it, each when its turn ends (docs/reference.md, "Restarting every running session") |
-| `/exit` (`/quit`) | Leave tango. `--discard` also moves this session's file to the recycle bin on the way out (undo: `tango sessions restore --last`); `--purge` deletes it for good. Both close the session first, so SessionEnd hooks still run. `:q` is the same command |
+| `/exit` (`/quit`) | Leave tango. `--discard` also moves this session's file to the recycle bin on the way out (undo: `tango sessions restore --last`); `--purge` deletes it for good, along with its `snapshots/<id>/` checkpoints and its goal file. Both close the session first, so SessionEnd hooks still run. `:q` is the same command |
 
 ### Time travel
 

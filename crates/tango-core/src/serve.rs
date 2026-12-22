@@ -1799,6 +1799,15 @@ fn release_cwd_lock(file: &std::path::Path) {
     }
 }
 
+/// Files that belong to a session besides its log: its checkpoints under
+/// `~/.tango/snapshots/<id>/` and its goal file `~/.tango/goal/<id>.json`. Removed when
+/// `/exit --purge` deletes the session for good, so no orphan is left behind.
+fn remove_session_sidecars(session_id: &str) {
+    let home = crate::paths::tango_dir();
+    let _ = std::fs::remove_dir_all(home.join("snapshots").join(session_id));
+    let _ = std::fs::remove_file(home.join("goal").join(format!("{session_id}.json")));
+}
+
 /// MCP servers from config, bridged as tools: (tools, chars per server for hygiene).
 fn connect_mcp(
     cfg: &Value,
@@ -3430,7 +3439,7 @@ fn run_serve(
                         let dir = sessions_dir();
                         let done = if fate == "purge" {
                             crate::session_index::purge_sessions(&dir, std::slice::from_ref(&sid))
-                                .map(|_| ())
+                                .map(|_| remove_session_sidecars(&sid))
                         } else {
                             crate::session_index::trash(&dir, std::slice::from_ref(&sid)).map(|_| ())
                         };

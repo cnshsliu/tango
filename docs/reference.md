@@ -639,7 +639,7 @@ answer as `text`, so history is clean too. Already-persisted messages are not re
 `transcript` prefixes it with `(thinking):`, and `session_preview` previews the answer. A TUI
 resuming such a session shows the reasoning as the collapsed `🤖` block instead of the tags.
 
-Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown` (may carry `discard`: `trash` moves the session file to the recycle bin, `purge` deletes it — applied after the session is closed and its lock released; `/exit --discard` / `/exit --purge` send it), `permission`, `models`, `set_language`,
+Commands (stdin): `prompt` (may carry `oneShotModel` — a model id or a `groups` name — to run that one round on it; the notice names the resolved id, `hello` carries `lastOneShotModel`, and the turn's `model` is the session model again), `btw`, `solo` (a side question with NO context: the request carries only the user's text — no history, no system prompt, no tools — streamed back as `btw_stream` frames and not written to the session), `solo_sys` (the same with the system prompt, still no history or tools), `interrupt`, `shutdown` (may carry `discard`: `trash` moves the session file to the recycle bin, `purge` deletes it together with its `snapshots/<id>/` checkpoints and `goal/<id>.json` — applied after the session is closed and its lock released; `/exit --discard` / `/exit --purge` send it), `permission`, `models`, `set_language`,
 `set_model`, `set_mode`, `set_plan`, `discuss` (`on`, plus `text` — with a topic following it, a configured id or group, a suggested `fast`/`smart` group, or a provider/model-shaped first word is treated as a selector and validated — or `model`; the reply carries `topic`, the words to submit with the selector removed, plus `model`, `modelBefore`/`modelBack` and `modeBefore`), `set_effort`, `set_theme`, `set_mouse`,
 `set_clipboard`,
 `set_ascii`, `set_animations`, `set_bubble`, `set_bubble_fill`, `set_statusline`,
@@ -724,7 +724,8 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/redo`, `/fork`, `/share`, `/orch`, `/autorun`, `/hygiene`, `/storage`, `/takeover`, `/branch`, `/tree`, `/find`, `/export`, `/transcript`, `/copy`, `/recap`
 (aliases the same handler accepts: `/handoff` for `/share`, `/name` for `/rename`, `/quit` for `/exit`, `/subtask` for `/subagent`, `/feedback` and `/save-as-skill` for `/debug-zip` and `/skill`),
 `/help`, `/exit` (with `--discard` the session goes to the recycle bin on the way out, `--purge`
-deletes it for good; both are the `shutdown` frame's `discard` field; `:q` is the same command).
+deletes it for good along with its snapshots and goal file; both are the `shutdown` frame's
+`discard` field; `:q` is the same command).
 
 ## Config
 
