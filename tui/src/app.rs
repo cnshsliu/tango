@@ -7600,6 +7600,41 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         format!("{}{q}{}{waiting}: ", lang.about(), lang.about_sep())
     }
 
+    /// An option number followed by a separator and more words on the panel's own-answer
+    /// line — `1 /path/file.pdf`, `2，再补一句`, `3: …`, `1+…`: the option is carried along
+    /// with the user's supplement in one prompt (the option's label, then the supplement on
+    /// the next line). Returns the option's zero-based index and the trimmed supplement.
+    ///
+    /// A number run together with other characters (`1个文件`) is not a pick — the text
+    /// stays the user's own answer, as before. Out-of-range numbers and rows that do not
+    /// send their label (a 下一步 preset, a suggestion's 接受/忽略, the explain row) are the
+    /// same: own answer, never a silent pick.
+    fn choice_with_note(text: &str, c: &Choices) -> Option<(usize, String)> {
+        const SEPS: &[char] = &[',', '，', ':', '：', ';', '；', '+', '＋', '、', '—', '|'];
+        let s = text.trim_start();
+        let digits: String = s.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            return None;
+        }
+        let rest = s.get(digits.len()..)?;
+        let first = rest.chars().next()?;
+        if !(first.is_whitespace() || SEPS.contains(&first)) {
+            return None;
+        }
+        let note = rest
+            .trim_start_matches(|ch: char| ch.is_whitespace() || SEPS.contains(&ch))
+            .trim_end();
+        if note.is_empty() {
+            return None;
+        }
+        let idx = digits.parse::<usize>().ok()?.checked_sub(1)?;
+        let opt = c.options.get(idx)?;
+        if opt.act.is_some() || c.suggest.is_some() {
+            return None;
+        }
+        Some((idx, note.to_string()))
+    }
+
     /// `(answer, true)` when `text` is Tab's lead-in followed by the user's answer:
     /// the lead-in is `<about>…<waiting>: ` — cut at the FIRST `<waiting>: ` after
     /// the `<about>` opener, so an answer that repeats the phrase stays whole. A stand-in
@@ -13022,11 +13057,18 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && let Some(c) = &self.choices
         {
             let lead = Self::panel_lead(c, self.chat_language());
+            let typed: String = self.input.iter().collect();
+            // "1 <supplement>": the picked option's label goes with the user's words in
+            // one prompt (a lone number was already handled above; anything else is the
+            // user's own answer, sent as typed)
+            let body = match Self::choice_with_note(&typed, c) {
+                Some((idx, note)) => format!("{}\n{}", c.options[idx].label, note),
+                None => typed,
+            };
             let mut text: Vec<char> = lead.chars().collect();
-            let cursor = text.len() + self.cursor.min(self.input.len());
-            text.extend(self.input.iter().copied());
+            text.extend(body.chars());
             self.input = text;
-            self.cursor = cursor;
+            self.cursor = self.input.len();
             self.input_sel = None;
             self.choices_collapsed = true;
             if !self.busy {
@@ -37851,6 +37893,71 @@ mod tests {
         app.key(KeyCode::Enter.into(), &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
         assert_eq!(sent["text"], "9");
+    }
+
+    #[test]
+    fn option_number_with_a_supplement_picks_and_carries_it() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("第 3 步补充材料");
+        app.stream = "第 3 步补充材料：《承诺书》签字盖章照\n?choice\n1. 我把签好字盖好章的承诺书放到 ~/Reinnova/ 了，文件名是……\n2. 帮我用电子版做\n3. 先到这里".into();
+        app.commit_stream();
+        assert_eq!(app.todos.len(), 1);
+        type_str(
+            &mut app,
+            &mut serve,
+            "1 /Users/lucas/Reinnova/互联网信息服务核准承诺书-盖章.pdf",
+        );
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        let text = sent["text"].as_str().unwrap();
+        assert!(
+            text.contains("我把签好字盖好章的承诺书放到 ~/Reinnova/ 了，文件名是……"),
+            "the picked option's label goes along: {text}"
+        );
+        assert!(
+            text.contains("\n/Users/lucas/Reinnova/互联网信息服务核准承诺书-盖章.pdf"),
+            "the supplement rides on the next line: {text}"
+        );
+        assert!(
+            !text.contains("Tango 在等你选择") && !text.contains("关于第 3 步补充材料"),
+            "the lead-in stays in the box: {text}"
+        );
+        assert!(
+            app.choices_collapsed && app.choices.is_none(),
+            "the panel steps aside and the ask is answered"
+        );
+        assert!(app.todos.is_empty(), "the ask leaves /todo: {:?}", app.todos);
+
+        // punctuation separators work the same, and the supplement is trimmed
+        for (typed, label, note) in [
+            ("2，再补一句", "乙", "再补一句"),
+            ("3：稍后再说", "丙", "稍后再说"),
+            ("1+路径 x", "甲", "路径 x"),
+        ] {
+            app.busy = false;
+            app.stream = "要哪一个？\n?choice\n1. 甲\n2. 乙\n3. 丙".into();
+            app.commit_stream();
+            type_str(&mut app, &mut serve, typed);
+            app.key(KeyCode::Enter.into(), &mut serve);
+            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            let text = sent["text"].as_str().unwrap();
+            assert!(
+                text.contains(label) && text.ends_with(&format!("\n{note}")),
+                "{typed:?} → {text}"
+            );
+        }
+
+        // a number glued to other characters, or out of range, stays the user's own answer
+        for typed in ["1个文件", "9 补充"] {
+            app.busy = false;
+            app.stream = "?choice\n1. a\n2. b".into();
+            app.commit_stream();
+            type_str(&mut app, &mut serve, typed);
+            app.key(KeyCode::Enter.into(), &mut serve);
+            let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+            assert_eq!(sent["text"], typed);
+        }
     }
 
     #[test]
