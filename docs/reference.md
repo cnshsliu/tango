@@ -726,6 +726,10 @@ TUI commands: `/model`, `/smart`, `/fast`, `/lastmodel`, `/language`, `/agents`,
 `/help`, `/exit` (with `--discard` the session goes to the recycle bin on the way out, `--purge`
 deletes it for good along with its snapshots and goal file; `/exit-purge` and `/purge` are the
 same as `/exit --purge`; both are the `shutdown` frame's `discard` field; `:q` is the same command).
+Before purging, a local check with no model call blocks when work would be lost — a running turn,
+queued prompts, uncommitted files, commits not pushed to the tracking branch, or commits not
+merged into the default branch — printing every reason and leaving the session open; add
+`--force` (`/purge --force`, `/exit-purge --force`, `/exit --purge --force`) to skip that check.
 
 ## Config
 

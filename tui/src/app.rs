@@ -1739,8 +1739,8 @@ const SLASH: &[(&str, &str, &str)] = &[
     ),
     (
         "/exit-purge",
-        "退出并永久删除本会话（同 /exit --purge）",
-        "Exit and delete this session for good (same as /exit --purge)",
+        "退出并永久删除本会话（同 /exit --purge；本地检查有未提交/未推送/未合并内容时先拦截，--force 跳过）",
+        "Exit and delete this session for good (same as /exit --purge; a local check blocks on uncommitted/unpushed/unmerged work — --force skips it)",
     ),
     (
         "/purge",
@@ -9037,6 +9037,197 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ))
     }
 
+    /// Local (no model) safety check before `/purge` deletes this session for good: a running
+    /// turn, unsent queued prompts or deferred commands, uncommitted files, and commits that
+    /// are not pushed or not merged into the default branch. Empty = safe to purge; each entry
+    /// is one reason shown to the user.
+    fn purge_blockers(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.busy {
+            out.push(
+                t(
+                    "当前回合还在运行（先 esc 中断）",
+                    "a turn is still running (esc to interrupt it first)",
+                )
+                .to_string(),
+            );
+        }
+        if !self.local_queue.is_empty() {
+            out.push(tr!(
+                "队列里还有 {} 条没发送的提示" | "{} queued prompt(s) not sent yet",
+                self.local_queue.len()
+            ));
+        }
+        if !self.deferred.is_empty() {
+            out.push(tr!(
+                "还有 {} 条等到回合结束才执行的命令" | "{} command(s) still deferred to turn end",
+                self.deferred.len()
+            ));
+        }
+        if let Some(cwd) = self.serve_cwd.as_deref() {
+            out.extend(Self::git_purge_blockers(cwd));
+        }
+        out
+    }
+
+    /// One `git -C cwd …` call: stdout on success, `None` on failure or missing git.
+    fn git_out(cwd: &Path, args: &[&str]) -> Option<String> {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(cwd)
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        o.status
+            .success()
+            .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// Git side of the `/purge` safety check (all local, read-only):
+    /// - working tree changes (`git status --porcelain`, untracked included);
+    /// - commits ahead of the tracking branch (upstream, else `origin/<branch>`);
+    /// - commits on this branch not merged into the default branch (`origin/HEAD`'s branch,
+    ///   or `main`/`master` when there is no remote).
+    fn git_purge_blockers(cwd: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        if Self::git_out(cwd, &["rev-parse", "--is-inside-work-tree"]).is_none() {
+            return out;
+        }
+        let status = Self::git_out(cwd, &["status", "--porcelain"]).unwrap_or_default();
+        let dirty: Vec<String> = status
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.get(3..).unwrap_or(l).trim().to_string())
+            .collect();
+        if !dirty.is_empty() {
+            let shown: Vec<&str> = dirty.iter().take(3).map(String::as_str).collect();
+            let tail = if dirty.len() > shown.len() { " …" } else { "" };
+            out.push(tr!(
+                "工作区有 {n} 个文件未提交：{files}{tail}" | "{n} uncommitted file(s): {files}{tail}",
+                n = dirty.len(),
+                files = shown.join(", "),
+                tail = tail
+            ));
+        }
+        let branch = Self::git_out(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        // commits not on the tracking branch
+        let track = Self::git_out(
+            cwd,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if branch.is_empty() || branch == "HEAD" {
+                return None;
+            }
+            let r = format!("refs/remotes/origin/{branch}");
+            Self::git_out(cwd, &["rev-parse", "--verify", "--quiet", &r])
+                .map(|_| format!("origin/{branch}"))
+        });
+        if let Some(track) = track
+            && let Some(n) = Self::git_out(cwd, &["rev-list", "--count", &format!("{track}..HEAD")])
+                .and_then(|s| s.trim().parse::<usize>().ok())
+            && n > 0
+        {
+            out.push(tr!(
+                "有 {n} 个提交还没推送到 {track}" | "{n} commit(s) not pushed to {track}",
+                n = n,
+                track = track
+            ));
+        }
+        // commits not merged into the default branch (only meaningful off it)
+        let base = Self::git_out(cwd, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+            .map(|s| s.trim().trim_start_matches("origin/").to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                ["main", "master"].into_iter().find(|b| {
+                    ["refs/heads/", "refs/remotes/origin/"]
+                        .iter()
+                        .any(|p| {
+                            Self::git_out(
+                                cwd,
+                                &["rev-parse", "--verify", "--quiet", &format!("{p}{b}")],
+                            )
+                            .is_some()
+                        })
+                })
+                .map(str::to_string)
+            });
+        if let Some(base) = base
+            && branch != base
+        {
+            let base_ref = if Self::git_out(
+                cwd,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/remotes/origin/{base}"),
+                ],
+            )
+            .is_some()
+            {
+                format!("origin/{base}")
+            } else {
+                base.clone()
+            };
+            if let Some(n) = Self::git_out(cwd, &["rev-list", "--count", &format!("{base_ref}..HEAD")])
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                && n > 0
+            {
+                let who = if branch == "HEAD" {
+                    t("分离 HEAD", "detached HEAD").to_string()
+                } else {
+                    branch.clone()
+                };
+                out.push(tr!(
+                    "{who} 有 {n} 个提交还没合并到 {base}" | "{who} has {n} commit(s) not merged into {base}",
+                    who = who,
+                    n = n,
+                    base = base
+                ));
+            }
+        }
+        out
+    }
+
+    /// `/purge`, `/exit-purge`, `/exit --purge`: only when the local check finds nothing to
+    /// lose does the session get purged and tango quit; otherwise the reasons are shown and
+    /// nothing happens until `/purge --force`. No model call is involved either way.
+    fn request_purge(&mut self, force: bool) {
+        let blockers = if force || self.session_full.is_empty() {
+            Vec::new()
+        } else {
+            self.purge_blockers()
+        };
+        if blockers.is_empty() {
+            self.discard_on_exit = Some("purge");
+            self.quit = true;
+            return;
+        }
+        self.push(
+            t(
+                "⚠ 未执行：本地检查发现还有没落地的内容，/purge 会把它连同会话一起删掉",
+                "⚠ Not purged: the local check found work not yet landed — /purge would delete it with the session",
+            ),
+            Tone::Warning,
+        );
+        for b in &blockers {
+            self.push(format!("  · {b}"), Tone::Warning);
+        }
+        self.push(
+            t(
+                "先提交/推送/合并，确认放弃就用 /purge --force（或 /exit-purge --force）",
+                "Commit/push/merge it first, or to discard it anyway: /purge --force (or /exit-purge --force)",
+            ),
+            Tone::Muted,
+        );
+    }
+
     fn run_slash(&mut self, text: &str, serve: &mut Serve) {
         let trimmed = text.trim();
         let (head, rest) = match trimmed.split_once(' ') {
@@ -9067,28 +9258,52 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         match head {
             "/exit-purge" | "/purge" => {
-                // shorthand for `/exit --purge`
-                self.discard_on_exit = Some("purge");
-                self.quit = true;
+                // shorthand for `/exit --purge`: the same local safety check, `--force` skips it
+                let args: Vec<&str> = rest.split_whitespace().collect();
+                let force = args
+                    .iter()
+                    .any(|w| matches!(*w, "--force" | "-f" | "--yes"));
+                if args
+                    .iter()
+                    .any(|w| !matches!(*w, "--force" | "-f" | "--yes"))
+                {
+                    self.push(
+                        t(
+                            "/purge [--force]：退出并永久删除本会话（同 /exit --purge）",
+                            "/purge [--force]: exit and delete this session for good (same as /exit --purge)",
+                        ),
+                        Tone::Error,
+                    );
+                } else {
+                    self.request_purge(force);
+                }
             }
-            "/exit" | "/quit" | ":q" => match rest.trim().to_lowercase().as_str() {
-                "" => self.quit = true,
-                "--discard" | "--trash" => {
-                    self.discard_on_exit = Some("trash");
-                    self.quit = true;
-                }
-                "--purge" => {
-                    self.discard_on_exit = Some("purge");
-                    self.quit = true;
-                }
-                _ => self.push(
-                    t(
-                        "/exit [--discard|--purge]（或 /exit-purge）· --discard 退出并把此会话移入回收站（tango sessions restore --last 恢复） · --purge 退出并永久删除",
-                        "/exit [--discard|--purge] (or /exit-purge) · --discard exits and moves this session to the recycle bin (tango sessions restore --last restores it) · --purge exits and deletes it for good",
+            "/exit" | "/quit" | ":q" => {
+                let words: Vec<String> = rest.split_whitespace().map(|w| w.to_lowercase()).collect();
+                let force = words
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "--force" | "-f" | "--yes"));
+                let words: Vec<&str> = words
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|w| !matches!(*w, "--force" | "-f" | "--yes"))
+                    .collect();
+                match words.as_slice() {
+                    [] => self.quit = true,
+                    ["--discard" | "--trash"] => {
+                        self.discard_on_exit = Some("trash");
+                        self.quit = true;
+                    }
+                    ["--purge"] => self.request_purge(force),
+                    _ => self.push(
+                        t(
+                            "/exit [--discard|--purge] [--force]（或 /exit-purge / /purge）· --discard 退出并把此会话移入回收站（tango sessions restore --last 恢复） · --purge 退出并永久删除，--force 跳过本地安全检查",
+                            "/exit [--discard|--purge] [--force] (or /exit-purge / /purge) · --discard exits and moves this session to the recycle bin (tango sessions restore --last restores it) · --purge exits and deletes it for good; --force skips the local safety check",
+                        ),
+                        Tone::Error,
                     ),
-                    Tone::Error,
-                ),
-            },
+                }
+            }
             "/restart" => {
                 // `/restart now` is the one-keystroke version of "esc, then /restart": it cancels
                 // the running round and restarts on the new binary without waiting for the turn to
@@ -40907,6 +41122,152 @@ mod tests {
         let mut serve = Serve::mock();
         app.run_slash("/exit", &mut serve);
         assert!(app.quit && app.discard_on_exit.is_none());
+    }
+
+    #[test]
+    fn purge_checks_the_local_state_and_warns_unless_forced() {
+        let dir = std::env::temp_dir().join(format!("tango-purge-check-{}", std::process::id()));
+        let bare = std::env::temp_dir().join(format!("tango-purge-bare-{}.git", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ok = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&dir)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::fs::remove_dir_all(&dir);
+            return; // no git on this machine
+        }
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .stdin(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        assert!(git(&["symbolic-ref", "HEAD", "refs/heads/main"]));
+        assert!(git(&["config", "user.email", "t@example.com"]));
+        assert!(git(&["config", "user.name", "t"]));
+        std::fs::write(dir.join("a.txt"), "one").unwrap();
+        assert!(git(&["add", "a.txt"]));
+        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"]));
+        let app_in = || {
+            let mut app = App::new();
+            app.session_full = "a1b2c3d4e5f67890".into();
+            app.serve_cwd = Some(dir.clone());
+            app
+        };
+        let shown = |app: &App| {
+            app.lines
+                .iter()
+                .map(|l| l.text.clone())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // clean tree on main: safe → /purge quits and deletes the session
+        let mut serve = Serve::mock();
+        let mut app = app_in();
+        app.run_slash("/purge", &mut serve);
+        assert!(app.quit, "a clean repo purges at once");
+        assert_eq!(app.discard_on_exit, Some("purge"));
+        assert!(app.exit_note().is_none());
+
+        // uncommitted change blocks it: nothing quits, the reason + override are shown
+        std::fs::write(dir.join("a.txt"), "two").unwrap();
+        let mut app = app_in();
+        app.run_slash("/purge", &mut serve);
+        assert!(
+            !app.quit && app.discard_on_exit.is_none(),
+            "a dirty tree blocked the purge"
+        );
+        let text = shown(&app);
+        assert!(text.contains("未提交") && text.contains("a.txt"), "{text}");
+        assert!(text.contains("/purge --force"), "{text}");
+        for cmd in ["/exit-purge", "/exit --purge", "/quit --purge", ":q --purge"] {
+            app.run_slash(cmd, &mut serve);
+            assert!(!app.quit, "{cmd} is gated the same way while dirty");
+        }
+        // --force overrides, on every spelling
+        for cmd in ["/purge --force", "/exit-purge --force", "/exit --purge --force"] {
+            let mut a = app_in();
+            a.run_slash(cmd, &mut serve);
+            assert!(
+                a.quit && a.discard_on_exit == Some("purge"),
+                "{cmd} forced the purge"
+            );
+        }
+
+        // commit: now a branch ahead of origin/main is blocked as unmerged, and as unpushed
+        assert!(git(&["add", "a.txt"]));
+        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "second"]));
+        assert!(Command::new("git")
+            .args(["init", "-q", "--bare"])
+            .arg(&bare)
+            .status()
+            .is_ok_and(|s| s.success()));
+        let bare_s = bare.to_str().unwrap();
+        assert!(git(&["remote", "add", "origin", bare_s]));
+        assert!(git(&["push", "-q", "-u", "origin", "main"]));
+        assert!(git(&["checkout", "-q", "-b", "feat/unmerged"]));
+        std::fs::write(dir.join("b.txt"), "feature").unwrap();
+        assert!(git(&["add", "b.txt"]));
+        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "feature"]));
+        assert!(git(&["push", "-q", "-u", "origin", "feat/unmerged"]));
+        std::fs::write(dir.join("c.txt"), "more").unwrap();
+        assert!(git(&["add", "c.txt"]));
+        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "more"]));
+        let mut app = app_in();
+        app.run_slash("/exit-purge", &mut serve);
+        assert!(!app.quit, "an unmerged branch blocked the purge");
+        let text = shown(&app);
+        assert!(
+            text.contains("还没合并到 main") && text.contains("feat/unmerged"),
+            "the unmerged branch is named: {text}"
+        );
+        assert!(text.contains("还没推送到 origin/feat/unmerged"), "{text}");
+
+        // back on main with an unpushed commit: named as not pushed
+        assert!(git(&["checkout", "-q", "main"]));
+        std::fs::write(dir.join("a.txt"), "three").unwrap();
+        assert!(git(&["add", "a.txt"]));
+        assert!(git(&["-c", "commit.gpgsign=false", "commit", "-q", "-m", "third"]));
+        let mut app = app_in();
+        app.run_slash("/purge", &mut serve);
+        assert!(!app.quit, "an unpushed commit blocked the purge");
+        let text = shown(&app);
+        assert!(
+            text.contains("还没推送到 origin/main"),
+            "the unpushed commit is named: {text}"
+        );
+
+        // a running turn or queued prompts block too, even in a clean tree
+        assert!(git(&["push", "-q", "origin", "main"]));
+        let mut app = app_in();
+        app.busy = true;
+        app.run_slash("/purge", &mut serve);
+        assert!(!app.quit, "a running turn blocked the purge");
+        assert!(shown(&app).contains("回合"));
+        app.busy = false;
+        app.local_queue.push(QueuedPrompt {
+            text: "later".into(),
+            images: vec![],
+            label: None,
+        });
+        app.run_slash("/purge", &mut serve);
+        assert!(!app.quit, "a queued prompt blocked the purge");
+        assert!(shown(&app).contains("队列"));
+        // ...and with those cleared the very same clean repo purges again
+        app.local_queue.clear();
+        app.run_slash("/purge", &mut serve);
+        assert!(app.quit && app.discard_on_exit == Some("purge"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]
