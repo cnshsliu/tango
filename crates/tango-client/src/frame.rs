@@ -138,6 +138,8 @@ pub struct Hello {
     /// the effort levels the model takes
     pub efforts: Vec<String>,
     pub mode: Option<String>,
+    /// `/plan on` in force (carried across `/restart` through TANGO_PLAN)
+    pub plan: Option<bool>,
     pub cwd: Option<String>,
     pub branch: Option<String>,
     pub session_name: Option<String>,
@@ -191,6 +193,7 @@ impl Hello {
             effort: text(v, "effort"),
             efforts: strings(v, "efforts"),
             mode: text(v, "mode"),
+            plan: flag(v, "plan"),
             cwd: text(v, "cwd"),
             branch: text(v, "branch"),
             session_name: text(v, "sessionName"),

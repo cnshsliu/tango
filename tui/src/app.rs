@@ -3729,6 +3729,8 @@ pub struct RestartRequest {
     pub resume: Option<String>,
     /// the permission mode
     pub mode: String,
+    /// `/plan on` was in force: kept across the restart like the permission mode
+    pub plan: bool,
 }
 
 pub struct App {
@@ -15594,6 +15596,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 self.remember_effort();
                 self.efforts = h.efforts;
                 self.mode = h.mode.unwrap_or_else(|| "?".into());
+                self.plan_mode = h.plan.unwrap_or(false);
                 self.serve_cwd = h.cwd.map(Into::into);
                 self.load_notes();
                 // the standing panel needs the kept ideas, which live in serve
@@ -24057,6 +24060,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             resume: (self.session_holds_content || self.prompt_sent)
                 .then(|| self.session_full.clone()),
             mode: self.mode.clone(),
+            plan: self.plan_mode,
         });
         self.quit = true;
     }
@@ -41352,19 +41356,22 @@ mod tests {
             app.restart,
             Some(RestartRequest {
                 resume: None,
-                mode: "auto".into()
+                mode: "auto".into(),
+                plan: false,
             })
         );
         app.quit = false;
         app.restart = None;
         // once something is in it — serve said so with hello, or a prompt went out — it is resumed
         app.session_holds_content = true;
+        app.plan_mode = true;
         app.run_slash("/restart", &mut serve);
         assert_eq!(
             app.restart,
             Some(RestartRequest {
                 resume: Some("a1b2c3d4e5f67890".into()),
-                mode: "auto".into()
+                mode: "auto".into(),
+                plan: true,
             })
         );
         app.quit = false;

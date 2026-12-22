@@ -1912,6 +1912,9 @@ pub fn run(mut args: Args) -> i32 {
     let _ = resumed_at_open;
     let store = Arc::new(Mutex::new(store));
     let mut perm = PermState::new(&mode);
+    // `/plan on` carried across a `/restart`: the fresh serve starts in plan mode; the TUI's
+    // badge comes from hello's `plan` field. Anything else (unset, "0", garbage) is off.
+    perm.plan = plan_env_on(std::env::var("TANGO_PLAN").ok().as_deref());
     perm.rules = config["permissions"]["allow"]
         .as_array()
         .map(|a| {
@@ -2124,7 +2127,7 @@ impl Serve {
             "staleSnapshots": {"sessions": stale.len(), "bytes": bytes, "days": crate::git_snapshot::STALE_SESSION_MS / 86_400_000},
             "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "modelHome": home, "cwd": cwd,
             "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
-            "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
+            "mode": mode, "plan": self.perm.lock().unwrap().plan, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
             "discuss": self.live.lock().unwrap().discuss,
             "modelBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["model"].as_str()),
             "effortBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["effort"].as_str()),
@@ -3689,6 +3692,17 @@ impl Serve {
     }
 }
 
+/// TANGO_PLAN values that mean `/plan on`; everything else is off.
+fn plan_env_on(raw: Option<&str>) -> bool {
+    raw.map(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+    .unwrap_or(false)
+}
+
 impl Serve {
     /// stdin → the two lanes, until EOF.
     fn read_loop(self: &Arc<Self>, tx: &mpsc::Sender<Job>) {
@@ -3962,3 +3976,19 @@ mod signal {
 }
 #[path = "serve_predict.rs"]
 mod predict;
+
+#[cfg(test)]
+mod plan_env_tests {
+    use super::plan_env_on;
+
+    #[test]
+    fn restart_plan_flag_reads_truthy_values_only() {
+        for v in ["1", "on", "ON", " true ", "yes"] {
+            assert!(plan_env_on(Some(v)), "{v:?} keeps plan on");
+        }
+        for v in ["", "0", "off", "false", "no", "garbage"] {
+            assert!(!plan_env_on(Some(v)), "{v:?} is plan off");
+        }
+        assert!(!plan_env_on(None));
+    }
+}

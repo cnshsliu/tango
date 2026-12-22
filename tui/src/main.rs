@@ -212,14 +212,25 @@ fn restart_args(language: &str) -> [String; 3] {
 /// `(variable, None)` removes what this process had. A session to resume: its id, and the model
 /// comes back with it. `None` — a session nothing was said in, whose file the old serve deleted
 /// as it closed: no id, no session picker (a launch with a bare `-r` must not open it again),
-/// and the model in use, so the fresh TUI opens a new session with it.
-fn restart_env(resume: Option<&str>, mode: &str, model: &str) -> Vec<(&'static str, Option<String>)> {
-    let mut env = vec![("TANGO_MODE", Some(mode.to_string()))];
+/// and the model in use, so the fresh TUI opens a new session with it. `plan` is `/plan on`:
+/// kept like the permission mode, and removed when off so an older restart's value cannot stick.
+fn restart_env(
+    resume: Option<&str>,
+    mode: &str,
+    model: &str,
+    plan: bool,
+) -> Vec<(&'static str, Option<String>)> {
+    let mut env = vec![
+        ("TANGO_MODE", Some(mode.to_string())),
+        ("TANGO_PLAN", plan.then(|| "1".to_string())),
+    ];
     match resume {
         Some(session) => {
             env.push(("TANGO_RESUME", Some(session.to_string())));
             // a resumed session brings back its own model
             env.push(("TANGO_MODEL", None));
+            // a bare `-r` launch left the picker flag behind; the resumed session needs none
+            env.push(("TANGO_PICK_SESSION", None));
         }
         None => {
             env.push(("TANGO_RESUME", None));
@@ -228,6 +239,14 @@ fn restart_env(resume: Option<&str>, mode: &str, model: &str) -> Vec<(&'static s
         }
     }
     env
+}
+
+/// The `TANGO_BIN` value a fresh launch would set for this executable (quoted when the path
+/// has spaces, the form `split_bin` reads): `/restart` refreshes it so the new TUI starts its
+/// serve from the same binary it just re-exec'd, even when an installed path moved.
+fn restart_bin(exe: &std::path::Path) -> String {
+    let s = exe.to_string_lossy().into_owned();
+    if s.contains(' ') { format!("\"{s}\"") } else { s }
 }
 
 /// Replace this process with a fresh copy of the TUI binary (picks up a rebuilt
@@ -247,11 +266,12 @@ fn restart(request: &RestartRequest, language: &str, model: &str) {
         Ok(p) => p,
         Err(e) => return fail(&e),
     };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.env("TANGO_BIN", restart_bin(&exe));
     // launch args were applied at startup (cwd, TANGO_* env); `tui` keeps the
     // fresh copy in the TUI and the env below picks the session, the model and the mode
     cmd.args(restart_args(language));
-    for (key, value) in restart_env(session, &request.mode, model) {
+    for (key, value) in restart_env(session, &request.mode, model, request.plan) {
         match value {
             Some(value) => {
                 cmd.env(key, value);
@@ -490,19 +510,29 @@ mod tests {
     #[test]
     fn restart_of_an_empty_session_opens_a_new_one_and_of_a_used_one_resumes_it() {
         // nothing was said in the session: its file is gone by the time the fresh TUI runs
-        let fresh = restart_env(None, "ask", "zhipu-plan/glm-5.4");
+        let fresh = restart_env(None, "ask", "zhipu-plan/glm-5.4", false);
         assert!(fresh.contains(&("TANGO_RESUME", None)), "{fresh:?}");
         assert!(fresh.contains(&("TANGO_PICK_SESSION", None)), "no picker from an old bare -r launch");
         assert!(fresh.contains(&("TANGO_MODEL", Some("zhipu-plan/glm-5.4".to_string()))), "the model in use carries over");
         assert!(fresh.contains(&("TANGO_MODE", Some("ask".to_string()))));
+        assert!(fresh.contains(&("TANGO_PLAN", None)), "plan off: no value carried");
         // something was said: resumed by id, the model comes back with the session
-        let resumed = restart_env(Some("a1b2c3d4e5f67890"), "auto", "zhipu-plan/glm-5.4");
+        let resumed = restart_env(Some("a1b2c3d4e5f67890"), "auto", "zhipu-plan/glm-5.4", true);
         assert!(resumed.contains(&("TANGO_RESUME", Some("a1b2c3d4e5f67890".to_string()))));
         assert!(resumed.contains(&("TANGO_MODEL", None)));
         assert!(resumed.contains(&("TANGO_MODE", Some("auto".to_string()))));
-        assert!(!resumed.iter().any(|(k, _)| *k == "TANGO_PICK_SESSION"), "as before: a resumed session leaves the launch's picker flag alone");
-        let req = RestartRequest { resume: None, mode: "ask".into() };
+        assert!(resumed.contains(&("TANGO_PLAN", Some("1".to_string()))), "/plan on survives the restart");
+        assert!(resumed.contains(&("TANGO_PICK_SESSION", None)), "a resumed session never opens the picker");
+        let req = RestartRequest { resume: None, mode: "ask".into(), plan: false };
         assert!(req.resume.is_none());
+    }
+
+    #[test]
+    fn restart_refreshes_the_serve_binary_to_this_executable() {
+        let exe = std::path::Path::new("/opt/tango/bin/tango-tui");
+        assert_eq!(restart_bin(exe), "/opt/tango/bin/tango-tui");
+        let spaced = std::path::Path::new("/Users/a b/Applications/Tango App/tango-tui");
+        assert_eq!(restart_bin(spaced), "\"/Users/a b/Applications/Tango App/tango-tui\"");
     }
 
     #[test]
