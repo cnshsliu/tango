@@ -1412,13 +1412,46 @@ fn restart_main(args: &Args, wanted: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// A session by id, its last '-' part or a prefix — the way `/resume` takes one.
+/// A session by id, its last '-' part or a prefix, or an alias — the way `/resume` and
+/// `/send` take one.
 fn resolve_session(live: &[String], want: &str) -> Result<String, String> {
+    let stores = crate::session::SessionStore::list(&crate::serve::sessions_dir(), true);
+    let alias_of = |id: &str| -> Option<String> {
+        stores
+            .iter()
+            .find(|s| s["id"].as_str() == Some(id))
+            .and_then(|s| s["alias"].as_str())
+            .filter(|a| !a.is_empty())
+            .map(String::from)
+    };
+    resolve_session_with(live, want, &alias_of)
+}
+
+/// `resolve_session` over an alias lookup: an exact alias wins, otherwise id matches and
+/// alias equals/prefix matches are candidates together (case-insensitive).
+fn resolve_session_with(
+    live: &[String],
+    want: &str,
+    alias_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     let q = want.to_lowercase();
-    let hits: Vec<&String> = live
+    let exact: Vec<&String> = live
         .iter()
-        .filter(|id| crate::session::session_id_answers(id, &q))
+        .filter(|id| alias_of(id).is_some_and(|a| a.eq_ignore_ascii_case(want)))
         .collect();
+    let hits: Vec<&String> = if exact.len() == 1 {
+        exact
+    } else {
+        live.iter()
+            .filter(|id| {
+                crate::session::session_id_answers(id, &q)
+                    || alias_of(id).is_some_and(|a| {
+                        let a = a.to_lowercase();
+                        a == q || (!q.is_empty() && a.starts_with(&q))
+                    })
+            })
+            .collect()
+    };
     match hits.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(format!(
@@ -2189,5 +2222,34 @@ mod tests {
         // the words after a plain argument still form a prompt
         let a = parse_args(&["explain".into(), "this".into()]).unwrap();
         assert!(a.restart.is_none() && a.input.is_some());
+    }
+
+    #[test]
+    fn restart_accepts_a_running_sessions_alias_too() {
+        let live = vec![
+            "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb".to_string(),
+            "cccccccc-1111-4222-8333-dddddddddddd".to_string(),
+        ];
+        let alias_of = |id: &str| match id {
+            "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb" => Some("投稿".to_string()),
+            "cccccccc-1111-4222-8333-dddddddddddd" => Some("deploy".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            super::resolve_session_with(&live, "投稿", &alias_of).unwrap(),
+            live[0],
+            "an exact alias resolves"
+        );
+        assert_eq!(
+            super::resolve_session_with(&live, "DEP", &alias_of).unwrap(),
+            live[1],
+            "alias is case-insensitive and a unique prefix resolves"
+        );
+        assert_eq!(
+            super::resolve_session_with(&live, "bbbb", &alias_of).unwrap(),
+            live[0],
+            "an id prefix still works"
+        );
+        assert!(super::resolve_session_with(&live, "nope", &alias_of).is_err());
     }
 }

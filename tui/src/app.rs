@@ -385,6 +385,7 @@ fn session_pick_items(d: &Value) -> Vec<PickItem> {
                         Some(task) => tr!("定时 {task}" | "task {task}"),
                         None => t("会话", "chat").to_string(),
                     };
+                    let alias = s["alias"].as_str().unwrap_or("").trim();
                     let name = s["name"].as_str().unwrap_or("");
                     let label = if !name.is_empty() {
                         name.to_string()
@@ -396,6 +397,11 @@ fn session_pick_items(d: &Value) -> Vec<PickItem> {
                             c.push('…');
                         }
                         c
+                    };
+                    let label = if alias.is_empty() {
+                        label
+                    } else {
+                        format!("{alias} · {label}")
                     };
                     let mut badges = String::new();
                     if s["live"] == json!(true) {
@@ -4018,6 +4024,9 @@ pub struct App {
     session_name: String,
     /// /alias: a short name every session-id argument accepts (status bar shows it)
     session_alias: String,
+    /// session id → alias from the latest sessions list answers, so pickers and argument
+    /// completion offer/insert the alias `/send`, `/share`, `/takeover` and `/resume` accept
+    session_aliases: std::collections::HashMap<String, String>,
     /// browser-style session history: ids left by a switch (/back pops) and ids /back left
     /// (/forward pops); a fresh switch clears the forward list. Lives for the TUI process
     nav_back: Vec<String>,
@@ -4310,6 +4319,7 @@ impl App {
             serve_branch: String::new(),
             session_name: String::new(),
             session_alias: String::new(),
+            session_aliases: std::collections::HashMap::new(),
             nav_back: Vec::new(),
             nav_forward: Vec::new(),
             session_id_area: Rect::default(),
@@ -8378,9 +8388,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .filter(|(_, _, current)| !current)
                 .map(|(id, label, _)| {
                     let short = short_session(id).to_string();
-                    // /send's message follows the id
-                    let ins = if cmd == "/send" { format!("{short} ") } else { short.clone() };
-                    (short, label.clone(), ins)
+                    // an alias is what the user expects to type (and all of /send, /share,
+                    // /takeover, /resume accept it); the short id stands in when there is none
+                    let shown = self.session_ref(id, &short);
+                    // /send's message follows the target
+                    let ins = if cmd == "/send" { format!("{shown} ") } else { shown.clone() };
+                    (shown, label.clone(), ins)
                 })
                 .collect(),
             _ => return None,
@@ -12466,7 +12479,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     if run {
                         lead.push_str("--run ");
                     }
-                    lead.push_str(&item.id);
+                    lead.push_str(&self.session_ref(&item.id, &item.id));
                     lead.push(' ');
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
@@ -12474,11 +12487,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 PickerKind::TakeoverSource => {
                     let full = std::mem::take(&mut self.transfer_full);
                     let run = std::mem::take(&mut self.transfer_run);
-                    self.send_transfer(kind, &item.id, "", full, run, serve);
+                    let target = self.session_ref(&item.id, &item.id);
+                    self.send_transfer(kind, &target, "", full, run, serve);
                 }
                 PickerKind::SendTarget => {
                     // the target is fixed; the message still needs typing
-                    let lead = format!("/send {} ", item.id);
+                    let lead = format!("/send {} ", self.session_ref(&item.id, &item.id));
                     self.input = lead.chars().collect();
                     self.cursor = self.input.len();
                 }
@@ -16273,6 +16287,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         }
                         (Pending::ArgSessions, ok) => {
                             if ok {
+                                self.remember_session_aliases(d);
                                 self.arg_sessions = d["sessions"]
                                     .as_array()
                                     .map(|a| {
@@ -16410,6 +16425,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             self.picker = Some(picker);
                         }
                         (Pending::Sessions, true) => {
+                            self.remember_session_aliases(d);
                             // a refresh keeps the picker's filters and selection
                             let prev = self.picker.take().filter(|p| Picker::session_scoped(p.kind));
                             let items = session_pick_items(d);
@@ -16481,6 +16497,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             }
                         }
                         (Pending::SessionsMore, true) => {
+                            self.remember_session_aliases(d);
                             // the next page: append, keep the selection where it was
                             let more = session_pick_items(d);
                             let total = d["total"].as_u64().unwrap_or(0) as usize;
@@ -24053,6 +24070,26 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Tone::Muted,
         );
         self.request_restart();
+    }
+
+    /// Remember the id → alias pairs in a `sessions` reply for pickers and completion.
+    fn remember_session_aliases(&mut self, d: &Value) {
+        for s in d["sessions"].as_array().into_iter().flatten() {
+            if let (Some(id), Some(alias)) = (
+                s["id"].as_str(),
+                s["alias"].as_str().filter(|a| !a.is_empty()),
+            ) {
+                self.session_aliases.insert(id.to_string(), alias.to_string());
+            }
+        }
+    }
+
+    /// What a session reference prefills/inserts: the alias when one is known, else `fallback`.
+    fn session_ref<'a>(&self, id: &'a str, fallback: &'a str) -> String {
+        self.session_aliases
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| fallback.to_string())
     }
 
     fn request_restart(&mut self) {
@@ -38289,6 +38326,61 @@ mod tests {
             app.lines.iter().all(|l| !l.text.contains("e1")),
             "quiet: nothing printed"
         );
+    }
+
+    #[test]
+    fn inter_session_commands_offer_and_prefill_the_session_alias() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // argument completion for /send and /resume inserts the alias when known
+        app.pending.push((7, Pending::ArgSessions));
+        app.frame(
+            json!({"type":"result","id":7,"ok":true,"data":{"sessions":[
+                {"id":"e2222222-1111-4222-8333-cccccccccccc","name":"","topic":"写稿",
+                 "ago":"刚刚","alias":"投稿","current":false}]}}),
+            &mut serve,
+        );
+        assert_eq!(app.session_aliases.get("e2222222-1111-4222-8333-cccccccccccc").map(String::as_str), Some("投稿"));
+        type_str(&mut app, &mut serve, "/send ");
+        assert_eq!(app.popup.as_ref().unwrap().items, vec!["投稿"]);
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert_eq!(typed(&app), "/send 投稿 ", "the alias follows /send");
+        app.clear_input();
+        type_str(&mut app, &mut serve, "/resume 投");
+        app.key(KeyCode::Tab.into(), &mut serve);
+        assert_eq!(typed(&app), "/resume 投稿");
+
+        // the /share picker prefills the alias too, and the picker row names it
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.run_slash("/share", &mut serve);
+        let id = serde_json::from_str::<Value>(&serve.sent[0]).unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        app.frame(
+            json!({"type":"result","id":id,"ok":true,"data":{"sessions":[
+                {"id":"ffff0000","topic":"另一个会话","alias":"审稿","at":"2026-11-23T10:00:00Z","current":false}]}}),
+            &mut serve,
+        );
+        let p = app.picker.as_ref().expect("picker");
+        assert!(p.items[0].label.contains("审稿"), "row shows the alias: {}", p.items[0].label);
+        app.accept_picker(&mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/share 审稿 ");
+
+        // the /send target picker's message box leads with the alias
+        app.picker = Some(Picker::new(
+            PickerKind::SendTarget,
+            vec![PickItem {
+                id: "ffff0000".into(),
+                label: "审稿".into(),
+                note: String::new(),
+                warn: false,
+                current: false,
+                group: String::new(),
+            }],
+        ));
+        app.accept_picker(&mut serve);
+        assert_eq!(app.input.iter().collect::<String>(), "/send 审稿 ");
     }
 
     #[test]

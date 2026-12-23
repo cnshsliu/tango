@@ -70,7 +70,7 @@ tango task run [--loop]  run due tasks once, or keep running in the foreground
 tango bg [results]     what became of background processes in this directory (--cwd <dir>: another;
                        --all: every directory; --format json: the stored lines)
 tango restart [ids]    ask every running session to restart on the binary in PATH, each when its
-                       turn ends (--except <id> leaves one alone)
+                       turn ends (an id, prefix or alias; --except <id> leaves one alone)
 ```
 
 A session nothing was said in is not kept. It is not listed — not in `/sessions`, `tango --sessions`
@@ -104,7 +104,7 @@ key, `--cwd <dir>` another directory.
 | `--sort <s>` | | `created` (default), `activity`, `messages`, `size` |
 | `--limit <n>` / `--offset <n>` | | page the list |
 | `--json` | | with the session commands: one JSON array / object on stdout |
-| `--except <id>` | | with `restart`: leave that session alone (an id, prefix or the id's last `-` part) |
+| `--except <id>` | | with `restart`: leave that session alone (an id, prefix, its last `-` part or an alias) |
 | `--all` | | with `bg`: the background results of every directory, not only the current (or `--cwd`) one |
 | `--budget <CNY>` | | this run's session cap in CNY: the pause line (warn line = half of it). Overrides `budget` in `config.json` |
 | `--budget-hard` | | a headless run (`--format json`, a pipe, `tango task`) stops at the pause line instead of only warning |
@@ -115,8 +115,8 @@ key, `--cwd <dir>` another directory.
 `tango restart` asks the tango sessions running now to restart themselves on the binary in `PATH`
 — the same thing as typing `/restart` in each window, from one terminal, a script or another
 (`**/restart now**` inside a window skips that rule: it interrupts the running round and restarts at once)
-session. No session named: all of them; names narrow it to those (an id, prefix, or the id's last
-`-` part); `--except <id>` leaves one alone, typically the one you are typing in. A request is a
+session. No session named: all of them; names narrow it to those (an id, prefix, the id's last
+`-` part, or a `/alias`); `--except <id>` leaves one alone, typically the one you are typing in. A request is a
 file under `~/.tango/restart/`; each TUI looks for its own on its idle tick, and restarts only when
 **no turn is running**, so work in progress is never cut off — a busy session restarts the moment
 it finishes. One ask restarts a session once. A request expires after 5 minutes, so resuming a
