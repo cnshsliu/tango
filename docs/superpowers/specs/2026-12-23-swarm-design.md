@@ -208,7 +208,13 @@ When a task changes owners, the Runtime uses a versioned handoff package rather 
 
 Detailed record: [024 · 版本化任务交接包](swarm/024-handoff.md).
 
-### 25. Model intelligence and routing
+### 25. External actions and side effects
+
+The Runtime records all external operations in an Action Ledger, not just high-risk writes. Before dispatch it classifies risk, checks authorization and durably commits the intent and event together. Retries and handoffs preserve the logical action ID. A timeout or crash after dispatch means the outcome is unknown, not that the action failed. Reconcile using external evidence before retrying; never blindly replay an irreversible effect. Compensations are separately authorized and audited actions. Local transactions cannot guarantee exactly-once execution in external systems.
+
+Detailed record: [025 · 外部操作账本、风险分类与补偿](swarm/025-action-ledger.md).
+
+### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
