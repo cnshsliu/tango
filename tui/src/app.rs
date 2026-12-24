@@ -1357,6 +1357,8 @@ struct QueuedPrompt {
     /// what the queue and the chat show instead of the text: a preset prompt's short label
     /// (same field drives the ❯ row when the queue drains)
     label: Option<String>,
+    /// the ?choice panel this prompt answers, kept so its card and question survive the wait
+    choice: Option<Choices>,
 }
 
 impl QueuedPrompt {
@@ -1367,6 +1369,7 @@ impl QueuedPrompt {
             text: text.to_string(),
             images: Vec::new(),
             label: None,
+            choice: None,
         }
     }
 }
@@ -2930,7 +2933,7 @@ struct FileProblems {
 }
 
 /// The model asked the user to pick; the panel renders above the input box.
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 struct Choices {
     question: String,
     /// bar-indented preview block ("| " lines) — commands/paths the ask is about
@@ -5402,7 +5405,72 @@ impl App {
             return;
         }
         self.retire_panel_item(&c);
-        self.submit_text(serve, pick.label, vec![]);
+        self.submit_prompt_display_with_choice(
+            serve,
+            pick.label.clone(),
+            Some(pick.label),
+            vec![],
+            Some(c),
+        );
+    }
+
+    /// The ?choice a framed answer is answering, when the message starts with that panel's
+    /// own lead-in. Only real model asks qualify: 下一步 presets and predictions have no
+    /// question/answer record of their own.
+    fn choice_for_reply(&self, text: &str) -> Option<Choices> {
+        let c = self.choices.as_ref()?;
+        if c.quick || c.predicted || c.suggest.is_some() {
+            return None;
+        }
+        let head = text.trim_start();
+        ChatLang::ALL
+            .iter()
+            .any(|&l| head.starts_with(&Self::amend_lead(&c.question, l)))
+            .then(|| c.clone())
+    }
+
+    fn choice_question(c: &Choices, lang: ChatLang) -> Option<String> {
+        (!Self::is_stand_in_ask(&c.question, lang)).then(|| c.question.clone())
+    }
+
+    fn choice_chosen(c: &Choices, answer: &str) -> Option<usize> {
+        c.options.iter().position(|o| {
+            answer == o.label || answer.starts_with(&format!("{}\n", o.label))
+        })
+    }
+
+    /// The visual record left in the conversation once a ?choice is answered. It lives only in
+    /// the TUI's line buffer (and is rebuilt from the stored assistant block on resume): never
+    /// in a model message, so the option list cannot leak back into the context.
+    fn push_choice_reference(&mut self, c: &Choices, answer: &str) {
+        let lang = self.chat_language();
+        let row = |app: &mut Self, text: String, tone: Tone| {
+            app.push_tool(text, tone, None);
+            if let Some(line) = app.lines.last_mut() {
+                line.ts = None;
+            }
+        };
+        if let Some(q) = Self::choice_question(c, lang) {
+            row(self, format!("  ▏{}", tr!("问题：{q}" | "Question: {q}")), Tone::Text);
+        }
+        for p in &c.preview {
+            row(self, format!("  ▏{p}"), Tone::Muted);
+        }
+        let chosen = Self::choice_chosen(c, answer);
+        for (i, option) in c.options.iter().enumerate() {
+            let mark = if chosen == Some(i) { "✓ " } else { "  " };
+            let tone = if chosen == Some(i) { Tone::Success } else { Tone::Text };
+            row(self, format!("  ▏{mark}{}. {}", i + 1, option.label), tone);
+            if let Some(note) = &option.note {
+                row(self, format!("  ▏     {note}"), Tone::Muted);
+            }
+        }
+        let flat = answer.lines().collect::<Vec<_>>().join(" · ");
+        row(
+            self,
+            format!("  ▏{}", tr!("↳ 回答：{flat}" | "↳ Answer: {flat}")),
+            Tone::Text,
+        );
     }
 
     /// The ask behind a panel leaves the todo list: answered — by picking an option, or in
@@ -10811,6 +10879,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 Vec::new(),
                                 Some(s),
                                 hist,
+                                None,
                             );
                         }
                         None => {
@@ -10821,7 +10890,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 ),
                                 Tone::Warning,
                             );
-                            self.send_prompt_now(serve, rest.to_string(), Vec::new(), None, hist);
+                            self.send_prompt_now(
+                                serve,
+                                rest.to_string(),
+                                Vec::new(),
+                                None,
+                                hist,
+                                None,
+                            );
                         }
                     }
                 }
@@ -12741,10 +12817,21 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     /// A prompt joins the local queue: sent in order when the running turn finishes
     fn enqueue_prompt(&mut self, text: String, images: Vec<String>, label: Option<String>) {
+        self.enqueue_prompt_with_choice(text, images, label, None);
+    }
+
+    fn enqueue_prompt_with_choice(
+        &mut self,
+        text: String,
+        images: Vec<String>,
+        label: Option<String>,
+        choice: Option<Choices>,
+    ) {
         self.local_queue.push(QueuedPrompt {
             text,
             images,
             label,
+            choice,
         });
         // a new arrival opens the manager (the expanded list inside the box) unless a more
         // urgent surface owns the box's rule; otherwise no chat line — the count above the
@@ -12802,7 +12889,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         if let Some(next) = self.local_queue.first().cloned() {
             self.local_queue.remove(0);
-            self.submit_prompt_display(serve, next.text, next.label, next.images);
+            self.submit_prompt_display_with_choice(
+                serve,
+                next.text,
+                next.label,
+                next.images,
+                next.choice,
+            );
             // the last queued ask just went out: an open manager has nothing left
             if self.local_queue.is_empty() {
                 self.queue_manage = false;
@@ -12827,11 +12920,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         display: Option<String>,
         images: Vec<String>,
     ) {
+        self.submit_prompt_display_with_choice(serve, text, display, images, None);
+    }
+
+    fn submit_prompt_display_with_choice(
+        &mut self,
+        serve: &mut Serve,
+        text: String,
+        display: Option<String>,
+        images: Vec<String>,
+        choice: Option<Choices>,
+    ) {
         // a note under the input explained the last thing typed there; a new prompt moves on
         self.input_note = None;
         self.turn_started = Some(std::time::Instant::now());
         self.turn_chars = 0;
         self.last_output = self.turn_started;
+        let choice = choice.filter(|c| !c.quick && !c.predicted && c.suggest.is_none());
         // a new prompt answers whatever was on screen; an unanswered choice stays
         // parked in todo for explicit handling
         self.choices = None;
@@ -12845,6 +12950,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             }
             _ => text,
         };
+        let answer = text.trim().to_string();
+        let mut display = display;
+        if choice.is_some() && display.is_none() {
+            display = Some(answer.clone());
+        }
         // pin what we're working on: the label, or the first line capped for the status bar
         let first = text.lines().next().unwrap_or("").to_string();
         let shown: String = display
@@ -12862,6 +12972,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
         let chat_row = display.clone().unwrap_or_else(|| text.clone());
         self.push_user(&chat_row);
+        let user_line = self.lines.len().saturating_sub(1);
+        if let Some(c) = &choice {
+            self.push_choice_reference(c, &answer);
+        }
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
@@ -12870,8 +12984,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if let Some(d) = display {
             extras.push(("display", Value::String(d)));
         }
+        if let Some(c) = &choice
+            && let Some(q) = Self::choice_question(c, self.chat_language())
+        {
+            extras.push(("choiceQuestion", Value::String(q)));
+        }
         self.prompt_id = serve.command("prompt", extras);
-        if let Some(line) = self.lines.last_mut() {
+        if let Some(line) = self.lines.get_mut(user_line) {
             line.prompt_state = Some(PromptState::Running);
         }
     }
@@ -13448,12 +13567,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if self.keys.matches(Action::Send, k) && self.picker.is_none() && self.popup.is_none() {
             if self.busy && !self.input.is_empty() {
                 let (text, images) = self.take_submission();
+                let choice = self.choice_for_reply(&text);
                 let draft = self.take_history_draft();
                 self.clear_input();
                 self.local_queue.push(QueuedPrompt {
                     text: text.clone(),
                     images,
                     label: None,
+                    choice,
                 });
                 self.restore_draft(draft);
                 // a new arrival shows the expanded list, like every other queueing path
@@ -14295,6 +14416,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             && k.modifiers.contains(KeyModifiers::ALT)
         {
             let (text, images) = self.take_submission();
+            let choice = self.choice_for_reply(&text);
             self.clear_input();
             self.steer_prompt(
                 serve,
@@ -14302,6 +14424,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     text,
                     images,
                     label: None,
+                    choice,
                 },
             );
             return;
@@ -14348,6 +14471,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             KeyCode::Enter if !self.input.is_empty() && self.queue_auto_append => {
                 // /queue auto append: ride the running turn instead of queueing
                 let (text, images) = self.take_submission();
+                let choice = self.choice_for_reply(&text);
                 self.clear_input();
                 self.steer_prompt(
                     serve,
@@ -14355,6 +14479,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         text,
                         images,
                         label: None,
+                        choice,
                     },
                 );
             }
@@ -14362,9 +14487,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // actually queue it: sent in order when the running turn finishes;
                 // ctrl+c interrupts the turn AND drops the queue
                 let (text, images) = self.take_submission();
+                let choice = self.choice_for_reply(&text);
                 let draft = self.take_history_draft();
                 self.clear_input();
-                self.enqueue_prompt(text, images, None);
+                self.enqueue_prompt_with_choice(text, images, None, choice);
                 self.restore_draft(draft);
             }
             KeyCode::Enter => {}
@@ -15384,6 +15510,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
 
     fn send_prompt(&mut self, serve: &mut Serve) {
         let (text, images) = self.take_submission();
+        let choice = self.choice_for_reply(&text);
         // Tab's lead-in ("关于…Tango 在等你选择: ") frames the answer in the box; the
         // model gets the answer alone — and nothing goes out while it is still empty
         let head = text.trim_start();
@@ -15455,7 +15582,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             self.restore_draft(draft);
             return;
         }
-        self.send_prompt_now(serve, text, images, one_shot, typed);
+        self.send_prompt_now(serve, text, images, one_shot, typed, choice);
         self.restore_draft(draft);
     }
 
@@ -15526,10 +15653,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         images: Vec<String>,
         one_shot: Option<String>,
         history: String,
+        choice: Option<Choices>,
     ) {
         if self.prompt_history.last() != Some(&history) {
             self.prompt_history.push(history);
         }
+        let choice = choice.filter(|c| !c.quick && !c.predicted && c.suggest.is_none());
         let (expanded, warns) = Self::expand_at(&text, self.serve_cwd.as_deref());
         for w in warns {
             self.push(format!("! {w}"), Tone::Muted);
@@ -15538,6 +15667,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         let first = text.lines().next().unwrap_or("").to_string();
         self.current_prompt = Some(first.chars().take(48).collect());
         self.push_user(&text);
+        let user_line = self.lines.len().saturating_sub(1);
+        if let Some(c) = &choice {
+            self.push_choice_reference(c, &text);
+        }
         self.jump_to_bottom();
         self.busy = true;
         self.turn_started = Some(std::time::Instant::now());
@@ -15549,8 +15682,14 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         if let Some(sel) = one_shot {
             extras.push(("oneShotModel", Value::String(sel)));
         }
+        if let Some(c) = &choice {
+            extras.push(("display", Value::String(text.clone())));
+            if let Some(q) = Self::choice_question(c, self.chat_language()) {
+                extras.push(("choiceQuestion", Value::String(q)));
+            }
+        }
         self.prompt_id = serve.command("prompt", extras);
-        if let Some(line) = self.lines.last_mut() {
+        if let Some(line) = self.lines.get_mut(user_line) {
             line.prompt_state = Some(PromptState::Running);
         }
     }
@@ -18881,24 +19020,33 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             );
         }
         // replayed ?choice / ?suggest blocks re-arm the panel and todo like live ones;
-        // any later user message answered them, so only those after the last one survive
+        // any later user message answered them, so only those after the last one survive.
+        // A real choice block is paired with that answer into a read-only reference card.
         let todos_before = self.todos.len();
+        let mut pending_choice: Option<Choices> = None;
         for it in items {
             let text = it["text"].as_str().unwrap_or("");
             match it["kind"].as_str() {
                 Some("user") => {
+                    let panel = pending_choice.take().filter(|c| {
+                        !c.quick && !c.predicted && c.suggest.is_none()
+                    });
                     self.choices = None;
                     self.todos.truncate(todos_before);
                     // a preset prompt replays as its label: the text went to the model,
                     // the label is what the chat showed when it was sent
                     let shown = it["display"].as_str().unwrap_or(text);
                     self.push_user(shown);
+                    let user_line = self.lines.len().saturating_sub(1);
+                    if let Some(c) = &panel {
+                        self.push_choice_reference(c, shown);
+                    }
                     // backfill the ↑/↓ input-box history so recall works right
                     // after resume too (same dedup rule as a live send)
                     if self.prompt_history.last().map(String::as_str) != Some(text) {
                         self.prompt_history.push(text.to_string());
                     }
-                    if let Some(line) = self.lines.last_mut() {
+                    if let Some(line) = self.lines.get_mut(user_line) {
                         line.prompt_state = Some(PromptState::Completed);
                     }
                 }
@@ -18914,6 +19062,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.thinking = thinking;
                     self.stream = answer;
                     self.commit_stream();
+                    pending_choice = self.choices.clone().filter(|c| {
+                        !c.quick && !c.predicted && c.suggest.is_none()
+                    });
                 }
                 Some("thinking") => {
                     self.thinking = text.to_string();
@@ -38733,6 +38884,31 @@ mod tests {
     }
 
     #[test]
+    fn queued_choice_answer_keeps_its_question_and_reference_card() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = "要改吗？\n?choice\n1. 改\n   立即修改\n2. 不改".into();
+        app.commit_stream();
+        app.busy = true;
+        type_str(&mut app, &mut serve, "改成蓝色");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        assert!(app.local_queue[0].choice.is_some(), "choice rides through the queue");
+        app.busy = false;
+        app.turn_over(&mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "改成蓝色");
+        assert_eq!(sent["choiceQuestion"], "要改吗？");
+        assert_eq!(sent["display"], "改成蓝色");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.tone == Tone::Muted && l.text.contains("立即修改")),
+            "the reference card appears when the queued answer goes out"
+        );
+        assert!(app.todos.is_empty());
+    }
+
+    #[test]
     fn own_answer_line_shows_the_typing_and_the_input_box_stays_empty() {
         use ratatui::{
             Terminal,
@@ -38927,8 +39103,116 @@ mod tests {
         let sent: Value = serde_json::from_str(&serve.sent[0]).unwrap();
         assert_eq!(sent["cmd"], "prompt");
         assert_eq!(sent["text"], "现在就改");
+        assert_eq!(
+            sent["choiceQuestion"], "要改吗？",
+            "the model-facing prompt carries the question its answer belongs to"
+        );
+        assert_eq!(
+            sent["display"], "现在就改",
+            "the session keeps the bare answer for replay"
+        );
         assert!(app.choices.is_none(), "panel retires once answered");
         assert!(app.todos.is_empty(), "answered choice leaves the todo list");
+    }
+
+    #[test]
+    fn answered_choice_leaves_a_read_only_reference_card_live_and_on_resume() {
+        let ask = "外部操作风险策略？\n?choice\n| Swarm 授权\n1. 内建安全基线\n   管理员可以收紧\n2. 完全由用户配置\n   容易漏掉关键保护规则\n3. 由 Runtime 判断\n   由任务决定";
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.push_user("先看配置");
+        app.stream = ask.into();
+        app.commit_stream();
+        app.pick_choice(&mut serve, 0);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "内建安全基线");
+        assert_eq!(sent["choiceQuestion"], "外部操作风险策略？");
+        assert_eq!(sent["display"], "内建安全基线");
+        assert!(
+            !sent.to_string().contains("完全由用户配置")
+                && !sent.to_string().contains("容易漏掉关键保护规则"),
+            "option list is display-only, never in the model payload: {sent}"
+        );
+
+        let mut resumed = App::new();
+        resumed.load_history(&json!({"total": 2, "items": [
+            {"kind": "assistant", "text": ask},
+            {"kind": "user",
+             "text": "The question I am answering: 外部操作风险策略？\nMy answer: 内建安全基线",
+             "display": "内建安全基线"}
+        ]}));
+        for (label, a) in [("live", &mut app), ("resumed", &mut resumed)] {
+            assert!(a.choices.is_none() && a.todos.is_empty(), "{label}");
+            assert!(
+                a.lines
+                    .iter()
+                    .filter(|l| l.tone == Tone::User)
+                    .all(|l| !l.text.contains("完全由用户配置")),
+                "{label}: the card is reference rows, not another user prompt"
+            );
+            let rows: Vec<&str> = a.lines.iter().map(|l| l.text.as_str()).collect();
+            for needle in [
+                "问题：外部操作风险策略？",
+                "Swarm 授权",
+                "1. 内建安全基线",
+                "管理员可以收紧",
+                "2. 完全由用户配置",
+                "容易漏掉关键保护规则",
+                "3. 由 Runtime 判断",
+                "由任务决定",
+                "回答：内建安全基线",
+            ] {
+                assert!(
+                    rows.iter().any(|r| r.contains(needle)),
+                    "{label}: missing {needle:?} in {rows:?}"
+                );
+            }
+            assert!(
+                a.lines
+                    .iter()
+                    .any(|l| l.tone == Tone::Muted && l.text.contains("管理员可以收紧")),
+                "{label}: the explanation keeps its muted tone"
+            );
+            assert!(
+                a.lines.iter().any(|l| l.tone == Tone::Success
+                    && l.text.contains("1. 内建安全基线")),
+                "{label}: the picked option is marked"
+            );
+            let screen = input_screen(a, 110, 30)
+                .join("\n")
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect::<String>();
+            for part in ["外部操作风险策略", "2.完全由用户配置", "由任务决定"] {
+                assert!(screen.contains(part), "{label}: {part} not drawn:\n{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn own_choice_answer_is_paired_and_referenced_too() {
+        let ask = "要允许哪种访问？\n?choice\n1. 只读\n   不改文件\n2. 读写\n   可以修改";
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.stream = ask.into();
+        app.commit_stream();
+        type_str(&mut app, &mut serve, "只允许查看日志");
+        app.key(KeyCode::Enter.into(), &mut serve);
+        let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(sent["text"], "只允许查看日志");
+        assert_eq!(sent["choiceQuestion"], "要允许哪种访问？");
+        assert_eq!(sent["display"], "只允许查看日志");
+        assert!(!sent.to_string().contains("可以修改"));
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("回答：只允许查看日志")),
+            "custom answers get the same reference card"
+        );
+        assert!(
+            app.lines.iter().all(|l| !l.text.contains("✓")),
+            "no option is marked chosen for a custom answer"
+        );
     }
 
     #[test]
@@ -41698,6 +41982,7 @@ mod tests {
             text: "later".into(),
             images: vec![],
             label: None,
+            choice: None,
         });
         app.run_slash("/purge", &mut serve);
         assert!(!app.quit, "a queued prompt blocked the purge");

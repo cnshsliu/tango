@@ -316,8 +316,9 @@ pub fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_back_effort, discuss_confirm, discuss_confirmed_prompt, discuss_directive,
-        discuss_exec, discuss_pick_sel, discuss_route, discuss_split,
+        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, Serve, discuss_back, discuss_back_effort,
+        discuss_confirm, discuss_confirmed_prompt, discuss_directive, discuss_exec,
+        discuss_pick_sel, discuss_route, discuss_split,
     };
     use serde_json::{Value, json};
 
@@ -475,6 +476,16 @@ mod tests {
         // and a route that never borrowed anything is not an error: there is nothing to restore
         let none = discuss_route("p/x", &[], None, None, "ask");
         assert_eq!(discuss_back(&none, &models(&["p/x"]), &json!({})).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn choice_answers_carry_their_question_without_the_option_list() {
+        let zh = Serve::choice_prompt(true, "要允许哪种访问？", "只读");
+        assert!(zh.contains("要允许哪种访问？") && zh.contains("只读"), "{zh}");
+        assert!(!zh.contains("读写"), "options never enter the prompt: {zh}");
+        let en = Serve::choice_prompt(false, "Which access?", "read-only");
+        assert!(en.contains("Which access?") && en.contains("read-only"), "{en}");
+        assert!(!en.contains("read-write"), "options never enter the prompt: {en}");
     }
 
     #[test]
@@ -2607,15 +2618,26 @@ impl Serve {
         }))
     }
 
+/// The user-facing answer for a `?choice` stays the bare label in the session's display
+/// field; this is the *model-facing* prompt: the question and the chosen/typed answer
+/// travel together, with no option list copied into the conversation.
+fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
+    if zh {
+        format!("我回答的问题是：{question}\n我的回答：{answer}")
+    } else {
+        format!("The question I am answering: {question}\nMy answer: {answer}")
+    }
+}
+
 /// What the model is actually asked while /discuss is on. The person's own words are the
     /// display either way: the discussion brief rides in front of them, and the confirm line
     /// becomes the execution brief (and ends the discussion).
-    fn discuss_rewrite(&self, text: String) -> String {
+    fn discuss_rewrite(&self, text: String, answer: &str) -> String {
         if !self.live.lock().unwrap().discuss {
             return text;
         }
         let zh = self.ui("zh", "en") == "zh";
-        if discuss_confirm(&text) {
+        if discuss_confirm(answer) {
             let borrowed = self.live.lock().unwrap().model["id"].as_str().unwrap_or("").to_string();
             let ended = self.end_discuss();
             let decision = ended.as_ref().map(|_| ()).map_err(|e| e.clone());
@@ -2729,10 +2751,18 @@ impl Serve {
         // person answers it the way they answer any other: with their next message. Three of the
         // four answers are things they do themselves (`/compact`, `/model`, stop); "continue
         // anyway" is the one the harness has to honor, and honoring it means remembering it.
-        self.note_budget_answer(&text);
+        // A choice answer may arrive with the question that prompted it. Keep the bare answer
+        // for the budget/discuss controls, and give the model the pairing explicitly so a
+        // later compaction cannot leave an answer floating without its question.
+        let answer = text.clone();
+        let text = match cmd["choiceQuestion"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => Self::choice_prompt(self.ui("zh", "en") == "zh", q, &text),
+            None => text,
+        };
+        self.note_budget_answer(&answer);
         // /discuss rewrites what the model is asked (the person's words stay the display):
         // a discussion turn while it is on, an execution turn on the confirm line
-        let text = self.discuss_rewrite(text);
+        let text = self.discuss_rewrite(text, &answer);
         self.merge_inbox();
         self.receive_mail();
         self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
