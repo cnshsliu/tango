@@ -196,7 +196,13 @@ The built-in catalog is not coding-only. It expands across work scenarios such a
 
 Detailed record: [022 · 跨场景 Swarm 团队模板](swarm/022-team-templates.md).
 
-### 23. Model intelligence and routing
+### 23. Role capabilities and authorization
+
+Templates and roles declare the skills, tools and MCP capabilities they need; they do not grant them. The Runtime merges these requests with platform/repository policy, user-granted Swarm and member scopes, risk mode, directory/tool restrictions and hard budgets, then issues each member the minimum authorized capability set. Capability availability and authorization are distinct: missing optional capabilities may be omitted, while a required capability that is unavailable or denied makes the assignment infeasible and is reported for replanning or user approval. No role, template, Coordinator or model can expand permissions implicitly. Existing Sessions retain their identity and receive only the explicitly approved Swarm delegation.
+
+Detailed record: [023 · 基于角色需求的最小能力授权](swarm/023-role-capabilities.md).
+
+### 24. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
