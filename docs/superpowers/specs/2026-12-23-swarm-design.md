@@ -292,6 +292,12 @@ The local Runtime provides scheduled incremental backups of SQLite, object-store
 
 Detailed record: [038 · 备份、恢复与灾难恢复](swarm/038-backup-restore.md).
 
+### 39. Local resource and model concurrency scheduling
+
+The Runtime owns a unified local resource ledger covering CPU/RAM/GPU capacity, local model concurrency and cloud provider usage/rate limits. Swarm/member/task quotas, admission reservations, fair queues and backpressure prevent unbounded parallel model requests or overloading local inference services. Interactive Tango sessions may have higher priority than background Swarm work according to policy. Provider rate limits trigger bounded backoff and failover only within the allowed model set; pressure may defer or sleep workers and is visible in events and the dashboard.
+
+Detailed record: [039 · 本地资源与模型并发调度](swarm/039-resource-scheduling.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
