@@ -1,0 +1,216 @@
+# Tango Swarm design
+
+**Status:** Brainstorming / design in progress
+**Date:** 2026-12-23
+**Scope:** A first-class local Swarm Runtime for Tango, designed to extend later to general agent teams and cross-machine persistent workers.
+
+> This document is the living design record. Each approved design decision from the brainstorming conversation is appended here. It is not yet an implementation plan.
+
+## Goal
+
+Build a top-tier swarm system rather than a thin wrapper around inter-session messaging. A Swarm should autonomously organize work, coordinate agents, preserve evidence-backed memory, recover from failures, control cost and permissions, and deliver validated results while keeping the user in control.
+
+The first implementation target is **parallel software engineering on one machine**. The architecture must leave clean extension points for general agent teamwork and cross-machine persistent workers.
+
+## Approved decisions
+
+### 1. Runtime boundary and lifecycle
+
+- Swarm runs inside an **independent local Swarm Runtime**, not inside a Leader Session.
+- Closing or restarting a TUI window must not terminate an active Swarm.
+- Any Tango window can later reconnect to inspect and control a Swarm.
+- Runtime starts on demand when the first Swarm is created.
+- One Runtime can host multiple isolated Swarms.
+- Runtime exits after all Swarms are complete or paused, with no pending work or active workers, following a grace period.
+- Runtime restarts from persisted state and reconciles workers, task leases, worktrees and integration state after a crash.
+
+### 2. Member lifecycle
+
+All three member types are supported:
+
+- **Persistent:** retains identity, context and memory; process may sleep and resume.
+- **Ephemeral:** exists for a bounded task and can be released after completion.
+- **Attached:** an existing Tango Session may join a Swarm.
+
+Logical member lifecycle is separate from operating-system process lifecycle. A Swarm may have many logical members while only a bounded number are running concurrently.
+
+### 3. Existing-session authorization
+
+An existing Session joining a Swarm requires explicit authorization at join time. The user selects the allowed tools, directories and budget. The Session keeps its existing identity and transcript; the Swarm may dispatch only within the granted scope.
+
+### 4. Code isolation and integration
+
+- Every coding task receives an independent Git worktree.
+- Completed work enters a serialized integration queue.
+- Integration runs automated tests and other acceptance checks.
+- Conflicts or failed checks are returned to the responsible Agent for repair.
+- Successful work lands first on an independent Swarm integration branch.
+- The user's current branch and working directory are not modified automatically.
+- Final merge into the user's branch remains a user review/merge action.
+
+### 5. Autonomy modes
+
+Every Swarm must choose one autonomy mode at creation time:
+
+- `guarded` — routine decomposition, dispatch, testing and internal integration are automatic; high-risk operations require approval.
+- `autonomous` — runs automatically through validated delivery to the Swarm integration branch within pre-authorized boundaries.
+- `supervised` — presents the initial task graph, members and workspaces for approval before execution; afterward it may adapt within the approved goal, scope and risk boundary.
+
+In `supervised`, the approved object is the goal, delivery scope and constraints, not an immutable execution plan. The Coordinator may split tasks, add reviewers within budget, replace an ineffective Agent/model, reorder dependencies and redesign an internal implementation without re-approval. Scope expansion, budget overruns, permission expansion and delivery changes require approval.
+
+### 6. Organization topologies
+
+All five topologies are supported. **Adaptive Hybrid** is the default:
+
+- Hierarchical
+- Peer-to-peer
+- Competitive
+- Pipeline
+- Adaptive Hybrid / self-organizing
+
+Topology and autonomy are independent dimensions and can be combined freely. The Coordinator may dynamically change internal organization within the Swarm's approved boundaries. Runtime enforces maximum members, concurrency, recursion depth, budget and permission limits.
+
+### 7. Memory architecture
+
+All five memory layers are supported:
+
+1. Agent private memory
+2. Task memory
+3. Swarm shared memory
+4. Project long-term memory
+5. Global experience memory
+
+Shared knowledge is structured and provenance-aware, including source, evidence, confidence, status, scope, version, dependencies and expiry/revalidation metadata.
+
+Knowledge lifecycle is:
+
+```text
+discover -> hypothesis -> verify -> confirm -> promote -> revalidate
+                         |                         |
+                         +-> reject                +-> update / expire
+```
+
+Promotion is **evidence-driven and automatic**:
+
+- Unverified conclusions remain hypotheses.
+- Code, tests, documents or independent verification can promote knowledge.
+- Project memory is isolated by project and can be corrected, revoked and revalidated.
+- Global experience requires de-identification and policy checks; it must not leak project-sensitive data.
+- Failed approaches and their evidence are retained where useful.
+- The user can inspect, edit and delete promoted knowledge.
+
+Context delivery is relevance-based: only affected members receive interface changes, risks and task events by default; unrelated members are not flooded.
+
+### 8. Task graph governance
+
+- Any member may propose task-graph changes, including decomposition, dependency changes, replanning and newly discovered work.
+- The Coordinator decides whether to accept or reject each proposal.
+- The Runtime validates accepted changes against graph invariants, authorization, scope, budget and resource limits, then commits them durably and atomically.
+- Members do not directly mutate the authoritative graph. Proposals and decisions remain auditable.
+
+### 9. Task assignment
+
+The Runtime automatically assigns ready tasks. It considers member capability, current load, authorization, dependency readiness and budget. The Coordinator may request reassignment; members may request or release work. All changes are validated and committed by the Runtime, which remains authoritative. Model selection is separate from member assignment and follows the Swarm's strategy and hard constraints.
+
+Detailed record: [009 · Runtime 自动派工](swarm/009-task-assignment.md).
+
+### 10. Worker progress and deliverables
+
+Workers report progress through structured stage events and attach explicit deliverables. Events are durably recorded by the Runtime and can represent task start, progress, blocking, completion and failure. The Coordinator consumes these events to monitor and coordinate work; the event stream also supports user-facing observability and crash recovery. Deliverables are distinct from free-form status messages and carry evidence/references for validation.
+
+Detailed record: [010 · 结构化阶段事件与交付物](swarm/010-progress-and-deliverables.md).
+
+### 11. Failure recovery and self-healing
+
+The Runtime uses tiered self-healing rather than blindly retrying every failure. It classifies the failure first, then chooses a bounded recovery action such as retrying, adding context, changing model/member, or rolling back. Retries and recovery consume the same task/team budgets and authorization boundaries as normal work. When limits are reached, the cause is ambiguous, or recovery would expand scope/permissions, the task is paused and escalated to the Coordinator or user according to the Swarm's autonomy mode.
+
+Detailed record: [011 · 分级自愈与故障恢复](swarm/011-recovery.md).
+
+### 12. Budgets and resource limits
+
+Every Swarm starts with explicit hard limits, including a team budget and configurable member/task budgets and concurrency ceilings. The user may adjust these limits while the Swarm is running. Alerts and warning thresholds may be tuned, but optimization or autonomy modes cannot override hard limits. Approaching a limit may trigger warnings or replanning; work that would exceed a hard limit is paused until the user adjusts authorization. Budget accounting follows Tango's CNY-anchored pricing policy.
+
+Detailed record: [012 · 硬预算与运行时资源上限](swarm/012-budgets.md).
+
+### 13. Observability and audit
+
+The Runtime provides a real-time event stream and queryable, durable audit log. Users can inspect member and task state, blockers, approvals, cost and integration progress, then retrieve historical decisions and export records. Events are persisted by the Runtime rather than relying on a connected TUI, so clients can disconnect and later catch up. Audit data must identify the actor/source and link changes to the affected Swarm/task/member; sensitive content and credentials must not be exposed by default.
+
+Detailed record: [013 · 实时事件流与审计日志](swarm/013-observability.md).
+
+### 14. Model intelligence and routing
+
+All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
+
+- Dynamic capability profiles based on observed performance.
+- Intelligent task-to-model matching.
+- Automatic escalation and de-escalation with diagnosis of failure causes.
+- Hybrid local/cloud model routing.
+- Maker-checker, debate, tournament and consensus workflows.
+- Learning from actual task outcomes.
+
+Supported user-selectable strategies:
+
+- `quality`
+- `balanced` (default)
+- `economy`
+- `speed`
+- `local-first`
+- `custom`
+
+Hard constraints such as model allowlists, local-only policy, trusted endpoints, per-task limits and budgets override optimization preferences. Model performance is tracked by task type, difficulty, model version and provider instance, not as one undifferentiated score.
+
+## Target architecture direction
+
+The Swarm Runtime should be a deterministic control plane separate from model reasoning:
+
+```text
+Human / TUI / CLI / ACP
+          |
+   Swarm Runtime (durable)
+   - swarm registry
+   - task/dependency graph
+   - scheduler and leases
+   - message/event bus
+   - memory and provenance
+   - permissions and approvals
+   - budgets and model router
+   - worktree/integration queue
+   - recovery and observability
+          |
+   Coordinator Agent(s) + Worker Sessions
+```
+
+The Runtime owns state transitions, leases, limits, authorization, process lifecycle, persistence and recovery. Agents propose plans, perform reasoning and produce artifacts; they do not directly own the correctness of the distributed state machine.
+
+## Current constraints to address in design
+
+The existing Tango primitives are useful but insufficient by themselves:
+
+- Mail is file-based, text-only and lacks task correlation, acknowledgement, priority and durable request/reply semantics.
+- `/bg` is largely one-shot and does not provide a persistent duplex worker control channel.
+- There is no durable task graph with dependencies, claims, leases, retries, fan-in or barriers.
+- Worktree and background registries need concurrency-safe ownership and recovery.
+- Integration currently lacks a Swarm-level queue, validation gate and conflict feedback loop.
+- Current worker authority and permission routing are not scoped per Swarm/member.
+- Budget is primarily per-session; a Swarm needs team, member and task budgets using CNY accounting.
+- There is no independent Swarm event/observability plane or crash-resumable run record.
+
+## Still to design
+
+- Runtime process/control protocol and persistence format.
+- Swarm, member, task, artifact, event and memory schemas.
+- Coordinator/worker lifecycle and process supervision.
+- Task graph scheduling, leases, retries, cancellation and dynamic replanning, including proposal/decision/commit semantics and capability-aware automatic assignment.
+- Structured messaging and shared blackboard semantics.
+- Approval, permission delegation and risk classification.
+- Model routing policy and evaluation data model.
+- Integration queue, verification gates and conflict repair protocol.
+- Recovery guarantees and idempotency rules.
+- CLI/TUI/ACP user experience.
+- Testing strategy, migration and documentation surface.
+- Extension protocol for future remote workers.
+
+## Design rule
+
+Every subsequent approved design decision in this brainstorming process must be appended to this file before implementation planning begins.
