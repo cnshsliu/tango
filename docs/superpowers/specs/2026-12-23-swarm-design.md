@@ -274,6 +274,12 @@ Workers execute under OS-enforced sandboxing on macOS, Linux and Windows, with f
 
 Detailed record: [035 · Worker 执行沙箱与凭据隔离](swarm/035-sandbox-secrets.md).
 
+### 36. Worker process model, leases and heartbeats
+
+Each active Worker is a Runtime-managed headless Tango Session connected to the Runtime over its authenticated local protocol; it does not open the Swarm database directly. Tasks are granted via a unique lease containing owner, attempt number, expiry and fencing token. Workers renew leases and send heartbeats; liveness is separate from structured progress and acceptance evidence. Only the current valid lease holder may write, so retries, handoffs, takeover, crashes and nested delegation cannot create two concurrent writers with valid rights. Runtime supervises start/pause/resume/stop/kill and process-tree cleanup, distinguishing process exit, heartbeat loss and lease expiry before retrying, handing off or pausing.
+
+Detailed record: [036 · Worker 进程、租约与心跳](swarm/036-worker-leases.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
