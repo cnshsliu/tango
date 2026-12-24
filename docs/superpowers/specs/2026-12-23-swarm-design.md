@@ -156,7 +156,13 @@ A Swarm starts from a user-defined goal plus verifiable acceptance criteria. The
 
 Detailed record: [016 · 目标与可验证验收标准](swarm/016-acceptance-criteria.md).
 
-### 17. Model intelligence and routing
+### 17. Quality assurance
+
+All four quality-assurance layers are supported and enabled dynamically according to task risk and complexity: implementer self-check/build/unit tests; independent review and requirement-conformance checks; integration/regression/end-to-end validation; and independent evaluation against the original goal and acceptance criteria. Objective evidence takes precedence over model opinions. The Runtime must not allow an Agent to approve its own work as an independent review. Higher-risk work triggers deeper verification; simple changes avoid unnecessary stages. Retries and rework remain subject to the Swarm's budget and attempt limits.
+
+Detailed record: [017 · 风险驱动的四层质量保障](swarm/017-quality-assurance.md).
+
+### 18. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
