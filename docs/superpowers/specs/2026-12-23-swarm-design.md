@@ -238,11 +238,35 @@ Swarm supports recursive delegation and coordination between long-lived teams an
 
 Detailed record: [029 · Swarm of Swarms 与递归委托](swarm/029-swarm-of-swarms.md).
 
+### 30. Conflict resolution
+
+Multi-team disagreements use evidence-first tiered arbitration: objective tests/data/contracts; bounded direct negotiation; common Coordinator decision; independent review for major disputes; and user decision when goals, authority, budget or material irreversible risk are involved. Arbitration cannot weaken safety, authorization, quality or budget gates or bypass the prohibition on self-approval.
+
+Detailed record: [030 · 多团队冲突仲裁](swarm/030-conflict-resolution.md).
+
 ### 31. Proactive collaboration
 
 Agents may proactively surface relevant evidence, risks, interface needs and opportunities; propose new or changed work; and request assistance or a task reassignment. These are proposals/requests, not direct mutations: the Coordinator decides task-graph changes and the Runtime validates and assigns work. A member cannot silently start unassigned work, spend beyond its limits, access another member's workspace, expand permissions or broadcast irrelevant context. Runtime applies deduplication, relevance routing, rate/token budgets and quieting/escalation policies so proactive behavior does not become notification spam. Urgent evidence of a safety/security risk is immediately surfaced through the incident channel, while still not authorizing the proposing Agent to take prohibited actions.
 
 Detailed record: [031 · Agent 主动协作](swarm/031-proactive-collaboration.md).
+
+### 32. Goal versioning and incremental replanning
+
+Swarm goals are versioned. Mid-run goal changes produce an impact analysis covering reusable work, work requiring revalidation, cancelled tasks, new tasks, dependencies, budget/time deltas and risks. The Coordinator incrementally replans; the Runtime validates and commits. Scope/budget/permission changes require the corresponding approval. Completed external side effects are not undone by rewriting the goal and are reconciled through the Action Ledger.
+
+Detailed record: [032 · 目标版本化与增量重新规划](swarm/032-goal-versioning.md).
+
+### 33. Creation experience
+
+Natural language, interactive wizard and declarative file creation are all supported. Natural language is the default entry point; advanced settings are progressively disclosed. All three use the same Runtime creation API and produce the same Swarm definition. No entry skips creation-time autonomy selection, hard limits or required authorization.
+
+Detailed record: [033 · 统一创建入口](swarm/033-creation.md).
+
+### 34. Command center UI
+
+The Swarm command center is delivered as a single web dashboard served by the Runtime, accessible in a browser and embedded in the existing Tauri desktop window. The Tauri app is the existing `desktop/` shell, not a separate native app per platform. Navigation covers overview, teams, tasks/dependencies, live activity, deliverables/evidence, resources/cost and approvals; members/tasks can be opened within authorized scope. The main conversational UI shows a lightweight status summary.
+
+Detailed record: [034 · Swarm 指挥中心](swarm/034-dashboard.md).
 
 ### Model intelligence and routing
 
