@@ -268,6 +268,12 @@ The Swarm command center is delivered as a single web dashboard served by the Ru
 
 Detailed record: [034 · Swarm 指挥中心](swarm/034-dashboard.md).
 
+### 35. Worker sandbox and credential isolation
+
+Workers execute under OS-enforced sandboxing on macOS, Linux and Windows, with filesystem visibility scoped to their worktree/temp areas and explicitly granted paths; network egress is denied by default and allowed only according to policy. Long-lived credentials are held by the Runtime's secret broker and never placed in Worker environment, context or files; the broker validates identity/task/scope and injects credentials or issues short-lived scoped tokens for authorized service calls. External content is untrusted data and cannot grant capabilities. If required platform isolation is unavailable, high-risk execution is refused rather than silently run unsandboxed.
+
+Detailed record: [035 · Worker 执行沙箱与凭据隔离](swarm/035-sandbox-secrets.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
