@@ -174,7 +174,15 @@ When the user pauses a Swarm or takes over a task, the Runtime stops new dispatc
 
 Detailed record: [019 · 安全暂停与人工接管](swarm/019-pause-takeover.md).
 
-### 20. Model intelligence and routing
+### 20. Persistence architecture
+
+The local Swarm Runtime uses SQLite in WAL mode for transactional state, a transactionally appended event log, and a file-backed object store for large artifacts. Swarm/task/member graphs, leases, budgets, authorization, messages, approvals, memory indexes and audit metadata live in SQLite. State changes and their corresponding events commit in one database transaction. Large reports, patches, test output and other deliverables live under the Swarm object store and are referenced by content-addressed or integrity-checked metadata; existing Session JSONL and Git worktrees remain authoritative for transcripts and source history. The Runtime owns migrations, recovery checks, atomic object publication and retention.
+
+The first phase requires no PostgreSQL, Redis or Kafka. Future remote Workers communicate with the Runtime protocol and do not access the local SQLite file directly.
+
+Detailed record: [020 · SQLite WAL、事务事件日志与对象存储](swarm/020-persistence.md).
+
+### 21. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
