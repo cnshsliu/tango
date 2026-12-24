@@ -138,7 +138,25 @@ The Runtime provides a real-time event stream and queryable, durable audit log. 
 
 Detailed record: [013 · 实时事件流与审计日志](swarm/013-observability.md).
 
-### 14. Model intelligence and routing
+### 14. Inter-agent messaging
+
+Inter-agent communication is structured-message-first; text is one possible payload, not the protocol. Messages support typed intents such as request/reply, notification, proposal, decision, context reference and acknowledgement. Each message can correlate to a Swarm, task, sender/recipient, event and reply chain. The Runtime provides durable delivery, authorization-aware routing and idempotency; peers may communicate directly when policy permits rather than routing every exchange through the Coordinator.
+
+Detailed record: [014 · 结构化 Agent 消息协议](swarm/014-messaging.md).
+
+### 15. User and agent control surfaces
+
+CLI, TUI and Agent tools are first-class, unified control surfaces over the same Runtime protocol and state model. CLI/TUI let users create, inspect, pause, resume and control Swarms; Agent tools expose only operations permitted by the caller's identity and delegated authorization. No client owns Swarm state. The shared protocol is designed so ACP and future clients can connect without duplicating orchestration logic.
+
+Detailed record: [015 · 统一 CLI、TUI 与 Agent 控制接口](swarm/015-control-surfaces.md).
+
+### 16. Goals and acceptance criteria
+
+A Swarm starts from a user-defined goal plus verifiable acceptance criteria. The Coordinator may help refine ambiguous or incomplete criteria before work proceeds, but must not silently invent product scope. Criteria should link to observable evidence such as tests, artifacts, review outcomes or explicit user decisions. Runtime tracks each criterion as pending, satisfied, failed or blocked and does not equate a Worker-reported completion with Swarm success. If criteria conflict or cannot be verified, the Coordinator must surface that uncertainty rather than claim success.
+
+Detailed record: [016 · 目标与可验证验收标准](swarm/016-acceptance-criteria.md).
+
+### 17. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
