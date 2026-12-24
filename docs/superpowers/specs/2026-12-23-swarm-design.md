@@ -162,7 +162,13 @@ All four quality-assurance layers are supported and enabled dynamically accordin
 
 Detailed record: [017 · 风险驱动的四层质量保障](swarm/017-quality-assurance.md).
 
-### 18. Model intelligence and routing
+### 18. Retry and rework limits
+
+Every Swarm sets a global hard cap on attempts at creation time; individual tasks may set lower caps. Failure recovery and quality rework share the task attempt accounting, so changing the recovery mechanism does not reset the limit. The Coordinator may stop earlier but cannot exceed the cap. Users may adjust limits while the Swarm runs, subject to the existing authorization and budget controls. Exhaustion pauses the affected task and escalates according to the autonomy mode; it never silently reports success or retries indefinitely.
+
+Detailed record: [018 · Swarm 与任务尝试次数上限](swarm/018-attempt-limits.md).
+
+### 19. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
