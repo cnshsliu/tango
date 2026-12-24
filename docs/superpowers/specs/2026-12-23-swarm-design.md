@@ -168,7 +168,13 @@ Every Swarm sets a global hard cap on attempts at creation time; individual task
 
 Detailed record: [018 · Swarm 与任务尝试次数上限](swarm/018-attempt-limits.md).
 
-### 19. Model intelligence and routing
+### 19. Human pause and takeover
+
+When the user pauses a Swarm or takes over a task, the Runtime stops new dispatch immediately. Running Workers receive cooperative pause requests and stop at safe points, persisting progress and deliverables while retaining their worktree and task state. Swarm/task states distinguish `pause_requested` from safely `paused`. A configurable grace period bounds cooperative shutdown; if a Worker cannot reach a safe point, the Runtime isolates or terminates it according to policy and records the outcome. User takeover is not granted write access to a Worker worktree until the Runtime confirms the Worker has stopped writing and the task lease is safely transferred. Resume revalidates workspace state and leases before dispatching again.
+
+Detailed record: [019 · 安全暂停与人工接管](swarm/019-pause-takeover.md).
+
+### 20. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
