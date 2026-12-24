@@ -214,6 +214,12 @@ The Runtime records all external operations in an Action Ledger, not just high-r
 
 Detailed record: [025 · 外部操作账本、风险分类与补偿](swarm/025-action-ledger.md).
 
+### 26. Local risk and approval policy
+
+The local Runtime has no separate administrator account. The OS user who owns the Tango configuration and runs the Runtime can tighten the built-in risk and approval baseline for their own Swarms. At creation, that user explicitly authorizes each Swarm within those limits. The Runtime applies the most restrictive applicable rules. Neither an autonomy mode nor an individual approval overrides a prohibition. Organization administration is outside the local phase.
+
+Detailed record: [026 · 本机用户与 Swarm 风险授权](swarm/026-local-risk-policy.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
