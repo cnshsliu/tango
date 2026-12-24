@@ -1206,8 +1206,11 @@ too.
 A confirmation row ("Go ahead", "Understood — go ahead") is a closing signal, not a reply format: the
 ask protocol (`context_ask.txt`) forbids offering one while the turn still has open questions the
 user has not answered. In that state the `?choice` may only carry the real candidate answers to the
-open question, or the turn simply ends on the question in prose. `/discuss` follows the same rule —
-its verbatim confirm row is emitted only when nothing is left open.
+open question. If the next step is safe and already within the request, the model must do it in the
+same turn instead of stopping after a recommendation; if it needs the user's decision, including
+accepting a proposal or plan, it ends with a `?choice` block rather than a bare prose question.
+`/discuss` follows the same rule — its verbatim confirm row is emitted only when nothing is left
+open.
 
 ## Permissions rules
 
