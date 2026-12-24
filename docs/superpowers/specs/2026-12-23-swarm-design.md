@@ -298,6 +298,12 @@ The Runtime owns a unified local resource ledger covering CPU/RAM/GPU capacity, 
 
 Detailed record: [039 · 本地资源与模型并发调度](swarm/039-resource-scheduling.md).
 
+### 40. Three-phase delivery roadmap
+
+The product has three phases. Phase 1 delivers a local, end-to-end software engineering Swarm on macOS, Linux and Windows. Its five internal milestones are M0 Runtime foundation (service, SQLite/events, IPC, lifecycle, upgrades and backup), M1 task collaboration (goal/acceptance, graph, Coordinator, scheduling, Workers/leases), M2 engineering delivery (worktrees, serial integration, quality gates, rework and Action Ledger), M3 control and governance (CLI/TUI, shared Web Dashboard/Tauri, authorization, approvals, budget and audit), and M4 production acceptance (crash/concurrency/restore drills, three-platform CI and real end-to-end engineering work). Phase 2 adds general work scenarios, long-lived teams and learning. Phase 3 adds authenticated remote workers, distributed scheduling and recovery. The milestones are not additional product phases.
+
+Detailed record: [040 · 三阶段产品路线图](swarm/040-roadmap.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
