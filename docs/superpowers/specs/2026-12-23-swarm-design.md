@@ -188,7 +188,15 @@ macOS, Linux and Windows are first-class Swarm platforms. Clients and Runtime us
 
 Detailed record: [021 · 跨平台原生 IPC 与统一协议](swarm/021-cross-platform-ipc.md).
 
-### 22. Model intelligence and routing
+### 22. Team templates and scenario catalog
+
+Swarm supports built-in, user-defined and project-level team templates, with intelligent template selection as the default. Templates are versioned, adaptable and importable/exportable. Non-coding teams must work without Git, a compiler or a test suite. Templates define roles, responsibilities, capabilities, preferred models, topology, communication rules, verification requirements, budget/concurrency recommendations, tools, skills, prompts and decomposition strategies. Templates never silently grant permissions or override hard limits.
+
+The built-in catalog is not coding-only. It expands across work scenarios such as software engineering, full-stack delivery, bug fixing, code review, research, fact checking, architecture, documentation, product planning, data analysis, operations/incident response, security review, migration, content production and general-purpose collaboration. Scenario templates may share Runtime primitives while defining different roles, artifacts, acceptance criteria and quality gates. The Coordinator can select and adapt a scenario template to the goal, but must show the selected composition and ask for required creation-time choices.
+
+Detailed record: [022 · 跨场景 Swarm 团队模板](swarm/022-team-templates.md).
+
+### 23. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
