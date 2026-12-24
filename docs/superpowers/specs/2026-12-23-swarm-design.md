@@ -226,6 +226,24 @@ Every completed Swarm is automatically archived. Retention is tiered by data cla
 
 Detailed record: [027 · 自动归档与长期团队](swarm/027-archive-and-teams.md).
 
+### 28. Long-lived team learning
+
+Long-lived teams automatically produce structured retrospectives based on evidence from completed Swarm runs. They may optimize role/task allocation, model matching and collaboration workflows inside the existing authorization, budget, autonomy and quality boundaries. Each proposed and applied profile change is versioned with its supporting evidence, observed outcomes and rollback point. Users can inspect, revert or pin a version. The learning loop cannot self-expand permissions/budgets, weaken acceptance criteria, or claim causality from insufficient or confounded observations. Personal/project data remains scoped; only approved de-identified general experience may feed global model/team performance knowledge.
+
+Detailed record: [028 · 长期团队复盘与证据驱动优化](swarm/028-team-learning.md).
+
+### 29. Swarm of Swarms
+
+Swarm supports recursive delegation and coordination between long-lived teams and active Swarm runs. A parent Swarm may delegate a scoped subgoal to a child team/Swarm and receive structured status, versioned deliverables, evidence and acceptance results; teams may also negotiate directly where policy allows without exposing private context. Parent and child retain separate task graphs, members, memory scopes and audit trails, while Runtime enforces lineage, a hard recursion-depth limit, global concurrency and one hierarchical budget ledger. Budget is reserved/attributed once across the hierarchy to prevent duplicate charging. Child permissions are an intersection of parent delegation, the child's own explicit grants and built-in/local/repository policy; no child can amplify authority. Completion rolls up only when the parent's own acceptance criteria are satisfied.
+
+Detailed record: [029 · Swarm of Swarms 与递归委托](swarm/029-swarm-of-swarms.md).
+
+### 31. Proactive collaboration
+
+Agents may proactively surface relevant evidence, risks, interface needs and opportunities; propose new or changed work; and request assistance or a task reassignment. These are proposals/requests, not direct mutations: the Coordinator decides task-graph changes and the Runtime validates and assigns work. A member cannot silently start unassigned work, spend beyond its limits, access another member's workspace, expand permissions or broadcast irrelevant context. Runtime applies deduplication, relevance routing, rate/token budgets and quieting/escalation policies so proactive behavior does not become notification spam. Urgent evidence of a safety/security risk is immediately surfaced through the incident channel, while still not authorizing the proposing Agent to take prohibited actions.
+
+Detailed record: [031 · Agent 主动协作](swarm/031-proactive-collaboration.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
