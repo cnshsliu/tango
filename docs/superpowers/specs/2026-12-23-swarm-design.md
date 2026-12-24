@@ -182,7 +182,13 @@ The first phase requires no PostgreSQL, Redis or Kafka. Future remote Workers co
 
 Detailed record: [020 · SQLite WAL、事务事件日志与对象存储](swarm/020-persistence.md).
 
-### 21. Model intelligence and routing
+### 21. Cross-platform local IPC and protocol
+
+macOS, Linux and Windows are first-class Swarm platforms. Clients and Runtime use one transport-independent JSONL/RPC application protocol over a native local IPC abstraction: Unix-domain sockets on macOS/Linux and Windows named pipes on Windows. OS-native access control is supplemented by Runtime identity and authorization checks. The application protocol does not depend on transport details, allowing a future authenticated remote transport without changing task/message semantics. Process supervision, file locking, filesystem paths/permissions, shutdown and SQLite handling must use cross-platform abstractions and receive CI coverage on all three platforms.
+
+Detailed record: [021 · 跨平台原生 IPC 与统一协议](swarm/021-cross-platform-ipc.md).
+
+### 22. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
