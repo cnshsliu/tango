@@ -1327,9 +1327,11 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             )
         };
         let system = self.ctx.system_prompt(&cwd) + suffix.as_deref().unwrap_or("");
+        // the history the model sees: the stored transcript minus its own `?choice` blocks
+        // (the session and the replay keep them; the model does not need its old menus)
         let mut req = json!({
             "system": system,
-            "messages": self.st().messages(),
+            "messages": crate::markers::for_model(&self.st().messages()),
             "tools": self.tools.schemas(),
         });
         if let Some(mt) = model.get("maxTokens").filter(|v| !v.is_null()) {
@@ -2793,7 +2795,7 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
         on_event: &mut dyn FnMut(&Value),
         announce: bool,
     ) -> Result<Value, ModelError> {
-        let mut messages = self.st().messages();
+        let mut messages = crate::markers::for_model(&self.st().messages());
         messages.push(json!({"role":"user","content":[{"type":"text","text":text}]}));
         let mut req = json!({"system": self.ctx.system_prompt(&self.cwd()), "messages": messages, "tools": []});
         if let Some(mt) = self.model().get("maxTokens").filter(|v| !v.is_null()) {
@@ -2835,7 +2837,17 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             let role = m["role"].as_str().unwrap_or("");
             for b in m["content"].as_array().unwrap_or(&Vec::new()) {
                 match b["type"].as_str().unwrap_or("") {
-                    "text" => lines.push(format!("{role}: {}", b["text"].as_str().unwrap_or(""))),
+                    // the summarizer reads what the next model would read: an old `?choice`
+                    // block folded into the summary would come back as ammunition to ask again
+                    "text" => {
+                        let raw = b["text"].as_str().unwrap_or("");
+                        let text = if role == "assistant" {
+                            crate::markers::strip_choice_blocks(raw)
+                        } else {
+                            raw.to_string()
+                        };
+                        lines.push(format!("{role}: {text}"));
+                    }
                     "tool_call" => {
                         let input = if b["input"].is_null() {
                             "{}".to_string()
@@ -4007,7 +4019,7 @@ mod tests {
     ) -> Agent<StepModel, FlowTools, Bus, NoCtx> {
         let mut a = Agent::new(
             store(),
-            StepModel { steps, seen: vec![] },
+            StepModel { steps, seen: vec![], sent: vec![] },
             tools,
             Bus(None),
             NoCtx,
@@ -4255,27 +4267,29 @@ mod tests {
         assert!(!joined.contains("should not run"), "{joined}");
     }
 
-    struct StepModel {
-        steps: Vec<Result<Value, ModelError>>,
-        seen: Vec<String>,
+    pub(crate) struct StepModel {
+        pub(crate) steps: Vec<Result<Value, ModelError>>,
+        pub(crate) seen: Vec<String>,
+        pub(crate) sent: Vec<String>,
     }
     impl ModelStream for StepModel {
         fn stream(
             &mut self,
             spec: &Value,
-            _: &Value,
+            req: &Value,
             _: &Arc<AtomicBool>,
             _: &mut dyn FnMut(&Value),
             _: &mut dyn FnMut(Value),
         ) -> Result<Value, ModelError> {
             self.seen.push(spec["id"].as_str().unwrap_or("").to_string());
+            self.sent.push(serde_json::to_string(&req["messages"]).unwrap_or_default());
             self.steps.remove(0)
         }
     }
-    fn chain_agent(steps: Vec<Result<Value, ModelError>>) -> Agent<StepModel, EchoTools, Bus, NoCtx> {
+    pub(crate) fn chain_agent(steps: Vec<Result<Value, ModelError>>) -> Agent<StepModel, EchoTools, Bus, NoCtx> {
         let mut a = Agent::new(
             store(),
-            StepModel { steps, seen: vec![] },
+            StepModel { steps, seen: vec![], sent: vec![] },
             EchoTools(false),
             Bus(None),
             NoCtx,
@@ -5581,5 +5595,116 @@ mod budget_gate_tests {
         let turn = a.lv().turn_cost_usd;
         assert!(turn > 0.0, "the round's own cost was tracked: {turn}");
         assert!(a.lv().total_cost_usd >= turn, "and the session total includes it");
+    }
+}
+
+/// What the model is sent vs. what the session keeps: an assistant reply's real `?choice`
+/// block reaches the model without its options (the question stays), while the transcript and
+/// replay keep the text exactly as written — including on the compaction and summary paths.
+#[cfg(test)]
+mod choice_projection_tests {
+    use super::tests::{chain_agent, done, store, Bus, EchoTools, NoCtx, StepModel};
+    use super::*;
+    use serde_json::json;
+
+    const REPLY: &str = "方案在这。\n\n要恢复依赖吗？\n\n?choice\n| 恢复 (3) · 跳过 (12)\n1. 恢复依赖\n   跑 pnpm install\n2. 跳过\n";
+
+    fn seed<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource>(a: &Agent<M, T, E, C>) {
+        let mut st = a.store.lock().unwrap();
+        st.append_message(json!({"role":"user","content":[{"type":"text","text":"earlier"}]}), None).unwrap();
+        st.append_message(json!({"role":"assistant","content":[{"type":"text","text":REPLY}]}), None).unwrap();
+        st.append_message(json!({"role":"user","content":[{"type":"text","text":"跳过"}]}), None).unwrap();
+    }
+
+    /// The session log (what `/replay` and the session file read) keeps the block exactly as
+    /// written, while the request the model gets has the marker, the preview and the options
+    /// gone and the question kept.
+    #[test]
+    fn the_model_never_sees_an_old_choice_block_but_the_session_keeps_it() {
+        let mut a = chain_agent(vec![Ok(done(json!([{"type":"text","text":"done"}]), "stop"))]);
+        seed(&a);
+        a.prompt("next", vec![], None, &mut |_| {}).unwrap();
+        let sent = &a.model_stream.sent[0];
+        assert!(sent.contains("要恢复依赖吗？"), "the question stays: {sent}");
+        assert!(!sent.contains("?choice"), "the marker is gone: {sent}");
+        assert!(!sent.contains("1. 恢复依赖"), "no options: {sent}");
+        assert!(!sent.contains("跳过 (12)"), "no preview: {sent}");
+        assert!(!sent.contains("pnpm install"), "no note: {sent}");
+        assert!(sent.contains("方案在这。"), "the rest of the reply stays: {sent}");
+        let kept = a.store.lock().unwrap().messages();
+        assert_eq!(kept[1]["content"][0]["text"], json!(REPLY), "the projection did not touch the log");
+    }
+
+    /// Compaction: the summarizer's own transcript drops the block (the summary must not carry
+    /// the options back into every later request), the summary request has no block, and the
+    /// request sent after the compaction — which keeps the recent messages verbatim — has none
+    /// either, while the session still holds the original reply.
+    #[test]
+    fn compaction_and_the_request_after_it_carry_no_choice_block() {
+        let mut a = chain_agent(vec![
+            Ok(done(json!([{"type":"text","text":"## Goal\nkeep going"}]), "stop")),
+            Ok(done(json!([{"type":"text","text":"continued"}]), "stop")),
+        ]);
+        a.live.lock().unwrap().chain[0]["contextWindow"] = json!(100);
+        seed(&a);
+        {
+            let mut st = a.store.lock().unwrap();
+            for i in 0..4 {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                st.append_message(json!({"role": role, "content":[{"type":"text","text": format!("turn {i}")}]}), None).unwrap();
+            }
+            // the latest report is over the threshold, so the next prompt compacts first
+            st.append_message(json!({"role":"assistant","content":[{"type":"text","text":"big"}],"usage":{"input":8000,"output":1}}), None).unwrap();
+        }
+        let m = a.prompt("go", vec![], None, &mut |_| {}).unwrap();
+        assert_eq!(text_of(&m), "continued");
+        assert_eq!(a.model_stream.seen.len(), 2, "one summarize call, then the answer");
+        let summary_req = &a.model_stream.sent[0];
+        assert!(summary_req.contains("assistant: 方案在这。"), "{summary_req}");
+        assert!(summary_req.contains("要恢复依赖吗？"), "the question is summarized: {summary_req}");
+        assert!(!summary_req.contains("?choice"), "{summary_req}");
+        assert!(!summary_req.contains("1. 恢复依赖"), "{summary_req}");
+        assert!(!summary_req.contains("跳过 (12)"), "{summary_req}");
+        let answer_req = &a.model_stream.sent[1];
+        assert!(!answer_req.contains("?choice"), "{answer_req}");
+        // the log still has the reply verbatim
+        assert!(
+            a.store.lock().unwrap().entries().iter().any(|e| e["message"]["content"][0]["text"] == json!(REPLY)),
+            "the original reply is still in the session log"
+        );
+    }
+
+    /// The budget pause's own `?choice` block is kept in the session (the replay shows it) and
+    /// the next request the model gets does not repeat its four options.
+    #[test]
+    fn a_budget_pause_block_stays_in_the_session_and_is_not_resent() {
+        unsafe { std::env::set_var("TANGO_LANGUAGE", "zh") };
+        let mut a = Agent::new(
+            store(),
+            StepModel { steps: vec![Ok(done(json!([{"type":"text","text":"ok"}]), "stop"))], seen: vec![], sent: vec![] },
+            EchoTools(false),
+            Bus(None),
+            NoCtx,
+            json!({"id":"m/pricey","cost":{"input":10.0,"output":50.0},"contextWindow":1000000}),
+            ".",
+        );
+        {
+            let mut lv = a.lv();
+            lv.total_cost_usd = 20.0;
+            lv.budget = crate::budget::Budget::default();
+        }
+        let paused = a.prompt("keep going", vec![], None, &mut |_| {}).unwrap();
+        assert!(text_of(&paused).contains("?choice"), "the pause is a real choice block");
+        {
+            let mut lv = a.lv();
+            lv.budget_ignored = true;
+        }
+        a.prompt("go on", vec![], None, &mut |_| {}).unwrap();
+        let sent = &a.model_stream.sent[0];
+        assert!(sent.contains("继续这一轮吗"), "the pause question stays: {sent}");
+        assert!(!sent.contains("?choice"), "{sent}");
+        assert!(!sent.contains("压缩上下文后继续"), "the options are not re-sent: {sent}");
+        let kept = serde_json::to_string(&a.store.lock().unwrap().messages()).unwrap();
+        assert!(kept.contains("?choice"), "the session keeps the pause as written");
     }
 }
