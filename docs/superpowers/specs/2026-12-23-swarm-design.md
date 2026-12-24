@@ -220,6 +220,12 @@ The local Runtime has no separate administrator account. The OS user who owns th
 
 Detailed record: [026 · 本机用户与 Swarm 风险授权](swarm/026-local-risk-policy.md).
 
+### 27. Archive and long-lived teams
+
+Every completed Swarm is automatically archived. Retention is tiered by data class: durable decision/acceptance summaries, final deliverables and required audit evidence are retained according to policy; transient logs, scratch artifacts and worktrees may expire and be garbage-collected. Users can inspect and restore an archive while its required objects remain retained. A user may additionally promote a successful team into a long-lived team profile that retains member identities, role relationships and evidence-backed project experience for reuse. Long-lived profiles do not keep workers running by default and never carry forward permissions, credentials or budget grants; each new Swarm requires fresh explicit authorization and current policy checks.
+
+Detailed record: [027 · 自动归档与长期团队](swarm/027-archive-and-teams.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
