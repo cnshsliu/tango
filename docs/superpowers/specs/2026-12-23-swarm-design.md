@@ -286,6 +286,12 @@ Installing a new Tango binary does not terminate an active Runtime. With no acti
 
 Detailed record: [037 · Runtime 升级与兼容性](swarm/037-runtime-upgrades.md).
 
+### 38. Local backup and verified restore
+
+The local Runtime provides scheduled incremental backups of SQLite, object-store manifests/objects, and Git/worktree recovery references, with integrity verification and retention policy. Restore is one command and first reconstructs into a shadow directory/new Runtime, verifies database, artifacts, leases, task graph and Git references before the user switches to it; it does not overwrite the only existing copy. Secrets are not included in backups, only broker references. Recovery procedures are exercised automatically in tests. Remote/cloud backup is a future extension.
+
+Detailed record: [038 · 备份、恢复与灾难恢复](swarm/038-backup-restore.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
