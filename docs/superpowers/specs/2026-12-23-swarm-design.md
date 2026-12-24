@@ -280,6 +280,12 @@ Each active Worker is a Runtime-managed headless Tango Session connected to the 
 
 Detailed record: [036 · Worker 进程、租约与心跳](swarm/036-worker-leases.md).
 
+### 37. Runtime upgrades and compatibility
+
+Installing a new Tango binary does not terminate an active Runtime. With no active Swarms, the Runtime upgrades automatically after its idle grace period. With active work, it waits for completion or user-initiated upgrade, stops dispatch, brings Workers to safe pause points, persists leases/checkpoints and atomically switches binaries. Before schema migration the Runtime takes a verified snapshot; migration runs transactionally, then clients reconcile via protocol version negotiation and saved event cursors, and tasks recover under new Workers. Old Workers cannot retain valid write leases across the handoff. Incompatible protocol versions are refused explicitly. A failed upgrade can be rolled back using the previous binary and pre-migration snapshot; dual-Runtime rolling upgrades are out of scope for phase one.
+
+Detailed record: [037 · Runtime 升级与兼容性](swarm/037-runtime-upgrades.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
