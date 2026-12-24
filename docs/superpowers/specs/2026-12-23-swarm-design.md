@@ -202,7 +202,13 @@ Templates and roles declare the skills, tools and MCP capabilities they need; th
 
 Detailed record: [023 · 基于角色需求的最小能力授权](swarm/023-role-capabilities.md).
 
-### 24. Model intelligence and routing
+### 24. Versioned task handoff
+
+When a task changes owners, the Runtime uses a versioned handoff package rather than copying an entire private session transcript or relying on a one-line summary. The package captures the goal and acceptance criteria, current task state, decisions and rationale suitable for sharing, failed approaches/evidence, remaining work, deliverable and workspace references, validation status, and the exact delegated capability scope. The package itself does not grant permissions. The incoming member must acknowledge/read the package before the Runtime transfers the unique task lease; the outgoing member must be stopped from writing before the new owner is activated. Handoffs are auditable, immutable by version, and may be superseded by a later package. Private chain-of-thought and unrelated session content are excluded; evidence and concise decision summaries are shared instead.
+
+Detailed record: [024 · 版本化任务交接包](swarm/024-handoff.md).
+
+### 25. Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
 
