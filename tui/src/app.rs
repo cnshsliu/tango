@@ -12970,12 +12970,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         ) {
             self.commit_turn_sig = self.git_sig.clone();
         }
-        let chat_row = display.clone().unwrap_or_else(|| text.clone());
-        self.push_user(&chat_row);
-        let user_line = self.lines.len().saturating_sub(1);
         if let Some(c) = &choice {
             self.push_choice_reference(c, &answer);
         }
+        let chat_row = display.clone().unwrap_or_else(|| text.clone());
+        self.push_user(&chat_row);
+        let user_line = self.lines.len().saturating_sub(1);
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
@@ -15666,11 +15666,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // pin what we're working on: first line of the ask, capped for the status bar
         let first = text.lines().next().unwrap_or("").to_string();
         self.current_prompt = Some(first.chars().take(48).collect());
-        self.push_user(&text);
-        let user_line = self.lines.len().saturating_sub(1);
         if let Some(c) = &choice {
             self.push_choice_reference(c, &text);
         }
+        self.push_user(&text);
+        let user_line = self.lines.len().saturating_sub(1);
         self.jump_to_bottom();
         self.busy = true;
         self.turn_started = Some(std::time::Instant::now());
@@ -19036,11 +19036,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     // a preset prompt replays as its label: the text went to the model,
                     // the label is what the chat showed when it was sent
                     let shown = it["display"].as_str().unwrap_or(text);
-                    self.push_user(shown);
-                    let user_line = self.lines.len().saturating_sub(1);
                     if let Some(c) = &panel {
                         self.push_choice_reference(c, shown);
                     }
+                    self.push_user(shown);
+                    let user_line = self.lines.len().saturating_sub(1);
                     // backfill the ↑/↓ input-box history so recall works right
                     // after resume too (same dedup rule as a live send)
                     if self.prompt_history.last().map(String::as_str) != Some(text) {
@@ -38883,6 +38883,11 @@ mod tests {
         );
     }
 
+    fn assert_card_above_answer(app: &App) {
+        let card = app.lines.iter().rposition(|l| l.text.starts_with("  ▏")).unwrap();
+        assert_eq!(Some(card + 1), app.last_prompt(), "card immediately precedes the user bubble");
+    }
+
     #[test]
     fn queued_choice_answer_keeps_its_question_and_reference_card() {
         let mut app = App::new();
@@ -38906,6 +38911,7 @@ mod tests {
             "the reference card appears when the queued answer goes out"
         );
         assert!(app.todos.is_empty());
+        assert_card_above_answer(&app);
     }
 
     #[test]
@@ -39178,6 +39184,7 @@ mod tests {
                     && l.text.contains("1. 内建安全基线")),
                 "{label}: the picked option is marked"
             );
+            assert_card_above_answer(a);
             let screen = input_screen(a, 110, 30)
                 .join("\n")
                 .chars()
@@ -39213,6 +39220,7 @@ mod tests {
             app.lines.iter().all(|l| !l.text.contains("✓")),
             "no option is marked chosen for a custom answer"
         );
+        assert_card_above_answer(&app);
     }
 
     #[test]
