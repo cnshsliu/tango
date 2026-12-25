@@ -149,29 +149,63 @@ fn sid_to_string(sid: PSID) -> Result<String, String> {
 }
 
 pub(crate) fn probe() -> bool {
-    let name = format!("tango.swarm.probe.{}", std::process::id());
-    let name_w = wide(OsStr::new(&name));
-    let display_w = wide(OsStr::new("Tango Swarm Probe"));
-    let desc_w = wide(OsStr::new("Probe"));
-    let mut sid: PSID = std::ptr::null_mut();
-    let hr = unsafe {
-        CreateAppContainerProfile(
-            name_w.as_ptr(),
-            display_w.as_ptr(),
-            desc_w.as_ptr(),
-            std::ptr::null(),
-            0,
-            &mut sid,
-        )
+    let suffix = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let name = format!("tango.swarm.probe.{suffix}");
+    let root = std::env::temp_dir().join(format!("tango-swarm-probe-{suffix}"));
+    let cwd = root.join("cwd");
+    let scratch = root.join("scratch");
+    let outside = root.join("outside.txt");
+    let cleanup = |sid_text: Option<&str>, name_w: &[u16]| {
+        if let Some(sid_text) = sid_text {
+            revoke_modify(&cwd, sid_text);
+            revoke_traverse(&cwd, sid_text);
+            revoke_modify(&scratch, sid_text);
+            revoke_traverse(&scratch, sid_text);
+        }
+        unsafe {
+            let _ = DeleteAppContainerProfile(name_w.as_ptr());
+        }
+        let _ = std::fs::remove_dir_all(&root);
     };
-    if hr < 0 || sid.is_null() {
-        return false;
+    let name_w = wide(OsStr::new(&name));
+    let result = (|| -> Result<bool, String> {
+        std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;
+        let sid = ensure_profile(&name)?;
+        let sid_text = sid_to_string(sid.0)?;
+        let comspec = env_any(&["ComSpec", "COMSPEC"])
+            .unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into());
+        let program = resolve_program(&comspec);
+        let args = vec![
+            "/C".to_string(),
+            format!(
+                "(echo ok> inside.txt) & (echo bad> \"{}\" 2>nul)",
+                outside.display()
+            ),
+        ];
+        let outcome = launch_in_container(
+            &program,
+            &args,
+            &cwd,
+            &[cwd.clone(), scratch.clone()],
+            &sid,
+            &sid_text,
+        );
+        cleanup(Some(&sid_text), &name_w);
+        match outcome {
+            Ok(execution) if execution.code == 0 => {}
+            Ok(_) => return Ok(false),
+            Err(_) => return Ok(false),
+        }
+        Ok(cwd.join("inside.txt").is_file() && !outside.exists())
+    })();
+    match result {
+        Ok(ok) => ok,
+        Err(_) => {
+            cleanup(None, &name_w);
+            false
+        }
     }
-    unsafe {
-        FreeSid(sid);
-        let _ = DeleteAppContainerProfile(name_w.as_ptr());
-    }
-    true
 }
 
 fn icacls(args: &[String]) -> Result<(), String> {
