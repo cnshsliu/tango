@@ -227,7 +227,7 @@ fn respond(
     body: &[u8],
 ) {
     let mut head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: frame-ancestors 'self' tauri: http://tauri.localhost https://tauri.localhost\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n",
         body.len()
     );
     for header in extra_headers {
@@ -344,6 +344,20 @@ fn handle_connection(
     }
     if request.path == "/favicon.ico" {
         respond(&mut stream, 204, "No Content", "text/plain", &[], b"");
+        return Ok(());
+    }
+
+    // Static shell for embedding (Tauri desktop iframe): contains no data; the page reads its
+    // token from the URL fragment and sends it as Bearer on every API call.
+    if request.method == "GET" && request.path == "/embed" {
+        respond(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            &[],
+            DASHBOARD_HTML.as_bytes(),
+        );
         return Ok(());
     }
 

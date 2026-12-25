@@ -113,8 +113,24 @@ function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replac
 function money(v) { return `¥${Number(v ?? 0).toFixed(2)}`; }
 function time(ms) { if (!ms) return '—'; return new Date(ms).toLocaleTimeString(); }
 
+let embedToken = (() => {
+  const m = /(?:^|[#&])token=([^&]+)/.exec(location.hash || '');
+  if (!m) return '';
+  const token = decodeURIComponent(m[1]);
+  try { sessionStorage.setItem('tango.swarm.token', token); } catch (_) {}
+  history.replaceState(null, '', location.pathname);
+  return token;
+})();
+function authToken() {
+  if (embedToken) return embedToken;
+  try { return sessionStorage.getItem('tango.swarm.token') || ''; } catch (_) { return ''; }
+}
+
 async function rpc(method, params = {}) {
-  const res = await fetch('/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tango-Dashboard': '1' }, body: JSON.stringify({ method, params }) });
+  const headers = { 'Content-Type': 'application/json', 'X-Tango-Dashboard': '1' };
+  const token = authToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch('/api/rpc', { method: 'POST', headers, body: JSON.stringify({ method, params }) });
   const data = await res.json().catch(() => ({ ok: false, error: { message: 'invalid response' } }));
   if (!data.ok) throw new Error((data.error && data.error.message) || 'RPC failed');
   return data.result;

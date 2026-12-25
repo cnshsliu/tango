@@ -1386,6 +1386,12 @@ sidecar; `desktop/package.sh` is tauri's bundler for the Windows setup exe and M
 `.deb`, `.AppImage` and `.rpm`, each built on its own platform (CI's `desktop-bundle` job). The
 frontend is plain ES modules: no bundler, no framework, no npm install.
 
+The rail's 🧩 button embeds the Swarm command center in-window when `swarm.dashboardPort` is
+configured and the Runtime `auth.token` exists: `invoke('swarm_dashboard_url')` builds
+`http://127.0.0.1:<port>/embed#token=<token>`; the embed page sends the fragment token as Bearer
+on API calls. Tauri CSP allows framing only `http://127.0.0.1:*`, and the dashboard's CSP
+`frame-ancestors` allows only itself and Tauri origins.
+
 ## Swarm Runtime
 
 > Phase 1 progress: M0 foundation is complete; M1 collaboration (schema v2–v3), M2 worktree/integration
@@ -1563,10 +1569,13 @@ Setting `swarm.dashboardPort` (non-zero) starts a local-only HTTP dashboard on
 `http://127.0.0.1:<port>/?token=<auth.token>` once to receive an HttpOnly, SameSite=Strict cookie
 (scripts may instead send `Authorization: Bearer <token>`). Cross-origin requests are rejected;
 state-changing calls go through `POST /api/rpc` with `X-Tango-Dashboard: 1` and a strict method
-allowlist (no shutdown/backup/upgrade methods). The page renders Overview, Teams, Tasks,
-Activity, Deliverables, Resources and Approvals views from live Runtime state and proxies user
-actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the UI
-never becomes a second state authority.
+allowlist (no shutdown/backup/upgrade methods). The static shell is also served at `/embed`,
+where dashboard JS accepts the token from the URL fragment (`#token=...`) and sends it as Bearer,
+so the desktop app's rail 🧩 button can embed the command center in-window while CSP
+`frame-ancestors` allows only same-origin and Tauri origins. The page renders Overview, Teams,
+Tasks, Activity, Deliverables, Resources and Approvals views from live Runtime state and proxies
+user actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the
+UI never becomes a second state authority.
 
 ### Secret broker references and HTTP proxy
 

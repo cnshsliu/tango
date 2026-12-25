@@ -521,9 +521,93 @@ pub fn is_release_url(url: &str) -> bool {
         && url.chars().all(|c| c.is_ascii_alphanumeric() || "-._~/:%?=#".contains(c))
 }
 
+/// Resolve the local Swarm dashboard URL for the embedded desktop view.
+///
+/// Reads `swarm.dashboardPort` / optional `swarm.root` from `<home>/config.json` (default
+/// `~/.tango`, overridden by `TANGO_HOME`) and the Runtime's `auth.token`. The token travels in
+/// the URL fragment so it never reaches server logs or the Referer header; the embed page sends
+/// it as a Bearer header. Returns `None` when the dashboard is disabled or not provisioned.
+pub fn swarm_dashboard_url_from(home: &std::path::Path, env_root: Option<&str>) -> Option<String> {
+    let config: Value = std::fs::read(home.join("config.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let port = config
+        .pointer("/swarm/dashboardPort")
+        .and_then(Value::as_u64)?;
+    if port == 0 || port > u16::MAX as u64 {
+        return None;
+    }
+    let root = env_root
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            config
+                .pointer("/swarm/root")
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .unwrap_or_else(|| home.join("swarm"));
+    let token = std::fs::read_to_string(root.join("auth.token"))
+        .ok()?
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return None;
+    }
+    Some(format!("http://127.0.0.1:{port}/embed#token={token}"))
+}
+
+/// The same lookup for the current machine (`HOME`/`USERPROFILE`, `TANGO_HOME`,
+/// `TANGO_SWARM_HOME`).
+pub fn swarm_dashboard_url() -> Option<String> {
+    let default_home = home_dir().map(|h| h.join(".tango"))?;
+    let home = std::env::var("TANGO_HOME")
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or(default_home);
+    let env_root = std::env::var("TANGO_SWARM_HOME").ok();
+    swarm_dashboard_url_from(&home, env_root.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_embedded_swarm_url_uses_fragment_token_and_respects_config() {
+        let home = std::env::temp_dir().join(format!("tango-desktop-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("swarm")).unwrap();
+        assert_eq!(swarm_dashboard_url_from(&home, None), None, "missing config");
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"swarm":{"dashboardPort":0}}"#,
+        )
+        .unwrap();
+        assert_eq!(swarm_dashboard_url_from(&home, None), None, "disabled");
+        std::fs::write(
+            home.join("config.json"),
+            r#"{"swarm":{"dashboardPort":4123}}"#,
+        )
+        .unwrap();
+        assert_eq!(swarm_dashboard_url_from(&home, None), None, "no token yet");
+        std::fs::write(home.join("swarm/auth.token"), "tok-abc123\n").unwrap();
+        assert_eq!(
+            swarm_dashboard_url_from(&home, None).as_deref(),
+            Some("http://127.0.0.1:4123/embed#token=tok-abc123")
+        );
+        let custom = home.join("elsewhere");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::write(custom.join("auth.token"), "evtok").unwrap();
+        assert_eq!(
+            swarm_dashboard_url_from(&home, Some(custom.to_str().unwrap())).as_deref(),
+            Some("http://127.0.0.1:4123/embed#token=evtok")
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn prose_without_markers_is_left_alone() {

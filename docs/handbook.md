@@ -850,9 +850,10 @@ worktrees per task and serial integration into the Swarm branch with conflict re
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
 Approvals). Runtime-managed workers can be launched with `worker.spawn` / stopped with
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
-commands in worktrees with fenced leases and renews them while commands execute. Still pending:
-Tauri embedding of the dashboard, native Tango Session model-worker integration, HTTPS/streaming
-broker proxy support, and Windows kernel sandbox enforcement are still pending; managed worker
+commands in worktrees with fenced leases and renews them while commands execute. The desktop
+window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
+Bearer, CSP restricted to Tauri origins). Still pending: HTTPS/streaming broker proxy support and
+Windows kernel sandbox enforcement; managed worker
 environments are sanitized, broker references never persist/expose values, authorized HTTP broker
 calls inject credentials inside the Runtime, and macOS/Linux workers run under OS-enforced
 write/network confinement with explicit degraded status elsewhere.

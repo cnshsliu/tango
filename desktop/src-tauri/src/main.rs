@@ -111,6 +111,12 @@ async fn check_update() -> Value {
     .unwrap_or_else(|| serde_json::Value::Null)
 }
 
+/// URL of the local Swarm command-center dashboard for the embedded view, if configured.
+#[tauri::command]
+fn swarm_dashboard_url() -> Option<String> {
+    tango_desktop::swarm_dashboard_url()
+}
+
 /// Open a release page or package download in the system's browser. Only this repository's
 /// URLs (see [`tango_desktop::is_release_url`]).
 #[tauri::command]
@@ -281,7 +287,7 @@ fn main() {
             app.manage(backend);
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin, choose_folder, check_update, open_url])
+        .invoke_handler(tauri::generate_handler![start, send, shutdown, restart, markers, brief, save_image, ui_error, tango_bin, choose_folder, check_update, open_url, swarm_dashboard_url])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { .. } = event {
                 // the session ends with the window: serve runs its SessionEnd hooks

@@ -82,6 +82,28 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     );
     assert_eq!(res.status, 401);
 
+    // Embed shell is static HTML only: loadable without auth for the Tauri iframe, API stays
+    // protected, and framing is limited to self + Tauri origins.
+    let res = http(port, "GET /embed HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(res.status, 200);
+    assert!(res.body.contains("embedToken"));
+    assert!(res.body.contains("Tango Swarm Command Center"));
+    assert!(res.headers.contains("frame-ancestors 'self' tauri:"));
+    assert!(!res.headers.contains("X-Frame-Options: DENY"));
+    let res = http(port, "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    assert_eq!(res.status, 401, "embed must not expose the API");
+    let body = json!({ "method": "swarm.list", "params": {} }).to_string();
+    let res = http(
+        port,
+        &format!(
+            "POST /api/rpc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nX-Tango-Dashboard: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert_eq!(res.status, 200);
+    let payload: Value = serde_json::from_str(&res.body).unwrap();
+    assert_eq!(payload["ok"], true);
+
     // Query token bootstraps an HttpOnly SameSite=Strict cookie and redirects.
     let res = http(
         port,
