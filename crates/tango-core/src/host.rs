@@ -275,7 +275,7 @@ impl ToolExec for Toolset {
                     "agent":{"type":"string","description":"Sub-agent name (default explore)"},
                     "description":{"type":"string","description":"Short label, e.g. \"find the auth middleware\""},
                     "prompt":{"type":"string","description":"Complete, self-contained instructions and what to report back"},
-                    "background":{"type":"boolean","description":"Run without waiting (read-only agents only; reasoner always returns its report inline)"}
+                    "background":{"type":"boolean","description":"Run without waiting (any agent except reasoner, which always returns its report inline). The report arrives later as a message; writable background agents share this workspace, so avoid overlapping edits."}
                 },"required":["description","prompt"]}
             }));
         }
@@ -1628,7 +1628,7 @@ fn run_sub(
     if !model_id.is_empty() {
         (ctx.emit)(
             "task_progress",
-            json!({"agent": def.name, "id": id, "taskId": id, "callId": call_id, "step": 0, "tool": "start", "kind": "start", "detail": "", "model": model_id.clone()}),
+            json!({"agent": def.name, "id": id, "taskId": id, "callId": call_id, "step": 0, "tool": "start", "kind": "start", "detail": "", "model": model_id.clone(), "background": background, "sessionId": sid.clone()}),
         );
     }
     let tools = Toolset {
@@ -1695,12 +1695,16 @@ fn run_sub(
             }
         }));
     }
-    if !background {
+    {
         let (emit, name) = (ctx.emit.clone(), def.name.clone());
+        let bg = background;
+        let session = sid.clone();
         let mut step = 0u64;
         let current_model = Arc::new(Mutex::new(model_id.clone()));
         // the run's stable ids: clients file the inline log under `taskId` and bind it to the
-        // parent's ⚙ row by `callId`, so concurrent tasks of one agent keep separate logs
+        // parent's ⚙ row by `callId`, so concurrent tasks of one agent keep separate logs.
+        // Background runs carry `background: true` and their own `sessionId`: clients route
+        // their progress to the Background Center instead of a foreground tool-call row.
         let task_key = id.to_string();
         let call_key = call_id.to_string();
         // known secrets are fixed for the run; every log string goes through them before it
@@ -1714,7 +1718,8 @@ fn run_sub(
                 emit("task_progress", json!({
                     "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "step",
                     "tool": tool, "detail": redact_log(&call_gist(&p["call"]["input"]), &secrets),
-                    "model": model, "log": redact_log(&full, &secrets)
+                    "model": model, "log": redact_log(&full, &secrets),
+                    "background": bg, "sessionId": session
                 }));
             }
             "after_tool" => {
@@ -1723,7 +1728,8 @@ fn run_sub(
                     emit("task_progress", json!({
                         "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "output",
                         "tool": p["call"]["name"], "detail": "", "model": model,
-                        "log": redact_log(&text, &secrets)
+                        "log": redact_log(&text, &secrets),
+                        "background": bg, "sessionId": session
                     }));
                 }
             }
@@ -1734,7 +1740,8 @@ fn run_sub(
                     emit("task_progress", json!({
                         "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "text",
                         "tool": "text", "detail": "", "model": model,
-                        "log": redact_log(&text, &secrets)
+                        "log": redact_log(&text, &secrets),
+                        "background": bg, "sessionId": session
                     }));
                 }
             }
@@ -1745,13 +1752,14 @@ fn run_sub(
                 *current_model.lock().unwrap_or_else(|p| p.into_inner()) = to.to_string();
                 emit("task_progress", json!({
                     "agent": name, "taskId": task_key, "callId": call_key, "step": step, "kind": "model",
-                    "tool": "model", "detail": format!("{from} → {to}"), "model": to
+                    "tool": "model", "detail": format!("{from} → {to}"), "model": to,
+                    "background": bg, "sessionId": session
                 }));
             }
             // A stuck/slow child model request produces retry/error frames only in the child's
             // own bus. Forward the retry line to the parent as a task_progress update so the
-            // live "⚙ task …" row changes from spinner to an explicit stalled/retrying state
-            // instead of looking busy for hours.
+            // live "⚙ task …" row (or a background task's stage line) changes from spinner to an
+            // explicit stalled/retrying state instead of looking busy for hours.
             "retry" => {
                 let reason = p["reason"].as_str().unwrap_or("?");
                 let attempt = p["attempt"].as_u64().unwrap_or(0);
@@ -1765,7 +1773,8 @@ fn run_sub(
                 emit("task_progress", json!({
                     "agent": name, "taskId": task_key, "callId": call_key, "step": step,
                     "kind": "model", "tool": "model", "detail": detail, "model": model,
-                    "log": redact_log(&detail, &secrets)
+                    "log": redact_log(&detail, &secrets),
+                    "background": bg, "sessionId": session
                 }));
             }
             _ => {}

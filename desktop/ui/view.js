@@ -155,6 +155,9 @@ export class Session {
         break;
       }
       case 'task_progress': {
+        // A background task's progress belongs to the Background Center; never rewrite a
+        // foreground tool row with it.
+        if (frame.background) break;
         const t = this.tool(frame.callId);
         if (t) t.text = `task ${frame.agent} · ${frame.step} · ${frame.tool} ${frame.detail ?? ''}`.trim();
         break;

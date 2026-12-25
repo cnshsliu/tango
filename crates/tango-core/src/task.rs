@@ -84,7 +84,7 @@ pub fn description(list: &[SubAgentDef]) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "Delegate a focused task to a sub-agent with a fresh context. It sees none of this conversation, so the prompt must carry every detail it needs (paths, goal, what to report). Only its final report comes back, which keeps this context small. Use it proactively for investigation, review and research; do small, tightly scoped lookups yourself. Use foreground for reasoner: its report always returns in the tool result, even if background was requested. For other read-only agents background: true returns at once; the report arrives later as a message. Read-only agents have no bash: ask them for read/grep/find/ls/web work only, and name the directories to search (a scan of the whole home directory is slow).\nAgents:\n{lines}"
+        "Delegate a focused task to a sub-agent with a fresh context. It sees none of this conversation, so the prompt must carry every detail it needs (paths, goal, what to report). Only its final report comes back, which keeps this context small. Use it proactively for investigation, review and research; do small, tightly scoped lookups yourself. Use foreground for reasoner: its report always returns in the tool result, even if background was requested. For any other agent, background: true returns at once; its progress and report arrive later while you keep working. Background agents share this workspace: a writable background agent (general) can edit files and run commands concurrently, so avoid overlapping edits unless the work is disjoint. Read-only agents have no bash: ask them for read/grep/find/ls/web work only, and name the directories to search (a scan of the whole home directory is slow).\nAgents:\n{lines}"
     )
 }
 
@@ -145,11 +145,9 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
         .and_then(Value::as_str)
         .unwrap_or("");
     let background = input["background"].as_bool().unwrap_or(false);
-    if background && !def.readonly {
-        return error(format!("background tasks must be read-only; \"{name}\" can write. Run it in the foreground."));
-    }
     // A reasoner handoff is a dependency of the very next model request. A detached
-    // worker can outlive that request (or be killed when a one-shot CLI exits).
+    // worker can outlive that request (or be killed when a one-shot CLI exits). Every
+    // other agent — read-only or writable — may run in the background.
     if background && name != "reasoner" {
         return match deps.start(&def, input) {
             Err(e) => error(e),
@@ -178,13 +176,17 @@ pub fn execute(deps: &dyn TaskDeps, input: &Value) -> Value {
 }
 
 #[test]
-fn reasoner_is_joined_but_other_readonly_tasks_can_detach() {
+fn reasoner_is_joined_but_other_tasks_can_detach() {
     use serde_json::json;
     let deps = MockDeps { custom: vec![json!({"name":"reasoner", "readonly":true})] };
     let call = |name: &str| execute(&deps, &json!({"agent":name,"background":true,"prompt":"diagnose"}));
     assert!(call("reasoner")["content"][0]["text"].as_str().unwrap().contains("report:reasoner:diagnose"));
     assert!(call("explore")["content"][0]["text"].as_str().unwrap().contains("started background task"));
-    assert_eq!(call("general")["isError"], true);
+    // A writable agent can detach too: it shares the workspace, its progress and report arrive later.
+    assert!(call("general")["content"][0]["text"].as_str().unwrap().contains("started background task"));
+    assert_eq!(call("general")["isError"], json!(null));
+    let failed_start = execute(&deps, &json!({"agent":"general","background":true,"prompt":"failstart"}));
+    assert_eq!(failed_start["isError"], true);
     let failed = execute(&deps, &json!({"agent":"reasoner","background":true,"prompt":"failrun"}));
     assert_eq!(failed["isError"], true);
 }

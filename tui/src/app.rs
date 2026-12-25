@@ -780,6 +780,17 @@ struct TaskLogEntry {
     text: String,
 }
 
+/// The latest visible stage of a running background `task` sub-agent, fed by
+/// `task_progress` frames whose `background` flag is true. Keyed by the child's
+/// session id (the Background Center worker id), so it can appear on the
+/// `/tasks` row without touching a foreground `⚙ task` chat line.
+#[derive(Clone, Default)]
+struct BgProgress {
+    agent: String,
+    task_id: String,
+    stage: String,
+}
+
 /// Strip terminal escape sequences (CSI / OSC) and stray carriage returns from sub-agent
 /// log text, expand tabs and drop other control chars, so wrapping and width math see only
 /// what the panel actually draws.
@@ -3943,6 +3954,8 @@ pub struct App {
     /// per-task inline logs of `task` sub-agents, keyed by the task id on their ⚙ line;
     /// accumulated from the first task_progress frame, so a log survives the panel closing
     task_logs: std::collections::HashMap<String, TaskLog>,
+    /// latest stage of each running background task worker, keyed by its child session id
+    background_progress: std::collections::HashMap<String, BgProgress>,
     /// task keys whose inline log window is open under their ⚙ row
     task_log_open: Vec<String>,
     /// of those, the ones grown past the default strip by their expand button
@@ -4356,6 +4369,7 @@ impl App {
             chat_scroll_offset: 0,
             chat_inner_w: 0,
             task_logs: std::collections::HashMap::new(),
+            background_progress: std::collections::HashMap::new(),
             task_log_open: Vec::new(),
             task_log_expanded_keys: Vec::new(),
             task_log_areas: Vec::new(),
@@ -4624,6 +4638,7 @@ impl App {
         self.lines = keep; // the "resuming…/new session" notice just pushed
         // The next serve can reuse task ids, starting at t1.
         self.task_logs.clear();
+        self.background_progress.clear();
         self.task_log_open.clear();
         self.task_log_expanded_keys.clear();
         self.task_log_areas.clear();
@@ -6027,6 +6042,14 @@ impl App {
         };
     }
 
+    /// The latest stage line of a running background task worker, if its child emitted
+    /// progress this session. Keyed by the worker's child session id.
+    fn background_progress_stage(&self, it: &BgWorkItem) -> Option<&str> {
+        let sid = it.session_id.as_deref()?;
+        let p = self.background_progress.get(sid)?;
+        (!p.stage.trim().is_empty()).then_some(p.stage.as_str())
+    }
+
     /// The one-line chat notice for a live finish: ✓ for Done, ✗ for Failed/Stopped/Unknown,
     /// the display id and the redacted title — never the log. Redacted like the other
     /// notices serve sends, so a title that echoed a secret is not shown raw.
@@ -6135,6 +6158,9 @@ impl App {
         let notice = (was_live && !duplicate && frame_notice)
             .then(|| Self::background_finish_notice(&item));
         let done = item.status == BgStatus::Done;
+        if let Some(sid) = &item.session_id {
+            self.background_progress.remove(sid);
+        }
         self.background_items.insert(uid, item);
         self.background_keep_selection(sel);
         if let Some(text) = notice {
@@ -16990,10 +17016,56 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             tool.clone()
                         },
                         step,
-                        text,
+                        text: text.clone(),
                     };
                     self.push_task_log(&key, agent.clone(), entry);
                 }
+                if tp.background {
+                    // A detached run's stage belongs to the Background Center, never to a
+                    // foreground ⚙ line: record the latest stage under the child session id.
+                    let stage = match kind {
+                        TaskLogKind::Start => Some(
+                            tr!("启动{on}" | "starting{on}")
+                                .trim_start()
+                                .to_string(),
+                        ),
+                        TaskLogKind::Step => Some(
+                            tr!(
+                                "第{}步 {} {}" | "step {} {} {}",
+                                step,
+                                tool,
+                                detail
+                            )
+                            .trim_end()
+                            .to_string(),
+                        ),
+                        TaskLogKind::Model => {
+                            let d = tp.detail.clone().unwrap_or_default();
+                            Some(if d.is_empty() { model.clone() } else { d })
+                        }
+                        TaskLogKind::Text => text
+                            .lines()
+                            .next()
+                            .map(|line| line.chars().take(60).collect::<String>())
+                            .filter(|s| !s.trim().is_empty()),
+                        TaskLogKind::Output => None,
+                    };
+                    let map_key = tp
+                        .session_id
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| key.clone());
+                    let prog = self.background_progress.entry(map_key).or_default();
+                    prog.agent = agent.clone();
+                    prog.task_id = key.clone();
+                    if let Some(stage) = stage {
+                        prog.stage = stage;
+                    }
+                }
+                // Background runs also keep their launch row alive: the parent's tool call
+                // line (matched by callId) shows the latest step and can open the same inline
+                // log window; without a callId they leave chat lines alone.
+                if !tp.background || !id.is_empty() {
                 // the ⚙ line every task runs on: by tool call id when the host sends it,
                 // else an unclaimed ⚙ row for that agent (or the one already bound to this
                 // task), so two concurrent runs of one agent never share a row
@@ -17059,6 +17131,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         };
                         line.text = text.trim_end().to_string();
                     }
+                }
                 }
             }
             // chat-line notices from serve (warnings, goal/subtask status) — never part of a stream
@@ -22881,7 +22954,13 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             let icon = Self::background_status_icon(it.status, self.ascii);
                             let kind = Self::background_kind_label(it.kind);
                             let unread = if it.unread { "• " } else { "" };
-                            let line = format!("{marker}{icon} {kind} {unread}{}", it.title);
+                            let mut line = format!("{marker}{icon} {kind} {unread}{}", it.title);
+                            if it.status == BgStatus::Running
+                                && let Some(stage) = self.background_progress_stage(it)
+                            {
+                                line.push_str(" · ");
+                                line.push_str(stage);
+                            }
                             let tone = if selected {
                                 Tone::Badge
                             } else if it.status == BgStatus::Running {
@@ -26232,6 +26311,83 @@ mod tests {
                 .iter()
                 .any(|l| l.text.starts_with("⚙ task explore · find"))
         );
+    }
+
+    #[test]
+    fn background_task_progress_updates_launch_row_and_center_stage() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        // the parent's `task` tool row this background run was launched from
+        app.frame(
+            json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        let mut started = bg_item("worker:p:sess-9", "sess-9", "task", "task:general build", "/w", "running");
+        started["sessionId"] = json!("sess-9");
+        app.frame(
+            json!({"type": "background", "event": "started", "item": started, "pendingReconcile": false}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"general","step":2,
+                "tool":"bash","detail":"cargo test","kind":"step","model":"m","log":"cargo test --workspace",
+                "background":true,"sessionId":"sess-9"}),
+            &mut serve,
+        );
+        let line = app
+            .lines
+            .iter()
+            .find(|l| l.tool_id.as_deref() == Some("c1"))
+            .expect("the launch row stays visible");
+        assert_eq!(line.text, "⚙ task general · m · 第2步 bash cargo test");
+        assert_eq!(line.task_id.as_deref(), Some("t1"), "its inline log binds to the child task");
+        let it = &app.background_items["worker:p:sess-9"];
+        assert_eq!(app.background_progress_stage(it), Some("第2步 bash cargo test"));
+        assert_eq!(app.task_logs["t1"].entries.len(), 1);
+        // the stage is drawn on the Background Center row itself
+        {
+            use ratatui::{Terminal, backend::TestBackend};
+            app.serve_cwd = Some("/w".into());
+            app.background_manage = true;
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| app.draw(f)).unwrap();
+            let screen: String = (0..30)
+                .map(|y| {
+                    (0..100)
+                        .map(|x| term.backend().buffer()[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                screen.replace(' ', "").contains("第2步bashcargotest"),
+                "stage missing from panel screen:\n{screen}"
+            );
+            if let Ok(dir) = std::env::var("TANGO_TUI_SHOT_DIR") {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(
+                    std::path::Path::new(&dir).join("background-task-progress.txt"),
+                    &screen,
+                );
+            }
+        }
+        // a public text stage replaces the latest step with its first line
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"general","step":2,
+                "tool":"text","detail":"","kind":"text","model":"m","log":"Tests are green now\nnext: commit",
+                "background":true,"sessionId":"sess-9"}),
+            &mut serve,
+        );
+        let it = &app.background_items["worker:p:sess-9"];
+        assert_eq!(app.background_progress_stage(it), Some("Tests are green now"));
+        // finishing clears the live stage
+        let mut finished = bg_item("worker:p:sess-9", "sess-9", "task", "task:general build", "/w", "done");
+        finished["sessionId"] = json!("sess-9");
+        app.frame(
+            json!({"type": "background", "event": "finished", "pendingReconcile": false, "item": finished}),
+            &mut serve,
+        );
+        assert!(app.background_progress.get("sess-9").is_none());
     }
 
     #[test]

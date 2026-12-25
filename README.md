@@ -61,7 +61,9 @@ conversation, `/undo` `/redo` walk the turn history, `/fork` continues a point a
 The log is append-only; nothing is lost going back.
 
 **🤖 Sub-agents and background work** — `task` runs a reviewer (or any role) in a fresh context and
-returns only its report; `/bg` and `/subagent` work in a separate worktree while you keep typing;
+returns only its report; any agent except `reasoner` can run with `background: true`, streaming its
+live stage and logs into the Background Center while the model keeps working; `/bg` and `/subagent`
+work in a separate worktree while you keep typing;
 the Background Center (`/tasks`) gathers all background work — shell processes, `/bg`,
 `/subagent`, task workers — into one panel with running/unread/history sections, a restart-proof
 history and an unread badge; a background finish marked `continue` is reconciled by one batched

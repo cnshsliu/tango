@@ -293,8 +293,9 @@ runs of the same agent — each keep their own log under their own line. Private
 
 - `explore` is read-only. The model sends it to search the codebase, explain how something
   works, review a change or research the web, so that dozens of file reads never fill your
-  session's context. It can run in the background: the model keeps working, and the report
-  arrives later. A `⑂ 后台 explore … 完成` notice tells you when.
+  session's context. It can run in the background: the model keeps working, its launch row
+  and `/tasks` row show the live stage, and the report arrives later. A `⑂ 后台 explore … 完成`
+  notice tells you when.
 - A configured read-only `reasoner` returns its report before the main model continues, even if
   the model asks for background execution. This keeps a one-shot run from exiting before the
   second opinion arrives. A missing or interrupted report is a failure, not a completed handoff.
@@ -313,8 +314,12 @@ runs of the same agent — each keep their own log under their own line. Private
   the parent turn's remaining deadline and by Ctrl+C, even when their own network/protocol
   timeouts are longer. Ctrl+C still stops everything at once.
 - `general` can edit files and run commands in your current directory. It goes through the
-  same permission prompts as the main session. In plan mode and `readonly` mode the model
-  can only use read-only sub-agents.
+  same permission prompts as the main session. It can also run in the background
+  (`background: true`): the launch returns immediately, its progress steps update the launch
+  row and the Background Center (latest stage and full log tail), and its report arrives later
+  as a message. Background writable agents share this checkout
+  with you and each other, so keep their edits disjoint. In plan mode and `readonly` mode the
+  model can only use read-only sub-agents.
 
 To get a sub-agent, just ask ("use explore to find every caller of X", "review this diff with a
 sub-agent"). Each run is saved as its own session. They are hidden from the `/resume` list; the
@@ -346,7 +351,9 @@ can be thrown away.
 `/subagent` was called `/subtask` before; the old name still works but is no longer offered.
 
 Both kinds show up in `/tasks` — the Background Center — with their status (`running`, `done`,
-`failed`, `stopped`) and session id. The panel groups the work into Running, unread finished and
+`failed`, `stopped`) and session id. Running `task` workers also show their latest live stage
+(for example `第3步 bash cargo test` or a short public text update) from `task_progress`, while
+their full run stays in the session log. The panel groups the work into Running, unread finished and
 History (running items always show; history defaults to this directory, `d` widens it to every
 directory, `f` filters by status). History is replayed on restart through the quiet startup
 refresh, so last session's finished and failed work is still there — never as running, and

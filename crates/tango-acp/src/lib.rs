@@ -546,7 +546,19 @@ impl Adapter {
             ),
             Frame::TaskProgress(t) => self.extension(
                 "task_progress",
-                json!({"callId": t.call_id, "agent": t.agent, "step": t.step, "tool": t.tool, "detail": t.detail}),
+                json!({
+                    "callId": t.call_id,
+                    "taskId": t.task_id,
+                    "agent": t.agent,
+                    "step": t.step,
+                    "tool": t.tool,
+                    "detail": t.detail,
+                    "model": t.model,
+                    "kind": t.kind,
+                    "log": t.log,
+                    "background": t.background,
+                    "sessionId": t.session_id,
+                }),
             ),
             Frame::CwdMissing(c) => self.extension("cwd_missing", json!({"cwd": c.cwd, "dirs": c.dirs})),
             Frame::TrustRequest(t) => self.extension("trust_request", json!({"root": t.root})),
@@ -1394,6 +1406,26 @@ mod tests {
             "type": "tool_result", "call": {"id": "c2", "name": "bash", "input": {}}, "isError": true, "output": "boom"
         }))));
         assert_eq!(l[0]["params"]["update"]["fields"]["status"], "failed");
+    }
+
+    #[test]
+    fn a_task_progress_extension_carries_background_and_log_fields() {
+        let mut a = started();
+        let l = lines(&a.on_frame(&Frame::from_json(json!({
+            "type": "task_progress", "callId": "c1", "taskId": "t1", "agent": "general",
+            "step": 2, "tool": "bash", "detail": "cargo test", "model": "m",
+            "kind": "step", "log": "cargo test --workspace", "background": true, "sessionId": "sub-9"
+        }))));
+        assert_eq!(l.len(), 1, "{l:?}");
+        assert_eq!(l[0]["method"], "_tango/event");
+        assert_eq!(l[0]["params"]["event"], "task_progress");
+        let f = &l[0]["params"]["frame"];
+        assert_eq!(f["background"], true);
+        assert_eq!(f["sessionId"], "sub-9");
+        assert_eq!(f["taskId"], "t1");
+        assert_eq!(f["kind"], "step");
+        assert_eq!(f["model"], "m");
+        assert_eq!(f["log"], "cargo test --workspace");
     }
 
     #[test]

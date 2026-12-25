@@ -612,11 +612,15 @@ Frames: `hello` (session/model/tools/context, `effort`, `language`, `goal`, `flo
 Every `task_progress` carries `taskId` (the host's per-run id, `t1`, `t2`, …) and `callId` (the
 parent's `task` tool-call id), plus `kind`: `start`, `step` (a tool call, `tool` = tool name),
 `output` (that call's text result), `text` (the child's public assistant text) or `model` (a
-failover, `detail` = `from → to`). `log` holds the full redacted text of a `step`, `output` or
+failover, `detail` = `from → to`). `background` is true for a detached (`background: true`) run,
+and `sessionId` is the child's own session id. `log` holds the full redacted text of a `step`, `output` or
 `text` event without a separate task-log character limit; `detail` stays the short one-line gist (also
 redacted). `output` and `text` events only append to the TUI's inline log — they never replace
 the live `⚙ task` step line. Private reasoning (`thinking` / `reasoning_content`), `tool_use`
-blocks and non-text tool payloads (images, structured data) are never emitted in `task_progress`) →
+blocks and non-text tool payloads (images, structured data) are never emitted in `task_progress`;
+a background run's progress updates its launch row and the Background Center row (with its live
+stage and inline log), never another foreground task line. ACP
+passes these fields through as the `_meta.tango.task_progress` extension. →
 `message` → `turn_end` (usage, context window/tokens, running cost, plus `main` — false for a quiet
 harness call on a borrowed lane — `seconds`, that model request's own wall time, and `modelId`) →
 `result`
@@ -978,8 +982,14 @@ through the entire result. Switching sessions clears the logs. ANSI/control sequ
 A configured read-only `reasoner` always runs in the foreground, even with `background:true`.
 The next parent model request receives the report as the `task` result, not a launch receipt.
 An interrupted, truncated or empty report is not a successful handoff. The normal interrupt and
-round cap still apply. Other read-only agents can still run in the background. Session totals
-include completed child input, output, cache reads and cost, without enlarging the parent's context
+round cap still apply. Every other agent — read-only (`explore`, a custom read-only role) or
+writable (`general`) — can run in the background: the launch returns at once, `task_progress`
+frames stream each stage (with `background: true` and the child's `sessionId`, including the
+child's public text and retry notifications), the Background Center shows the live stage on the
+worker's row and keeps its log, and the final report arrives later as a message. Writable
+background agents share the current workspace and the same permission gate as a foreground run,
+so avoid overlapping edits unless their work is disjoint; plan and `readonly` modes still allow
+only read-only sub-agents. Session totals include completed child input, output, cache reads and cost, without enlarging the parent's context
 estimate by the child's tokens. A foreground `reasoner` is also bounded by `reasonerTimeoutSeconds`
 (default 120, a positive number): a wedged call is cancelled after that, the parent turn continues
 with an error naming the timeout, and only the usage received by the deadline is charged — a late

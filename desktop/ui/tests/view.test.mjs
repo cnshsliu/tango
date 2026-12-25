@@ -78,6 +78,25 @@ test('a result without a started line still appends one (a resumed session)', ()
   assert.equal(s.lines[0].status, 'failed');
 });
 
+test('background task progress never rewrites a foreground task row', () => {
+  const s = new Session();
+  s.apply({ type: 'stream', event: { type: 'tool_call_start', id: 'c9', name: 'task' } });
+  s.apply({ type: 'task_progress', callId: 'c9', agent: 'general', step: 2, tool: 'bash', detail: 'ls' });
+  assert.equal(s.tool('c9').text, 'task general · 2 · bash ls');
+  s.apply({
+    type: 'task_progress',
+    callId: 'c9',
+    taskId: 't1',
+    agent: 'general',
+    step: 3,
+    tool: 'bash',
+    detail: 'cargo test',
+    background: true,
+    sessionId: 'sub-9',
+  });
+  assert.equal(s.tool('c9').text, 'task general · 2 · bash ls', 'background progress is ignored here');
+});
+
 test('turn_end carries cost and context, notice and error become lines', () => {
   const s = new Session();
   s.apply({ type: 'turn_end', totalCostUsd: 0.25, contextTokens: 900, contextWindow: 200000 });

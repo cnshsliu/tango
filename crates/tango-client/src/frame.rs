@@ -283,6 +283,11 @@ pub struct TaskProgress {
     /// the full, already-redacted log text for this event — the whole command, the tool
     /// output, or the child's public text; `detail` stays the short one-line gist
     pub log: Option<String>,
+    /// true for a `background: true` task: its progress belongs to the Background Center,
+    /// not to a live foreground tool-call row
+    pub background: bool,
+    /// the child's own session id (also the Background Center worker item id)
+    pub session_id: Option<String>,
 }
 
 impl TaskProgress {
@@ -297,6 +302,8 @@ impl TaskProgress {
             model: text(v, "model"),
             kind: text(v, "kind"),
             log: text(v, "log"),
+            background: flag(v, "background").unwrap_or(false),
+            session_id: text(v, "sessionId"),
         }
     }
 }
@@ -717,10 +724,14 @@ mod tests {
         let Frame::TaskProgress(tp) = Frame::from_json(json!({"type":"task_progress","callId":"c","agent":"explore","step":3,"tool":"grep","detail":"find it"})) else { panic!() };
         assert_eq!((tp.step, tp.agent.as_deref(), tp.tool.as_deref()), (Some(3), Some("explore"), Some("grep")));
         assert_eq!((tp.task_id.as_deref(), tp.kind.as_deref(), tp.log.as_deref()), (None, None, None));
+        assert!(!tp.background && tp.session_id.is_none());
         let Frame::TaskProgress(tp) = Frame::from_json(json!({"type":"task_progress","callId":"c","taskId":"t2","agent":"explore","step":4,"tool":"bash","detail":"ls","kind":"output","log":"a\nb"})) else { panic!() };
         assert_eq!(tp.task_id.as_deref(), Some("t2"));
         assert_eq!(tp.kind.as_deref(), Some("output"));
         assert_eq!(tp.log.as_deref(), Some("a\nb"));
+        let Frame::TaskProgress(tp) = Frame::from_json(json!({"type":"task_progress","callId":"cbg","taskId":"t3","agent":"general","step":1,"tool":"bash","kind":"step","background":true,"sessionId":"sub-9"})) else { panic!() };
+        assert!(tp.background);
+        assert_eq!(tp.session_id.as_deref(), Some("sub-9"));
 
         let Frame::TrustRequest(tr) = Frame::from_json(json!({"type":"trust_request","root":"/p","keys":["a","b"],"files":["x"]})) else { panic!() };
         assert_eq!(tr.root.as_deref(), Some("/p"));
