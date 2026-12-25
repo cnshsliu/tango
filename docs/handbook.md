@@ -863,9 +863,9 @@ commands in worktrees with fenced leases and renews them while commands execute.
 window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
 Bearer, CSP restricted to Tauri origins). Managed worker environments are sanitized, broker
 references never persist/expose values, authorized HTTP/HTTPS broker requests inject credentials
-only inside the Runtime with redirects disabled and bounded responses, and macOS/Linux workers run
-under OS-enforced write/network confinement with explicit degraded status elsewhere (Windows
-kernel sandbox enforcement remains pending).
+only inside the Runtime with redirects disabled and bounded responses, and macOS/Linux/Windows
+workers run under OS-enforced write/network confinement (with explicit degraded status where the
+native mechanism is unavailable).
 
 ## Using Tango inside an editor (ACP)
 

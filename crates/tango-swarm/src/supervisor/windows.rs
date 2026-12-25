@@ -5,13 +5,12 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::sync::Arc;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    CloseHandle, SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_APPEND_DATA, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_ALWAYS,
@@ -189,7 +188,7 @@ fn open_log(path: &Path) -> Result<OwnedHandle, SupervisorError> {
             io::Error::last_os_error()
         )));
     }
-    let _ = crate::win_acl::restrict_file_permissions(path, 0o600);
+    let _ = crate::paths::restrict_file_permissions(path, 0o600);
     Ok(owned)
 }
 
@@ -322,7 +321,6 @@ pub(crate) fn spawn(
         )));
     }
     let pid = process_info.dwProcessId;
-    let _ = GetLastError();
     let _ = spec;
     Ok((
         PlatformChild { process },

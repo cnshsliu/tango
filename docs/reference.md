@@ -1395,8 +1395,9 @@ on API calls. Tauri CSP allows framing only `http://127.0.0.1:*`, and the dashbo
 ## Swarm Runtime
 
 > Phase 1 progress: M0 foundation is complete; M1 collaboration (schema v2–v3), M2 worktree/integration
-> delivery, M3 governance/CLI controls and the token-authenticated local Web Dashboard are implemented
-> in `tango_swarm`. Real worker-session spawning and OS sandbox enforcement are still pending.
+> delivery, M3 governance/CLI/TUI controls, the token-authenticated local Web Dashboard and its
+> Tauri embedding, worker supervision/sandboxing, secret broker and crash/restore drills are
+> implemented in `tango_swarm`.
 
 The Phase 1 foundation is a separate local process, `tango-swarm-runtime` (crate
 `crates/tango-swarm`, library `tango_swarm`). It owns a single root directory (`--root`, else
@@ -1591,9 +1592,15 @@ process id, and `worker.list {swarmId}` shows members' supervised process ids. M
 processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
 host credential variables such as API keys are never inherited. Worker commands run inside an
 OS-enforced sandbox when available: macOS `sandbox-exec` (writes confined to worktree, common Git
-dir and temp; network denied) and Linux bubblewrap (`bwrap`, network namespace unshared); other
-platforms/environments report degraded status via `sandbox.status` and high-risk tasks are
-refused instead of run unsandboxed. Deliverable evidence records `sandbox {confined, backend,
+dir and temp; network denied), Linux bubblewrap (`bwrap`, network namespace unshared), and Windows
+AppContainer (`__sandbox_exec` helper creates a per-invocation AppContainer profile with no network
+capabilities, grants the AppContainer SID Modify only on the worktree, common Git dir and scratch
+temp directory, grants traverse/read-execute for ancestors and non-system program directories, and
+revokes the ACLs/deletes the profile after exit). All three deny reading sibling member worktrees
+(macOS profile deny + own-cwd allow; Linux hides sibling worktree dirs with tmpfs mounts; Windows
+AppContainer ACLs never grant them). Environments where the native mechanism is
+unavailable (for example containers without unprivileged namespaces) report degraded status via
+`sandbox.status` and high-risk tasks are refused instead of run unsandboxed. Deliverable evidence records `sandbox {confined, backend,
 available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,

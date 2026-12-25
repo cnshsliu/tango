@@ -2,7 +2,9 @@
 //! migration with rollback, and offline rollback to the pre-upgrade backup.
 
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
+#[cfg(unix)]
+use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 

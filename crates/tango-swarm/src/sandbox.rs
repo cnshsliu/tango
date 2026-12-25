@@ -59,7 +59,7 @@ fn probe_available() -> bool {
         }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
-            false
+            crate::sandbox_win::probe()
         }
     })
 }
@@ -83,7 +83,7 @@ pub fn status() -> SandboxStatus {
     #[cfg(target_os = "linux")]
     let backend = "bwrap".to_string();
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let backend = "none".to_string();
+    let backend = "appcontainer".to_string();
     let mut enforced = Vec::new();
     let mut degraded = Vec::new();
     if available {
@@ -95,6 +95,13 @@ pub fn status() -> SandboxStatus {
             "bwrap" => {
                 enforced.push("filesystem write confined to worktree/git-common/temp".to_string());
                 enforced.push("network namespace unshared (network denied)".to_string());
+            }
+            "appcontainer" => {
+                enforced.push(
+                    "AppContainer filesystem access confined to worktree/git-common/temp"
+                        .to_string(),
+                );
+                enforced.push("AppContainer network capabilities denied".to_string());
             }
             _ => {}
         }
@@ -150,6 +157,57 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn worktrees_root(cwd: &Path) -> Option<PathBuf> {
+    let cwd = canonical_or_self_for_any(cwd);
+    for ancestor in cwd.ancestors() {
+        if ancestor.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn canonical_or_self_for_any(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Sibling worktree directories that must be hidden from a sandboxed worker.
+#[cfg(target_os = "linux")]
+fn hidden_worktrees(cwd: &Path) -> Vec<PathBuf> {
+    let Some(root) = worktrees_root(cwd) else {
+        return Vec::new();
+    };
+    let cwd = canonical_or_self_for_any(cwd);
+    let mut hidden = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let canonical = canonical_or_self_for_any(&path);
+            if cwd.starts_with(&canonical) {
+                if let Ok(tasks) = std::fs::read_dir(&path) {
+                    for task in tasks.flatten() {
+                        let task_path = task.path();
+                        if task_path.is_dir() {
+                            let canonical_task = canonical_or_self_for_any(&task_path);
+                            if !cwd.starts_with(&canonical_task) {
+                                hidden.push(task_path);
+                            }
+                        }
+                    }
+                }
+            } else {
+                hidden.push(path);
+            }
+        }
+    }
+    hidden
+}
+
 #[cfg(target_os = "macos")]
 fn macos_profile(cwd: &Path) -> String {
     let mut allow = vec![
@@ -166,10 +224,18 @@ fn macos_profile(cwd: &Path) -> String {
     }
     allow.sort();
     allow.dedup();
-    format!(
+    let mut profile = format!(
         "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\") (subpath {}))",
         allow.join(") (subpath ")
-    )
+    );
+    if let Some(worktrees) = worktrees_root(cwd) {
+        profile.push_str(&format!(
+            "(deny file-read* (subpath {}))(allow file-read* (subpath {}))",
+            quote_profile_path(&worktrees),
+            quote_profile_path(&canonical_or_self(cwd))
+        ));
+    }
+    profile
 }
 
 /// Runs an executable directly inside the OS sandbox (no shell parsing), preserving argument
@@ -210,11 +276,43 @@ pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, 
             if cwd_text != temp_text && !cwd_text.starts_with(&temp_text) {
                 cmd.args(["--bind", "/tmp", "/tmp"]);
             }
+            for hidden in hidden_worktrees(cwd) {
+                let hidden_text = hidden.display().to_string();
+                cmd.args(["--tmpfs", &hidden_text]);
+            }
             cmd.args(["--chdir", &cwd_text, program]).args(args);
             return (cmd, true);
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    if available {
+        if let Ok(exe) = std::env::current_exe() {
+            use sha2::{Digest, Sha256};
+            let normalized = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+            let digest = format!("{:x}", Sha256::digest(normalized.to_string_lossy().as_bytes()));
+            let tag = &digest[..16];
+            let unique = format!("{tag}.{}", std::process::id());
+            let scratch = std::env::temp_dir().join(format!("tango-swarm-tmp-{unique}"));
+            let _ = std::fs::create_dir_all(&scratch);
+            let mut cmd = Command::new(exe);
+            cmd.arg("__sandbox_exec")
+                .arg("--profile")
+                .arg(format!("tango.swarm.{unique}"))
+                .arg("--cwd")
+                .arg(cwd)
+                .arg("--writable")
+                .arg(cwd)
+                .arg("--writable")
+                .arg(&scratch);
+            if let Some(git_dir) = git_common_dir(cwd) {
+                cmd.arg("--writable").arg(git_dir);
+            }
+            cmd.env("TEMP", &scratch).env("TMP", &scratch);
+            cmd.arg("--").arg(program).args(args);
+            return (cmd, true);
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let _ = available;
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -227,8 +325,28 @@ pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, 
 pub fn shell_command(command: &str, cwd: &Path) -> (Command, bool) {
     #[cfg(windows)]
     {
+        if probe_available() {
+            let comspec = {
+                let mut value = None;
+                for key in ["ComSpec", "COMSPEC"] {
+                    if let Ok(v) = std::env::var(key) {
+                        if !v.is_empty() {
+                            value = Some(v);
+                            break;
+                        }
+                    }
+                }
+                value.unwrap_or_else(|| r"C:\Windows\System32\cmd.exe".into())
+            };
+            let args = vec!["/C".to_string(), command.to_string()];
+            let (cmd, confined) = program_command(&comspec, &args, cwd);
+            if confined {
+                return (cmd, true);
+            }
+        }
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", command]);
+        let _ = cwd;
         return (cmd, false);
     }
     #[cfg(not(windows))]

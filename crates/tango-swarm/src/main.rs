@@ -27,6 +27,17 @@ const EXIT_VERIFY: i32 = 4;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("__sandbox_exec") {
+        #[cfg(windows)]
+        {
+            std::process::exit(tango_swarm::sandbox_win::run(&args[1..]));
+        }
+        #[cfg(not(windows))]
+        {
+            eprintln!("tango-swarm-runtime: __sandbox_exec is only available on Windows");
+            std::process::exit(2);
+        }
+    }
     match cli::parse(&args) {
         ParseOutcome::Help => {
             print!("{}", cli::help_text());
@@ -348,7 +359,10 @@ fn run_doctor(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
         Ok(text) => {
             let token = text.trim();
             let valid = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+            #[cfg(unix)]
             let mut private = true;
+            #[cfg(not(unix))]
+            let private = true;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -860,41 +874,51 @@ fn run_worker_agent_once(
 }
 
 fn prepare_agent_home(task_id: &str) -> Option<PathBuf> {
+    let source = match std::env::var("TANGO_HOME") {
+        Ok(value) if !value.is_empty() => PathBuf::from(value),
+        _ => {
+            #[cfg(unix)]
+            let home = PathBuf::from(std::env::var("HOME").ok()?);
+            #[cfg(not(unix))]
+            let home = PathBuf::from(std::env::var("USERPROFILE").ok()?);
+            home.join(".tango")
+        }
+    };
+    let dir = std::env::temp_dir().join(format!("tango-swarm-agent-{task_id}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).ok()?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let source = match std::env::var("TANGO_HOME") {
-            Ok(value) if !value.is_empty() => PathBuf::from(value),
-            _ => PathBuf::from(std::env::var("HOME").ok()?).join(".tango"),
-        };
-        let dir = std::env::temp_dir().join(format!("tango-swarm-agent-{task_id}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok()?;
         let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-        for name in [
-            "config.json",
-            "models.json",
-            "local-models.json",
-            "gateways.json",
-        ] {
-            let src = source.join(name);
-            if src.is_file() {
-                let _ = std::fs::copy(&src, dir.join(name));
-            }
+    }
+    for name in [
+        "config.json",
+        "models.json",
+        "local-models.json",
+        "gateways.json",
+    ] {
+        let src = source.join(name);
+        if src.is_file() {
+            let _ = std::fs::copy(&src, dir.join(name));
         }
-        // The credential file stays in the user's home and is linked read-only from the
-        // isolated agent home, so model keys are available without copying or mutating them.
-        let env_src = source.join("env");
-        if env_src.is_file() {
+    }
+    let env_src = source.join("env");
+    if env_src.is_file() {
+        #[cfg(unix)]
+        {
+            // The credential file stays in the user's home and is linked read-only from the
+            // isolated agent home, so model keys are available without copying or mutating them.
             let _ = std::os::unix::fs::symlink(&env_src, dir.join("env"));
         }
-        Some(dir)
+        #[cfg(not(unix))]
+        {
+            // On Windows the AppContainer only receives access to the isolated temp home; copy
+            // the credential file there (cleaned up with the temp directory after the run).
+            let _ = std::fs::copy(&env_src, dir.join("env"));
+        }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = task_id;
-        None
-    }
+    Some(dir)
 }
 
 fn run_worker_invocation(

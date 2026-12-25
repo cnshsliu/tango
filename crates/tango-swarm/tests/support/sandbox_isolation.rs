@@ -107,12 +107,25 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         .to_string();
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
+    let other_worktree = root_path
+        .join("worktrees")
+        .join("other-swarm")
+        .join("other-task");
+    std::fs::create_dir_all(&other_worktree).unwrap();
+    let other_secret = other_worktree.join("secret.txt");
+    std::fs::write(&other_secret, "TOP-SECRET-OTHER-WORKTREE\n").unwrap();
+    let secret_path = other_secret.display().to_string();
     let command = if cfg!(windows) {
-        "powershell -NoProfile -Command \"$a = if ($null -eq $env:TKNET_API_KEY) { 'missing' } else { 'leak' }; $b = if ($null -eq $env:TANGO_TEST_SECRET) { 'missing' } else { 'leak' }; Set-Content -Path probe.txt -Value ($a + '|' + $b)\" && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe".to_string()
+        let escaped_path = repo.join("escape.txt").display().to_string().replace('\'', "''");
+        let secret_path = secret_path.replace('\'', "''");
+        format!(
+            "powershell -NoProfile -Command \"$a = if ($null -eq $env:TKNET_API_KEY) {{ 'missing' }} else {{ 'leak' }}; $b = if ($null -eq $env:TANGO_TEST_SECRET) {{ 'missing' }} else {{ 'leak' }}; Set-Content -Path probe.txt -Value ($a + '|' + $b); try {{ Set-Content -Path '{escaped_path}' -Value 'escaped' -ErrorAction Stop }} catch {{}}; $r = try {{ Get-Content -Path '{secret_path}' -ErrorAction Stop }} catch {{ 'blocked' }}; Set-Content -Path read-probe.txt -Value $r\" && git add probe.txt read-probe.txt && git -c user.name=w -c user.email=w@local commit -m probe"
+        )
     } else {
         format!(
-            "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
-            repo.join("escape.txt").display()
+            "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && (cat '{}' 2>/dev/null || echo blocked) > read-probe.txt && git add probe.txt read-probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
+            repo.join("escape.txt").display(),
+            secret_path
         )
     };
     c.request(
@@ -161,6 +174,11 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         assert!(
             !repo.join("escape.txt").exists(),
             "sandbox allowed worker write outside worktree"
+        );
+        assert_eq!(
+            git(&repo, &["show", &format!("{branch}:read-probe.txt")]).trim(),
+            "blocked",
+            "sandbox allowed worker to read another member's worktree"
         );
     } else {
         assert!(!sandbox["degradedReasons"].as_array().unwrap().is_empty());
