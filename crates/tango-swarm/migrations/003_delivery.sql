@@ -11,5 +11,8 @@ CREATE TABLE secret_refs (
   source TEXT NOT NULL CHECK(source IN ('env_file','environment')),
   variable TEXT NOT NULL,
   swarm_id TEXT REFERENCES swarms(id),
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
+  inject_header TEXT NOT NULL DEFAULT 'Authorization',
+  inject_format TEXT NOT NULL DEFAULT 'Bearer {value}'
 );

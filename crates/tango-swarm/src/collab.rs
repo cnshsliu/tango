@@ -55,6 +55,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "cost.record"
             | "secret.register"
             | "secret.revoke"
+            | "broker.request"
     )
 }
 
@@ -2492,6 +2493,23 @@ fn register_secret(
             return Err(not_found("swarm not found"));
         }
     }
+    let allowed_hosts = string_list(object.get("allowedHosts"), "allowedHosts")?;
+    for host in &allowed_hosts {
+        if host.contains('/') || host.contains("://") || host.chars().any(char::is_whitespace) {
+            return Err(invalid("allowedHosts entries must be host or host:port"));
+        }
+    }
+    let inject_header = opt_str(object, "injectHeader").unwrap_or("Authorization");
+    if inject_header.contains(['\r', '\n', ':']) {
+        return Err(invalid("injectHeader is not a valid header name"));
+    }
+    let inject_format = opt_str(object, "injectFormat").unwrap_or("Bearer {value}");
+    if !inject_format.contains("{value}") {
+        return Err(invalid("injectFormat must contain {value}"));
+    }
+    if inject_format.contains('\r') || inject_format.contains('\n') {
+        return Err(invalid("injectFormat must be single-line"));
+    }
     let existing: Option<String> = tx
         .query_row(
             "SELECT id FROM secret_refs WHERE name=?1",
@@ -2505,9 +2523,19 @@ fn register_secret(
     }
     let id = format!("sec-{}", uuid_v4());
     tx.execute(
-        "INSERT INTO secret_refs(id,name,source,variable,swarm_id,created_at_ms) \
-         VALUES(?1,?2,?3,?4,?5,?6)",
-        params![id, name, source, variable, swarm_id, now_ms],
+        "INSERT INTO secret_refs(id,name,source,variable,swarm_id,created_at_ms,allowed_hosts_json,inject_header,inject_format) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            id,
+            name,
+            source,
+            variable,
+            swarm_id,
+            now_ms,
+            json_array(&allowed_hosts),
+            inject_header,
+            inject_format
+        ],
     )
     .map_err(tx_err)?;
     // Events never contain secret values, only the reference metadata.
@@ -2519,10 +2547,19 @@ fn register_secret(
             "source": source,
             "variable": variable,
             "swarmId": swarm_id,
+            "allowedHosts": allowed_hosts,
+            "injectHeader": inject_header,
         }),
     )];
     Ok((
-        json!({ "secretId": id, "name": name, "source": source, "variable": variable }),
+        json!({
+            "secretId": id,
+            "name": name,
+            "source": source,
+            "variable": variable,
+            "allowedHosts": allowed_hosts,
+            "injectHeader": inject_header,
+        }),
         events,
     ))
 }
@@ -2551,9 +2588,9 @@ fn list_secrets(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = opt_str(object, "swarmId");
     let sql = if swarm_id.is_some() {
-        "SELECT id,name,source,variable,swarm_id,created_at_ms FROM secret_refs WHERE swarm_id=?1 ORDER BY name"
+        "SELECT id,name,source,variable,swarm_id,created_at_ms,allowed_hosts_json,inject_header FROM secret_refs WHERE swarm_id=?1 ORDER BY name"
     } else {
-        "SELECT id,name,source,variable,swarm_id,created_at_ms FROM secret_refs ORDER BY name"
+        "SELECT id,name,source,variable,swarm_id,created_at_ms,allowed_hosts_json,inject_header FROM secret_refs ORDER BY name"
     };
     let mapper = |r: &rusqlite::Row<'_>| {
         Ok((
@@ -2563,9 +2600,11 @@ fn list_secrets(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
             r.get::<_, String>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, i64>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
         ))
     };
-    let rows: Vec<(String, String, String, String, Option<String>, i64)> =
+    let rows: Vec<(String, String, String, String, Option<String>, i64, String, String)> =
         if let Some(swarm_id) = swarm_id {
             let mut stmt = conn.prepare(sql).map_err(internal)?;
             let mapped = stmt.query_map(params![swarm_id], mapper).map_err(internal)?;
@@ -2582,21 +2621,25 @@ fn list_secrets(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let env_file = crate::secrets::default_env_file();
     let secrets = rows
         .into_iter()
-        .map(|(id, name, source, variable, swarm_id, created_at_ms)| {
-            let available = matches!(
-                crate::secrets::resolve_value(&source, &variable, &env_file),
-                Ok(Some(_))
-            );
-            json!({
-                "secretId": id,
-                "name": name,
-                "source": source,
-                "variable": variable,
-                "swarmId": swarm_id,
-                "available": available,
-                "createdAtMs": created_at_ms,
-            })
-        })
+        .map(
+            |(id, name, source, variable, swarm_id, created_at_ms, allowed_hosts_json, inject_header)| {
+                let available = matches!(
+                    crate::secrets::resolve_value(&source, &variable, &env_file),
+                    Ok(Some(_))
+                );
+                json!({
+                    "secretId": id,
+                    "name": name,
+                    "source": source,
+                    "variable": variable,
+                    "swarmId": swarm_id,
+                    "available": available,
+                    "allowedHosts": parse_json(&allowed_hosts_json),
+                    "injectHeader": inject_header,
+                    "createdAtMs": created_at_ms,
+                })
+            },
+        )
         .collect::<Vec<_>>();
     Ok(json!({ "secrets": secrets }))
 }

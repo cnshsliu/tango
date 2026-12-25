@@ -252,6 +252,22 @@ pub struct WorkerStopSuccess {
     pub outcome: StopOutcome,
 }
 
+pub struct BrokerJobMeta {
+    pub action_id: String,
+    pub swarm_id: String,
+    pub task_id: Option<String>,
+    pub member_id: String,
+    pub secret_name: String,
+    pub method: String,
+    pub host: String,
+}
+
+pub struct BrokerReply {
+    pub status: u16,
+    pub content_type: String,
+    pub body: String,
+}
+
 pub enum JobOutcome {
     Backup {
         result: Result<BackupJobSuccess, RpcError>,
@@ -267,6 +283,10 @@ pub enum JobOutcome {
     },
     StopWorker {
         result: Result<WorkerStopSuccess, RpcError>,
+    },
+    BrokerHttp {
+        meta: BrokerJobMeta,
+        result: Result<BrokerReply, RpcError>,
     },
 }
 
@@ -1203,6 +1223,10 @@ impl EngineCore {
                 Ok(()) => Handled::Deferred,
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
+            "broker.request" => match self.start_broker_request(conn, id, params) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             _ if crate::collab::is_read_method(method) => {
                 match crate::collab::query(self.store().connection(), method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
@@ -1884,6 +1908,84 @@ impl EngineCore {
                     }
                 }
             },
+            JobOutcome::BrokerHttp { meta, result } => match result {
+                Ok(reply) => {
+                    let result_json = json!({
+                        "status": reply.status,
+                        "contentType": reply.content_type,
+                    })
+                    .to_string();
+                    let event = NewEvent::new(
+                        "broker.completed",
+                        json!({
+                            "actionId": meta.action_id,
+                            "swarmId": meta.swarm_id,
+                            "taskId": meta.task_id,
+                            "secretName": meta.secret_name,
+                            "host": meta.host,
+                            "method": meta.method,
+                            "status": reply.status,
+                        }),
+                    );
+                    let action_id = meta.action_id.clone();
+                    let now = now_ms();
+                    let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                        tx.execute(
+                            "UPDATE action_ledger SET state='succeeded', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            params![result_json, now, action_id],
+                        )?;
+                        Ok(((), vec![event]))
+                    });
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::ok(
+                                request_id.clone(),
+                                json!({
+                                    "ok": true,
+                                    "actionId": meta.action_id,
+                                    "status": reply.status,
+                                    "contentType": reply.content_type,
+                                    "body": reply.body,
+                                }),
+                            ),
+                        );
+                    }
+                }
+                Err(error) => {
+                    let message = error.message.clone();
+                    let event = NewEvent::new(
+                        "broker.failed",
+                        json!({
+                            "actionId": meta.action_id,
+                            "swarmId": meta.swarm_id,
+                            "taskId": meta.task_id,
+                            "secretName": meta.secret_name,
+                            "host": meta.host,
+                            "message": message,
+                        }),
+                    );
+                    let action_id = meta.action_id.clone();
+                    let now = now_ms();
+                    let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                        tx.execute(
+                            "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            params![json!({ "error": message }).to_string(), now, action_id],
+                        )?;
+                        Ok(((), vec![event]))
+                    });
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::err(request_id.clone(), error),
+                        );
+                    }
+                }
+            },
         }
 
         if pending.mutating {
@@ -2270,6 +2372,271 @@ impl EngineCore {
             return Err(RpcError::new(
                 ErrorCode::Internal,
                 format!("failed to start worker stop thread: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_broker_request(
+        &mut self,
+        conn: &ConnectionHandle,
+        request_id: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+        let req_str = |key: &str| -> Result<String, RpcError> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| RpcError::invalid_request(format!("{key} must be a non-empty string")))
+        };
+        let secret_name = req_str("secretName")?;
+        let url = req_str("url")?;
+        let swarm_id = req_str("swarmId")?;
+        let member_id = req_str("memberId")?;
+        let task_id = object
+            .get("taskId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let method = object
+            .get("method")
+            .and_then(Value::as_str)
+            .map(|m| m.to_ascii_uppercase())
+            .unwrap_or_else(|| "GET".to_string());
+        if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
+            return Err(RpcError::invalid_request("unsupported HTTP method"));
+        }
+        let body = object.get("body").map(|value| match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        });
+        let parsed = crate::broker::parse_http_url(&url)
+            .map_err(RpcError::invalid_request)?;
+
+        let member_caps: Option<String> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT capabilities_json FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+                params![member_id, swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker member lookup: {e}")))?;
+        let Some(member_caps) = member_caps else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "member not found in swarm",
+            ));
+        };
+        let caps: Vec<String> = serde_json::from_str(&member_caps).unwrap_or_default();
+        if !caps
+            .iter()
+            .any(|capability| capability == "network" || capability == "*")
+        {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "member lacks the network capability required for broker requests",
+            ));
+        }
+        if let Some(task_id) = &task_id {
+            let ok: i64 = self
+                .store()
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                    params![task_id, swarm_id],
+                    |r| r.get(0),
+                )
+                .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker task lookup: {e}")))?;
+            if ok == 0 {
+                return Err(RpcError::new(
+                    ErrorCode::NotFound,
+                    "task not found in swarm",
+                ));
+            }
+        }
+        let secret_row: Option<(String, String, Option<String>, String, String, String)> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT source,variable,swarm_id,allowed_hosts_json,inject_header,inject_format \
+                 FROM secret_refs WHERE name=?1",
+                params![secret_name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker secret lookup: {e}")))?;
+        let Some((source, variable, scoped_swarm, hosts_json, inject_header, inject_format)) =
+            secret_row
+        else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "secret reference not found",
+            ));
+        };
+        if let Some(scoped) = scoped_swarm {
+            if scoped != swarm_id {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "secret reference is scoped to a different swarm",
+                ));
+            }
+        }
+        let allowed_hosts: Vec<String> = serde_json::from_str(&hosts_json).unwrap_or_default();
+        if allowed_hosts.is_empty() || !crate::broker::host_allowed(&allowed_hosts, &parsed) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!("host {} is not allowed for secret {secret_name}", parsed.host),
+            ));
+        }
+        let env_file = crate::secrets::default_env_file();
+        match crate::secrets::resolve_value(&source, &variable, &env_file) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "secret value is not available",
+                ))
+            }
+            Err(error) => {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    format!("secret value unavailable: {error}"),
+                ))
+            }
+        }
+
+        let action_id = format!("a-{}", crate::util::uuid_v4());
+        let target_service = parsed.host_header.clone();
+        let params_digest_input = format!("{method}:{url}:{}", body.clone().unwrap_or_default());
+        let params_digest = crate::objects::sha256_hex(params_digest_input.as_bytes());
+        let idempotency = object
+            .get("idempotencyKey")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let initial_event = NewEvent::new(
+            "action.intended",
+            json!({
+                "actionId": action_id,
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "actor": member_id,
+                "actionKind": "broker.http",
+                "risk": "idempotent_write",
+                "targetService": target_service,
+                "paramsDigest": params_digest,
+                "requiresApproval": false,
+                "state": "intended",
+            }),
+        );
+        let action_for_insert = action_id.clone();
+        let swarm_for_insert = swarm_id.clone();
+        let task_for_insert = task_id.clone();
+        let member_for_insert = member_id.clone();
+        let target_for_insert = target_service.clone();
+        let digest_for_insert = params_digest.clone();
+        let idempotency_for_insert = idempotency.clone();
+        let now = now_ms();
+        self.commit_write(Actor::runtime(), now, move |tx| {
+            tx.execute(
+                "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,\
+                 target_service,params_digest,state,authorization,created_at_ms,updated_at_ms) \
+                 VALUES(?1,?2,?3,?4,'broker.http','idempotent_write',?5,?6,?7,'intended','authorized',?8,?8)",
+                params![
+                    action_for_insert,
+                    swarm_for_insert,
+                    task_for_insert,
+                    member_for_insert,
+                    idempotency_for_insert,
+                    target_for_insert,
+                    digest_for_insert,
+                    now
+                ],
+            )?;
+            Ok(((), vec![initial_event]))
+        })
+        .map_err(|error| RpcError::new(ErrorCode::Internal, error))?;
+
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        self.pending_jobs.insert(
+            job_id,
+            PendingJob {
+                conn_id: Some(conn.id()),
+                conn: Some(conn.clone()),
+                request_id: Some(request_id.to_string()),
+                cancel: None,
+                backup: false,
+                mutating: true,
+            },
+        );
+        let tx = self.engine_tx.clone();
+        let meta = BrokerJobMeta {
+            action_id: action_id.clone(),
+            swarm_id,
+            task_id,
+            member_id,
+            secret_name,
+            method,
+            host: parsed.host_header.clone(),
+        };
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("swarm-broker-{job_id}"))
+            .spawn(move || {
+                let result = (|| -> Result<BrokerReply, RpcError> {
+                    let value = crate::secrets::resolve_value(&source, &variable, &env_file)
+                        .map_err(|error| {
+                            RpcError::new(
+                                ErrorCode::Conflict,
+                                format!("secret unavailable: {error}"),
+                            )
+                        })?
+                        .ok_or_else(|| {
+                            RpcError::new(ErrorCode::Conflict, "secret value unavailable")
+                        })?;
+                    let request = crate::broker::HttpRequest {
+                        url: &url,
+                        method: &meta.method,
+                        body: body.as_deref(),
+                        header_name: &inject_header,
+                        header_format: &inject_format,
+                        secret_value: &value,
+                    };
+                    let reply = crate::broker::perform_http(&request).map_err(|error| {
+                        RpcError::new(
+                            ErrorCode::Internal,
+                            format!("broker request failed: {error}"),
+                        )
+                    })?;
+                    Ok(BrokerReply {
+                        status: reply.status,
+                        content_type: reply.content_type,
+                        body: reply.body,
+                    })
+                })();
+                let outcome = JobOutcome::BrokerHttp { meta, result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawn_result {
+            self.pending_jobs.remove(&job_id);
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start broker worker: {error}"),
             ));
         }
         Ok(())

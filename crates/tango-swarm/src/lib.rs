@@ -4,6 +4,7 @@
 //! shared protocol, storage, and lifecycle primitives used by its clients.
 
 pub mod backup;
+pub mod broker;
 pub mod cli;
 pub mod client;
 pub mod collab;

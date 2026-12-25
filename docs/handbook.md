@@ -850,11 +850,11 @@ the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, 
 Approvals). Runtime-managed workers can be launched with `worker.spawn` / stopped with
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
 commands in worktrees with fenced leases and renews them while commands execute. Still pending:
-Tauri embedding of the dashboard, native Tango Session model-worker integration, broker-mediated
-credential injection/proxy calls (reference registry and availability exist without storing or
-exposing values), and Windows kernel sandbox enforcement are still pending; managed worker
-environments are sanitized, and macOS/Linux workers run under OS-enforced write/network confinement
-with explicit degraded status elsewhere.
+Tauri embedding of the dashboard, native Tango Session model-worker integration, HTTPS/streaming
+broker proxy support, and Windows kernel sandbox enforcement are still pending; managed worker
+environments are sanitized, broker references never persist/expose values, authorized HTTP broker
+calls inject credentials inside the Runtime, and macOS/Linux workers run under OS-enforced
+write/network confinement with explicit degraded status elsewhere.
 
 ## Using Tango inside an editor (ACP)
 

@@ -1559,15 +1559,25 @@ Activity, Deliverables, Resources and Approvals views from live Runtime state an
 actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the UI
 never becomes a second state authority.
 
-### Secret broker references
+### Secret broker references and HTTP proxy
 
-`secret.register {name, source?, variable?, swarmId?}` stores a reference to an environment
-variable (`source: "env_file"` reads the private `~/.tango/env` file with 0600 ownership/permission
-checks, or `source: "environment"` reads the Runtime process environment). Values are never stored
-in SQLite, event payloads, audit rows, backups or Worker environments, and there is no protocol
-method returning plaintext values; `secret.list` reports reference metadata plus `available`,
-while `secret.revoke` removes the reference. Resolution happens only inside the Runtime process for
-future broker-mediated credential injection.
+`secret.register {name, source?, variable?, swarmId?, allowedHosts?, injectHeader?,
+injectFormat?}` stores a reference to an environment variable (`source: "env_file"` reads the
+private `~/.tango/env` file with 0600 ownership/permission checks, or `source: "environment"`
+reads the Runtime process environment). Values are never stored in SQLite, event payloads, audit
+rows, backups or Worker environments, and there is no protocol method returning plaintext values;
+`secret.list` reports reference metadata plus `available`, while `secret.revoke` removes the
+reference.
+
+`broker.request {secretName, swarmId, memberId, taskId?, url, method?, body?, idempotencyKey?}`
+performs an outbound plain-HTTP request inside the Runtime process: it validates the member
+belongs to the Swarm and has the `network` capability, enforces the secret's `allowedHosts`
+allowlist and optional Swarm scope, records an Action Ledger intent (`actionKind: "broker.http"`,
+`risk: "idempotent_write"`) before dispatch, injects `injectHeader` using `injectFormat`
+(default `Authorization: Bearer {value}`), updates the ledger to succeeded/failed, emits
+redacted `broker.completed`/`broker.failed` events, and returns `{ok, actionId, status,
+contentType, body}` without ever echoing the secret or request headers. The current proxy supports
+plain `http://` URLs (HTTPS termination remains future work).
 
 ### Acceptance drills
 
