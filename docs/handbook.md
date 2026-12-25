@@ -837,6 +837,17 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
   `process.starting`/`started`/`exited`/`stopped`/`failed` events; crash leftovers become
   `unknown` with `process.recovered_orphaned` and unrelated PIDs are never killed.
 
+### Phase 1 collaboration, delivery and governance (M1–M3 backend)
+
+M1–M3 backend primitives are available over the same Runtime protocol and CLI:
+`swarm create/list/status/pause/resume/tasks`, automatic dependency-aware dispatch with
+capability/budget/concurrency checks, leases with fencing tokens and attempt caps, structured
+progress/deliverable/review and acceptance gates, durable idempotent messages, approval-gated
+high-risk Action Ledger transitions, CNY hard budgets, versioned handoff packages, isolated Git
+worktrees per task and serial integration into the Swarm branch with conflict rework. The
+dashboard/TUI command center, live Tango Worker process spawning and OS-enforced sandbox/secrets
+broker are not implemented yet.
+
 ## Using Tango inside an editor (ACP)
 
 Zed and other editors that speak the [Agent Client Protocol](https://agentclientprotocol.com/)

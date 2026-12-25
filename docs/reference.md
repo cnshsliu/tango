@@ -1388,6 +1388,10 @@ frontend is plain ES modules: no bundler, no framework, no npm install.
 
 ## Swarm Runtime
 
+> Phase 1 progress: M0 foundation is complete; M1 collaboration (schema v2–v3), M2 worktree/integration
+> delivery and M3 governance/CLI controls are implemented in `tango_swarm`. The web dashboard/TUI
+> command center, real worker-session spawning and OS sandbox enforcement are still pending.
+
 The Phase 1 foundation is a separate local process, `tango-swarm-runtime` (crate
 `crates/tango-swarm`, library `tango_swarm`). It owns a single root directory (`--root`, else
 `TANGO_SWARM_HOME`, else `<tango home>/swarm`): an OS file lock (`runtime.lock`/`start.lock`),
@@ -1479,6 +1483,47 @@ global. Each subscription has a bounded queue (default 2048 frames / 4 MiB); a c
 behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can resume from that
 cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
 mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
+
+### Phase 1 M1–M3 domain protocol and CLI
+
+Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
+`swarm.create|pause|resume|cancel|setBudget`, `member.add|setStatus|heartbeat`,
+`task.create|dispatch|progress|complete|fail|review|release`, `lease.renew`,
+`deliverable.add`, `acceptance.evaluate`, `message.send`, `action.begin|update`,
+`approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
+`worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
+`task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
+`audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`.
+
+Task creation dispatches automatically to idle, capable members within dependency,
+concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
+monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
+deliverable; medium/high risk tasks require independent review (implementer cannot self-review),
+and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
+`completed`. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
+Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
+`task.attempts_exhausted`. Messages are durable and idempotent per Swarm key. High-risk/irreversible
+Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
+transition is terminal. Costs are recorded in CNY against hard Swarm/member budgets, and audit
+history is queryable from the append-only event log.
+
+`worktree.create {taskId}` provisions `worktrees/<swarmId>/<taskId>` on branch
+`swarm/<swarmId>/<taskId>`; completed code tasks enter `integration_queue` and
+`integration.process {swarmId}` serially merges them into `swarm/<swarmId>/integration` in an
+isolated integration worktree. Conflicts abort the merge, mark the queue entry `conflict`, emit
+`integration.conflict` / `task.rework_required` and return the task to rework without touching the
+user's branch.
+
+CLI additions:
+
+```text
+tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
+                                 [--project <dir>] [--base-ref <ref>] [--root <dir>]
+tango-swarm-runtime swarm list [--json] [--root <dir>]
+tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
+tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+```
 
 ### Backups, restore, upgrades, supervision
 
