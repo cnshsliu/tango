@@ -112,6 +112,7 @@ sha2 = "0.10"
 getrandom = "0.2"
 libc = "0.2"
 ureq = { version = "2", default-features = false, features = ["tls"] }
+crossterm = "0.29"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

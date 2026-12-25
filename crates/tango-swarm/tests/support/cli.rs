@@ -229,3 +229,99 @@ fn cli_swarm_control_workflow() {
     let out = run(&home, &root, &["stop"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
+
+#[test]
+fn cli_approvals_events_and_tui_snapshot_expose_control_surface() {
+    let t = TestRoot::new("cli-tui");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let out = run(
+        &home,
+        &root,
+        &["swarm", "create", "--goal", "tui observed goal", "--autonomy", "guarded", "--budget", "10"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let swarm_id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    c.request(
+        "member.add",
+        serde_json::json!({
+            "swarmId": swarm_id,
+            "role": "implementer",
+            "name": "cli-worker",
+            "capabilities": ["code"],
+        }),
+    )
+    .unwrap();
+    c.request(
+        "task.create",
+        serde_json::json!({
+            "swarmId": swarm_id,
+            "title": "tui observed task",
+            "description": "visible in TUI",
+            "risk": "low",
+        }),
+    )
+    .unwrap();
+    let action = c
+        .request(
+            "action.begin",
+            serde_json::json!({
+                "swarmId": swarm_id,
+                "actor": "cli-worker",
+                "actionKind": "deploy.production",
+                "risk": "high_risk",
+                "idempotencyKey": "cli-tui-approval",
+            }),
+        )
+        .unwrap();
+    let approval_id = action["approvalId"].as_str().unwrap().to_string();
+
+    let out = run(&home, &root, &["swarm", "approvals", &swarm_id, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let approvals: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(approvals["approvals"][0]["approvalId"], approval_id);
+    assert_eq!(approvals["approvals"][0]["status"], "pending");
+
+    let out = run(&home, &root, &["tui", "--once"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let snapshot = String::from_utf8_lossy(&out.stdout);
+    assert!(snapshot.contains("Tango Swarm TUI snapshot"), "{snapshot}");
+    assert!(snapshot.contains("tui observed goal"), "{snapshot}");
+    assert!(snapshot.contains("tui observed task"), "{snapshot}");
+    assert!(snapshot.contains("action:high_risk"), "{snapshot}");
+    assert!(snapshot.contains(&approval_id), "{snapshot}");
+
+    // Non-TTY invocation without --once degrades to the same snapshot instead of hanging.
+    let out = run(&home, &root, &["tui"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Tango Swarm TUI snapshot"));
+
+    let out = run(
+        &home,
+        &root,
+        &["swarm", "approve", &approval_id, "--by", "cli-reviewer", "--reason", "checked"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let decided: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(decided["status"], "approved");
+
+    let out = run(&home, &root, &["swarm", "events", &swarm_id, "--after", "0", "--limit", "100", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let events: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let kinds: Vec<String> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_string())
+        .collect();
+    assert!(kinds.contains(&"action.intended".to_string()), "{kinds:?}");
+    assert!(kinds.contains(&"approval.decided".to_string()), "{kinds:?}");
+
+    let out = run(&home, &root, &["stop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}

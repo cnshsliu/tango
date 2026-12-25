@@ -1534,9 +1534,22 @@ tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
 ```
+
+The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
+shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
+Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (`a` approve, `d`
+deny), refresh (`r`) and quit (`q`); connected clients replay events from their cursor through
+`events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a
+stable text snapshot for scripting/tests. `swarm approvals|approve|deny|events` provide the same
+governance observations and decisions for CLI automation.
 
 `worker.spawn {swarmId,memberId,command?|program?,args?}` starts a Runtime-supervised worker
 process through the cross-platform process-tree supervisor (default: current runtime binary in

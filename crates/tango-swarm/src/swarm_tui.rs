@@ -1,0 +1,687 @@
+//! Interactive terminal observer/control surface for the local Swarm Runtime.
+//!
+//! The TUI is only a client of the same JSONL/RPC protocol as the CLI and dashboard: it polls
+//! authoritative state, replays events from its cursor through `events.subscribe`, and submits
+//! pause/resume and approval decisions through the Engine thread. State lives in the Runtime, so
+//! closing the TUI never stops a Swarm.
+
+use std::collections::VecDeque;
+use std::io::{IsTerminal, Write};
+use std::time::{Duration, Instant};
+
+use crossterm::cursor::{Hide, MoveTo, Show};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
+use serde_json::{json, Value};
+use tango_swarm::client::{Client, EventStream, StreamItem};
+
+pub struct TuiData {
+    pub swarms: Vec<Value>,
+    pub selected_swarm: usize,
+    pub swarm_detail: Option<Value>,
+    pub tasks: Vec<Value>,
+    pub approvals: Vec<Value>,
+    pub events: VecDeque<Value>,
+    pub last_event_seq: u64,
+    pub task_index: usize,
+    pub approval_index: usize,
+    pub view: usize,
+    pub status: String,
+    pub confirm: Option<(bool, String)>,
+}
+
+impl Default for TuiData {
+    fn default() -> Self {
+        Self {
+            swarms: Vec::new(),
+            selected_swarm: 0,
+            swarm_detail: None,
+            tasks: Vec::new(),
+            approvals: Vec::new(),
+            events: VecDeque::new(),
+            last_event_seq: 0,
+            task_index: 0,
+            approval_index: 0,
+            view: 0,
+            status: String::new(),
+            confirm: None,
+        }
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(14).collect()
+}
+
+fn text(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn clamp_index(index: &mut usize, len: usize) {
+    if len == 0 {
+        *index = 0;
+    } else if *index >= len {
+        *index = len - 1;
+    }
+}
+
+impl TuiData {
+    fn selected_swarm_id(&self) -> Option<String> {
+        self.swarms
+            .get(self.selected_swarm)
+            .map(|s| text(s, "swarmId"))
+            .filter(|id| !id.is_empty())
+    }
+
+    fn push_event(&mut self, event: Value) {
+        if let Some(seq) = event.get("seq").and_then(Value::as_u64) {
+            if seq <= self.last_event_seq && !self.events.is_empty() {
+                return;
+            }
+            self.last_event_seq = self.last_event_seq.max(seq);
+        }
+        self.events.push_back(event);
+        while self.events.len() > 500 {
+            self.events.pop_front();
+        }
+    }
+
+    fn load(&mut self, client: &Client) -> Result<bool, String> {
+        let previous_id = self.selected_swarm_id();
+        let list = client
+            .request("swarm.list", json!({}))
+            .map_err(|e| e.to_string())?;
+        self.swarms = list
+            .get("swarms")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        clamp_index(&mut self.selected_swarm, self.swarms.len());
+        let current_id = self.selected_swarm_id();
+        let swarm_changed = previous_id != current_id;
+        if let Some(swarm_id) = current_id {
+            self.swarm_detail = client
+                .request("swarm.get", json!({ "swarmId": swarm_id }))
+                .ok();
+            self.tasks = client
+                .request("task.list", json!({ "swarmId": swarm_id }))
+                .ok()
+                .and_then(|v| v.get("tasks").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            self.approvals = client
+                .request("approval.list", json!({ "swarmId": swarm_id }))
+                .ok()
+                .and_then(|v| v.get("approvals").and_then(Value::as_array).cloned())
+                .unwrap_or_default();
+            if self.events.is_empty() {
+                if let Ok(audit) = client.request(
+                    "audit.query",
+                    json!({ "afterSeq": self.last_event_seq, "limit": 5000 }),
+                ) {
+                    if let Some(events) = audit.get("events").and_then(Value::as_array) {
+                        for event in events {
+                            self.push_event(event.clone());
+                        }
+                    }
+                }
+            }
+        } else {
+            self.swarm_detail = None;
+            self.tasks.clear();
+            self.approvals.clear();
+        }
+        clamp_index(&mut self.task_index, self.tasks.len());
+        clamp_index(&mut self.approval_index, self.approvals.len());
+        Ok(swarm_changed)
+    }
+
+    fn selected_approval(&self) -> Option<&Value> {
+        self.approvals.get(self.approval_index)
+    }
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn tab_bar(view: usize) -> String {
+    let labels = ["1 Swarms", "2 Tasks", "3 Approvals", "4 Activity"];
+    labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if i == view {
+                format!("[{label}]")
+            } else {
+                format!(" {label} ")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn render_lines(data: &TuiData, width: usize, height: usize) -> Vec<String> {
+    let width = width.max(40);
+    let mut lines: Vec<String> = Vec::new();
+    let pending = data
+        .approvals
+        .iter()
+        .filter(|a| text(a, "status") == "pending")
+        .count();
+    let goal = data
+        .selected_swarm_id()
+        .and_then(|id| {
+            data.swarms
+                .iter()
+                .find(|s| text(s, "swarmId") == id)
+                .map(|s| text(s, "goal"))
+        })
+        .unwrap_or_default();
+    let header = format!(
+        "Tango Swarm TUI · {} swarm(s) · {} pending approval(s) · {}",
+        data.swarms.len(),
+        pending,
+        truncate(&goal, width.saturating_sub(58))
+    );
+    lines.push(truncate(&header, width));
+    lines.push(tab_bar(data.view));
+    lines.push("─".repeat(width.min(120)));
+
+    let body_rows = height.saturating_sub(6).max(4);
+    match data.view {
+        0 => {
+            if data.swarms.is_empty() {
+                lines.push("  No Swarms yet — create one with `tango-swarm-runtime swarm create --goal ...`".into());
+            }
+            for (i, swarm) in data.swarms.iter().enumerate() {
+                let marker = if i == data.selected_swarm { "▶" } else { " " };
+                let used = swarm.get("spentCny").and_then(Value::as_f64).unwrap_or(0.0);
+                let limit = swarm.get("budgetCny").and_then(Value::as_f64).unwrap_or(0.0);
+                lines.push(truncate(
+                    &format!(
+                        "{marker} [{}] {}  {}  ¥{:.2}/¥{:.2}",
+                        text(swarm, "state"),
+                        short(&text(swarm, "swarmId")),
+                        text(swarm, "goal"),
+                        used,
+                        limit
+                    ),
+                    width,
+                ));
+            }
+        }
+        1 => {
+            if data.tasks.is_empty() {
+                lines.push("  No tasks in this Swarm.".into());
+            }
+            for (i, task) in data.tasks.iter().enumerate() {
+                let marker = if i == data.task_index { "▶" } else { " " };
+                let assignee = task
+                    .get("assignedMemberId")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        task.get("attempts")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.last())
+                            .and_then(|a| a.get("memberId"))
+                            .and_then(Value::as_str)
+                    })
+                    .unwrap_or("-");
+                lines.push(truncate(
+                    &format!(
+                        "{marker} [{}] {} r={} @{}  {}",
+                        text(task, "status"),
+                        short(&text(task, "taskId")),
+                        text(task, "risk"),
+                        short(assignee),
+                        text(task, "title")
+                    ),
+                    width,
+                ));
+            }
+        }
+        2 => {
+            if data.approvals.is_empty() {
+                lines.push("  No approvals requested in this Swarm.".into());
+            }
+            for (i, approval) in data.approvals.iter().enumerate() {
+                let marker = if i == data.approval_index { "▶" } else { " " };
+                let subject = approval
+                    .get("subject")
+                    .map(|s| serde_json::to_string(s).unwrap_or_default())
+                    .unwrap_or_default();
+                lines.push(truncate(
+                    &format!(
+                        "{marker} [{}] {} {} by {}  {}",
+                        text(approval, "status"),
+                        short(&text(approval, "approvalId")),
+                        text(approval, "kind"),
+                        text(approval, "requestedBy"),
+                        subject
+                    ),
+                    width,
+                ));
+            }
+        }
+        3 => {
+            if data.events.is_empty() {
+                lines.push("  No events recorded yet.".into());
+            }
+            for event in data.events.iter().rev().take(body_rows) {
+                lines.push(truncate(
+                    &format!(
+                        "#{:<5} {}  {}",
+                        event.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                        text(event, "kind"),
+                        serde_json::to_string(event.get("payload").unwrap_or(&Value::Null))
+                            .unwrap_or_default()
+                    ),
+                    width,
+                ));
+            }
+        }
+        _ => {}
+    }
+    while lines.len() < height.saturating_sub(3) {
+        lines.push(String::new());
+    }
+    lines.push("─".repeat(width.min(120)));
+    if let Some((approved, id)) = &data.confirm {
+        lines.push(truncate(
+            &format!(
+                "Confirm {} {} — press y to confirm, any other key cancels",
+                if *approved { "APPROVE" } else { "DENY" },
+                id
+            ),
+            width,
+        ));
+    } else {
+        lines.push(truncate(
+            &format!(
+                "q quit · Tab/1-4 view · ↑↓/jk select · p pause/resume · a approve · d deny · r refresh  {}",
+                data.status
+            ),
+            width,
+        ));
+    }
+    lines
+}
+
+pub fn snapshot_text(data: &TuiData) -> String {
+    let mut out = String::new();
+    out.push_str("Tango Swarm TUI snapshot\n");
+    out.push_str("\nSwarms:\n");
+    if data.swarms.is_empty() {
+        out.push_str("  (none)\n");
+    }
+    for (i, swarm) in data.swarms.iter().enumerate() {
+        let marker = if i == data.selected_swarm { "*" } else { " " };
+        out.push_str(&format!(
+            " {marker} [{}] {}  {}\n",
+            text(swarm, "state"),
+            text(swarm, "swarmId"),
+            text(swarm, "goal")
+        ));
+    }
+    if let Some(swarm_id) = data.selected_swarm_id() {
+        out.push_str(&format!("\nSwarm {swarm_id}:\n"));
+        if let Some(detail) = &data.swarm_detail {
+            out.push_str(&format!("  {}\n", detail));
+        }
+        out.push_str("Tasks:\n");
+        if data.tasks.is_empty() {
+            out.push_str("  (none)\n");
+        }
+        for task in &data.tasks {
+            out.push_str(&format!(
+                "  - [{}] {} {} (risk={})\n",
+                text(task, "status"),
+                text(task, "taskId"),
+                text(task, "title"),
+                text(task, "risk")
+            ));
+        }
+        out.push_str("Approvals:\n");
+        if data.approvals.is_empty() {
+            out.push_str("  (none)\n");
+        }
+        for approval in &data.approvals {
+            out.push_str(&format!(
+                "  - [{}] {} {} by {}\n",
+                text(approval, "status"),
+                text(approval, "approvalId"),
+                text(approval, "kind"),
+                text(approval, "requestedBy")
+            ));
+        }
+        out.push_str("Recent events:\n");
+        if data.events.is_empty() {
+            out.push_str("  (none)\n");
+        }
+        for event in data.events.iter().rev().take(20) {
+            out.push_str(&format!(
+                "  #{} {}\n",
+                event.get("seq").and_then(Value::as_i64).unwrap_or(0),
+                text(event, "kind")
+            ));
+        }
+    }
+    out
+}
+
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = execute!(out, Show, LeaveAlternateScreen);
+    }
+}
+
+fn draw(data: &TuiData) -> Result<(), String> {
+    let (width, height) = terminal::size().unwrap_or((100, 30));
+    let lines = render_lines(data, width as usize, height as usize);
+    let mut out = std::io::stdout();
+    execute!(out, MoveTo(0, 0), Clear(ClearType::All)).map_err(|e| e.to_string())?;
+    for line in lines.iter().take(height as usize) {
+        write!(out, "{line}\r\n").map_err(|e| e.to_string())?;
+    }
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn event_changes_state(kind: &str) -> bool {
+    [
+        "swarm.",
+        "task.",
+        "lease.",
+        "member.",
+        "approval.",
+        "action.",
+        "deliverable.",
+        "acceptance.",
+        "integration.",
+        "worktree.",
+    ]
+    .iter()
+    .any(|prefix| kind.starts_with(prefix))
+}
+
+fn decide_approval(client: &Client, data: &mut TuiData, approved: bool, approval_id: &str) {
+    let reason = if approved {
+        "approved in swarm TUI"
+    } else {
+        "denied in swarm TUI"
+    };
+    match client.request(
+        "approval.decide",
+        json!({
+            "approvalId": approval_id,
+            "approved": approved,
+            "decidedBy": "tui-user",
+            "reason": reason,
+        }),
+    ) {
+        Ok(result) => {
+            data.status = format!(
+                "approval {} → {}",
+                short(approval_id),
+                text(&result, "status")
+            );
+        }
+        Err(error) => data.status = format!("decision failed: {error}"),
+    }
+    data.confirm = None;
+    let _ = data.load(client);
+}
+
+fn toggle_swarm_pause(client: &Client, data: &mut TuiData) {
+    let Some(swarm) = data.swarms.get(data.selected_swarm) else {
+        return;
+    };
+    let swarm_id = text(swarm, "swarmId");
+    let state = text(swarm, "state");
+    let method = if state == "paused" {
+        "swarm.resume"
+    } else {
+        "swarm.pause"
+    };
+    match client.request(method, json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            data.status = format!(
+                "{} {} → {}",
+                if method == "swarm.pause" { "paused" } else { "resumed" },
+                short(&swarm_id),
+                text(&result, "state")
+            );
+        }
+        Err(error) => data.status = format!("swarm action failed: {error}"),
+    }
+    let _ = data.load(client);
+}
+
+fn move_selection(data: &mut TuiData, delta: isize) {
+    let (index, len) = match data.view {
+        0 => (&mut data.selected_swarm, data.swarms.len()),
+        1 => (&mut data.task_index, data.tasks.len()),
+        2 => (&mut data.approval_index, data.approvals.len()),
+        _ => return,
+    };
+    if len == 0 {
+        return;
+    }
+    let next = (*index as isize + delta).rem_euclid(len as isize) as usize;
+    *index = next;
+}
+
+fn handle_key(client: &Client, data: &mut TuiData, code: KeyCode, modifiers: KeyModifiers) -> bool {
+    if code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL) {
+        return true;
+    }
+    if let Some((approved, id)) = data.confirm.clone() {
+        match code {
+            KeyCode::Char('y') | KeyCode::Char('Y') => {
+                decide_approval(client, data, approved, &id);
+            }
+            _ => {
+                data.confirm = None;
+                data.status = "decision cancelled".into();
+            }
+        }
+        return false;
+    }
+    match code {
+        KeyCode::Char('q') | KeyCode::Char('Q') => return true,
+        KeyCode::Esc => {
+            if data.confirm.is_some() {
+                data.confirm = None;
+            } else {
+                return true;
+            }
+        }
+        KeyCode::Char('c') if event::poll(Duration::from_millis(0)).unwrap_or(false) => {}
+        KeyCode::Char('c') if event::poll(Duration::from_millis(0)).unwrap_or(false) => {}
+        KeyCode::Tab | KeyCode::Right => data.view = (data.view + 1) % 4,
+        KeyCode::BackTab | KeyCode::Left => data.view = (data.view + 3) % 4,
+        KeyCode::Char('1') => data.view = 0,
+        KeyCode::Char('2') => data.view = 1,
+        KeyCode::Char('3') => data.view = 2,
+        KeyCode::Char('4') => data.view = 3,
+        KeyCode::Down | KeyCode::Char('j') => move_selection(data, 1),
+        KeyCode::Up | KeyCode::Char('k') => move_selection(data, -1),
+        KeyCode::Char('r') => {
+            data.status = match data.load(client) {
+                Ok(_) => "refreshed".into(),
+                Err(error) => format!("refresh failed: {error}"),
+            };
+        }
+        KeyCode::Char('p') if data.view == 0 => toggle_swarm_pause(client, data),
+        KeyCode::Char('a') if data.view == 2 => {
+            if let Some(approval) = data.selected_approval() {
+                if text(approval, "status") == "pending" {
+                    data.confirm = Some((true, text(approval, "approvalId")));
+                } else {
+                    data.status = "approval is not pending".into();
+                }
+            }
+        }
+        KeyCode::Char('d') if data.view == 2 => {
+            if let Some(approval) = data.selected_approval() {
+                if text(approval, "status") == "pending" {
+                    data.confirm = Some((false, text(approval, "approvalId")));
+                } else {
+                    data.status = "approval is not pending".into();
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+pub fn run(root: &tango_swarm::paths::SwarmRoot, config: &tango_swarm::config::SwarmConfig, once: bool) -> i32 {
+    let client = match tango_swarm::client::ensure_runtime(root, config) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: tui cannot connect to runtime: {error}");
+            return 3;
+        }
+    };
+    let mut data = TuiData::default();
+    if let Err(error) = data.load(&client) {
+        eprintln!("tango-swarm-runtime: tui initial load failed: {error}");
+        return 1;
+    }
+    if once || !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
+        print!("{}", snapshot_text(&data));
+        return 0;
+    }
+    if let Err(error) = terminal::enable_raw_mode() {
+        eprintln!("tango-swarm-runtime: cannot enter raw mode: {error}");
+        return 1;
+    }
+    let _guard = TerminalGuard;
+    if let Err(error) = execute!(std::io::stdout(), EnterAlternateScreen, Hide) {
+        eprintln!("tango-swarm-runtime: cannot open alternate screen: {error}");
+        return 1;
+    }
+    let mut stream: Option<EventStream> = None;
+    let mut last_refresh = Instant::now();
+    let mut dirty = false;
+    loop {
+        if let Some(stream_ref) = stream.as_mut() {
+            match stream_ref.next(Duration::from_millis(50)) {
+                Ok(StreamItem::Event(event)) => {
+                    let value = json!({
+                        "seq": event.seq,
+                        "eventId": event.event_id,
+                        "occurredAtMs": event.occurred_at_ms,
+                        "kind": event.kind,
+                        "payload": event.payload,
+                    });
+                    let kind = text(&value, "kind");
+                    data.push_event(value);
+                    if event_changes_state(&kind) {
+                        dirty = true;
+                    }
+                }
+                Ok(StreamItem::Closed(_)) | Ok(StreamItem::EndOfStream) => stream = None,
+                Ok(StreamItem::Timeout) => {}
+                Err(_) => stream = None,
+            }
+        } else if let Ok(new_stream) = client.subscribe(Some(data.last_event_seq), None) {
+            stream = Some(new_stream);
+        }
+        if dirty || last_refresh.elapsed() >= Duration::from_millis(800) {
+            if let Err(error) = data.load(&client) {
+                data.status = format!("runtime unavailable: {error}");
+            }
+            dirty = false;
+            last_refresh = Instant::now();
+        }
+        if let Err(error) = draw(&data) {
+            eprintln!("tango-swarm-runtime: tui draw failed: {error}");
+            return 1;
+        }
+        let wait = if dirty {
+            Duration::from_millis(0)
+        } else {
+            Duration::from_millis(100)
+        };
+        match event::poll(wait) {
+            Ok(true) => match event::read() {
+                Ok(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                    if handle_key(&client, &mut data, key.code, key.modifiers) {
+                        break;
+                    }
+                }
+                Ok(Event::Resize(_, _)) => {}
+                _ => {}
+            },
+            Ok(false) => {}
+            Err(error) => {
+                data.status = format!("input error: {error}");
+                break;
+            }
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_and_render_expose_state_for_observation() {
+        let mut data = TuiData::default();
+        data.swarms.push(json!({
+            "swarmId": "sw-1234567890abcdef",
+            "state": "running",
+            "goal": "ship feature",
+            "spentCny": 1.5,
+            "budgetCny": 10,
+        }));
+        data.tasks.push(json!({
+            "taskId": "t-abcdef123456",
+            "title": "write tests",
+            "status": "in_progress",
+            "risk": "low",
+        }));
+        data.approvals.push(json!({
+            "approvalId": "ap-999999999999",
+            "kind": "action:high_risk",
+            "status": "pending",
+            "requestedBy": "worker-a",
+            "subject": {"actionKind": "deploy.production"},
+        }));
+        data.push_event(json!({"seq": 7, "kind": "task.completed", "payload": {"taskId": "t-1"}}));
+        let snap = snapshot_text(&data);
+        assert!(snap.contains("sw-1234567890abcdef"));
+        assert!(snap.contains("write tests"));
+        assert!(snap.contains("action:high_risk"));
+        assert!(snap.contains("#7 task.completed"));
+        data.view = 2;
+        let lines = render_lines(&data, 100, 24);
+        assert!(lines[0].contains("1 pending approval"));
+        assert!(lines.iter().any(|l| l.contains("action:high_risk")));
+        assert!(lines.iter().any(|l| l.contains("a approve · d deny")));
+        data.confirm = Some((true, "ap-999999999999".into()));
+        let lines = render_lines(&data, 100, 24);
+        assert!(lines.iter().any(|l| l.contains("Confirm APPROVE ap-999999999999")));
+    }
+}

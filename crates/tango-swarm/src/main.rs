@@ -18,6 +18,8 @@ use tango_swarm::upgrade::{
     read_state, rollback_upgrade, UpgradeError, EXIT_UPGRADE_RESTART,
 };
 
+mod swarm_tui;
+
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
 const EXIT_UNAVAILABLE: i32 = 3;
@@ -114,6 +116,35 @@ fn run_command(command: Command) -> i32 {
             swarm_id,
             json,
         } => run_swarm_tasks(root, &swarm_id, json),
+        Command::SwarmApprovals {
+            root,
+            swarm_id,
+            json,
+        } => run_swarm_approvals(root, &swarm_id, json),
+        Command::SwarmDecide {
+            root,
+            approval_id,
+            approved,
+            decided_by,
+            reason,
+        } => run_swarm_decide(root, &approval_id, approved, &decided_by, reason),
+        Command::SwarmEvents {
+            root,
+            swarm_id,
+            after_seq,
+            limit,
+            json,
+        } => run_swarm_events(root, &swarm_id, after_seq, limit, json),
+        Command::Tui { root, once } => {
+            let (root, config) = match load_context(root) {
+                Ok(context) => context,
+                Err(error) => {
+                    eprintln!("tango-swarm-runtime: {error}");
+                    return EXIT_ERROR;
+                }
+            };
+            swarm_tui::run(&root, &config, once)
+        }
         Command::WorkerRun {
             root,
             swarm_id,
@@ -1164,6 +1195,103 @@ fn run_swarm_tasks(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool)
         }
         Err(error) => {
             eprintln!("tango-swarm-runtime: swarm tasks failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_approvals(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("approval.list", json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm approvals failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_decide(
+    cmd_root: Option<PathBuf>,
+    approval_id: &str,
+    approved: bool,
+    decided_by: &str,
+    reason: Option<String>,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("approvalId".into(), json!(approval_id));
+    params.insert("approved".into(), json!(approved));
+    params.insert("decidedBy".into(), json!(decided_by));
+    params.insert(
+        "reason".into(),
+        json!(reason.unwrap_or_else(|| {
+            if approved {
+                "approved via CLI".into()
+            } else {
+                "denied via CLI".into()
+            }
+        })),
+    );
+    match client.request("approval.decide", Value::Object(params)) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!(
+                "tango-swarm-runtime: swarm {} failed: {error}",
+                if approved { "approve" } else { "deny" }
+            );
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_events(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    after_seq: Option<u64>,
+    limit: Option<usize>,
+    json_output: bool,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("swarmId".into(), json!(swarm_id));
+    if let Some(after) = after_seq {
+        params.insert("afterSeq".into(), json!(after));
+    }
+    if let Some(limit) = limit {
+        params.insert("limit".into(), json!(limit));
+    }
+    match client.request("audit.query", Value::Object(params)) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm events failed: {error}");
             EXIT_ERROR
         }
     }

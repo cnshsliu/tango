@@ -87,6 +87,29 @@ pub enum Command {
         swarm_id: String,
         json: bool,
     },
+    SwarmApprovals {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        json: bool,
+    },
+    SwarmDecide {
+        root: Option<PathBuf>,
+        approval_id: String,
+        approved: bool,
+        decided_by: String,
+        reason: Option<String>,
+    },
+    SwarmEvents {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        after_seq: Option<u64>,
+        limit: Option<usize>,
+        json: bool,
+    },
+    Tui {
+        root: Option<PathBuf>,
+        once: bool,
+    },
     WorkerRun {
         root: Option<PathBuf>,
         swarm_id: String,
@@ -125,6 +148,12 @@ impl Command {
             Command::SwarmPause { .. } => "swarm pause",
             Command::SwarmResume { .. } => "swarm resume",
             Command::SwarmTasks { .. } => "swarm tasks",
+            Command::SwarmApprovals { .. } => "swarm approvals",
+            Command::SwarmDecide { approved, .. } => {
+                if *approved { "swarm approve" } else { "swarm deny" }
+            }
+            Command::SwarmEvents { .. } => "swarm events",
+            Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
             Command::Help => "help",
@@ -164,6 +193,11 @@ USAGE:
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
     tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
     tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+    tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
+    tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+    tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
+    tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+    tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime help
@@ -199,6 +233,11 @@ struct Opts {
     swarm: Option<String>,
     member: Option<String>,
     command: Option<String>,
+    once: bool,
+    by: Option<String>,
+    reason: Option<String>,
+    after: Option<u64>,
+    limit: Option<usize>,
     positionals: Vec<String>,
 }
 
@@ -288,6 +327,34 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--command" => {
                 o.command = Some(take_value(tokens, &mut i, inline, "--command")?);
             }
+            "--by" => {
+                o.by = Some(take_value(tokens, &mut i, inline, "--by")?);
+            }
+            "--reason" => {
+                o.reason = Some(take_value(tokens, &mut i, inline, "--reason")?);
+            }
+            "--after" => {
+                let v = take_value(tokens, &mut i, inline, "--after")?;
+                o.after = Some(v.parse::<u64>().map_err(|_| {
+                    format!("--after expects a non-negative integer, got {v:?}")
+                })?);
+            }
+            "--limit" => {
+                let v = take_value(tokens, &mut i, inline, "--limit")?;
+                let n = v.parse::<usize>().map_err(|_| {
+                    format!("--limit expects a positive integer, got {v:?}")
+                })?;
+                if n == 0 {
+                    return Err("--limit expects a positive integer, got 0".into());
+                }
+                o.limit = Some(n);
+            }
+            "--once" => {
+                if inline.is_some() {
+                    return Err("--once takes no value".into());
+                }
+                o.once = true;
+            }
             "--json" => {
                 if inline.is_some() {
                     return Err("--json takes no value".into());
@@ -309,7 +376,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 14] = [
+    let present: [(&str, bool); 19] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -324,6 +391,11 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--swarm", o.swarm.is_some()),
         ("--member", o.member.is_some()),
         ("--command", o.command.is_some()),
+        ("--once", o.once),
+        ("--by", o.by.is_some()),
+        ("--reason", o.reason.is_some()),
+        ("--after", o.after.is_some()),
+        ("--limit", o.limit.is_some()),
     ];
     for (name, on) in present {
         if on && !allowed.contains(&name) {
@@ -390,6 +462,13 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         "upgrade" => parse_upgrade(&args[1..]),
         "swarm" => parse_swarm(&args[1..]),
         "worker" => parse_worker(&args[1..]),
+        "tui" => match parse_simple(&args[1..], &["--once"]) {
+            Ok(o) => ParseOutcome::Run(Command::Tui {
+                root: o.root,
+                once: o.once,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
         other => ParseOutcome::UsageError(format!("unknown command {other:?}")),
     }
 }
@@ -607,8 +686,65 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 _ => ParseOutcome::UsageError("swarm tasks requires <swarmId>".into()),
             }
         }
+        "approvals" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmApprovals {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    json: o.json,
+                }),
+                _ => ParseOutcome::UsageError("swarm approvals requires <swarmId>".into()),
+            }
+        }
+        "approve" | "deny" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--by", "--reason"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [approval_id] => ParseOutcome::Run(Command::SwarmDecide {
+                    root: o.root,
+                    approval_id: approval_id.clone(),
+                    approved: sub == "approve",
+                    decided_by: o.by.unwrap_or_else(|| "cli-user".into()),
+                    reason: o.reason,
+                }),
+                _ => ParseOutcome::UsageError(format!(
+                    "swarm {sub} requires exactly one <approvalId>"
+                )),
+            }
+        }
+        "events" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json", "--after", "--limit"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmEvents {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    after_seq: o.after,
+                    limit: o.limit,
+                    json: o.json,
+                }),
+                _ => ParseOutcome::UsageError("swarm events requires <swarmId>".into()),
+            }
+        }
         other => ParseOutcome::UsageError(format!(
-            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, or tasks)"
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, or events)"
         )),
     }
 }
