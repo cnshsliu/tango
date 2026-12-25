@@ -9,7 +9,7 @@ fn setup(tag: &str) -> (TestRoot, SwarmRoot, Store, ObjectStore) {
     let t = TestRoot::new(tag);
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
-    let mut store = Store::open(&root.db_path(), 2).unwrap();
+    let mut store = Store::open(&root.db_path(), 3).unwrap();
     store.migrate().unwrap();
     let objects = ObjectStore::new(&root);
     (t, root, store, objects)
