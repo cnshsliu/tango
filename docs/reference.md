@@ -1657,7 +1657,12 @@ process, deliver a task through a Runtime-supervised worker into an isolated wor
 it on the Swarm branch, satisfy acceptance, create and verify a backup, SIGKILL the runtime while
 another supervised worker is running, restart on the same root (stale lock metadata recovered,
 orphan marked `unknown` + `process.recovered_orphaned` event), and verify delivery history,
-backups and shadow-restore preparation survive. The CI workflow runs the full `tango-swarm`
+backups and shadow-restore preparation survive. `tests/support/concurrency_faults.rs` injects a
+lease loss into one of two parallel tasks while its sibling delivers: the sweeper retries it with
+a new attempt/fencing token, the stale lease is fenced out of progress/completion, independent
+review approves both, and both branches auto-integrate without touching the user checkout.
+`tests/support/acceptance_e2e.rs` runs the full parallel plan → review → auto-integration →
+dependent verification → acceptance completion flow. The CI workflow runs the full `tango-swarm`
 suite on Ubuntu, macOS and Windows.
 
 ### Backups, restore, upgrades, supervision

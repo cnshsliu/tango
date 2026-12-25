@@ -112,6 +112,10 @@ path = "tests/support/planner.rs"
 name = "acceptance_e2e"
 path = "tests/support/acceptance_e2e.rs"
 
+[[test]]
+name = "concurrency_faults"
+path = "tests/support/concurrency_faults.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
