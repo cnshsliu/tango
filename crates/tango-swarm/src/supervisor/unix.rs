@@ -83,8 +83,13 @@ pub(crate) fn spawn(
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
+    // Workers receive a minimal explicit environment; host secrets never leak.
+    command.env_clear();
     for (key, value) in &spec.env {
         command.env(key, value);
+    }
+    if !spec.env.iter().any(|(key, _)| key == "PATH") {
+        command.env("PATH", "/usr/local/bin:/usr/bin:/bin");
     }
     unsafe {
         command.pre_exec(|| {

@@ -142,6 +142,26 @@ fn build_command_line(spec: &ProcessSpec) -> Vec<u16> {
     line.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn build_env_block(env: &[(String, String)]) -> Vec<u16> {
+    let mut entries: Vec<(String, String)> = env.to_vec();
+    // On Windows the environment block must be sorted case-insensitively.
+    entries.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()));
+    let mut block: Vec<u16> = Vec::new();
+    for (key, value) in entries {
+        if key.contains('\0') || value.contains('\0') || key.is_empty() {
+            continue;
+        }
+        let entry = format!("{key}={value}");
+        block.extend(entry.encode_utf16());
+        block.push(0);
+    }
+    if block.is_empty() || *block.last().unwrap_or(&1) != 0 {
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
 fn open_log(path: &Path) -> Result<OwnedHandle, SupervisorError> {
     let wide_path = wide(path.as_os_str());
     let handle = unsafe {
@@ -259,6 +279,7 @@ pub(crate) fn spawn(
 
     let mut command_line = build_command_line(spec);
     let cwd = wide(spec.cwd.as_os_str());
+    let env_block = build_env_block(&spec.env);
     let mut process_info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let created = unsafe {
         CreateProcessW(
@@ -268,7 +289,7 @@ pub(crate) fn spawn(
             std::ptr::null(),
             1,
             CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT,
-            std::ptr::null(),
+            env_block.as_ptr() as *const core::ffi::c_void,
             cwd.as_ptr(),
             &startup as *const _ as *const STARTUPINFOW,
             &mut process_info,

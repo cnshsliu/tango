@@ -2118,11 +2118,32 @@ impl EngineCore {
             .map(PathBuf::from)
             .unwrap_or_else(|| self.root.path().to_path_buf());
         let log_dir = self.root.path().join("logs").join("workers");
+        let mut env = Vec::new();
+        for key in [
+            "PATH",
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "TEMP",
+            "TMP",
+            "LANG",
+            "LC_ALL",
+            "SYSTEMROOT",
+            "WINDIR",
+            "COMSPEC",
+            "PATHEXT",
+            "USERPROFILE",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                env.push((key.to_string(), value));
+            }
+        }
         let spec = crate::supervisor::ProcessSpec {
             program: program_path,
             args,
             cwd,
-            env: Vec::new(),
+            env,
             log_dir,
         };
         self.next_job_id = self.next_job_id.wrapping_add(1);
