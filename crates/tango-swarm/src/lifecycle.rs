@@ -13,15 +13,15 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::backup::{list_backups, BackupState};
+use crate::backup::{create_backup, list_backups, BackupKind, BackupState};
 use crate::config::SwarmConfig;
 use crate::engine::{Engine, EngineHandle, SharedState};
 use crate::events::{Actor, NewEvent};
 use crate::ipc::PlatformListener;
 use crate::paths::{restrict_file_permissions, restrict_root_permissions, Endpoint, SwarmRoot};
-use crate::protocol::PROTOCOL_VERSION;
+use crate::protocol::{PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::server::{self, ServerState};
-use crate::store::migrations::SCHEMA_VERSION_LATEST;
+use crate::store::migrations::{MIGRATIONS, SCHEMA_VERSION_LATEST};
 use crate::store::{Store, StoreError};
 use crate::util::{now_ms, uuid_v4};
 
@@ -69,6 +69,7 @@ pub enum ServerError {
     Store(String),
     Bind(String),
     Config(String),
+    Upgrade(String),
     Internal(String),
 }
 
@@ -82,6 +83,7 @@ impl std::fmt::Display for ServerError {
             ServerError::Store(m) => write!(f, "store error: {m}"),
             ServerError::Bind(m) => write!(f, "ipc bind error: {m}"),
             ServerError::Config(m) => write!(f, "config error: {m}"),
+            ServerError::Upgrade(m) => write!(f, "upgrade error: {m}"),
             ServerError::Internal(m) => write!(f, "internal error: {m}"),
         }
     }
@@ -915,6 +917,17 @@ fn write_runtime_meta(root: &SwarmRoot, meta: &RuntimeMeta) -> Result<(), Server
 
 fn open_store(root: &SwarmRoot) -> Result<(Store, String, i64), ServerError> {
     let mut store = Store::open(&root.db_path(), SCHEMA_VERSION_LATEST)?;
+    let current_schema = store.schema_version()?;
+    if current_schema > 0 && current_schema < SCHEMA_VERSION_LATEST {
+        create_backup(
+            root,
+            BackupKind::BeforeMigration,
+            now_ms(),
+            env!("CARGO_PKG_VERSION"),
+            current_schema,
+        )
+        .map_err(|e| ServerError::Store(format!("pre-migration backup failed: {e}")))?;
+    }
     store.migrate()?;
     let schema_version = store.schema_version()?;
     if schema_version != SCHEMA_VERSION_LATEST {
@@ -1001,6 +1014,23 @@ fn run_server(
 
         // 3. Auth token.
         let token = load_or_create_token(&root)?;
+
+        // 3b. Pending upgrade boot path (protocol guard, migration, rollback).
+        let boot_outcome = crate::upgrade::run_pending_boot(
+            &root,
+            env!("CARGO_PKG_VERSION"),
+            PROTOCOL_VERSION,
+            SUPPORTED_PROTOCOL_VERSIONS,
+            MIGRATIONS,
+            now_ms(),
+        )
+        .map_err(|e| ServerError::Upgrade(e.to_string()))?;
+        if let Some(outcome) = boot_outcome {
+            log.info(
+                "runtime.upgrade_boot",
+                json!({ "result": format!("{:?}", outcome.result) }),
+            );
+        }
 
         // 4-5. Store, migrations, runtime id.
         let (store, runtime_id, schema_version) = open_store(&root)?;

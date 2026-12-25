@@ -640,7 +640,16 @@ fn activate_inner(
         Err(LockError::Held) => return Err(RestoreError::RuntimeRunning),
         Err(LockError::Io(error)) => return Err(RestoreError::Io(error)),
     };
+    activate_verified_shadow_locked(root, shadow_ref, fault)
+}
 
+/// Activation body for callers that already hold both `start.lock` and
+/// `runtime.lock` (for example upgrade rollback).
+pub(crate) fn activate_verified_shadow_locked(
+    root: &SwarmRoot,
+    shadow_ref: &str,
+    fault: Option<ActivateFault>,
+) -> Result<ActivateReport, RestoreError> {
     let (shadow_dir, report) = find_shadow(root, shadow_ref)?;
     let validation_errors = validate_shadow(root, &shadow_dir, &report);
     if !validation_errors.is_empty() {

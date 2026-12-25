@@ -34,6 +34,7 @@ use crate::protocol::{
 };
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
+use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
 pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade"];
@@ -240,6 +241,9 @@ pub enum JobOutcome {
     },
     Verify {
         result: Result<VerifyReport, RpcError>,
+    },
+    PrepareUpgrade {
+        result: Result<UpgradeState, RpcError>,
     },
 }
 
@@ -1032,6 +1036,36 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
+            "runtime.prepareUpgrade" => {
+                let target_version = match params.get("targetVersion") {
+                    None | Some(Value::Null) => self.shared.runtime_version.clone(),
+                    Some(Value::String(value)) if !value.trim().is_empty() => value.clone(),
+                    Some(_) => {
+                        return Handled::Response(Response::err(
+                            id,
+                            RpcError::invalid_request(
+                                "targetVersion must be a non-empty string",
+                            ),
+                        ))
+                    }
+                };
+                // This request itself counts as one active mutation.
+                let busy = self.shared.active_mutations.load(Ordering::SeqCst) > 1
+                    || self.shared.active_backups.load(Ordering::SeqCst) > 0
+                    || self.shared.active_processes.load(Ordering::SeqCst) > 0
+                    || self.shared.active_subscriptions.load(Ordering::SeqCst) > 0
+                    || self.has_active_process_rows();
+                if busy {
+                    return Handled::Response(Response::err(
+                        id,
+                        RpcError::new(ErrorCode::Busy, "runtime is not idle for upgrade"),
+                    ));
+                }
+                match self.start_upgrade_job(target_version, conn.clone(), id.to_string()) {
+                    Ok(()) => Handled::Deferred,
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
             _ => Handled::Response(Response::err(
                 id,
                 RpcError::new(ErrorCode::NotFound, format!("method not found: {method}")),
@@ -1284,6 +1318,72 @@ impl EngineCore {
         Ok(())
     }
 
+    fn has_active_process_rows(&self) -> bool {
+        let count: Result<i64, _> = self.store().connection().query_row(
+            "SELECT COUNT(*) FROM supervised_processes WHERE state IN ('starting','running')",
+            [],
+            |row| row.get(0),
+        );
+        matches!(count, Ok(n) if n > 0)
+    }
+
+    fn start_upgrade_job(
+        &mut self,
+        target_version: String,
+        conn: ConnectionHandle,
+        request_id: String,
+    ) -> Result<(), RpcError> {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        let pending = PendingJob {
+            conn_id: Some(conn.id()),
+            conn: Some(conn),
+            request_id: Some(request_id),
+            cancel: None,
+            backup: false,
+            mutating: true,
+        };
+        self.pending_jobs.insert(job_id, pending);
+        let root = self.root.clone();
+        let tx = self.engine_tx.clone();
+        let runtime_version = self.shared.runtime_version.clone();
+        let schema_version = self.shared.schema_version;
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-upgrade-{job_id}"))
+            .spawn(move || {
+                let result = prepare_upgrade(
+                    &root,
+                    &target_version,
+                    true,
+                    now_ms(),
+                    &runtime_version,
+                    schema_version,
+                )
+                .map_err(|error| match error {
+                    crate::upgrade::UpgradeError::Busy => {
+                        RpcError::new(ErrorCode::Busy, "runtime is not idle for upgrade")
+                    }
+                    crate::upgrade::UpgradeError::Invalid(message) => {
+                        RpcError::invalid_request(message)
+                    }
+                    other => RpcError::new(
+                        ErrorCode::Internal,
+                        format!("prepare upgrade failed: {other}"),
+                    ),
+                });
+                let outcome = JobOutcome::PrepareUpgrade { result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start upgrade worker: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
     fn complete_job(&mut self, job_id: u64, outcome: JobOutcome) {
         let Some(pending) = self.pending_jobs.remove(&job_id) else {
             return;
@@ -1294,6 +1394,7 @@ impl EngineCore {
         if let (Some(conn_id), Some(request_id)) = (pending.conn_id, pending.request_id.as_ref()) {
             self.active.remove(&(conn_id, request_id.clone()));
         }
+        let mut shutdown_for_upgrade = false;
 
         match outcome {
             JobOutcome::Backup { result } => {
@@ -1394,6 +1495,34 @@ impl EngineCore {
                     }
                 }
             }
+            JobOutcome::PrepareUpgrade { result } => {
+                match result {
+                    Ok(_state) => {
+                        if let (Some(conn), Some(request_id)) =
+                            (pending.conn.as_ref(), pending.request_id.as_ref())
+                        {
+                            let _ = conn.respond_by_id(
+                                request_id,
+                                Response::ok(
+                                    request_id.clone(),
+                                    json!({ "accepted": true }),
+                                ),
+                            );
+                        }
+                        shutdown_for_upgrade = true;
+                    }
+                    Err(error) => {
+                        if let (Some(conn), Some(request_id)) =
+                            (pending.conn.as_ref(), pending.request_id.as_ref())
+                        {
+                            let _ = conn.respond_by_id(
+                                request_id,
+                                Response::err(request_id.clone(), error),
+                            );
+                        }
+                    }
+                }
+            }
         }
 
         if pending.mutating {
@@ -1401,6 +1530,10 @@ impl EngineCore {
         }
         if pending.request_id.is_some() {
             self.shared.request_finished();
+        }
+        if shutdown_for_upgrade {
+            self.shared.start_draining();
+            self.signal.request(None, EXIT_UPGRADE_RESTART);
         }
     }
 

@@ -222,12 +222,19 @@ impl Store {
                     |r| r.get(0),
                 )
                 .optional()?;
+            let migrated = current != user_version;
             match stored_meta {
                 Some(v) => {
                     if v != current.to_string() {
-                        return Err(StoreError::Corrupt(format!(
-                            "runtime_meta.schema_version {v} does not match schema version {current}"
-                        )));
+                        if migrated {
+                            // The migration transaction advances runtime_meta
+                            // together with PRAGMA user_version.
+                            meta_set_in(&tx, "schema_version", &current.to_string())?;
+                        } else {
+                            return Err(StoreError::Corrupt(format!(
+                                "runtime_meta.schema_version {v} does not match schema version {current}"
+                            )));
+                        }
                     }
                 }
                 None => {

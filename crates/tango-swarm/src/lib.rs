@@ -18,6 +18,7 @@ pub mod restore;
 pub mod server;
 pub mod store;
 pub mod supervisor;
+pub mod upgrade;
 pub mod util;
 #[cfg(windows)]
 pub mod win_acl;
