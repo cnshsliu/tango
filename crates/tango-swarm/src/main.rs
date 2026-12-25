@@ -777,9 +777,19 @@ fn run_worker_once(
             .env("TANGO_SWARM_ID", swarm_id)
             .env("TANGO_MEMBER_ID", member_id)
             .env("TANGO_TASK_ID", &task_id)
+            .env("TANGO_TASK_TITLE", assignment["title"].as_str().unwrap_or(""))
+            .env(
+                "TANGO_TASK_DESCRIPTION",
+                assignment["description"].as_str().unwrap_or(""),
+            )
+            .env("TANGO_TASK_RISK", &risk)
             .env("TANGO_LEASE_ID", &lease_id)
             .env("TANGO_FENCING_TOKEN", fencing_token.to_string())
             .env("TANGO_WORKTREE", &cwd)
+            .env(
+                "TANGO_PROJECT_ROOT",
+                assignment["projectRoot"].as_str().unwrap_or(""),
+            )
             .env(
                 "TANGO_SANDBOX_BACKEND",
                 if confined {
@@ -808,6 +818,54 @@ fn run_worker_once(
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     let exit_code = output.status.code().unwrap_or(-1);
     if output.status.success() {
+        // Snapshot any worktree changes produced by an agent/model command so
+        // integration has a committable deliverable even if the command did
+        // not manage Git itself.
+        let mut head_commit: Option<String> = None;
+        let git_dir = cwd.join(".git");
+        if git_dir.exists() {
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["add", "-A"])
+                .output();
+            let dirty = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["diff", "--cached", "--quiet"])
+                .status()
+                .map(|s| !s.success())
+                .unwrap_or(false);
+            if dirty {
+                let _ = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&cwd)
+                    .args([
+                        "-c",
+                        "user.name=tango-worker",
+                        "-c",
+                        "user.email=worker@tango.local",
+                        "commit",
+                        "-m",
+                        &format!("swarm worker task {task_id}"),
+                    ])
+                    .output();
+            }
+            if let Ok(out) = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&cwd)
+                .args(["rev-parse", "HEAD"])
+                .output()
+            {
+                if out.status.success() {
+                    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    if !sha.is_empty() {
+                        head_commit = Some(sha);
+                    }
+                }
+            }
+        }
+        let branch_ref = assignment["branch"].as_str().map(str::to_string);
         let summary = format!(
             "worker command succeeded: {}",
             truncate_text(stdout.trim(), 200)
@@ -817,12 +875,14 @@ fn run_worker_once(
             "leaseId": lease_id,
             "fencingToken": fencing_token,
             "kind": "command",
+            "refUri": head_commit.as_ref().map(|sha| format!("git:{sha}")).or(branch_ref),
             "summary": summary,
             "evidence": {
                 "exitCode": exit_code,
                 "stdout": truncate_text(&stdout, 32 * 1024),
                 "stderr": truncate_text(&stderr, 8 * 1024),
                 "command": command,
+                "commit": head_commit,
                 "sandbox": {
                     "confined": confined,
                     "backend": sandbox_status.backend,

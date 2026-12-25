@@ -1543,9 +1543,14 @@ refused instead of run unsandboxed. Deliverable evidence records `sandbox {confi
 available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
-`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and `TANGO_WORKTREE`
-set, records a verified command deliverable/evidence and completes or fails the task with its
-lease fencing token. Failed commands feed the normal retry/attempt-limit path.
+`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_TASK_TITLE`, `TANGO_TASK_DESCRIPTION`,
+`TANGO_TASK_RISK`, `TANGO_PROJECT_ROOT`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and
+`TANGO_WORKTREE` set, automatically snapshots/commits any dirty worktree changes (`git add -A`
+plus a worker commit when needed), records a command deliverable with `refUri: git:<sha>` and
+evidence, and completes or fails the task with its lease fencing token. This lets an agent CLI be
+used directly as the worker command, for example
+`--command 'tango --format json "Implement this task: $TANGO_TASK_TITLE\n$TANGO_TASK_DESCRIPTION"'`.
+Failed commands feed the normal retry/attempt-limit path.
 
 ### Command-center dashboard
 

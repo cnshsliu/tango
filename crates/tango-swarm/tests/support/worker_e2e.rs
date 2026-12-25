@@ -80,6 +80,7 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
             json!({
                 "swarmId": swarm_id,
                 "title": "change app.txt",
+                "description": "write v1-worker into app.txt",
                 "risk": "low",
                 "requiredCapabilities": ["code"],
             }),
@@ -104,7 +105,7 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
             "--member",
             &member_id,
             "--command",
-            "printf 'v1-worker\\n' > app.txt && git add app.txt && git -c user.name=worker -c user.email=worker@local commit -m 'worker change'",
+            "test -n \"$TANGO_TASK_TITLE\" && test -n \"$TANGO_TASK_DESCRIPTION\" && printf 'v1-worker\\n' > app.txt",
         ])
         .env("TANGO_HOME", t.config_home())
         .output()
@@ -123,6 +124,14 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
     assert_eq!(finished["task"]["status"], "completed");
     assert_eq!(finished["deliverables"].as_array().unwrap().len(), 1);
     assert_eq!(finished["deliverables"][0]["kind"], "command");
+    assert!(
+        finished["deliverables"][0]["refUri"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("git:"),
+        "worker should auto-commit worktree changes: {}",
+        finished["deliverables"][0]
+    );
 
     let processed = c
         .request("integration.process", json!({ "swarmId": swarm_id }))
