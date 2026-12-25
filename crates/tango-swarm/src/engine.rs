@@ -290,6 +290,11 @@ pub enum EngineMsg {
         supervisor: Arc<Supervisor>,
         reply: Sender<()>,
     },
+    DashboardCall {
+        method: String,
+        params: Value,
+        reply: Sender<Result<Value, RpcError>>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -394,6 +399,22 @@ impl EngineHandle {
             .is_ok()
         {
             let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Executes a dashboard/UI protocol method through the Engine thread.
+    pub fn dashboard_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(EngineMsg::DashboardCall {
+                method: method.to_string(),
+                params,
+                reply,
+            })
+            .map_err(|_| RpcError::new(ErrorCode::Internal, "runtime unavailable"))?;
+        match rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(result) => result,
+            Err(_) => Err(RpcError::new(ErrorCode::Internal, "runtime unavailable")),
         }
     }
 
@@ -906,6 +927,14 @@ impl EngineCore {
                 EngineMsg::SetSupervisor { supervisor, reply } => {
                     self.supervisor = Some(supervisor);
                     let _ = reply.send(());
+                }
+                EngineMsg::DashboardCall {
+                    method,
+                    params,
+                    reply,
+                } => {
+                    let result = self.dashboard_call(&method, &params);
+                    let _ = reply.send(result);
                 }
                 EngineMsg::Shutdown { done } => {
                     let result = self.shutdown();
@@ -1710,6 +1739,44 @@ impl EngineCore {
             self.shared.start_draining();
             self.signal.request(None, EXIT_UPGRADE_RESTART);
         }
+    }
+
+    fn dashboard_call(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        if method == "runtime.status" || method == "swarm.get" || method == "swarm.list" {
+            return match method {
+                "runtime.status" => self.status(),
+                "swarm.list" => crate::collab::query(self.store().connection(), method, params),
+                _ => crate::collab::query(self.store().connection(), method, params),
+            };
+        }
+        if crate::collab::is_read_method(method) {
+            return crate::collab::query(self.store().connection(), method, params);
+        }
+        if crate::delivery::is_read_method(method) {
+            return crate::delivery::query(self.store().connection(), method, params);
+        }
+        if crate::collab::is_write_method(method) {
+            if self.shared.is_draining() {
+                return Err(RpcError::new(
+                    ErrorCode::ShuttingDown,
+                    "runtime is shutting down",
+                ));
+            }
+            return self.run_collab_write(method, params);
+        }
+        if crate::delivery::is_write_method(method) {
+            if self.shared.is_draining() {
+                return Err(RpcError::new(
+                    ErrorCode::ShuttingDown,
+                    "runtime is shutting down",
+                ));
+            }
+            return self.run_delivery_write(method, params);
+        }
+        Err(RpcError::new(
+            ErrorCode::NotFound,
+            format!("method not allowed from dashboard: {method}"),
+        ))
     }
 
     fn run_collab_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

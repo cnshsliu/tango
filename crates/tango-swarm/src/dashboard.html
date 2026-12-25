@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tango Swarm Command Center</title>
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --panel2: #1c2330; --line: #2b3442;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #4f9cf9; --good: #3fb950;
+    --warn: #d29922; --bad: #f85149; --purple: #bc8cff;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; align-items: center; gap: 16px; padding: 14px 22px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 17px; margin: 0; letter-spacing: .2px; }
+  header .pill { padding: 3px 10px; border-radius: 999px; background: var(--panel2); color: var(--muted); font-size: 12px; }
+  header .pill.running { color: var(--good); border: 1px solid #245332; }
+  header .spacer { flex: 1; }
+  .toolbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 12px 22px; background: #111722; border-bottom: 1px solid var(--line); }
+  select, input, button { background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 7px; padding: 7px 10px; font-size: 13px; }
+  button { cursor: pointer; }
+  button.primary { background: #1f6feb; border-color: #388bfd; }
+  button.good { border-color: #2ea043; color: #7ee787; }
+  button.bad { border-color: #da3633; color: #ffa198; }
+  button:hover { filter: brightness(1.15); }
+  nav { display: flex; gap: 4px; padding: 10px 22px 0; background: #111722; border-bottom: 1px solid var(--line); overflow-x: auto; }
+  nav button { background: transparent; border: none; border-bottom: 2px solid transparent; border-radius: 0; color: var(--muted); padding: 9px 14px; }
+  nav button.active { color: var(--text); border-bottom-color: var(--accent); }
+  main { padding: 20px 22px 40px; max-width: 1400px; }
+  .grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; }
+  .card h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .7px; color: var(--muted); }
+  .card .big { font-size: 26px; font-weight: 650; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); background: #121925; }
+  tr:last-child td { border-bottom: none; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; background: var(--panel2); border: 1px solid var(--line); }
+  .badge.completed, .badge.merged, .badge.satisfied, .badge.approved, .badge.idle { color: var(--good); border-color: #245332; }
+  .badge.in_progress, .badge.assigned, .badge.review, .badge.guarded, .badge.running, .badge.busy { color: var(--accent); border-color: #234b7a; }
+  .badge.paused, .badge.pending, .badge.rework, .badge.pause_requested, .badge.blocked, .badge.pending_approval { color: var(--warn); border-color: #5c4615; }
+  .badge.failed, .badge.conflict, .badge.cancelled, .badge.denied, .badge.exhausted { color: var(--bad); border-color: #6e221f; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .empty { color: var(--muted); padding: 18px; text-align: center; background: var(--panel); border: 1px dashed var(--line); border-radius: 10px; }
+  #activity-list { max-height: 560px; overflow-y: auto; }
+  .event { display: grid; grid-template-columns: 76px 170px 1fr; gap: 12px; padding: 8px 12px; border-bottom: 1px solid var(--line); background: var(--panel); }
+  .event:last-child { border-bottom: none; }
+  .event .kind { color: var(--purple); font-family: ui-monospace, Menlo, monospace; font-size: 12px; }
+  .event .payload { color: var(--muted); font-family: ui-monospace, Menlo, monospace; font-size: 11px; overflow-wrap: anywhere; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 18px; }
+  dialog::backdrop { background: rgba(0,0,0,.55); }
+  .form-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
+  .form-row label { color: var(--muted); font-size: 12px; }
+  .section-title { margin: 18px 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚙︎ Tango Swarm</h1>
+  <span id="runtime-state" class="pill">loading</span>
+  <span id="runtime-meta" class="pill"></span>
+  <div class="spacer"></div>
+  <span id="swarm-summary" class="muted"></span>
+</header>
+<div class="toolbar">
+  <label for="swarm-select" class="muted">Swarm</label>
+  <select id="swarm-select"></select>
+  <button class="primary" id="new-swarm-btn">New Swarm</button>
+  <button id="pause-btn">Pause</button>
+  <button id="resume-btn">Resume</button>
+  <span class="spacer" style="flex:1"></span>
+  <span id="last-refresh" class="muted mono"></span>
+</div>
+<nav id="tabs">
+  <button data-view="overview" class="active">Overview</button>
+  <button data-view="teams">Teams</button>
+  <button data-view="tasks">Tasks</button>
+  <button data-view="activity">Activity</button>
+  <button data-view="deliverables">Deliverables</button>
+  <button data-view="resources">Resources</button>
+  <button data-view="approvals">Approvals</button>
+</nav>
+<main id="content"></main>
+
+<dialog id="new-swarm-dialog">
+  <form method="dialog" id="new-swarm-form">
+    <h3 style="margin-top:0">Create Swarm</h3>
+    <div class="form-row"><label>Goal</label><input id="goal-input" required placeholder="Deliver a tested feature…"></div>
+    <div class="form-row"><label>Autonomy</label>
+      <select id="autonomy-input"><option value="guarded">guarded</option><option value="autonomous">autonomous</option><option value="supervised">supervised</option></select>
+    </div>
+    <div class="form-row"><label>Hard budget (CNY)</label><input id="budget-input" type="number" min="0" step="0.5" value="50"></div>
+    <div class="form-row"><label>Project root (optional Git repo)</label><input id="project-input" placeholder="/path/to/repo"></div>
+    <div class="form-row"><label>Base ref</label><input id="base-input" placeholder="main"></div>
+    <div class="row" style="justify-content:flex-end">
+      <button type="button" id="cancel-swarm-btn">Cancel</button>
+      <button type="submit" class="primary">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
+  deliverables: [], budget: null, approvals: [], events: [], lastSeq: 0, loading: false };
+
+function esc(v) { return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replaceAll('_',' '))}</span>`; }
+function money(v) { return `¥${Number(v ?? 0).toFixed(2)}`; }
+function time(ms) { if (!ms) return '—'; return new Date(ms).toLocaleTimeString(); }
+
+async function rpc(method, params = {}) {
+  const res = await fetch('/api/rpc', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Tango-Dashboard': '1' }, body: JSON.stringify({ method, params }) });
+  const data = await res.json().catch(() => ({ ok: false, error: { message: 'invalid response' } }));
+  if (!data.ok) throw new Error((data.error && data.error.message) || 'RPC failed');
+  return data.result;
+}
+
+async function refresh(quiet = false) {
+  if (state.loading) return;
+  state.loading = true;
+  try {
+    const [runtime, swarmsRes] = await Promise.all([rpc('runtime.status'), rpc('swarm.list')]);
+    state.runtime = runtime;
+    state.swarms = swarmsRes.swarms || [];
+    if (!state.swarmId || !state.swarms.some(s => s.swarmId === state.swarmId)) {
+      state.swarmId = state.swarms.length ? state.swarms[0].swarmId : null;
+    }
+    if (state.swarmId) {
+      const sid = state.swarmId;
+      const [bundle, coord, dels, budget, approvals, events] = await Promise.all([
+        rpc('swarm.get', { swarmId: sid }),
+        rpc('coordinator.status', { swarmId: sid }),
+        rpc('deliverable.list', { swarmId: sid }),
+        rpc('budget.status', { swarmId: sid }),
+        rpc('approval.list', { swarmId: sid }),
+        rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 })
+      ]);
+      state.swarm = bundle; state.coordinator = coord;
+      state.deliverables = dels.deliverables || []; state.budget = budget;
+      state.approvals = approvals.approvals || []; state.events = events.events || [];
+      state.lastSeq = state.events.length ? state.events[state.events.length - 1].seq : 0;
+    } else {
+      state.swarm = null; state.coordinator = null; state.deliverables = []; state.budget = null; state.approvals = []; state.events = [];
+    }
+    renderChrome();
+    if (!quiet) render();
+    updateSocket();
+  } catch (err) {
+    document.getElementById('runtime-state').textContent = 'error';
+    document.getElementById('runtime-state').title = err.message;
+  } finally { state.loading = false; }
+}
+
+async function pollEvents() {
+  if (state.loading || !state.swarmId) return;
+  try {
+    const res = await rpc('audit.query', { swarmId: state.swarmId, afterSeq: state.lastSeq, limit: 300 });
+    const fresh = res.events || [];
+    if (fresh.length) {
+      state.events = state.events.concat(fresh).slice(-1000);
+      state.lastSeq = fresh[fresh.length - 1].seq;
+      if (state.view === 'activity') render();
+    }
+  } catch (_) {}
+}
+
+function renderChrome() {
+  const rt = state.runtime || {};
+  const pill = document.getElementById('runtime-state');
+  pill.textContent = rt.state || 'unavailable';
+  pill.className = `pill ${rt.state || ''}`;
+  document.getElementById('runtime-meta').textContent = rt.runtimeVersion ? `v${rt.runtimeVersion} · schema ${rt.schemaVersion}` : '';
+  const sel = document.getElementById('swarm-select');
+  sel.innerHTML = state.swarms.length ? state.swarms.map(s =>
+    `<option value="${esc(s.swarmId)}" ${s.swarmId === state.swarmId ? 'selected' : ''}>${esc(s.goal.slice(0, 48))} (${esc(s.state)})</option>`
+  ).join('') : '<option value="">no swarms yet</option>';
+  const sw = state.swarm && state.swarm.swarm;
+  document.getElementById('swarm-summary').textContent = sw ? `${sw.goal}` : 'Create a Swarm to begin';
+  document.getElementById('last-refresh').textContent = 'updated ' + new Date().toLocaleTimeString();
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
+}
+
+function render() {
+  const root = document.getElementById('content');
+  switch (state.view) {
+    case 'overview': root.innerHTML = viewOverview(); break;
+    case 'teams': root.innerHTML = viewTeams(); break;
+    case 'tasks': root.innerHTML = viewTasks(); break;
+    case 'activity': root.innerHTML = viewActivity(); break;
+    case 'deliverables': root.innerHTML = viewDeliverables(); break;
+    case 'resources': root.innerHTML = viewResources(); break;
+    case 'approvals': root.innerHTML = viewApprovals(); break;
+  }
+  bindActions();
+}
+
+function viewOverview() {
+  const s = state.swarm && state.swarm.swarm;
+  if (!s) return '<div class="empty">No Swarm selected. Click “New Swarm” to create one.</div>';
+  const c = state.coordinator || {};
+  const criteria = state.swarm.acceptanceStates || [];
+  const done = criteria.filter(x => x.status === 'satisfied').length;
+  return `
+    <div class="grid">
+      <div class="card"><h3>State</h3><div class="big">${badge(s.state)}</div><div class="sub">${esc(s.autonomy)} · ${esc(s.topology)}</div></div>
+      <div class="card"><h3>Goal</h3><div style="font-size:15px;line-height:1.45">${esc(s.goal)}</div><div class="sub mono">${esc(s.swarmId)}</div></div>
+      <div class="card"><h3>Budget</h3><div class="big">${money(s.spentCny)} <span class="muted" style="font-size:14px">/ ${money(s.budgetCny)}</span></div><div class="sub">hard CNY limit · ${esc(s.autonomy)}</div></div>
+      <div class="card"><h3>Progress</h3><div class="big">${c.completedTasks || 0}<span class="muted" style="font-size:14px"> / ${(c.completedTasks || 0) + (c.activeTasks || 0) + (c.pendingTasks || 0) + (c.failedTasks || 0)} tasks</span></div><div class="sub">${c.activeLeases || 0} active leases</div></div>
+      <div class="card"><h3>Acceptance</h3><div class="big">${done} / ${criteria.length}</div><div class="sub">required criteria satisfied</div></div>
+      <div class="card"><h3>Integration</h3><div class="mono">${esc(s.integrationBranch || '—')}</div><div class="sub">user branch is never modified automatically</div></div>
+    </div>
+    <div class="section-title">Acceptance criteria</div>
+    ${criteria.length ? `<table><thead><tr><th>Criterion</th><th>Status</th><th>Updated</th><th>By</th></tr></thead><tbody>
+      ${criteria.map(x => `<tr><td class="mono">${esc(x.criterionId)}</td><td>${badge(x.status)}</td><td>${time(x.updatedAtMs)}</td><td>${esc(x.updatedBy || '—')}</td></tr>`).join('')}
+    </tbody></table>` : '<div class="empty">No acceptance criteria configured.</div>'}
+  `;
+}
+
+function viewTeams() {
+  const members = (state.swarm && state.swarm.members) || [];
+  return `<table><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Budget</th><th>Last heartbeat</th></tr></thead><tbody>
+    ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div></td>
+      <td>${esc(m.role)}</td><td>${esc(m.kind)}</td><td>${badge(m.status)}</td><td>${esc(m.model || '—')}</td>
+      <td class="mono">${esc((m.capabilities || []).join(', ') || '—')}</td>
+      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No members</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewTasks() {
+  const tasks = (state.swarm && state.swarm.tasks) || [];
+  return `<table><thead><tr><th>Task</th><th>Status</th><th>Risk</th><th>Assignee</th><th>Attempt</th><th>Lease</th><th>Review</th></tr></thead><tbody>
+    ${tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="mono muted">${esc(t.taskId)}</div></td>
+      <td>${badge(t.status)}</td><td>${badge(t.risk)}</td><td class="mono">${esc(t.assigneeMemberId || '—')}</td>
+      <td>${t.attempt}${t.maxAttempts ? ' / ' + t.maxAttempts : ''}</td><td class="mono">${esc(t.leaseId || '—')}</td>
+      <td>${t.reviewPassed ? '✓ ' + esc(t.reviewedBy || '') : '—'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No tasks</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewActivity() {
+  return `<div id="activity-list">${state.events.length ? state.events.slice().reverse().map(e =>
+    `<div class="event"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
+  ).join('') : '<div class="empty">No events yet</div>'}</div>`;
+}
+
+function viewDeliverables() {
+  return `<table><thead><tr><th>Deliverable</th><th>Task</th><th>Kind</th><th>Reference</th><th>Summary</th><th>Created</th></tr></thead><tbody>
+    ${state.deliverables.map(d => `<tr><td class="mono">${esc(d.deliverableId)}</td><td class="mono">${esc(d.taskId)}</td>
+      <td>${esc(d.kind)}</td><td class="mono">${esc(d.digest || d.refUri || '—')}</td><td>${esc(d.summary || '—')}</td><td>${time(d.createdAtMs)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No deliverables yet</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewResources() {
+  const b = state.budget || { budgetCny: 0, spentCny: 0, remainingCny: 0, members: [] };
+  const pct = b.budgetCny > 0 ? Math.min(100, Math.round((b.spentCny / b.budgetCny) * 100)) : 0;
+  const barColor = pct > 90 ? 'var(--bad)' : pct > 70 ? 'var(--warn)' : 'var(--good)';
+  return `<div class="grid">
+    <div class="card"><h3>Spent</h3><div class="big">${money(b.spentCny)}</div><div class="sub">of ${money(b.budgetCny)} hard budget</div>
+      <div style="height:8px;background:#222c3a;border-radius:4px;margin-top:12px"><div style="height:8px;width:${pct}%;background:${barColor};border-radius:4px"></div></div></div>
+    <div class="card"><h3>Remaining</h3><div class="big">${money(b.remainingCny)}</div><div class="sub">costs recorded in CNY</div></div>
+    <div class="card"><h3>Concurrency</h3><div class="big">${(state.coordinator || {}).activeLeases || 0}</div><div class="sub">active leases · max ${state.swarm?.swarm.maxConcurrency || '—'}</div></div>
+    <div class="card"><h3>Runtime</h3><div class="big">${state.runtime?.activeProcesses ?? 0}</div><div class="sub">supervised processes · ${state.runtime?.activeSubscriptions ?? 0} subscriptions</div></div>
+  </div>
+  <div class="section-title">Member budgets</div>
+  <table><thead><tr><th>Member</th><th>Spent</th><th>Budget</th></tr></thead><tbody>
+    ${(b.members || []).map(m => `<tr><td class="mono">${esc(m.memberId)}</td><td>${money(m.spentCny)}</td><td>${m.budgetCny ? money(m.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No members</td></tr>'}
+  </tbody></table>`;
+}
+
+function viewApprovals() {
+  return `<table><thead><tr><th>Approval</th><th>Kind</th><th>Requested by</th><th>Subject</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+    ${state.approvals.map(a => `<tr><td class="mono">${esc(a.approvalId)}</td><td>${esc(a.kind)}</td><td>${esc(a.requestedBy || '—')}</td>
+      <td class="mono">${esc(JSON.stringify(a.subject)).slice(0, 160)}</td><td>${badge(a.status)}</td>
+      <td>${a.status === 'pending' ? `<div class="row"><button class="good" data-approve="${esc(a.approvalId)}">Approve</button><button class="bad" data-deny="${esc(a.approvalId)}">Deny</button></div>` : esc(a.decidedBy ? `by ${a.decidedBy}` : '—')}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No approvals</td></tr>'}
+  </tbody></table>`;
+}
+
+function updateSocket() {
+  if (state.view === 'activity') {
+    const list = document.getElementById('activity-list');
+    if (list) list.innerHTML = state.events.length ? state.events.slice().reverse().map(e =>
+      `<div class="event"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
+    ).join('') : '<div class="empty">No events yet</div>';
+  }
+}
+
+function bindActions() {
+  document.querySelectorAll('[data-approve]').forEach(btn => btn.onclick = async () => {
+    await rpc('approval.decide', { approvalId: btn.dataset.approve, approved: true, decidedBy: 'dashboard-user', reason: 'approved in dashboard' });
+    refresh();
+  });
+  document.querySelectorAll('[data-deny]').forEach(btn => btn.onclick = async () => {
+    await rpc('approval.decide', { approvalId: btn.dataset.deny, approved: false, decidedBy: 'dashboard-user', reason: 'denied in dashboard' });
+    refresh();
+  });
+}
+
+document.querySelectorAll('#tabs button').forEach(btn => btn.onclick = () => {
+  state.view = btn.dataset.view;
+  renderChrome(); render();
+});
+document.getElementById('swarm-select').onchange = e => { state.swarmId = e.target.value || null; refresh(); };
+document.getElementById('pause-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.pause', { swarmId: state.swarmId }); refresh(); } };
+document.getElementById('resume-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.resume', { swarmId: state.swarmId }); refresh(); } };
+const dialog = document.getElementById('new-swarm-dialog');
+document.getElementById('new-swarm-btn').onclick = () => dialog.showModal();
+document.getElementById('cancel-swarm-btn').onclick = () => dialog.close();
+document.getElementById('new-swarm-form').onsubmit = async (e) => {
+  e.preventDefault();
+  const params = { goal: document.getElementById('goal-input').value.trim(), autonomy: document.getElementById('autonomy-input').value,
+    budgetCny: Number(document.getElementById('budget-input').value), maxAttempts: 3 };
+  const project = document.getElementById('project-input').value.trim();
+  const base = document.getElementById('base-input').value.trim();
+  if (project) params.projectRoot = project;
+  if (base) params.baseRef = base;
+  try {
+    const created = await rpc('swarm.create', params);
+    state.swarmId = created.swarmId;
+    dialog.close();
+    await refresh();
+  } catch (err) { document.getElementById('swarm-summary').textContent = 'create failed: ' + err.message; }
+};
+
+refresh();
+setInterval(() => refresh(true), 3000);
+setInterval(pollEvents, 1500);
+</script>
+</body>
+</html>

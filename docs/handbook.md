@@ -844,9 +844,11 @@ M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 capability/budget/concurrency checks, leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates, durable idempotent messages, approval-gated
 high-risk Action Ledger transitions, CNY hard budgets, versioned handoff packages, isolated Git
-worktrees per task and serial integration into the Swarm branch with conflict rework. The
-dashboard/TUI command center, live Tango Worker process spawning and OS-enforced sandbox/secrets
-broker are not implemented yet.
+worktrees per task and serial integration into the Swarm branch with conflict rework. Set
+`swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
+the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
+Approvals). Live Tango Worker process spawning, Tauri embedding of the dashboard and OS-enforced
+sandbox/secrets broker are not implemented yet.
 
 ## Using Tango inside an editor (ACP)
 

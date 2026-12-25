@@ -18,7 +18,7 @@ pub fn is_read_method(method: &str) -> bool {
         method,
         "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
-            | "approval.list" | "budget.status" | "audit.query"
+            | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
     )
 }
 
@@ -193,6 +193,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "approval.list" => list_approvals(conn, params),
         "budget.status" => budget_status(conn, params),
         "audit.query" => audit_query(conn, params),
+        "deliverable.list" => list_deliverables(conn, params),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }
@@ -2392,14 +2393,32 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
 fn audit_query(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = opt_str(object, "swarmId");
+    let after_seq = opt_i64(object, "afterSeq", 0)?.max(0);
     let limit = opt_i64(object, "limit", 500)?.clamp(1, 5000);
-    let rows = if let Some(swarm_id) = swarm_id {
-        let pattern = format!("%{swarm_id}%");
-        list_rows(
+    let rows = match swarm_id {
+        Some(swarm_id) => {
+            let pattern = format!("%{swarm_id}%");
+            list_rows(
+                conn,
+                "SELECT seq,event_id,occurred_at_ms,kind,payload_json FROM events \
+                 WHERE payload_json LIKE ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
+                &[&pattern, &after_seq, &limit],
+                |r| {
+                    Ok(json!({
+                        "seq": r.get::<_, i64>(0)?,
+                        "eventId": r.get::<_, String>(1)?,
+                        "occurredAtMs": r.get::<_, i64>(2)?,
+                        "kind": r.get::<_, String>(3)?,
+                        "payload": parse_json(&r.get::<_, String>(4)?),
+                    }))
+                },
+            )?
+        }
+        None => list_rows(
             conn,
             "SELECT seq,event_id,occurred_at_ms,kind,payload_json FROM events \
-             WHERE payload_json LIKE ?1 ORDER BY seq ASC LIMIT ?2",
-            &[&pattern, &limit],
+             WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            &[&after_seq, &limit],
             |r| {
                 Ok(json!({
                     "seq": r.get::<_, i64>(0)?,
@@ -2409,24 +2428,34 @@ fn audit_query(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "payload": parse_json(&r.get::<_, String>(4)?),
                 }))
             },
-        )?
-    } else {
-        list_rows(
-            conn,
-            "SELECT seq,event_id,occurred_at_ms,kind,payload_json FROM events ORDER BY seq ASC LIMIT ?1",
-            &[&limit],
-            |r| {
-                Ok(json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "eventId": r.get::<_, String>(1)?,
-                    "occurredAtMs": r.get::<_, i64>(2)?,
-                    "kind": r.get::<_, String>(3)?,
-                    "payload": parse_json(&r.get::<_, String>(4)?),
-                }))
-            },
-        )?
+        )?,
     };
     Ok(json!({ "events": rows }))
+}
+
+fn list_deliverables(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let rows = list_rows(
+        conn,
+        "SELECT d.id,d.task_id,d.member_id,d.kind,d.digest,d.ref_uri,d.summary,d.evidence_json,d.created_at_ms \
+         FROM deliverables d WHERE d.swarm_id=?1 ORDER BY d.created_at_ms DESC, d.id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "deliverableId": r.get::<_, String>(0)?,
+                "taskId": r.get::<_, String>(1)?,
+                "memberId": r.get::<_, Option<String>>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "digest": r.get::<_, Option<String>>(4)?,
+                "refUri": r.get::<_, Option<String>>(5)?,
+                "summary": r.get::<_, String>(6)?,
+                "evidence": parse_json(&r.get::<_, String>(7)?),
+                "createdAtMs": r.get::<_, i64>(8)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "swarmId": swarm_id, "deliverables": rows }))
 }
 
 fn list_rows(

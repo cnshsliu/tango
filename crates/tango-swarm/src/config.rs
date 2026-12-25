@@ -15,6 +15,8 @@ pub struct SwarmConfig {
     pub handshake_timeout_ms: u64,
     pub shutdown_grace_ms: u64,
     pub log_level: String,
+    /// Local command-center HTTP port bound to 127.0.0.1; 0 disables the dashboard.
+    pub dashboard_port: u16,
 }
 
 impl Default for SwarmConfig {
@@ -29,6 +31,7 @@ impl Default for SwarmConfig {
             handshake_timeout_ms: 2000,
             shutdown_grace_ms: 5000,
             log_level: "info".into(),
+            dashboard_port: 0,
         }
     }
 }
@@ -103,6 +106,7 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
                 cfg.shutdown_grace_ms = parse_field::<u64>(key, value)?;
             }
             "logLevel" => cfg.log_level = parse_field::<String>(key, value)?,
+            "dashboardPort" => cfg.dashboard_port = parse_field::<u16>(key, value)?,
             unknown => {
                 return Err(ConfigError::Invalid(format!(
                     "config.json: unknown key \"swarm.{unknown}\""

@@ -1389,8 +1389,8 @@ frontend is plain ES modules: no bundler, no framework, no npm install.
 ## Swarm Runtime
 
 > Phase 1 progress: M0 foundation is complete; M1 collaboration (schema v2–v3), M2 worktree/integration
-> delivery and M3 governance/CLI controls are implemented in `tango_swarm`. The web dashboard/TUI
-> command center, real worker-session spawning and OS sandbox enforcement are still pending.
+> delivery, M3 governance/CLI controls and the token-authenticated local Web Dashboard are implemented
+> in `tango_swarm`. Real worker-session spawning and OS sandbox enforcement are still pending.
 
 The Phase 1 foundation is a separate local process, `tango-swarm-runtime` (crate
 `crates/tango-swarm`, library `tango_swarm`). It owns a single root directory (`--root`, else
@@ -1439,6 +1439,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `handshakeTimeoutMs` | 2000 | ≥ 100 |
 | `shutdownGraceMs` | 5000 | ≥ 0 |
 | `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
+| `dashboardPort` | 0 | 0 disables the local command-center dashboard; otherwise bound on `127.0.0.1` |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1524,6 +1525,18 @@ tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
 ```
+
+### Command-center dashboard
+
+Setting `swarm.dashboardPort` (non-zero) starts a local-only HTTP dashboard on
+`http://127.0.0.1:<port>/`. It requires the Runtime `auth.token`: open
+`http://127.0.0.1:<port>/?token=<auth.token>` once to receive an HttpOnly, SameSite=Strict cookie
+(scripts may instead send `Authorization: Bearer <token>`). Cross-origin requests are rejected;
+state-changing calls go through `POST /api/rpc` with `X-Tango-Dashboard: 1` and a strict method
+allowlist (no shutdown/backup/upgrade methods). The page renders Overview, Teams, Tasks,
+Activity, Deliverables, Resources and Approvals views from live Runtime state and proxies user
+actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the UI
+never becomes a second state authority.
 
 ### Backups, restore, upgrades, supervision
 

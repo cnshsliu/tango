@@ -1015,6 +1015,7 @@ fn run_server(
             Arc<Supervisor>,
             JoinHandle<()>,
             Option<JoinHandle<()>>,
+            Option<JoinHandle<()>>,
             String,
         ),
         ServerError,
@@ -1136,17 +1137,35 @@ fn run_server(
         );
         // 11. Automatic backup scheduler.
         let backup_join = spawn_backup_thread(&opts, engine.clone(), signal.clone(), log.clone());
+        // 12. Optional local command-center dashboard (127.0.0.1 only).
+        let dashboard_join = if opts.config.dashboard_port != 0 {
+            Some(
+                crate::dashboard::start(
+                    &root,
+                    &token,
+                    opts.config.dashboard_port,
+                    engine.clone(),
+                    signal.clone(),
+                    log.clone(),
+                )
+                .map_err(|e| ServerError::Bind(format!("dashboard bind failed: {e}")))?,
+            )
+        } else {
+            None
+        };
         Ok((
             listener,
             engine,
             supervisor,
             idle_join,
             backup_join,
+            dashboard_join,
             token,
         ))
     })();
 
-    let (listener, engine, supervisor, idle_join, backup_join, token) = match startup {
+    let (listener, engine, supervisor, idle_join, backup_join, dashboard_join, token) = match startup
+    {
         Ok(started) => started,
         Err(error) => {
             // CleanupGuard drops here and removes metadata/socket; the lock is
@@ -1281,6 +1300,9 @@ fn run_server(
     let _ = idle_join.join();
     if let Some(backup_join) = backup_join {
         let _ = backup_join.join();
+    }
+    if let Some(dashboard_join) = dashboard_join {
+        let _ = dashboard_join.join();
     }
 
     // Cleanup metadata and socket BEFORE releasing the lock, then fsync root.
