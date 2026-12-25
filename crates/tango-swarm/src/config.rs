@@ -1,4 +1,6 @@
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,16 +67,55 @@ impl SwarmConfig {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io(e.to_string()))?;
-        let doc: serde_json::Value = serde_json::from_str(&text)
+        let doc: Value = serde_json::from_str(&text)
             .map_err(|e| ConfigError::Invalid(format!("config.json: {e}")))?;
-        let cfg: SwarmConfig = match doc.get("swarm") {
+        let doc = doc.as_object().ok_or_else(|| {
+            ConfigError::Invalid("config.json: top-level JSON value must be an object".into())
+        })?;
+        let cfg = match doc.get("swarm") {
             None => Self::default(),
-            Some(v) => serde_json::from_value(v.clone())
-                .map_err(|e| ConfigError::Invalid(format!("swarm config: {e}")))?,
+            Some(value) => parse_swarm_object(value)?,
         };
         cfg.validate()?;
         Ok(cfg)
     }
+}
+
+fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
+    let object = value.as_object().ok_or_else(|| {
+        ConfigError::Invalid("config.json: \"swarm\" must be a JSON object".into())
+    })?;
+    let mut cfg = SwarmConfig::default();
+    for (key, value) in object {
+        match key.as_str() {
+            "root" => cfg.root = parse_field::<Option<PathBuf>>(key, value)?,
+            "idleExitSeconds" => cfg.idle_exit_seconds = parse_field::<u64>(key, value)?,
+            "backupEveryMinutes" => {
+                cfg.backup_every_minutes = parse_field::<u64>(key, value)?;
+            }
+            "backupKeep" => cfg.backup_keep = parse_field::<usize>(key, value)?,
+            "maxConnections" => cfg.max_connections = parse_field::<usize>(key, value)?,
+            "maxFrameBytes" => cfg.max_frame_bytes = parse_field::<usize>(key, value)?,
+            "handshakeTimeoutMs" => {
+                cfg.handshake_timeout_ms = parse_field::<u64>(key, value)?;
+            }
+            "shutdownGraceMs" => {
+                cfg.shutdown_grace_ms = parse_field::<u64>(key, value)?;
+            }
+            "logLevel" => cfg.log_level = parse_field::<String>(key, value)?,
+            unknown => {
+                return Err(ConfigError::Invalid(format!(
+                    "config.json: unknown key \"swarm.{unknown}\""
+                )));
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn parse_field<T: DeserializeOwned>(key: &str, value: &Value) -> Result<T, ConfigError> {
+    serde_json::from_value(value.clone())
+        .map_err(|e| ConfigError::Invalid(format!("config.json: swarm.{key}: {e}")))
 }
 
 #[derive(Debug)]

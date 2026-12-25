@@ -102,11 +102,11 @@ USAGE:
     tango-swarm-runtime backup create [--root <dir>]
     tango-swarm-runtime backup list   [--root <dir>] [--json]
     tango-swarm-runtime backup verify [--root <dir>] <backupId>
-    tango-swarm-runtime restore --root <dir> --backup <backupId> [--shadow <dir>]
-    tango-swarm-runtime restore --root <dir> --shadow <shadowId> --activate
-    tango-swarm-runtime upgrade prepare --root <dir> --to-version <v>
-    tango-swarm-runtime upgrade rollback --root <dir>
-    tango-swarm-runtime upgrade status --root <dir> [--json]
+    tango-swarm-runtime restore [--root <dir>] --backup <backupId> [--shadow <dir>]
+    tango-swarm-runtime restore [--root <dir>] --shadow <shadowId> --activate
+    tango-swarm-runtime upgrade prepare [--root <dir>] --to-version <v>
+    tango-swarm-runtime upgrade rollback [--root <dir>]
+    tango-swarm-runtime upgrade status [--root <dir>] [--json]
     tango-swarm-runtime help
 
 ENVIRONMENT:

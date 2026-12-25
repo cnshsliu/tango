@@ -36,16 +36,21 @@ impl SwarmRoot {
         }
     }
 
-    pub fn resolve(explicit: Option<&Path>, home_override: Option<&Path>) -> Self {
+    pub fn resolve_with_config(
+        explicit: Option<&Path>,
+        config_root: Option<&Path>,
+        home_override: Option<&Path>,
+    ) -> Self {
         if let Some(p) = explicit {
             return Self::at(p);
         }
-        Self::from_env_or_home(home_override)
-    }
-
-    pub fn from_env_or_home(home_override: Option<&Path>) -> Self {
         if let Ok(p) = std::env::var("TANGO_SWARM_HOME") {
             if !p.is_empty() {
+                return Self::at(p);
+            }
+        }
+        if let Some(p) = config_root {
+            if !p.as_os_str().is_empty() {
                 return Self::at(p);
             }
         }
@@ -53,6 +58,14 @@ impl SwarmRoot {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(tango_home);
         Self::at(home.join("swarm"))
+    }
+
+    pub fn resolve(explicit: Option<&Path>, home_override: Option<&Path>) -> Self {
+        Self::resolve_with_config(explicit, None, home_override)
+    }
+
+    pub fn from_env_or_home(home_override: Option<&Path>) -> Self {
+        Self::resolve_with_config(None, None, home_override)
     }
 
     pub fn path(&self) -> &Path {
@@ -76,14 +89,14 @@ impl SwarmRoot {
     }
 
     pub fn endpoint(&self) -> Endpoint {
+        let normalized = normalize_for_hash(&self.path);
         #[cfg(unix)]
         {
             let p = self.default_socket();
             if p.as_os_str().len() <= 100 {
                 return Endpoint::Unix(p);
             }
-            let canon = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-            let h = hex(&Sha256::digest(canon.to_string_lossy().as_bytes()));
+            let h = hex(&Sha256::digest(normalized.to_string_lossy().as_bytes()));
             Endpoint::Unix(PathBuf::from(format!(
                 "/tmp/tango-swarm-{}-{}.sock",
                 unsafe { libc::getuid() },
@@ -92,12 +105,12 @@ impl SwarmRoot {
         }
         #[cfg(windows)]
         {
-            let canon = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-            let h = hex(&Sha256::digest(canon.to_string_lossy().as_bytes()));
+            let h = hex(&Sha256::digest(normalized.to_string_lossy().as_bytes()));
             Endpoint::NamedPipe(format!(r"\\.\pipe\tango-swarm-{}", &h[..16]))
         }
         #[cfg(not(any(unix, windows)))]
         {
+            let _ = normalized;
             Endpoint::Unix(self.default_socket())
         }
     }
@@ -153,6 +166,68 @@ impl SwarmRoot {
 
 pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Deterministic path normalizer used for endpoint hashing.
+///
+/// Relative paths are made absolute against the current directory, `.` and
+/// `..` are folded lexically, the deepest existing ancestor is canonicalized
+/// (resolving symlinks and OS-level aliases), and the remaining components are
+/// re-appended. The result is identical before and after the root directory is
+/// created and across symlink spellings of the same location.
+fn normalize_for_hash(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::path::Component;
+
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+
+    let mut prefix = PathBuf::new();
+    let mut parts: Vec<OsString> = Vec::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(p) => prefix.push(p.as_os_str()),
+            Component::RootDir => prefix.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop();
+            }
+            Component::Normal(name) => parts.push(name.to_os_string()),
+        }
+    }
+    let mut full = prefix;
+    for part in &parts {
+        full.push(part);
+    }
+
+    // Walk up from the full path to the deepest ancestor that canonicalizes.
+    let mut candidate = full.clone();
+    let mut tail: Vec<OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&candidate) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match candidate.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                if !candidate.pop() {
+                    break;
+                }
+            }
+            None => break,
+        }
+    }
+    full
 }
 
 /// The effective Tango home directory: `TANGO_HOME`, otherwise
