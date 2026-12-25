@@ -304,6 +304,12 @@ The product has three phases. Phase 1 delivers a local, end-to-end software engi
 
 Detailed record: [040 · 三阶段产品路线图](swarm/040-roadmap.md).
 
+### 41. M0 Runtime foundation technical design
+
+M0 is an independent local `tango-swarm-runtime` process with a single OS lock per root, on-demand start, idle exit, versioned JSONL/RPC over a Unix domain socket or Windows named pipe, token auth, a single-writer SQLite WAL database with versioned migrations and append-only globally sequenced events, and a SHA-256 content-addressed object store. It also owns cross-platform process-tree supervision (Unix process groups, Windows Job Objects), verified online backups with object-level dedup, retention and shadow restore with explicit offline activation, and fail-safe upgrades using a pre-upgrade backup, transactional migrations, protocol rejection and rollback. Push-style event subscriptions replay from a cursor and switch to live without gaps or duplicates; slow consumers are closed with a resumable lag cursor. Domain tables for Swarms/tasks/workers, Git integration and UI remain in M1–M4 and build on these primitives.
+
+Detailed record: [041 · M0 Runtime 基础技术规格](swarm/041-m0-runtime.md). Implementation plan: [Swarm M0 Runtime Implementation Plan](../plans/2026-12-25-swarm-m0-runtime.md).
+
 ### Model intelligence and routing
 
 All model-intelligence capabilities are supported, with **`balanced` as the default scheduling strategy**:
@@ -364,7 +370,6 @@ The existing Tango primitives are useful but insufficient by themselves:
 
 ## Still to design
 
-- Runtime process/control protocol and persistence format.
 - Swarm, member, task, artifact, event and memory schemas.
 - Coordinator/worker lifecycle and process supervision.
 - Task graph scheduling, leases, retries, cancellation and dynamic replanning, including proposal/decision/commit semantics and capability-aware automatic assignment.
