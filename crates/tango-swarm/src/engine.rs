@@ -346,6 +346,9 @@ pub enum EngineMsg {
     ScheduleFairShare {
         done: Sender<Result<usize, String>>,
     },
+    ArchiveCompleted {
+        done: Sender<Result<usize, String>>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -483,6 +486,14 @@ impl EngineHandle {
         let (done, rx) = mpsc::channel();
         if self.tx.send(EngineMsg::ScheduleFairShare { done }).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Ensures every completed Swarm has an automatic durable archive document.
+    pub fn archive_completed_swarms(&self) {
+        let (done, rx) = mpsc::channel();
+        if self.tx.send(EngineMsg::ArchiveCompleted { done }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
         }
     }
 
@@ -1034,6 +1045,10 @@ impl EngineCore {
                 }
                 EngineMsg::ScheduleFairShare { done } => {
                     let result = self.schedule_fair_share();
+                    let _ = done.send(result);
+                }
+                EngineMsg::ArchiveCompleted { done } => {
+                    let result = self.archive_completed_swarms();
                     let _ = done.send(result);
                 }
                 EngineMsg::Shutdown { done } => {
@@ -2210,6 +2225,62 @@ impl EngineCore {
                 .map(|e| e.message)
                 .unwrap_or_else(|| error.to_string())),
         }
+    }
+
+    fn archive_completed_swarms(&mut self) -> Result<usize, String> {
+        let completed: Vec<String> = {
+            let mut stmt = self
+                .store()
+                .connection()
+                .prepare("SELECT id FROM swarms WHERE state='completed' ORDER BY updated_at_ms ASC, id ASC")
+                .map_err(|e| format!("archive scan: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("archive scan: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("archive scan: {e}"))?;
+            rows
+        };
+        let mut archived = 0usize;
+        for swarm_id in completed {
+            if crate::archive::archive_path(&self.root, &swarm_id).exists() {
+                continue;
+            }
+            let doc = match crate::archive::build_archive(
+                self.store().connection(),
+                &swarm_id,
+            ) {
+                Ok(doc) => doc,
+                Err(_) => continue,
+            };
+            if crate::archive::write_archive(&self.root, &swarm_id, &doc).is_err() {
+                continue;
+            }
+            let event_swarm = swarm_id.clone();
+            let now = now_ms();
+            let outcome = self.store_mut().write_tx_with_events(
+                Actor::runtime(),
+                now,
+                move |_tx| {
+                    Ok((
+                        (),
+                        vec![NewEvent::new(
+                            "swarm.archived",
+                            json!({
+                                "swarmId": event_swarm,
+                                "archiveId": event_swarm,
+                                "schemaVersion": 1,
+                            }),
+                        )],
+                    ))
+                },
+            );
+            if let Ok((_, records)) = outcome {
+                self.broadcast(&records);
+                archived += 1;
+            }
+        }
+        Ok(archived)
     }
 
     fn dashboard_call(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

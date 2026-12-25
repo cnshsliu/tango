@@ -24,6 +24,8 @@ pub fn is_read_method(method: &str) -> bool {
             | "worker.assignment" | "worker.list" | "sandbox.status"
             | "worker.reviewAssignment"
             | "secret.list" | "template.list" | "template.get"
+            | "archive.list" | "archive.get" | "archive.export"
+            | "team.list" | "team.get"
     )
 }
 
@@ -36,6 +38,10 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.cancel"
             | "swarm.setBudget"
             | "swarm.setGoal"
+            | "archive.prune"
+            | "team.promote"
+            | "team.apply"
+            | "team.delete"
             | "swarm.plan"
             | "member.add"
             | "member.setStatus"
@@ -170,6 +176,10 @@ pub fn handle(
         "swarm.create" => create_swarm(tx, root, params, now_ms),
         "swarm.plan" => plan_swarm(tx, params, now_ms),
         "swarm.setGoal" => set_goal(tx, params, now_ms),
+        "archive.prune" => prune_archive(tx, root, params, now_ms),
+        "team.promote" => promote_team_cmd(tx, root, params, now_ms),
+        "team.apply" => apply_team_cmd(tx, root, params, now_ms),
+        "team.delete" => delete_team_cmd(tx, root, params, now_ms),
         "swarm.pause" => pause_swarm(tx, params, now_ms),
         "swarm.resume" => resume_swarm(tx, params, now_ms),
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
@@ -217,6 +227,34 @@ pub fn query(
         "swarm.list" => list_swarms(conn),
         "swarm.goalHistory" => goal_history(conn, params),
         "resource.status" => resource_status(conn, params),
+        "archive.list" => {
+            let archives = crate::archive::list_archives(root).map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("archive list: {e}"))
+            })?;
+            Ok(json!({ "archives": archives }))
+        }
+        "archive.get" | "archive.export" => {
+            let object = obj(params)?;
+            let archive_id = req_str(object, "archiveId")?;
+            match crate::archive::read_archive(root, archive_id) {
+                Ok(doc) => Ok(json!({ "archive": doc })),
+                Err(error) => Err(not_found(error)),
+            }
+        }
+        "team.list" => {
+            let teams = crate::archive::list_teams(root).map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("team list: {e}"))
+            })?;
+            Ok(json!({ "teams": teams }))
+        }
+        "team.get" => {
+            let object = obj(params)?;
+            let team_id = req_str(object, "teamId")?;
+            match crate::archive::read_team(root, team_id) {
+                Ok(team) => Ok(json!({ "team": team })),
+                Err(error) => Err(not_found(error)),
+            }
+        }
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -2870,6 +2908,273 @@ fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError
         "globalCapacityReached": global_limit > 0 && active_leases >= global_limit,
         "swarms": swarms,
     }))
+}
+
+fn archive_error(error: String, default_code: ErrorCode) -> RpcError {
+    let lower = error.to_lowercase();
+    if lower.contains("not found") || lower.contains("no such file") {
+        not_found(error)
+    } else if lower.contains("must be") || lower.contains("active lease") || lower.contains("already") {
+        conflict(error)
+    } else {
+        RpcError::new(default_code, error)
+    }
+}
+
+fn prune_archive(
+    tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let archive_id = opt_str(object, "archiveId");
+    let older_than_days = match object.get("olderThanDays") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("olderThanDays must be a positive integer"))?,
+        ),
+    };
+    if archive_id.is_none() && older_than_days.is_none() {
+        return Err(invalid("archive.prune requires archiveId or olderThanDays"));
+    }
+    let cutoff = older_than_days.map(|days| now_ms - days * 86_400_000);
+    let archives = crate::archive::list_archives(root)
+        .map_err(|e| RpcError::new(ErrorCode::Internal, format!("archive list: {e}")))?;
+    if let Some(requested) = archive_id {
+        if !archives
+            .iter()
+            .any(|a| a["archiveId"].as_str() == Some(requested))
+        {
+            return Err(not_found(format!("archive {requested} not found")));
+        }
+    }
+    let mut pruned = Vec::new();
+    let mut events = Vec::new();
+    for summary in archives {
+        let Some(id) = summary["archiveId"].as_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(requested) = archive_id {
+            if id != requested {
+                continue;
+            }
+        }
+        if let Some(cutoff) = cutoff {
+            let archived_at = summary["archivedAtMs"].as_i64().unwrap_or(0);
+            if archived_at >= cutoff {
+                continue;
+            }
+        }
+        let swarm_id = summary["sourceSwarmId"]
+            .as_str()
+            .unwrap_or(id.as_str())
+            .to_string();
+        let state: Option<String> = tx
+            .query_row(
+                "SELECT state FROM swarms WHERE id=?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some(state) = state {
+            if !matches!(state.as_str(), "completed" | "cancelled") {
+                return Err(conflict(format!(
+                    "cannot prune archive {id}: swarm is still {state}"
+                )));
+            }
+            let active: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+                    params![swarm_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if active > 0 {
+                return Err(conflict(format!(
+                    "cannot prune archive {id}: swarm has active leases"
+                )));
+            }
+        }
+        crate::archive::remove_archive(root, &id)
+            .map_err(|e| archive_error(e, ErrorCode::Internal))?;
+        events.push(NewEvent::new(
+            "archive.pruned",
+            json!({
+                "archiveId": id,
+                "swarmId": swarm_id,
+                "reason": if archive_id.is_some() { "requested" } else { "retention" },
+            }),
+        ));
+        pruned.push(id);
+    }
+    Ok((
+        json!({ "pruned": pruned, "count": pruned.len() }),
+        events,
+    ))
+}
+
+fn promote_team_cmd(
+    tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let name = opt_str(object, "name");
+    let team = crate::archive::promote_team(tx, root, swarm_id, name, now_ms)
+        .map_err(|e| archive_error(e, ErrorCode::Internal))?;
+    let team_id = team["teamId"].as_str().unwrap_or("").to_string();
+    let event = NewEvent::new(
+        "team.promoted",
+        json!({
+            "teamId": team_id,
+            "swarmId": swarm_id,
+            "name": team["name"],
+            "roleCount": team["roles"].as_array().map(|a| a.len()).unwrap_or(0),
+        }),
+    );
+    Ok((json!({ "teamId": team_id, "team": team }), vec![event]))
+}
+
+fn apply_team_cmd(
+    tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let team_id = req_str(object, "teamId")?;
+    let team = crate::archive::read_team(root, team_id)
+        .map_err(|e| archive_error(e, ErrorCode::Internal))?;
+    let (state, ..) = swarm_state(tx, swarm_id)?;
+    if !matches!(state.as_str(), "running" | "created") {
+        return Err(conflict(format!("swarm is {state}")));
+    }
+    let (_, _, _, max_members, _, _) = swarm_state(tx, swarm_id)?;
+    let roles = team["roles"]
+        .as_array()
+        .ok_or_else(|| invalid("team roles are invalid"))?;
+    let existing: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare("SELECT role,name FROM swarm_members WHERE swarm_id=?1")
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    let mut count = existing.len() as i64;
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut events = Vec::new();
+    for role in roles {
+        let role_name = role["role"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| invalid("team role requires role name"))?;
+        let name = role["name"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(role_name);
+        if existing
+            .iter()
+            .any(|(r, n)| r == role_name && n == name)
+        {
+            skipped.push(json!({ "role": role_name, "name": name }));
+            continue;
+        }
+        if count >= max_members {
+            return Err(conflict("swarm member limit reached"));
+        }
+        let capabilities = role
+            .get("capabilities")
+            .cloned()
+            .unwrap_or_else(|| json!([]));
+        let member_id = format!("m-{}", uuid_v4());
+        // Reused teams never carry directory/tool grants or budgets from the old Swarm.
+        tx.execute(
+            "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
+             allowed_tools_json,model,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,'ephemeral',?4,?5,'[]','[]',NULL,'idle',0,0,?6,?6)",
+            params![
+                member_id,
+                swarm_id,
+                role_name,
+                name,
+                capabilities.to_string(),
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        count += 1;
+        events.push(NewEvent::new(
+            "member.added",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "role": role_name,
+                "name": name,
+                "kind": "ephemeral",
+                "capabilities": capabilities,
+                "fromTeam": team_id,
+            }),
+        ));
+        added.push(json!({
+            "memberId": member_id,
+            "role": role_name,
+            "name": name,
+            "capabilities": capabilities,
+        }));
+    }
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    events.push(NewEvent::new(
+        "team.applied",
+        json!({
+            "swarmId": swarm_id,
+            "teamId": team_id,
+            "name": team["name"],
+            "addedMembers": added,
+            "skippedRoles": skipped,
+        }),
+    ));
+    Ok((
+        json!({
+            "swarmId": swarm_id,
+            "teamId": team_id,
+            "addedMembers": added,
+            "skippedRoles": skipped,
+            "freshAuthorizationRequired": true,
+        }),
+        events,
+    ))
+}
+
+fn delete_team_cmd(
+    _tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    _now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let team_id = req_str(object, "teamId")?;
+    crate::archive::delete_team(root, team_id)
+        .map_err(|e| archive_error(e, ErrorCode::Internal))?;
+    Ok((
+        json!({ "teamId": team_id, "deleted": true }),
+        vec![NewEvent::new(
+            "team.deleted",
+            json!({ "teamId": team_id }),
+        )],
+    ))
 }
 
 fn goal_history(conn: &Connection, params: &Value) -> Result<Value, RpcError> {

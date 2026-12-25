@@ -854,7 +854,9 @@ leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
 independent review; `worker agent`/`agent-loop` run a Tango one-shot model session as the
 worker inside the sandboxed worktree), structured messages with delivery/processed/rejected/
-expired lifecycle and idempotent correlation chains, durable approval-gated
+expired lifecycle and idempotent correlation chains, automatic completed-Swarm archives and
+reusable long-term team profiles that never carry permission grants/credentials/budgets,
+versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework; completed

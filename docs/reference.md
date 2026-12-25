@@ -1502,11 +1502,12 @@ Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic w
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
-`worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list|goalHistory`,
-`task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
-`audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`,
-`worker.assignment`, `worker.reviewAssignment`, `template.list`, `template.get`,
-`resource.status` (global limit, active leases, queued tasks and per-Swarm waiting counts).
+`worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
+`team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory`,
+`resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
+`budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
+`worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
+`archive.list|get|export`, `team.list|get`.
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
@@ -1546,6 +1547,18 @@ the version chain (goal, acceptance, operator, reason, timestamp, prior acceptan
 append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
 same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
 software plan from the shell.
+
+Completed Swarms are archived automatically by maintenance into
+`<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
+history, members' logical role/name/capabilities, tasks, deliverables/evidence, acceptance states
+and integration metadata while excluding permission grants, secret references, message payloads
+and budget limits. `archive.list|get|export` inspect them; `archive.prune {archiveId?,
+olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
+`archive.pruned`. `team.promote {swarmId,name?}` creates a long-term team profile under
+`<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
+inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
+`allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
+`team.applied`), and `team.delete` removes the profile.
 
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
