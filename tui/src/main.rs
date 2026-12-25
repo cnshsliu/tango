@@ -370,7 +370,7 @@ fn run(
         app.language = language;
         lang::set(language.resolve());
     }
-    animating.store(app.busy && app.animations, Ordering::Relaxed);
+    animating.store(app.wants_animation(), Ordering::Relaxed);
     let mut reporter = status::Reporter::default();
     loop {
         draw_synced(terminal, &mut app)?;
@@ -390,7 +390,7 @@ fn run(
                 }
             }
         }
-        animating.store(app.busy && app.animations, Ordering::Relaxed);
+        animating.store(app.wants_animation(), Ordering::Relaxed);
         if let Some(enabled) = app.mouse_capture.take() {
             if enabled {
                 execute!(terminal.backend_mut(), crossterm::event::EnableMouseCapture)?;

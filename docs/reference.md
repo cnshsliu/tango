@@ -636,7 +636,9 @@ transition — `{type: "background", event: "started"|"finished", item: <the ite
 `background_list` returns it>, pendingReconcile}` — For every kind of background work (a shell
 process, a `bg`/`subagent` task, a `task` worker): the started frame when the book takes the item,
 the finished frame when it lands its final status. The TUI pins a compact `▶ 后台运行中 (N)` strip
-above the prompt input box with the Running rows and their latest live stages; clicking it sends
+above the prompt input box with the Running rows, an animated spinner, each item's elapsed time
+and latest live stage; the TUI's heartbeat runs at ~120ms while background work is running and
+animations are on. Clicking the strip sends
 `background_list` with `open: true` (the same as `/tasks`), and the strip hides while the Center
 inside the box or another manager/pending question is open. Each fires exactly once per item (a shell
 process's frames come from the process book's own listeners, real time; a task's completion is

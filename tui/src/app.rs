@@ -5882,6 +5882,12 @@ impl App {
             .count()
     }
 
+    /// Whether the screen needs a fast drawing beat: a running turn (thinking wave) or
+    /// live background work with animations enabled (spinner + elapsed clock in the strip).
+    pub fn wants_animation(&self) -> bool {
+        self.animations && (self.busy || self.background_running_count() > 0)
+    }
+
     /// Running items in the same newest-first order as the Background Center's Running
     /// section, for the pinned strip above the input box.
     fn background_running_items(&self) -> Vec<&BgWorkItem> {
@@ -5896,6 +5902,38 @@ impl App {
                 .then_with(|| a.uid.cmp(&b.uid))
         });
         items
+    }
+
+    /// A moving glyph for a live background row: braille spinner while animations are on
+    /// (the same 120ms beat as the thinking bar), the static running icon when off or in
+    /// deterministic tests.
+    fn background_running_spinner(&self) -> &'static str {
+        if !self.animations {
+            return Self::background_status_icon(BgStatus::Running, self.ascii);
+        }
+        if self.ascii {
+            const FRAMES: [&str; 4] = ["|", "/", "-", "\\"];
+            let i = ((self.think_frame / 2) % FRAMES.len() as u128) as usize;
+            FRAMES[i]
+        } else {
+            const FRAMES: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+            let i = ((self.think_frame / 2) % FRAMES.len() as u128) as usize;
+            FRAMES[i]
+        }
+    }
+
+    /// How long a running item has been alive (`42s`, `3m05s`); empty when its start time
+    /// cannot be parsed.
+    fn background_elapsed_text(&self, it: &BgWorkItem) -> String {
+        let Some(start_ms) = tango_core::liveness::parse_iso_ms(&it.started_at) else {
+            return String::new();
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as f64)
+            .unwrap_or(start_ms);
+        let secs = ((now_ms - start_ms) / 1000.0).max(0.0) as u64;
+        Self::fmt_elapsed(secs)
     }
 
     /// Rows the pinned running-backgrounds strip above the input takes. Hidden while a
@@ -23808,16 +23846,23 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.background_running_area = if bg_run_h > 0 { bg_run_a } else { Rect::default() };
         if bg_run_h > 0 {
             let items = self.background_running_items();
+            let spin = self.background_running_spinner();
             let title = tr!(
-                "▶ 后台运行中 ({}) · 点这里或 /tasks 管理"
-                    | "▶ Background running ({}) · click here or /tasks",
+                "{} 后台运行中 ({}) · 点这里或 /tasks 管理"
+                    | "{} Background running ({}) · click here or /tasks",
+                spin,
                 items.len()
             );
             let inner = crate::dialog::render_dialog_plain(f, bg_run_a, &title, self.theme);
             for (i, it) in items.iter().take(inner.height as usize).enumerate() {
-                let icon = Self::background_status_icon(it.status, self.ascii);
+                let spin = self.background_running_spinner();
                 let kind = Self::background_kind_label(it.kind);
-                let mut text = format!("{icon} {kind} {}", it.title);
+                let mut text = format!("{spin} {kind} {}", it.title);
+                let elapsed = self.background_elapsed_text(it);
+                if !elapsed.is_empty() {
+                    text.push_str(" · ");
+                    text.push_str(&elapsed);
+                }
                 if let Some(stage) = self.background_progress_stage(it) {
                     text.push_str(" · ");
                     text.push_str(stage);
@@ -26550,6 +26595,8 @@ mod tests {
         app.serve_cwd = Some("/w".into());
         let mut task = bg_item("worker:p:sess-9", "sess-9", "task", "task:general build", "/w", "running");
         task["sessionId"] = json!("sess-9");
+        let now_iso = tango_core::session::iso_of(std::time::SystemTime::now());
+        task["startedAt"] = json!(now_iso);
         app.frame(
             json!({"type":"background","event":"started","item":task,"pendingReconcile":false}),
             &mut serve,
@@ -26560,10 +26607,10 @@ mod tests {
                 "background":true,"sessionId":"sess-9"}),
             &mut serve,
         );
+        let mut proc = bg_item("process:7:1", "p7", "process", "cargo watch -x test", "/w", "running");
+        proc["startedAt"] = json!(now_iso);
         app.frame(
-            json!({"type":"background","event":"started",
-                "item":bg_item("process:7:1", "p7", "process", "cargo watch -x test", "/w", "running"),
-                "pendingReconcile":false}),
+            json!({"type":"background","event":"started","item":proc,"pendingReconcile":false}),
             &mut serve,
         );
         app.frame(
@@ -26610,6 +26657,19 @@ mod tests {
         app.background_manage = true;
         let _ = input_screen(&mut app, 100, 32);
         assert_eq!(app.background_running_area, Rect::default());
+
+        // live feel: the 120ms beat redraws while background work runs, and the glyph moves
+        app.background_manage = false;
+        assert!(app.wants_animation());
+        assert!(!app.ascii);
+        app.think_frame = 0;
+        let f0 = app.background_running_spinner();
+        app.think_frame = 2;
+        let f1 = app.background_running_spinner();
+        assert_ne!(f0, f1, "spinner advances with the animation frame");
+        app.animations = false;
+        assert_eq!(app.background_running_spinner(), "▶");
+        assert!(!app.wants_animation(), "animations off falls back to the 1s heartbeat");
     }
 
     #[test]
