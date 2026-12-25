@@ -18,7 +18,7 @@ const MAX_RECURSION_DEPTH: i64 = 3;
 pub fn is_read_method(method: &str) -> bool {
     matches!(
         method,
-        "swarm.get" | "swarm.list" | "swarm.goalHistory" | "task.list" | "task.get" | "message.list"
+        "swarm.get" | "swarm.list" | "swarm.goalHistory" | "resource.status" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
             | "worker.assignment" | "worker.list" | "sandbox.status"
@@ -210,6 +210,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "swarm.get" => get_swarm(conn, params),
         "swarm.list" => list_swarms(conn),
         "swarm.goalHistory" => goal_history(conn, params),
+        "resource.status" => resource_status(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -1161,6 +1162,27 @@ pub(crate) fn schedule_swarm(
     now_ms: i64,
     events: &mut Vec<NewEvent>,
 ) -> Result<(), RpcError> {
+    schedule_swarm_impl(tx, swarm_id, now_ms, events, true)
+}
+
+/// Fair-share scheduler entry point: dispatches within the runtime-wide capacity while callers
+/// rely on [`schedule_swarm_fair`] (invoked in fairness order across Swarms) to fill slots.
+pub(crate) fn schedule_swarm_fair(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    schedule_swarm_impl(tx, swarm_id, now_ms, events, false)
+}
+
+fn schedule_swarm_impl(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+    fair_mode: bool,
+) -> Result<(), RpcError> {
     let (state, budget_cny, spent_cny, _max_members, max_concurrency, swarm_max_attempts) =
         swarm_state(tx, swarm_id)?;
     if !matches!(state.as_str(), "running" | "created") {
@@ -1181,11 +1203,37 @@ pub(crate) fn schedule_swarm(
         )
         .map_err(internal)?;
     let mut available_slots = (max_concurrency - active_leases).max(0);
+    let global_limit: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='global_max_concurrency'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(0);
+    let global_active: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut global_capacity_blocked = global_limit > 0 && global_active >= global_limit;
+    if global_limit > 0 {
+        if fair_mode {
+            // Global capacity is filled only by the fair-share scheduler pass across Swarms.
+            available_slots = 0;
+            global_capacity_blocked = true;
+        } else {
+            available_slots = available_slots.min((global_limit - global_active).max(0));
+        }
+    }
 
-        let collected: Vec<(String, String, String, String, Option<i64>, i64, i64)> = {
+        let collected: Vec<(String, String, String, String, Option<i64>, i64, i64, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id,title,description,risk,max_attempts,attempt,priority FROM tasks \
+                    "SELECT id,title,description,risk,max_attempts,attempt,priority,status FROM tasks \
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
                      ORDER BY priority DESC, created_at_ms ASC, id ASC",
                 )
@@ -1200,6 +1248,7 @@ pub(crate) fn schedule_swarm(
                         r.get(4)?,
                         r.get(5)?,
                         r.get(6)?,
+                        r.get(7)?,
                     ))
                 })
                 .map_err(internal)?
@@ -1209,7 +1258,9 @@ pub(crate) fn schedule_swarm(
         };
         let task_rows = collected;
 
-    for (task_id, _title, _description, _risk, task_max_attempts, attempt, _priority) in task_rows {
+    for (task_id, _title, _description, _risk, task_max_attempts, attempt, _priority, current_status)
+        in task_rows
+    {
         if !task_ready(tx, &task_id)? {
             tx.execute(
                 "UPDATE tasks SET status='pending', updated_at_ms=?1 WHERE id=?2 AND status IN ('ready','rework')",
@@ -1237,6 +1288,22 @@ pub(crate) fn schedule_swarm(
                 params![now_ms, task_id],
             )
             .map_err(tx_err)?;
+            if current_status != "ready" {
+                events.push(NewEvent::new(
+                    "task.dispatch_waiting",
+                    json!({
+                        "swarmId": swarm_id,
+                        "taskId": task_id,
+                        "reason": if global_capacity_blocked {
+                            "global concurrency limit"
+                        } else {
+                            "swarm concurrency limit"
+                        },
+                        "globalMaxConcurrency": global_limit,
+                        "globalActiveLeases": global_active,
+                    }),
+                ));
+            }
             continue;
         }
         let required_caps: Vec<String> = {
@@ -1283,10 +1350,12 @@ pub(crate) fn schedule_swarm(
                 params![now_ms, task_id],
             )
             .map_err(tx_err)?;
-            events.push(NewEvent::new(
-                "task.dispatch_waiting",
-                json!({ "swarmId": swarm_id, "taskId": task_id, "reason": "no eligible member" }),
-            ));
+            if current_status != "ready" {
+                events.push(NewEvent::new(
+                    "task.dispatch_waiting",
+                    json!({ "swarmId": swarm_id, "taskId": task_id, "reason": "no eligible member" }),
+                ));
+            }
             continue;
         };
         let new_attempt = attempt + 1;
@@ -2701,6 +2770,58 @@ fn set_goal(
         }),
         events,
     ))
+}
+
+fn resource_status(conn: &Connection, _params: &Value) -> Result<Value, RpcError> {
+    let global_limit: i64 = conn
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='global_max_concurrency'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(0);
+    let active_leases: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let queued_tasks: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending','ready','rework')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let swarms = list_rows(
+        conn,
+        "SELECT s.id,s.state,s.max_concurrency,s.spent_cny,s.budget_cny,\
+         (SELECT COUNT(*) FROM task_leases l WHERE l.swarm_id=s.id AND l.status='active'),\
+         (SELECT COUNT(*) FROM tasks t WHERE t.swarm_id=s.id AND t.status IN ('pending','ready','rework')) \
+         FROM swarms s WHERE s.state IN ('running','created','paused') ORDER BY s.created_at_ms ASC, s.id ASC",
+        &[],
+        |r| {
+            Ok(json!({
+                "swarmId": r.get::<_, String>(0)?,
+                "state": r.get::<_, String>(1)?,
+                "maxConcurrency": r.get::<_, i64>(2)?,
+                "spentCny": r.get::<_, f64>(3)?,
+                "budgetCny": r.get::<_, f64>(4)?,
+                "activeLeases": r.get::<_, i64>(5)?,
+                "waitingTasks": r.get::<_, i64>(6)?,
+            }))
+        },
+    )?;
+    Ok(json!({
+        "globalMaxConcurrency": global_limit,
+        "activeLeases": active_leases,
+        "queuedTasks": queued_tasks,
+        "globalCapacityReached": global_limit > 0 && active_leases >= global_limit,
+        "swarms": swarms,
+    }))
 }
 
 fn goal_history(conn: &Connection, params: &Value) -> Result<Value, RpcError> {

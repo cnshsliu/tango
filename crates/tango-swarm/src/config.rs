@@ -28,6 +28,8 @@ pub struct SwarmConfig {
     pub dashboard_port: u16,
     /// Local risk policy applied ahead of Swarm autonomy modes.
     pub risk_policy: RiskPolicy,
+    /// Runtime-wide cap on active task leases across all Swarms; 0 means unlimited.
+    pub global_max_concurrency: u64,
 }
 
 impl Default for SwarmConfig {
@@ -44,6 +46,7 @@ impl Default for SwarmConfig {
             log_level: "info".into(),
             dashboard_port: 0,
             risk_policy: RiskPolicy::default(),
+            global_max_concurrency: 0,
         }
     }
 }
@@ -87,6 +90,11 @@ impl SwarmConfig {
                     )));
                 }
             }
+        }
+        if self.global_max_concurrency > 10_000 {
+            return Err(ConfigError::Invalid(
+                "globalMaxConcurrency must be <= 10000".into(),
+            ));
         }
         Ok(())
     }
@@ -135,6 +143,9 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
             "logLevel" => cfg.log_level = parse_field::<String>(key, value)?,
             "dashboardPort" => cfg.dashboard_port = parse_field::<u16>(key, value)?,
             "riskPolicy" => cfg.risk_policy = parse_field::<RiskPolicy>(key, value)?,
+            "globalMaxConcurrency" => {
+                cfg.global_max_concurrency = parse_field::<u64>(key, value)?
+            }
             unknown => {
                 return Err(ConfigError::Invalid(format!(
                     "config.json: unknown key \"swarm.{unknown}\""

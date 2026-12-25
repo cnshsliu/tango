@@ -125,6 +125,10 @@ name = "messaging"
 path = "tests/support/messaging.rs"
 
 [[test]]
+name = "scheduling"
+path = "tests/support/scheduling.rs"
+
+[[test]]
 name = "takeover"
 path = "tests/support/takeover.rs"
 

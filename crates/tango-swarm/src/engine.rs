@@ -343,6 +343,9 @@ pub enum EngineMsg {
     ProcessIntegrationQueue {
         done: Sender<Result<usize, String>>,
     },
+    ScheduleFairShare {
+        done: Sender<Result<usize, String>>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -472,6 +475,14 @@ impl EngineHandle {
             .is_ok()
         {
             let _ = rx.recv_timeout(Duration::from_secs(30));
+        }
+    }
+
+    /// Fair-share dispatch tick for the runtime-wide active lease capacity.
+    pub fn schedule_fair_share(&self) {
+        let (done, rx) = mpsc::channel();
+        if self.tx.send(EngineMsg::ScheduleFairShare { done }).is_ok() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -1019,6 +1030,10 @@ impl EngineCore {
                 }
                 EngineMsg::ProcessIntegrationQueue { done } => {
                     let result = self.process_integration_queue();
+                    let _ = done.send(result);
+                }
+                EngineMsg::ScheduleFairShare { done } => {
+                    let result = self.schedule_fair_share();
                     let _ = done.send(result);
                 }
                 EngineMsg::Shutdown { done } => {
@@ -2122,6 +2137,79 @@ impl EngineCore {
             }
         }
         Ok(processed)
+    }
+
+    fn schedule_fair_share(&mut self) -> Result<usize, String> {
+        let limit: i64 = self
+            .store()
+            .meta_get("global_max_concurrency")
+            .map_err(|e| e.to_string())?
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0);
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let active: i64 = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("active lease count: {e}"))?;
+        if active >= limit {
+            return Ok(0);
+        }
+        let swarms: Vec<String> = {
+            let mut stmt = self
+                .store()
+                .connection()
+                .prepare(
+                    "SELECT s.id FROM swarms s \
+                     WHERE s.state IN ('running','created') \
+                       AND EXISTS(SELECT 1 FROM tasks t WHERE t.swarm_id=s.id AND t.status IN ('pending','ready','rework')) \
+                     ORDER BY (SELECT COUNT(*) FROM task_leases l WHERE l.swarm_id=s.id AND l.status='active') ASC, \
+                              s.spent_cny ASC, s.created_at_ms ASC, s.id ASC",
+                )
+                .map_err(|e| format!("fair scheduler scan: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("fair scheduler scan: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("fair scheduler scan: {e}"))?;
+            rows
+        };
+        if swarms.is_empty() {
+            return Ok(0);
+        }
+        let now = now_ms();
+        let mut rpc_error: Option<RpcError> = None;
+        let result = self.store_mut().write_tx_with_events(Actor::runtime(), now, |tx| {
+            let mut events = Vec::new();
+            for swarm_id in &swarms {
+                if let Err(error) =
+                    crate::collab::schedule_swarm_fair(tx, swarm_id, now, &mut events)
+                {
+                    rpc_error = Some(error);
+                    return Err(StoreError::Invalid("fair scheduling rejected".into()));
+                }
+            }
+            Ok(((), events))
+        });
+        match result {
+            Ok((_, records)) => {
+                let granted = records
+                    .iter()
+                    .filter(|record| record.kind == "lease.granted")
+                    .count();
+                self.broadcast(&records);
+                Ok(granted)
+            }
+            Err(error) => Err(rpc_error
+                .map(|e| e.message)
+                .unwrap_or_else(|| error.to_string())),
+        }
     }
 
     fn dashboard_call(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

@@ -1449,6 +1449,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `dashboardPort` | 0 | 0 disables the local command-center dashboard; otherwise bound on `127.0.0.1` |
 | `riskPolicy.forbiddenKinds` | `[]` | Action kinds (exact or prefix, e.g. `"email."`) always denied and recorded as `action.denied`, even in autonomous mode |
 | `riskPolicy.requireApprovalKinds` | `[]` | Action kinds that always require explicit approval regardless of declared risk/autonomy |
+| `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1504,7 +1505,8 @@ Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic w
 `worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list|goalHistory`,
 `task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
 `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`,
-`worker.assignment`, `worker.reviewAssignment`, `template.list`, `template.get`.
+`worker.assignment`, `worker.reviewAssignment`, `template.list`, `template.get`,
+`resource.status` (global limit, active leases, queued tasks and per-Swarm waiting counts).
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
@@ -1521,7 +1523,10 @@ atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`
 `dependsOn` refs or existing task ids) or, with `tasks` omitted/`mode: "software"`, the built-in
 software plan (`implement` medium/code task followed by a dependent `verify` low/test task).
 Plans validate refs/dependencies atomically, emit `task.created` + `swarm.planned`, and schedule
-ready roots immediately.
+ready roots immediately. With `globalMaxConcurrency` configured, direct dispatch only marks tasks
+ready/queued and the maintenance scheduler fills runtime-wide capacity fairly across Swarms
+(least active leases first, then lower spend and older creation), so a large team cannot starve a
+smaller one; compliance never exceeds either the Swarm or runtime hard cap.
 
 `swarm.setGoal {swarmId, goal, reason?, changedBy?, acceptance?, cancelTaskIds?,
 pauseTaskIds?, revalidateTaskIds?, tasks?, estimatedCostCny?}` increments the Swarm goal version

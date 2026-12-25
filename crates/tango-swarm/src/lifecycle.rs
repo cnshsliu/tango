@@ -1082,6 +1082,13 @@ fn run_server(
             Instant::now(),
             std::process::id(),
         ));
+        // Persist the runtime-wide scheduling capacity so collab transactions see it.
+        store
+            .meta_set(
+                "global_max_concurrency",
+                &opts.config.global_max_concurrency.to_string(),
+            )
+            .map_err(|e| ServerError::Store(format!("persist concurrency limit failed: {e}")))?;
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             root.clone(),
@@ -1340,6 +1347,7 @@ fn spawn_lease_sweeper(engine: EngineHandle, signal: Arc<ShutdownSignal>) -> Joi
             }
             engine.sweep_expired_leases();
             engine.process_integration_queue();
+            engine.schedule_fair_share();
             std::thread::sleep(Duration::from_millis(200));
         })
         .expect("spawn lease sweeper")
