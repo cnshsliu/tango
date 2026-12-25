@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use crate::backup::{list_backups, BackupState};
 use crate::config::SwarmConfig;
 use crate::engine::{Engine, EngineHandle, SharedState};
 use crate::events::{Actor, NewEvent};
@@ -562,6 +563,8 @@ pub struct ServerOptions {
     pub idle_gate: Option<Arc<dyn WorkloadGate>>,
     pub exit_code_channel: Option<Sender<i32>>,
     pub subscription_limits: SubscriptionLimits,
+    /// Overrides `backup_every_minutes` for tests and deterministic scheduling.
+    pub auto_backup_interval: Option<Duration>,
 }
 
 impl ServerOptions {
@@ -572,6 +575,7 @@ impl ServerOptions {
             idle_gate: None,
             exit_code_channel: None,
             subscription_limits: SubscriptionLimits::default(),
+            auto_backup_interval: None,
         }
     }
 }
@@ -982,7 +986,16 @@ fn run_server(
 
     // 2. Cleanup guard armed; remove stale metadata/socket while holding lock.
     let mut guard = CleanupGuard::new(&root, &endpoint);
-    let startup = (|| -> Result<(PlatformListener, EngineHandle, JoinHandle<()>, String), ServerError> {
+    let startup = (|| -> Result<
+        (
+            PlatformListener,
+            EngineHandle,
+            JoinHandle<()>,
+            Option<JoinHandle<()>>,
+            String,
+        ),
+        ServerError,
+    > {
         let _ = std::fs::remove_file(root.runtime_meta());
         remove_stale_endpoint(&endpoint)?;
 
@@ -1021,13 +1034,30 @@ fn run_server(
         ));
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
+            root.clone(),
             store,
             shared,
             signal.clone(),
             log.clone(),
             opts.config.shutdown_grace_ms,
             subscription_limits,
+            opts.config.backup_keep,
         )?;
+        if let Ok(backups) = list_backups(&root) {
+            if let Some(latest) = backups
+                .iter()
+                .filter(|b| b.state == BackupState::Complete)
+                .max_by_key(|b| b.created_at_ms)
+            {
+                engine.shared().set_last_backup(Some(
+                    crate::engine::LastBackupInfo {
+                        id: latest.id.clone(),
+                        at_ms: latest.created_at_ms,
+                        ok: latest.verified_at_ms.is_some(),
+                    },
+                ));
+            }
+        }
 
         log.info(
             "runtime.start",
@@ -1043,10 +1073,12 @@ fn run_server(
 
         // 9. Idle maintenance thread.
         let idle_join = spawn_idle_thread(&opts, engine.shared().clone(), signal.clone(), log.clone());
-        Ok((listener, engine, idle_join, token))
+        // 10. Automatic backup scheduler.
+        let backup_join = spawn_backup_thread(&opts, engine.clone(), signal.clone(), log.clone());
+        Ok((listener, engine, idle_join, backup_join, token))
     })();
 
-    let (listener, engine, idle_join, token) = match startup {
+    let (listener, engine, idle_join, backup_join, token) = match startup {
         Ok(started) => started,
         Err(error) => {
             // CleanupGuard drops here and removes metadata/socket; the lock is
@@ -1125,6 +1157,13 @@ fn run_server(
             "runtime.drain_timeout",
             json!({ "activeRequests": shared.active_requests.load(Ordering::SeqCst) }),
         );
+        // Cancel in-flight backup jobs and give workers a bounded moment to
+        // notice the cancellation and clean their temporary directories.
+        engine.cancel_backup_jobs();
+        let cancel_deadline = Instant::now() + Duration::from_millis(500);
+        while shared.active_backups.load(Ordering::SeqCst) > 0 && Instant::now() < cancel_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     // Notify subscribed clients that their streams end before closing
@@ -1163,6 +1202,9 @@ fn run_server(
         log.warn("runtime.engine_shutdown_failed", json!({ "error": error }));
     }
     let _ = idle_join.join();
+    if let Some(backup_join) = backup_join {
+        let _ = backup_join.join();
+    }
 
     // Cleanup metadata and socket BEFORE releasing the lock, then fsync root.
     guard.cleanup();
@@ -1182,6 +1224,44 @@ fn run_server(
     // Drop order: guard (disarmed), then `lock` releases the runtime lock.
     drop(lock);
     Ok(outcome)
+}
+
+fn spawn_backup_thread(
+    opts: &ServerOptions,
+    engine: EngineHandle,
+    signal: Arc<ShutdownSignal>,
+    log: RuntimeLog,
+) -> Option<JoinHandle<()>> {
+    let interval = opts.auto_backup_interval.or_else(|| {
+        if opts.config.backup_every_minutes == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(
+                opts.config.backup_every_minutes.saturating_mul(60),
+            ))
+        }
+    })?;
+    if interval.is_zero() {
+        return None;
+    }
+    std::thread::Builder::new()
+        .name("swarm-backup-sched".into())
+        .spawn(move || {
+            let mut next = Instant::now() + interval;
+            loop {
+                if signal.is_requested() || external_signal() {
+                    break;
+                }
+                if Instant::now() >= next {
+                    engine.trigger_auto_backup();
+                    next = Instant::now() + interval;
+                }
+                let sleep_for = Duration::from_millis(20).min(interval);
+                std::thread::sleep(sleep_for);
+            }
+            log.debug("backup.scheduler_stopped", json!({}));
+        })
+        .ok()
 }
 
 fn spawn_idle_thread(

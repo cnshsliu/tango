@@ -3,6 +3,7 @@
 //! The crate owns the local Runtime process (`tango-swarm-runtime`) and the
 //! shared protocol, storage, and lifecycle primitives used by its clients.
 
+pub mod backup;
 pub mod cli;
 pub mod client;
 pub mod config;

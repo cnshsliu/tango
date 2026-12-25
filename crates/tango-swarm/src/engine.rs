@@ -20,15 +20,21 @@ use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::backup::{
+    create_backup_with_cancel, list_backups, prune_backups, verify_backup, BackupKind,
+    BackupSummary, VerifyReport,
+};
 use crate::events::{Actor, EventRecord, NewEvent};
 use crate::lifecycle::{
     RuntimeLog, ShutdownSignal, SubscriptionLimits, MAX_SHUTDOWN_GRACE_MS,
 };
+use crate::paths::SwarmRoot;
 use crate::protocol::{
     ErrorCode, EventFrame, Frame, HelloAck, Response, RpcError, StreamClosed, PROTOCOL_VERSION,
 };
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
+use crate::util::now_ms;
 
 pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade"];
 
@@ -221,6 +227,22 @@ pub struct HandshakeInfo {
     pub pid: u32,
 }
 
+/// Result of a backup job handed back to the Engine thread.
+pub struct BackupJobSuccess {
+    pub summary: BackupSummary,
+    pub object_count: usize,
+    pub database_bytes: u64,
+}
+
+pub enum JobOutcome {
+    Backup {
+        result: Result<BackupJobSuccess, RpcError>,
+    },
+    Verify {
+        result: Result<VerifyReport, RpcError>,
+    },
+}
+
 /// Messages accepted by the Engine thread.
 pub enum EngineMsg {
     HandshakeInfo {
@@ -249,6 +271,12 @@ pub enum EngineMsg {
         reason: String,
         done: Sender<usize>,
     },
+    CompleteJob {
+        job_id: u64,
+        outcome: JobOutcome,
+    },
+    TriggerAutoBackup,
+    CancelBackupJobs,
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -330,6 +358,16 @@ impl EngineHandle {
         }
     }
 
+    /// Requests an automatic backup job (skipped if one is already running).
+    pub fn trigger_auto_backup(&self) {
+        let _ = self.tx.send(EngineMsg::TriggerAutoBackup);
+    }
+
+    /// Flags every in-flight backup job for cancellation (drain timeout path).
+    pub fn cancel_backup_jobs(&self) {
+        let _ = self.tx.send(EngineMsg::CancelBackupJobs);
+    }
+
     /// Stops the Engine: checkpoints the WAL, closes the Store, and joins the
     /// Engine thread. Safe to call once from the lifecycle thread.
     pub fn shutdown(&self) -> Result<(), String> {
@@ -365,27 +403,36 @@ pub fn is_mutating_method(method: &str) -> bool {
 pub struct Engine;
 
 impl Engine {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
+        root: SwarmRoot,
         store: Store,
         shared: Arc<SharedState>,
         signal: Arc<ShutdownSignal>,
         log: RuntimeLog,
         default_shutdown_grace_ms: u64,
         subscription_limits: SubscriptionLimits,
+        backup_keep: usize,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
         let handle_shared = shared.clone();
+        let engine_tx = tx.clone();
         let join = std::thread::Builder::new()
             .name("swarm-engine".into())
             .spawn(move || {
                 let mut core = EngineCore {
+                    root,
                     store: Some(store),
                     shared,
                     signal,
                     log,
                     default_shutdown_grace_ms,
                     subscription_limits,
+                    backup_keep: backup_keep.max(1),
+                    engine_tx,
+                    next_job_id: 0,
+                    pending_jobs: HashMap::new(),
                     next_subscription_id: 0,
                     subscriptions: HashMap::new(),
                     cancelled: HashSet::new(),
@@ -417,6 +464,8 @@ enum Handled {
         response: Response,
         subscription: SubscriptionHandle,
     },
+    /// Request stays in flight until a background job posts `CompleteJob`.
+    Deferred,
     Shutdown {
         response: Response,
         grace_ms: Option<u64>,
@@ -696,13 +745,27 @@ impl SubscriptionInner {
     }
 }
 
+struct PendingJob {
+    conn: Option<ConnectionHandle>,
+    conn_id: Option<u64>,
+    request_id: Option<String>,
+    cancel: Option<Arc<AtomicBool>>,
+    backup: bool,
+    mutating: bool,
+}
+
 struct EngineCore {
+    root: SwarmRoot,
     store: Option<Store>,
     shared: Arc<SharedState>,
     signal: Arc<ShutdownSignal>,
     log: RuntimeLog,
     default_shutdown_grace_ms: u64,
     subscription_limits: SubscriptionLimits,
+    backup_keep: usize,
+    engine_tx: Sender<EngineMsg>,
+    next_job_id: u64,
+    pending_jobs: HashMap<u64, PendingJob>,
     next_subscription_id: u64,
     subscriptions: HashMap<String, SubscriptionEntry>,
     cancelled: HashSet<(u64, String)>,
@@ -734,7 +797,16 @@ impl EngineCore {
                 }
                 EngineMsg::Cancel { conn_id, id } => {
                     if self.active.contains(&(conn_id, id.clone())) {
-                        self.cancelled.insert((conn_id, id));
+                        self.cancelled.insert((conn_id, id.clone()));
+                        for job in self.pending_jobs.values() {
+                            if job.conn_id == Some(conn_id)
+                                && job.request_id.as_deref() == Some(id.as_str())
+                            {
+                                if let Some(cancel) = &job.cancel {
+                                    cancel.store(true, Ordering::SeqCst);
+                                }
+                            }
+                        }
                     }
                 }
                 EngineMsg::Emit {
@@ -755,6 +827,30 @@ impl EngineCore {
                 EngineMsg::CloseSubscriptions { reason, done } => {
                     let closed = self.close_all_subscriptions(&reason);
                     let _ = done.send(closed);
+                }
+                EngineMsg::CompleteJob { job_id, outcome } => {
+                    self.complete_job(job_id, outcome);
+                }
+                EngineMsg::TriggerAutoBackup => {
+                    if self.shared.active_backups.load(Ordering::SeqCst) == 0 {
+                        if let Err(error) =
+                            self.start_backup_job(BackupKind::Auto, None, None, false)
+                        {
+                            self.log.warn(
+                                "backup.auto_start_failed",
+                                json!({ "error": error.message }),
+                            );
+                        }
+                    }
+                }
+                EngineMsg::CancelBackupJobs => {
+                    for job in self.pending_jobs.values() {
+                        if job.backup {
+                            if let Some(cancel) = &job.cancel {
+                                cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
                 }
                 EngineMsg::Shutdown { done } => {
                     let result = self.shutdown();
@@ -795,7 +891,9 @@ impl EngineCore {
         } else {
             self.dispatch(&id, &method, &params, &conn)
         };
-        self.active.remove(&key);
+        if !matches!(&handled, Handled::Deferred) {
+            self.active.remove(&key);
+        }
 
         match handled {
             Handled::Response(response) => {
@@ -809,6 +907,11 @@ impl EngineCore {
                 // Start the pump only after the subscribe response is queued so
                 // the writer emits the response before any replay/close frame.
                 subscription.start_pump();
+            }
+            Handled::Deferred => {
+                // Background job completion responds later and releases the
+                // request/mutation counters and active key.
+                return;
             }
             Handled::Shutdown { response, grace_ms } => {
                 let acked = conn.respond_by_id_ack(&id, response, Duration::from_secs(2));
@@ -881,6 +984,54 @@ impl EngineCore {
                 Ok(()) => Handled::Response(Response::ok(id, json!({}))),
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
+            "backup.create" => {
+                let kind = match params.get("kind") {
+                    None | Some(Value::Null) => BackupKind::Manual,
+                    Some(Value::String(value)) if value == "manual" => BackupKind::Manual,
+                    Some(Value::String(value)) if value == "auto" => BackupKind::Auto,
+                    Some(_) => {
+                        return Handled::Response(Response::err(
+                            id,
+                            RpcError::invalid_request("kind must be \"manual\" or \"auto\""),
+                        ))
+                    }
+                };
+                if self.shared.active_backups.load(Ordering::SeqCst) > 0 {
+                    return Handled::Response(Response::err(
+                        id,
+                        RpcError::new(ErrorCode::Busy, "backup already in progress"),
+                    ));
+                }
+                match self.start_backup_job(kind, Some(conn.clone()), Some(id.to_string()), true) {
+                    Ok(()) => Handled::Deferred,
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
+            "backup.list" => match list_backups(&self.root) {
+                Ok(backups) => Handled::Response(Response::ok(
+                    id,
+                    json!({ "backups": backups }),
+                )),
+                Err(error) => Handled::Response(Response::err(
+                    id,
+                    RpcError::new(ErrorCode::Internal, format!("list backups: {error}")),
+                )),
+            },
+            "backup.verify" => {
+                let backup_id = match params.get("backupId").and_then(Value::as_str) {
+                    Some(value) if !value.is_empty() => value.to_string(),
+                    _ => {
+                        return Handled::Response(Response::err(
+                            id,
+                            RpcError::invalid_request("backupId must be a non-empty string"),
+                        ))
+                    }
+                };
+                match self.start_verify_job(backup_id, conn.clone(), id.to_string()) {
+                    Ok(()) => Handled::Deferred,
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
             _ => Handled::Response(Response::err(
                 id,
                 RpcError::new(ErrorCode::NotFound, format!("method not found: {method}")),
@@ -989,6 +1140,268 @@ impl EngineCore {
             ErrorCode::NotFound,
             "subscription not found",
         ))
+    }
+
+    fn start_backup_job(
+        &mut self,
+        kind: BackupKind,
+        conn: Option<ConnectionHandle>,
+        request_id: Option<String>,
+        mutating: bool,
+    ) -> Result<(), RpcError> {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let pending = PendingJob {
+            conn_id: conn.as_ref().map(|c| c.id()),
+            conn,
+            request_id,
+            cancel: Some(cancel.clone()),
+            backup: true,
+            mutating,
+        };
+        self.pending_jobs.insert(job_id, pending);
+        self.shared.active_backups.fetch_add(1, Ordering::SeqCst);
+        if let Err(error) = self.commit_event(
+            Actor::runtime(),
+            NewEvent::new("backup.started", json!({ "kind": kind.as_str() })),
+            now_ms(),
+        ) {
+            self.pending_jobs.remove(&job_id);
+            decrement_by(&self.shared.active_backups, 1);
+            return Err(RpcError::new(ErrorCode::Internal, error));
+        }
+
+        let root = self.root.clone();
+        let tx = self.engine_tx.clone();
+        let schema_version = self.shared.schema_version;
+        let runtime_version = self.shared.runtime_version.clone();
+        let backup_keep = self.backup_keep;
+        let cancel_flag = cancel.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-backup-{job_id}"))
+            .spawn(move || {
+                let start_ms = now_ms();
+                let outcome = match create_backup_with_cancel(
+                    &root,
+                    kind,
+                    start_ms,
+                    &runtime_version,
+                    schema_version,
+                    &|| cancel_flag.load(Ordering::SeqCst),
+                ) {
+                    Ok(summary) => {
+                        let _ = prune_backups(&root, backup_keep, now_ms());
+                        let manifest = std::fs::read_to_string(crate::backup::manifest_path(
+                            &root, &summary.id,
+                        ))
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<crate::backup::Manifest>(&text).ok());
+                        let (object_count, database_bytes) = manifest
+                            .map(|m| (m.objects.len(), m.database.size))
+                            .unwrap_or((0, 0));
+                        JobOutcome::Backup {
+                            result: Ok(BackupJobSuccess {
+                                summary,
+                                object_count,
+                                database_bytes,
+                            }),
+                        }
+                    }
+                    Err(crate::backup::BackupError::Cancelled) => JobOutcome::Backup {
+                        result: Err(RpcError::new(ErrorCode::Cancelled, "backup cancelled")),
+                    },
+                    Err(error) => JobOutcome::Backup {
+                        result: Err(RpcError::new(
+                            ErrorCode::Internal,
+                            format!("backup failed: {error}"),
+                        )),
+                    },
+                };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            decrement_by(&self.shared.active_backups, 1);
+            let _ = self.commit_event(
+                Actor::runtime(),
+                NewEvent::new(
+                    "backup.failed",
+                    json!({ "message": format!("failed to start backup worker: {error}") }),
+                ),
+                now_ms(),
+            );
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start backup worker: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_verify_job(
+        &mut self,
+        backup_id: String,
+        conn: ConnectionHandle,
+        request_id: String,
+    ) -> Result<(), RpcError> {
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        let pending = PendingJob {
+            conn_id: Some(conn.id()),
+            conn: Some(conn),
+            request_id: Some(request_id),
+            cancel: None,
+            backup: false,
+            mutating: false,
+        };
+        self.pending_jobs.insert(job_id, pending);
+        let root = self.root.clone();
+        let tx = self.engine_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-verify-{job_id}"))
+            .spawn(move || {
+                let result = verify_backup(&root, &backup_id).map_err(|error| match error {
+                    crate::backup::BackupError::NotFound(m) => {
+                        RpcError::new(ErrorCode::NotFound, m)
+                    }
+                    crate::backup::BackupError::Invalid(m) => RpcError::invalid_request(m),
+                    other => RpcError::new(
+                        ErrorCode::Internal,
+                        format!("backup verify failed: {other}"),
+                    ),
+                });
+                let outcome = JobOutcome::Verify { result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start verify worker: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn complete_job(&mut self, job_id: u64, outcome: JobOutcome) {
+        let Some(pending) = self.pending_jobs.remove(&job_id) else {
+            return;
+        };
+        if pending.backup {
+            decrement_by(&self.shared.active_backups, 1);
+        }
+        if let (Some(conn_id), Some(request_id)) = (pending.conn_id, pending.request_id.as_ref()) {
+            self.active.remove(&(conn_id, request_id.clone()));
+        }
+
+        match outcome {
+            JobOutcome::Backup { result } => {
+                let response = match result {
+                    Ok(success) => {
+                        let id = success.summary.id.clone();
+                        let kind = success.summary.kind;
+                        let completed = NewEvent::new(
+                            "backup.completed",
+                            json!({
+                                "backupId": id,
+                                "objectCount": success.object_count,
+                                "databaseBytes": success.database_bytes,
+                                "kind": kind,
+                            }),
+                        );
+                        if let Err(error) =
+                            self.commit_event(Actor::runtime(), completed, now_ms())
+                        {
+                            self.log.warn(
+                                "backup.completed_event_failed",
+                                json!({ "error": error }),
+                            );
+                        }
+                        self.shared.set_last_backup(Some(LastBackupInfo {
+                            id: id.clone(),
+                            at_ms: now_ms(),
+                            ok: true,
+                        }));
+                        pending.request_id.as_ref().map(|request_id| {
+                            Response::ok(
+                                request_id.clone(),
+                                json!({
+                                    "backupId": id,
+                                    "objectCount": success.object_count,
+                                    "databaseBytes": success.database_bytes,
+                                }),
+                            )
+                        })
+                    }
+                    Err(error) => {
+                        let failed = NewEvent::new(
+                            "backup.failed",
+                            json!({
+                                "code": error.code.as_str(),
+                                "message": error.message,
+                            }),
+                        );
+                        if let Err(emit_error) =
+                            self.commit_event(Actor::runtime(), failed, now_ms())
+                        {
+                            self.log.warn(
+                                "backup.failed_event_failed",
+                                json!({ "error": emit_error }),
+                            );
+                        }
+                        self.shared.set_last_backup(Some(LastBackupInfo {
+                            id: format!("failed-{job_id}"),
+                            at_ms: now_ms(),
+                            ok: false,
+                        }));
+                        pending.request_id.as_ref().map(|request_id| {
+                            Response::err(request_id.clone(), error)
+                        })
+                    }
+                };
+                if let (Some(conn), Some(request_id), Some(response)) =
+                    (pending.conn.as_ref(), pending.request_id.as_ref(), response)
+                {
+                    let _ = conn.respond_by_id(request_id, response);
+                }
+            }
+            JobOutcome::Verify { result } => {
+                let response = match result {
+                    Ok(report) => json!({
+                        "ok": report.ok,
+                        "errors": report.errors,
+                        "checkedObjects": report.checked_objects,
+                        "databaseOk": report.database_ok,
+                    }),
+                    Err(error) => {
+                        if let Some(conn) = pending.conn.as_ref() {
+                            if let Some(request_id) = pending.request_id.as_ref() {
+                                let _ = conn.respond_by_id(
+                                    request_id,
+                                    Response::err(request_id.clone(), error),
+                                );
+                            }
+                        }
+                        Value::Null
+                    }
+                };
+                if !response.is_null() {
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(request_id, Response::ok(request_id.clone(), response));
+                    }
+                }
+            }
+        }
+
+        if pending.mutating {
+            self.shared.mutation_finished();
+        }
+        if pending.request_id.is_some() {
+            self.shared.request_finished();
+        }
     }
 
     fn status(&self) -> Result<Value, RpcError> {
