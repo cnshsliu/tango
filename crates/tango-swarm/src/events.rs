@@ -60,15 +60,28 @@ pub fn insert_event(
     now_ms: i64,
     ev: &NewEvent,
 ) -> Result<u64, StoreError> {
+    insert_event_with_id(tx, actor, now_ms, ev).map(|(seq, _)| seq)
+}
+
+/// Inserts one event and returns both its sequence and generated event id.
+/// Used by the store transaction helper to hand committed records to the
+/// Engine for post-commit broadcast.
+pub fn insert_event_with_id(
+    tx: &Transaction<'_>,
+    actor: &Actor,
+    now_ms: i64,
+    ev: &NewEvent,
+) -> Result<(u64, String), StoreError> {
     let actor_json = serde_json::to_string(actor)
         .map_err(|e| StoreError::Invalid(format!("actor serialize: {e}")))?;
     let payload_json = serde_json::to_string(&ev.payload)
         .map_err(|e| StoreError::Invalid(format!("payload serialize: {e}")))?;
+    let event_id = uuid_v4();
     tx.execute(
         "INSERT INTO events(event_id,occurred_at_ms,kind,actor_json,swarm_id,task_id,payload_json) \
          VALUES(?1,?2,?3,?4,?5,?6,?7)",
         params![
-            uuid_v4(),
+            event_id,
             now_ms,
             ev.kind,
             actor_json,
@@ -78,5 +91,7 @@ pub fn insert_event(
         ],
     )?;
     let seq = tx.last_insert_rowid();
-    u64::try_from(seq).map_err(|_| StoreError::Corrupt(format!("negative event seq {seq}")))
+    let seq =
+        u64::try_from(seq).map_err(|_| StoreError::Corrupt(format!("negative event seq {seq}")))?;
+    Ok((seq, event_id))
 }

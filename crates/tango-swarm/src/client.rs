@@ -15,8 +15,8 @@ use crate::ipc::{self, PlatformStream, TransportError};
 use crate::lifecycle::{LockError, RootLock};
 use crate::paths::{Endpoint, SwarmRoot};
 use crate::protocol::{
-    read_frame, write_frame, ClientInfo, ErrorCode, Frame, Hello, HelloAck, ReadError, Request,
-    RpcError, PROTOCOL_VERSION,
+    read_frame, write_frame, ClientInfo, ErrorCode, EventFrame, Frame, Hello, HelloAck,
+    ReadError, Request, RpcError, StreamClosed, PROTOCOL_VERSION,
 };
 
 /// Largest frame a client will accept or send (matches the maxFrameBytes cap).
@@ -106,6 +106,92 @@ fn io_to_client(error: std::io::Error) -> ClientError {
     }
 }
 
+/// Items yielded by an event subscription stream.
+#[derive(Debug)]
+pub enum StreamItem {
+    Event(EventFrame),
+    Closed(StreamClosed),
+    Timeout,
+    EndOfStream,
+}
+
+/// An independent event subscription connection. Created with
+/// [`Client::subscribe`]; the control client that created it stays usable for
+/// requests.
+pub struct EventStream {
+    reader: BufReader<PlatformStream>,
+    subscription_id: String,
+    replay_through_seq: u64,
+    last_seq: u64,
+}
+
+impl std::fmt::Debug for EventStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventStream")
+            .field("subscriptionId", &self.subscription_id)
+            .field("replayThroughSeq", &self.replay_through_seq)
+            .field("lastSeq", &self.last_seq)
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventStream {
+    /// Waits up to `timeout` for the next item on this subscription.
+    pub fn next(&mut self, timeout: Duration) -> Result<StreamItem, ClientError> {
+        // On macOS `setsockopt(SO_RCVTIMEO)` returns EINVAL once the peer has
+        // fully closed the socket, even when already-received frames are still
+        // buffered locally. Treat the timeout update as best effort and let the
+        // read itself surface EOF or a real error.
+        let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
+        loop {
+            match read_frame(&mut self.reader, MAX_FRAME_BYTES) {
+                Ok(Some(Frame::Event(event))) => {
+                    if event.subscription_id != self.subscription_id {
+                        continue;
+                    }
+                    self.last_seq = event.seq;
+                    return Ok(StreamItem::Event(event));
+                }
+                Ok(Some(Frame::StreamClosed(closed))) => {
+                    if closed.subscription_id != self.subscription_id {
+                        continue;
+                    }
+                    return Ok(StreamItem::Closed(closed));
+                }
+                Ok(Some(Frame::Error(error))) => {
+                    return Err(ClientError::Rpc(rpc_from_error_frame(error)));
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => return Ok(StreamItem::EndOfStream),
+                Err(ReadError::Io(error)) => {
+                    if ipc::is_timeout_error(&error) {
+                        return Ok(StreamItem::Timeout);
+                    }
+                    return Err(ClientError::Io(error.to_string()));
+                }
+                Err(ReadError::Oversize) => {
+                    return Err(ClientError::Io(
+                        "event frame exceeds maximum size".to_string(),
+                    ));
+                }
+                Err(ReadError::InvalidFrame(error)) => return Err(ClientError::Rpc(error)),
+            }
+        }
+    }
+
+    pub fn subscription_id(&self) -> &str {
+        &self.subscription_id
+    }
+
+    pub fn replay_through_seq(&self) -> u64 {
+        self.replay_through_seq
+    }
+
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+}
+
 pub struct Client {
     endpoint: Endpoint,
     token: String,
@@ -164,6 +250,46 @@ impl Client {
         self.request_raw(method, params, timeout).map_err(|error| match error {
             ClientError::Rpc(rpc) => rpc,
             other => RpcError::new(ErrorCode::Internal, other.to_string()),
+        })
+    }
+
+    /// Opens an independent authenticated connection with the stored endpoint
+    /// and token, starts an `events.subscribe` request there, and returns the
+    /// resulting event stream. The original client remains usable.
+    pub fn subscribe(
+        &self,
+        after_seq: Option<u64>,
+        kinds: Option<&[String]>,
+    ) -> Result<EventStream, ClientError> {
+        let client = Client::connect(&self.endpoint, &self.token)?;
+        let mut params = serde_json::Map::new();
+        if let Some(after) = after_seq {
+            params.insert("afterSeq".into(), serde_json::json!(after));
+        }
+        if let Some(kinds) = kinds {
+            params.insert("kinds".into(), serde_json::json!(kinds));
+        }
+        let result =
+            client.request_raw("events.subscribe", Value::Object(params), REQUEST_TIMEOUT)?;
+        let object = result
+            .as_object()
+            .ok_or_else(|| ClientError::Io("malformed subscribe response".to_string()))?;
+        let subscription_id = object
+            .get("subscriptionId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| ClientError::Io("malformed subscribe response".to_string()))?
+            .to_string();
+        let replay_through_seq = object
+            .get("replayThroughSeq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| ClientError::Io("malformed subscribe response".to_string()))?;
+        let reader = client.stream.into_inner().unwrap_or_else(|p| p.into_inner());
+        Ok(EventStream {
+            reader,
+            subscription_id,
+            replay_through_seq,
+            last_seq: 0,
         })
     }
 

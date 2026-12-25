@@ -1019,12 +1019,14 @@ fn run_server(
             Instant::now(),
             std::process::id(),
         ));
+        let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             store,
             shared,
             signal.clone(),
             log.clone(),
             opts.config.shutdown_grace_ms,
+            subscription_limits,
         )?;
 
         log.info(
@@ -1123,6 +1125,24 @@ fn run_server(
             "runtime.drain_timeout",
             json!({ "activeRequests": shared.active_requests.load(Ordering::SeqCst) }),
         );
+    }
+
+    // Notify subscribed clients that their streams end before closing
+    // connections. Pumps flush `stream_closed { reason: "shutdown" }` through
+    // their connection writer threads; give them a bounded slice of the
+    // remaining grace to finish.
+    let closed_subscriptions = engine.close_subscriptions("shutdown");
+    if closed_subscriptions > 0 {
+        let now = Instant::now();
+        let flush_deadline = now
+            .checked_add(Duration::from_millis(500))
+            .unwrap_or(now)
+            .min(deadline.max(now));
+        while shared.pending_stream_closes.load(Ordering::SeqCst) > 0
+            && Instant::now() < flush_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     // Flush queued responses, then close all live connections and wait for

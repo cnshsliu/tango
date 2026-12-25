@@ -12,7 +12,7 @@ use rusqlite::{
     TransactionBehavior,
 };
 
-use crate::events::{insert_event, Actor, EventRecord, NewEvent};
+use crate::events::{insert_event_with_id, Actor, EventRecord, NewEvent};
 use crate::util::{now_ms, uuid_v4};
 
 use migrations::{checksum, Migration, MIGRATIONS};
@@ -265,15 +265,35 @@ impl Store {
         now_ms: i64,
         f: impl FnOnce(&Transaction<'_>) -> Result<(T, Vec<NewEvent>), StoreError>,
     ) -> Result<T, StoreError> {
+        self.write_tx_with_events(actor, now_ms, f).map(|(value, _)| value)
+    }
+
+    /// Like [`Store::write_tx`], but also returns the committed event records
+    /// (with assigned sequence numbers) for post-commit broadcast. On any error
+    /// the transaction is rolled back and no records are returned.
+    pub fn write_tx_with_events<T>(
+        &mut self,
+        actor: Actor,
+        now_ms: i64,
+        f: impl FnOnce(&Transaction<'_>) -> Result<(T, Vec<NewEvent>), StoreError>,
+    ) -> Result<(T, Vec<EventRecord>), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (value, events) = f(&tx)?;
+        let mut records = Vec::with_capacity(events.len());
         for ev in &events {
-            insert_event(&tx, &actor, now_ms, ev)?;
+            let (seq, event_id) = insert_event_with_id(&tx, &actor, now_ms, ev)?;
+            records.push(EventRecord {
+                seq,
+                event_id,
+                occurred_at_ms: now_ms,
+                kind: ev.kind.clone(),
+                payload: ev.payload.clone(),
+            });
         }
         tx.commit()?;
-        Ok(value)
+        Ok((value, records))
     }
 
     pub fn event_seqs(&self) -> Result<Vec<u64>, StoreError> {

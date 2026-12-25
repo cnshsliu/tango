@@ -36,6 +36,10 @@ path = "tests/support/ipc_contract.rs"
 name = "lifecycle"
 path = "tests/support/lifecycle.rs"
 
+[[test]]
+name = "engine"
+path = "tests/support/engine.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

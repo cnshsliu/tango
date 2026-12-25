@@ -3,24 +3,48 @@
 //! The Engine owns the only writable SQLite connection. Connections talk to it
 //! through [`EngineMsg`] over a channel; every mutating operation and every
 //! request that needs committed data is routed through this thread.
+//!
+//! Committed events are fanned out to event subscriptions from this thread
+//! after the transaction commits. Each subscription owns a bounded queue and a
+//! pump thread that writes frames through its connection's writer thread, so a
+//! slow subscriber never blocks the Engine.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use rusqlite::Transaction;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::events::{Actor, NewEvent};
-use crate::lifecycle::{RuntimeLog, ShutdownSignal, MAX_SHUTDOWN_GRACE_MS};
-use crate::protocol::{ErrorCode, HelloAck, Response, RpcError, PROTOCOL_VERSION};
+use crate::events::{Actor, EventRecord, NewEvent};
+use crate::lifecycle::{
+    RuntimeLog, ShutdownSignal, SubscriptionLimits, MAX_SHUTDOWN_GRACE_MS,
+};
+use crate::protocol::{
+    ErrorCode, EventFrame, Frame, HelloAck, Response, RpcError, StreamClosed, PROTOCOL_VERSION,
+};
 use crate::server::ConnectionHandle;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade"];
+
+/// How long a subscription pump waits for the connection writer to acknowledge
+/// an event frame. The connection's own write timeout is shorter (5 s); this
+/// bound only protects against a lost writer thread.
+const SUBSCRIPTION_FRAME_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Matches an event kind against subscription filters: exact match or prefix
+/// (`task.` matches `task.created`). An empty filter list matches everything.
+pub fn kind_matches(kind: &str, filters: &[String]) -> bool {
+    filters.is_empty()
+        || filters
+            .iter()
+            .any(|entry| entry == kind || kind.starts_with(entry.as_str()))
+}
 
 /// The last completed backup, surfaced by `runtime.status`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -50,6 +74,10 @@ pub struct SharedState {
     pub active_mutations: AtomicUsize,
     /// Active event subscriptions (Task 7).
     pub active_subscriptions: AtomicUsize,
+    /// Subscription streams told to send `stream_closed` during drain and not
+    /// yet finished writing it. Used by the lifecycle to give pumps a bounded
+    /// moment to flush before hard-closing connections.
+    pub pending_stream_closes: AtomicUsize,
     /// Backup jobs in flight (Task 9).
     pub active_backups: AtomicUsize,
     /// Supervised processes still running (Task 8).
@@ -83,6 +111,7 @@ impl SharedState {
             active_requests: AtomicUsize::new(0),
             active_mutations: AtomicUsize::new(0),
             active_subscriptions: AtomicUsize::new(0),
+            pending_stream_closes: AtomicUsize::new(0),
             active_backups: AtomicUsize::new(0),
             active_processes: AtomicUsize::new(0),
             last_backup: Mutex::new(None),
@@ -161,6 +190,25 @@ impl SharedState {
     pub fn set_last_backup(&self, info: Option<LastBackupInfo>) {
         *self.last_backup.lock().unwrap_or_else(|p| p.into_inner()) = info;
     }
+
+    fn increment_pending_stream_closes(&self) {
+        self.pending_stream_closes.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn decrement_pending_stream_closes(&self) {
+        let mut current = self.pending_stream_closes.load(Ordering::SeqCst);
+        while current > 0 {
+            match self.pending_stream_closes.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
 }
 
 /// Handshake facts read by connection threads from the Engine thread.
@@ -196,6 +244,10 @@ pub enum EngineMsg {
     },
     ConnectionClosed {
         conn_id: u64,
+    },
+    CloseSubscriptions {
+        reason: String,
+        done: Sender<usize>,
     },
     Shutdown {
         done: Sender<Result<(), String>>,
@@ -256,6 +308,28 @@ impl EngineHandle {
         }
     }
 
+    /// Queues `stream_closed { reason }` to every active subscription and
+    /// removes them from the Engine registry. Returns how many were closed.
+    /// The pumps flush the close frame asynchronously and then close their
+    /// connections.
+    pub fn close_subscriptions(&self, reason: &str) -> usize {
+        let (done, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(EngineMsg::CloseSubscriptions {
+                reason: reason.to_string(),
+                done,
+            })
+            .is_err()
+        {
+            return 0;
+        }
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(count) => count,
+            Err(_) => 0,
+        }
+    }
+
     /// Stops the Engine: checkpoints the WAL, closes the Store, and joins the
     /// Engine thread. Safe to call once from the lifecycle thread.
     pub fn shutdown(&self) -> Result<(), String> {
@@ -297,6 +371,7 @@ impl Engine {
         signal: Arc<ShutdownSignal>,
         log: RuntimeLog,
         default_shutdown_grace_ms: u64,
+        subscription_limits: SubscriptionLimits,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -310,6 +385,9 @@ impl Engine {
                     signal,
                     log,
                     default_shutdown_grace_ms,
+                    subscription_limits,
+                    next_subscription_id: 0,
+                    subscriptions: HashMap::new(),
                     cancelled: HashSet::new(),
                     active: HashSet::new(),
                 };
@@ -335,10 +413,287 @@ impl Engine {
 
 enum Handled {
     Response(Response),
+    ResponseAndStart {
+        response: Response,
+        subscription: SubscriptionHandle,
+    },
     Shutdown {
         response: Response,
         grace_ms: Option<u64>,
     },
+}
+
+struct SubscriptionEntry {
+    conn_id: u64,
+    filters: Vec<String>,
+    handle: SubscriptionHandle,
+}
+
+enum QueueItem {
+    Event(EventFrame, usize),
+    /// Catch-up event streamed from the database during subscribe. History
+    /// replay is not subject to the live backlog queue bound; only newly
+    /// broadcast events count toward `SubscriptionLimits`.
+    ReplayEvent(EventFrame),
+    Boundary(u64),
+    Closed(String),
+}
+
+#[derive(Default)]
+struct SubState {
+    queue: VecDeque<QueueItem>,
+    queued_events: usize,
+    queued_bytes: usize,
+    /// No further events are accepted (lag overflow or shutdown close queued).
+    closed: bool,
+    /// Unsubscribed or connection gone: pump exits without sending anything.
+    stop: bool,
+    finished: bool,
+    shutdown_counted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    Ok,
+    Lag,
+    Closed,
+}
+
+struct SubscriptionInner {
+    subscription_id: String,
+    conn: ConnectionHandle,
+    limits: SubscriptionLimits,
+    initial_cursor: u64,
+    shared: Arc<SharedState>,
+    state: Mutex<SubState>,
+    cv: Condvar,
+}
+
+#[derive(Clone)]
+struct SubscriptionHandle {
+    inner: Arc<SubscriptionInner>,
+}
+
+impl SubscriptionHandle {
+    fn new(
+        subscription_id: String,
+        conn: ConnectionHandle,
+        limits: SubscriptionLimits,
+        initial_cursor: u64,
+        shared: Arc<SharedState>,
+    ) -> Self {
+        Self {
+            inner: Arc::new(SubscriptionInner {
+                subscription_id,
+                conn,
+                limits,
+                initial_cursor,
+                shared,
+                state: Mutex::new(SubState::default()),
+                cv: Condvar::new(),
+            }),
+        }
+    }
+
+    fn push(&self, frame: EventFrame) -> PushOutcome {
+        let encoded_len = serde_json::to_string(&Frame::Event(frame.clone()))
+            .map(|text| text.len())
+            .unwrap_or(usize::MAX);
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.closed || st.stop {
+            return PushOutcome::Closed;
+        }
+        let exceeds_frames = st.queued_events.saturating_add(1) > self.inner.limits.max_frames;
+        let exceeds_bytes = st
+            .queued_bytes
+            .saturating_add(encoded_len)
+            > self.inner.limits.max_bytes;
+        if exceeds_frames || exceeds_bytes {
+            // Consumer fell too far behind: drop queued work (including replay
+            // boundaries) and enqueue one terminal close frame for the pump.
+            st.queue.clear();
+            st.queued_events = 0;
+            st.queued_bytes = 0;
+            st.closed = true;
+            st.queue.push_back(QueueItem::Closed("lag".to_string()));
+            self.inner.cv.notify_all();
+            return PushOutcome::Lag;
+        }
+        st.queued_events += 1;
+        st.queued_bytes = st.queued_bytes.saturating_add(encoded_len);
+        st.queue.push_back(QueueItem::Event(frame, encoded_len));
+        self.inner.cv.notify_all();
+        PushOutcome::Ok
+    }
+
+    fn push_replay(&self, frame: EventFrame) -> PushOutcome {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.closed || st.stop {
+            return PushOutcome::Closed;
+        }
+        st.queue.push_back(QueueItem::ReplayEvent(frame));
+        self.inner.cv.notify_all();
+        PushOutcome::Ok
+    }
+
+    fn push_boundary(&self, seq: u64) {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.closed || st.stop {
+            return;
+        }
+        st.queue.push_back(QueueItem::Boundary(seq));
+        self.inner.cv.notify_all();
+    }
+
+    /// Queues a terminal close frame for drain/shutdown. Existing queued
+    /// events stay ahead of it so subscribers can read final events.
+    fn begin_shutdown_close(&self, reason: &str) {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if st.closed || st.stop || st.finished {
+            return;
+        }
+        st.closed = true;
+        st.shutdown_counted = true;
+        self.inner.shared.increment_pending_stream_closes();
+        st.queue.push_back(QueueItem::Closed(reason.to_string()));
+        self.inner.cv.notify_all();
+    }
+
+    /// Stops only this subscription; the connection stays open.
+    fn stop(&self) {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        st.stop = true;
+        st.queue.clear();
+        st.queued_events = 0;
+        st.queued_bytes = 0;
+        self.inner.cv.notify_all();
+    }
+
+    fn start_pump(&self) {
+        let inner = self.inner.clone();
+        let name = format!("swarm-sub-{}", self.inner.subscription_id);
+        if std::thread::Builder::new()
+            .name(name)
+            .spawn(move || pump_loop(inner))
+            .is_err()
+        {
+            self.inner.conn.close();
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            st.finished = true;
+            if st.shutdown_counted {
+                st.shutdown_counted = false;
+                self.inner.shared.decrement_pending_stream_closes();
+            }
+        }
+    }
+}
+
+fn pump_loop(inner: Arc<SubscriptionInner>) {
+    inner.run_pump();
+    let mut st = inner.state.lock().unwrap_or_else(|p| p.into_inner());
+    st.finished = true;
+    if st.shutdown_counted {
+        st.shutdown_counted = false;
+        inner.shared.decrement_pending_stream_closes();
+    }
+    inner.cv.notify_all();
+}
+
+impl SubscriptionInner {
+    fn is_stopped(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .stop
+    }
+
+    fn run_pump(&self) {
+        let mut cursor = self.initial_cursor;
+        loop {
+            let item = {
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                loop {
+                    if st.stop {
+                        return;
+                    }
+                    if let Some(item) = st.queue.pop_front() {
+                        if let QueueItem::Event(_, len) = &item {
+                            st.queued_events = st.queued_events.saturating_sub(1);
+                            st.queued_bytes = st.queued_bytes.saturating_sub(*len);
+                        }
+                        break item;
+                    }
+                    st = self.cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+            };
+            match item {
+                QueueItem::Event(frame, _) | QueueItem::ReplayEvent(frame) => {
+                    if self.is_stopped() {
+                        return;
+                    }
+                    let seq = frame.seq;
+                    if self
+                        .conn
+                        .send_frame_ack(Frame::Event(frame), SUBSCRIPTION_FRAME_ACK_TIMEOUT)
+                    {
+                        if seq > cursor {
+                            cursor = seq;
+                        }
+                    } else {
+                        self.conn.close();
+                        return;
+                    }
+                }
+                QueueItem::Boundary(seq) => {
+                    if self.is_stopped() {
+                        return;
+                    }
+                    if seq > cursor {
+                        cursor = seq;
+                    }
+                }
+                QueueItem::Closed(reason) => {
+                    if self.is_stopped() {
+                        return;
+                    }
+                    let frame = Frame::StreamClosed(StreamClosed {
+                        subscription_id: self.subscription_id.clone(),
+                        reason,
+                        last_delivered_seq: cursor,
+                    });
+                    let _ = self
+                        .conn
+                        .send_frame_ack(frame, SUBSCRIPTION_FRAME_ACK_TIMEOUT);
+                    self.conn.close();
+                    return;
+                }
+            }
+        }
+    }
 }
 
 struct EngineCore {
@@ -347,6 +702,9 @@ struct EngineCore {
     signal: Arc<ShutdownSignal>,
     log: RuntimeLog,
     default_shutdown_grace_ms: u64,
+    subscription_limits: SubscriptionLimits,
+    next_subscription_id: u64,
+    subscriptions: HashMap<String, SubscriptionEntry>,
     cancelled: HashSet<(u64, String)>,
     active: HashSet<(u64, String)>,
 }
@@ -392,6 +750,11 @@ impl EngineCore {
                 }
                 EngineMsg::ConnectionClosed { conn_id } => {
                     self.cancelled.retain(|(c, _)| *c != conn_id);
+                    self.remove_connection_subscriptions(conn_id);
+                }
+                EngineMsg::CloseSubscriptions { reason, done } => {
+                    let closed = self.close_all_subscriptions(&reason);
+                    let _ = done.send(closed);
                 }
                 EngineMsg::Shutdown { done } => {
                     let result = self.shutdown();
@@ -430,13 +793,22 @@ impl EngineCore {
                 RpcError::new(ErrorCode::Cancelled, "request cancelled"),
             ))
         } else {
-            self.dispatch(&id, &method, &params)
+            self.dispatch(&id, &method, &params, &conn)
         };
         self.active.remove(&key);
 
         match handled {
             Handled::Response(response) => {
                 let _ = conn.respond_by_id(&id, response);
+            }
+            Handled::ResponseAndStart {
+                response,
+                subscription,
+            } => {
+                let _ = conn.respond_by_id(&id, response);
+                // Start the pump only after the subscribe response is queued so
+                // the writer emits the response before any replay/close frame.
+                subscription.start_pump();
             }
             Handled::Shutdown { response, grace_ms } => {
                 let acked = conn.respond_by_id_ack(&id, response, Duration::from_secs(2));
@@ -456,7 +828,13 @@ impl EngineCore {
         self.shared.request_finished();
     }
 
-    fn dispatch(&mut self, id: &str, method: &str, params: &Value) -> Handled {
+    fn dispatch(
+        &mut self,
+        id: &str,
+        method: &str,
+        params: &Value,
+        conn: &ConnectionHandle,
+    ) -> Handled {
         if self.shared.is_draining() && is_mutating_method(method) && method != "runtime.shutdown" {
             return Handled::Response(Response::err(
                 id,
@@ -492,11 +870,125 @@ impl EngineCore {
                     grace_ms: grace,
                 }
             }
+            "events.subscribe" => match self.subscribe(conn, params) {
+                Ok((value, subscription)) => Handled::ResponseAndStart {
+                    response: Response::ok(id, value),
+                    subscription,
+                },
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            "events.unsubscribe" => match self.unsubscribe(conn.id(), params) {
+                Ok(()) => Handled::Response(Response::ok(id, json!({}))),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             _ => Handled::Response(Response::err(
                 id,
                 RpcError::new(ErrorCode::NotFound, format!("method not found: {method}")),
             )),
         }
+    }
+
+    fn subscribe(
+        &mut self,
+        conn: &ConnectionHandle,
+        params: &Value,
+    ) -> Result<(Value, SubscriptionHandle), RpcError> {
+        let (after_seq, kinds) = parse_subscribe_params(params)?;
+        let head = self
+            .store()
+            .last_event_seq()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("subscribe failed: {e}")))?;
+        self.next_subscription_id += 1;
+        let subscription_id = format!("s-{}", self.next_subscription_id);
+        let initial_cursor = after_seq.unwrap_or(head);
+        let handle = SubscriptionHandle::new(
+            subscription_id.clone(),
+            conn.clone(),
+            self.subscription_limits,
+            initial_cursor,
+            self.shared.clone(),
+        );
+
+        let mut replay_failed = false;
+        if let Some(after) = after_seq {
+            let filters = kinds.as_deref();
+            let mut cursor = after;
+            'replay: loop {
+                let batch = self
+                    .store()
+                    .events_after(cursor, filters, 256)
+                    .map_err(|e| {
+                        RpcError::new(ErrorCode::Internal, format!("subscribe replay failed: {e}"))
+                    })?;
+                if batch.is_empty() {
+                    break;
+                }
+                let batch_len = batch.len();
+                for record in batch {
+                    cursor = record.seq;
+                    let frame = EventFrame {
+                        subscription_id: subscription_id.clone(),
+                        seq: record.seq,
+                        event_id: record.event_id,
+                        occurred_at_ms: record.occurred_at_ms,
+                        kind: record.kind,
+                        payload: record.payload,
+                    };
+                    if handle.push_replay(frame) != PushOutcome::Ok {
+                        replay_failed = true;
+                        break 'replay;
+                    }
+                    if cursor >= head {
+                        break 'replay;
+                    }
+                }
+                if batch_len < 256 || cursor >= head {
+                    break;
+                }
+            }
+        }
+
+        if !replay_failed {
+            handle.push_boundary(head);
+            self.subscriptions.insert(
+                subscription_id.clone(),
+                SubscriptionEntry {
+                    conn_id: conn.id(),
+                    filters: kinds.clone().unwrap_or_default(),
+                    handle: handle.clone(),
+                },
+            );
+            self.shared
+                .active_subscriptions
+                .fetch_add(1, Ordering::SeqCst);
+        }
+
+        Ok((
+            json!({
+                "subscriptionId": subscription_id,
+                "replayThroughSeq": head,
+            }),
+            handle,
+        ))
+    }
+
+    fn unsubscribe(&mut self, _conn_id: u64, params: &Value) -> Result<(), RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+        let subscription_id = object
+            .get("subscriptionId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RpcError::invalid_request("subscriptionId must be a string"))?;
+        if let Some(entry) = self.subscriptions.remove(subscription_id) {
+            entry.handle.stop();
+            decrement_by(&self.shared.active_subscriptions, 1);
+            return Ok(());
+        }
+        Err(RpcError::new(
+            ErrorCode::NotFound,
+            "subscription not found",
+        ))
     }
 
     fn status(&self) -> Result<Value, RpcError> {
@@ -550,17 +1042,95 @@ impl EngineCore {
         }))
     }
 
+    /// Single write helper: commits the transaction's events and broadcasts
+    /// each committed record after the commit succeeds. On failure nothing is
+    /// broadcast and no sequence number is consumed.
+    fn commit_write<T>(
+        &mut self,
+        actor: Actor,
+        now_ms: i64,
+        f: impl FnOnce(&Transaction<'_>) -> Result<(T, Vec<NewEvent>), StoreError>,
+    ) -> Result<(T, Vec<EventRecord>), String> {
+        let (value, records) = self
+            .store_mut()
+            .write_tx_with_events(actor, now_ms, f)
+            .map_err(|e| format!("failed to append event: {e}"))?;
+        self.broadcast(&records);
+        Ok((value, records))
+    }
+
+    fn broadcast(&mut self, records: &[EventRecord]) {
+        for record in records {
+            let targets: Vec<String> = self
+                .subscriptions
+                .iter()
+                .filter(|(_, entry)| kind_matches(&record.kind, &entry.filters))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for subscription_id in targets {
+                let frame = EventFrame {
+                    subscription_id: subscription_id.clone(),
+                    seq: record.seq,
+                    event_id: record.event_id.clone(),
+                    occurred_at_ms: record.occurred_at_ms,
+                    kind: record.kind.clone(),
+                    payload: record.payload.clone(),
+                };
+                let outcome = match self.subscriptions.get(&subscription_id) {
+                    Some(entry) => entry.handle.push(frame),
+                    None => continue,
+                };
+                if outcome == PushOutcome::Lag {
+                    if self.subscriptions.remove(&subscription_id).is_some() {
+                        decrement_by(&self.shared.active_subscriptions, 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn remove_connection_subscriptions(&mut self, conn_id: u64) {
+        let ids: Vec<String> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, entry)| entry.conn_id == conn_id)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut removed = 0usize;
+        for id in ids {
+            if let Some(entry) = self.subscriptions.remove(&id) {
+                entry.handle.stop();
+                removed += 1;
+            }
+        }
+        decrement_by(&self.shared.active_subscriptions, removed);
+    }
+
+    fn close_all_subscriptions(&mut self, reason: &str) -> usize {
+        let entries: Vec<SubscriptionEntry> = self.subscriptions.drain().map(|(_, e)| e).collect();
+        let count = entries.len();
+        for entry in entries {
+            entry.handle.begin_shutdown_close(reason);
+        }
+        decrement_by(&self.shared.active_subscriptions, count);
+        count
+    }
+
     fn commit_event(&mut self, actor: Actor, event: NewEvent, now_ms: i64) -> Result<u64, String> {
-        let actor_for_insert = actor.clone();
-        self.store_mut()
-            .write_tx(actor, now_ms, move |tx| {
-                let seq = crate::events::insert_event(tx, &actor_for_insert, now_ms, &event)?;
-                Ok((seq, Vec::new()))
-            })
-            .map_err(|e| format!("failed to append event: {e}"))
+        let (_, records) = self.commit_write(actor, now_ms, move |_tx| Ok(((), vec![event])))?;
+        records
+            .first()
+            .map(|record| record.seq)
+            .ok_or_else(|| "event was not committed".to_string())
     }
 
     fn shutdown(&mut self) -> Result<(), String> {
+        let entries: Vec<SubscriptionEntry> = self.subscriptions.drain().map(|(_, e)| e).collect();
+        let count = entries.len();
+        for entry in entries {
+            entry.handle.stop();
+        }
+        decrement_by(&self.shared.active_subscriptions, count);
         if let Some(store) = self.store.take() {
             let checkpoint = store.connection().query_row(
                 "PRAGMA wal_checkpoint(TRUNCATE)",
@@ -593,6 +1163,56 @@ impl EngineCore {
     }
 }
 
+fn decrement_by(counter: &AtomicUsize, amount: usize) {
+    if amount == 0 {
+        return;
+    }
+    let mut current = counter.load(Ordering::SeqCst);
+    loop {
+        let next = current.saturating_sub(amount);
+        match counter.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn parse_subscribe_params(params: &Value) -> Result<(Option<u64>, Option<Vec<String>>), RpcError> {
+    let object = params
+        .as_object()
+        .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+    let after_seq = match object.get("afterSeq") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(value.as_u64().ok_or_else(|| {
+            RpcError::invalid_request("afterSeq must be a non-negative integer")
+        })?),
+    };
+    let kinds = match object.get("kinds") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => {
+            let mut filters = Vec::with_capacity(items.len());
+            for item in items {
+                let kind = item.as_str().ok_or_else(|| {
+                    RpcError::invalid_request("kinds must be an array of non-empty strings")
+                })?;
+                if kind.is_empty() {
+                    return Err(RpcError::invalid_request(
+                        "kinds must be an array of non-empty strings",
+                    ));
+                }
+                filters.push(kind.to_string());
+            }
+            Some(filters)
+        }
+        Some(_) => {
+            return Err(RpcError::invalid_request(
+                "kinds must be an array of non-empty strings",
+            ))
+        }
+    };
+    Ok((after_seq, kinds))
+}
+
 /// Builds the `hello_ack` frame from Engine handshake facts.
 pub fn build_hello_ack(info: HandshakeInfo) -> HelloAck {
     HelloAck {
@@ -603,5 +1223,54 @@ pub fn build_hello_ack(info: HandshakeInfo) -> HelloAck {
         last_event_seq: info.last_event_seq,
         pid: info.pid,
         capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kind_matches_exact_prefix_and_empty() {
+        assert!(kind_matches("task.created", &[]));
+        assert!(kind_matches("task.created", &["task.".into()]));
+        assert!(kind_matches("task.created", &["task.created".into()]));
+        assert!(!kind_matches("task.created", &["object.".into()]));
+        assert!(!kind_matches("task.created", &["task.created.extra".into()]));
+        assert!(kind_matches(
+            "object.put",
+            &["task.".into(), "object.put".into()]
+        ));
+    }
+
+    #[test]
+    fn subscribe_params_validate_types() {
+        let ok = parse_subscribe_params(&json!({"afterSeq": 4, "kinds": ["task.", "x"]}))
+            .expect("valid params");
+        assert_eq!(ok.0, Some(4));
+        assert_eq!(ok.1, Some(vec!["task.".to_string(), "x".to_string()]));
+        let empty = parse_subscribe_params(&json!({"kinds": []})).unwrap();
+        assert_eq!(empty, (None, Some(Vec::new())));
+        let omitted = parse_subscribe_params(&json!({})).unwrap();
+        assert_eq!(omitted, (None, None));
+
+        for bad in [
+            json!(null),
+            json!([]),
+            json!({"afterSeq": -1}),
+            json!({"afterSeq": "1"}),
+            json!({"afterSeq": 1.5}),
+            json!({"kinds": "task."}),
+            json!({"kinds": [""]}),
+            json!({"kinds": [1]}),
+        ] {
+            let error = parse_subscribe_params(&bad).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest, "params: {bad}");
+        }
+    }
+
+    #[test]
+    fn kind_prefix_filter_is_case_sensitive() {
+        assert!(!kind_matches("Task.created", &["task.".into()]));
     }
 }
