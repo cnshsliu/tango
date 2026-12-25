@@ -3413,12 +3413,14 @@ fn run_serve(
         let coordination = sv.background.coordination.clone();
         Arc::new(move |p: &crate::processes::BgProcess| {
             let item = crate::background::finished_process_item(p);
-            // a live finish is unread in persisted coordination (the source of truth for
-            // list/show replies and restarts), then the frame goes out
-            {
+            // a live finish settles its unread marker in persisted coordination (the source of
+            // truth for list/show replies and restarts) before the frame goes out: only a
+            // failure or an unhandled `notify` completion is unread, and the frame's item
+            // carries that same answer so the TUI cache agrees without a second rule
+            let item = {
                 let mut co = coordination.lock().unwrap_or_else(|p| p.into_inner());
-                let _ = co.mark_unread(&item.uid);
-            }
+                crate::background::mark_finished(&mut co, item)
+            };
             out.send(crate::background::background_frame("finished", &item));
         })
     });
@@ -3802,12 +3804,20 @@ impl Serve {
         match name {
             // a typed Background Center transition frame (built by
             // `background::background_frame`, from the process listeners and the task runner):
-            // a live finished frame also marks the item unread in persisted coordination,
-            // then the frame is sent through as it is
+            // a live finished frame settles its unread marker in persisted coordination here
+            // too (the emitter may be the task runner rather than a process listener) — only
+            // a failure or an unhandled `notify` completion becomes unread — and the forwarded
+            // frame carries the same `unread` the coordination file now holds
             "background" => {
                 if p["event"] == "finished" {
-                    if let Some(uid) = p["item"]["uid"].as_str() {
-                        self.background.note_finished_unread(uid);
+                    if let Ok(item) = serde_json::from_value::<crate::background::BgWorkItem>(
+                        p["item"].clone(),
+                    ) {
+                        let item = self.background.note_finished(item);
+                        let mut f = p;
+                        f["item"]["unread"] = json!(item.unread);
+                        self.out.send(f);
+                        return;
                     }
                 }
                 self.out.send(p)

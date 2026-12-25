@@ -641,20 +641,25 @@ diffed by the 2s check; for a shell process the finished frame is its one chat n
 poll sends no second one), and a serve restart replays nothing for old history — only a live
 transition is an event.
 The TUI applies the frame at once, without a prompt: `started` puts the item (running) in the
-cache, the badge and the panel (no notice); `finished` updates it, and only for a live finish —
-one this session saw start, or that the cache knew as Running — marks it unread (badge `BG ✓1`,
-新的完成) and appends one chat notice, `✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
+cache, the badge and the panel (no notice); `finished` updates it and appends one chat notice,
+`✓` for `done` or `✗` for `failed`/`stopped`/`unknown`,
 with the display id and the redacted title, never the log (only for a shell process or a `/bg`
 task: `/subagent` and `task` workers keep the serve's own richer notice — `⑂ subagent … 完成：…`
 summary, `⑂ 后台 … 完成 · … /resume …` — as the single line, so a completion never prints two). A `finished` frame for an item not
 seen live (old-history replay) updates the cache/history quietly, and a repeated `finished` frame
-for the same uid adds no second notice and never re-marks a row already read. Unread changes only
-on a live finish and on an explicit `background_mark_read` (the row's 已读 / `r`, which clears the
-cache and the badge at once). When serve emits a live `finished` frame it also marks the item
-unread in persisted coordination (`background-state.json`) before sending the frame, so
-`background_list`/`background_show` carry `unread: true` too: a TUI cache refresh (`d`, `/tasks`,
-a new `/bg`) and a serve/TUI restart keep the marker, and `background_mark_read` clears it both
-in memory and on disk. Old history (a restart) is never marked unread by serve. `pendingReconcile` is true when the item's `onComplete` is
+for the same uid adds no second notice and never re-marks a row already read. Whether a live
+finish is unread is serve's call, not the TUI's (`background::finish_needs_attention`): only a
+failure (`✗`), or an unhandled `notify` completion of a process/`bg` item, is marked unread in
+persisted coordination (`background-state.json`) before the frame goes out, and the frame's item
+carries that same `unread` answer — a done `continue` result (folded into the model's next
+turn), a `/subagent`/`task` worker (its summary is written back into the session) and a stop go
+straight to History with `unread: false`. The TUI takes the frame's `unread` as given (never
+dropping a persisted marker the cache already holds), shows an unread row in 新的完成 with
+`BG ✓1` on the input rule, and `background_list`/`background_show` carry `unread: true` too, so a
+TUI cache refresh (`d`, `/tasks`, a new `/bg`) and a serve/TUI restart keep the marker.
+Unread changes only on such a live finish and on an explicit `background_mark_read` (the row's
+已读 / `r`, which clears the cache and the badge at once and both the memory marker and the file).
+Old history (a restart) is never marked unread by serve. `pendingReconcile` is true when the item's `onComplete` is
 `continue`, i.e. the model channel still owes the item its reconciliation; the reconciliation
 runs as serve's `background_reconcile` (the TUI, the ACP adapter and the desktop window send
 it automatically at their safe boundaries — after the user's first prompt in this serve with no
@@ -1077,8 +1082,10 @@ exception, switches sessions as above); a row
 missing its log file, session or worktree says so in a muted notice and sends nothing. A finished
 shell background process also shows its `✓`/`✗` chat notice at once (from the live `background`
 frame, no prompt needed), in addition to the next-prompt `[background results]` line. The Center itself is driven live by the `background` frame: a started item joins the badge
-and the panel at once, a live finish marks the row unread and appends one ✓/✗ chat notice (id and
-redacted title, never the log) with no prompt and no wait for model reconciliation — `/subagent`
+and the panel at once, a live finish appends one ✓/✗ chat notice (id and
+redacted title, never the log) with no prompt and no wait for model reconciliation and becomes
+unread only when serve says so (a failure or an unhandled `notify` completion; a done `continue`
+result, a subagent/task summary and a stop land in History unread-free) — `/subagent`
 and `task` workers instead keep their own richer notice as the single line, so a completion never
 prints two; old history
 replayed as a finished frame stays quiet (no unread, no notice), and `已读` / `r` clears the row and

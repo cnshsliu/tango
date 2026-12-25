@@ -244,8 +244,7 @@ impl Serve {
             // created, and the entry is removed below, so this fires exactly once per task and
             // never replays for tasks of a previous serve.
             if let Some(t) = t {
-                let item = crate::background::registry_item(t);
-                self.background.note_finished_unread(&item.uid);
+                let item = self.background.note_finished(crate::background::registry_item(t));
                 self.out
                     .send(crate::background::background_frame("finished", &item));
             }
@@ -315,8 +314,7 @@ impl Serve {
         // (the registry's `reported` flag and the parent==me check keep a restart from
         // replaying old history), so the frame fires exactly once, at the first live
         // observation of the finished subagent of this serve.
-        let item = crate::background::registry_item(t);
-        self.background.note_finished_unread(&item.uid);
+        let item = self.background.note_finished(crate::background::registry_item(t));
         self.out
             .send(crate::background::background_frame("finished", &item));
         let name = t["name"]

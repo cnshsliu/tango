@@ -6091,10 +6091,13 @@ impl App {
     /// the cache, the badge and the panel at once:
     /// - `started`: the item (running) appears, no chat notice;
     /// - `finished`: a finish of live work (its `started` frame was seen this session, or
-    ///   the cache knew it as Running) becomes unread and appends one ✓/✗ notice; a finish
-    ///   for old history, or a repeated `finished` frame for the same uid, updates the
-    ///   cache quietly — no unread mark, no notice. A live `continue` finish also queues its
-    ///   uid for one batched `background_reconcile` at the next safe boundary.
+    ///   the cache knew it as Running) appends one ✓/✗ notice and takes serve's own `unread`
+    ///   answer on the frame's item (only a failure or an unhandled `notify` completion is
+    ///   unread; a `continue` finish, a task/subagent summary and a stop go straight to
+    ///   History); a finish for old history, or a repeated `finished` frame for the same uid,
+    ///   updates the cache quietly — nothing new turns unread, no notice. A live `continue`
+    ///   finish also queues its uid for one batched `background_reconcile` at the next safe
+    ///   boundary.
     fn handle_background_event(&mut self, bg: &tango_client::frame::Background) {
         let event = bg.event.as_deref().unwrap_or("");
         if event != "started" && event != "finished" {
@@ -6120,8 +6123,8 @@ impl App {
             self.background_keep_selection(sel);
             return;
         }
-        // finished: only a live transition marks the item unread — the item was known
-        // Running in the cache, or its `started` frame was seen this session
+        // finished: only a live transition can be unread — the item was known Running in the
+        // cache, or its `started` frame was seen this session
         let was_live = self.background_live.remove(&uid)
             || self
                 .background_items
@@ -6142,10 +6145,10 @@ impl App {
         item.unread = if duplicate {
             self.background_items.get(&uid).is_some_and(|i| i.unread)
         } else {
-            // a `background_list` reply may have carried serve's persisted unread:true for
-            // this item before the frame landed (the list reply replaces the cache): never
-            // drop that marker on a non-duplicate finish
-            was_live
+            // serve decides whether a live finish is unread (a failure or an unhandled
+            // `notify` completion) and stamps the frame's item with that answer; never drop
+            // a persisted marker a `background_list` reply already carried into the cache
+            item.unread
                 || self
                     .background_items
                     .get(&uid)
@@ -38719,9 +38722,10 @@ mod tests {
         );
     }
 
-    /// A finished frame for an item this session saw running updates it, marks it unread,
-    /// raises `BG ✓1` and appends exactly one ✓/✗ notice — still without a prompt and
-    /// without waiting for model reconciliation (`pendingReconcile` only rides the frame).
+    /// A finished frame for an item this session saw running updates it, takes serve's
+    /// `unread` answer on the frame's item (`true` here: a `notify` completion), raises
+    /// `BG ✓1` and appends exactly one ✓/✗ notice — still without a prompt and without
+    /// waiting for model reconciliation (`pendingReconcile` only rides the frame).
     #[test]
     fn bg_finished_frame_marks_a_live_item_unread_and_announces_once() {
         let mut app = App::new();
@@ -38734,15 +38738,16 @@ mod tests {
             &mut serve,
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        let mut fin = bg_item("task:t8b", "t8b", "bg", "补完发布说明", "/w", "done");
+        fin["unread"] = json!(true);
         app.frame(
-            json!({"type": "background", "event": "finished",
-                "item": bg_item("task:t8b", "t8b", "bg", "补完发布说明", "/w", "done"),
+            json!({"type": "background", "event": "finished", "item": fin,
                 "pendingReconcile": true}),
             &mut serve,
         );
         let it = app.background_items.get("task:t8b").expect("item kept");
         assert_eq!(it.status, BgStatus::Done);
-        assert!(it.unread, "a live finish is unread");
+        assert!(it.unread, "a serve-stamped unread finish is unread");
         assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
         let notices: Vec<_> = app
             .lines
@@ -38767,16 +38772,18 @@ mod tests {
             serve.sent
         );
 
-        // a failed finish gets ✗ the same way, and running outranks unread on the badge
+        // a failed finish gets ✗ the same way (serve stamps failures unread), and running
+        // outranks unread on the badge
         app.frame(
             json!({"type": "background", "event": "started",
                 "item": bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "running")}),
             &mut serve,
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        let mut failed_fin = bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "failed");
+        failed_fin["unread"] = json!(true);
         app.frame(
-            json!({"type": "background", "event": "finished",
-                "item": bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "failed")}),
+            json!({"type": "background", "event": "finished", "item": failed_fin}),
             &mut serve,
         );
         let failed: Vec<_> = app
@@ -38795,6 +38802,43 @@ mod tests {
         assert!(serve.sent.is_empty());
     }
 
+    /// A live finish serve stamped read (a done `continue` result, a task worker, a stop)
+    /// stays in History: the frame updates the cache and appends its ✓/✗ notice, but never
+    /// raises an unread marker or the `BG ✓n` badge — the TUI does not invent a second rule.
+    #[test]
+    fn bg_quiet_finish_stays_in_history_without_a_badge() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        app.frame(
+            json!({"type": "background", "event": "started",
+                "item": bg_item("process:7:700", "p7", "process", "npm test", "/w", "running")}),
+            &mut serve,
+        );
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        app.frame(
+            json!({"type": "background", "event": "finished",
+                "item": bg_item("process:7:700", "p7", "process", "npm test", "/w", "done")}),
+            &mut serve,
+        );
+        let it = app.background_items.get("process:7:700").expect("item kept");
+        assert_eq!(it.status, BgStatus::Done);
+        assert!(!it.unread, "serve stamped the frame read: no unread");
+        assert_eq!(app.background_badge_text(), None, "no badge after the quiet finish");
+        assert_eq!(
+            app.lines.iter().filter(|l| l.text.contains("p7")).count(),
+            1,
+            "the one ✓ notice still lands"
+        );
+        // panel rows: nothing in the unread section, the row sits in History
+        let rows = app.background_panel_rows();
+        assert!(
+            rows.iter().any(|r| matches!(r, BgPanelRow::Section(s) if s.starts_with("历史"))),
+            "the quiet finish sorts into History"
+        );
+        assert!(serve.sent.is_empty());
+    }
+
     /// A repeated finished frame for the same uid never appends a second notice and never
     /// re-marks an item unread after the user read it.
     #[test]
@@ -38803,7 +38847,8 @@ mod tests {
         let mut serve = Serve::mock();
         app.serve_cwd = Some("/w".into());
         let started = bg_item("task:t8d", "t8d", "bg", "重复帧检查", "/w", "running");
-        let finished = bg_item("task:t8d", "t8d", "bg", "重复帧检查", "/w", "done");
+        let mut finished = bg_item("task:t8d", "t8d", "bg", "重复帧检查", "/w", "done");
+        finished["unread"] = json!(true);
         app.frame(
             json!({"type": "background", "event": "started", "item": started}),
             &mut serve,
@@ -38870,7 +38915,8 @@ mod tests {
         );
         assert!(serve.sent.is_empty());
 
-        // an item the cache already knew as Running IS a live finish
+        // an item the cache already knew as Running IS a live finish, and the frame's own
+        // serve-stamped `unread: true` makes it unread
         app.background_items.insert(
             "task:t8r".into(),
             serde_json::from_value::<BgWorkItem>(bg_item(
@@ -38883,14 +38929,15 @@ mod tests {
             ))
             .unwrap(),
         );
+        let mut fin = bg_item("task:t8r", "t8r", "bg", "缓存里的在跑", "/w", "done");
+        fin["unread"] = json!(true);
         app.frame(
-            json!({"type": "background", "event": "finished",
-                "item": bg_item("task:t8r", "t8r", "bg", "缓存里的在跑", "/w", "done")}),
+            json!({"type": "background", "event": "finished", "item": fin}),
             &mut serve,
         );
         assert!(
             app.background_items["task:t8r"].unread,
-            "a finish of a known-running item marks unread"
+            "a finish of a known-running item takes serve's unread answer"
         );
         assert_eq!(app.lines.iter().filter(|l| l.text.contains("t8r")).count(), 1);
         assert!(serve.sent.is_empty());
@@ -38933,7 +38980,8 @@ mod tests {
 
     /// One completion notice per item: the serve still sends its own richer chat notice for
     /// `/subagent` and `task` workers, so the frame notice is only for the kinds that have
-    /// none (shell process, `/bg`). A subagent frame still marks unread and updates the badge.
+    /// none (shell process, `/bg`). A done subagent's summary is written back into the
+    /// session, so serve stamps it read: no unread marker, no badge — History only.
     #[test]
     fn bg_subagent_finish_leaves_the_rich_notice_to_serve() {
         let mut app = App::new();
@@ -38949,8 +38997,11 @@ mod tests {
                 "item": bg_item("task:sub1", "sub1", "subagent", "查一下", "/w", "done")}),
             &mut serve,
         );
-        assert!(app.background_items["task:sub1"].unread, "still unread");
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        assert!(
+            !app.background_items["task:sub1"].unread,
+            "a done subagent goes straight to History"
+        );
+        assert_eq!(app.background_badge_text(), None);
         assert!(
             !app.lines.iter().any(|l| l.text.contains("sub1")),
             "no second notice: {:?}",
@@ -38970,9 +39021,10 @@ mod tests {
                 "item": bg_item("task:t8m", "t8m", "bg", "看完就消", "/w", "running")}),
             &mut serve,
         );
+        let mut fin = bg_item("task:t8m", "t8m", "bg", "看完就消", "/w", "done");
+        fin["unread"] = json!(true);
         app.frame(
-            json!({"type": "background", "event": "finished",
-                "item": bg_item("task:t8m", "t8m", "bg", "看完就消", "/w", "done")}),
+            json!({"type": "background", "event": "finished", "item": fin}),
             &mut serve,
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
@@ -39013,9 +39065,10 @@ mod tests {
                 "item": bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "running")}),
             &mut serve,
         );
+        let mut fin = bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "done");
+        fin["unread"] = json!(true);
         app.frame(
-            json!({"type": "background", "event": "finished",
-                "item": bg_item("task:t8s", "t8s", "bg", "源是真值", "/w", "done")}),
+            json!({"type": "background", "event": "finished", "item": fin}),
             &mut serve,
         );
         assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));

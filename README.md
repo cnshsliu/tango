@@ -66,7 +66,9 @@ live stage and logs into the Background Center while the model keeps working; `/
 work in a separate worktree while you keep typing;
 the Background Center (`/tasks`) gathers all background work — shell processes, `/bg`,
 `/subagent`, task workers — into one panel with running/unread/history sections, a restart-proof
-history and an unread badge; a background finish marked `continue` is reconciled by one batched
+history and an unread badge for the finishes that ask for you (a failure, or an unhandled
+`notify` completion — a `continue` result, a task summary and a stop go straight to history); a
+background finish marked `continue` is reconciled by one batched
 model turn at the next safe idle boundary of the TUI, ACP adapter or desktop window, without
 needing another "continue" from you (busy turns, drafts and dialogs wait; `notify` never starts
 a turn); `/stop` stops what you point it

@@ -355,8 +355,9 @@ Both kinds show up in `/tasks` — the Background Center — with their status (
 (for example `第3步 bash cargo test` or a short public text update) from `task_progress`, while
 their full run stays in the session log. The panel groups the work into Running, unread finished and
 History (running items always show; history defaults to this directory, `d` widens it to every
-directory, `f` filters by status). History is replayed on restart through the quiet startup
-refresh, so last session's finished and failed work is still there — never as running, and
+directory, `f` filters by status). Unread finished is only for completions that ask for you — a
+failure, or a `notify` result you have not marked read yet; most work ends quietly in History.
+History is replayed on restart through the quiet startup refresh, so last session's finished and failed work is still there — never as running, and
 without a badge. Each row carries buttons: 日志 (the item's log tail), 会话 (switches to the
 session itself, like `/resume <id>` — `/back` returns here), 停止, 已读 and 工作树 (opens the
 worktree in your file manager). 日志 and 工作树 are read-only: they open a view, they change
@@ -377,9 +378,10 @@ stop (its reply refreshes the badge at once). A `task` worker has no stop comman
 note (the row and badge stay running) instead of a success claim; a row that was already
 finished answers 无需操作 the same quiet way.
 
-A background item that finishes while tango is open shows up in the badge and the panel at once,
-without typing a prompt: the running count drops, the row moves to unread finished (`BG ✓1` on
-the input rule), and one chat line says what happened — `✓ 后台 <id> 完成：<title>` for a done
+A background item that finishes while tango is open shows up in the panel at once, without
+typing a prompt: the running count drops, the row lands in History — or in unread finished
+(`BG ✓1` on the input rule) when the finish asks for you, see the unread rules below — and one
+chat line says what happened — `✓ 后台 <id> 完成：<title>` for a done
 item, `✗ 后台 <id> 失败：<title>` for a failed one (已停止 / 状态未知 for the other endings, the
 title redacted like every other notice, never the log). That line is the shell process's / `/bg`
 task's; a `/subagent` or `task` worker keeps its own `⑂` notice (the summary / the report line)
@@ -412,14 +414,19 @@ and rides the pending results as harness context, and a server-side reconcile re
 your prompt either declines (`busy`) so the batch rides yours, or — if it claimed the turn first
 — runs once and your prompt queues behind it, never as a duplicate injection. `notify` items are
 never included.
-Unread rules: only
-a live finish — an item this session saw running — becomes unread; a finished frame for old
-history at startup updates the cache quietly, with no unread mark, no `✓` badge and no notice;
-and a repeated finished frame for the same uid adds no second notice and never re-marks a row
-you already read. Serve persists the unread mark when it emits a live `finished` frame
-(`background-state.json`), so a cache refresh (`d`, `/tasks`, a new `/bg`) or a serve/TUI restart
-keeps the `BG ✓` badge and the row's unread state. Mark a row read with its 已读 button (or `r` in
-`/tasks`): the cache and the badge clear at once and `background_mark_read` goes out with the uid.
+Unread rules: a live finish is unread only when it asks for you — a failure (`✗`), or an
+unhandled `notify` completion (a shell process started with `onComplete: "notify"`, a `/bg`
+task). Everything else is quiet and goes straight to History: a done `continue` result is folded
+into the model's next turn, a `/subagent` or `task` worker writes its summary back into the
+session, and a stop is your own doing — no `• `, no 已读 button, no badge count. Serve decides
+this when it emits the `finished` frame, stamps the frame's item with the answer and persists
+the marker (`background-state.json`), so a cache refresh (`d`, `/tasks`, a new `/bg`) or a
+serve/TUI restart keeps the `BG ✓` badge and the row's unread state. Only a live finish can
+become unread: a finished frame for old history at startup updates the cache quietly, with no
+unread mark, no `✓` badge and no notice; and a repeated finished frame for the same uid adds no
+second notice and never re-marks a row you already read. Mark a row read with its 已读 button (or
+`r` in `/tasks`): the cache and the badge clear at once and `background_mark_read` goes out with
+the uid.
 
 The task's file changes stay in its worktree. To bring them into your checkout, run
 `/worktree merge bg-<id>` (see below). Merging only picks up committed changes, so if the
@@ -1050,7 +1057,7 @@ when it ends. `/help` prints a short list inside the TUI.
 | `/bg <prompt>` | Run a prompt in a new worktree as a detached background session |
 | `/bg --long <prompt>` | Same, on the `longContext` role model |
 | `/subagent <task>` (`/subtask`) | Run a small task in a new worktree. Its summary is written back into this session |
-| `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one. A live finish shows in the badge and panel at once and as a one-line ✓/✗ notice, without a prompt — model continuation (`onComplete`) is a separate channel; only a live finish is unread (old history is not), and 已读 (`r`) clears it |
+| `/tasks` | The Background Center: running, unread finished and history in one panel (log · session · stop · mark-read · worktree per row); `/bg <描述>` starts one. A live finish shows in the panel at once and as a one-line ✓/✗ notice, without a prompt — model continuation (`onComplete`) is a separate channel. Only a finish that asks for you is unread: a failure, or an unhandled `notify` completion; a done `continue` result, a subagent/task summary and a stop go straight to history (old history is never unread), and 已读 (`r`) clears it |
 | `/stop <id or uid>` | Stop a background task — resolved through the Background Center's list (the same request the panel's stop sends; an exact uid wins, a display id shared by several rows stops the uniquely running one, and an ambiguous id stops nothing and points to the panel: select the target row and press `s`); an uncached id keeps the registry stop. A `task` worker has no stop command: its row comes back still running with the note, shown as an informational line — never a success claim — and an already-finished row answers 无需操作 |
 | `/worktree` | The worktree dialog: enter goes there, `m` merge, `d` remove, `n` new, type to filter |
 | `/worktree new <name>` · `rm <name>` · `merge <name>` | Create, remove (refused if dirty) or merge one into the current branch |

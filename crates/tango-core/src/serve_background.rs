@@ -78,14 +78,17 @@ impl BackgroundCenter {
         }
     }
 
-    /// Mark a live finish unread in persisted coordination and save — called when a live
-    /// `background` finished frame is emitted, so `background_list`/`background_show` (and a
-    /// restart) carry the unread marker: persisted state is the source of truth across a TUI
-    /// cache refresh. Best-effort: a listener thread must not panic, and a save failure rolls
-    /// the in-memory marker back (`Coordination::mark_unread`).
-    pub fn note_finished_unread(&self, uid: &str) {
+    /// Mark a live finish in persisted coordination — [`background::mark_finished`]: only a
+    /// failure or an unhandled `notify` completion becomes unread, the rest go straight to
+    /// History — and hand back the item carrying that marker, so the `finished` frame and
+    /// `background_list`/`background_show` (and a restart) all agree. Best-effort: a listener
+    /// thread must not panic, and a save failure rolls the in-memory marker back
+    /// (`Coordination::mark_unread`).
+    ///
+    /// [`background::mark_finished`]: crate::background::mark_finished
+    pub fn note_finished(&self, item: BgWorkItem) -> BgWorkItem {
         let mut co = self.coordination.lock().unwrap_or_else(|p| p.into_inner());
-        let _ = co.mark_unread(uid);
+        crate::background::mark_finished(&mut co, item)
     }
 }
 
@@ -1208,10 +1211,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `note_finished_unread`: a live finish's marker is persisted at once (and is idempotent);
-    /// when the state cannot be saved the in-memory marker rolls back and nothing panics.
+    /// `note_finished`: a live finish is marked unread only when it deserves attention — a
+    /// failure, or an unhandled `notify` completion of a process/`bg` item; a done `continue`
+    /// result, a task/subagent worker (its summary is written back into the session) and a
+    /// stop go straight to History. The marker is persisted at once (idempotent), and when the
+    /// state cannot be saved the in-memory marker rolls back and nothing panics.
     #[test]
-    fn note_finished_unread_persists_and_rolls_back_on_save_failure() {
+    fn note_finished_marks_only_attention_finishes_and_rolls_back_on_save_failure() {
         let root = temp_root("note-unread");
         let center = BackgroundCenter {
             coordination: Arc::new(Mutex::new(Coordination::load(&root))),
@@ -1219,7 +1225,29 @@ mod tests {
             claimed: Mutex::new(None),
             prompted: AtomicBool::new(false),
         };
-        center.note_finished_unread("process:1:2");
+        let item = |uid: &str, kind: crate::background::BgKind, status: crate::background::BgStatus, on: crate::background::OnComplete| {
+            crate::background::BgWorkItem {
+                uid: uid.to_string(),
+                id: "p1".into(),
+                kind,
+                title: "x".into(),
+                cwd: "/repo".into(),
+                status,
+                started_at: "2026-12-19T00:00:00.000Z".into(),
+                ended_at: None,
+                pid: Some(1),
+                session_id: None,
+                worktree: None,
+                log_file: None,
+                unread: false,
+                on_complete: on,
+            }
+        };
+        use crate::background::{BgKind, BgStatus, OnComplete};
+
+        // a failed shell process is unread, and the returned item carries that answer
+        let failed = center.note_finished(item("process:1:2", BgKind::Process, BgStatus::Failed, OnComplete::Continue));
+        assert!(failed.unread);
         assert!(center
             .coordination
             .lock()
@@ -1230,23 +1258,40 @@ mod tests {
             "the live-finish marker is persisted to background-state.json"
         );
         // a repeat mark is idempotent
-        center.note_finished_unread("process:1:2");
+        center.note_finished(item("process:1:2", BgKind::Process, BgStatus::Failed, OnComplete::Continue));
         assert_eq!(
             Coordination::load(&root).unread_uids(),
             vec!["process:1:2".to_string()]
         );
 
+        // a done `continue` result, a done task/subagent worker and a stop stay quiet
+        for (uid, kind, status, on) in [
+            ("process:2:2", BgKind::Process, BgStatus::Done, OnComplete::Continue),
+            ("task:a", BgKind::Task, BgStatus::Done, OnComplete::Notify),
+            ("sub:b", BgKind::Subagent, BgStatus::Done, OnComplete::Notify),
+            ("process:3:3", BgKind::Process, BgStatus::Stopped, OnComplete::Notify),
+        ] {
+            let out = center.note_finished(item(uid, kind, status, on));
+            assert!(!out.unread, "{uid} goes straight to History");
+            assert!(!Coordination::load(&root).is_unread(uid));
+        }
+
+        // a done `notify` /bg task is unread until its receipt is handled or it is read
+        let bg = center.note_finished(item("bg:c", BgKind::Bg, BgStatus::Done, OnComplete::Notify));
+        assert!(bg.unread);
+
         // make the state path unwritable (a directory): save fails, the in-memory marker
         // rolls back, and the listener thread does not panic
         std::fs::remove_file(root.join("background-state.json")).unwrap();
         std::fs::create_dir(root.join("background-state.json")).unwrap();
-        center.note_finished_unread("process:3:4");
+        let out = center.note_finished(item("process:4:5", BgKind::Process, BgStatus::Failed, OnComplete::Continue));
+        assert!(!out.unread, "a failed save rolls the in-memory marker back");
         assert!(
             !center
                 .coordination
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .is_unread("process:3:4"),
+                .is_unread("process:4:5"),
             "a failed save rolls the in-memory marker back"
         );
         let _ = std::fs::remove_dir_all(&root);

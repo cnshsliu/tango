@@ -95,6 +95,38 @@ pub fn background_frame(event: &str, item: &BgWorkItem) -> serde_json::Value {
     })
 }
 
+/// Does a live finish deserve the user's attention — i.e. should it be marked unread?
+///
+/// Only exceptions do; most background work ends quietly in History:
+/// - a failure (`✗`) always does — the user has to know something broke;
+/// - a `notify` completion does (a shell process started with `onComplete: "notify"`, or a
+///   `/bg` task), unless its receipt is already handled;
+/// - everything else is quiet: a `continue` result is folded into the model's next prompt, a
+///   subagent/task worker writes its summary back into the session, and a stop is the user's
+///   own doing.
+pub fn finish_needs_attention(item: &BgWorkItem, co: &Coordination) -> bool {
+    match item.status {
+        BgStatus::Failed => true,
+        BgStatus::Done => {
+            !matches!(item.kind, BgKind::Task | BgKind::Subagent)
+                && co.policy(&item.uid).unwrap_or(item.on_complete) == OnComplete::Notify
+                && !co.is_handled(&item.uid)
+        }
+        _ => false,
+    }
+}
+
+/// Settle a live finish's unread marker in coordination: mark it only when
+/// [`finish_needs_attention`] says so, persist, and return the item carrying the marker the
+/// file now holds (a failed save rolls the in-memory marker back, so the frame says read).
+pub fn mark_finished(co: &mut Coordination, mut item: BgWorkItem) -> BgWorkItem {
+    if finish_needs_attention(&item, co) {
+        let _ = co.mark_unread(&item.uid);
+    }
+    item.unread = co.is_unread(&item.uid);
+    item
+}
+
 fn iso_ms(ms: u64) -> String {
     crate::session::iso_of(UNIX_EPOCH + Duration::from_millis(ms))
 }
@@ -870,6 +902,47 @@ mod tests {
         assert_eq!(first, "process:42:1000");
         assert_ne!(first, reused);
         assert_ne!(process_uid(43, 1000), first);
+    }
+
+    #[test]
+    fn finish_needs_attention_truth_table() {
+        let root = temp_root("attention");
+        let mut co = Coordination::load(&root);
+        let item = |uid: &str, kind: BgKind, status: BgStatus, on: OnComplete| BgWorkItem {
+            uid: uid.to_string(),
+            id: "p1".into(),
+            kind,
+            title: "x".into(),
+            cwd: "/repo".into(),
+            status,
+            started_at: "2026-12-19T00:00:00.000Z".into(),
+            ended_at: None,
+            pid: Some(1),
+            session_id: None,
+            worktree: None,
+            log_file: None,
+            unread: false,
+            on_complete: on,
+        };
+        // failures always ask for attention, whatever the kind or policy
+        assert!(finish_needs_attention(&item("a", BgKind::Process, BgStatus::Failed, OnComplete::Continue), &co));
+        assert!(finish_needs_attention(&item("b", BgKind::Task, BgStatus::Failed, OnComplete::Notify), &co));
+        // done: only an unhandled notify process/bg asks; continue, task/subagent and stop are quiet
+        assert!(finish_needs_attention(&item("c", BgKind::Process, BgStatus::Done, OnComplete::Notify), &co));
+        assert!(finish_needs_attention(&item("d", BgKind::Bg, BgStatus::Done, OnComplete::Notify), &co));
+        assert!(!finish_needs_attention(&item("e", BgKind::Process, BgStatus::Done, OnComplete::Continue), &co));
+        assert!(!finish_needs_attention(&item("f", BgKind::Task, BgStatus::Done, OnComplete::Notify), &co));
+        assert!(!finish_needs_attention(&item("g", BgKind::Subagent, BgStatus::Done, OnComplete::Notify), &co));
+        assert!(!finish_needs_attention(&item("h", BgKind::Process, BgStatus::Stopped, OnComplete::Notify), &co));
+        assert!(!finish_needs_attention(&item("i", BgKind::Bg, BgStatus::Unknown, OnComplete::Notify), &co));
+        // an explicit coordination policy wins over the item's own default
+        co.set_policy("e", Some(OnComplete::Notify));
+        co.save().unwrap();
+        assert!(finish_needs_attention(&item("e", BgKind::Process, BgStatus::Done, OnComplete::Continue), &co));
+        // an already-handled receipt is not news
+        co.mark_handled("e", "2026-12-19T01:00:00.000Z").unwrap();
+        assert!(!finish_needs_attention(&item("e", BgKind::Process, BgStatus::Done, OnComplete::Continue), &co));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

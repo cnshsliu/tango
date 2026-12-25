@@ -832,35 +832,32 @@ fn a_live_process_emits_exactly_one_started_and_one_finished_frame() {
     );
     assert_eq!(finished["pendingReconcile"], json!(true));
 
-    // the finished item is in the catalog under the same uid, and the live finish made it
-    // unread — persisted, so a cache refresh and a restart both keep the marker
+    // the finished item is in the catalog under the same uid, and a done `continue` finish
+    // stays quiet: it goes straight to History — no unread marker, nothing persisted
     let list = s.cmd(json!({"cmd": "background_list"}));
     let it = item(&list["data"], &uid).expect("finished item still listed");
     assert_eq!(it["status"], "done");
-    assert_eq!(it["unread"], json!(true), "a live finish is unread: {list}");
-    assert_eq!(list["data"]["unread"], json!(1), "{list}");
-    let state: Value =
-        serde_json::from_str(&std::fs::read_to_string(h.join("background-state.json")).unwrap())
-            .unwrap();
     assert_eq!(
-        state["items"][&uid]["unread"],
-        json!(true),
-        "the live finish is persisted in background-state.json: {state}"
+        it["unread"],
+        json!(false),
+        "a done continue finish is not unread: {list}"
+    );
+    assert_eq!(list["data"]["unread"], json!(0), "{list}");
+    assert_eq!(
+        finished["item"]["unread"],
+        json!(false),
+        "the finished frame carries serve's unread answer: {finished}"
+    );
+    assert!(
+        !h.join("background-state.json").exists(),
+        "nothing is persisted in background-state.json for a quiet finish"
     );
 
-    // a refresh (another background_list, what `d` / /tasks triggers) keeps it unread
+    // a refresh (another background_list, what `d` / /tasks triggers) keeps it read
     let again = s.cmd(json!({"cmd": "background_list"}));
     let it = item(&again["data"], &uid).expect("still listed");
-    assert_eq!(it["unread"], json!(true), "refresh keeps unread: {again}");
-    assert_eq!(again["data"]["unread"], json!(1), "{again}");
-
-    // mark read clears it in memory and on disk; the next list reports unread false, count 0
-    let r = s.cmd(json!({"cmd": "background_mark_read", "uid": uid}));
-    assert_eq!(r["ok"], true, "{r}");
-    let list = s.cmd(json!({"cmd": "background_list"}));
-    let it = item(&list["data"], &uid).expect("finished item still listed");
-    assert_eq!(it["unread"], json!(false), "marked read: {list}");
-    assert_eq!(list["data"]["unread"], json!(0), "{list}");
+    assert_eq!(it["unread"], json!(false), "refresh keeps it read: {again}");
+    assert_eq!(again["data"]["unread"], json!(0), "{again}");
 
     s.shutdown();
     let _ = std::fs::remove_dir_all(&h);
