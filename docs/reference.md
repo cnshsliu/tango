@@ -842,6 +842,7 @@ Every key the core reads, what it does and what sets it:
 | `autoRunMaxDepth`, `autoRunPerHour` | autorun limits | edit |
 | `subAgents` | named sub-agents for the `task` tool | edit |
 | `reasonerTimeoutSeconds` | a foreground `reasoner` may not hold the parent turn forever: after this many seconds a wedged model call is cancelled and the parent gets a tool error and continues; only usage received by the deadline is charged — a late finisher is charged nothing and never delivered to the parent. Default 120; only a positive number is honored (zero, negative or non-numeric values fall back to the default) | edit |
+| `subagentTimeoutSeconds` | same bound for every other **foreground** `task` sub-agent (`explore`, `general`, …): no report within this many seconds cancels the child and returns a tool error to the parent turn. The parent turn's remaining `waitGuard.turnMinutes` deadline caps this further. Detached `background: true` tasks are not affected. Default 1800 (30 min); only a positive number is honored | edit |
 | `mcpServers` | MCP servers (trust-gated in project files) | edit, `/mcp add` |
 | `hooks` | lifecycle hooks (trust-gated in project files) | edit |
 | `permissions` | `{ "allow": [rules] }` (trust-gated in project files) | `/permissions add global` |
@@ -978,7 +979,10 @@ include completed child input, output, cache reads and cost, without enlarging t
 estimate by the child's tokens. A foreground `reasoner` is also bounded by `reasonerTimeoutSeconds`
 (default 120, a positive number): a wedged call is cancelled after that, the parent turn continues
 with an error naming the timeout, and only the usage received by the deadline is charged — a late
-finisher is charged nothing and never enters the parent's inbox. `serve status` reports the same split as the JSON `done` line:
+finisher is charged nothing and never enters the parent's inbox. Every other foreground sub-agent
+is bounded the same way by `subagentTimeoutSeconds` (default 1800), and every foreground wait is
+also capped by the parent turn's remaining `waitGuard.turnMinutes`; `task_progress` forwards the
+child's `retry` events so the live task row names a stalled/retrying provider request. `serve status` reports the same split as the JSON `done` line:
 besides the combined `sessionTokens` / `totalCostUsd` it carries `mainUsage`, `subAgentUsage`,
 `mainCostUsd` and `subAgentCostUsd`.
 

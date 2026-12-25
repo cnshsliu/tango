@@ -304,7 +304,12 @@ runs of the same agent — each keep their own log under their own line. Private
   the timeout and carries on — your turn never hangs on a stuck handoff. Only the usage
   received up to the deadline is charged to the session (counted once); a late finisher is
   charged nothing and its report, arriving after the timeout, is not delivered to the model.
-  Ctrl+C still stops everything at once.
+  Every other foreground sub-agent (`explore`, `general`, …) has the same protection with
+  `subagentTimeoutSeconds` (default 1800 = 30 minutes), and both limits are additionally capped
+  by the parent turn's remaining `waitGuard.turnMinutes` deadline — a stuck child can never
+  hold the parent turn open for hours. When the child's own request is stalled and retrying,
+  its `⚙ task …` line is updated with a `retry …` reason so the window shows it is waiting on
+  the provider instead of looking busy. Ctrl+C still stops everything at once.
 - `general` can edit files and run commands in your current directory. It goes through the
   same permission prompts as the main session. In plan mode and `readonly` mode the model
   can only use read-only sub-agents.
@@ -551,7 +556,8 @@ close_notify`).
 The same covers a gateway that answers HTTP 200 and then fails before its first event: an
 `error` event (apikey.fan sends `upstream_error`, Anthropic `overloaded_error`, OpenRouter a
 `code: 429`), a body that ends before its first event (`the connection closed mid-answer` — the
-request is sent again, since nothing was shown), or a stream that stays silent for 3 minutes.
+request is sent again, since nothing was shown), or no response / no model event for 3 minutes
+(the wall-clock watchdog applies even if the connection only sends SSE keepalive comments).
 The retries are **one budget for the whole request**: the headers and the body draw on the same
 count, so the line counts `1/3`, `2/3`, … rather than starting over. The retry line names the reason, e.g.
 `⟳ 请求失败（upstream_error: Upstream request failed），1 秒后第 1/3 次重试…`. An `error`

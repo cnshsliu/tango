@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// How long the turn waits for the next SSE line before it looks at the interrupt flag. A line
 /// is read on another thread (the socket read cannot be cut short): a model that keeps one line
@@ -226,6 +226,7 @@ pub fn post_json(
     max: u64,
     attempt: &mut u64,
     on_retry: &mut dyn FnMut(Value),
+    idle: Duration,
 ) -> Result<ureq::Response, StreamFail> {
     let parsed = url::Url::parse(url).map_err(|e| {
         StreamFail::plain(format!(
@@ -237,10 +238,13 @@ pub fn post_json(
         Some(p) => format!("{}:{p}", parsed.host_str().unwrap_or("")),
         None => parsed.host_str().unwrap_or("").to_string(),
     };
+    // The wall clock below is the primary idle guard; give the socket read a little more room
+    // so a platform whose socket timeout is late (or silently absent) cannot turn a stall into
+    // an hours-long wait. Both still end inside the same turn, and the wall clock wins first.
     let agent = crate::net::shared_agent(
         url,
         Duration::from_secs(30),
-        Duration::from_millis(STREAM_IDLE_MS),
+        idle.saturating_add(Duration::from_secs(60)),
     );
     let payload = serde_json::to_string(body).unwrap_or_default();
     // A pooled connection the server has since closed fails before one byte of the answer:
@@ -270,13 +274,33 @@ pub fn post_json(
         std::thread::spawn(move || {
             let _ = tx.send(q.send_string(&body));
         });
+        // A transport-level wall clock, independent of ureq's socket read timeout: a TLS
+        // handshake, proxy, or socket implementation that silently parks must not hold a turn
+        // for hours. This is the same idle budget the body gets; the outer `stream` loop
+        // retries it like any other pre-response transport failure.
+        let wait_started = Instant::now();
         let sent = loop {
             match rx.recv_timeout(LINE_TICK) {
                 Ok(res) => break res,
                 Err(mpsc::RecvTimeoutError::Timeout) if r.abort.load(Ordering::Relaxed) => {
                     return Err(StreamFail::aborted());
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if wait_started.elapsed() >= idle {
+                        let id = spec["id"].as_str().unwrap_or("?");
+                        let secs = idle.as_secs_f64();
+                        let reason = format!("no response after {}s", crate::serve::jsnum(secs));
+                        return Err(StreamFail {
+                            message: format!("{id}: {reason}"),
+                            retry: "yes",
+                            reason,
+                            blocked: None,
+                            aborted: false,
+                            started: false,
+                        });
+                    }
+                    continue;
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(StreamFail::plain(format!(
                         "{}: the request thread ended without an answer",
@@ -441,6 +465,7 @@ fn stream_once(
     on_retry: &mut dyn FnMut(Value),
     started: &mut bool,
     attempt: &mut u64,
+    idle: Duration,
 ) -> Result<Value, StreamFail> {
     let spec = r.spec;
     let written = spec["baseUrl"].as_str().unwrap_or("").trim_end_matches('/');
@@ -469,20 +494,22 @@ fn stream_once(
         )
     };
     let max = crate::modelutil::retry_count(spec, r.retries);
-    let res = post_json(spec, &url, &headers, &body, r, max, attempt, on_retry)?;
+    let res = post_json(spec, &url, &headers, &body, r, max, attempt, on_retry, idle)?;
     let lines = read_lines(BufReader::new(res.into_reader()));
-    let mut handle = |line: &str, fold: &mut Fold, started: &mut bool| -> Result<(), StreamFail> {
+    let mut last_event = Instant::now();
+    let mut handle = |line: &str, fold: &mut Fold, started: &mut bool| -> Result<bool, StreamFail> {
         let line = line.strip_suffix('\r').unwrap_or(line);
         let Some(data) = line.strip_prefix("data:") else {
-            return Ok(());
+            return Ok(false);
         };
         match fold.feed(data.trim()) {
             Ok(evs) => {
+                let emitted = !evs.is_empty();
                 for ev in evs {
                     *started = true;
                     on_event(&ev);
                 }
-                Ok(())
+                Ok(emitted)
             }
             Err(message) => Err(match fold.api_error() {
                 Some((retry, reason, blocked)) => StreamFail {
@@ -501,6 +528,22 @@ fn stream_once(
         if r.abort.load(Ordering::Relaxed) {
             return take_aborted(&fold);
         }
+        // A wall-clock stall check independent of socket readability: a gateway that sends
+        // keepalive comments or trickles bytes without ever producing a model event must not
+        // leave the turn waiting. Only an event folded from a data line resets this clock.
+        if last_event.elapsed() >= idle {
+            let id = spec["id"].as_str().unwrap_or("?");
+            let secs = crate::serve::jsnum(idle.as_secs_f64());
+            let reason = format!("stream stalled: no model event for {secs}s");
+            return Err(StreamFail {
+                message: format!("{id}: {reason}"),
+                retry: "yes",
+                reason,
+                blocked: None,
+                aborted: false,
+                started: *started,
+            });
+        }
         // a tick at a time: a quiet socket yields Timeout, and the loop looks at the flag again
         let line = match lines.recv_timeout(LINE_TICK) {
             Ok(line) => line,
@@ -518,7 +561,9 @@ fn stream_once(
                     handle(&t, &mut fold, started)?;
                     break;
                 }
-                handle(&line, &mut fold, started)?;
+                if handle(&line, &mut fold, started)? {
+                    last_event = Instant::now();
+                }
                 if fold.ended() {
                     break;
                 }
@@ -532,7 +577,10 @@ fn stream_once(
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 );
                 let reason = if timed_out {
-                    format!("stream stalled: no data for {}s", STREAM_IDLE_MS / 1000)
+                    format!(
+                        "stream stalled: no data for {}s",
+                        crate::serve::jsnum(idle.as_secs_f64())
+                    )
                 } else if e.kind() == std::io::ErrorKind::UnexpectedEof
                     || e.to_string().to_ascii_lowercase().contains("chunk")
                 {
@@ -567,12 +615,21 @@ pub fn stream(
     on_event: &mut dyn FnMut(&Value),
     on_retry: &mut dyn FnMut(Value),
 ) -> Result<Value, StreamFail> {
+    stream_with_idle(r, on_event, on_retry, Duration::from_millis(STREAM_IDLE_MS))
+}
+
+fn stream_with_idle(
+    r: &Request,
+    on_event: &mut dyn FnMut(&Value),
+    on_retry: &mut dyn FnMut(Value),
+    idle: Duration,
+) -> Result<Value, StreamFail> {
     let max = crate::modelutil::retry_count(r.spec, r.retries);
     let mid = mid_stream_retry(r.spec);
     let mut attempt: u64 = 0;
     loop {
         let mut started = false;
-        match stream_once(r, on_event, on_retry, &mut started, &mut attempt) {
+        match stream_once(r, on_event, on_retry, &mut started, &mut attempt, idle) {
             Ok(m) => return Ok(m),
             Err(mut e) => {
                 // A started stream normally ends the turn: the text is already on screen and a
@@ -1208,5 +1265,116 @@ mod tests {
         );
         // the fake model keeps its line going to the end on its own; nothing waits for it
         drop(server);
+    }
+
+    fn call_idle(
+        base: &str,
+        retries: f64,
+        idle: Duration,
+    ) -> (Result<Value, StreamFail>, Vec<Value>) {
+        let spec = json!({"id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k", "retries": retries});
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let abort = Arc::new(AtomicBool::new(false));
+        let r = Request { spec: &spec, req: &req, retries: None, abort };
+        let mut retries_seen = Vec::new();
+        let out = stream_with_idle(&r, &mut |_| {}, &mut |v| retries_seen.push(v), idle);
+        (out, retries_seen)
+    }
+
+    /// A provider that accepts the request and never sends a response, with no interrupt: the
+    /// wall-clock guard ends the wait quickly and the pre-response retry rule still applies —
+    /// the first parked attempt is abandoned and the second answers.
+    #[test]
+    fn a_response_that_never_starts_times_out_and_retries_without_an_interrupt() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let saved = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut held: Option<std::net::TcpStream> = None;
+            for (n, socket) in listener.incoming().enumerate() {
+                let mut s = socket.unwrap();
+                if !read_request(&mut s) {
+                    continue;
+                }
+                if n == 0 {
+                    held = Some(s);
+                    continue;
+                }
+                let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.flush();
+                break;
+            }
+            drop(held);
+        });
+        let t0 = Instant::now();
+        let (out, retries) = call_idle(
+            &format!("http://{addr}/v1"),
+            1.0,
+            Duration::from_millis(150),
+        );
+        let elapsed = t0.elapsed();
+        match saved {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        let m = out.expect("the retry after the parked response answered");
+        assert_eq!(m["content"][0]["text"], "ok");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert!(
+            retries[0]["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("no response after")),
+            "the retry names the stall: {retries:?}"
+        );
+        assert!(elapsed < Duration::from_secs(3), "waited {elapsed:?}");
+        server.join().unwrap();
+    }
+
+    /// The shape that can defeat a socket read timeout: SSE headers arrive, then only comment
+    /// keepalives trickle — bytes keep the socket alive but no model event ever arrives. The
+    /// event-based wall clock still calls it stalled instead of waiting for hours.
+    #[test]
+    fn keepalive_bytes_without_a_model_event_still_time_out() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let saved = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_request(&mut s);
+            let _ = s.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            );
+            for _ in 0..80 {
+                if s.write_all(b": keepalive\n\n").is_err() || s.flush().is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let t0 = Instant::now();
+        let (out, retries) =
+            call_idle(&format!("http://{addr}/v1"), 0.0, Duration::from_millis(150));
+        let elapsed = t0.elapsed();
+        match saved {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        let err = out.expect_err("an endless keepalive must not count as progress");
+        assert!(
+            err.reason.contains("stream stalled") && err.reason.contains("no model event"),
+            "{err:?}"
+        );
+        assert!(retries.is_empty());
+        assert!(elapsed < Duration::from_secs(2), "stalled for {elapsed:?}");
+        server.join().unwrap();
     }
 }
