@@ -193,3 +193,175 @@ fn broker_injects_secret_into_allowed_host_without_exposing_it() {
     srv.wait().unwrap();
     std::env::remove_var("TANGO_BROKER_TEST_KEY");
 }
+
+#[test]
+fn broker_rate_limit_retries_are_bounded_and_audited() {
+    std::env::set_var("TANGO_BROKER_RETRY_KEY", "sk-retry-secret-11");
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let mut count = 0usize;
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            count += 1;
+            let response = if count < 3 {
+                "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"wait\":1}  "
+            } else {
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"ok\":true}  "
+            };
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+        count
+    });
+
+    let t = TestRoot::new("broker-retry");
+    let root = SwarmRoot::at(&t.path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "retry brokered calls", "autonomy": "guarded", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "retry-worker",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "secret.register",
+        json!({
+            "name": "retry-api",
+            "source": "environment",
+            "variable": "TANGO_BROKER_RETRY_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port}")],
+        }),
+    )
+    .unwrap();
+    let invalid = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "retry-api",
+                "url": format!("http://127.0.0.1:{port}/limited"),
+                "swarmId": swarm_id,
+                "memberId": member,
+                "maxAttempts": 9,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(invalid.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+
+    let reply = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "retry-api",
+                "url": format!("http://127.0.0.1:{port}/limited"),
+                "swarmId": swarm_id,
+                "memberId": member,
+                "maxAttempts": 3,
+            }),
+        )
+        .unwrap();
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["attempts"], 3);
+    assert!(reply["body"].as_str().unwrap().contains("\"ok\":true"));
+    assert_eq!(server.join().unwrap(), 3);
+
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    let events = audit["events"].as_array().unwrap();
+    let limited = events
+        .iter()
+        .find(|e| e["kind"] == "broker.rate_limited")
+        .expect("broker.rate_limited event");
+    assert_eq!(limited["payload"]["attempts"], 3);
+    assert_eq!(limited["payload"]["retriedStatuses"], json!([429, 429]));
+    assert_eq!(limited["payload"]["finalStatus"], 200);
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(actions["actions"][0]["result"]["attempts"], 3);
+    assert!(audit.to_string().find("sk-retry-secret-11").is_none());
+
+    // Exhausting a bounded budget returns the final 429 and stops after maxAttempts.
+    let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let server2 = std::thread::spawn(move || {
+        let mut count = 0usize;
+        for _ in 0..2 {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = stream.read(&mut buf);
+            count += 1;
+            let response = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+            let _ = stream.write_all(response.as_bytes());
+        }
+        count
+    });
+    c.request(
+        "secret.register",
+        json!({
+            "name": "retry-api-2",
+            "source": "environment",
+            "variable": "TANGO_BROKER_RETRY_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port2}")],
+        }),
+    )
+    .unwrap();
+    let exhausted = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "retry-api-2",
+                "url": format!("http://127.0.0.1:{port2}/limited"),
+                "swarmId": swarm_id,
+                "memberId": member,
+                "maxAttempts": 2,
+            }),
+        )
+        .unwrap();
+    assert_eq!(exhausted["status"], 429);
+    assert_eq!(exhausted["attempts"], 2);
+    assert_eq!(server2.join().unwrap(), 2);
+    let audit2 = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    assert!(audit2["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "broker.rate_limited"
+            && e["payload"]["finalStatus"] == 429
+            && e["payload"]["attempts"] == 2));
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var("TANGO_BROKER_RETRY_KEY");
+}

@@ -266,6 +266,8 @@ pub struct BrokerReply {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    pub attempts: usize,
+    pub retried_statuses: Vec<u16>,
 }
 
 pub enum JobOutcome {
@@ -1966,9 +1968,10 @@ impl EngineCore {
                     let result_json = json!({
                         "status": reply.status,
                         "contentType": reply.content_type,
+                        "attempts": reply.attempts,
                     })
                     .to_string();
-                    let event = NewEvent::new(
+                    let mut events = vec![NewEvent::new(
                         "broker.completed",
                         json!({
                             "actionId": meta.action_id,
@@ -1978,8 +1981,24 @@ impl EngineCore {
                             "host": meta.host,
                             "method": meta.method,
                             "status": reply.status,
+                            "attempts": reply.attempts,
                         }),
-                    );
+                    )];
+                    if !reply.retried_statuses.is_empty() {
+                        events.push(NewEvent::new(
+                            "broker.rate_limited",
+                            json!({
+                                "actionId": meta.action_id,
+                                "swarmId": meta.swarm_id,
+                                "taskId": meta.task_id,
+                                "secretName": meta.secret_name,
+                                "host": meta.host,
+                                "retriedStatuses": reply.retried_statuses,
+                                "attempts": reply.attempts,
+                                "finalStatus": reply.status,
+                            }),
+                        ));
+                    }
                     let action_id = meta.action_id.clone();
                     let now = now_ms();
                     let _ = self.commit_write(Actor::runtime(), now, move |tx| {
@@ -1987,7 +2006,7 @@ impl EngineCore {
                             "UPDATE action_ledger SET state='succeeded', result_json=?1, updated_at_ms=?2 WHERE id=?3",
                             params![result_json, now, action_id],
                         )?;
-                        Ok(((), vec![event]))
+                        Ok(((), events))
                     });
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
@@ -2002,6 +2021,7 @@ impl EngineCore {
                                     "status": reply.status,
                                     "contentType": reply.content_type,
                                     "body": reply.body,
+                                    "attempts": reply.attempts,
                                 }),
                             ),
                         );
@@ -2665,6 +2685,14 @@ impl EngineCore {
             Value::String(text) => text.clone(),
             other => other.to_string(),
         });
+        let max_attempts = match object.get("maxAttempts") {
+            None | Some(Value::Null) => 3usize,
+            Some(value) => value
+                .as_u64()
+                .filter(|n| (1..=5).contains(n))
+                .ok_or_else(|| RpcError::invalid_request("maxAttempts must be between 1 and 5"))?
+                as usize,
+        };
         let parsed = crate::broker::parse_http_url(&url)
             .map_err(RpcError::invalid_request)?;
 
@@ -2867,16 +2895,33 @@ impl EngineCore {
                         header_format: &inject_format,
                         secret_value: &value,
                     };
-                    let reply = crate::broker::perform_http(&request).map_err(|error| {
-                        RpcError::new(
-                            ErrorCode::Internal,
-                            format!("broker request failed: {error}"),
-                        )
-                    })?;
+                    let mut attempts = 0usize;
+                    let mut retried_statuses = Vec::new();
+                    let reply = loop {
+                        attempts += 1;
+                        let reply = crate::broker::perform_http(&request).map_err(|error| {
+                            RpcError::new(
+                                ErrorCode::Internal,
+                                format!("broker request failed: {error}"),
+                            )
+                        })?;
+                        if matches!(reply.status, 429 | 503) && attempts < max_attempts {
+                            retried_statuses.push(reply.status);
+                            let delay_ms = reply
+                                .retry_after_ms
+                                .unwrap_or((attempts as u64).saturating_mul(50))
+                                .min(5000);
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            continue;
+                        }
+                        break reply;
+                    };
                     Ok(BrokerReply {
                         status: reply.status,
                         content_type: reply.content_type,
                         body: reply.body,
+                        attempts,
+                        retried_statuses,
                     })
                 })();
                 let outcome = JobOutcome::BrokerHttp { meta, result };

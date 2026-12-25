@@ -1705,10 +1705,14 @@ allowlist and optional Swarm scope, records an Action Ledger intent (`actionKind
 `risk: "idempotent_write"`) before dispatch, injects `injectHeader` using `injectFormat`
 (default `Authorization: Bearer {value}`), updates the ledger to succeeded/failed, emits
 redacted `broker.completed`/`broker.failed` events, and returns `{ok, actionId, status,
-contentType, body}` without ever echoing the secret or request headers. Both `http://` and
+contentType, body, attempts}` without ever echoing the secret or request headers. Both `http://` and
 `https://` URLs are supported; HTTPS uses rustls with certificate verification and a fixed timeout,
 redirects are never followed (preventing allowlist bypass/credential leakage), responses are
 bounded to 1 MiB, and host allowlist matching accounts for each scheme's default port.
+Provider rate limits (`429`/`503`) are retried within a bounded `maxAttempts` (default 3, 1..=5),
+honoring capped `Retry-After` seconds with exponential small backoff; each retry cycle emits a
+redacted `broker.rate_limited` event and the final status/attempt count is recorded on the Action
+Ledger result, while the request never fails over to hosts outside the secret allowlist.
 
 ### Acceptance drills
 

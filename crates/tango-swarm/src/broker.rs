@@ -15,6 +15,7 @@ pub struct HttpReply {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    pub retry_after_ms: Option<u64>,
 }
 
 impl fmt::Display for HttpReply {
@@ -203,10 +204,16 @@ pub fn perform_http(request: &HttpRequest<'_>) -> Result<HttpReply, String> {
         .and_then(|code| code.parse::<u16>().ok())
         .ok_or_else(|| "malformed HTTP status line".to_string())?;
     let mut content_type = String::new();
+    let mut retry_after_ms = None;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-type") {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-type") {
                 content_type = value.trim().to_string();
+            } else if name.eq_ignore_ascii_case("retry-after") {
+                if let Ok(seconds) = value.trim().parse::<u64>() {
+                    retry_after_ms = Some(seconds.saturating_mul(1000));
+                }
             }
         }
     }
@@ -214,6 +221,7 @@ pub fn perform_http(request: &HttpRequest<'_>) -> Result<HttpReply, String> {
         status,
         content_type,
         body: truncate(body, 64 * 1024),
+        retry_after_ms,
     })
 }
 
@@ -255,6 +263,10 @@ fn perform_https(
     };
     let status = response.status();
     let content_type = response.header("content-type").unwrap_or("").to_string();
+    let retry_after_ms = response
+        .header("retry-after")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|seconds| seconds.saturating_mul(1000));
     let mut bytes = Vec::new();
     response
         .into_reader()
@@ -269,6 +281,7 @@ fn perform_https(
         status,
         content_type,
         body: truncate(&text, 64 * 1024),
+        retry_after_ms,
     })
 }
 
