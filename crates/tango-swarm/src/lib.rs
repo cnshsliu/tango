@@ -12,6 +12,8 @@ pub mod paths;
 pub mod protocol;
 pub mod store;
 pub mod util;
+#[cfg(windows)]
+pub mod win_acl;
 
 pub use config::ConfigError;
 pub use store::{Store, StoreError};

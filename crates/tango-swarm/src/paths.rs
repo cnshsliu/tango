@@ -152,14 +152,15 @@ impl SwarmRoot {
             self.path.clone(),
             self.db_dir(),
             self.run_dir(),
+            self.objects_dir(),
             self.objects_dir().join("tmp"),
             self.backups_dir(),
             self.restore_dir(),
             self.path.join("logs"),
         ] {
             std::fs::create_dir_all(&p)?;
+            restrict_root_permissions(&p)?;
         }
-        restrict_root_permissions(&self.path)?;
         Ok(())
     }
 }
@@ -254,15 +255,24 @@ pub fn restrict_file_permissions(path: &Path, mode: u32) -> std::io::Result<()> 
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
+#[cfg(windows)]
+pub fn restrict_file_permissions(path: &Path, _mode: u32) -> std::io::Result<()> {
+    crate::win_acl::apply_current_user_only(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn restrict_file_permissions(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(unix)]
 pub fn restrict_root_permissions(path: &Path) -> std::io::Result<()> {
     restrict_file_permissions(path, 0o700)
 }
 
 #[cfg(windows)]
-pub fn restrict_root_permissions(_path: &Path) -> std::io::Result<()> {
-    // Replaced by the current-user-only ACL helper in Task 5 before M0 acceptance.
-    Ok(())
+pub fn restrict_root_permissions(path: &Path) -> std::io::Result<()> {
+    restrict_file_permissions(path, 0)
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -550,9 +550,13 @@ fn restrict_file_private(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn restrict_file_private(path: &Path) -> std::io::Result<()> {
+    crate::win_acl::apply_current_user_only(path)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn restrict_file_private(_path: &Path) -> std::io::Result<()> {
-    // Windows current-user ACLs are installed by the Task 5 permission helper.
     Ok(())
 }
 
