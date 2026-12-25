@@ -6,8 +6,10 @@
 pub mod cli;
 pub mod config;
 pub mod events;
+pub mod ipc;
 pub mod objects;
 pub mod paths;
+pub mod protocol;
 pub mod store;
 pub mod util;
 
