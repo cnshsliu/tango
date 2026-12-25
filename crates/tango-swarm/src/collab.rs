@@ -147,11 +147,14 @@ fn tx_err(error: rusqlite::Error) -> RpcError {
 }
 
 /// Executes one write method inside the Engine transaction.
+use crate::config::RiskPolicy;
+
 pub fn handle(
     tx: &Transaction<'_>,
     method: &str,
     params: &Value,
     now_ms: i64,
+    policy: &RiskPolicy,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     match method {
         "swarm.create" => create_swarm(tx, params, now_ms),
@@ -173,7 +176,7 @@ pub fn handle(
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms),
         "message.send" => send_message(tx, params, now_ms),
-        "action.begin" => begin_action(tx, params, now_ms),
+        "action.begin" => begin_action(tx, params, now_ms, policy),
         "action.update" => update_action(tx, params, now_ms),
         "handoff.create" => create_handoff(tx, params, now_ms),
         "handoff.acknowledge" => acknowledge_handoff(tx, params, now_ms),
@@ -1837,10 +1840,18 @@ fn send_message(
     Ok((json!({ "messageId": id, "duplicate": false }), events))
 }
 
+fn policy_match<'a>(action_kind: &str, patterns: &'a [String]) -> Option<&'a str> {
+    patterns
+        .iter()
+        .map(String::as_str)
+        .find(|pattern| action_kind == *pattern || action_kind.starts_with(*pattern))
+}
+
 fn begin_action(
     tx: &Transaction<'_>,
     params: &Value,
     now_ms: i64,
+    policy: &RiskPolicy,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let object = obj(params)?;
     let actor = req_str(object, "actor")?;
@@ -1873,7 +1884,53 @@ fn begin_action(
             return Ok((json!({ "actionId": existing_id, "state": state, "duplicate": true }), Vec::new()));
         }
     }
-    let requires_approval = matches!(risk, "irreversible" | "high_risk");
+    if let Some(rule) = policy_match(action_kind, &policy.forbidden_kinds) {
+        let id = format!("a-{}", uuid_v4());
+        tx.execute(
+            "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,\
+             params_digest,state,authorization,approval_id,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'denied',?10,NULL,?11,?11)",
+            params![
+                id,
+                swarm_id,
+                opt_str(object, "taskId"),
+                actor,
+                action_kind,
+                risk,
+                idempotency,
+                opt_str(object, "targetService"),
+                opt_str(object, "paramsDigest"),
+                format!("forbidden:{rule}"),
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        let event = NewEvent::new(
+            "action.denied",
+            json!({
+                "actionId": id,
+                "swarmId": swarm_id,
+                "actor": actor,
+                "actionKind": action_kind,
+                "risk": risk,
+                "rule": rule,
+                "reason": "forbidden by local risk policy",
+            }),
+        );
+        return Ok((
+            json!({
+                "actionId": id,
+                "state": "denied",
+                "requiresApproval": false,
+                "approvalId": Value::Null,
+                "denied": true,
+                "policyRule": rule
+            }),
+            vec![event],
+        ));
+    }
+    let policy_approval = policy_match(action_kind, &policy.require_approval_kinds);
+    let requires_approval = matches!(risk, "irreversible" | "high_risk") || policy_approval.is_some();
     let id = format!("a-{}", uuid_v4());
     let state = "intended";
     let denied = false;
@@ -1938,6 +1995,7 @@ fn begin_action(
             "requiresApproval": requires_approval,
             "approvalId": approval_id,
             "state": state,
+            "policyRule": policy_approval,
         }),
     )];
     Ok((
@@ -1946,7 +2004,8 @@ fn begin_action(
             "state": state,
             "requiresApproval": requires_approval,
             "approvalId": approval_id,
-            "denied": denied
+            "denied": denied,
+            "policyRule": policy_approval
         }),
         events,
     ))

@@ -232,3 +232,107 @@ fn hard_budget_limits_are_enforced_and_adjustable_only_upward_past_spend() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn local_risk_policy_forbids_kinds_and_adds_approval_requirements() {
+    let t = TestRoot::new("gov-policy");
+    let root = SwarmRoot::at(&t.path);
+    let mut cfg = SwarmConfig::default();
+    cfg.risk_policy.forbidden_kinds = vec!["email.".into()];
+    cfg.risk_policy.require_approval_kinds = vec!["export.report".into()];
+    let _srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "policy-governed work", "autonomy": "autonomous", "budgetCny": 5 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // A forbidden kind is denied by the local policy even in autonomous mode and cannot be lifted.
+    let denied = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "email.send",
+                "risk": "read_only",
+            }),
+        )
+        .unwrap();
+    assert_eq!(denied["denied"], true);
+    assert_eq!(denied["state"], "denied");
+    assert_eq!(denied["requiresApproval"], false);
+    assert_eq!(denied["policyRule"], "email.");
+    let denied_id = denied["actionId"].as_str().unwrap().to_string();
+    let err = c
+        .request(
+            "action.update",
+            json!({ "actionId": denied_id, "state": "dispatched" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // requireApprovalKinds elevates an otherwise read-only action to approval-gated.
+    let gated = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "export.report",
+                "risk": "read_only",
+            }),
+        )
+        .unwrap();
+    assert_eq!(gated["denied"], false);
+    assert_eq!(gated["requiresApproval"], true);
+    assert_eq!(gated["policyRule"], "export.report");
+    assert!(gated["approvalId"].is_string());
+    let err = c
+        .request(
+            "action.update",
+            json!({ "actionId": gated["actionId"], "state": "dispatched" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // A normal read-only action remains unaffected.
+    let allowed = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "repo.read",
+                "risk": "read_only",
+            }),
+        )
+        .unwrap();
+    assert_eq!(allowed["denied"], false);
+    assert_eq!(allowed["requiresApproval"], false);
+
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["actionId"] == denied_id.as_str())
+        .unwrap();
+    assert_eq!(row["state"], "denied");
+    assert!(row["authorization"].as_str().unwrap().contains("forbidden:email."));
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert!(audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["kind"] == "action.denied" && e["payload"]["rule"] == "email."));
+}

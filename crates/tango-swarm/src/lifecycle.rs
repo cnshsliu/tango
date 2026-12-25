@@ -1092,6 +1092,7 @@ fn run_server(
             opts.config.shutdown_grace_ms,
             subscription_limits,
             opts.config.backup_keep,
+            opts.config.risk_policy.clone(),
         )?;
         if let Ok(backups) = list_backups(&root) {
             if let Some(latest) = backups

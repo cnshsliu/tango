@@ -537,6 +537,7 @@ impl Engine {
         default_shutdown_grace_ms: u64,
         subscription_limits: SubscriptionLimits,
         backup_keep: usize,
+        risk_policy: crate::config::RiskPolicy,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -554,6 +555,7 @@ impl Engine {
                     default_shutdown_grace_ms,
                     subscription_limits,
                     backup_keep: backup_keep.max(1),
+                    risk_policy,
                     engine_tx,
                     next_job_id: 0,
                     pending_jobs: HashMap::new(),
@@ -888,6 +890,7 @@ struct EngineCore {
     default_shutdown_grace_ms: u64,
     subscription_limits: SubscriptionLimits,
     backup_keep: usize,
+    risk_policy: crate::config::RiskPolicy,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
     pending_jobs: HashMap<u64, PendingJob>,
@@ -2075,11 +2078,12 @@ impl EngineCore {
 
     fn run_collab_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let now = now_ms();
+        let policy = self.risk_policy.clone();
         let mut rpc_error: Option<RpcError> = None;
         let result = self.store_mut().write_tx_with_events(
             Actor::runtime(),
             now,
-            |tx| match crate::collab::handle(tx, method, params, now) {
+            |tx| match crate::collab::handle(tx, method, params, now, &policy) {
                 Ok((value, events)) => Ok((value, events)),
                 Err(error) => {
                     rpc_error = Some(error);

@@ -843,7 +843,8 @@ M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 `swarm create/list/status/pause/resume/tasks`, automatic dependency-aware dispatch with
 capability/budget/concurrency checks, leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates, durable idempotent messages, approval-gated
-high-risk Action Ledger transitions, CNY hard budgets, versioned handoff packages, isolated Git
+high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
+kinds, CNY hard budgets, versioned handoff packages, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework. Set
 `swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,

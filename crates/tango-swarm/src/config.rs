@@ -3,6 +3,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct RiskPolicy {
+    /// Action kinds (exact or prefix, e.g. "email.") that are always prohibited.
+    pub forbidden_kinds: Vec<String>,
+    /// Action kinds that require explicit approval regardless of autonomy mode.
+    pub require_approval_kinds: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SwarmConfig {
@@ -17,6 +26,8 @@ pub struct SwarmConfig {
     pub log_level: String,
     /// Local command-center HTTP port bound to 127.0.0.1; 0 disables the dashboard.
     pub dashboard_port: u16,
+    /// Local risk policy applied ahead of Swarm autonomy modes.
+    pub risk_policy: RiskPolicy,
 }
 
 impl Default for SwarmConfig {
@@ -32,6 +43,7 @@ impl Default for SwarmConfig {
             shutdown_grace_ms: 5000,
             log_level: "info".into(),
             dashboard_port: 0,
+            risk_policy: RiskPolicy::default(),
         }
     }
 }
@@ -60,6 +72,21 @@ impl SwarmConfig {
             return Err(ConfigError::Invalid(
                 "logLevel must be error|warn|info|debug".into(),
             ));
+        }
+        for (field, list) in [
+            ("riskPolicy.forbiddenKinds", &self.risk_policy.forbidden_kinds),
+            (
+                "riskPolicy.requireApprovalKinds",
+                &self.risk_policy.require_approval_kinds,
+            ),
+        ] {
+            for entry in list {
+                if entry.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "{field} must contain non-empty strings"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -107,6 +134,7 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
             }
             "logLevel" => cfg.log_level = parse_field::<String>(key, value)?,
             "dashboardPort" => cfg.dashboard_port = parse_field::<u16>(key, value)?,
+            "riskPolicy" => cfg.risk_policy = parse_field::<RiskPolicy>(key, value)?,
             unknown => {
                 return Err(ConfigError::Invalid(format!(
                     "config.json: unknown key \"swarm.{unknown}\""

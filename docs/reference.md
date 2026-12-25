@@ -1440,6 +1440,8 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `shutdownGraceMs` | 5000 | ≥ 0 |
 | `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
 | `dashboardPort` | 0 | 0 disables the local command-center dashboard; otherwise bound on `127.0.0.1` |
+| `riskPolicy.forbiddenKinds` | `[]` | Action kinds (exact or prefix, e.g. `"email."`) always denied and recorded as `action.denied`, even in autonomous mode |
+| `riskPolicy.requireApprovalKinds` | `[]` | Action kinds that always require explicit approval regardless of declared risk/autonomy |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1505,7 +1507,9 @@ and acceptance criteria must be satisfied by a non-implementer (or user) before 
 Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
 `task.attempts_exhausted`. Messages are durable and idempotent per Swarm key. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
-transition is terminal. Costs are recorded in CNY against hard Swarm/member budgets, and audit
+transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
+recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when
+declared read-only. Costs are recorded in CNY against hard Swarm/member budgets, and audit
 history is queryable from the append-only event log.
 
 `worktree.create {taskId}` provisions `worktrees/<swarmId>/<taskId>` on branch
