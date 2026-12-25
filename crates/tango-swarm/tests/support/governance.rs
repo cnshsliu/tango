@@ -1,0 +1,234 @@
+mod common;
+use common::TestRoot;
+use serde_json::json;
+use tango_swarm::client::Client;
+use tango_swarm::config::SwarmConfig;
+use tango_swarm::lifecycle::{RunningServer, ServerOptions};
+use tango_swarm::paths::SwarmRoot;
+
+fn start(tag: &str) -> (TestRoot, RunningServer, Client) {
+    let t = TestRoot::new(tag);
+    let root = SwarmRoot::at(&t.path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let client = Client::connect_local(&root).unwrap();
+    (t, srv, client)
+}
+
+#[test]
+fn approvals_gate_high_risk_actions_and_leave_audit_trail() {
+    let (_t, srv, c) = start("gov-approval");
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "protected work", "autonomy": "autonomous", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let action = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "payment.delete",
+                "risk": "high_risk",
+                "idempotencyKey": "pay-1",
+                "targetService": "billing",
+            }),
+        )
+        .unwrap();
+    let action_id = action["actionId"].as_str().unwrap().to_string();
+    let approval_id = action["approvalId"].as_str().unwrap().to_string();
+    assert_eq!(action["requiresApproval"], true);
+
+    // Even `autonomous` cannot execute while the approval is pending.
+    let err = c
+        .request(
+            "action.update",
+            json!({ "actionId": action_id, "state": "dispatched" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    let pending = c
+        .request("approval.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(pending["approvals"][0]["status"], "pending");
+    assert_eq!(pending["approvals"][0]["kind"], "action:high_risk");
+
+    let decided = c
+        .request(
+            "approval.decide",
+            json!({
+                "approvalId": approval_id,
+                "approved": true,
+                "decidedBy": "local-user",
+                "reason": "one-time payment deletion",
+            }),
+        )
+        .unwrap();
+    assert_eq!(decided["status"], "approved");
+    let dispatched = c
+        .request(
+            "action.update",
+            json!({ "actionId": action_id, "state": "dispatched" }),
+        )
+        .unwrap();
+    assert_eq!(dispatched["state"], "dispatched");
+
+    // Denied action can never transition to an executed state.
+    let denied_action = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "email.send",
+                "risk": "irreversible",
+                "idempotencyKey": "mail-1",
+            }),
+        )
+        .unwrap();
+    let denied_id = denied_action["actionId"].as_str().unwrap().to_string();
+    let denied_approval = denied_action["approvalId"].as_str().unwrap().to_string();
+    c.request(
+        "approval.decide",
+        json!({
+            "approvalId": denied_approval,
+            "approved": false,
+            "decidedBy": "local-user",
+            "reason": "external email forbidden",
+        }),
+    )
+    .unwrap();
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    let denied_row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["actionId"] == denied_id.as_str())
+        .unwrap();
+    assert_eq!(denied_row["state"], "denied");
+    let err = c
+        .request(
+            "action.update",
+            json!({ "actionId": denied_id, "state": "failed" }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    let kinds: Vec<String> = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_string())
+        .collect();
+    for expected in [
+        "swarm.created",
+        "action.intended",
+        "approval.decided",
+        "action.updated",
+    ] {
+        assert!(kinds.contains(&expected.to_string()), "{kinds:?}");
+    }
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn hard_budget_limits_are_enforced_and_adjustable_only_upward_past_spend() {
+    let (_t, srv, c) = start("gov-budget");
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "budgeted work", "autonomy": "autonomous", "budgetCny": 5 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "w",
+                "capabilities": ["code"],
+                "budgetCny": 3,
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let first = c
+        .request(
+            "cost.record",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "amountCny": 2.5,
+                "kind": "model",
+            }),
+        )
+        .unwrap();
+    assert_eq!(first["spentCny"], 2.5);
+    assert_eq!(first["remainingCny"], 2.5);
+    // Member budget (3) blocks crossing even though swarm still has room.
+    let err = c
+        .request(
+            "cost.record",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "amountCny": 3.0,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+    // Raising the swarm budget below spent is refused.
+    let err = c
+        .request(
+            "swarm.setBudget",
+            json!({ "swarmId": swarm_id, "budgetCny": 1 }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let raised = c
+        .request(
+            "swarm.setBudget",
+            json!({ "swarmId": swarm_id, "budgetCny": 20, "reason": "approved increase" }),
+        )
+        .unwrap();
+    assert_eq!(raised["budgetCny"].as_f64(), Some(20.0));
+    let second = c
+        .request(
+            "cost.record",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "amountCny": 0.4,
+                "kind": "model",
+            }),
+        )
+        .unwrap();
+    assert_eq!(second["spentCny"], 2.9);
+    let status = c
+        .request("budget.status", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(status["spentCny"], 2.9);
+    assert_eq!(status["members"][0]["spentCny"], 2.9);
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
