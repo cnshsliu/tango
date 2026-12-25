@@ -1,0 +1,95 @@
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SwarmConfig {
+    pub root: Option<PathBuf>,
+    pub idle_exit_seconds: u64,
+    pub backup_every_minutes: u64,
+    pub backup_keep: usize,
+    pub max_connections: usize,
+    pub max_frame_bytes: usize,
+    pub handshake_timeout_ms: u64,
+    pub shutdown_grace_ms: u64,
+    pub log_level: String,
+}
+
+impl Default for SwarmConfig {
+    fn default() -> Self {
+        Self {
+            root: None,
+            idle_exit_seconds: 60,
+            backup_every_minutes: 60,
+            backup_keep: 7,
+            max_connections: 32,
+            max_frame_bytes: 1_048_576,
+            handshake_timeout_ms: 2000,
+            shutdown_grace_ms: 5000,
+            log_level: "info".into(),
+        }
+    }
+}
+
+impl SwarmConfig {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.backup_keep == 0 {
+            return Err(ConfigError::Invalid("backupKeep must be >= 1".into()));
+        }
+        if !(4096..=16 * 1024 * 1024).contains(&self.max_frame_bytes) {
+            return Err(ConfigError::Invalid(
+                "maxFrameBytes must be in 4096..=16777216".into(),
+            ));
+        }
+        if self.max_connections == 0 {
+            return Err(ConfigError::Invalid(
+                "maxConnections must be > 0".into(),
+            ));
+        }
+        if self.handshake_timeout_ms < 100 {
+            return Err(ConfigError::Invalid(
+                "handshakeTimeoutMs must be >= 100".into(),
+            ));
+        }
+        if !matches!(self.log_level.as_str(), "error" | "warn" | "info" | "debug") {
+            return Err(ConfigError::Invalid(
+                "logLevel must be error|warn|info|debug".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn load_from_home(home: &Path) -> Result<Self, ConfigError> {
+        let path = home.join("config.json");
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path).map_err(|e| ConfigError::Io(e.to_string()))?;
+        let doc: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| ConfigError::Invalid(format!("config.json: {e}")))?;
+        let cfg: SwarmConfig = match doc.get("swarm") {
+            None => Self::default(),
+            Some(v) => serde_json::from_value(v.clone())
+                .map_err(|e| ConfigError::Invalid(format!("swarm config: {e}")))?,
+        };
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug)]
+pub enum ConfigError {
+    Invalid(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConfigError::Invalid(s) => write!(f, "{s}"),
+            ConfigError::Io(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}

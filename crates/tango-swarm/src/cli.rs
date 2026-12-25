@@ -1,0 +1,557 @@
+//! Manual subcommand parser for `tango-swarm-runtime`.
+//!
+//! The parser is intentionally dependency-free and strict: unknown commands,
+//! unknown flags, flags not valid for a given subcommand, and missing values
+//! are all usage errors (exit code 2 in `main`).
+
+use std::path::PathBuf;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Command {
+    Serve {
+        root: Option<PathBuf>,
+    },
+    Connect {
+        root: Option<PathBuf>,
+    },
+    Status {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    Stop {
+        root: Option<PathBuf>,
+        grace_ms: Option<u64>,
+    },
+    Doctor {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    BackupCreate {
+        root: Option<PathBuf>,
+    },
+    BackupList {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    BackupVerify {
+        root: Option<PathBuf>,
+        backup_id: String,
+    },
+    RestoreShadow {
+        root: Option<PathBuf>,
+        backup_id: String,
+        shadow: Option<PathBuf>,
+    },
+    RestoreActivate {
+        root: Option<PathBuf>,
+        shadow: String,
+    },
+    UpgradePrepare {
+        root: Option<PathBuf>,
+        target_version: String,
+    },
+    UpgradeRollback {
+        root: Option<PathBuf>,
+    },
+    UpgradeStatus {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    Help,
+}
+
+impl Command {
+    /// Short name used in "not implemented" messages while commands are stubs.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Command::Serve { .. } => "serve",
+            Command::Connect { .. } => "connect",
+            Command::Status { .. } => "status",
+            Command::Stop { .. } => "stop",
+            Command::Doctor { .. } => "doctor",
+            Command::BackupCreate { .. } => "backup create",
+            Command::BackupList { .. } => "backup list",
+            Command::BackupVerify { .. } => "backup verify",
+            Command::RestoreShadow { .. } => "restore --backup",
+            Command::RestoreActivate { .. } => "restore --activate",
+            Command::UpgradePrepare { .. } => "upgrade prepare",
+            Command::UpgradeRollback { .. } => "upgrade rollback",
+            Command::UpgradeStatus { .. } => "upgrade status",
+            Command::Help => "help",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ParseOutcome {
+    Run(Command),
+    Help,
+    UsageError(String),
+}
+
+pub fn help_text() -> &'static str {
+    "\
+tango-swarm-runtime - local Tango Swarm runtime
+
+USAGE:
+    tango-swarm-runtime serve    [--root <dir>]
+    tango-swarm-runtime connect  [--root <dir>]
+    tango-swarm-runtime status   [--root <dir>] [--json]
+    tango-swarm-runtime stop     [--root <dir>] [--grace-ms N]
+    tango-swarm-runtime doctor   [--root <dir>] [--json]
+    tango-swarm-runtime backup create [--root <dir>]
+    tango-swarm-runtime backup list   [--root <dir>] [--json]
+    tango-swarm-runtime backup verify [--root <dir>] <backupId>
+    tango-swarm-runtime restore --root <dir> --backup <backupId> [--shadow <dir>]
+    tango-swarm-runtime restore --root <dir> --shadow <shadowId> --activate
+    tango-swarm-runtime upgrade prepare --root <dir> --to-version <v>
+    tango-swarm-runtime upgrade rollback --root <dir>
+    tango-swarm-runtime upgrade status --root <dir> [--json]
+    tango-swarm-runtime help
+
+ENVIRONMENT:
+    TANGO_SWARM_HOME    Runtime root override (after --root, before <tango home>/swarm)
+    TANGO_HOME          Tango home directory (default: ~/.tango)
+
+EXIT CODES:
+    0   success
+    1   general error
+    2   usage error
+    3   runtime unavailable / failed to connect or start
+    4   verification failed / corrupt data
+    75  upgrade prepared, restart permitted
+"
+}
+
+#[derive(Default, Debug)]
+struct Opts {
+    root: Option<PathBuf>,
+    json: bool,
+    grace_ms: Option<u64>,
+    backup: Option<String>,
+    shadow: Option<String>,
+    activate: bool,
+    to_version: Option<String>,
+    positionals: Vec<String>,
+}
+
+fn take_value(
+    tokens: &[String],
+    i: &mut usize,
+    inline: Option<String>,
+    name: &str,
+) -> Result<String, String> {
+    let v = match inline {
+        Some(v) => v,
+        None => {
+            if *i + 1 >= tokens.len() {
+                return Err(format!("missing value for {name}"));
+            }
+            let next = &tokens[*i + 1];
+            if next.starts_with('-') && next.len() > 1 {
+                return Err(format!("missing value for {name}"));
+            }
+            *i += 1;
+            tokens[*i].clone()
+        }
+    };
+    if v.is_empty() {
+        return Err(format!("empty value for {name}"));
+    }
+    Ok(v)
+}
+
+fn scan(tokens: &[String]) -> Result<Opts, String> {
+    let mut o = Opts::default();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i].as_str();
+        let (name, inline) = match tok.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (tok, None),
+        };
+        match name {
+            "--root" => {
+                o.root = Some(PathBuf::from(take_value(tokens, &mut i, inline, "--root")?));
+            }
+            "--grace-ms" => {
+                let v = take_value(tokens, &mut i, inline, "--grace-ms")?;
+                let n = v.parse::<u64>().map_err(|_| {
+                    format!("--grace-ms expects a non-negative integer, got {v:?}")
+                })?;
+                o.grace_ms = Some(n);
+            }
+            "--backup" => {
+                o.backup = Some(take_value(tokens, &mut i, inline, "--backup")?);
+            }
+            "--shadow" => {
+                o.shadow = Some(take_value(tokens, &mut i, inline, "--shadow")?);
+            }
+            "--to-version" => {
+                o.to_version = Some(take_value(tokens, &mut i, inline, "--to-version")?);
+            }
+            "--json" => {
+                if inline.is_some() {
+                    return Err("--json takes no value".into());
+                }
+                o.json = true;
+            }
+            "--activate" => {
+                if inline.is_some() {
+                    return Err("--activate takes no value".into());
+                }
+                o.activate = true;
+            }
+            _ if tok.starts_with('-') => return Err(format!("unknown option {tok:?}")),
+            _ => o.positionals.push(tokens[i].clone()),
+        }
+        i += 1;
+    }
+    Ok(o)
+}
+
+fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
+    let present: [(&str, bool); 6] = [
+        ("--json", o.json),
+        ("--grace-ms", o.grace_ms.is_some()),
+        ("--backup", o.backup.is_some()),
+        ("--shadow", o.shadow.is_some()),
+        ("--activate", o.activate),
+        ("--to-version", o.to_version.is_some()),
+    ];
+    for (name, on) in present {
+        if on && !allowed.contains(&name) {
+            return Err(format!("option {name} is not valid here"));
+        }
+    }
+    Ok(())
+}
+
+fn no_positionals(o: &Opts) -> Result<(), String> {
+    match o.positionals.first() {
+        Some(p) => Err(format!("unexpected argument {p:?}")),
+        None => Ok(()),
+    }
+}
+
+fn parse_simple(args: &[String], allowed: &[&str]) -> Result<Opts, String> {
+    let o = scan(args)?;
+    reject_unlisted_flags(&o, allowed)?;
+    no_positionals(&o)?;
+    Ok(o)
+}
+
+pub fn parse(args: &[String]) -> ParseOutcome {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        return ParseOutcome::Help;
+    }
+    let Some(cmd) = args.first() else {
+        return ParseOutcome::Help;
+    };
+    match cmd.as_str() {
+        "help" => ParseOutcome::Help,
+        "serve" => match parse_simple(&args[1..], &[]) {
+            Ok(o) => ParseOutcome::Run(Command::Serve { root: o.root }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "connect" => match parse_simple(&args[1..], &[]) {
+            Ok(o) => ParseOutcome::Run(Command::Connect { root: o.root }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "status" => match parse_simple(&args[1..], &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::Status {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "stop" => match parse_simple(&args[1..], &["--grace-ms"]) {
+            Ok(o) => ParseOutcome::Run(Command::Stop {
+                root: o.root,
+                grace_ms: o.grace_ms,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "doctor" => match parse_simple(&args[1..], &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::Doctor {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "backup" => parse_backup(&args[1..]),
+        "restore" => parse_restore(&args[1..]),
+        "upgrade" => parse_upgrade(&args[1..]),
+        other => ParseOutcome::UsageError(format!("unknown command {other:?}")),
+    }
+}
+
+fn parse_backup(args: &[String]) -> ParseOutcome {
+    let Some(sub) = args.first() else {
+        return ParseOutcome::UsageError(
+            "backup requires a subcommand: create | list | verify".into(),
+        );
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "create" => match parse_simple(rest, &[]) {
+            Ok(o) => ParseOutcome::Run(Command::BackupCreate { root: o.root }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "list" => match parse_simple(rest, &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::BackupList {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "verify" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &[]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [backup_id] => ParseOutcome::Run(Command::BackupVerify {
+                    root: o.root,
+                    backup_id: backup_id.clone(),
+                }),
+                [] => ParseOutcome::UsageError("backup verify requires <backupId>".into()),
+                _ => ParseOutcome::UsageError("backup verify accepts only one <backupId>".into()),
+            }
+        }
+        other => ParseOutcome::UsageError(format!(
+            "unknown backup subcommand {other:?} (expected create, list, or verify)"
+        )),
+    }
+}
+
+fn parse_restore(args: &[String]) -> ParseOutcome {
+    let o = match scan(args) {
+        Ok(o) => o,
+        Err(e) => return ParseOutcome::UsageError(e),
+    };
+    if let Err(e) = reject_unlisted_flags(&o, &["--backup", "--shadow", "--activate"]) {
+        return ParseOutcome::UsageError(e);
+    }
+    if let Some(p) = o.positionals.first() {
+        return ParseOutcome::UsageError(format!("unexpected argument {p:?}"));
+    }
+    match (o.backup, o.shadow, o.activate) {
+        (Some(backup_id), shadow, false) => ParseOutcome::Run(Command::RestoreShadow {
+            root: o.root,
+            backup_id,
+            shadow: shadow.map(PathBuf::from),
+        }),
+        (None, Some(shadow), true) => ParseOutcome::Run(Command::RestoreActivate {
+            root: o.root,
+            shadow,
+        }),
+        (Some(_), _, true) => ParseOutcome::UsageError(
+            "restore --backup cannot be combined with --activate; prepare and activate separately"
+                .into(),
+        ),
+        _ => ParseOutcome::UsageError(
+            "restore requires --backup <backupId> [--shadow <dir>] or --shadow <shadowId> --activate"
+                .into(),
+        ),
+    }
+}
+
+fn parse_upgrade(args: &[String]) -> ParseOutcome {
+    let Some(sub) = args.first() else {
+        return ParseOutcome::UsageError(
+            "upgrade requires a subcommand: prepare | rollback | status".into(),
+        );
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "prepare" => {
+            let o = match parse_simple(rest, &["--to-version"]) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            match o.to_version {
+                Some(target_version) => ParseOutcome::Run(Command::UpgradePrepare {
+                    root: o.root,
+                    target_version,
+                }),
+                None => ParseOutcome::UsageError("upgrade prepare requires --to-version <v>".into()),
+            }
+        }
+        "rollback" => match parse_simple(rest, &[]) {
+            Ok(o) => ParseOutcome::Run(Command::UpgradeRollback { root: o.root }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "status" => match parse_simple(rest, &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::UpgradeStatus {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        other => ParseOutcome::UsageError(format!(
+            "unknown upgrade subcommand {other:?} (expected prepare, rollback, or status)"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_ok(args: &[&str]) -> Command {
+        match parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
+            ParseOutcome::Run(c) => c,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    fn parse_err(args: &[&str]) -> String {
+        match parse(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()) {
+            ParseOutcome::UsageError(e) => e,
+            other => panic!("expected UsageError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_every_spec_subcommand() {
+        assert_eq!(
+            parse_ok(&["serve"]),
+            Command::Serve { root: None }
+        );
+        assert_eq!(
+            parse_ok(&["connect", "--root", "/r"]),
+            Command::Connect {
+                root: Some(PathBuf::from("/r"))
+            }
+        );
+        assert_eq!(
+            parse_ok(&["status", "--json", "--root", "/r"]),
+            Command::Status {
+                root: Some(PathBuf::from("/r")),
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_ok(&["stop", "--grace-ms", "1500", "--root", "/r"]),
+            Command::Stop {
+                root: Some(PathBuf::from("/r")),
+                grace_ms: Some(1500)
+            }
+        );
+        assert_eq!(
+            parse_ok(&["doctor", "--root", "/r"]),
+            Command::Doctor {
+                root: Some(PathBuf::from("/r")),
+                json: false
+            }
+        );
+        assert_eq!(
+            parse_ok(&["backup", "create", "--root", "/r"]),
+            Command::BackupCreate {
+                root: Some(PathBuf::from("/r"))
+            }
+        );
+        assert_eq!(
+            parse_ok(&["backup", "list", "--json"]),
+            Command::BackupList {
+                root: None,
+                json: true
+            }
+        );
+        assert_eq!(
+            parse_ok(&["backup", "verify", "b-1", "--root", "/r"]),
+            Command::BackupVerify {
+                root: Some(PathBuf::from("/r")),
+                backup_id: "b-1".into()
+            }
+        );
+        assert_eq!(
+            parse_ok(&["restore", "--root", "/r", "--backup", "b-1"]),
+            Command::RestoreShadow {
+                root: Some(PathBuf::from("/r")),
+                backup_id: "b-1".into(),
+                shadow: None
+            }
+        );
+        assert_eq!(
+            parse_ok(&[
+                "restore", "--root", "/r", "--backup", "b-1", "--shadow", "/s"
+            ]),
+            Command::RestoreShadow {
+                root: Some(PathBuf::from("/r")),
+                backup_id: "b-1".into(),
+                shadow: Some(PathBuf::from("/s"))
+            }
+        );
+        assert_eq!(
+            parse_ok(&["restore", "--root", "/r", "--shadow", "s-1", "--activate"]),
+            Command::RestoreActivate {
+                root: Some(PathBuf::from("/r")),
+                shadow: "s-1".into()
+            }
+        );
+        assert_eq!(
+            parse_ok(&[
+                "upgrade", "prepare", "--root", "/r", "--to-version", "0.4.0"
+            ]),
+            Command::UpgradePrepare {
+                root: Some(PathBuf::from("/r")),
+                target_version: "0.4.0".into()
+            }
+        );
+        assert_eq!(
+            parse_ok(&["upgrade", "rollback", "--root", "/r"]),
+            Command::UpgradeRollback {
+                root: Some(PathBuf::from("/r"))
+            }
+        );
+        assert_eq!(
+            parse_ok(&["upgrade", "status", "--json", "--root", "/r"]),
+            Command::UpgradeStatus {
+                root: Some(PathBuf::from("/r")),
+                json: true
+            }
+        );
+    }
+
+    #[test]
+    fn help_and_no_args() {
+        let empty: Vec<String> = vec![];
+        assert_eq!(parse(&empty), ParseOutcome::Help);
+        assert_eq!(parse(&["help".to_string()]), ParseOutcome::Help);
+        assert_eq!(parse(&["--help".to_string()]), ParseOutcome::Help);
+        assert_eq!(
+            parse(&["status".to_string(), "-h".to_string()]),
+            ParseOutcome::Help
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_commands_flags_and_missing_values() {
+        assert!(parse_err(&["bogus"]).contains("unknown command"));
+        assert!(parse_err(&["serve", "--json"]).contains("--json"));
+        assert!(parse_err(&["status", "--bogus"]).contains("unknown option"));
+        assert!(parse_err(&["status", "--root"]).contains("missing value"));
+        assert!(parse_err(&["stop", "--grace-ms", "nope"]).contains("--grace-ms"));
+        assert!(parse_err(&["stop", "--grace-ms", "-5"]).contains("--grace-ms"));
+        assert!(parse_err(&["backup"]).contains("backup requires"));
+        assert!(parse_err(&["backup", "bogus"]).contains("unknown backup"));
+        assert!(parse_err(&["backup", "verify"]).contains("requires <backupId>"));
+        assert!(parse_err(&["backup", "verify", "a", "b"]).contains("only one"));
+        assert!(parse_err(&["backup", "create", "extra"]).contains("unexpected argument"));
+        assert!(parse_err(&["restore"]).contains("restore requires"));
+        assert!(parse_err(&["restore", "--shadow", "s"]).contains("restore requires"));
+        assert!(parse_err(&["restore", "--activate"]).contains("restore requires"));
+        assert!(parse_err(&["restore", "--backup", "b", "--activate"])
+            .contains("cannot be combined"));
+        assert!(parse_err(&["restore", "--backup", "b", "extra"]).contains("unexpected"));
+        assert!(parse_err(&["upgrade"]).contains("upgrade requires"));
+        assert!(parse_err(&["upgrade", "bogus"]).contains("unknown upgrade"));
+        assert!(parse_err(&["upgrade", "prepare"]).contains("--to-version"));
+        assert!(parse_err(&["upgrade", "rollback", "--json"]).contains("--json"));
+    }
+}
