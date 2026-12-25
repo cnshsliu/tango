@@ -17105,6 +17105,8 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 let matches = |l: &ChatLine| {
                     if !id.is_empty() {
                         l.tool_id.as_deref() == Some(id.as_str())
+                            || l.task_id.as_deref() == Some(id.as_str())
+                            || l.task_id.as_deref() == Some(key.as_str())
                     } else {
                         let matches_agent =
                             l.text == "⚙ task …" || l.text.starts_with(&format!("⚙ task {agent}"));
@@ -17145,9 +17147,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         .map(|(i, _)| i)
                 };
                 if let Some(line) = at.and_then(|i| self.lines.get_mut(i)) {
-                    if line.task_id.is_none() {
-                        line.task_id = Some(key);
-                    }
+                    // Provisional launch rows (background task receipts) carried the call id;
+                    // once progress arrives the row binds to the child's real task id so its
+                    // inline log and later frames share one key.
+                    line.task_id = Some(key);
                     // output/text frames only grow the log: the live line keeps showing steps
                     if kind != TaskLogKind::Output && kind != TaskLogKind::Text {
                         let text = if kind == TaskLogKind::Start {
@@ -17286,6 +17289,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     t(" · 出错 · 双击查看", " · failed · double-click to view")
                 };
                 let text = format!("⚙ {name} {summary} · {ms}ms{note}");
+                // A detached `task` launch row is already frozen by its quick launch receipt,
+                // but its live progress keeps arriving afterwards. Remember the call id on the
+                // row so those later progress frames can find and update it.
+                let bg_task_row = name == "task"
+                    && tr.call.input.get("background").and_then(Value::as_bool) == Some(true);
                 // freeze the RUNNING line into its summary in place: one line per call,
                 // and the animation settles exactly where it played. A result without
                 // a seen start (resumed session) still appends a line.
@@ -17302,11 +17310,17 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     line.tool_id = None;
                     line.call = Some(call);
                     line.frame = frame;
+                    if bg_task_row && !id.is_empty() {
+                        line.task_id = Some(id.clone());
+                    }
                 } else {
                     self.push_tool(text, style, full);
                     if let Some(line) = self.lines.last_mut() {
                         line.call = Some(call);
                         line.frame = frame;
+                        if bg_task_row && !id.is_empty() {
+                            line.task_id = Some(id.clone());
+                        }
                     }
                 }
             }
@@ -26350,9 +26364,16 @@ mod tests {
     fn background_task_progress_updates_launch_row_and_center_stage() {
         let mut app = App::new();
         let mut serve = Serve::mock();
-        // the parent's `task` tool row this background run was launched from
+        // the parent's `task` tool row this background run was launched from; its launch
+        // receipt freezes the row before the child's first progress frame arrives
         app.frame(
             json!({"type":"stream","event":{"type":"tool_call_start","id":"c1","name":"task"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"tool_result","call":{"id":"c1","name":"task","input":{
+                "agent":"general","description":"background build","prompt":"p","background":true}},
+                "ms":4,"isError":false,"output":"started background task t1 (general: background build)."}),
             &mut serve,
         );
         let mut started = bg_item("worker:p:sess-9", "sess-9", "task", "task:general build", "/w", "running");
@@ -26370,10 +26391,10 @@ mod tests {
         let line = app
             .lines
             .iter()
-            .find(|l| l.tool_id.as_deref() == Some("c1"))
+            .find(|l| l.task_id.as_deref() == Some("t1"))
             .expect("the launch row stays visible");
         assert_eq!(line.text, "⚙ task general · m · 第2步 bash cargo test");
-        assert_eq!(line.task_id.as_deref(), Some("t1"), "its inline log binds to the child task");
+        assert_eq!(line.call.as_deref(), Some("general · background build · 后台"));
         let it = &app.background_items["worker:p:sess-9"];
         assert_eq!(app.background_progress_stage(it), Some("第2步 bash cargo test"));
         assert_eq!(app.task_logs["t1"].entries.len(), 1);
