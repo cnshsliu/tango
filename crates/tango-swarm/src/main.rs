@@ -157,6 +157,18 @@ fn run_command(command: Command) -> i32 {
             member_id,
             command,
         } => run_worker_loop(root, &swarm_id, &member_id, &command),
+        Command::WorkerReview {
+            root,
+            swarm_id,
+            member_id,
+            command,
+        } => run_worker_review_once(root, &swarm_id, &member_id, &command),
+        Command::WorkerReviewLoop {
+            root,
+            swarm_id,
+            member_id,
+            command,
+        } => run_worker_review_loop(root, &swarm_id, &member_id, &command),
     }
 }
 
@@ -753,7 +765,7 @@ fn run_worker_once(
         }
     };
     let _ = client.request("member.heartbeat", json!({ "memberId": member_id }));
-    let assignment = match client.request(
+    let mut assignment = match client.request(
         "worker.assignment",
         json!({ "swarmId": swarm_id, "memberId": member_id }),
     ) {
@@ -770,6 +782,29 @@ fn run_worker_once(
     let task_id = assignment["taskId"].as_str().unwrap_or("").to_string();
     let lease_id = assignment["leaseId"].as_str().unwrap_or("").to_string();
     let fencing_token = assignment["fencingToken"].as_i64().unwrap_or(0);
+    if assignment["worktreePath"].is_null() {
+        if let Some(project) = assignment["projectRoot"]
+            .as_str()
+            .filter(|p| !p.is_empty())
+        {
+            let _ = project;
+            match client.request("worktree.create", json!({ "taskId": task_id })) {
+                Ok(worktree) => {
+                    assignment["worktreePath"] = worktree["worktreePath"].clone();
+                    assignment["branch"] = worktree["branch"].clone();
+                }
+                Err(error) => {
+                    let reason = format!("worktree provisioning failed: {error}");
+                    let _ = client.request(
+                        "task.fail",
+                        json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+                    );
+                    eprintln!("tango-swarm-runtime: {reason}");
+                    return EXIT_ERROR;
+                }
+            }
+        }
+    }
     let cwd = if let Some(relative) = assignment["worktreePath"].as_str() {
         root.path().join(relative)
     } else if let Some(project) = assignment["projectRoot"].as_str() {
@@ -1075,6 +1110,251 @@ fn run_worker_loop(
             }
         }
         // Loop immediately: the task may have been reassigned or another ready task granted.
+    }
+}
+
+fn run_worker_review_once(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    command: &str,
+) -> i32 {
+    let (root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let _ = client.request("member.heartbeat", json!({ "memberId": member_id }));
+    let assignment = match client.request(
+        "worker.reviewAssignment",
+        json!({ "swarmId": swarm_id, "memberId": member_id }),
+    ) {
+        Ok(value) => value["assignment"].clone(),
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: review assignment failed: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    if assignment.is_null() {
+        print_json(&json!({ "taskId": Value::Null, "status": "idle" }), true);
+        return EXIT_OK;
+    }
+    let task_id = assignment["taskId"].as_str().unwrap_or("").to_string();
+    let cwd = if let Some(relative) = assignment["worktreePath"].as_str() {
+        root.path().join(relative)
+    } else if let Some(project) = assignment["projectRoot"].as_str() {
+        PathBuf::from(project)
+    } else {
+        eprintln!("tango-swarm-runtime: review task has no worktree or project root");
+        return EXIT_ERROR;
+    };
+    let risk = assignment["risk"].as_str().unwrap_or("low").to_string();
+    let sandbox_status = tango_swarm::sandbox::status();
+    if risk == "high" && !sandbox_status.available {
+        let evidence = json!({
+            "reason": "high-risk review refused: OS-enforced sandbox is unavailable on this platform",
+            "reviewerMemberId": member_id,
+            "command": command,
+            "sandbox": {
+                "confined": false,
+                "backend": sandbox_status.backend,
+                "available": sandbox_status.available,
+                "degradedReasons": sandbox_status.degraded_reasons,
+            },
+        });
+        let _ = client.request(
+            "task.review",
+            json!({
+                "taskId": task_id,
+                "reviewerMemberId": member_id,
+                "approved": false,
+                "evidence": evidence,
+            }),
+        );
+        eprintln!("tango-swarm-runtime: high-risk review refused: sandbox unavailable");
+        return EXIT_ERROR;
+    }
+    let (output, confined) = {
+        let (mut process, confined) = tango_swarm::sandbox::shell_command(command, &cwd);
+        let output = process
+            .current_dir(&cwd)
+            .env("TANGO_SWARM_ID", swarm_id)
+            .env("TANGO_MEMBER_ID", member_id)
+            .env("TANGO_REVIEW", "1")
+            .env("TANGO_TASK_ID", &task_id)
+            .env("TANGO_TASK_TITLE", assignment["title"].as_str().unwrap_or(""))
+            .env(
+                "TANGO_TASK_DESCRIPTION",
+                assignment["description"].as_str().unwrap_or(""),
+            )
+            .env("TANGO_TASK_RISK", &risk)
+            .env("TANGO_TASK_BRANCH", assignment["branch"].as_str().unwrap_or(""))
+            .env("TANGO_WORKTREE", &cwd)
+            .env(
+                "TANGO_PROJECT_ROOT",
+                assignment["projectRoot"].as_str().unwrap_or(""),
+            )
+            .env(
+                "TANGO_SANDBOX_BACKEND",
+                if confined {
+                    sandbox_status.backend.clone()
+                } else {
+                    "none".to_string()
+                },
+            )
+            .output();
+        (output, confined)
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: failed to execute review command: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code().unwrap_or(-1);
+    let approved = output.status.success();
+    let reason = if approved {
+        format!(
+            "review command passed: {}",
+            truncate_text(stdout.trim(), 200)
+        )
+    } else {
+        format!(
+            "review command failed with exit {exit_code}: {}",
+            truncate_text(stderr.trim(), 400)
+        )
+    };
+    let evidence = json!({
+        "exitCode": exit_code,
+        "stdout": truncate_text(&stdout, 32 * 1024),
+        "stderr": truncate_text(&stderr, 8 * 1024),
+        "command": command,
+        "reviewerMemberId": member_id,
+        "reason": reason,
+        "sandbox": {
+            "confined": confined,
+            "backend": sandbox_status.backend,
+            "available": sandbox_status.available,
+            "degradedReasons": sandbox_status.degraded_reasons,
+        },
+    });
+    match client.request(
+        "task.review",
+        json!({
+            "taskId": task_id,
+            "reviewerMemberId": member_id,
+            "approved": approved,
+            "evidence": evidence,
+        }),
+    ) {
+        Ok(result) => {
+            print_json(
+                &json!({
+                    "taskId": task_id,
+                    "status": result["status"],
+                    "approved": approved,
+                    "exitCode": exit_code,
+                }),
+                true,
+            );
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: review decision rejected: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_worker_review_loop(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    command: &str,
+) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let shutdown = lifecycle::install_shutdown_flags();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: cannot locate worker executable: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let mut client: Option<Client> = None;
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return EXIT_OK;
+        }
+        if client.is_none() {
+            client = Client::connect_local(&root).ok();
+            if client.is_none() {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
+        let c = client.as_ref().expect("client connected");
+        let assignment = match c.request(
+            "worker.reviewAssignment",
+            json!({ "swarmId": swarm_id, "memberId": member_id }),
+        ) {
+            Ok(value) => value["assignment"].clone(),
+            Err(_) => {
+                client = None;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        if assignment.is_null() {
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        let mut child = match std::process::Command::new(&exe)
+            .arg("worker")
+            .arg("review")
+            .arg("--root")
+            .arg(root.path())
+            .arg("--swarm")
+            .arg(swarm_id)
+            .arg("--member")
+            .arg(member_id)
+            .arg("--command")
+            .arg(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("tango-swarm-runtime: failed to launch review process: {error}");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        loop {
+            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return EXIT_OK;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
     }
 }
 

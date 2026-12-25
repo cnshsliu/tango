@@ -122,6 +122,18 @@ pub enum Command {
         member_id: String,
         command: String,
     },
+    WorkerReview {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        member_id: String,
+        command: String,
+    },
+    WorkerReviewLoop {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        member_id: String,
+        command: String,
+    },
     Help,
 }
 
@@ -156,6 +168,8 @@ impl Command {
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
+            Command::WorkerReview { .. } => "worker review",
+            Command::WorkerReviewLoop { .. } => "worker review-loop",
             Command::Help => "help",
         }
     }
@@ -200,6 +214,8 @@ USAGE:
     tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+    tango-swarm-runtime worker review --swarm <id> --member <id> --command <cmd> [--root <dir>]
+    tango-swarm-runtime worker review-loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime help
 
 ENVIRONMENT:
@@ -755,28 +771,39 @@ fn parse_worker(args: &[String]) -> ParseOutcome {
     };
     let rest = &args[1..];
     match sub.as_str() {
-        "run" | "loop" => {
+        "run" | "loop" | "review" | "review-loop" => {
             let o = match parse_simple(rest, &["--swarm", "--member", "--command"]) {
                 Ok(o) => o,
                 Err(e) => return ParseOutcome::UsageError(e),
             };
             match (o.swarm, o.member, o.command) {
                 (Some(swarm_id), Some(member_id), Some(command)) => {
-                    if sub == "run" {
-                        ParseOutcome::Run(Command::WorkerRun {
+                    ParseOutcome::Run(match sub.as_str() {
+                        "run" => Command::WorkerRun {
                             root: o.root,
                             swarm_id,
                             member_id,
                             command,
-                        })
-                    } else {
-                        ParseOutcome::Run(Command::WorkerLoop {
+                        },
+                        "loop" => Command::WorkerLoop {
                             root: o.root,
                             swarm_id,
                             member_id,
                             command,
-                        })
-                    }
+                        },
+                        "review" => Command::WorkerReview {
+                            root: o.root,
+                            swarm_id,
+                            member_id,
+                            command,
+                        },
+                        _ => Command::WorkerReviewLoop {
+                            root: o.root,
+                            swarm_id,
+                            member_id,
+                            command,
+                        },
+                    })
                 }
                 _ => ParseOutcome::UsageError(format!(
                     "worker {sub} requires --swarm <id> --member <id> --command <cmd>"
@@ -784,7 +811,7 @@ fn parse_worker(args: &[String]) -> ParseOutcome {
             }
         }
         other => ParseOutcome::UsageError(format!(
-            "unknown worker subcommand {other:?} (expected run or loop)"
+            "unknown worker subcommand {other:?} (expected run, loop, review, or review-loop)"
         )),
     }
 }

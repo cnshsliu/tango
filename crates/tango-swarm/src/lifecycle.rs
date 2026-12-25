@@ -1339,6 +1339,7 @@ fn spawn_lease_sweeper(engine: EngineHandle, signal: Arc<ShutdownSignal>) -> Joi
                 break;
             }
             engine.sweep_expired_leases();
+            engine.process_integration_queue();
             std::thread::sleep(Duration::from_millis(200));
         })
         .expect("spawn lease sweeper")

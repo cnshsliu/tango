@@ -153,11 +153,25 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         ),
         "worker did not complete delivery task"
     );
-    let processed = c
+    let branch = format!("swarm/{swarm_id}/integration");
+    assert!(
+        wait_until(
+            || {
+                c.request("integration.list", json!({ "swarmId": swarm_id }))
+                    .map(|v| {
+                        v["queue"].as_array().map(|q| {
+                            q.iter().any(|row| row["status"] == "merged")
+                        }).unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(10)
+        ),
+        "delivery branch was not auto-integrated"
+    );
+    let _ = c
         .request("integration.process", json!({ "swarmId": swarm_id }))
         .unwrap();
-    assert_eq!(processed["results"][0]["status"], "merged");
-    let branch = processed["integrationBranch"].as_str().unwrap().to_string();
     assert_eq!(
         git(&repo, &["show", &format!("{branch}:service.txt")]),
         "version=2"

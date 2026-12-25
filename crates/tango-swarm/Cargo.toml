@@ -104,6 +104,14 @@ path = "tests/support/drill.rs"
 name = "broker_proxy"
 path = "tests/support/broker_proxy.rs"
 
+[[test]]
+name = "planner"
+path = "tests/support/planner.rs"
+
+[[test]]
+name = "acceptance_e2e"
+path = "tests/support/acceptance_e2e.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

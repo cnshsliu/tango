@@ -844,11 +844,15 @@ M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 `tui` observer (Swarms, Tasks, Approvals, Activity; `p` pause/resume, `a`/`d` approve/deny with
 `y` confirmation, event replay on reconnect, or `--once` for a text snapshot). Automatic
 dependency-aware dispatch with
-capability/budget/concurrency checks, leases with fencing tokens and attempt caps, structured
-progress/deliverable/review and acceptance gates, durable idempotent messages, approval-gated
+capability/budget/concurrency checks, `autoPlan`/`swarm.plan` DAG creation for goal decomposition,
+leases with fencing tokens and attempt caps, structured
+progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
+independent review), durable idempotent messages, approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git
-worktrees per task and serial integration into the Swarm branch with conflict rework. Set
+worktrees per task and serial integration into the Swarm branch with conflict rework; completed
+branches are auto-integrated by the maintenance thread and dependent tasks branch from the
+integration branch. Set
 `swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
 Approvals). Runtime-managed workers can be launched with `worker.spawn` / stopped with

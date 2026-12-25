@@ -3,6 +3,8 @@
 //! tracking, handoffs and the Action Ledger. All mutations run inside the
 //! Engine's `BEGIN IMMEDIATE` transaction with their events.
 
+use std::collections::HashMap;
+
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
@@ -20,6 +22,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
             | "worker.assignment" | "worker.list" | "sandbox.status"
+            | "worker.reviewAssignment"
             | "secret.list"
     )
 }
@@ -32,6 +35,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.resume"
             | "swarm.cancel"
             | "swarm.setBudget"
+            | "swarm.plan"
             | "member.add"
             | "member.setStatus"
             | "task.create"
@@ -158,6 +162,7 @@ pub fn handle(
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     match method {
         "swarm.create" => create_swarm(tx, params, now_ms),
+        "swarm.plan" => plan_swarm(tx, params, now_ms),
         "swarm.pause" => pause_swarm(tx, params, now_ms),
         "swarm.resume" => resume_swarm(tx, params, now_ms),
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
@@ -205,6 +210,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "audit.query" => audit_query(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
         "worker.assignment" => worker_assignment(conn, params),
+        "worker.reviewAssignment" => worker_review_assignment(conn, params),
         "worker.list" => list_workers(conn, params),
         "sandbox.status" => Ok(crate::sandbox::status_json()),
         "secret.list" => list_secrets(conn, params),
@@ -336,7 +342,7 @@ fn create_swarm(
         )
         .map_err(tx_err)?;
     }
-    let events = vec![NewEvent::new(
+    let mut events = vec![NewEvent::new(
         "swarm.created",
         json!({
             "swarmId": id,
@@ -352,12 +358,31 @@ fn create_swarm(
             "criteriaIds": criteria_events,
         }),
     )];
+    let auto_plan = object
+        .get("autoPlan")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let plan_tasks = if auto_plan || object.get("tasks").is_some() {
+        let (planned, plan_events) = plan_and_insert_tasks(
+            tx,
+            &id,
+            goal,
+            &normalized,
+            object.get("tasks"),
+            now_ms,
+        )?;
+        events.extend(plan_events);
+        Some(planned)
+    } else {
+        None
+    };
     Ok((
         json!({
             "swarmId": id,
             "state": "running",
             "integrationBranch": integration_branch,
             "criteria": normalized,
+            "tasks": plan_tasks.unwrap_or_default(),
         }),
         events,
     ))
@@ -498,6 +523,306 @@ fn set_member_status(
     Ok((json!({ "memberId": member_id, "status": status }), events))
 }
 
+struct PlannedTask {
+    ref_id: String,
+    title: String,
+    description: String,
+    risk: String,
+    priority: i64,
+    max_attempts: Option<i64>,
+    required_capabilities: Vec<String>,
+    acceptance: Vec<Value>,
+    depends_on: Vec<String>,
+}
+
+fn plan_mode_software(
+    goal: &str,
+    acceptance: &[Value],
+) -> Vec<PlannedTask> {
+    let mut description = format!("Implement the goal: {goal}");
+    if !acceptance.is_empty() {
+        description.push_str("\n\nAcceptance criteria:");
+        for criterion in acceptance {
+            if let Some(text) = criterion.get("text").and_then(Value::as_str) {
+                description.push_str(&format!("\n- {text}"));
+            }
+        }
+    }
+    vec![
+        PlannedTask {
+            ref_id: "implement".into(),
+            title: format!("Implement: {goal}"),
+            description: description.clone(),
+            risk: "medium".into(),
+            priority: 10,
+            max_attempts: None,
+            required_capabilities: vec!["code".into()],
+            acceptance: Vec::new(),
+            depends_on: Vec::new(),
+        },
+        PlannedTask {
+            ref_id: "verify".into(),
+            title: format!("Verify: {goal}"),
+            description: format!(
+                "Add and run automated verification for the goal, then attach command/test evidence: {goal}"
+            ),
+            risk: "low".into(),
+            priority: 5,
+            max_attempts: None,
+            required_capabilities: vec!["test".into()],
+            acceptance: Vec::new(),
+            depends_on: vec!["implement".into()],
+        },
+    ]
+}
+
+fn parse_plan_tasks(
+    tasks: Option<&Value>,
+    goal: &str,
+    acceptance: &[Value],
+) -> Result<(Vec<PlannedTask>, &'static str), RpcError> {
+    let Some(tasks) = tasks else {
+        return Ok((plan_mode_software(goal, acceptance), "software"));
+    };
+    let items = tasks
+        .as_array()
+        .ok_or_else(|| invalid("tasks must be an array"))?;
+    if items.is_empty() {
+        return Err(invalid("tasks must contain at least one task"));
+    }
+    let mut specs = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| invalid("plan tasks must be objects"))?;
+        let title = object
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid("plan task requires non-empty title"))?
+            .to_string();
+        let ref_id = object
+            .get("ref")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("task{}", index + 1));
+        if specs.iter().any(|spec: &PlannedTask| spec.ref_id == ref_id) {
+            return Err(invalid(format!("duplicate plan task ref {ref_id:?}")));
+        }
+        let risk = match object.get("risk").and_then(Value::as_str).unwrap_or("low") {
+            "low" => "low",
+            "medium" => "medium",
+            "high" => "high",
+            other => return Err(invalid(format!("unknown risk {other:?}"))),
+        };
+        let priority = object
+            .get("priority")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let max_attempts = match object.get("maxAttempts") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_i64()
+                    .filter(|n| *n > 0)
+                    .ok_or_else(|| invalid("maxAttempts must be a positive integer"))?,
+            ),
+        };
+        let required_capabilities = string_list(
+            object.get("requiredCapabilities"),
+            "requiredCapabilities",
+        )?;
+        let acceptance = match object.get("acceptance") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => items.clone(),
+            Some(_) => return Err(invalid("acceptance must be an array")),
+        };
+        let depends_on = string_list(object.get("dependsOn"), "dependsOn")?;
+        specs.push(PlannedTask {
+            ref_id,
+            title,
+            description: object
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            risk: risk.to_string(),
+            priority,
+            max_attempts,
+            required_capabilities,
+            acceptance,
+            depends_on,
+        });
+    }
+    Ok((specs, "explicit"))
+}
+
+fn plan_and_insert_tasks(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    goal: &str,
+    acceptance: &[Value],
+    tasks: Option<&Value>,
+    now_ms: i64,
+) -> Result<(Vec<Value>, Vec<NewEvent>), RpcError> {
+    let (_state, _budget, _spent, _max_members, _max_conc, swarm_max_attempts) =
+        swarm_state(tx, swarm_id)?;
+    let (specs, mode) = parse_plan_tasks(tasks, goal, acceptance)?;
+    let mut ref_to_id: HashMap<String, String> = HashMap::new();
+    let mut created: Vec<(String, PlannedTask)> = Vec::new();
+    for spec in specs {
+        if let Some(max) = spec.max_attempts {
+            if max > swarm_max_attempts {
+                return Err(invalid("task maxAttempts cannot exceed swarm maxAttempts"));
+            }
+        }
+        let id = format!("t-{}", uuid_v4());
+        ref_to_id.insert(spec.ref_id.clone(), id.clone());
+        tx.execute(
+            "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
+             acceptance_json,required_capabilities_json,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?10)",
+            params![
+                id,
+                swarm_id,
+                spec.title,
+                spec.description,
+                spec.priority,
+                spec.risk,
+                spec.max_attempts,
+                serde_json::to_string(&spec.acceptance)
+                    .map_err(|e| invalid(format!("serialize acceptance: {e}")))?,
+                json_array(&spec.required_capabilities),
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        created.push((id, spec));
+    }
+    let mut events = Vec::new();
+    let mut summary = Vec::new();
+    for (id, spec) in &created {
+        let mut resolved_deps = Vec::new();
+        for dep in &spec.depends_on {
+            let dep_id = if let Some(mapped) = ref_to_id.get(dep) {
+                mapped.clone()
+            } else {
+                let exists: i64 = tx
+                    .query_row(
+                        "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                        params![dep, swarm_id],
+                        |r| r.get(0),
+                    )
+                    .map_err(internal)?;
+                if exists == 0 {
+                    return Err(not_found(format!(
+                        "dependency ref {dep:?} not found in plan or swarm"
+                    )));
+                }
+                dep.clone()
+            };
+            if dep_id == *id {
+                return Err(invalid("task cannot depend on itself"));
+            }
+            let already: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM task_dependencies WHERE task_id=?1 AND depends_on_task_id=?2",
+                    params![id, dep_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if already == 0 {
+                tx.execute(
+                    "INSERT INTO task_dependencies(task_id,depends_on_task_id) VALUES(?1,?2)",
+                    params![id, dep_id],
+                )
+                .map_err(tx_err)?;
+            }
+            resolved_deps.push(dep_id);
+        }
+        events.push(NewEvent::new(
+            "task.created",
+            json!({
+                "taskId": id,
+                "swarmId": swarm_id,
+                "title": spec.title,
+                "risk": spec.risk,
+                "priority": spec.priority,
+                "dependsOn": resolved_deps,
+                "requiredCapabilities": spec.required_capabilities,
+                "maxAttempts": spec.max_attempts,
+                "planned": true,
+            }),
+        ));
+        summary.push(json!({
+            "taskId": id,
+            "ref": spec.ref_id,
+            "title": spec.title,
+            "risk": spec.risk,
+            "dependsOn": resolved_deps,
+        }));
+    }
+    // Planning happens before scheduling, so dependent tasks stay pending while roots become ready.
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    events.push(NewEvent::new(
+        "swarm.planned",
+        json!({
+            "swarmId": swarm_id,
+            "mode": mode,
+            "taskIds": created.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>(),
+            "goal": goal,
+        }),
+    ));
+    Ok((summary, events))
+}
+
+fn plan_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT state,goal,acceptance_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((state, goal, acceptance_json)) = row else {
+        return Err(not_found("swarm not found"));
+    };
+    if !matches!(state.as_str(), "running" | "created") {
+        return Err(conflict(format!("swarm is {state}")));
+    }
+    if let Some(mode) = object.get("mode").and_then(Value::as_str) {
+        if mode != "software" || object.get("tasks").is_some() {
+            return Err(invalid("swarm.plan mode only supports \"software\" when tasks are omitted"));
+        }
+    }
+    let acceptance: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
+    let (tasks, events) = plan_and_insert_tasks(
+        tx,
+        swarm_id,
+        &goal,
+        &acceptance,
+        object.get("tasks"),
+        now_ms,
+    )?;
+    let mode = if object.get("tasks").is_some() {
+        "explicit"
+    } else {
+        "software"
+    };
+    Ok((
+        json!({ "swarmId": swarm_id, "mode": mode, "tasks": tasks }),
+        events,
+    ))
+}
+
 fn create_task(
     tx: &Transaction<'_>,
     params: &Value,
@@ -607,7 +932,10 @@ fn task_ready(
     let unsatisfied: i64 = tx
         .query_row(
             "SELECT COUNT(*) FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id \
-             WHERE d.task_id=?1 AND t.status != 'completed'",
+             WHERE d.task_id=?1 AND (t.status != 'completed' OR EXISTS( \
+               SELECT 1 FROM integration_queue q \
+               WHERE q.task_id=d.depends_on_task_id AND q.status IN ('queued','integrating') \
+             ))",
             params![task_id],
             |r| r.get(0),
         )
@@ -3203,6 +3531,49 @@ fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcErro
                     "branch": r.get::<_, Option<String>>(9)?,
                     "worktreePath": r.get::<_, Option<String>>(10)?,
                     "projectRoot": r.get::<_, Option<String>>(11)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
+}
+
+fn worker_review_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let member_id = req_str(object, "memberId")?;
+    let exists: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if exists == 0 {
+        return Err(not_found("member not found in swarm"));
+    }
+    let row = conn
+        .query_row(
+            "SELECT t.id,t.title,t.description,t.status,t.risk,t.attempt,t.assignee_member_id,\
+             t.branch,t.worktree_path,s.project_root \
+             FROM tasks t JOIN swarms s ON s.id=t.swarm_id \
+             WHERE t.swarm_id=?1 AND t.status='review' \
+               AND (t.assignee_member_id IS NULL OR t.assignee_member_id != ?2) \
+             ORDER BY t.updated_at_ms ASC, t.id ASC LIMIT 1",
+            params![swarm_id, member_id],
+            |r| {
+                Ok(json!({
+                    "taskId": r.get::<_, String>(0)?,
+                    "title": r.get::<_, String>(1)?,
+                    "description": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "risk": r.get::<_, String>(4)?,
+                    "attempt": r.get::<_, i64>(5)?,
+                    "implementerMemberId": r.get::<_, Option<String>>(6)?,
+                    "branch": r.get::<_, Option<String>>(7)?,
+                    "worktreePath": r.get::<_, Option<String>>(8)?,
+                    "projectRoot": r.get::<_, Option<String>>(9)?,
                 }))
             },
         )

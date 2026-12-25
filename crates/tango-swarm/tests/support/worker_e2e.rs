@@ -136,8 +136,16 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
     let processed = c
         .request("integration.process", json!({ "swarmId": swarm_id }))
         .unwrap();
-    assert_eq!(processed["results"][0]["status"], "merged");
-    let branch = processed["integrationBranch"].as_str().unwrap();
+    if let Some(results) = processed["results"].as_array() {
+        for result in results {
+            assert_eq!(result["status"], "merged");
+        }
+    }
+    let branch = format!("swarm/{swarm_id}/integration");
+    let queue = c
+        .request("integration.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(queue["queue"][0]["status"], "merged");
     assert_eq!(
         git(&repo, &["show", &format!("{branch}:app.txt")]),
         "v1-worker"
@@ -145,6 +153,172 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
     // User's working tree/main branch stay untouched.
     assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v0\n");
     assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
+    let t = TestRoot::new("worker-review-e2e");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "reviewed change",
+                "autonomy": "autonomous",
+                "budgetCny": 30,
+                "projectRoot": repo.display().to_string(),
+                "baseRef": "main",
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let implementer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "impl-1",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "reviewer",
+                "name": "review-1",
+                "capabilities": ["review"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "medium change requiring review",
+                "description": "write v1-reviewed into app.txt",
+                "risk": "medium",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // No explicit worktree.create: the worker provisions the isolated worktree itself.
+    let out = Command::new(bin())
+        .args([
+            "worker",
+            "run",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &swarm_id,
+            "--member",
+            &implementer,
+            "--command",
+            "printf 'v1-reviewed\\n' > app.txt",
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let delivered: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(delivered["status"], "review", "{delivered}");
+    let awaiting = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(awaiting["task"]["status"], "review");
+    assert!(awaiting["task"]["branch"].as_str().is_some());
+
+    // The implementer cannot pick up their own review.
+    let idle = c
+        .request(
+            "worker.reviewAssignment",
+            json!({ "swarmId": swarm_id, "memberId": implementer }),
+        )
+        .unwrap();
+    assert!(idle["assignment"].is_null());
+
+    let out = Command::new(bin())
+        .args([
+            "worker",
+            "review",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &swarm_id,
+            "--member",
+            &reviewer,
+            "--command",
+            "test \"$TANGO_TASK_RISK\" = medium && grep -q v1-reviewed app.txt",
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let reviewed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(reviewed["approved"], true);
+    assert_eq!(reviewed["status"], "completed");
+
+    let finished = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(finished["task"]["status"], "completed");
+    assert_eq!(finished["task"]["reviewPassed"], true);
+    assert_eq!(finished["task"]["reviewedBy"], reviewer);
+    let processed = c
+        .request("integration.process", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    if let Some(results) = processed["results"].as_array() {
+        for result in results {
+            assert_eq!(result["status"], "merged");
+        }
+    }
+    let branch = format!("swarm/{swarm_id}/integration");
+    let queue = c
+        .request("integration.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(queue["queue"][0]["status"], "merged");
+    assert_eq!(
+        git(&repo, &["show", &format!("{branch}:app.txt")]),
+        "v1-reviewed"
+    );
+    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v0\n");
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();

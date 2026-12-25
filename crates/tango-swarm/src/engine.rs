@@ -340,6 +340,9 @@ pub enum EngineMsg {
     SweepExpiredLeases {
         done: Sender<Result<usize, String>>,
     },
+    ProcessIntegrationQueue {
+        done: Sender<Result<usize, String>>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -456,6 +459,19 @@ impl EngineHandle {
             .is_ok()
         {
             let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Serial integration tick: merges any queued completed-task branches into their Swarm's
+    /// integration branch from the Engine thread.
+    pub fn process_integration_queue(&self) {
+        let (done, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(EngineMsg::ProcessIntegrationQueue { done })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(30));
         }
     }
 
@@ -999,6 +1015,10 @@ impl EngineCore {
                 }
                 EngineMsg::SweepExpiredLeases { done } => {
                     let result = self.sweep_expired_leases();
+                    let _ = done.send(result);
+                }
+                EngineMsg::ProcessIntegrationQueue { done } => {
+                    let result = self.process_integration_queue();
                     let _ = done.send(result);
                 }
                 EngineMsg::Shutdown { done } => {
@@ -2036,6 +2056,66 @@ impl EngineCore {
                 .map(|e| e.message)
                 .unwrap_or_else(|| error.to_string())),
         }
+    }
+
+    fn process_integration_queue(&mut self) -> Result<usize, String> {
+        let swarm_ids: Vec<String> = {
+            let mut stmt = self
+                .store()
+                .connection()
+                .prepare(
+                    "SELECT DISTINCT swarm_id FROM integration_queue WHERE status='queued'",
+                )
+                .map_err(|e| format!("integration queue scan: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("integration queue scan: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("integration queue scan: {e}"))?;
+            rows
+        };
+        let mut processed = 0usize;
+        for swarm_id in swarm_ids {
+            let now = now_ms();
+            let root = self.root.clone();
+            let mut rpc_error: Option<RpcError> = None;
+            let mut batch = 0usize;
+            let result = self.store_mut().write_tx_with_events(
+                Actor::runtime(),
+                now,
+                |tx| {
+                    match crate::delivery::handle(
+                        tx,
+                        &root,
+                        "integration.process",
+                        &json!({ "swarmId": swarm_id }),
+                        now,
+                    ) {
+                        Ok((value, events)) => {
+                            batch = value
+                                .get("processed")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0) as usize;
+                            Ok(((), events))
+                        }
+                        Err(error) => {
+                            rpc_error = Some(error);
+                            Err(StoreError::Invalid("integration rejected".into()))
+                        }
+                    }
+                },
+            );
+            match result {
+                Ok((_, records)) => {
+                    processed += batch;
+                    self.broadcast(&records);
+                }
+                Err(error) => {
+                    let _ = rpc_error.map(|e| e.message).unwrap_or_else(|| error.to_string());
+                }
+            }
+        }
+        Ok(processed)
     }
 
     fn dashboard_call(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

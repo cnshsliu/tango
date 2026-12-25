@@ -154,7 +154,8 @@ fn create_worktree(
     if existing_branch.is_some() || existing_path.is_some() {
         return Err(conflict("task already has a worktree/branch"));
     }
-    let (project_root, base_ref, _integration_branch, _) = swarm_project(tx, &swarm_id)?;
+    let (project_root, base_ref, _stored_branch, integration_branch) =
+        swarm_project(tx, &swarm_id)?;
     let repo = match opt_str(object, "projectRoot") {
         Some(value) => PathBuf::from(value),
         None => project_root
@@ -169,10 +170,29 @@ fn create_worktree(
     if inside != "true" {
         return Err(invalid("projectRoot is not a git worktree"));
     }
-    let base = opt_str(object, "baseRef")
-        .or(base_ref.as_deref())
-        .unwrap_or("HEAD")
-        .to_string();
+    let explicit_base = opt_str(object, "baseRef").map(str::to_string);
+    let base = if let Some(explicit) = explicit_base {
+        explicit
+    } else {
+        // A dependent task must see the integrated work of its predecessors: when the swarm's
+        // integration branch exists, branch new dependent worktrees from it.
+        let has_dependencies: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_dependencies WHERE task_id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let integration_ref = format!("refs/heads/{integration_branch}");
+        if has_dependencies > 0
+            && git(&repo, &["rev-parse", "--verify", &format!("{integration_ref}^{{commit}}")])
+                .is_ok()
+        {
+            integration_branch.clone()
+        } else {
+            base_ref.unwrap_or_else(|| "HEAD".to_string())
+        }
+    };
     git(
         &repo,
         &["rev-parse", "--verify", &format!("{base}^{{commit}}")],
@@ -389,6 +409,9 @@ fn process_integration(
                     "status": "merged",
                     "commit": commit,
                 }));
+                // Integration may unblock dependent tasks whose predecessors were waiting for
+                // their branches to land on the integration branch.
+                crate::collab::schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
             }
             Err(error) => {
                 let _ = git(&integration_path, &["merge", "--abort"]);

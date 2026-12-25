@@ -1496,20 +1496,32 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget`, `member.add|setStatus|heartbeat`,
+`swarm.create|pause|resume|cancel|setBudget|plan`, `member.add|setStatus|heartbeat`,
 `task.create|dispatch|progress|complete|fail|review|release`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
 `task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
-`audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`.
+`audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`,
+`worker.assignment`, `worker.reviewAssignment`.
+
+`swarm.create` accepts `autoPlan: true` (or an explicit `tasks` array) to insert a planned DAG
+atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`,
+`description?`, `risk?`, `priority?`, `maxAttempts?`, `requiredCapabilities?`, `acceptance?`,
+`dependsOn` refs or existing task ids) or, with `tasks` omitted/`mode: "software"`, the built-in
+software plan (`implement` medium/code task followed by a dependent `verify` low/test task).
+Plans validate refs/dependencies atomically, emit `task.created` + `swarm.planned`, and schedule
+ready roots immediately.
 
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
 monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
 deliverable; medium/high risk tasks require independent review (implementer cannot self-review),
 and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
-`completed`. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
+`completed`. Review can be automated by a reviewer worker: `worker review` fetches a
+`worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in
+the task worktree with `TANGO_REVIEW=1`, and calls `task.review` with exit status/evidence;
+`worker review-loop` repeats under Runtime supervision. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
 Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
 `task.attempts_exhausted`. Messages are durable and idempotent per Swarm key. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
@@ -1521,7 +1533,9 @@ history is queryable from the append-only event log.
 `worktree.create {taskId}` provisions `worktrees/<swarmId>/<taskId>` on branch
 `swarm/<swarmId>/<taskId>`; completed code tasks enter `integration_queue` and
 `integration.process {swarmId}` serially merges them into `swarm/<swarmId>/integration` in an
-isolated integration worktree. Conflicts abort the merge, mark the queue entry `conflict`, emit
+isolated integration worktree. The maintenance thread drains queued integrations automatically
+(serial per Swarm); dependent tasks wait until predecessor branches are merged and their own
+worktrees are based on the integration branch so they see the integrated code. Conflicts abort the merge, mark the queue entry `conflict`, emit
 `integration.conflict` / `task.rework_required` and return the task to rework without touching the
 user's branch.
 
@@ -1541,6 +1555,8 @@ tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json
 tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker review --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker review-loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
 ```
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
