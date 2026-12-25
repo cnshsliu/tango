@@ -15,6 +15,7 @@ pub mod paths;
 pub mod protocol;
 pub mod server;
 pub mod store;
+pub mod supervisor;
 pub mod util;
 #[cfg(windows)]
 pub mod win_acl;
