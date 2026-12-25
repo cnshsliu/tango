@@ -309,7 +309,9 @@ runs of the same agent — each keep their own log under their own line. Private
   by the parent turn's remaining `waitGuard.turnMinutes` deadline — a stuck child can never
   hold the parent turn open for hours. When the child's own request is stalled and retrying,
   its `⚙ task …` line is updated with a `retry …` reason so the window shows it is waiting on
-  the provider instead of looking busy. Ctrl+C still stops everything at once.
+  the provider instead of looking busy. Web fetch/search, LSP and MCP calls are also bounded by
+  the parent turn's remaining deadline and by Ctrl+C, even when their own network/protocol
+  timeouts are longer. Ctrl+C still stops everything at once.
 - `general` can edit files and run commands in your current directory. It goes through the
   same permission prompts as the main session. In plan mode and `readonly` mode the model
   can only use read-only sub-agents.

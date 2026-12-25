@@ -348,6 +348,26 @@ impl ToolExec for Toolset {
                 return Ok(run_task(run, &self.sub_agents, input, call_id, abort, deadline));
             }
         }
+        // External I/O tools may block in network/protocol waits (30s web, 10s MCP, up to
+        // 60s LSP initialize, warm-retry loops). Run them behind the same turn deadline and
+        // interrupt flag so one slow backend cannot hold the whole turn past its budget.
+        if matches!(name, "web_search" | "web_fetch" | "lsp") {
+            let (name2, input2, cwd2, sid2, abort2) = (
+                name.to_string(),
+                input.clone(),
+                cwd.to_string(),
+                session_id.to_string(),
+                abort.clone(),
+            );
+            let out = run_bounded_tool(name, abort, deadline, move || {
+                crate::toolbox::execute(&name2, &input2, &cwd2, &sid2, Some(&abort2), None)
+            });
+            return Ok(match out {
+                Ok(Some(v)) => v,
+                Ok(None) => return Err(format!("unknown tool: {name}")),
+                Err(e) => crate::tools::error(e),
+            });
+        }
         if let Some(r) = crate::toolbox::execute(name, input, cwd, session_id, Some(abort), deadline) {
             return Ok(r);
         }
@@ -360,17 +380,76 @@ impl ToolExec for Toolset {
             .map(|t| (t.server.clone(), t.remote_name.clone()));
         match hit {
             Some((server, remote)) => {
-                let r = server.call_tool(
-                    &remote,
-                    if input.is_object() {
-                        input.clone()
-                    } else {
-                        json!({})
-                    },
-                );
-                Ok(json!({"content":[{"type":"text","text":r["text"]}],"isError":r["isError"]}))
+                let args = if input.is_object() {
+                    input.clone()
+                } else {
+                    json!({})
+                };
+                let out = run_bounded_tool(name, abort, deadline, move || {
+                    server.call_tool(&remote, args)
+                });
+                Ok(match out {
+                    Ok(r) => json!({
+                        "content":[{"type":"text","text":r["text"]}],
+                        "isError": r["isError"]
+                    }),
+                    Err(e) => crate::tools::error(e),
+                })
             }
             None => Err(format!("unknown tool: {name}")),
+        }
+    }
+}
+
+/// Run a synchronous external-I/O tool on a helper thread while the caller watches the turn's
+/// deadline and interrupt flag every 25 ms. The helper's own transport timeout remains the
+/// backstop; this wrapper guarantees the model turn stops waiting at the budget even when that
+/// library timeout is late, ignores cancellation, or a protocol does several requests in a row.
+/// A late worker result is dropped — the tool error tells the model the action was abandoned.
+fn run_bounded_tool<T: Send + 'static>(
+    name: &str,
+    abort: &Arc<AtomicBool>,
+    deadline: Option<std::time::Instant>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let expired = || deadline.is_some_and(|d| std::time::Instant::now() >= d);
+    if abort.load(Relaxed) {
+        return Err(format!("{name}: interrupted"));
+    }
+    if expired() {
+        return Err(format!(
+            "{name}: this turn's time budget ran out before the tool started"
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+    });
+    loop {
+        if abort.load(Relaxed) {
+            return Err(format!("{name}: interrupted"));
+        }
+        if expired() {
+            return Err(format!(
+                "{name}: this turn's time budget ran out while waiting for the tool; its late result is ignored"
+            ));
+        }
+        let slice = match deadline {
+            Some(d) => d
+                .saturating_duration_since(std::time::Instant::now())
+                .min(std::time::Duration::from_millis(25)),
+            None => std::time::Duration::from_millis(25),
+        };
+        if slice.is_zero() {
+            continue;
+        }
+        match rx.recv_timeout(slice) {
+            Ok(v) => return Ok(v),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(format!("{name}: tool worker ended without a result"))
+            }
         }
     }
 }
@@ -2160,6 +2239,98 @@ mod task_log_tests {
         assert_eq!(subagent_timeout_secs(&json!({"subagentTimeoutSeconds": 7})), 7.0);
         assert_eq!(subagent_timeout_secs(&json!({"subagentTimeoutSeconds": 0})), 1800.0);
         assert_eq!(subagent_timeout_secs(&json!({"subagentTimeoutSeconds": -1})), 1800.0);
+    }
+
+    #[test]
+    fn bounded_external_tool_stops_waiting_at_the_deadline_or_interrupt() {
+        // Deadline: the worker is still parked, the caller returns promptly and drops its result.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let abort = Arc::new(AtomicBool::new(false));
+        let t0 = std::time::Instant::now();
+        let out = run_bounded_tool(
+            "slow_tool",
+            &abort,
+            Some(std::time::Instant::now() + std::time::Duration::from_millis(80)),
+            move || {
+                let _ = release_rx.recv();
+                "late-result"
+            },
+        );
+        let err = out.expect_err("the deadline must end the wait");
+        assert!(err.contains("time budget ran out"), "{err}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "waited {:?}", t0.elapsed());
+        let _ = release_tx.send(());
+
+        // Interrupt: no deadline, but Ctrl+C must not wait out an external tool's own timeout.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let abort = Arc::new(AtomicBool::new(false));
+        let a = abort.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            a.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let t0 = std::time::Instant::now();
+        let out = run_bounded_tool("slow_tool", &abort, None, move || {
+            let _ = release_rx.recv();
+            "late-result"
+        });
+        let err = out.expect_err("the interrupt must end the wait");
+        assert!(err.contains("interrupted"), "{err}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1), "waited {:?}", t0.elapsed());
+        let _ = release_tx.send(());
+    }
+
+    #[test]
+    fn web_fetch_obeys_the_parent_turn_deadline_instead_of_its_own_30s_timeout() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        let saved = std::env::var_os("NO_PROXY");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = s.read(&mut buf).unwrap_or(0);
+                if n == 0 || String::from_utf8_lossy(&buf[..n]).contains("\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(10));
+        });
+        let mut tools = Toolset {
+            mcp: Default::default(),
+            sub_agents: vec![],
+            task: None,
+            ask_secret: None,
+            readonly: false,
+        };
+        let abort = Arc::new(AtomicBool::new(false));
+        let t0 = std::time::Instant::now();
+        let out = tools
+            .execute_call(
+                "c1",
+                "web_fetch",
+                &json!({"url": format!("http://{addr}/slow")}),
+                ".",
+                "s-parent",
+                &abort,
+                Some(std::time::Instant::now() + std::time::Duration::from_millis(120)),
+            )
+            .expect("web_fetch is a known built-in");
+        let elapsed = t0.elapsed();
+        let _ = release_tx.send(());
+        let _ = server.join();
+        match saved {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+        assert_eq!(out["isError"], json!(true), "{out}");
+        let text = out["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("time budget ran out"), "the tool error names the budget: {out}");
+        assert!(elapsed < std::time::Duration::from_secs(2), "waited {elapsed:?}");
     }
 
     #[test]

@@ -946,7 +946,11 @@ for questions about *past* work there is `session_search` (see "Past conversatio
 `web_search` (a search engine query, returning titles, URLs and snippets) and `web_fetch` (fetch a
 URL and return its readable text; a URL is refused when it resolves to a private address, and a
 redirect chain is re-checked at every hop). Pages are converted to markdown-like text; raw fetches
-(`raw: true`) skip the conversion.
+(`raw: true`) skip the conversion. Both are bounded by the parent turn's remaining
+`waitGuard.turnMinutes` deadline and an interrupt even when their own network timeout is longer.
+The same bound applies to `lsp` and MCP tool calls: the turn stops waiting at its deadline or on
+Ctrl+C instead of sitting through a protocol's internal timeout, and reports the abandoned call
+as a tool error.
 
 ## Sub-agents: the task tool
 
