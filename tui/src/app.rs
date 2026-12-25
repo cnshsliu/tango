@@ -4066,6 +4066,9 @@ pub struct App {
     background_buttons: Vec<(Rect, BgAction)>,
     /// clickable item rows of the Background Center (rect → visible item index)
     background_rows: Vec<(Rect, usize)>,
+    /// the standing running-backgrounds strip above the input box, rebuilt every draw:
+    /// a click opens the Background Center (/tasks)
+    background_running_area: Rect,
     /// which statuses the Background Center lists (`f`: all / running / failed)
     background_filter: BgFilter,
     /// the Background Center asks for every directory's history (toggle with `d`)
@@ -4413,6 +4416,7 @@ impl App {
             background_sel: 0,
             background_buttons: Vec::new(),
             background_rows: Vec::new(),
+            background_running_area: Rect::default(),
             background_filter: BgFilter::All,
             background_all_dirs: false,
             background_live: BTreeSet::new(),
@@ -5876,6 +5880,48 @@ impl App {
             .values()
             .filter(|i| i.status == BgStatus::Running)
             .count()
+    }
+
+    /// Running items in the same newest-first order as the Background Center's Running
+    /// section, for the pinned strip above the input box.
+    fn background_running_items(&self) -> Vec<&BgWorkItem> {
+        let mut items: Vec<&BgWorkItem> = self
+            .background_items
+            .values()
+            .filter(|i| i.status == BgStatus::Running)
+            .collect();
+        items.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+        items
+    }
+
+    /// Rows the pinned running-backgrounds strip above the input takes. Hidden while a
+    /// manager or a pending question owns the box / its rule (the same policy as the
+    /// standing to-do panel) and when nothing is running.
+    fn background_running_panel_height(&self, term_h: u16) -> u16 {
+        if self.background_manage
+            || self.todo_manage
+            || self.queue_manage
+            || self.problems_manage
+        {
+            return 0;
+        }
+        if self
+            .choices
+            .as_ref()
+            .is_some_and(|_c| !self.choices_collapsed)
+        {
+            return 0;
+        }
+        let n = self.background_running_items().len();
+        if n == 0 {
+            return 0;
+        }
+        let rows = n.min(3) as u16;
+        (rows + 2).min(term_h / 4).max(3)
     }
 
     /// Unread finished items, the way the default panel would show them: the badge
@@ -12956,6 +13002,19 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                         self.close_other_managers(Manager::Queue);
                         return false;
                     }
+                    return false;
+                }
+                // clicking the pinned running-backgrounds strip opens the Background Center
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind
+                    && self.background_running_area.height > 0
+                    && self.background_running_area.contains(Position::new(m.column, m.row))
+                    && self.permission.is_none()
+                    && self.secret.is_none()
+                    && self.picker.is_none()
+                    && self.viewer.is_none()
+                    && self.full_access.is_none()
+                {
+                    self.run_slash("/tasks", serve);
                     return false;
                 }
                 // the prompt menu: hover lights the row under the mouse (pointer follows)
@@ -22087,6 +22146,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         // (/todo show) likewise, and the choices panel is the top of the input box itself
         let queue_h = self.queue_panel_height(area.height);
         let todo_h = self.todo_panel_height(area.height);
+        // running background work stays visible above the input, even while the turn runs;
+        // the full list/actions remain in the Background Center inside the box
+        let bg_run_h = self.background_running_panel_height(area.height);
         let manage_h = if secret_h == 0 && perm_h == 0 && ack_h == 0 {
             self.manage_height(area.height)
         } else {
@@ -22119,6 +22181,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     + ack_h
                     + manage_h
                     + pick_h
+                    + bg_run_h
                     + 3
                     + 1,
             ),
@@ -22132,6 +22195,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 + secret_h as usize
                 + perm_h as usize
                 + todo_h as usize
+                + bg_run_h as usize
                 + jump_h as usize
                 + queue_h as usize
                 + note_h as usize
@@ -22143,6 +22207,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             queue_a,
             note_a,
             todo_a,
+            bg_run_a,
             secret_a,
             perm_a,
             ack_a,
@@ -22158,6 +22223,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             Constraint::Length(queue_h),
             Constraint::Length(note_h),
             Constraint::Length(todo_h),
+            Constraint::Length(bg_run_h),
             Constraint::Length(secret_h),
             Constraint::Length(perm_h),
             Constraint::Length(ack_h),
@@ -23729,6 +23795,39 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     Rect {
                         x: inner.x,
                         y,
+                        width: inner.width,
+                        height: 1,
+                    },
+                );
+            }
+        }
+
+        // the pinned running-backgrounds strip above the input: every Running row from the
+        // Background Center, with its latest live stage, even while a turn runs. A click on
+        // the strip opens the full Center (/tasks).
+        self.background_running_area = if bg_run_h > 0 { bg_run_a } else { Rect::default() };
+        if bg_run_h > 0 {
+            let items = self.background_running_items();
+            let title = tr!(
+                "▶ 后台运行中 ({}) · 点这里或 /tasks 管理"
+                    | "▶ Background running ({}) · click here or /tasks",
+                items.len()
+            );
+            let inner = crate::dialog::render_dialog_plain(f, bg_run_a, &title, self.theme);
+            for (i, it) in items.iter().take(inner.height as usize).enumerate() {
+                let icon = Self::background_status_icon(it.status, self.ascii);
+                let kind = Self::background_kind_label(it.kind);
+                let mut text = format!("{icon} {kind} {}", it.title);
+                if let Some(stage) = self.background_progress_stage(it) {
+                    text.push_str(" · ");
+                    text.push_str(stage);
+                }
+                let text = clip_to_width(&text, inner.width as usize);
+                f.render_widget(
+                    Paragraph::new(text).style(self.theme.style(Tone::Text)),
+                    Rect {
+                        x: inner.x,
+                        y: inner.y + i as u16,
                         width: inner.width,
                         height: 1,
                     },
@@ -26442,6 +26541,75 @@ mod tests {
             &mut serve,
         );
         assert!(app.background_progress.get("sess-9").is_none());
+    }
+
+    #[test]
+    fn running_background_items_are_pinned_above_the_input_box() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        let mut task = bg_item("worker:p:sess-9", "sess-9", "task", "task:general build", "/w", "running");
+        task["sessionId"] = json!("sess-9");
+        app.frame(
+            json!({"type":"background","event":"started","item":task,"pendingReconcile":false}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"task_progress","callId":"c1","taskId":"t1","agent":"general","step":2,
+                "tool":"bash","detail":"cargo test","kind":"step","model":"m","log":"cargo test",
+                "background":true,"sessionId":"sess-9"}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"background","event":"started",
+                "item":bg_item("process:7:1", "p7", "process", "cargo watch -x test", "/w", "running"),
+                "pendingReconcile":false}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"background","event":"started",
+                "item":bg_item("task:done", "done", "bg", "finished job", "/w", "done"),
+                "pendingReconcile":false}),
+            &mut serve,
+        );
+
+        let screen: String = input_screen(&mut app, 100, 32).join("\n");
+        if let Ok(dir) = std::env::var("TANGO_TUI_SHOT_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                std::path::Path::new(&dir).join("background-running-strip.txt"),
+                &screen,
+            );
+        }
+        let tight = screen.replace(' ', "");
+        assert!(tight.contains("后台运行中(2)"), "{screen}");
+        assert!(tight.contains("task:generalbui") && tight.contains("第2步bashcargotest"), "{screen}");
+        assert!(tight.contains("cargowatch-xtest"), "{screen}");
+        assert!(!tight.contains("finishedjob"), "only Running items stay pinned:\n{screen}");
+        let box_area = app.background_running_area;
+        assert!(box_area.height > 0);
+        assert!(
+            box_area.y + box_area.height <= app.input_area.y,
+            "pinned strip must sit above the prompt input: box={box_area:?} input={:?}",
+            app.input_area
+        );
+
+        // clicking the strip asks for /tasks and opens the full Background Center
+        serve.sent.clear();
+        mouse(
+            &mut app,
+            &mut serve,
+            MouseEventKind::Down(MouseButton::Left),
+            box_area.x + 2,
+            box_area.y,
+        );
+        let req: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
+        assert_eq!(req["cmd"], "background_list", "{req}");
+
+        // while the Center itself is open inside the box, the strip does not duplicate it
+        app.background_manage = true;
+        let _ = input_screen(&mut app, 100, 32);
+        assert_eq!(app.background_running_area, Rect::default());
     }
 
     #[test]

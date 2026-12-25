@@ -353,7 +353,10 @@ can be thrown away.
 Both kinds show up in `/tasks` — the Background Center — with their status (`running`, `done`,
 `failed`, `stopped`) and session id. Running `task` workers also show their latest live stage
 (for example `第3步 bash cargo test` or a short public text update) from `task_progress`, while
-their full run stays in the session log. The panel groups the work into Running, unread finished and
+their full run stays in the session log. The TUI also pins a compact `▶ 后台运行中 (N)` strip
+directly above the prompt input box listing the newest Running items from `/tasks` with their
+live stages; clicking the strip opens the full Background Center, and it steps aside while the
+Center itself or another manager/question owns the box. The panel groups the work into Running, unread finished and
 History (running items always show; history defaults to this directory, `d` widens it to every
 directory, `f` filters by status). Unread finished is only for completions that ask for you — a
 failure, or a `notify` result you have not marked read yet; most work ends quietly in History.
