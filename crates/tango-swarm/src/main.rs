@@ -130,6 +130,7 @@ fn run_command(command: Command) -> i32 {
             project,
             json,
         } => run_template_show(root, &template_id, project, json),
+        Command::Rpc { root, method, file } => run_rpc(root, &method, file),
         Command::SwarmList { root, json } => run_swarm_list(root, json),
         Command::SwarmStatus {
             root,
@@ -1806,6 +1807,60 @@ fn run_worker_review_loop(
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),
                 Err(_) => break,
             }
+        }
+    }
+}
+
+fn run_rpc(cmd_root: Option<PathBuf>, method: &str, file: Option<String>) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let params = match file {
+        None => json!({}),
+        Some(file) => {
+            let raw = if file == "-" {
+                let mut buffer = String::new();
+                match std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer) {
+                    Ok(_) => buffer,
+                    Err(error) => {
+                        eprintln!("tango-swarm-runtime: read rpc params from stdin failed: {error}");
+                        return EXIT_ERROR;
+                    }
+                }
+            } else {
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("tango-swarm-runtime: read rpc params file {file:?} failed: {error}");
+                        return EXIT_ERROR;
+                    }
+                }
+            };
+            match serde_json::from_str::<Value>(&raw) {
+                Ok(value) if value.is_object() => value,
+                Ok(_) => {
+                    eprintln!("tango-swarm-runtime: rpc params must be a JSON object");
+                    return EXIT_ERROR;
+                }
+                Err(error) => {
+                    eprintln!("tango-swarm-runtime: rpc params are not valid JSON: {error}");
+                    return EXIT_ERROR;
+                }
+            }
+        }
+    };
+    match client.request(method, params) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: rpc {method} failed: {error}");
+            EXIT_ERROR
         }
     }
 }

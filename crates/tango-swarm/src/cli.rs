@@ -77,6 +77,11 @@ pub enum Command {
         project: Option<String>,
         json: bool,
     },
+    Rpc {
+        root: Option<PathBuf>,
+        method: String,
+        file: Option<String>,
+    },
     SwarmList {
         root: Option<PathBuf>,
         json: bool,
@@ -212,6 +217,7 @@ impl Command {
             Command::SwarmCreate { .. } => "swarm create",
             Command::TemplateList { .. } => "template list",
             Command::TemplateShow { .. } => "template show",
+            Command::Rpc { .. } => "rpc",
             Command::SwarmList { .. } => "swarm list",
             Command::SwarmStatus { .. } => "swarm status",
             Command::SwarmPause { .. } => "swarm pause",
@@ -268,6 +274,7 @@ USAGE:
                                      [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
     tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
     tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
+    tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
     tango-swarm-runtime swarm list [--json] [--root <dir>]
     tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
@@ -581,6 +588,7 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         "upgrade" => parse_upgrade(&args[1..]),
         "swarm" => parse_swarm(&args[1..]),
         "template" => parse_template(&args[1..]),
+        "rpc" => parse_rpc(&args[1..]),
         "worker" => parse_worker(&args[1..]),
         "tui" => match parse_simple(&args[1..], &["--once"]) {
             Ok(o) => ParseOutcome::Run(Command::Tui {
@@ -1006,6 +1014,25 @@ fn parse_template(args: &[String]) -> ParseOutcome {
         other => ParseOutcome::UsageError(format!(
             "unknown template subcommand {other:?} (expected list or show)"
         )),
+    }
+}
+
+fn parse_rpc(args: &[String]) -> ParseOutcome {
+    let o = match scan(args) {
+        Ok(o) => o,
+        Err(e) => return ParseOutcome::UsageError(e),
+    };
+    if let Err(e) = reject_unlisted_flags(&o, &["--file"]) {
+        return ParseOutcome::UsageError(e);
+    }
+    match o.positionals.as_slice() {
+        [method] if !method.is_empty() => ParseOutcome::Run(Command::Rpc {
+            root: o.root,
+            method: method.clone(),
+            file: o.file,
+        }),
+        [] => ParseOutcome::UsageError("rpc requires <method>".into()),
+        _ => ParseOutcome::UsageError("rpc accepts exactly one <method>".into()),
     }
 }
 

@@ -1633,6 +1633,7 @@ tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cn
                                  [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
 tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
 tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
+tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
 tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
@@ -1671,7 +1672,10 @@ Swarm pause/resume (`p`), approval decisions with an explicit `y` confirmation (
 deny), refresh (`r`) and quit (`q`); connected clients replay events from their cursor through
 `events.subscribe` so disconnects do not lose Activity. On a non-TTY or with `--once` it prints a
 stable text snapshot for scripting/tests. `swarm approvals|approve|deny|events` provide the same
-governance observations and decisions for CLI automation.
+governance observations and decisions for CLI automation. `tango-swarm-runtime rpc <method>
+[--file <json|->]` is an authenticated generic protocol escape hatch (JSON object from file or
+stdin) covering proposals, disputes, member grants, archives/teams, templates, scheduling and any
+other Runtime method.
 
 `worker.spawn {swarmId,memberId,command?|program?,args?}` starts a Runtime-supervised worker
 process through the cross-platform process-tree supervisor (default: current runtime binary in

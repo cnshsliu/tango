@@ -1,6 +1,6 @@
 mod common;
 use common::{wait_until, TestRoot};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::process::{Command, Output};
 use std::time::Duration;
 use tango_swarm::config::SwarmConfig;
@@ -380,4 +380,87 @@ fn cli_swarm_plan_accepts_file_and_stdin_json() {
 
     let out = run(&home, &root, &["stop"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+#[test]
+fn generic_rpc_cli_covers_new_protocol_surfaces_and_stdin_params() {
+    let t = TestRoot::new("cli-rpc");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let out = run(&home, &root, &["rpc", "template.list"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let templates: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(templates["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tpl| tpl["id"] == "software-delivery"));
+
+    // Complex parameters come from a JSON file or stdin.
+    let mut child = Command::new(bin())
+        .args(["rpc", "swarm.create", "--file", "-", "--root"])
+        .arg(root.path())
+        .env("TANGO_HOME", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"{"goal":"rpc created swarm","templateId":"software-delivery"}"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let swarm_id = created["swarmId"].as_str().unwrap().to_string();
+    assert_eq!(created["template"]["id"], "software-delivery");
+    let detail = c_rpc(&home, &root, "swarm.get", &json!({ "swarmId": swarm_id }));
+    assert_eq!(detail["swarm"]["goal"], "rpc created swarm");
+    let member_id = detail["members"][0]["memberId"].as_str().unwrap().to_string();
+    let grants = c_rpc(
+        &home,
+        &root,
+        "member.grants",
+        &json!({ "memberId": member_id }),
+    );
+    assert!(grants["capabilities"].as_array().unwrap().contains(&json!("code")));
+
+    // Non-object params and failing protocol calls exit with an error.
+    let bad = Command::new(bin())
+        .args(["rpc", "swarm.list", "--file", "-", "--root"])
+        .arg(root.path())
+        .env("TANGO_HOME", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut bad = bad;
+    bad.stdin.as_mut().unwrap().write_all(b"[1,2]").unwrap();
+    let out = bad.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let unknown = run(&home, &root, &["rpc", "does.not.exist"]);
+    assert_eq!(unknown.status.code(), Some(1));
+    let usage = run(&home, &root, &["rpc"]);
+    assert_eq!(usage.status.code(), Some(2));
+
+    let out = run(&home, &root, &["stop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
+
+fn c_rpc(home: &std::path::Path, root: &SwarmRoot, method: &str, params: &Value) -> Value {
+    let params_file = root.path().join(format!("rpc-{method}.json"));
+    std::fs::write(&params_file, params.to_string()).unwrap();
+    let out = run(
+        home,
+        root,
+        &["rpc", method, "--file", params_file.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    serde_json::from_slice(&out.stdout).unwrap()
 }
