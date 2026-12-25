@@ -19,7 +19,7 @@ pub fn is_read_method(method: &str) -> bool {
         "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
-            | "worker.assignment" | "worker.list"
+            | "worker.assignment" | "worker.list" | "sandbox.status"
     )
 }
 
@@ -197,6 +197,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "deliverable.list" => list_deliverables(conn, params),
         "worker.assignment" => worker_assignment(conn, params),
         "worker.list" => list_workers(conn, params),
+        "sandbox.status" => Ok(crate::sandbox::status_json()),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }

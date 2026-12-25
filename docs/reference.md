@@ -1535,7 +1535,12 @@ member with `CONFLICT`, and broadcasts `process.starting`/`started` + `member.wo
 `worker stop {memberId,graceMs?}` stops the tree (`member.worker_stopped`), clears the member's
 process id, and `worker.list {swarmId}` shows members' supervised process ids. Managed worker
 processes receive only a minimal sanitized environment (PATH/HOME/TMP/locale/OS system keys);
-host credential variables such as API keys are never inherited. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
+host credential variables such as API keys are never inherited. Worker commands run inside an
+OS-enforced sandbox when available: macOS `sandbox-exec` (writes confined to worktree, common Git
+dir and temp; network denied) and Linux bubblewrap (`bwrap`, network namespace unshared); other
+platforms/environments report degraded status via `sandbox.status` and high-risk tasks are
+refused instead of run unsandboxed. Deliverable evidence records `sandbox {confined, backend,
+available, degradedReasons}`. Expired worker leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
 `TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and `TANGO_WORKTREE`

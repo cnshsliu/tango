@@ -28,7 +28,27 @@ fn git(repo: &Path, args: &[&str]) -> String {
 #[test]
 fn managed_worker_environment_is_sanitized_and_secret_free() {
     let t = TestRoot::new("worker-env");
-    let repo = t.path.join("repo");
+    // Place the repository outside the shared temp directory so the sandbox
+    // temp allowance cannot mask an out-of-worktree write.
+    let repo = std::env::current_dir()
+        .unwrap()
+        .join("target")
+        .join(format!(
+            "sandbox-repo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+    let _ = std::fs::remove_dir_all(&repo);
+    struct RepoGuard(std::path::PathBuf);
+    impl Drop for RepoGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _repo_guard = RepoGuard(repo.clone());
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-b", "main"]);
     std::fs::write(repo.join("base.txt"), "base\n").unwrap();
@@ -87,7 +107,10 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         .to_string();
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
-    let command = "printf '%s|%s' \"${TKNET_API_KEY:-missing}\" \"${TANGO_TEST_SECRET:-missing}\" > probe.txt && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe";
+    let command = format!(
+        "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
+        repo.join("escape.txt").display()
+    );
     c.request(
         "worker.spawn",
         json!({
@@ -127,6 +150,17 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         "missing|missing",
         "host secrets leaked into managed worker environment"
     );
+    let sandbox = c
+        .request("sandbox.status", json!({}))
+        .unwrap();
+    if sandbox["available"] == true {
+        assert!(
+            !repo.join("escape.txt").exists(),
+            "sandbox allowed worker write outside worktree"
+        );
+    } else {
+        assert!(!sandbox["degradedReasons"].as_array().unwrap().is_empty());
+    }
     let _ = c.request("worker.stop", json!({ "memberId": member_id, "graceMs": 500 }));
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();

@@ -758,16 +758,21 @@ fn run_worker_once(
         eprintln!("tango-swarm-runtime: task start rejected: {error}");
         return EXIT_ERROR;
     }
+    let risk = assignment["risk"].as_str().unwrap_or("low").to_string();
+    let sandbox_status = tango_swarm::sandbox::status();
+    if risk == "high" && !sandbox_status.available {
+        let reason =
+            "high-risk task refused: OS-enforced sandbox is unavailable on this platform";
+        let _ = client.request(
+            "task.fail",
+            json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+        );
+        eprintln!("tango-swarm-runtime: {reason}");
+        return EXIT_ERROR;
+    }
     let output = {
-        #[cfg(windows)]
-        let mut process = std::process::Command::new("cmd");
-        #[cfg(windows)]
-        process.args(["/C", command]);
-        #[cfg(not(windows))]
-        let mut process = std::process::Command::new("/bin/sh");
-        #[cfg(not(windows))]
-        process.args(["-c", command]);
-        process
+        let (mut process, confined) = tango_swarm::sandbox::shell_command(command, &cwd);
+        let output = process
             .current_dir(&cwd)
             .env("TANGO_SWARM_ID", swarm_id)
             .env("TANGO_MEMBER_ID", member_id)
@@ -775,8 +780,18 @@ fn run_worker_once(
             .env("TANGO_LEASE_ID", &lease_id)
             .env("TANGO_FENCING_TOKEN", fencing_token.to_string())
             .env("TANGO_WORKTREE", &cwd)
-            .output()
+            .env(
+                "TANGO_SANDBOX_BACKEND",
+                if confined {
+                    sandbox_status.backend.clone()
+                } else {
+                    "none".to_string()
+                },
+            )
+            .output();
+        (output, confined)
     };
+    let (output, confined) = output;
     let output = match output {
         Ok(output) => output,
         Err(error) => {
@@ -808,6 +823,12 @@ fn run_worker_once(
                 "stdout": truncate_text(&stdout, 32 * 1024),
                 "stderr": truncate_text(&stderr, 8 * 1024),
                 "command": command,
+                "sandbox": {
+                    "confined": confined,
+                    "backend": sandbox_status.backend,
+                    "available": sandbox_status.available,
+                    "degradedReasons": sandbox_status.degraded_reasons,
+                },
             },
         });
         if let Err(error) = client.request("deliverable.add", deliverable) {
