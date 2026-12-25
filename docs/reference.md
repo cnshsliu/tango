@@ -654,8 +654,11 @@ persisted coordination (`background-state.json`) before the frame goes out, and 
 carries that same `unread` answer — a done `continue` result (folded into the model's next
 turn), a `/subagent`/`task` worker (its summary is written back into the session) and a stop go
 straight to History with `unread: false`. The TUI takes the frame's `unread` as given (never
-dropping a persisted marker the cache already holds), shows an unread row in 新的完成 with
-`BG ✓1` on the input rule, and `background_list`/`background_show` carry `unread: true` too, so a
+dropping a persisted marker the cache already holds), shows an unread row in 新的完成, counts it
+in the input rule's `BG` label — `BG ▶2 · ✗1 · ✓1`: running tasks everywhere, then this
+directory's unread failures (`✗`) and unhandled `notify` completions (`✓`), whichever are
+non-zero, joined by `·` (foldable `continue` results are left to the `⏳` status line) — and
+`background_list`/`background_show` carry `unread: true` too, so a
 TUI cache refresh (`d`, `/tasks`, a new `/bg`) and a serve/TUI restart keep the marker.
 Unread changes only on such a live finish and on an explicit `background_mark_read` (the row's
 已读 / `r`, which clears the cache and the badge at once and both the memory marker and the file).

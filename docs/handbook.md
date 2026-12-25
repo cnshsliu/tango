@@ -367,9 +367,12 @@ instead of tearing down the running round; the same check runs again when serve'
 so a turn started while the resolve was in flight cancels the switch too (`回合进行中，已取消切换会话`)
 instead of killing the round that just began. A row missing the thing an action needs (no log file,
 no session, no worktree) says so in a quiet notice and sends nothing. The same list drives the
-`BG 2` / `BG ✓1` label on the input rule — the running count everywhere (running ignores the
-directory filter, like the panel), then unread finished ones in this directory, exactly what the
-panel's unread section shows by default; `d` widens the panel, not the badge. Click the label to
+`BG ▶2 · ✗1` label on the input rule: how many tasks are running everywhere (running ignores
+the directory filter, like the panel), then what finished and asks for your attention in this
+directory — `✗` failures, `✓` unhandled `notify` results, exactly what the panel's unread
+section shows by default; whichever counts are non-zero show, separated by `·`, and a finish that
+simply folds into the model's next turn is not in the label (the `⏳` status line speaks for
+those). `d` widens the panel, not the badge. Click the label to
 open the Center. `/stop <id or uid>` resolves through the same list, so it and the panel's 停止
 send the same request: an exact uid wins, a display id several rows share stops the running row
 when exactly one is running, and when that is ambiguous nothing is stopped — the notice points to
@@ -421,9 +424,10 @@ into the model's next turn, a `/subagent` or `task` worker writes its summary ba
 session, and a stop is your own doing — no `• `, no 已读 button, no badge count. Serve decides
 this when it emits the `finished` frame, stamps the frame's item with the answer and persists
 the marker (`background-state.json`), so a cache refresh (`d`, `/tasks`, a new `/bg`) or a
-serve/TUI restart keeps the `BG ✓` badge and the row's unread state. Only a live finish can
+serve/TUI restart keeps the row's unread state and its count in the `BG` label (`✗n` for
+failures, `✓n` for unhandled `notify` results, alongside `▶n` while work runs). Only a live finish can
 become unread: a finished frame for old history at startup updates the cache quietly, with no
-unread mark, no `✓` badge and no notice; and a repeated finished frame for the same uid adds no
+unread mark, no badge count and no notice; and a repeated finished frame for the same uid adds no
 second notice and never re-marks a row you already read. Mark a row read with its 已读 button (or
 `r` in `/tasks`): the cache and the badge clear at once and `background_mark_read` goes out with
 the uid.

@@ -5884,28 +5884,58 @@ impl App {
     /// `background_all_dirs` does not widen the badge: it describes the view you get
     /// by clicking it. Running is counted separately and globally, because the panel
     /// never hides running either.
-    fn background_unread_count(&self) -> usize {
-        self.background_items
-            .values()
-            .filter(|i| i.status != BgStatus::Running && i.unread)
-            .filter(|i| match &self.serve_cwd {
-                Some(cwd) => i.cwd == cwd.to_string_lossy(),
-                None => true,
-            })
-            .count()
+    ///
+    /// Returns `(failed, finished)` unread counts in this directory: a failed row draws
+    /// `✗`, every other unread finish (an unhandled `notify` completion) draws `✓`.
+    fn background_attention_counts(&self) -> (usize, usize) {
+        let mut failed = 0;
+        let mut finished = 0;
+        for i in self.background_items.values() {
+            if i.status == BgStatus::Running || !i.unread {
+                continue;
+            }
+            if let Some(cwd) = &self.serve_cwd {
+                if i.cwd != cwd.to_string_lossy() {
+                    continue;
+                }
+            }
+            if i.status == BgStatus::Failed {
+                failed += 1;
+            } else {
+                finished += 1;
+            }
+        }
+        (failed, finished)
     }
 
-    /// The BG label on the input rule: running count first, then unread finished ones.
+    /// The BG label on the input rule: what opening the Center would show you — how many
+    /// tasks are running (everywhere) and how many finished ones ask for your attention
+    /// (`✗` failures, `✓` unhandled `notify` results in this directory), e.g.
+    /// `BG ▶2 · ✗1`. A finish that simply folds into the model's next turn is not counted
+    /// here; the `⏳` status line speaks for those.
     fn background_badge_text(&self) -> Option<String> {
         let running = self.background_running_count();
+        let (failed, finished) = self.background_attention_counts();
+        let (play, cross, tick) = if self.ascii {
+            ("*", "x", "v")
+        } else {
+            ("▶", "✗", "✓")
+        };
+        let mut parts: Vec<String> = Vec::new();
         if running > 0 {
-            return Some(format!("BG {running}"));
+            parts.push(format!("{play}{running}"));
         }
-        let unread = self.background_unread_count();
-        if unread > 0 {
-            return Some(format!("BG ✓{unread}"));
+        if failed > 0 {
+            parts.push(format!("{cross}{failed}"));
         }
-        None
+        if finished > 0 {
+            parts.push(format!("{tick}{finished}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("BG {}", parts.join(" · ")))
+        }
     }
 
     fn background_badge_visible(&self) -> bool {
@@ -36821,7 +36851,7 @@ mod tests {
             ], "running": 1, "unread": 0}}),
             &mut serve,
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
 
         // /tasks asks for the unified list; its reply opens the Background Center
         app.run_slash("/tasks", &mut serve);
@@ -37164,7 +37194,7 @@ mod tests {
         );
         assert_eq!(
             app.background_badge_text().as_deref(),
-            Some("BG 1"),
+            Some("BG ▶1"),
             "the badge still counts it"
         );
 
@@ -37375,7 +37405,7 @@ mod tests {
         );
         assert_eq!(
             app.background_badge_text().as_deref(),
-            Some("BG 2"),
+            Some("BG ▶2"),
             "two running → the count"
         );
         // one done unread: the badge flips to the unread count (nothing runs any more)
@@ -37386,10 +37416,27 @@ mod tests {
         // read: no badge again
         app.background_items.get_mut("task:a").unwrap().unread = false;
         assert_eq!(app.background_badge_text(), None);
-        // a failed read item is a finished one too: unread wins
+        // a failed unread item counts as ✗, not ✓
         app.background_items.get_mut("task:a").unwrap().status = BgStatus::Failed;
         app.background_items.get_mut("task:a").unwrap().unread = true;
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✗1"));
+        // running and attention counts show together: `BG ▶n · ✗m · ✓k`
+        app.background_items.get_mut("process:1:2").unwrap().status = BgStatus::Running;
+        app.background_items.insert(
+            "task:b".into(),
+            serde_json::from_value::<BgWorkItem>(json!({
+                "uid": "task:b", "id": "b", "kind": "bg", "title": "通知我", "cwd": "/w",
+                "status": "done", "startedAt": "2026-12-19T00:00:00Z",
+                "unread": true, "onComplete": "notify"
+            }))
+            .unwrap(),
+        );
+        app.serve_cwd = Some("/w".into());
+        assert_eq!(
+            app.background_badge_text().as_deref(),
+            Some("BG ▶1 · ✗1 · ✓1"),
+            "running first, then failures, then notify results"
+        );
     }
 
     #[test]
@@ -37421,7 +37468,7 @@ mod tests {
             "the open request was consumed by its own reply"
         );
         // the badge cache is filled too, so the rule shows the running count
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         // a failed list does not open anything
         let mut app2 = App::new();
         let mut serve2 = Serve::mock();
@@ -37474,7 +37521,7 @@ mod tests {
             !app.background_manage,
             "existing work shows in the badge without a prompt"
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
     }
 
     /// The open intent rides its own request: hello's cache-only refresh (slow or not)
@@ -37511,7 +37558,7 @@ mod tests {
             !app.background_manage,
             "a cache-only reply never opens the panel"
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         assert!(app.viewer.is_none());
         // B lands: now the panel opens
         app.frame(
@@ -37654,7 +37701,7 @@ mod tests {
             "a cache-only refresh never clears the viewer"
         );
         assert!(app.background_manage, "and never opens or closes the panel");
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
     }
 
     /// An id the item model has never cached keeps the old registry stop (`stop_task`,
@@ -37671,7 +37718,7 @@ mod tests {
             ))
             .unwrap(),
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         // t9 is in no registry row of this cache: the old path stops it
         app.run_slash("/stop t9", &mut serve);
         let sent: Value = serde_json::from_str(serve.sent.last().unwrap()).unwrap();
@@ -37944,7 +37991,7 @@ mod tests {
         assert_eq!(app.background_sel, 0);
         assert_eq!(
             app.background_badge_text().as_deref(),
-            Some("BG 1"),
+            Some("BG ▶1"),
             "a remote finished item is no running count"
         );
     }
@@ -37975,7 +38022,7 @@ mod tests {
             ], "running": 1, "unread": 0}}),
             &mut serve,
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         // a broken envelope lands: the previous cache survives
         app.frame(
             json!({"type": "result", "id": a["id"], "ok": true, "data": {"running": 1}}),
@@ -37985,7 +38032,7 @@ mod tests {
             app.background_items.contains_key("task:m1"),
             "the bad envelope did not wipe the cache"
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         assert!(
             app.lines
                 .iter()
@@ -38110,8 +38157,8 @@ mod tests {
         app.serve_cwd = Some("/w".into());
         assert_eq!(
             app.background_badge_text().as_deref(),
-            Some("BG 1"),
-            "a running item anywhere outranks unread finished"
+            Some("BG ▶1 · ✓1"),
+            "a running item anywhere shows beside this directory's unread finish"
         );
     }
 
@@ -38397,8 +38444,8 @@ mod tests {
         );
         assert_eq!(
             app.background_badge_text().as_deref(),
-            Some("BG 1"),
-            "nothing unread any more — the running count takes over"
+            Some("BG ▶1"),
+            "nothing unread any more — the running count stays"
         );
 
         // s stops the running row
@@ -38649,10 +38696,10 @@ mod tests {
         let rule: String = (0..100u16)
             .map(|x| term.backend().buffer()[(x, rect.y)].symbol())
             .collect();
-        assert!(rule.contains("BG 2"), "the running count shows: {rule}");
+        assert!(rule.contains("BG ▶2"), "the running count shows: {rule}");
         // CJK glyphs take two cells: compare on the space-collapsed rule
         let tight = rule.replace(' ', "");
-        let bg_at = tight.find("BG2").expect("BG 2 in the rule");
+        let bg_at = tight.find("BG▶2").expect("BG ▶2 in the rule");
         let next_at = tight.find("下一步").expect("下一步 in the rule");
         assert!(bg_at < next_at, "the BG span sits before 下一步: {tight}");
         assert_eq!(label, RuleLabel::Background);
@@ -38684,7 +38731,7 @@ mod tests {
         let rule: String = (0..100u16)
             .map(|x| term.backend().buffer()[(x, app.input_area.y)].symbol())
             .collect();
-        assert!(rule.contains("BG 1"), "busy rule carries the badge: {rule}");
+        assert!(rule.contains("BG ▶1"), "busy rule carries the badge: {rule}");
     }
 
     /// A started frame lands in the cache and raises the running badge at once — no
@@ -38709,7 +38756,7 @@ mod tests {
             !it.unread,
             "a running item is never unread"
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         assert!(
             serve.sent.is_empty(),
             "no prompt went out for a frame: {:?}",
@@ -38737,7 +38784,7 @@ mod tests {
                 "pendingReconcile": true}),
             &mut serve,
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         let mut fin = bg_item("task:t8b", "t8b", "bg", "补完发布说明", "/w", "done");
         fin["unread"] = json!(true);
         app.frame(
@@ -38772,14 +38819,15 @@ mod tests {
             serve.sent
         );
 
-        // a failed finish gets ✗ the same way (serve stamps failures unread), and running
-        // outranks unread on the badge
+        // a failed finish gets ✗ the same way (serve stamps failures unread), and the
+        // running count shows beside the unread result instead of replacing it:
+        // `BG ▶1 · ✓1` while it runs, then `BG ✗1 · ✓1`
         app.frame(
             json!({"type": "background", "event": "started",
                 "item": bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "running")}),
             &mut serve,
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1 · ✓1"));
         let mut failed_fin = bg_item("task:t8f", "t8f", "bg", "部署预发", "/w", "failed");
         failed_fin["unread"] = json!(true);
         app.frame(
@@ -38798,7 +38846,7 @@ mod tests {
             failed[0].text
         );
         assert!(failed[0].text.contains("部署预发"));
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✓2"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ✗1 · ✓1"));
         assert!(serve.sent.is_empty());
     }
 
@@ -38815,7 +38863,7 @@ mod tests {
                 "item": bg_item("process:7:700", "p7", "process", "npm test", "/w", "running")}),
             &mut serve,
         );
-        assert_eq!(app.background_badge_text().as_deref(), Some("BG 1"));
+        assert_eq!(app.background_badge_text().as_deref(), Some("BG ▶1"));
         app.frame(
             json!({"type": "background", "event": "finished",
                 "item": bg_item("process:7:700", "p7", "process", "npm test", "/w", "done")}),
