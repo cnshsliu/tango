@@ -34,6 +34,7 @@ pub struct HttpRequest<'a> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
+    pub scheme: String,
     pub host: String,
     pub port: u16,
     pub path: String,
@@ -41,9 +42,14 @@ pub struct ParsedUrl {
 }
 
 pub fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "only plain http:// URLs are supported by the broker proxy".to_string())?;
+    let (scheme, rest) = if let Some(rest) = url.strip_prefix("http://") {
+        ("http", rest)
+    } else if let Some(rest) = url.strip_prefix("https://") {
+        ("https", rest)
+    } else {
+        return Err("only http:// and https:// URLs are supported by the broker proxy".into());
+    };
+    let default_port = if scheme == "https" { 443 } else { 80 };
     let (authority, path) = match rest.find('/') {
         Some(index) => (&rest[..index], &rest[index..]),
         None => (rest, "/"),
@@ -60,7 +66,7 @@ pub fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
             .ok_or_else(|| "invalid IPv6 host".to_string())?;
         let port = match rest.strip_prefix(':') {
             Some(port) => port.parse::<u16>().map_err(|_| "invalid port".to_string())?,
-            None => 80,
+            None => default_port,
         };
         (host.to_string(), port)
     } else if let Some((host, port_text)) = authority.rsplit_once(':') {
@@ -69,17 +75,18 @@ pub fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
             .map_err(|_| "invalid port".to_string())?;
         (host.to_string(), port)
     } else {
-        (authority.to_string(), 80)
+        (authority.to_string(), default_port)
     };
     if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c == '/') {
         return Err("invalid host".into());
     }
-    let host_header = if port == 80 {
+    let host_header = if port == default_port {
         host.clone()
     } else {
         format!("{host}:{port}")
     };
     Ok(ParsedUrl {
+        scheme: scheme.to_string(),
         host,
         port,
         path: path.to_string(),
@@ -88,11 +95,14 @@ pub fn parse_http_url(url: &str) -> Result<ParsedUrl, String> {
 }
 
 pub fn host_allowed(allowed_hosts: &[String], parsed: &ParsedUrl) -> bool {
+    let default_port = if parsed.scheme == "https" { 443 } else { 80 };
+    let host_port = format!("{}:{}", parsed.host, parsed.port);
     allowed_hosts.iter().any(|entry| {
         let entry = entry.trim();
         entry == parsed.host
             || entry == parsed.host_header
-            || (entry == parsed.host && parsed.port == 80)
+            || entry == host_port
+            || (entry == parsed.host && parsed.port == default_port)
     })
 }
 
@@ -113,6 +123,20 @@ pub fn perform_http(request: &HttpRequest<'_>) -> Result<HttpReply, String> {
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         return Err(format!("unsupported HTTP method {method}"));
     }
+    let body = request.body.unwrap_or("");
+    let injected = request
+        .header_format
+        .replace("{value}", request.secret_value);
+    if injected.contains('\r') || injected.contains('\n') {
+        return Err("injected header value must be single-line".into());
+    }
+    let inject_header = !request.header_name.is_empty() && !request.secret_value.is_empty();
+    if inject_header && request.header_name.contains(['\r', '\n', ':']) {
+        return Err("invalid inject header name".into());
+    }
+    if parsed.scheme == "https" {
+        return perform_https(&parsed, &method, body, request, inject_header, &injected);
+    }
     let address = format!("{}:{}", parsed.host, parsed.port);
     let mut addrs = address
         .to_socket_addrs()
@@ -124,21 +148,11 @@ pub fn perform_http(request: &HttpRequest<'_>) -> Result<HttpReply, String> {
         .map_err(|e| format!("connect {address}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let body = request.body.unwrap_or("");
-    let injected = request
-        .header_format
-        .replace("{value}", request.secret_value);
-    if injected.contains('\r') || injected.contains('\n') {
-        return Err("injected header value must be single-line".into());
-    }
     let mut head = format!(
         "{method} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nAccept: */*\r\n",
         parsed.path, parsed.host_header
     );
-    if !request.header_name.is_empty() && !request.secret_value.is_empty() {
-        if request.header_name.contains(['\r', '\n', ':']) {
-            return Err("invalid inject header name".into());
-        }
+    if inject_header {
         head.push_str(&format!("{}: {}\r\n", request.header_name, injected));
     }
     if !body.is_empty() || matches!(method.as_str(), "POST" | "PUT" | "PATCH") {
@@ -201,4 +215,83 @@ pub fn perform_http(request: &HttpRequest<'_>) -> Result<HttpReply, String> {
         content_type,
         body: truncate(body, 64 * 1024),
     })
+}
+
+fn perform_https(
+    parsed: &ParsedUrl,
+    method: &str,
+    body: &str,
+    request: &HttpRequest<'_>,
+    inject_header: bool,
+    injected: &str,
+) -> Result<HttpReply, String> {
+    // Redirects are deliberately not followed: a 3xx back to a host outside allowedHosts would
+    // bypass the allowlist and leak the injected credential.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(10))
+        .timeout_write(Duration::from_secs(5))
+        .redirects(0)
+        .build();
+    let mut req = agent.request(method, request.url).set("Accept", "*/*");
+    if inject_header {
+        req = req.set(request.header_name, injected);
+    }
+    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req = req.set("Content-Type", "application/json");
+    }
+    let response = if body.is_empty() && matches!(method, "GET" | "DELETE") {
+        match req.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => return Err(format!("https request to {} failed: {error}", parsed.host)),
+        }
+    } else {
+        match req.send_bytes(body.as_bytes()) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => return Err(format!("https request to {} failed: {error}", parsed.host)),
+        }
+    };
+    let status = response.status();
+    let content_type = response.header("content-type").unwrap_or("").to_string();
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read https response: {e}"))?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("response exceeds 1 MiB broker limit".into());
+    }
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Ok(HttpReply {
+        status,
+        content_type,
+        body: truncate(&text, 64 * 1024),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_urls_parse_and_allowlist_is_scheme_aware() {
+        let parsed = parse_http_url("https://api.example.com/v1/items?x=1").unwrap();
+        assert_eq!(parsed.scheme, "https");
+        assert_eq!(parsed.host, "api.example.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.host_header, "api.example.com");
+        assert!(host_allowed(&["api.example.com".into()], &parsed));
+        assert!(!host_allowed(&["api.example.com:80".into()], &parsed));
+        assert!(host_allowed(&["api.example.com:443".into()], &parsed));
+        let custom = parse_http_url("https://api.example.com:8443/x").unwrap();
+        assert_eq!(custom.port, 8443);
+        assert_eq!(custom.host_header, "api.example.com:8443");
+        assert!(host_allowed(&["api.example.com:8443".into()], &custom));
+        assert!(parse_http_url("ftp://example.com/").is_err());
+        assert!(parse_http_url("https://user:pass@example.com/").is_err());
+        assert!(parse_http_url("http://127.0.0.1:8080/a").is_ok());
+    }
 }

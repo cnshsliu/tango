@@ -852,11 +852,11 @@ Approvals). Runtime-managed workers can be launched with `worker.spawn` / stoppe
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
 commands in worktrees with fenced leases and renews them while commands execute. The desktop
 window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
-Bearer, CSP restricted to Tauri origins). Still pending: HTTPS/streaming broker proxy support and
-Windows kernel sandbox enforcement; managed worker
-environments are sanitized, broker references never persist/expose values, authorized HTTP broker
-calls inject credentials inside the Runtime, and macOS/Linux workers run under OS-enforced
-write/network confinement with explicit degraded status elsewhere.
+Bearer, CSP restricted to Tauri origins). Managed worker environments are sanitized, broker
+references never persist/expose values, authorized HTTP/HTTPS broker requests inject credentials
+only inside the Runtime with redirects disabled and bounded responses, and macOS/Linux workers run
+under OS-enforced write/network confinement with explicit degraded status elsewhere (Windows
+kernel sandbox enforcement remains pending).
 
 ## Using Tango inside an editor (ACP)
 

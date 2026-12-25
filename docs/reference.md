@@ -1588,14 +1588,16 @@ rows, backups or Worker environments, and there is no protocol method returning 
 reference.
 
 `broker.request {secretName, swarmId, memberId, taskId?, url, method?, body?, idempotencyKey?}`
-performs an outbound plain-HTTP request inside the Runtime process: it validates the member
+performs an outbound HTTP or HTTPS request inside the Runtime process: it validates the member
 belongs to the Swarm and has the `network` capability, enforces the secret's `allowedHosts`
 allowlist and optional Swarm scope, records an Action Ledger intent (`actionKind: "broker.http"`,
 `risk: "idempotent_write"`) before dispatch, injects `injectHeader` using `injectFormat`
 (default `Authorization: Bearer {value}`), updates the ledger to succeeded/failed, emits
 redacted `broker.completed`/`broker.failed` events, and returns `{ok, actionId, status,
-contentType, body}` without ever echoing the secret or request headers. The current proxy supports
-plain `http://` URLs (HTTPS termination remains future work).
+contentType, body}` without ever echoing the secret or request headers. Both `http://` and
+`https://` URLs are supported; HTTPS uses rustls with certificate verification and a fixed timeout,
+redirects are never followed (preventing allowlist bypass/credential leakage), responses are
+bounded to 1 MiB, and host allowlist matching accounts for each scheme's default port.
 
 ### Acceptance drills
 
