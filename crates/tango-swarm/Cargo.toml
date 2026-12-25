@@ -20,6 +20,10 @@ path = "tests/support/config_paths.rs"
 name = "store_events"
 path = "tests/support/store_events.rs"
 
+[[test]]
+name = "objects"
+path = "tests/support/objects.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

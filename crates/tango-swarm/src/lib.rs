@@ -6,6 +6,7 @@
 pub mod cli;
 pub mod config;
 pub mod events;
+pub mod objects;
 pub mod paths;
 pub mod store;
 pub mod util;
