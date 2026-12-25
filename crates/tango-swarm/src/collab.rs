@@ -1,0 +1,2413 @@
+//! Phase 1 M1 collaboration domain: swarms, members, task graph, automatic
+//! dispatch, leases/fencing, deliverables, quality gates, messages, acceptance
+//! tracking, handoffs and the Action Ledger. All mutations run inside the
+//! Engine's `BEGIN IMMEDIATE` transaction with their events.
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde_json::{json, Value};
+
+use crate::events::NewEvent;
+use crate::protocol::{ErrorCode, RpcError};
+use crate::util::uuid_v4;
+
+const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
+const MAX_RECURSION_DEPTH: i64 = 3;
+
+pub fn is_read_method(method: &str) -> bool {
+    matches!(
+        method,
+        "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
+            | "action.list" | "handoff.list" | "coordinator.status"
+    )
+}
+
+pub fn is_write_method(method: &str) -> bool {
+    matches!(
+        method,
+        "swarm.create"
+            | "swarm.pause"
+            | "swarm.resume"
+            | "swarm.cancel"
+            | "swarm.setBudget"
+            | "member.add"
+            | "member.setStatus"
+            | "task.create"
+            | "task.dispatch"
+            | "task.progress"
+            | "task.complete"
+            | "task.fail"
+            | "task.review"
+            | "task.release"
+            | "lease.renew"
+            | "member.heartbeat"
+            | "deliverable.add"
+            | "acceptance.evaluate"
+            | "message.send"
+            | "action.begin"
+            | "action.update"
+            | "handoff.create"
+            | "handoff.acknowledge"
+    )
+}
+
+fn invalid(message: impl Into<String>) -> RpcError {
+    RpcError::invalid_request(message)
+}
+
+fn conflict(message: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::Conflict, message)
+}
+
+fn not_found(message: impl Into<String>) -> RpcError {
+    RpcError::new(ErrorCode::NotFound, message)
+}
+
+fn internal(error: impl std::fmt::Display) -> RpcError {
+    RpcError::new(ErrorCode::Internal, format!("collaboration query failed: {error}"))
+}
+
+fn obj(params: &Value) -> Result<&serde_json::Map<String, Value>, RpcError> {
+    params
+        .as_object()
+        .ok_or_else(|| invalid("params must be an object"))
+}
+
+fn req_str<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Result<&'a str, RpcError> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| invalid(format!("{key} must be a non-empty string")))
+}
+
+fn opt_str<'a>(object: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    object.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
+fn string_list(value: Option<&Value>, key: &str) -> Result<Vec<String>, RpcError> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid(format!("{key} must contain non-empty strings")))?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        Some(_) => Err(invalid(format!("{key} must be an array of strings"))),
+    }
+}
+
+fn opt_i64(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+    default: i64,
+) -> Result<i64, RpcError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_i64()
+            .ok_or_else(|| invalid(format!("{key} must be an integer"))),
+    }
+}
+
+fn opt_f64(object: &serde_json::Map<String, Value>, key: &str, default: f64) -> Result<f64, RpcError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or_else(|| invalid(format!("{key} must be a non-negative number"))),
+    }
+}
+
+fn json_array(list: &[String]) -> String {
+    serde_json::to_string(list).unwrap_or_else(|_| "[]".to_string())
+}
+
+fn parse_json(text: &str) -> Value {
+    serde_json::from_str(text).unwrap_or(Value::Null)
+}
+
+fn tx_err(error: rusqlite::Error) -> RpcError {
+    internal(error)
+}
+
+/// Executes one write method inside the Engine transaction.
+pub fn handle(
+    tx: &Transaction<'_>,
+    method: &str,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    match method {
+        "swarm.create" => create_swarm(tx, params, now_ms),
+        "swarm.pause" => pause_swarm(tx, params, now_ms),
+        "swarm.resume" => resume_swarm(tx, params, now_ms),
+        "swarm.cancel" => cancel_swarm(tx, params, now_ms),
+        "swarm.setBudget" => set_budget(tx, params, now_ms),
+        "member.add" => add_member(tx, params, now_ms),
+        "member.setStatus" => set_member_status(tx, params, now_ms),
+        "task.create" => create_task(tx, params, now_ms),
+        "task.dispatch" => dispatch(tx, params, now_ms),
+        "task.progress" => task_progress(tx, params, now_ms),
+        "task.complete" => complete_task(tx, params, now_ms),
+        "task.fail" => fail_task(tx, params, now_ms),
+        "task.review" => review_task(tx, params, now_ms),
+        "task.release" => release_task(tx, params, now_ms),
+        "lease.renew" => renew_lease(tx, params, now_ms),
+        "member.heartbeat" => heartbeat(tx, params, now_ms),
+        "deliverable.add" => add_deliverable(tx, params, now_ms),
+        "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms),
+        "message.send" => send_message(tx, params, now_ms),
+        "action.begin" => begin_action(tx, params, now_ms),
+        "action.update" => update_action(tx, params, now_ms),
+        "handoff.create" => create_handoff(tx, params, now_ms),
+        "handoff.acknowledge" => acknowledge_handoff(tx, params, now_ms),
+        _ => Err(not_found(format!("method not found: {method}"))),
+    }
+}
+
+/// Executes one read-only method against the Engine connection.
+pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, RpcError> {
+    match method {
+        "swarm.get" => get_swarm(conn, params),
+        "swarm.list" => list_swarms(conn),
+        "task.list" => list_tasks(conn, params),
+        "task.get" => get_task(conn, params),
+        "message.list" => list_messages(conn, params),
+        "action.list" => list_actions(conn, params),
+        "handoff.list" => list_handoffs(conn, params),
+        "coordinator.status" => coordinator_status(conn, params),
+        _ => Err(not_found(format!("method not found: {method}"))),
+    }
+}
+
+fn swarm_exists(tx: &Transaction<'_>, id: &str) -> Result<bool, RpcError> {
+    tx.query_row("SELECT COUNT(*) FROM swarms WHERE id=?1", params![id], |r| {
+        r.get::<_, i64>(0)
+    })
+    .map(|n| n > 0)
+    .map_err(internal)
+}
+
+fn create_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let goal = req_str(object, "goal")?;
+    let autonomy = match opt_str(object, "autonomy").unwrap_or("guarded") {
+        "guarded" => "guarded",
+        "autonomous" => "autonomous",
+        "supervised" => "supervised",
+        other => return Err(invalid(format!("unknown autonomy {other:?}"))),
+    };
+    let topology = opt_str(object, "topology").unwrap_or("adaptiveHybrid");
+    let budget_cny = opt_f64(object, "budgetCny", 100.0)?;
+    let max_members = opt_i64(object, "maxMembers", 16)?;
+    let max_concurrency = opt_i64(object, "maxConcurrency", 4)?;
+    let max_attempts = opt_i64(object, "maxAttempts", 3)?;
+    if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
+        return Err(invalid("limits must be positive integers"));
+    }
+    let parent_id = opt_str(object, "parentSwarmId").map(str::to_string);
+    let mut depth = 0i64;
+    if let Some(parent) = &parent_id {
+        let parent_depth: Option<i64> = tx
+            .query_row(
+                "SELECT recursion_depth FROM swarms WHERE id=?1",
+                params![parent],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some(parent_depth) = parent_depth else {
+            return Err(not_found("parent swarm not found"));
+        };
+        depth = parent_depth + 1;
+        if depth > MAX_RECURSION_DEPTH {
+            return Err(conflict("recursion depth limit exceeded"));
+        }
+    }
+    let id = format!("sw-{}", uuid_v4());
+    let criteria = match object.get("acceptance") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(invalid("acceptance must be an array")),
+    };
+    let mut normalized = Vec::new();
+    let mut criteria_events = Vec::new();
+    for (index, item) in criteria.iter().enumerate() {
+        let criterion_obj = item
+            .as_object()
+            .ok_or_else(|| invalid("acceptance criteria must be objects"))?;
+        let text = criterion_obj
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid("acceptance criterion requires non-empty text"))?;
+        let criterion_id = criterion_obj
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("c-{}", index + 1));
+        let required = criterion_obj
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let task_id = criterion_obj
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        normalized.push(json!({
+            "id": criterion_id,
+            "text": text,
+            "required": required,
+            "taskId": task_id,
+        }));
+        criteria_events.push(criterion_id);
+    }
+    let acceptance_json = serde_json::to_string(&normalized)
+        .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
+    let integration_branch = format!("swarm/{id}");
+    tx.execute(
+        "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
+         state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,\
+         integration_branch,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,1,?3,?4,?5,?6,?7,'running',?8,0,?9,?10,?11,?12,?13,?14,?15,?15)",
+        params![
+            id,
+            goal,
+            acceptance_json,
+            autonomy,
+            topology,
+            opt_str(object, "templateId"),
+            object.get("templateVersion").and_then(Value::as_i64),
+            budget_cny,
+            max_members,
+            max_concurrency,
+            max_attempts,
+            depth,
+            parent_id,
+            integration_branch,
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    for criterion_id in &criteria_events {
+        tx.execute(
+            "INSERT INTO acceptance_states(swarm_id,criterion_id,status,evidence_json,updated_at_ms) \
+             VALUES(?1,?2,'pending','{}',?3)",
+            params![id, criterion_id, now_ms],
+        )
+        .map_err(tx_err)?;
+    }
+    let events = vec![NewEvent::new(
+        "swarm.created",
+        json!({
+            "swarmId": id,
+            "goal": goal,
+            "autonomy": autonomy,
+            "topology": topology,
+            "budgetCny": budget_cny,
+            "maxMembers": max_members,
+            "maxConcurrency": max_concurrency,
+            "maxAttempts": max_attempts,
+            "recursionDepth": depth,
+            "parentSwarmId": parent_id,
+            "criteriaIds": criteria_events,
+        }),
+    )];
+    Ok((
+        json!({
+            "swarmId": id,
+            "state": "running",
+            "integrationBranch": integration_branch,
+            "criteria": normalized,
+        }),
+        events,
+    ))
+}
+
+fn swarm_state(tx: &Transaction<'_>, swarm_id: &str) -> Result<(String, f64, f64, i64, i64, i64), RpcError> {
+    tx.query_row(
+        "SELECT state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts FROM swarms WHERE id=?1",
+        params![swarm_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )
+    .optional()
+    .map_err(internal)?
+    .ok_or_else(|| not_found("swarm not found"))
+}
+
+fn add_member(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (state, _budget, _spent, max_members, _max_conc, _max_att) = swarm_state(tx, swarm_id)?;
+    if !matches!(state.as_str(), "running" | "created") {
+        return Err(conflict(format!("swarm is {state}")));
+    }
+    let role = req_str(object, "role")?;
+    let name = req_str(object, "name")?;
+    let kind = match opt_str(object, "kind").unwrap_or("ephemeral") {
+        "persistent" => "persistent",
+        "ephemeral" => "ephemeral",
+        "attached" => "attached",
+        other => return Err(invalid(format!("unknown member kind {other:?}"))),
+    };
+    let count: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE swarm_id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if count >= max_members {
+        return Err(conflict("swarm member limit reached"));
+    }
+    let capabilities = string_list(object.get("capabilities"), "capabilities")?;
+    let allowed_dirs = string_list(object.get("allowedDirs"), "allowedDirs")?;
+    let allowed_tools = string_list(object.get("allowedTools"), "allowedTools")?;
+    let budget_cny = opt_f64(object, "budgetCny", 0.0)?;
+    let id = format!("m-{}", uuid_v4());
+    tx.execute(
+        "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
+         allowed_tools_json,model,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'idle',?10,0,?11,?11)",
+        params![
+            id,
+            swarm_id,
+            role,
+            kind,
+            name,
+            json_array(&capabilities),
+            json_array(&allowed_dirs),
+            json_array(&allowed_tools),
+            opt_str(object, "model"),
+            budget_cny,
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "member.added",
+        json!({
+            "swarmId": swarm_id,
+            "memberId": id,
+            "role": role,
+            "name": name,
+            "kind": kind,
+            "capabilities": capabilities,
+            "model": opt_str(object, "model"),
+        }),
+    )];
+    // A newly joined idle member can immediately take ready work.
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    Ok((
+        json!({ "memberId": id, "status": "idle", "role": role }),
+        events,
+    ))
+}
+
+fn set_member_status(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let member_id = req_str(object, "memberId")?;
+    let status = req_str(object, "status")?;
+    if !matches!(status, "idle" | "paused" | "stopped") {
+        return Err(invalid("status must be idle, paused or stopped"));
+    }
+    let swarm_id: Option<String> = tx
+        .query_row(
+            "SELECT swarm_id FROM swarm_members WHERE id=?1",
+            params![member_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(swarm_id) = swarm_id else {
+        return Err(not_found("member not found"));
+    };
+    if status == "stopped" || status == "paused" {
+        tx.execute(
+            "UPDATE task_leases SET status='revoked', ended_at_ms=?1 \
+             WHERE member_id=?2 AND status='active'",
+            params![now_ms, member_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE tasks SET status='paused', updated_at_ms=?1 \
+             WHERE assignee_member_id=?2 AND status IN ('assigned','in_progress','review')",
+            params![now_ms, member_id],
+        )
+        .map_err(tx_err)?;
+    }
+    tx.execute(
+        "UPDATE swarm_members SET status=?1, updated_at_ms=?2 WHERE id=?3",
+        params![status, now_ms, member_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "member.status_changed",
+        json!({ "swarmId": swarm_id, "memberId": member_id, "status": status }),
+    )];
+    if status == "idle" {
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    }
+    Ok((json!({ "memberId": member_id, "status": status }), events))
+}
+
+fn create_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (state, _budget, _spent, _max_members, _max_conc, swarm_max_attempts) =
+        swarm_state(tx, swarm_id)?;
+    if !matches!(state.as_str(), "running" | "created") {
+        return Err(conflict(format!("swarm is {state}")));
+    }
+    let title = req_str(object, "title")?;
+    let description = opt_str(object, "description").unwrap_or("");
+    let risk = match opt_str(object, "risk").unwrap_or("low") {
+        "low" => "low",
+        "medium" => "medium",
+        "high" => "high",
+        other => return Err(invalid(format!("unknown risk {other:?}"))),
+    };
+    let max_attempts = match object.get("maxAttempts") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let n = value
+                .as_i64()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("maxAttempts must be a positive integer"))?;
+            if n > swarm_max_attempts {
+                return Err(invalid("task maxAttempts cannot exceed swarm maxAttempts"));
+            }
+            Some(n)
+        }
+    };
+    let priority = opt_i64(object, "priority", 0)?;
+    let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
+    let task_acceptance = match object.get("acceptance") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(invalid("acceptance must be an array")),
+    };
+    let id = format!("t-{}", uuid_v4());
+    let acceptance_json = serde_json::to_string(&task_acceptance)
+        .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
+    tx.execute(
+        "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
+         acceptance_json,required_capabilities_json,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?10)",
+        params![
+            id,
+            swarm_id,
+            title,
+            description,
+            priority,
+            risk,
+            max_attempts,
+            acceptance_json,
+            json_array(&required_caps),
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let depends_on = string_list(object.get("dependsOn"), "dependsOn")?;
+    for dep in &depends_on {
+        if dep == &id {
+            return Err(invalid("task cannot depend on itself"));
+        }
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![dep, swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if exists == 0 {
+            return Err(not_found(format!("dependency task {dep} not found in swarm")));
+        }
+        tx.execute(
+            "INSERT INTO task_dependencies(task_id,depends_on_task_id) VALUES(?1,?2)",
+            params![id, dep],
+        )
+        .map_err(tx_err)?;
+    }
+    let mut events = vec![NewEvent::new(
+        "task.created",
+        json!({
+            "taskId": id,
+            "swarmId": swarm_id,
+            "title": title,
+            "risk": risk,
+            "priority": priority,
+            "dependsOn": depends_on,
+            "requiredCapabilities": required_caps,
+            "maxAttempts": max_attempts,
+        }),
+    )];
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    Ok((
+        json!({ "taskId": id, "status": "pending", "dependsOn": depends_on }),
+        events,
+    ))
+}
+
+fn task_ready(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<bool, RpcError> {
+    let unsatisfied: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_dependencies d JOIN tasks t ON t.id=d.depends_on_task_id \
+             WHERE d.task_id=?1 AND t.status != 'completed'",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok(unsatisfied == 0)
+}
+
+/// Automatic Runtime dispatch: schedules dependency-satisfied tasks onto idle,
+/// capable, budget-eligible members within concurrency and attempt limits.
+fn schedule_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let (state, budget_cny, spent_cny, _max_members, max_concurrency, swarm_max_attempts) =
+        swarm_state(tx, swarm_id)?;
+    if !matches!(state.as_str(), "running" | "created") {
+        return Ok(());
+    }
+    if budget_cny > 0.0 && spent_cny >= budget_cny {
+        events.push(NewEvent::new(
+            "swarm.budget_exhausted",
+            json!({ "swarmId": swarm_id, "spentCny": spent_cny, "budgetCny": budget_cny }),
+        ));
+        return Ok(());
+    }
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let mut available_slots = (max_concurrency - active_leases).max(0);
+
+        let collected: Vec<(String, String, String, String, Option<i64>, i64, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id,title,description,risk,max_attempts,attempt,priority FROM tasks \
+                     WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
+                     ORDER BY priority DESC, created_at_ms ASC, id ASC",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![swarm_id], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        let task_rows = collected;
+
+    for (task_id, _title, _description, _risk, task_max_attempts, attempt, _priority) in task_rows {
+        if !task_ready(tx, &task_id)? {
+            tx.execute(
+                "UPDATE tasks SET status='pending', updated_at_ms=?1 WHERE id=?2 AND status IN ('ready','rework')",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            continue;
+        }
+        let max_attempts = task_max_attempts.unwrap_or(swarm_max_attempts);
+        if attempt >= max_attempts {
+            tx.execute(
+                "UPDATE tasks SET status='paused', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.attempts_exhausted",
+                json!({ "swarmId": swarm_id, "taskId": task_id, "attempts": attempt, "maxAttempts": max_attempts }),
+            ));
+            continue;
+        }
+        if available_slots <= 0 {
+            tx.execute(
+                "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            continue;
+        }
+        let required_caps: Vec<String> = {
+            let raw: String = tx
+                .query_row(
+                    "SELECT required_capabilities_json FROM tasks WHERE id=?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            serde_json::from_str(&raw).unwrap_or_default()
+        };
+        // Eligible: idle member with required capabilities and remaining budget.
+        let members_collected: Vec<(String, String, String, f64, f64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id,capabilities_json,role,budget_cny,spent_cny FROM swarm_members \
+                     WHERE swarm_id=?1 AND status='idle' ORDER BY created_at_ms ASC, id ASC",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![swarm_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        let members = members_collected;
+        let chosen = members.into_iter().find(|(_, caps_json, role, member_budget, member_spent)| {
+            if role == "user" {
+                return false;
+            }
+            if *member_budget > 0.0 && member_spent >= member_budget {
+                return false;
+            }
+            let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
+            required_caps.iter().all(|needed| caps.iter().any(|c| c == needed))
+        });
+        let Some((member_id, _caps, _role, _mb, _ms)) = chosen else {
+            tx.execute(
+                "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.dispatch_waiting",
+                json!({ "swarmId": swarm_id, "taskId": task_id, "reason": "no eligible member" }),
+            ));
+            continue;
+        };
+        let new_attempt = attempt + 1;
+        let next_token: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(fencing_token),0)+1 FROM task_leases",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        let lease_id = format!("l-{}", uuid_v4());
+        let expires_at_ms = now_ms + DEFAULT_LEASE_TTL_MS;
+        tx.execute(
+            "INSERT INTO task_leases(lease_id,task_id,swarm_id,member_id,attempt,fencing_token,\
+             expires_at_ms,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8)",
+            params![
+                lease_id,
+                task_id,
+                swarm_id,
+                member_id,
+                new_attempt,
+                next_token,
+                expires_at_ms,
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "INSERT INTO task_attempts(task_id,member_id,attempt,reason,started_at_ms) \
+             VALUES(?1,?2,?3,?4,?5)",
+            params![task_id, member_id, new_attempt, if attempt == 0 { "initial" } else { "retry" }, now_ms],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE tasks SET status='assigned', assignee_member_id=?1, attempt=?2, lease_id=?3, \
+             updated_at_ms=?4 WHERE id=?5",
+            params![member_id, new_attempt, lease_id, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE swarm_members SET status='busy', updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, member_id],
+        )
+        .map_err(tx_err)?;
+        available_slots -= 1;
+        events.push(NewEvent::new(
+            "task.assigned",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "memberId": member_id,
+                "leaseId": lease_id,
+                "fencingToken": next_token,
+                "attempt": new_attempt,
+                "expiresAtMs": expires_at_ms,
+            }),
+        ));
+        events.push(NewEvent::new(
+            "lease.granted",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "memberId": member_id,
+                "fencingToken": next_token,
+                "attempt": new_attempt,
+                "expiresAtMs": expires_at_ms,
+            }),
+        ));
+    }
+    Ok(())
+}
+
+fn dispatch(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    swarm_state(tx, swarm_id)?;
+    let mut events = Vec::new();
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    Ok((json!({ "swarmId": swarm_id, "dispatchedEvents": events.len() }), events))
+}
+
+struct ActiveLease {
+    lease_id: String,
+    task_id: String,
+    swarm_id: String,
+    member_id: String,
+    attempt: i64,
+    fencing_token: i64,
+    expires_at_ms: i64,
+    task_status: String,
+    assignee: Option<String>,
+}
+
+fn validate_lease(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    fencing_token: i64,
+    now_ms: i64,
+) -> Result<ActiveLease, RpcError> {
+    let row = tx
+        .query_row(
+            "SELECT l.lease_id,l.task_id,l.swarm_id,l.member_id,l.attempt,l.fencing_token,l.expires_at_ms,\
+             t.status,t.assignee_member_id \
+             FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.lease_id=?1",
+            params![lease_id],
+            |r| {
+                Ok(ActiveLease {
+                    lease_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    swarm_id: r.get(2)?,
+                    member_id: r.get(3)?,
+                    attempt: r.get(4)?,
+                    fencing_token: r.get(5)?,
+                    expires_at_ms: r.get(6)?,
+                    task_status: r.get(7)?,
+                    assignee: r.get(8)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("lease not found"))?;
+    let status: String = tx
+        .query_row(
+            "SELECT status FROM task_leases WHERE lease_id=?1",
+            params![lease_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if status != "active" {
+        return Err(conflict("lease is no longer active"));
+    }
+    if row.fencing_token != fencing_token {
+        return Err(conflict("stale lease fencing token"));
+    }
+    if now_ms > row.expires_at_ms {
+        tx.execute(
+            "UPDATE task_leases SET status='expired', ended_at_ms=?1 WHERE lease_id=?2",
+            params![now_ms, lease_id],
+        )
+        .map_err(tx_err)?;
+        return Err(conflict("lease expired"));
+    }
+    let swarm: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![row.swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if matches!(swarm.as_str(), "paused" | "pause_requested" | "cancelled") {
+        return Err(conflict(format!("swarm is {swarm}")));
+    }
+    if row.assignee.as_deref() != Some(row.member_id.as_str()) {
+        return Err(conflict("lease owner no longer owns the task"));
+    }
+    let _ = row.task_status;
+    Ok(row)
+}
+
+fn renew_lease(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let fencing_token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let lease = validate_lease(tx, lease_id, fencing_token, now_ms)?;
+    let ttl = opt_i64(object, "ttlMs", DEFAULT_LEASE_TTL_MS)?;
+    if ttl <= 0 || ttl > 3_600_000 {
+        return Err(invalid("ttlMs must be between 1 and 3600000"));
+    }
+    let expires_at_ms = now_ms + ttl;
+    tx.execute(
+        "UPDATE task_leases SET expires_at_ms=?1 WHERE lease_id=?2",
+        params![expires_at_ms, lease.lease_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET last_heartbeat_ms=?1, updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.member_id],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "lease.renewed",
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "leaseId": lease.lease_id,
+            "memberId": lease.member_id,
+            "fencingToken": lease.fencing_token,
+            "expiresAtMs": expires_at_ms,
+        }),
+    )];
+    Ok((json!({ "leaseId": lease.lease_id, "expiresAtMs": expires_at_ms }), events))
+}
+
+fn heartbeat(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let member_id = req_str(object, "memberId")?;
+    let updated = tx
+        .execute(
+            "UPDATE swarm_members SET last_heartbeat_ms=?1, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, member_id],
+        )
+        .map_err(tx_err)?;
+    if updated == 0 {
+        return Err(not_found("member not found"));
+    }
+    Ok((json!({ "memberId": member_id, "atMs": now_ms }), Vec::new()))
+}
+
+fn add_deliverable(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let swarm_id: String = tx
+        .query_row(
+            "SELECT swarm_id FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("task not found"))?;
+    let kind = req_str(object, "kind")?;
+    let summary = opt_str(object, "summary").unwrap_or("");
+    let digest = opt_str(object, "digest");
+    if let Some(digest) = digest {
+        if !crate::objects::is_valid_digest(digest) {
+            return Err(invalid("digest must be 64 lowercase hex characters"));
+        }
+    }
+    let ref_uri = opt_str(object, "refUri");
+    if digest.is_none() && ref_uri.is_none() && summary.is_empty() {
+        return Err(invalid("deliverable requires digest, refUri or summary"));
+    }
+    let mut member_id = opt_str(object, "memberId").map(str::to_string);
+    if let (Some(lease_id), Some(token)) = (
+        opt_str(object, "leaseId"),
+        object.get("fencingToken").and_then(Value::as_i64),
+    ) {
+        let lease = validate_lease(tx, lease_id, token, now_ms)?;
+        if lease.task_id != task_id {
+            return Err(conflict("lease belongs to a different task"));
+        }
+        member_id = Some(lease.member_id);
+    }
+    let evidence = object
+        .get("evidence")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let id = format!("d-{}", uuid_v4());
+    tx.execute(
+        "INSERT INTO deliverables(id,swarm_id,task_id,member_id,kind,digest,ref_uri,summary,evidence_json,created_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+        params![
+            id,
+            swarm_id,
+            task_id,
+            member_id,
+            kind,
+            digest,
+            ref_uri,
+            summary,
+            evidence.to_string(),
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "deliverable.added",
+        json!({
+            "deliverableId": id,
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "memberId": member_id,
+            "kind": kind,
+            "digest": digest,
+            "refUri": ref_uri,
+        }),
+    )];
+    Ok((json!({ "deliverableId": id }), events))
+}
+
+fn task_progress(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let stage = match opt_str(object, "stage").unwrap_or("progress") {
+        "started" => "started",
+        "progress" => "progress",
+        "blocked" => "blocked",
+        other => return Err(invalid(format!("unknown progress stage {other:?}"))),
+    };
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let status = match stage {
+        "started" => "in_progress",
+        "blocked" => "blocked",
+        _ => "in_progress",
+    };
+    if stage == "started" || stage == "progress" {
+        tx.execute(
+            "UPDATE tasks SET status=?1, updated_at_ms=?2 WHERE id=?3",
+            params![status, now_ms, lease.task_id],
+        )
+        .map_err(tx_err)?;
+    } else {
+        tx.execute(
+            "UPDATE tasks SET status='blocked', updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, lease.task_id],
+        )
+        .map_err(tx_err)?;
+    }
+    let event_kind = if stage == "blocked" {
+        "task.blocked"
+    } else {
+        "task.progress"
+    };
+    let message = opt_str(object, "message").unwrap_or("");
+    let events = vec![NewEvent::new(
+        event_kind,
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "memberId": lease.member_id,
+            "leaseId": lease.lease_id,
+            "attempt": lease.attempt,
+            "stage": stage,
+            "message": message,
+        }),
+    )];
+    Ok((
+        json!({ "taskId": lease.task_id, "status": status, "stage": stage }),
+        events,
+    ))
+}
+
+fn end_lease(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    status: &str,
+    now_ms: i64,
+) -> Result<(), RpcError> {
+    tx.execute(
+        "UPDATE task_leases SET status=?1, ended_at_ms=?2 WHERE lease_id=?3",
+        params![status, now_ms, lease_id],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn complete_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let (risk, task_acceptance): (String, String) = tx
+        .query_row(
+            "SELECT risk,acceptance_json FROM tasks WHERE id=?1",
+            params![lease.task_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    let deliverables: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM deliverables WHERE task_id=?1",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if deliverables == 0 {
+        return Err(conflict("cannot complete task without a deliverable"));
+    }
+    let task_criteria: Vec<Value> = serde_json::from_str(&task_acceptance).unwrap_or_default();
+    if !task_criteria.is_empty() {
+        let failed: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM acceptance_states WHERE swarm_id=?1 AND status='failed'",
+                params![lease.swarm_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        if failed > 0 {
+            return Err(conflict("required acceptance criteria failed"));
+        }
+    }
+    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    tx.execute(
+        "UPDATE task_attempts SET ended_at_ms=?1, result='completed' \
+         WHERE task_id=?2 AND attempt=?3",
+        params![now_ms, lease.task_id, lease.attempt],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.member_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = Vec::new();
+    let final_status = if risk == "low" {
+        tx.execute(
+            "UPDATE tasks SET status='completed', lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, lease.task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.completed",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "memberId": lease.member_id,
+                "attempt": lease.attempt,
+                "deliverables": deliverables,
+            }),
+        ));
+        "completed"
+    } else {
+        tx.execute(
+            "UPDATE tasks SET status='review', lease_id=NULL, review_passed=0, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, lease.task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.review_required",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "risk": risk,
+                "memberId": lease.member_id,
+                "deliverables": deliverables,
+            }),
+        ));
+        "review"
+    };
+    if final_status == "completed" {
+        schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
+        check_swarm_completion(tx, &lease.swarm_id, now_ms, &mut events)?;
+    }
+    Ok((json!({ "taskId": lease.task_id, "status": final_status }), events))
+}
+
+fn fail_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let reason = opt_str(object, "reason").unwrap_or("worker reported failure");
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    let max_attempts: i64 = tx
+        .query_row(
+            "SELECT COALESCE(t.max_attempts, s.max_attempts) FROM tasks t JOIN swarms s ON s.id=t.swarm_id WHERE t.id=?1",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    tx.execute(
+        "UPDATE task_attempts SET ended_at_ms=?1, result='failed', evidence_json=?2 \
+         WHERE task_id=?3 AND attempt=?4",
+        params![now_ms, json!({"reason": reason}).to_string(), lease.task_id, lease.attempt],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.member_id],
+    )
+    .map_err(tx_err)?;
+    let exhausted = lease.attempt >= max_attempts;
+    let status = if exhausted { "paused" } else { "rework" };
+    tx.execute(
+        "UPDATE tasks SET status=?1, lease_id=NULL, assignee_member_id=NULL, updated_at_ms=?2 WHERE id=?3",
+        params![status, now_ms, lease.task_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "task.failed",
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "memberId": lease.member_id,
+            "attempt": lease.attempt,
+            "reason": reason,
+            "exhausted": exhausted,
+        }),
+    )];
+    if exhausted {
+        events.push(NewEvent::new(
+            "task.attempts_exhausted",
+            json!({
+                "swarmId": lease.swarm_id,
+                "taskId": lease.task_id,
+                "attempts": lease.attempt,
+                "maxAttempts": max_attempts,
+            }),
+        ));
+    } else {
+        schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
+    }
+    Ok((json!({ "taskId": lease.task_id, "status": status, "exhausted": exhausted }), events))
+}
+
+fn review_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let reviewer_id = req_str(object, "reviewerMemberId")?;
+    let approved = object
+        .get("approved")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| invalid("approved must be a boolean"))?;
+    let evidence = object.get("evidence").cloned().unwrap_or_else(|| json!({}));
+    let row: Option<(String, String, String, Option<String>, i64, i64)> = tx
+        .query_row(
+            "SELECT swarm_id,status,risk,assignee_member_id,attempt,COALESCE(max_attempts,0) FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, status, risk, assignee, attempt, task_max_attempts)) = row else {
+        return Err(not_found("task not found"));
+    };
+    if status != "review" {
+        return Err(conflict("task is not awaiting review"));
+    }
+    if assignee.as_deref() == Some(reviewer_id) {
+        return Err(conflict("implementer cannot independently review their own work"));
+    }
+    let reviewer_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![reviewer_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if reviewer_exists == 0 {
+        return Err(not_found("reviewer member not found in swarm"));
+    }
+    tx.execute(
+        "UPDATE task_attempts SET evidence_json=?1 WHERE task_id=?2 AND attempt=?3",
+        params![evidence.to_string(), task_id, attempt],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        if approved { "task.reviewed" } else { "task.rework_required" },
+        json!({
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "reviewerMemberId": reviewer_id,
+            "approved": approved,
+            "risk": risk,
+            "evidence": evidence,
+        }),
+    )];
+    if approved {
+        tx.execute(
+            "UPDATE tasks SET status='completed', review_passed=1, reviewed_by=?1, updated_at_ms=?2 WHERE id=?3",
+            params![reviewer_id, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.completed",
+            json!({ "swarmId": swarm_id, "taskId": task_id, "reviewedBy": reviewer_id }),
+        ));
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        check_swarm_completion(tx, &swarm_id, now_ms, &mut events)?;
+        Ok((json!({ "taskId": task_id, "status": "completed" }), events))
+    } else {
+        let max_attempts: i64 = if task_max_attempts > 0 {
+            task_max_attempts
+        } else {
+            tx.query_row(
+                "SELECT max_attempts FROM swarms WHERE id=?1",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?
+        };
+        let exhausted = attempt >= max_attempts;
+        let new_status = if exhausted { "paused" } else { "rework" };
+        tx.execute(
+            "UPDATE tasks SET status=?1, review_passed=0, assignee_member_id=NULL, updated_at_ms=?2 WHERE id=?3",
+            params![new_status, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        if !exhausted {
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        } else {
+            events.push(NewEvent::new(
+                "task.attempts_exhausted",
+                json!({ "swarmId": swarm_id, "taskId": task_id, "attempts": attempt, "maxAttempts": max_attempts }),
+            ));
+        }
+        Ok((json!({ "taskId": task_id, "status": new_status, "exhausted": exhausted }), events))
+    }
+}
+
+fn release_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let lease_id = req_str(object, "leaseId")?;
+    let token = object
+        .get("fencingToken")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+    let lease = validate_lease(tx, lease_id, token, now_ms)?;
+    end_lease(tx, &lease.lease_id, "released", now_ms)?;
+    tx.execute(
+        "UPDATE tasks SET status='rework', assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.task_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, lease.member_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "task.released",
+        json!({
+            "swarmId": lease.swarm_id,
+            "taskId": lease.task_id,
+            "memberId": lease.member_id,
+            "leaseId": lease.lease_id,
+        }),
+    )];
+    schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
+    Ok((json!({ "taskId": lease.task_id, "status": "rework" }), events))
+}
+
+fn pause_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (state, ..) = swarm_state(tx, swarm_id)?;
+    if !matches!(state.as_str(), "running" | "created" | "pause_requested") {
+        return Err(conflict(format!("cannot pause swarm in state {state}")));
+    }
+    let revisions: i64 = tx
+        .execute(
+            "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)? as i64;
+    tx.execute(
+        "UPDATE tasks SET status='paused', lease_id=NULL, updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status IN ('assigned','in_progress','review','blocked','ready','rework')",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 WHERE swarm_id=?2 AND status='busy'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarms SET state='paused', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let events = vec![
+        NewEvent::new(
+            "swarm.pause_requested",
+            json!({ "swarmId": swarm_id, "revokedLeases": revisions }),
+        ),
+        NewEvent::new(
+            "swarm.paused",
+            json!({ "swarmId": swarm_id, "revokedLeases": revisions }),
+        ),
+    ];
+    Ok((json!({ "swarmId": swarm_id, "state": "paused", "revokedLeases": revisions }), events))
+}
+
+fn resume_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (state, ..) = swarm_state(tx, swarm_id)?;
+    if state != "paused" {
+        return Err(conflict(format!("swarm is {state}, not paused")));
+    }
+    tx.execute(
+        "UPDATE swarms SET state='running', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE swarm_id=?2 AND status='paused'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE tasks SET status='pending', updated_at_ms=?1 WHERE swarm_id=?2 AND status='paused'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new("swarm.resumed", json!({ "swarmId": swarm_id }))];
+    schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    Ok((json!({ "swarmId": swarm_id, "state": "running" }), events))
+}
+
+fn cancel_swarm(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let (state, ..) = swarm_state(tx, swarm_id)?;
+    if matches!(state.as_str(), "completed" | "cancelled") {
+        return Err(conflict(format!("swarm is already {state}")));
+    }
+    tx.execute(
+        "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE tasks SET status='cancelled', lease_id=NULL, updated_at_ms=?1 \
+         WHERE swarm_id=?2 AND status NOT IN ('completed','cancelled')",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarm_members SET status='stopped', updated_at_ms=?1 WHERE swarm_id=?2 AND status != 'stopped'",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE swarms SET state='cancelled', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new("swarm.cancelled", json!({ "swarmId": swarm_id }))];
+    Ok((json!({ "swarmId": swarm_id, "state": "cancelled" }), events))
+}
+
+fn set_budget(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let budget = opt_f64(object, "budgetCny", -1.0)?;
+    if object.get("budgetCny").is_none() {
+        return Err(invalid("budgetCny is required"));
+    }
+    let (_, old_budget, spent, ..) = swarm_state(tx, swarm_id)?;
+    if budget < spent {
+        return Err(conflict("new budget is below already-spent amount"));
+    }
+    tx.execute(
+        "UPDATE swarms SET budget_cny=?1, updated_at_ms=?2 WHERE id=?3",
+        params![budget, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "swarm.budget_changed",
+        json!({
+            "swarmId": swarm_id,
+            "beforeCny": old_budget,
+            "afterCny": budget,
+            "reason": opt_str(object, "reason").unwrap_or(""),
+        }),
+    )];
+    Ok((json!({ "swarmId": swarm_id, "budgetCny": budget }), events))
+}
+
+fn evaluate_acceptance(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let criterion_id = req_str(object, "criterionId")?;
+    let status = match req_str(object, "status")? {
+        "pending" => "pending",
+        "satisfied" => "satisfied",
+        "failed" => "failed",
+        "blocked" => "blocked",
+        other => return Err(invalid(format!("unknown criterion status {other:?}"))),
+    };
+    let evaluated_by = opt_str(object, "evaluatedBy").unwrap_or("user");
+    let evidence = object.get("evidence").cloned().unwrap_or_else(|| json!({}));
+    let acceptance_json: String = tx
+        .query_row(
+            "SELECT acceptance_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("swarm not found"))?;
+    let criteria: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
+    let criterion = criteria
+        .iter()
+        .find(|c| c.get("id").and_then(Value::as_str) == Some(criterion_id))
+        .cloned()
+        .ok_or_else(|| not_found("acceptance criterion not found"))?;
+    if let Some(task_id) = criterion.get("taskId").and_then(Value::as_str) {
+        let assignee: Option<String> = tx
+            .query_row(
+                "SELECT assignee_member_id FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if assignee.as_deref() == Some(evaluated_by) {
+            return Err(conflict(
+                "task implementer cannot evaluate their own acceptance criterion",
+            ));
+        }
+    }
+    tx.execute(
+        "INSERT INTO acceptance_states(swarm_id,criterion_id,status,evidence_json,updated_by,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6) \
+         ON CONFLICT(swarm_id,criterion_id) DO UPDATE SET status=excluded.status, \
+         evidence_json=excluded.evidence_json, updated_by=excluded.updated_by, updated_at_ms=excluded.updated_at_ms",
+        params![swarm_id, criterion_id, status, evidence.to_string(), evaluated_by, now_ms],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "acceptance.updated",
+        json!({
+            "swarmId": swarm_id,
+            "criterionId": criterion_id,
+            "status": status,
+            "evaluatedBy": evaluated_by,
+            "evidence": evidence,
+        }),
+    )];
+    check_swarm_completion(tx, &swarm_id, now_ms, &mut events)?;
+    Ok((json!({ "swarmId": swarm_id, "criterionId": criterion_id, "status": status }), events))
+}
+
+fn check_swarm_completion(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let (state, state_of) = {
+        let row = tx
+            .query_row(
+                "SELECT state FROM swarms WHERE id=?1",
+                params![swarm_id],
+                |r| r.get::<_, String>(0),
+            )
+            .map_err(internal)?;
+        (row.clone(), row)
+    };
+    let _ = state_of;
+    if state != "running" {
+        return Ok(());
+    }
+    let acceptance_json: String = tx
+        .query_row(
+            "SELECT acceptance_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let criteria: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
+    let required: Vec<String> = criteria
+        .iter()
+        .filter(|c| c.get("required").and_then(Value::as_bool).unwrap_or(true))
+        .filter_map(|c| c.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let all_criteria_satisfied = required.iter().all(|id| {
+        tx.query_row(
+            "SELECT status FROM acceptance_states WHERE swarm_id=?1 AND criterion_id=?2",
+            params![swarm_id, id],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .as_deref()
+            == Some("satisfied")
+    });
+    let incomplete_tasks: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE swarm_id=?1 AND status NOT IN ('completed','cancelled')",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if all_criteria_satisfied && incomplete_tasks == 0 && !criteria.is_empty() {
+        tx.execute(
+            "UPDATE swarms SET state='completed', updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "swarm.completed",
+            json!({ "swarmId": swarm_id, "criteria": required }),
+        ));
+    }
+    Ok(())
+}
+
+fn send_message(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    swarm_state(tx, swarm_id)?;
+    let intent = req_str(object, "intent")?;
+    if !matches!(
+        intent,
+        "request" | "reply" | "notification" | "proposal" | "decision" | "context_ref" | "ack"
+    ) {
+        return Err(invalid(format!("unknown message intent {intent:?}")));
+    }
+    let idempotency = opt_str(object, "idempotencyKey");
+    if let Some(key) = idempotency {
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE swarm_id=?1 AND idempotency_key=?2",
+                params![swarm_id, key],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some(existing) = existing {
+            return Ok((json!({ "messageId": existing, "duplicate": true }), Vec::new()));
+        }
+    }
+    let sender = opt_str(object, "senderMemberId");
+    let recipient = opt_str(object, "recipientMemberId");
+    let group = opt_str(object, "groupName");
+    if recipient.is_none() && group.is_none() {
+        return Err(invalid("message requires recipientMemberId or groupName"));
+    }
+    if let Some(member) = sender {
+        let ok: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+                params![member, swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if ok == 0 {
+            return Err(not_found("sender member not found in swarm"));
+        }
+    }
+    let payload = object.get("payload").cloned().unwrap_or_else(|| json!({}));
+    let id = format!("msg-{}", uuid_v4());
+    let expires_at = object.get("expiresAtMs").and_then(Value::as_i64);
+    tx.execute(
+        "INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,group_name,intent,\
+         correlation_id,payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'queued',?12,?13)",
+        params![
+            id,
+            swarm_id,
+            opt_str(object, "taskId"),
+            sender,
+            recipient,
+            group,
+            intent,
+            opt_str(object, "correlationId"),
+            payload.to_string(),
+            opt_i64(object, "priority", 0)?,
+            idempotency,
+            now_ms,
+            expires_at
+        ],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "message.sent",
+        json!({
+            "messageId": id,
+            "swarmId": swarm_id,
+            "intent": intent,
+            "senderMemberId": sender,
+            "recipientMemberId": recipient,
+            "groupName": group,
+            "correlationId": opt_str(object, "correlationId"),
+            "taskId": opt_str(object, "taskId"),
+        }),
+    )];
+    Ok((json!({ "messageId": id, "duplicate": false }), events))
+}
+
+fn begin_action(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let actor = req_str(object, "actor")?;
+    let action_kind = req_str(object, "actionKind")?;
+    let risk = match opt_str(object, "risk").unwrap_or("read_only") {
+        "read_only" => "read_only",
+        "idempotent_write" => "idempotent_write",
+        "compensable" => "compensable",
+        "irreversible" => "irreversible",
+        "high_risk" => "high_risk",
+        other => return Err(invalid(format!("unknown risk {other:?}"))),
+    };
+    let swarm_id = opt_str(object, "swarmId");
+    if let Some(swarm_id) = swarm_id {
+        if !swarm_exists(tx, swarm_id)? {
+            return Err(not_found("swarm not found"));
+        }
+    }
+    let idempotency = opt_str(object, "idempotencyKey");
+    if let Some(key) = idempotency {
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id,state FROM action_ledger WHERE idempotency_key=?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some((existing_id, state)) = existing {
+            return Ok((json!({ "actionId": existing_id, "state": state, "duplicate": true }), Vec::new()));
+        }
+    }
+    let requires_approval = matches!(risk, "irreversible" | "high_risk");
+    let id = format!("a-{}", uuid_v4());
+    let state = "intended";
+    let denied = false;
+    tx.execute(
+        "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,\
+         params_digest,state,authorization,approval_id,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,NULL,?12,?12)",
+        params![
+            id,
+            swarm_id,
+            opt_str(object, "taskId"),
+            actor,
+            action_kind,
+            risk,
+            idempotency,
+            opt_str(object, "targetService"),
+            opt_str(object, "paramsDigest"),
+            state,
+            if requires_approval { "requires_approval" } else { "authorized" },
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "action.intended",
+        json!({
+            "actionId": id,
+            "swarmId": swarm_id,
+            "taskId": opt_str(object, "taskId"),
+            "actor": actor,
+            "actionKind": action_kind,
+            "risk": risk,
+            "requiresApproval": requires_approval,
+            "state": state,
+        }),
+    )];
+    Ok((
+        json!({ "actionId": id, "state": state, "requiresApproval": requires_approval, "denied": denied }),
+        events,
+    ))
+}
+
+fn update_action(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let action_id = req_str(object, "actionId")?;
+    let state = req_str(object, "state")?;
+    if !matches!(
+        state,
+        "dispatched" | "succeeded" | "failed" | "unknown" | "compensated" | "denied"
+    ) {
+        return Err(invalid("invalid action state transition"));
+    }
+    let existing: Option<(String, String, Option<String>)> = tx
+        .query_row(
+            "SELECT state,actor,swarm_id FROM action_ledger WHERE id=?1",
+            params![action_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((old_state, _actor, swarm_id)) = existing else {
+        return Err(not_found("action not found"));
+    };
+    if old_state == "denied" && state != "denied" {
+        return Err(conflict("denied action cannot transition"));
+    }
+    let result = object.get("result").cloned().unwrap_or_else(|| json!({}));
+    let evidence = object
+        .get("externalEvidence")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    tx.execute(
+        "UPDATE action_ledger SET state=?1, result_json=?2, external_evidence_json=?3, \
+         updated_at_ms=?4, authorization=COALESCE(?5,authorization) WHERE id=?6",
+        params![
+            state,
+            result.to_string(),
+            evidence.to_string(),
+            now_ms,
+            opt_str(object, "authorization"),
+            action_id
+        ],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "action.updated",
+        json!({
+            "actionId": action_id,
+            "swarmId": swarm_id,
+            "beforeState": old_state,
+            "state": state,
+            "evidence": evidence,
+        }),
+    )];
+    Ok((json!({ "actionId": action_id, "state": state }), events))
+}
+
+fn create_handoff(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let from_member = opt_str(object, "fromMemberId");
+    let to_member = req_str(object, "toMemberId")?;
+    let package = object.get("package").cloned().unwrap_or_else(|| json!({}));
+    let swarm_id: String = tx
+        .query_row(
+            "SELECT swarm_id FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("task not found"))?;
+    let to_ok: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![to_member, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if to_ok == 0 {
+        return Err(not_found("recipient member not found in swarm"));
+    }
+    let version: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(version),0)+1 FROM handoff_packages WHERE task_id=?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let id = format!("h-{}", uuid_v4());
+    tx.execute(
+        "INSERT INTO handoff_packages(id,task_id,swarm_id,version,from_member_id,to_member_id,package_json,created_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![id, task_id, swarm_id, version, from_member, to_member, package.to_string(), now_ms],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "handoff.created",
+        json!({
+            "handoffId": id,
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "version": version,
+            "fromMemberId": from_member,
+            "toMemberId": to_member,
+        }),
+    )];
+    Ok((json!({ "handoffId": id, "version": version }), events))
+}
+
+fn acknowledge_handoff(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let handoff_id = req_str(object, "handoffId")?;
+    let member_id = req_str(object, "memberId")?;
+    let row: Option<(String, String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT task_id,swarm_id,to_member_id,acknowledged_at_ms FROM handoff_packages WHERE id=?1",
+            params![handoff_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((task_id, swarm_id, to_member, ack)) = row else {
+        return Err(not_found("handoff not found"));
+    };
+    if to_member != member_id {
+        return Err(conflict("only the designated recipient may acknowledge a handoff"));
+    }
+    if ack.is_some() {
+        return Err(conflict("handoff already acknowledged"));
+    }
+    tx.execute(
+        "UPDATE handoff_packages SET acknowledged_at_ms=?1 WHERE id=?2",
+        params![now_ms, handoff_id],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "handoff.acknowledged",
+        json!({ "handoffId": handoff_id, "swarmId": swarm_id, "taskId": task_id, "memberId": member_id }),
+    )];
+    Ok((json!({ "handoffId": handoff_id, "acknowledged": true }), events))
+}
+
+fn list_rows(
+    conn: &Connection,
+    sql: &str,
+    map_params: &[&dyn rusqlite::ToSql],
+    mapper: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<Value>,
+) -> Result<Vec<Value>, RpcError> {
+    let mut stmt = conn.prepare(sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(map_params, |row| mapper(row))
+        .map_err(internal)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(internal)
+}
+
+fn list_swarms(conn: &Connection) -> Result<Value, RpcError> {
+    let rows = list_rows(
+        conn,
+        "SELECT id,goal,autonomy,topology,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,\
+         recursion_depth,parent_swarm_id,integration_branch,created_at_ms,updated_at_ms FROM swarms \
+         ORDER BY created_at_ms ASC, id ASC",
+        &[],
+        |r| {
+            Ok(json!({
+                "swarmId": r.get::<_, String>(0)?,
+                "goal": r.get::<_, String>(1)?,
+                "autonomy": r.get::<_, String>(2)?,
+                "topology": r.get::<_, String>(3)?,
+                "state": r.get::<_, String>(4)?,
+                "budgetCny": r.get::<_, f64>(5)?,
+                "spentCny": r.get::<_, f64>(6)?,
+                "maxMembers": r.get::<_, i64>(7)?,
+                "maxConcurrency": r.get::<_, i64>(8)?,
+                "maxAttempts": r.get::<_, i64>(9)?,
+                "recursionDepth": r.get::<_, i64>(10)?,
+                "parentSwarmId": r.get::<_, Option<String>>(11)?,
+                "integrationBranch": r.get::<_, Option<String>>(12)?,
+                "createdAtMs": r.get::<_, i64>(13)?,
+                "updatedAtMs": r.get::<_, i64>(14)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "swarms": rows }))
+}
+
+fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let swarm = conn
+        .query_row(
+            "SELECT id,goal,goal_version,acceptance_json,autonomy,topology,state,budget_cny,spent_cny,\
+             max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,integration_branch,\
+             created_at_ms,updated_at_ms FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| {
+                Ok(json!({
+                    "swarmId": r.get::<_, String>(0)?,
+                    "goal": r.get::<_, String>(1)?,
+                    "goalVersion": r.get::<_, i64>(2)?,
+                    "acceptance": parse_json(&r.get::<_, String>(3)?),
+                    "autonomy": r.get::<_, String>(4)?,
+                    "topology": r.get::<_, String>(5)?,
+                    "state": r.get::<_, String>(6)?,
+                    "budgetCny": r.get::<_, f64>(7)?,
+                    "spentCny": r.get::<_, f64>(8)?,
+                    "maxMembers": r.get::<_, i64>(9)?,
+                    "maxConcurrency": r.get::<_, i64>(10)?,
+                    "maxAttempts": r.get::<_, i64>(11)?,
+                    "recursionDepth": r.get::<_, i64>(12)?,
+                    "parentSwarmId": r.get::<_, Option<String>>(13)?,
+                    "integrationBranch": r.get::<_, Option<String>>(14)?,
+                    "createdAtMs": r.get::<_, i64>(15)?,
+                    "updatedAtMs": r.get::<_, i64>(16)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("swarm not found"))?;
+    let members = list_rows(
+        conn,
+        "SELECT id,role,kind,name,capabilities_json,allowed_dirs_json,allowed_tools_json,model,status,\
+         last_heartbeat_ms,budget_cny,spent_cny FROM swarm_members WHERE swarm_id=?1 ORDER BY created_at_ms",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "memberId": r.get::<_, String>(0)?,
+                "role": r.get::<_, String>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "name": r.get::<_, String>(3)?,
+                "capabilities": parse_json(&r.get::<_, String>(4)?),
+                "allowedDirs": parse_json(&r.get::<_, String>(5)?),
+                "allowedTools": parse_json(&r.get::<_, String>(6)?),
+                "model": r.get::<_, Option<String>>(7)?,
+                "status": r.get::<_, String>(8)?,
+                "lastHeartbeatMs": r.get::<_, Option<i64>>(9)?,
+                "budgetCny": r.get::<_, f64>(10)?,
+                "spentCny": r.get::<_, f64>(11)?,
+            }))
+        },
+    )?;
+    let tasks = list_rows(
+        conn,
+        "SELECT id,title,status,risk,priority,assignee_member_id,attempt,max_attempts,branch,review_passed,\
+         reviewed_by,lease_id FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "risk": r.get::<_, String>(3)?,
+                "priority": r.get::<_, i64>(4)?,
+                "assigneeMemberId": r.get::<_, Option<String>>(5)?,
+                "attempt": r.get::<_, i64>(6)?,
+                "maxAttempts": r.get::<_, Option<i64>>(7)?,
+                "branch": r.get::<_, Option<String>>(8)?,
+                "reviewPassed": r.get::<_, i64>(9)? != 0,
+                "reviewedBy": r.get::<_, Option<String>>(10)?,
+                "leaseId": r.get::<_, Option<String>>(11)?,
+            }))
+        },
+    )?;
+    let criteria = list_rows(
+        conn,
+        "SELECT a.criterion_id,a.status,a.evidence_json,a.updated_by,a.updated_at_ms FROM acceptance_states a \
+         WHERE a.swarm_id=?1 ORDER BY a.criterion_id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "criterionId": r.get::<_, String>(0)?,
+                "status": r.get::<_, String>(1)?,
+                "evidence": parse_json(&r.get::<_, String>(2)?),
+                "updatedBy": r.get::<_, Option<String>>(3)?,
+                "updatedAtMs": r.get::<_, i64>(4)?,
+            }))
+        },
+    )?;
+    Ok(json!({
+        "swarm": swarm,
+        "members": members,
+        "tasks": tasks,
+        "acceptanceStates": criteria,
+    }))
+}
+
+fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let tasks = list_rows(
+        conn,
+        "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
+         acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
+         created_at_ms,updated_at_ms FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "taskId": r.get::<_, String>(0)?,
+                "title": r.get::<_, String>(1)?,
+                "description": r.get::<_, String>(2)?,
+                "status": r.get::<_, String>(3)?,
+                "risk": r.get::<_, String>(4)?,
+                "priority": r.get::<_, i64>(5)?,
+                "assigneeMemberId": r.get::<_, Option<String>>(6)?,
+                "attempt": r.get::<_, i64>(7)?,
+                "maxAttempts": r.get::<_, Option<i64>>(8)?,
+                "acceptance": parse_json(&r.get::<_, String>(9)?),
+                "requiredCapabilities": parse_json(&r.get::<_, String>(10)?),
+                "branch": r.get::<_, Option<String>>(11)?,
+                "worktreePath": r.get::<_, Option<String>>(12)?,
+                "reviewPassed": r.get::<_, i64>(13)? != 0,
+                "reviewedBy": r.get::<_, Option<String>>(14)?,
+                "leaseId": r.get::<_, Option<String>>(15)?,
+                "createdAtMs": r.get::<_, i64>(16)?,
+                "updatedAtMs": r.get::<_, i64>(17)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "swarmId": swarm_id, "tasks": tasks }))
+}
+
+fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let task = conn
+        .query_row(
+            "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
+             max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
+             reviewed_by,lease_id,created_at_ms,updated_at_ms FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| {
+                Ok(json!({
+                    "taskId": r.get::<_, String>(0)?,
+                    "swarmId": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "description": r.get::<_, String>(3)?,
+                    "status": r.get::<_, String>(4)?,
+                    "risk": r.get::<_, String>(5)?,
+                    "priority": r.get::<_, i64>(6)?,
+                    "assigneeMemberId": r.get::<_, Option<String>>(7)?,
+                    "attempt": r.get::<_, i64>(8)?,
+                    "maxAttempts": r.get::<_, Option<i64>>(9)?,
+                    "acceptance": parse_json(&r.get::<_, String>(10)?),
+                    "requiredCapabilities": parse_json(&r.get::<_, String>(11)?),
+                    "branch": r.get::<_, Option<String>>(12)?,
+                    "worktreePath": r.get::<_, Option<String>>(13)?,
+                    "reviewPassed": r.get::<_, i64>(14)? != 0,
+                    "reviewedBy": r.get::<_, Option<String>>(15)?,
+                    "leaseId": r.get::<_, Option<String>>(16)?,
+                    "createdAtMs": r.get::<_, i64>(17)?,
+                    "updatedAtMs": r.get::<_, i64>(18)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(internal)?
+        .ok_or_else(|| not_found("task not found"))?;
+    let dependencies = list_rows(
+        conn,
+        "SELECT depends_on_task_id FROM task_dependencies WHERE task_id=?1 ORDER BY depends_on_task_id",
+        &[&task_id],
+        |r| Ok(Value::String(r.get::<_, String>(0)?)),
+    )?;
+    let deliverables = list_rows(
+        conn,
+        "SELECT id,member_id,kind,digest,ref_uri,summary,evidence_json,created_at_ms FROM deliverables \
+         WHERE task_id=?1 ORDER BY created_at_ms, id",
+        &[&task_id],
+        |r| {
+            Ok(json!({
+                "deliverableId": r.get::<_, String>(0)?,
+                "memberId": r.get::<_, Option<String>>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "digest": r.get::<_, Option<String>>(3)?,
+                "refUri": r.get::<_, Option<String>>(4)?,
+                "summary": r.get::<_, String>(5)?,
+                "evidence": parse_json(&r.get::<_, String>(6)?),
+                "createdAtMs": r.get::<_, i64>(7)?,
+            }))
+        },
+    )?;
+    let attempts = list_rows(
+        conn,
+        "SELECT attempt,member_id,reason,model,started_at_ms,ended_at_ms,result,evidence_json \
+         FROM task_attempts WHERE task_id=?1 ORDER BY attempt ASC",
+        &[&task_id],
+        |r| {
+            Ok(json!({
+                "attempt": r.get::<_, i64>(0)?,
+                "memberId": r.get::<_, Option<String>>(1)?,
+                "reason": r.get::<_, Option<String>>(2)?,
+                "model": r.get::<_, Option<String>>(3)?,
+                "startedAtMs": r.get::<_, i64>(4)?,
+                "endedAtMs": r.get::<_, Option<i64>>(5)?,
+                "result": r.get::<_, Option<String>>(6)?,
+                "evidence": parse_json(&r.get::<_, String>(7)?),
+            }))
+        },
+    )?;
+    let leases = list_rows(
+        conn,
+        "SELECT lease_id,member_id,attempt,fencing_token,expires_at_ms,status,created_at_ms,ended_at_ms \
+         FROM task_leases WHERE task_id=?1 ORDER BY created_at_ms",
+        &[&task_id],
+        |r| {
+            Ok(json!({
+                "leaseId": r.get::<_, String>(0)?,
+                "memberId": r.get::<_, String>(1)?,
+                "attempt": r.get::<_, i64>(2)?,
+                "fencingToken": r.get::<_, i64>(3)?,
+                "expiresAtMs": r.get::<_, i64>(4)?,
+                "status": r.get::<_, String>(5)?,
+                "createdAtMs": r.get::<_, i64>(6)?,
+                "endedAtMs": r.get::<_, Option<i64>>(7)?,
+            }))
+        },
+    )?;
+    Ok(json!({
+        "task": task,
+        "dependencies": dependencies,
+        "deliverables": deliverables,
+        "attempts": attempts,
+        "leases": leases,
+    }))
+}
+
+fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let rows = list_rows(
+        conn,
+        "SELECT id,task_id,sender_member_id,recipient_member_id,group_name,intent,correlation_id,\
+         payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms FROM messages \
+         WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "messageId": r.get::<_, String>(0)?,
+                "taskId": r.get::<_, Option<String>>(1)?,
+                "senderMemberId": r.get::<_, Option<String>>(2)?,
+                "recipientMemberId": r.get::<_, Option<String>>(3)?,
+                "groupName": r.get::<_, Option<String>>(4)?,
+                "intent": r.get::<_, String>(5)?,
+                "correlationId": r.get::<_, Option<String>>(6)?,
+                "payload": parse_json(&r.get::<_, String>(7)?),
+                "priority": r.get::<_, i64>(8)?,
+                "idempotencyKey": r.get::<_, Option<String>>(9)?,
+                "status": r.get::<_, String>(10)?,
+                "createdAtMs": r.get::<_, i64>(11)?,
+                "expiresAtMs": r.get::<_, Option<i64>>(12)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "swarmId": swarm_id, "messages": rows }))
+}
+
+fn list_actions(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = opt_str(object, "swarmId");
+    let sql = if swarm_id.is_some() {
+        "SELECT id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,params_digest,\
+         state,authorization,approval_id,external_evidence_json,compensation_for,result_json,created_at_ms,updated_at_ms \
+         FROM action_ledger WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC"
+    } else {
+        "SELECT id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,params_digest,\
+         state,authorization,approval_id,external_evidence_json,compensation_for,result_json,created_at_ms,updated_at_ms \
+         FROM action_ledger ORDER BY created_at_ms ASC, id ASC"
+    };
+    let mapper = |r: &rusqlite::Row<'_>| {
+        Ok(json!({
+            "actionId": r.get::<_, String>(0)?,
+            "swarmId": r.get::<_, Option<String>>(1)?,
+            "taskId": r.get::<_, Option<String>>(2)?,
+            "actor": r.get::<_, String>(3)?,
+            "actionKind": r.get::<_, String>(4)?,
+            "risk": r.get::<_, String>(5)?,
+            "idempotencyKey": r.get::<_, Option<String>>(6)?,
+            "targetService": r.get::<_, Option<String>>(7)?,
+            "paramsDigest": r.get::<_, Option<String>>(8)?,
+            "state": r.get::<_, String>(9)?,
+            "authorization": r.get::<_, Option<String>>(10)?,
+            "approvalId": r.get::<_, Option<String>>(11)?,
+            "externalEvidence": parse_json(&r.get::<_, String>(12)?),
+            "compensationFor": r.get::<_, Option<String>>(13)?,
+            "result": parse_json(&r.get::<_, String>(14)?),
+            "createdAtMs": r.get::<_, i64>(15)?,
+            "updatedAtMs": r.get::<_, i64>(16)?,
+        }))
+    };
+    let rows = if let Some(swarm_id) = swarm_id {
+        list_rows(conn, sql, &[&swarm_id], mapper)?
+    } else {
+        list_rows(conn, sql, &[], mapper)?
+    };
+    Ok(json!({ "actions": rows }))
+}
+
+fn list_handoffs(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let rows = list_rows(
+        conn,
+        "SELECT id,version,from_member_id,to_member_id,package_json,acknowledged_at_ms,created_at_ms \
+         FROM handoff_packages WHERE task_id=?1 ORDER BY version ASC",
+        &[&task_id],
+        |r| {
+            Ok(json!({
+                "handoffId": r.get::<_, String>(0)?,
+                "version": r.get::<_, i64>(1)?,
+                "fromMemberId": r.get::<_, Option<String>>(2)?,
+                "toMemberId": r.get::<_, String>(3)?,
+                "package": parse_json(&r.get::<_, String>(4)?),
+                "acknowledgedAtMs": r.get::<_, Option<i64>>(5)?,
+                "createdAtMs": r.get::<_, i64>(6)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "taskId": task_id, "handoffs": rows }))
+}
+
+fn coordinator_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(state) = state else {
+        return Err(not_found("swarm not found"));
+    };
+    let counts = |status_list: &str| -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM tasks WHERE swarm_id=?1 AND status IN ({status_list})"),
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0)
+    };
+    let active_leases: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    Ok(json!({
+        "swarmId": swarm_id,
+        "state": state,
+        "pendingTasks": counts("'pending','ready','rework'"),
+        "activeTasks": counts("'assigned','in_progress','blocked','review'"),
+        "completedTasks": counts("'completed'"),
+        "failedTasks": counts("'failed','paused'"),
+        "activeLeases": active_leases,
+    }))
+}

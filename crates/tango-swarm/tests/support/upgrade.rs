@@ -12,7 +12,7 @@ fn fixture(tag: &str) -> (TestRoot, SwarmRoot) {
     let t = TestRoot::new(tag);
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
-    let mut s = Store::open(&root.db_path(), 1).unwrap();
+    let mut s = Store::open(&root.db_path(), 2).unwrap();
     s.migrate().unwrap();
     s.write_tx(Actor::runtime(), 100, |_| {
         Ok((
@@ -31,10 +31,10 @@ fn fixture(tag: &str) -> (TestRoot, SwarmRoot) {
 fn prepare_requires_idle_and_creates_verified_backup() {
     let (_t, root) = fixture("up-busy");
     assert!(matches!(
-        prepare_upgrade(&root, "0.4.0", false, 500, "0.3.0", 1),
+        prepare_upgrade(&root, "0.4.0", false, 500, "0.3.0", 2),
         Err(UpgradeError::Busy)
     ));
-    let st = prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 1).unwrap();
+    let st = prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 2).unwrap();
     assert_eq!(st.phase, UpgradePhase::Prepared);
     assert_eq!(st.target_runtime_version, "0.4.0");
     assert_eq!(st.protocol_version, PROTOCOL_VERSION);
@@ -46,7 +46,7 @@ fn prepare_requires_idle_and_creates_verified_backup() {
 #[test]
 fn incompatible_protocol_refuses_boot_without_touching_database() {
     let (_t, root) = fixture("up-proto");
-    let st = prepare_upgrade(&root, "0.9.0", true, 500, "0.3.0", 1).unwrap();
+    let st = prepare_upgrade(&root, "0.9.0", true, 500, "0.3.0", 2).unwrap();
     let before = std::fs::read(root.db_path()).unwrap();
     let err = run_pending_boot(
         &root,
@@ -70,12 +70,13 @@ fn incompatible_protocol_refuses_boot_without_touching_database() {
 #[test]
 fn successful_migration_completes_removes_state_and_emits_event() {
     let (_t, root) = fixture("up-ok");
-    prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 1).unwrap();
+    prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 2).unwrap();
     let migrations: Vec<Migration> = vec![
         MIGRATIONS[0],
+        MIGRATIONS[1],
         Migration {
-            version: 2,
-            name: "002_v2",
+            version: 3,
+            name: "003_v2",
             sql: "CREATE TABLE v2_test (id INTEGER PRIMARY KEY);",
         },
     ];
@@ -103,7 +104,7 @@ fn successful_migration_completes_removes_state_and_emits_event() {
     assert_eq!(
         s.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        2
+        3
     );
     let kinds: Vec<String> = Store::open_readonly(&root.db_path())
         .unwrap()
@@ -122,17 +123,18 @@ fn successful_migration_completes_removes_state_and_emits_event() {
 #[test]
 fn failed_migration_restores_pre_upgrade_data_and_keeps_old_schema() {
     let (_t, root) = fixture("up-fail");
-    prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 1).unwrap();
+    prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 2).unwrap();
     let migrations: Vec<Migration> = vec![
         MIGRATIONS[0],
+        MIGRATIONS[1],
         Migration {
-            version: 2,
-            name: "002_v2",
+            version: 3,
+            name: "003_good",
             sql: "CREATE TABLE v2_test (id INTEGER PRIMARY KEY);",
         },
         Migration {
-            version: 3,
-            name: "003_bad",
+            version: 4,
+            name: "004_bad",
             sql: "CREATE TABLE broken (",
         },
     ];
@@ -153,7 +155,7 @@ fn failed_migration_restores_pre_upgrade_data_and_keeps_old_schema() {
     assert_eq!(
         s.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        1
+        2
     );
     let n: i64 = s
         .query_row(
@@ -176,7 +178,7 @@ fn failed_migration_restores_pre_upgrade_data_and_keeps_old_schema() {
         .expect("rolled back state kept for diagnostics");
     assert_eq!(st.phase, UpgradePhase::RolledBack);
     assert!(
-        st.error.as_deref().unwrap_or("").contains("003_bad"),
+        st.error.as_deref().unwrap_or("").contains("004_bad"),
         "{:?}",
         st.error
     );
@@ -185,10 +187,10 @@ fn failed_migration_restores_pre_upgrade_data_and_keeps_old_schema() {
 #[test]
 fn rollback_command_restores_backup_and_is_idempotent_safe() {
     let (_t, root) = fixture("up-rollback");
-    let st = prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 1).unwrap();
+    let st = prepare_upgrade(&root, "0.4.0", true, 500, "0.3.0", 2).unwrap();
     // Simulate partial external change after preparation.
     {
-        let mut s = Store::open(&root.db_path(), 1).unwrap();
+        let mut s = Store::open(&root.db_path(), 2).unwrap();
         s.write_tx(Actor::runtime(), 550, |_| {
             Ok((
                 (),

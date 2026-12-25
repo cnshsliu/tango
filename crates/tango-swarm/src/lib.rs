@@ -6,6 +6,7 @@
 pub mod backup;
 pub mod cli;
 pub mod client;
+pub mod collab;
 pub mod config;
 pub mod engine;
 pub mod events;

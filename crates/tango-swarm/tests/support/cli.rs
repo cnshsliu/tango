@@ -124,7 +124,7 @@ fn runtime_wires_supervisor_events_idle_and_drain_tree_kill() {
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
     {
-        let mut s = Store::open(&root.db_path(), 1).unwrap();
+        let mut s = Store::open(&root.db_path(), 2).unwrap();
         s.migrate().unwrap();
         s.connection()
             .execute(

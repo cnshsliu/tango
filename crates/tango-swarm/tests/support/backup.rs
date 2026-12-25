@@ -13,7 +13,7 @@ fn fixture(tag: &str) -> (TestRoot, SwarmRoot, Store, ObjectStore) {
     let t = TestRoot::new(tag);
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
-    let mut s = Store::open(&root.db_path(), 1).unwrap();
+    let mut s = Store::open(&root.db_path(), 2).unwrap();
     s.migrate().unwrap();
     let o = ObjectStore::new(&root);
     (t, root, s, o)

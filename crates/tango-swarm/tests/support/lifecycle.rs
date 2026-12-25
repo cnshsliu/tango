@@ -103,7 +103,7 @@ fn in_process_server_writes_meta_serves_status_and_shuts_down_cleanly() {
         serde_json::from_str(&std::fs::read_to_string(root.runtime_meta()).unwrap()).unwrap();
     assert_eq!(meta["pid"], std::process::id());
     assert_eq!(meta["protocolVersion"], 1);
-    assert_eq!(meta["schemaVersion"], 1);
+    assert_eq!(meta["schemaVersion"], 2);
     assert_eq!(meta["authTokenFile"], "auth.token");
     assert_eq!(meta["endpoint"], root.endpoint().as_str());
     assert!(String::from_utf8_lossy(&std::fs::read(root.auth_token()).unwrap()).len() >= 64);
@@ -112,7 +112,7 @@ fn in_process_server_writes_meta_serves_status_and_shuts_down_cleanly() {
     let status = client.request("runtime.status", serde_json::json!({})).unwrap();
     assert_eq!(status["state"], "running");
     assert_eq!(status["protocolVersion"], 1);
-    assert_eq!(status["schemaVersion"], 1);
+    assert_eq!(status["schemaVersion"], 2);
     assert_eq!(status["runtimeId"], meta["runtimeId"]);
     assert_eq!(status["pid"], std::process::id());
     assert_eq!(status["lastEventSeq"], 0);
@@ -404,7 +404,7 @@ fn handshake_ack_reports_runtime_identity_and_capabilities() {
     match read_frame(&mut reader, 4096).unwrap().unwrap() {
         Frame::HelloAck(ack) => {
             assert_eq!(ack.protocol_version, 1);
-            assert_eq!(ack.schema_version, 1);
+            assert_eq!(ack.schema_version, 2);
             assert_eq!(ack.pid, std::process::id());
             assert!(ack.capabilities.iter().any(|c| c == "events"));
             let meta: serde_json::Value =

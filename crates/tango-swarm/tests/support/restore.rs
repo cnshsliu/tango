@@ -14,7 +14,7 @@ fn seed(tag: &str) -> (TestRoot, SwarmRoot) {
     let t = TestRoot::new(tag);
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
-    let mut store = Store::open(&root.db_path(), 1).unwrap();
+    let mut store = Store::open(&root.db_path(), 2).unwrap();
     store.migrate().unwrap();
     store
         .write_tx(Actor::runtime(), 100, |_| {
@@ -30,7 +30,7 @@ fn seed(tag: &str) -> (TestRoot, SwarmRoot) {
 #[test]
 fn shadow_restore_is_verified_and_leaves_live_untouched() {
     let (_t, root) = seed("restore-shadow");
-    let mut store = Store::open(&root.db_path(), 1).unwrap();
+    let mut store = Store::open(&root.db_path(), 2).unwrap();
     let b = create_backup(&root, BackupKind::Manual, 200, "0.3.0", 1).unwrap();
     store
         .write_tx(Actor::runtime(), 300, |_| {
@@ -66,7 +66,7 @@ fn shadow_restore_is_verified_and_leaves_live_untouched() {
 #[test]
 fn activate_replaces_live_and_new_runtime_reads_backup_state() {
     let (_t, root) = seed("restore-activate");
-    let mut store = Store::open(&root.db_path(), 1).unwrap();
+    let mut store = Store::open(&root.db_path(), 2).unwrap();
     let b = create_backup(&root, BackupKind::Manual, 200, "0.3.0", 1).unwrap();
     store
         .write_tx(Actor::runtime(), 300, |_| {

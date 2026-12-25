@@ -38,7 +38,7 @@ use crate::supervisor::{ProcessJournalOp, ProcessState, Supervisor};
 use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
-pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade"];
+pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade", "swarm"];
 
 /// How long a subscription pump waits for the connection writer to acknowledge
 /// an event frame. The connection's own write timeout is shorter (5 s); this
@@ -441,7 +441,7 @@ pub fn is_mutating_method(method: &str) -> bool {
     matches!(
         method,
         "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
-    )
+    ) || crate::collab::is_write_method(method)
 }
 
 pub struct Engine;
@@ -1121,6 +1121,17 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
+            _ if crate::collab::is_read_method(method) => {
+                match crate::collab::query(self.store().connection(), method, params) {
+                    Ok(value) => Handled::Response(Response::ok(id, value)),
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
+            _ if crate::collab::is_write_method(method) => match self.run_collab_write(method, params)
+            {
+                Ok(value) => Handled::Response(Response::ok(id, value)),
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             _ => Handled::Response(Response::err(
                 id,
                 RpcError::new(ErrorCode::NotFound, format!("method not found: {method}")),
@@ -1685,6 +1696,39 @@ impl EngineCore {
         if shutdown_for_upgrade {
             self.shared.start_draining();
             self.signal.request(None, EXIT_UPGRADE_RESTART);
+        }
+    }
+
+    fn run_collab_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let now = now_ms();
+        let mut rpc_error: Option<RpcError> = None;
+        let result = self.store_mut().write_tx_with_events(
+            Actor::runtime(),
+            now,
+            |tx| match crate::collab::handle(tx, method, params, now) {
+                Ok((value, events)) => Ok((value, events)),
+                Err(error) => {
+                    rpc_error = Some(error);
+                    Err(StoreError::Invalid("collaboration rejected".into()))
+                }
+            },
+        );
+        match result {
+            Ok((value, records)) => {
+                self.broadcast(&records);
+                Ok(value)
+            }
+            Err(StoreError::Invalid(message))
+                if message == "collaboration rejected" && rpc_error.is_some() =>
+            {
+                Err(rpc_error.unwrap_or_else(|| {
+                    RpcError::new(ErrorCode::Internal, "collaboration rejected")
+                }))
+            }
+            Err(error) => Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("collaboration failed: {error}"),
+            )),
         }
     }
 

@@ -256,7 +256,7 @@ fn crash_recovery_marks_running_rows_unknown_and_does_not_kill_unrelated_pid() {
     let t = TestRoot::new("sup-recover");
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
-    let mut store = Store::open(&root.db_path(), 1).unwrap();
+    let mut store = Store::open(&root.db_path(), 2).unwrap();
     store.migrate().unwrap();
     let spec_json = r#"{"program":"/bin/sh","args":[],"cwd":"/tmp","logDir":"logs"}"#;
     for (id, state) in [("p-start", "starting"), ("p-run", "running")] {
