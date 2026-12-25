@@ -167,6 +167,11 @@ fn run_command(command: Command) -> i32 {
             file,
             mode,
         } => run_swarm_plan(root, &swarm_id, file, mode),
+        Command::SwarmMessages {
+            root,
+            swarm_id,
+            json,
+        } => run_swarm_messages(root, &swarm_id, json),
         Command::Tui { root, once } => {
             let (root, config) = match load_context(root) {
                 Ok(context) => context,
@@ -1365,6 +1370,26 @@ fn run_worker_assignment_loop(
             }
         }
         // Loop immediately: the task may have been reassigned or another ready task granted.
+    }
+}
+
+fn run_swarm_messages(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("message.list", json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm messages failed: {error}");
+            EXIT_ERROR
+        }
     }
 }
 

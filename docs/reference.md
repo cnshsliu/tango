@@ -1499,7 +1499,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|plan`, `member.add|setStatus|heartbeat`,
 `task.create|dispatch|progress|complete|fail|review|release`, `lease.renew`,
-`deliverable.add`, `acceptance.evaluate`, `message.send`, `action.begin|update`,
+`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
 `task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
@@ -1535,7 +1535,12 @@ and acceptance criteria must be satisfied by a non-implementer (or user) before 
 the task worktree with `TANGO_REVIEW=1`, and calls `task.review` with exit status/evidence;
 `worker review-loop` repeats under Runtime supervision. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
 Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
-`task.attempts_exhausted`. Messages are durable and idempotent per Swarm key. High-risk/irreversible
+`task.attempts_exhausted`. Messages are durable and idempotent per Swarm key; send validates both
+sender/recipient membership, delivery is recipient-only and idempotent, acceptance distinguishes
+`processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
+`expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline
+mailboxes cannot execute stale work; `message.list` filters by sender/recipient/intent/status/
+correlation/task. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
 transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
 recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when
@@ -1566,6 +1571,7 @@ tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
 tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]

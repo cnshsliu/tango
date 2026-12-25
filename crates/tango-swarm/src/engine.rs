@@ -2033,13 +2033,19 @@ impl EngineCore {
             |tx| {
                 let mut events = Vec::new();
                 match crate::collab::sweep_expired_leases(tx, now, &mut events) {
-                    Ok(()) => {
-                        count = events
-                            .iter()
-                            .filter(|e| e.kind == "lease.expired")
-                            .count();
-                        Ok(((), events))
-                    }
+                    Ok(()) => match crate::collab::sweep_expired_messages(tx, now, &mut events) {
+                        Ok(()) => {
+                            count = events
+                                .iter()
+                                .filter(|e| e.kind == "lease.expired")
+                                .count();
+                            Ok(((), events))
+                        }
+                        Err(error) => {
+                            rpc_error = Some(error);
+                            Err(StoreError::Invalid("message sweep rejected".into()))
+                        }
+                    },
                     Err(error) => {
                         rpc_error = Some(error);
                         Err(StoreError::Invalid("lease sweep rejected".into()))

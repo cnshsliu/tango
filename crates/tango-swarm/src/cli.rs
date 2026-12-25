@@ -116,6 +116,11 @@ pub enum Command {
         limit: Option<usize>,
         json: bool,
     },
+    SwarmMessages {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        json: bool,
+    },
     SwarmPlan {
         root: Option<PathBuf>,
         swarm_id: String,
@@ -197,6 +202,7 @@ impl Command {
                 if *approved { "swarm approve" } else { "swarm deny" }
             }
             Command::SwarmEvents { .. } => "swarm events",
+            Command::SwarmMessages { .. } => "swarm messages",
             Command::SwarmPlan { .. } => "swarm plan",
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
@@ -248,6 +254,7 @@ USAGE:
     tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+    tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
     tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
@@ -827,6 +834,23 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 _ => ParseOutcome::UsageError("swarm events requires <swarmId>".into()),
             }
         }
+        "messages" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmMessages {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    json: o.json,
+                }),
+                _ => ParseOutcome::UsageError("swarm messages requires <swarmId>".into()),
+            }
+        }
         "plan" => {
             let o = match scan(rest) {
                 Ok(o) => o,
@@ -846,7 +870,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
             }
         }
         other => ParseOutcome::UsageError(format!(
-            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, or plan)"
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, messages, or plan)"
         )),
     }
 }

@@ -840,7 +840,7 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
 ### Phase 1 collaboration, delivery and governance (M1–M3 backend)
 
 M1–M3 backend primitives are available over the same Runtime protocol and CLI:
-`swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events`,
+`swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events/messages`,
 `swarm plan <id> --file <json|-> | --mode software`, built-in `template list/show` and
 `swarm create --template software-delivery|auto`, plus the interactive
 `tui` observer (Swarms, Tasks, Approvals, Activity; `p` pause/resume, `a`/`d` approve/deny with
@@ -850,7 +850,8 @@ capability/budget/concurrency checks, `autoPlan`/`swarm.plan` DAG creation for g
 leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
 independent review; `worker agent`/`agent-loop` run a Tango one-shot model session as the
-worker inside the sandboxed worktree), durable idempotent messages, approval-gated
+worker inside the sandboxed worktree), structured messages with delivery/processed/rejected/
+expired lifecycle and idempotent correlation chains, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework; completed

@@ -50,6 +50,9 @@ pub fn is_write_method(method: &str) -> bool {
             | "deliverable.add"
             | "acceptance.evaluate"
             | "message.send"
+            | "message.deliver"
+            | "message.ack"
+            | "message.expire"
             | "action.begin"
             | "action.update"
             | "handoff.create"
@@ -181,6 +184,9 @@ pub fn handle(
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms),
         "message.send" => send_message(tx, params, now_ms),
+        "message.deliver" => deliver_message(tx, params, now_ms),
+        "message.ack" => ack_message(tx, params, now_ms),
+        "message.expire" => expire_message(tx, params, now_ms),
         "action.begin" => begin_action(tx, params, now_ms, policy),
         "action.update" => update_action(tx, params, now_ms),
         "handoff.create" => create_handoff(tx, params, now_ms),
@@ -2314,7 +2320,8 @@ fn send_message(
     if recipient.is_none() && group.is_none() {
         return Err(invalid("message requires recipientMemberId or groupName"));
     }
-    if let Some(member) = sender {
+    for (label, member) in [("sender", sender), ("recipient", recipient)] {
+        let Some(member) = member else { continue };
         let ok: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
@@ -2323,7 +2330,9 @@ fn send_message(
             )
             .map_err(internal)?;
         if ok == 0 {
-            return Err(not_found("sender member not found in swarm"));
+            return Err(not_found(format!(
+                "{label} member not found in swarm"
+            )));
         }
     }
     let payload = object.get("payload").cloned().unwrap_or_else(|| json!({}));
@@ -2364,6 +2373,241 @@ fn send_message(
         }),
     )];
     Ok((json!({ "messageId": id, "duplicate": false }), events))
+}
+
+fn message_context(
+    tx: &Transaction<'_>,
+    message_id: &str,
+    member_id: &str,
+) -> Result<(String, Option<String>, String, Option<i64>), RpcError> {
+    let row: Option<(String, Option<String>, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT swarm_id,recipient_member_id,status,expires_at_ms FROM messages WHERE id=?1",
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, recipient, status, expires_at_ms)) = row else {
+        return Err(not_found("message not found"));
+    };
+    let member_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if member_exists == 0 {
+        return Err(not_found("member not found in swarm"));
+    }
+    if let Some(recipient) = &recipient {
+        if recipient != member_id {
+            return Err(conflict("message is addressed to another member"));
+        }
+    }
+    Ok((swarm_id, recipient, status, expires_at_ms))
+}
+
+fn deliver_message(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let message_id = req_str(object, "messageId")?;
+    let member_id = req_str(object, "memberId")?;
+    let (swarm_id, _recipient, status, expires_at_ms) =
+        message_context(tx, message_id, member_id)?;
+    if matches!(status.as_str(), "queued" | "delivered")
+        && expires_at_ms.map(|at| at < now_ms).unwrap_or(false)
+    {
+        tx.execute(
+            "UPDATE messages SET status='expired' WHERE id=?1",
+            params![message_id],
+        )
+        .map_err(tx_err)?;
+        return Ok((
+            json!({
+                "messageId": message_id,
+                "status": "expired",
+                "expired": true,
+                "duplicate": false,
+            }),
+            vec![NewEvent::new(
+                "message.expired",
+                json!({
+                    "messageId": message_id,
+                    "swarmId": swarm_id,
+                    "reason": "expired before delivery",
+                }),
+            )],
+        ));
+    }
+    match status.as_str() {
+        "queued" => {
+            tx.execute(
+                "UPDATE messages SET status='delivered' WHERE id=?1",
+                params![message_id],
+            )
+            .map_err(tx_err)?;
+            Ok((
+                json!({
+                    "messageId": message_id,
+                    "status": "delivered",
+                    "expired": false,
+                    "duplicate": false,
+                }),
+                vec![NewEvent::new(
+                    "message.delivered",
+                    json!({
+                        "messageId": message_id,
+                        "swarmId": swarm_id,
+                        "recipientMemberId": member_id,
+                    }),
+                )],
+            ))
+        }
+        "delivered" | "processed" | "rejected" => Ok((
+            json!({
+                "messageId": message_id,
+                "status": status,
+                "expired": false,
+                "duplicate": true,
+            }),
+            Vec::new(),
+        )),
+        "expired" => Ok((
+            json!({
+                "messageId": message_id,
+                "status": "expired",
+                "expired": true,
+                "duplicate": true,
+            }),
+            Vec::new(),
+        )),
+        other => Err(conflict(format!("message is in unexpected state {other}"))),
+    }
+}
+
+fn ack_message(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let message_id = req_str(object, "messageId")?;
+    let member_id = req_str(object, "memberId")?;
+    let target = match opt_str(object, "status").unwrap_or("processed") {
+        "processed" => "processed",
+        "rejected" => "rejected",
+        other => return Err(invalid(format!("unknown acknowledgement status {other:?}"))),
+    };
+    let (swarm_id, _recipient, status, expires_at_ms) =
+        message_context(tx, message_id, member_id)?;
+    if status == "expired"
+        || (status == "delivered"
+            && expires_at_ms.map(|at| at < now_ms).unwrap_or(false))
+    {
+        if status == "delivered" {
+            tx.execute(
+                "UPDATE messages SET status='expired' WHERE id=?1",
+                params![message_id],
+            )
+            .map_err(tx_err)?;
+        }
+        return Err(conflict("message has expired"));
+    }
+    match status.as_str() {
+        "delivered" => {
+            tx.execute(
+                "UPDATE messages SET status=?1 WHERE id=?2",
+                params![target, message_id],
+            )
+            .map_err(tx_err)?;
+            let kind = if target == "processed" {
+                "message.processed"
+            } else {
+                "message.rejected"
+            };
+            Ok((
+                json!({
+                    "messageId": message_id,
+                    "status": target,
+                    "duplicate": false,
+                }),
+                vec![NewEvent::new(
+                    kind,
+                    json!({
+                        "messageId": message_id,
+                        "swarmId": swarm_id,
+                        "memberId": member_id,
+                        "reason": opt_str(object, "reason"),
+                    }),
+                )],
+            ))
+        }
+        "processed" | "rejected" if status == target => Ok((
+            json!({
+                "messageId": message_id,
+                "status": status,
+                "duplicate": true,
+            }),
+            Vec::new(),
+        )),
+        "processed" | "rejected" => Err(conflict("message already has a terminal decision")),
+        "queued" => Err(conflict("message must be delivered before acknowledgement")),
+        other => Err(conflict(format!("message is in unexpected state {other}"))),
+    }
+}
+
+fn expire_message(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let message_id = req_str(object, "messageId")?;
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT swarm_id,status FROM messages WHERE id=?1",
+            params![message_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, status)) = row else {
+        return Err(not_found("message not found"));
+    };
+    match status.as_str() {
+        "processed" | "rejected" => {
+            Err(conflict("cannot expire a message that was already decided"))
+        }
+        "expired" => Ok((
+            json!({ "messageId": message_id, "status": "expired", "duplicate": true }),
+            Vec::new(),
+        )),
+        _ => {
+            tx.execute(
+                "UPDATE messages SET status='expired' WHERE id=?1",
+                params![message_id],
+            )
+            .map_err(tx_err)?;
+            let reason = opt_str(object, "reason").unwrap_or("revoked by user");
+            let _ = now_ms;
+            Ok((
+                json!({ "messageId": message_id, "status": "expired", "duplicate": false }),
+                vec![NewEvent::new(
+                    "message.expired",
+                    json!({
+                        "messageId": message_id,
+                        "swarmId": swarm_id,
+                        "reason": reason,
+                    }),
+                )],
+            ))
+        }
+    }
 }
 
 fn policy_match<'a>(action_kind: &str, patterns: &'a [String]) -> Option<&'a str> {
@@ -3520,12 +3764,33 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
 fn list_messages(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
+    let recipient = opt_str(object, "recipientMemberId");
+    let sender = opt_str(object, "senderMemberId");
+    let intent = opt_str(object, "intent");
+    let status = opt_str(object, "status");
+    let correlation = opt_str(object, "correlationId");
+    let task_id = opt_str(object, "taskId");
     let rows = list_rows(
         conn,
         "SELECT id,task_id,sender_member_id,recipient_member_id,group_name,intent,correlation_id,\
          payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms FROM messages \
-         WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
-        &[&swarm_id],
+         WHERE swarm_id=?1 \
+           AND (?2 IS NULL OR recipient_member_id=?2) \
+           AND (?3 IS NULL OR sender_member_id=?3) \
+           AND (?4 IS NULL OR intent=?4) \
+           AND (?5 IS NULL OR status=?5) \
+           AND (?6 IS NULL OR correlation_id=?6) \
+           AND (?7 IS NULL OR task_id=?7) \
+         ORDER BY priority DESC, created_at_ms ASC, id ASC",
+        &[
+            &swarm_id,
+            &recipient,
+            &sender,
+            &intent,
+            &status,
+            &correlation,
+            &task_id,
+        ],
         |r| {
             Ok(json!({
                 "messageId": r.get::<_, String>(0)?,
@@ -3682,6 +3947,47 @@ pub(crate) fn sweep_expired_leases(
         } else {
             schedule_swarm(tx, &swarm_id, now_ms, events)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn sweep_expired_messages(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let expired: Vec<(String, String, Option<String>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id,swarm_id,recipient_member_id FROM messages \
+                 WHERE status IN ('queued','delivered') AND expires_at_ms IS NOT NULL \
+                   AND expires_at_ms < ?1 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![now_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for (message_id, swarm_id, recipient) in expired {
+        tx.execute(
+            "UPDATE messages SET status='expired' WHERE id=?1",
+            params![message_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "message.expired",
+            json!({
+                "messageId": message_id,
+                "swarmId": swarm_id,
+                "recipientMemberId": recipient,
+                "reason": "ttl elapsed",
+            }),
+        ));
     }
     Ok(())
 }
