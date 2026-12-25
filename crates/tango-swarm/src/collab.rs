@@ -2836,6 +2836,81 @@ fn list_handoffs(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     Ok(json!({ "taskId": task_id, "handoffs": rows }))
 }
 
+pub(crate) fn sweep_expired_leases(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let expired: Vec<(String, String, String, String, i64)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT l.lease_id,l.task_id,l.swarm_id,l.member_id,l.attempt \
+                 FROM task_leases l JOIN swarms s ON s.id=l.swarm_id \
+                 WHERE l.status='active' AND l.expires_at_ms < ?1 \
+                   AND s.state IN ('running','created')",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![now_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for (lease_id, task_id, swarm_id, member_id, attempt) in expired {
+        tx.execute(
+            "UPDATE task_leases SET status='expired', ended_at_ms=?1 WHERE lease_id=?2",
+            params![now_ms, lease_id],
+        )
+        .map_err(tx_err)?;
+        let max_attempts: i64 = tx
+            .query_row(
+                "SELECT COALESCE(t.max_attempts, s.max_attempts) FROM tasks t JOIN swarms s ON s.id=t.swarm_id WHERE t.id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        let exhausted = attempt >= max_attempts;
+        tx.execute(
+            "UPDATE task_attempts SET ended_at_ms=?1, result='lease_expired' WHERE task_id=?2 AND attempt=?3",
+            params![now_ms, task_id, attempt],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2 AND status='busy'",
+            params![now_ms, member_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE tasks SET status=?1, assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?2 WHERE id=?3",
+            params![if exhausted { "paused" } else { "rework" }, now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "lease.expired",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "memberId": member_id,
+                "attempt": attempt,
+                "exhausted": exhausted,
+            }),
+        ));
+        if exhausted {
+            events.push(NewEvent::new(
+                "task.attempts_exhausted",
+                json!({ "swarmId": swarm_id, "taskId": task_id, "attempts": attempt, "maxAttempts": max_attempts }),
+            ));
+        } else {
+            schedule_swarm(tx, &swarm_id, now_ms, events)?;
+        }
+    }
+    Ok(())
+}
+
 fn coordinator_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;

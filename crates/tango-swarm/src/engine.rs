@@ -295,6 +295,9 @@ pub enum EngineMsg {
         params: Value,
         reply: Sender<Result<Value, RpcError>>,
     },
+    SweepExpiredLeases {
+        done: Sender<Result<usize, String>>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -396,6 +399,18 @@ impl EngineHandle {
                 supervisor,
                 reply,
             })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Requests a sweep of expired task leases (lease recovery).
+    pub fn sweep_expired_leases(&self) {
+        let (done, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(EngineMsg::SweepExpiredLeases { done })
             .is_ok()
         {
             let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -935,6 +950,10 @@ impl EngineCore {
                 } => {
                     let result = self.dashboard_call(&method, &params);
                     let _ = reply.send(result);
+                }
+                EngineMsg::SweepExpiredLeases { done } => {
+                    let result = self.sweep_expired_leases();
+                    let _ = done.send(result);
                 }
                 EngineMsg::Shutdown { done } => {
                     let result = self.shutdown();
@@ -1738,6 +1757,41 @@ impl EngineCore {
         if shutdown_for_upgrade {
             self.shared.start_draining();
             self.signal.request(None, EXIT_UPGRADE_RESTART);
+        }
+    }
+
+    fn sweep_expired_leases(&mut self) -> Result<usize, String> {
+        let now = now_ms();
+        let mut rpc_error: Option<RpcError> = None;
+        let mut count = 0usize;
+        let result = self.store_mut().write_tx_with_events(
+            Actor::runtime(),
+            now,
+            |tx| {
+                let mut events = Vec::new();
+                match crate::collab::sweep_expired_leases(tx, now, &mut events) {
+                    Ok(()) => {
+                        count = events
+                            .iter()
+                            .filter(|e| e.kind == "lease.expired")
+                            .count();
+                        Ok(((), events))
+                    }
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        Err(StoreError::Invalid("lease sweep rejected".into()))
+                    }
+                }
+            },
+        );
+        match result {
+            Ok((_, records)) => {
+                self.broadcast(&records);
+                Ok(count)
+            }
+            Err(error) => Err(rpc_error
+                .map(|e| e.message)
+                .unwrap_or_else(|| error.to_string())),
         }
     }
 

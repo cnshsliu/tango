@@ -1016,6 +1016,7 @@ fn run_server(
             JoinHandle<()>,
             Option<JoinHandle<()>>,
             Option<JoinHandle<()>>,
+            JoinHandle<()>,
             String,
         ),
         ServerError,
@@ -1153,6 +1154,8 @@ fn run_server(
         } else {
             None
         };
+        // 13. Lease expiry sweep thread (worker crash/retry recovery).
+        let sweep_join = spawn_lease_sweeper(engine.clone(), signal.clone());
         Ok((
             listener,
             engine,
@@ -1160,12 +1163,13 @@ fn run_server(
             idle_join,
             backup_join,
             dashboard_join,
+            sweep_join,
             token,
         ))
     })();
 
-    let (listener, engine, supervisor, idle_join, backup_join, dashboard_join, token) = match startup
-    {
+    let (listener, engine, supervisor, idle_join, backup_join, dashboard_join, sweep_join, token) =
+        match startup {
         Ok(started) => started,
         Err(error) => {
             // CleanupGuard drops here and removes metadata/socket; the lock is
@@ -1304,6 +1308,7 @@ fn run_server(
     if let Some(dashboard_join) = dashboard_join {
         let _ = dashboard_join.join();
     }
+    let _ = sweep_join.join();
 
     // Cleanup metadata and socket BEFORE releasing the lock, then fsync root.
     guard.cleanup();
@@ -1323,6 +1328,19 @@ fn run_server(
     // Drop order: guard (disarmed), then `lock` releases the runtime lock.
     drop(lock);
     Ok(outcome)
+}
+
+fn spawn_lease_sweeper(engine: EngineHandle, signal: Arc<ShutdownSignal>) -> JoinHandle<()> {
+    std::thread::Builder::new()
+        .name("swarm-lease-sweep".into())
+        .spawn(move || loop {
+            if signal.is_requested() || external_signal() {
+                break;
+            }
+            engine.sweep_expired_leases();
+            std::thread::sleep(Duration::from_millis(200));
+        })
+        .expect("spawn lease sweeper")
 }
 
 fn spawn_backup_thread(
