@@ -1500,14 +1500,16 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
-`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`, `action.begin|update`,
+`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
+`dispute.open|addEvidence|negotiate|decide`,
+`action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
-`archive.list|get|export`, `team.list|get`, `proposal.list`.
+`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`.
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
@@ -1590,7 +1592,18 @@ targets), while `proposal.accept` commits only through validated runtime operati
 / plan / takeover / release) so budgets, capabilities, quality gates and approvals cannot be
 bypassed; proposals themselves never mutate the task graph. Decisions support
 accept/reject/merge/mute/escalate/defer, preserve evidence/reasons, and `proposal.list` filters by
-status/proposer/task. High-risk/irreversible
+status/proposer/task. Multi-team disputes use tiered arbitration:
+`dispute.open {swarmId,title,category,claims,parties?,taskIds?,maxNegotiationRounds?,
+blockTasks?}` records claims/evidence and blocks only the associated task ids (revoking their leases
+and marking them `blocked`; unrelated/dependent-ineligible work keeps running);
+`dispute.negotiate` runs bounded L2 rounds; `dispute.addEvidence` appends evidence and reopens a
+resolved dispute without rewriting prior decisions; `dispute.decide {disputeId,tier,decision,
+chosenClaimId?,decidedBy,reason,evidenceVersion?,independentReviewerMemberId?}` enforces L1
+reproducible objective evidence, L2 negotiation presence, L3 coordinator decisions only after
+negotiation and never overriding reproducible evidence, L4 independent reviewer membership outside
+the disputing parties/authorship, and L5 user-only decisions for scope/permission/budget/security/
+risk disputes. Resolution restores blocked tasks to ready/rework with fresh dispatch while keeping
+decision/evidence history queryable via `dispute.get|list`. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
 transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
 recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when

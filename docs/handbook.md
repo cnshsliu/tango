@@ -856,7 +856,8 @@ independent review; `worker agent`/`agent-loop` run a Tango one-shot model sessi
 worker inside the sandboxed worktree), structured messages with delivery/processed/rejected/
 expired lifecycle and idempotent correlation chains, proactive proposals/requests with
 deduplication, mute/merge/escalation and Coordinator actions committed only through Runtime
-validation, automatic completed-Swarm archives and
+validation, tiered dispute arbitration with evidence priority, bounded negotiation, independent
+review, user-only escalation and task-scoped blocking, automatic completed-Swarm archives and
 reusable long-term team profiles that never carry permission grants/credentials/budgets,
 versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action

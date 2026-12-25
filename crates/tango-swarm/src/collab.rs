@@ -25,7 +25,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "worker.reviewAssignment"
             | "secret.list" | "template.list" | "template.get"
             | "archive.list" | "archive.get" | "archive.export"
-            | "team.list" | "team.get" | "proposal.list"
+            | "team.list" | "team.get" | "proposal.list" | "dispute.list" | "dispute.get"
     )
 }
 
@@ -63,6 +63,10 @@ pub fn is_write_method(method: &str) -> bool {
             | "message.expire"
             | "proposal.create"
             | "proposal.decide"
+            | "dispute.open"
+            | "dispute.addEvidence"
+            | "dispute.negotiate"
+            | "dispute.decide"
             | "action.begin"
             | "action.update"
             | "handoff.create"
@@ -206,6 +210,10 @@ pub fn handle(
         "message.expire" => expire_message(tx, params, now_ms),
         "proposal.create" => create_proposal(tx, params, now_ms),
         "proposal.decide" => decide_proposal(tx, params, now_ms),
+        "dispute.open" => open_dispute(tx, params, now_ms),
+        "dispute.addEvidence" => add_dispute_evidence(tx, params, now_ms),
+        "dispute.negotiate" => negotiate_dispute(tx, params, now_ms),
+        "dispute.decide" => decide_dispute(tx, params, now_ms),
         "action.begin" => begin_action(tx, params, now_ms, policy),
         "action.update" => update_action(tx, params, now_ms),
         "handoff.create" => create_handoff(tx, params, now_ms),
@@ -260,6 +268,8 @@ pub fn query(
             }
         }
         "proposal.list" => list_proposals(conn, params),
+        "dispute.list" => list_disputes(conn, params),
+        "dispute.get" => get_dispute(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -3771,6 +3781,9 @@ fn list_proposals(conn: &Connection, params: &Value) -> Result<Value, RpcError> 
     let mut proposals = Vec::new();
     for (id, raw) in rows {
         let mut doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if doc["recordType"].as_str() == Some("dispute") {
+            continue;
+        }
         if let Some(obj) = doc.as_object_mut() {
             obj.entry("proposalId".to_string())
                 .or_insert_with(|| Value::String(id));
@@ -4223,6 +4236,788 @@ fn decide_proposal(
             "decision": decision,
             "mergedInto": merged_into,
             "result": result,
+        }),
+        events,
+    ))
+}
+
+fn dispute_category_valid(category: &str) -> bool {
+    matches!(
+        category,
+        "interface" | "technical" | "scope" | "budget" | "permission" | "security" | "risk"
+    )
+}
+
+fn dispute_requires_user(category: &str) -> bool {
+    matches!(category, "scope" | "budget" | "permission" | "security" | "risk")
+}
+
+fn claim_has_objective_evidence(claim: &Value) -> bool {
+    claim["evidence"]
+        .as_array()
+        .map(|items| {
+            items.iter().any(|evidence| {
+                let kind_ok = evidence["kind"].as_str().map(|kind| {
+                    matches!(
+                        kind,
+                        "contract_test"
+                            | "test_result"
+                            | "data"
+                            | "runtime_result"
+                            | "approved_constraint"
+                    )
+                }).unwrap_or(false);
+                let reproducible = evidence["reproducible"].as_bool().unwrap_or(false);
+                kind_ok && reproducible
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn validate_member_in_swarm(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    member_id: &str,
+) -> Result<(), RpcError> {
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if exists == 0 {
+        return Err(not_found("member not found in swarm"));
+    }
+    Ok(())
+}
+
+fn list_disputes(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let status_filter = opt_str(object, "status");
+    let category_filter = opt_str(object, "category");
+    if !swarm_exists_conn(conn, swarm_id)? {
+        return Err(not_found("swarm not found"));
+    }
+    let mut stmt = conn
+        .prepare(
+            "SELECT payload_json FROM messages WHERE swarm_id=?1 AND correlation_id LIKE 'dispute:%' \
+             ORDER BY created_at_ms ASC, id ASC",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![swarm_id], |r| r.get::<_, String>(0))
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    let mut disputes = Vec::new();
+    for raw in rows {
+        let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if let Some(status) = status_filter {
+            if doc["status"].as_str() != Some(status) {
+                continue;
+            }
+        }
+        if let Some(category) = category_filter {
+            if doc["category"].as_str() != Some(category) {
+                continue;
+            }
+        }
+        disputes.push(doc);
+    }
+    Ok(json!({ "swarmId": swarm_id, "disputes": disputes }))
+}
+
+fn get_dispute(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let dispute_id = req_str(object, "disputeId")?;
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT payload_json FROM messages WHERE id=?1 AND correlation_id LIKE 'dispute:%'",
+            params![dispute_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(raw) = raw else {
+        return Err(not_found("dispute not found"));
+    };
+    let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    Ok(json!({ "dispute": doc }))
+}
+
+fn load_dispute(
+    tx: &Transaction<'_>,
+    dispute_id: &str,
+) -> Result<(String, Value), RpcError> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT payload_json FROM messages WHERE id=?1 AND correlation_id LIKE 'dispute:%'",
+            params![dispute_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(raw) = raw else {
+        return Err(not_found("dispute not found"));
+    };
+    let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    let swarm_id = doc["swarmId"].as_str().unwrap_or("").to_string();
+    Ok((swarm_id, doc))
+}
+
+fn save_dispute(
+    tx: &Transaction<'_>,
+    dispute_id: &str,
+    doc: &Value,
+    message_status: &str,
+) -> Result<(), RpcError> {
+    tx.execute(
+        "UPDATE messages SET payload_json=?1,status=?2 WHERE id=?3",
+        params![doc.to_string(), message_status, dispute_id],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn block_tasks_for_dispute(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    dispute_id: &str,
+    task_ids: &[String],
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<Vec<Value>, RpcError> {
+    let mut blocked = Vec::new();
+    for task_id in task_ids {
+        let row: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT status,lease_id FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![task_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((status, _lease)) = row else {
+            return Err(not_found(format!("task {task_id} not found in swarm")));
+        };
+        if matches!(status.as_str(), "completed" | "cancelled" | "blocked") {
+            continue;
+        }
+        let leases: Vec<(String, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT lease_id,member_id FROM task_leases WHERE task_id=?1 AND status='active'",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![task_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        for (lease_id, member_id) in &leases {
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE lease_id=?2",
+                params![now_ms, lease_id],
+            )
+            .map_err(tx_err)?;
+            let still_busy: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM task_leases WHERE member_id=?1 AND status='active'",
+                    params![member_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if still_busy == 0 {
+                tx.execute(
+                    "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2 AND status='busy'",
+                    params![now_ms, member_id],
+                )
+                .map_err(tx_err)?;
+            }
+        }
+        tx.execute(
+            "UPDATE tasks SET status='blocked', assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.blocked",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "disputeId": dispute_id,
+                "reason": "dispute_open",
+                "previousStatus": status,
+                "revokedLeases": leases.len(),
+            }),
+        ));
+        blocked.push(json!({
+            "taskId": task_id,
+            "previousStatus": status,
+            "revokedLeases": leases.len(),
+        }));
+    }
+    Ok(blocked)
+}
+
+fn restore_tasks_for_dispute(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    dispute_id: &str,
+    blocked: &[Value],
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<Vec<String>, RpcError> {
+    let mut restored = Vec::new();
+    for item in blocked {
+        let Some(task_id) = item["taskId"].as_str() else {
+            continue;
+        };
+        let previous = item["previousStatus"].as_str().unwrap_or("rework");
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT status FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![task_id, swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        if current.as_deref() != Some("blocked") {
+            continue;
+        }
+        let next_status = match previous {
+            "assigned" | "in_progress" => "rework",
+            "pending" | "ready" | "rework" => previous,
+            _ => "rework",
+        };
+        tx.execute(
+            "UPDATE tasks SET status=?1, updated_at_ms=?2 WHERE id=?3 AND swarm_id=?4",
+            params![next_status, now_ms, task_id, swarm_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.unblocked",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "disputeId": dispute_id,
+                "status": next_status,
+            }),
+        ));
+        restored.push(task_id.to_string());
+    }
+    Ok(restored)
+}
+
+fn open_dispute(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    swarm_state(tx, swarm_id)?;
+    let title = req_str(object, "title")?;
+    let category = opt_str(object, "category").unwrap_or("technical");
+    if !dispute_category_valid(category) {
+        return Err(invalid(format!("unknown dispute category {category:?}")));
+    }
+    let parties = string_list(object.get("parties"), "parties")?;
+    for member in &parties {
+        validate_member_in_swarm(tx, swarm_id, member)?;
+    }
+    let task_ids = string_list(object.get("taskIds"), "taskIds")?;
+    for task_id in &task_ids {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![task_id, swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if exists == 0 {
+            return Err(not_found(format!("task {task_id} not found in swarm")));
+        }
+    }
+    let claims_raw = object
+        .get("claims")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid("claims must be a non-empty array"))?;
+    if claims_raw.is_empty() {
+        return Err(invalid("claims must be a non-empty array"));
+    }
+    let mut claims = Vec::new();
+    let mut seen_claim_ids = std::collections::HashSet::new();
+    for (index, claim) in claims_raw.iter().enumerate() {
+        let claim_obj = claim
+            .as_object()
+            .ok_or_else(|| invalid("claim must be an object"))?;
+        let statement = claim_obj
+            .get("statement")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid("claim requires non-empty statement"))?;
+        let claim_id = claim_obj
+            .get("claimId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("c{}", index + 1));
+        if !seen_claim_ids.insert(claim_id.clone()) {
+            return Err(invalid(format!("duplicate claimId {claim_id}")));
+        }
+        let author = claim_obj.get("authorMemberId").and_then(Value::as_str);
+        if let Some(author) = author {
+            validate_member_in_swarm(tx, swarm_id, author)?;
+        }
+        let evidence = match claim_obj.get("evidence") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(items)) => {
+                for item in items {
+                    if !item.is_object() {
+                        return Err(invalid("claim evidence entries must be objects"));
+                    }
+                }
+                items.clone()
+            }
+            Some(_) => return Err(invalid("claim evidence must be an array")),
+        };
+        claims.push(json!({
+            "claimId": claim_id,
+            "authorMemberId": author,
+            "statement": statement,
+            "evidence": evidence,
+            "submittedAtMs": now_ms,
+        }));
+    }
+    let max_rounds = opt_i64(object, "maxNegotiationRounds", 3)?.clamp(1, 10);
+    let dispute_id = format!("disp-{}", uuid_v4());
+    let block_tasks = object
+        .get("blockTasks")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let mut events = Vec::new();
+    let blocked = if block_tasks && !task_ids.is_empty() {
+        block_tasks_for_dispute(
+            tx,
+            swarm_id,
+            &dispute_id,
+            &task_ids,
+            now_ms,
+            &mut events,
+        )?
+    } else {
+        Vec::new()
+    };
+    let doc = json!({
+        "recordType": "dispute",
+        "disputeId": dispute_id,
+        "swarmId": swarm_id,
+        "title": title,
+        "category": category,
+        "status": "open",
+        "tier": "L1",
+        "parties": parties,
+        "taskIds": task_ids,
+        "blockedTasks": blocked,
+        "claims": claims,
+        "negotiations": [],
+        "maxNegotiationRounds": max_rounds,
+        "decisions": [],
+        "evidenceVersion": 1,
+        "requiresUser": dispute_requires_user(category),
+        "createdAtMs": now_ms,
+        "updatedAtMs": now_ms,
+    });
+    tx.execute(
+        "INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,group_name,intent,\
+         correlation_id,payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms) \
+         VALUES(?1,?2,NULL,NULL,NULL,'arbitration','proposal',?3,?4,5,NULL,'queued',?5,NULL)",
+        params![
+            dispute_id,
+            swarm_id,
+            format!("dispute:{dispute_id}"),
+            doc.to_string(),
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    events.insert(
+        0,
+        NewEvent::new(
+            "dispute.opened",
+            json!({
+                "disputeId": dispute_id,
+                "swarmId": swarm_id,
+                "title": title,
+                "category": category,
+                "parties": doc["parties"],
+                "taskIds": doc["taskIds"],
+                "blockedTaskIds": doc["blockedTasks"].as_array().map(|rows| {
+                    rows.iter().filter_map(|b| b["taskId"].as_str()).collect::<Vec<_>>()
+                }).unwrap_or_default(),
+                "requiresUser": doc["requiresUser"],
+            }),
+        ),
+    );
+    Ok((
+        json!({
+            "disputeId": dispute_id,
+            "status": "open",
+            "tier": "L1",
+            "category": category,
+            "requiresUser": doc["requiresUser"],
+            "blockedTasks": doc["blockedTasks"],
+            "evidenceVersion": 1,
+        }),
+        events,
+    ))
+}
+
+fn add_dispute_evidence(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let dispute_id = req_str(object, "disputeId")?;
+    let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
+    if let Some(author) = opt_str(object, "authorMemberId") {
+        validate_member_in_swarm(tx, &swarm_id, author)?;
+    }
+    let evidence_items: Vec<Value> = match object.get("evidence") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                if !item.is_object() {
+                    return Err(invalid("evidence entries must be objects"));
+                }
+            }
+            items.clone()
+        }
+        Some(value) if value.is_object() => vec![value.clone()],
+        _ => return Err(invalid("evidence must be an object or array of objects")),
+    };
+    let reopen = doc["status"].as_str() == Some("resolved");
+    let claim_id = if let Some(claim_id) = opt_str(object, "claimId") {
+        let claims = doc["claims"].as_array_mut().ok_or_else(|| internal("bad claims"))?;
+        let Some(claim) = claims.iter_mut().find(|c| c["claimId"].as_str() == Some(claim_id)) else {
+            return Err(not_found("claim not found in dispute"));
+        };
+        let evidence = claim["evidence"].as_array_mut().ok_or_else(|| internal("bad evidence"))?;
+        evidence.extend(evidence_items);
+        claim_id.to_string()
+    } else {
+        let new_id = format!("c{}", doc["claims"].as_array().map(|a| a.len()).unwrap_or(0) + 1);
+        let statement = opt_str(object, "statement").unwrap_or("additional evidence");
+        let author = opt_str(object, "authorMemberId");
+        doc["claims"].as_array_mut().ok_or_else(|| internal("bad claims"))?.push(json!({
+            "claimId": new_id,
+            "authorMemberId": author,
+            "statement": statement,
+            "evidence": evidence_items,
+            "submittedAtMs": now_ms,
+        }));
+        new_id
+    };
+    let version = doc["evidenceVersion"].as_i64().unwrap_or(1) + 1;
+    doc["evidenceVersion"] = json!(version);
+    doc["updatedAtMs"] = json!(now_ms);
+    if reopen {
+        doc["status"] = json!("reopened");
+        doc["reopenedAtMs"] = json!(now_ms);
+    }
+    save_dispute(tx, dispute_id, &doc, "queued")?;
+    let mut events = Vec::new();
+    if reopen {
+        events.push(NewEvent::new(
+            "dispute.reopened",
+            json!({
+                "disputeId": dispute_id,
+                "swarmId": swarm_id,
+                "claimId": claim_id,
+                "evidenceVersion": version,
+            }),
+        ));
+    }
+    events.push(NewEvent::new(
+        "dispute.evidence_added",
+        json!({
+            "disputeId": dispute_id,
+            "swarmId": swarm_id,
+            "claimId": claim_id,
+            "evidenceVersion": version,
+            "reopened": reopen,
+        }),
+    ));
+    Ok((
+        json!({
+            "disputeId": dispute_id,
+            "claimId": claim_id,
+            "evidenceVersion": version,
+            "status": doc["status"],
+            "reopened": reopen,
+        }),
+        events,
+    ))
+}
+
+fn negotiate_dispute(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let dispute_id = req_str(object, "disputeId")?;
+    let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
+    let actor = req_str(object, "actorMemberId")?;
+    validate_member_in_swarm(tx, &swarm_id, actor)?;
+    let position = req_str(object, "position")?;
+    let status = doc["status"].as_str().unwrap_or("open");
+    if matches!(status, "resolved") {
+        return Err(conflict("dispute is resolved; record new evidence to reopen"));
+    }
+    let max_rounds = doc["maxNegotiationRounds"].as_i64().unwrap_or(3) as usize;
+    let rounds = doc["negotiations"].as_array().map(|a| a.len()).unwrap_or(0);
+    if rounds >= max_rounds {
+        return Err(conflict(format!(
+            "negotiation rounds exhausted ({rounds}/{max_rounds}); escalate"
+        )));
+    }
+    let round = rounds + 1;
+    doc["negotiations"]
+        .as_array_mut()
+        .ok_or_else(|| internal("bad negotiations"))?
+        .push(json!({
+            "round": round,
+            "actorMemberId": actor,
+            "position": position,
+            "atMs": now_ms,
+        }));
+    doc["status"] = json!("negotiating");
+    doc["tier"] = json!("L2");
+    doc["updatedAtMs"] = json!(now_ms);
+    save_dispute(tx, dispute_id, &doc, "queued")?;
+    Ok((
+        json!({
+            "disputeId": dispute_id,
+            "status": "negotiating",
+            "round": round,
+            "maxRounds": max_rounds,
+        }),
+        vec![NewEvent::new(
+            "dispute.negotiated",
+            json!({
+                "disputeId": dispute_id,
+                "swarmId": swarm_id,
+                "round": round,
+                "maxRounds": max_rounds,
+                "actorMemberId": actor,
+            }),
+        )],
+    ))
+}
+
+fn decide_dispute(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let dispute_id = req_str(object, "disputeId")?;
+    let (swarm_id, mut doc) = load_dispute(tx, dispute_id)?;
+    let tier = req_str(object, "tier")?;
+    if !matches!(tier, "L1" | "L2" | "L3" | "L4" | "L5") {
+        return Err(invalid("tier must be L1..L5"));
+    }
+    let status = doc["status"].as_str().unwrap_or("open");
+    if status == "resolved" {
+        return Err(conflict("dispute is already resolved; record new evidence to reopen"));
+    }
+    if let Some(expected) = object.get("evidenceVersion") {
+        let expected = expected
+            .as_i64()
+            .ok_or_else(|| invalid("evidenceVersion must be an integer"))?;
+        if expected != doc["evidenceVersion"].as_i64().unwrap_or(1) {
+            return Err(conflict("evidenceVersion is stale; reload dispute"));
+        }
+    }
+    let requires_user = doc["requiresUser"].as_bool().unwrap_or(false);
+    if requires_user && tier != "L5" {
+        return Err(conflict(
+            "scope/permission/budget/security/risk disputes require user decision (L5)",
+        ));
+    }
+    let decision = opt_str(object, "decision").unwrap_or("upheld");
+    if !matches!(decision, "upheld" | "compromise" | "dismissed" | "finding") {
+        return Err(invalid("decision must be upheld|compromise|dismissed|finding"));
+    }
+    let decided_by = opt_str(object, "decidedBy").unwrap_or("user");
+    let reason = req_str(object, "reason")?;
+    let chosen_claim_id = opt_str(object, "chosenClaimId");
+    let claims = doc["claims"].as_array().cloned().unwrap_or_default();
+    if let Some(chosen) = chosen_claim_id {
+        if !claims.iter().any(|c| c["claimId"].as_str() == Some(chosen)) {
+            return Err(not_found("chosenClaimId not found in dispute"));
+        }
+    }
+    let objective_claims: Vec<&Value> = claims
+        .iter()
+        .filter(|claim| claim_has_objective_evidence(claim))
+        .collect();
+    match tier {
+        "L1" => {
+            let Some(chosen) = chosen_claim_id else {
+                return Err(conflict("L1 decision must cite the evidence-backed chosenClaimId"));
+            };
+            let claim = claims
+                .iter()
+                .find(|c| c["claimId"].as_str() == Some(chosen))
+                .ok_or_else(|| not_found("chosenClaimId not found in dispute"))?;
+            if !claim_has_objective_evidence(claim) {
+                return Err(conflict(
+                    "L1 requires reproducible objective evidence supporting the chosen claim",
+                ));
+            }
+        }
+        "L2" => {
+            if doc["negotiations"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+            {
+                return Err(conflict("L2 decision requires at least one negotiation round"));
+            }
+        }
+        "L3" => {
+            if doc["negotiations"]
+                .as_array()
+                .map(|a| a.is_empty())
+                .unwrap_or(true)
+            {
+                return Err(conflict(
+                    "L3 coordinator decision requires an attempted negotiation round",
+                ));
+            }
+            if !objective_claims.is_empty() {
+                let chosen = chosen_claim_id.ok_or_else(|| {
+                    conflict("objective evidence exists; cite the evidence-backed chosenClaimId")
+                })?;
+                let backed = objective_claims
+                    .iter()
+                    .any(|c| c["claimId"].as_str() == Some(chosen));
+                if !backed {
+                    return Err(conflict(
+                        "decision cannot override reproducible objective evidence",
+                    ));
+                }
+            }
+        }
+        "L4" => {
+            let reviewer = opt_str(object, "independentReviewerMemberId").unwrap_or(decided_by);
+            validate_member_in_swarm(tx, &swarm_id, reviewer)?;
+            let parties = doc["parties"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if parties.iter().any(|p| p.as_str() == Some(reviewer)) {
+                return Err(conflict("independent reviewer cannot be a disputing party"));
+            }
+            if let Some(chosen) = chosen_claim_id {
+                let claim = claims
+                    .iter()
+                    .find(|c| c["claimId"].as_str() == Some(chosen))
+                    .ok_or_else(|| not_found("chosenClaimId not found in dispute"))?;
+                if claim["authorMemberId"].as_str() == Some(reviewer) {
+                    return Err(conflict(
+                        "independent reviewer cannot be the author of the chosen claim",
+                    ));
+                }
+            }
+            if !objective_claims.is_empty() {
+                let chosen = chosen_claim_id.ok_or_else(|| {
+                    conflict("objective evidence exists; cite the evidence-backed chosenClaimId")
+                })?;
+                let backed = objective_claims
+                    .iter()
+                    .any(|c| c["claimId"].as_str() == Some(chosen));
+                if !backed {
+                    return Err(conflict(
+                        "decision cannot override reproducible objective evidence",
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    let decision_record = json!({
+        "tier": tier,
+        "decision": decision,
+        "chosenClaimId": chosen_claim_id,
+        "decidedBy": decided_by,
+        "independentReviewerMemberId": if tier == "L4" {
+            opt_str(object, "independentReviewerMemberId")
+                .map(|s| Value::String(s.to_string()))
+                .unwrap_or_else(|| json!(decided_by))
+        } else {
+            Value::Null
+        },
+        "reason": reason,
+        "evidenceVersion": doc["evidenceVersion"],
+        "atMs": now_ms,
+    });
+    doc["decisions"]
+        .as_array_mut()
+        .ok_or_else(|| internal("bad decisions"))?
+        .push(decision_record.clone());
+    let blocked = doc["blockedTasks"].as_array().cloned().unwrap_or_default();
+    let mut events = Vec::new();
+    let restored = restore_tasks_for_dispute(
+        tx,
+        &swarm_id,
+        dispute_id,
+        &blocked,
+        now_ms,
+        &mut events,
+    )?;
+    doc["status"] = json!("resolved");
+    doc["tier"] = json!(tier);
+    doc["updatedAtMs"] = json!(now_ms);
+    doc["restoredTasks"] = json!(restored);
+    save_dispute(tx, dispute_id, &doc, "processed")?;
+    if !restored.is_empty() {
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    }
+    events.insert(
+        0,
+        NewEvent::new(
+            "dispute.resolved",
+            json!({
+                "disputeId": dispute_id,
+                "swarmId": swarm_id,
+                "tier": tier,
+                "decision": decision,
+                "chosenClaimId": chosen_claim_id,
+                "decidedBy": decided_by,
+                "reason": reason,
+                "evidenceVersion": doc["evidenceVersion"],
+                "restoredTasks": restored,
+            }),
+        ),
+    );
+    Ok((
+        json!({
+            "disputeId": dispute_id,
+            "status": "resolved",
+            "tier": tier,
+            "decision": decision,
+            "chosenClaimId": chosen_claim_id,
+            "decidedBy": decided_by,
+            "evidenceVersion": doc["evidenceVersion"],
+            "restoredTasks": restored,
         }),
         events,
     ))
