@@ -1511,7 +1511,9 @@ atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`
 `dependsOn` refs or existing task ids) or, with `tasks` omitted/`mode: "software"`, the built-in
 software plan (`implement` medium/code task followed by a dependent `verify` low/test task).
 Plans validate refs/dependencies atomically, emit `task.created` + `swarm.planned`, and schedule
-ready roots immediately.
+ready roots immediately. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
+same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
+software plan from the shell.
 
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
@@ -1552,6 +1554,7 @@ tango-swarm-runtime swarm approvals <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
 tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
 tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
@@ -1567,7 +1570,9 @@ the prompt are preserved) inside the same OS sandbox with
 `<program> --format json --yes --cwd <worktree> [--model <m>] <prompt>`, exports
 `TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
 Defaults to `--program tango`; `worker agent-loop` repeats under lease renewal and Runtime
-supervision via `worker.spawn`.
+supervision via `worker.spawn`. On Unix the agent runs with an isolated temp `TANGO_HOME` (config
+and model catalog copied, credential `env` linked read-only, sessions written under temp) so it
+cannot mutate the user's Tango home while the sandbox keeps project writes inside the worktree.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),

@@ -135,6 +135,12 @@ fn run_command(command: Command) -> i32 {
             limit,
             json,
         } => run_swarm_events(root, &swarm_id, after_seq, limit, json),
+        Command::SwarmPlan {
+            root,
+            swarm_id,
+            file,
+            mode,
+        } => run_swarm_plan(root, &swarm_id, file, mode),
         Command::Tui { root, once } => {
             let (root, config) = match load_context(root) {
                 Ok(context) => context,
@@ -853,6 +859,44 @@ fn run_worker_agent_once(
     )
 }
 
+fn prepare_agent_home(task_id: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let source = match std::env::var("TANGO_HOME") {
+            Ok(value) if !value.is_empty() => PathBuf::from(value),
+            _ => PathBuf::from(std::env::var("HOME").ok()?).join(".tango"),
+        };
+        let dir = std::env::temp_dir().join(format!("tango-swarm-agent-{task_id}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        for name in [
+            "config.json",
+            "models.json",
+            "local-models.json",
+            "gateways.json",
+        ] {
+            let src = source.join(name);
+            if src.is_file() {
+                let _ = std::fs::copy(&src, dir.join(name));
+            }
+        }
+        // The credential file stays in the user's home and is linked read-only from the
+        // isolated agent home, so model keys are available without copying or mutating them.
+        let env_src = source.join("env");
+        if env_src.is_file() {
+            let _ = std::os::unix::fs::symlink(&env_src, dir.join("env"));
+        }
+        Some(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = task_id;
+        None
+    }
+}
+
 fn run_worker_invocation(
     cmd_root: Option<PathBuf>,
     swarm_id: &str,
@@ -945,6 +989,10 @@ fn run_worker_invocation(
         }
         WorkerInvocation::Shell(_) => None,
     };
+    let agent_home = match &invocation {
+        WorkerInvocation::Agent { .. } => prepare_agent_home(&task_id),
+        WorkerInvocation::Shell(_) => None,
+    };
     let output = {
         let (mut process, confined) = match &invocation {
             WorkerInvocation::Shell(command) => {
@@ -993,12 +1041,18 @@ fn run_worker_invocation(
                 },
             );
         let output = if let Some(prompt) = &agent_prompt {
+            if let Some(home) = &agent_home {
+                process.env("TANGO_HOME", home);
+            }
             process.env("TANGO_WORKER_PROMPT", prompt).output()
         } else {
             process.output()
         };
         (output, confined)
     };
+    if let Some(home) = &agent_home {
+        let _ = std::fs::remove_dir_all(home);
+    }
     let (output, confined) = output;
     let output = match output {
         Ok(output) => output,
@@ -1272,6 +1326,74 @@ fn run_worker_assignment_loop(
             }
         }
         // Loop immediately: the task may have been reassigned or another ready task granted.
+    }
+}
+
+fn run_swarm_plan(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    file: Option<String>,
+    mode: Option<String>,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("swarmId".into(), json!(swarm_id));
+    if let Some(file) = file {
+        let raw = if file == "-" {
+            let mut buffer = String::new();
+            match std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer) {
+                Ok(_) => buffer,
+                Err(error) => {
+                    eprintln!("tango-swarm-runtime: read plan from stdin failed: {error}");
+                    return EXIT_ERROR;
+                }
+            }
+        } else {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => text,
+                Err(error) => {
+                    eprintln!("tango-swarm-runtime: read plan file {file:?} failed: {error}");
+                    return EXIT_ERROR;
+                }
+            }
+        };
+        let value: Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("tango-swarm-runtime: plan file is not valid JSON: {error}");
+                return EXIT_ERROR;
+            }
+        };
+        let tasks = if value.is_array() {
+            value
+        } else {
+            match value.get("tasks").cloned() {
+                Some(tasks) => tasks,
+                None => {
+                    eprintln!("tango-swarm-runtime: plan JSON must be an array or {{ \"tasks\": [...] }}");
+                    return EXIT_ERROR;
+                }
+            }
+        };
+        params.insert("tasks".into(), tasks);
+    } else if let Some(mode) = mode {
+        params.insert("mode".into(), json!(mode));
+    }
+    match client.request("swarm.plan", Value::Object(params)) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm plan failed: {error}");
+            EXIT_ERROR
+        }
     }
 }
 

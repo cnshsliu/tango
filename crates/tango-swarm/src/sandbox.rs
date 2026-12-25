@@ -183,7 +183,18 @@ pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, 
     if available {
         if let Some(bwrap) = which("bwrap") {
             let mut cmd = Command::new(bwrap);
-            cmd.args(["--die-with-parent", "--unshare-net", "--ro-bind", "/", "/"]);
+            cmd.args([
+                "--die-with-parent",
+                "--unshare-net",
+                "--ro-bind",
+                "/",
+                "/",
+                "--dev-bind",
+                "/dev",
+                "/dev",
+                "--proc",
+                "/proc",
+            ]);
             let cwd_text = cwd.display().to_string();
             cmd.args(["--bind", &cwd_text, &cwd_text]);
             if let Some(git_dir) = git_common_dir(cwd) {

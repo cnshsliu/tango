@@ -95,7 +95,7 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
     assert!(wt["branch"].as_str().unwrap().starts_with("swarm/"));
 
     let implement_command = if cfg!(windows) {
-        "if not defined TANGO_TASK_TITLE exit /b 1 & if not defined TANGO_TASK_DESCRIPTION exit /b 1 & echo v1-worker> app.txt"
+        "(if not defined TANGO_TASK_TITLE exit /b 1) & (if not defined TANGO_TASK_DESCRIPTION exit /b 1) & echo v1-worker> app.txt"
     } else {
         "test -n \"$TANGO_TASK_TITLE\" && test -n \"$TANGO_TASK_DESCRIPTION\" && printf 'v1-worker\\n' > app.txt"
     };
@@ -282,7 +282,7 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
     assert!(idle["assignment"].is_null());
 
     let review_command = if cfg!(windows) {
-        "if not \"%TANGO_TASK_RISK%\"==\"medium\" exit /b 1 & findstr /C:\"v1-reviewed\" app.txt >nul"
+        "(if not \"%TANGO_TASK_RISK%\"==\"medium\" exit /b 1) & findstr /C:\"v1-reviewed\" app.txt >nul"
     } else {
         "test \"$TANGO_TASK_RISK\" = medium && grep -q v1-reviewed app.txt"
     };
@@ -356,7 +356,7 @@ fn native_agent_worker_invokes_program_with_structured_task_prompt() {
     let fake_agent = t.path.join("fake-tango");
     std::fs::write(
         &fake_agent,
-        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > agent-args.txt\nprintf 'v-agent\\n' > app.txt\n",
+        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > agent-args.txt\nprintf '%s\\n' \"$TANGO_HOME\" > agent-home.txt\nprintf 'probe' > \"$TANGO_HOME/probe.txt\"\nprintf 'v-agent\\n' > app.txt\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -477,6 +477,15 @@ fn native_agent_worker_invokes_program_with_structured_task_prompt() {
     ] {
         assert!(argv.contains(expected), "missing {expected} in agent argv: {argv}");
     }
+    let agent_home = git(&repo, &["show", &format!("{branch}:agent-home.txt")]);
+    assert!(
+        Path::new(&agent_home).starts_with(std::env::temp_dir()),
+        "agent should use an isolated temp TANGO_HOME, got {agent_home}"
+    );
+    assert!(
+        !t.config_home().join("probe.txt").exists(),
+        "agent wrote into the user's Tango home"
+    );
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();

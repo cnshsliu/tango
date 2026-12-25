@@ -840,7 +840,8 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
 ### Phase 1 collaboration, delivery and governance (M1–M3 backend)
 
 M1–M3 backend primitives are available over the same Runtime protocol and CLI:
-`swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events`, plus the interactive
+`swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events`,
+`swarm plan <id> --file <json|-> | --mode software`, plus the interactive
 `tui` observer (Swarms, Tasks, Approvals, Activity; `p` pause/resume, `a`/`d` approve/deny with
 `y` confirmation, event replay on reconnect, or `--once` for a text snapshot). Automatic
 dependency-aware dispatch with

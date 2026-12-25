@@ -325,3 +325,59 @@ fn cli_approvals_events_and_tui_snapshot_expose_control_surface() {
     let out = run(&home, &root, &["stop"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out));
 }
+
+#[test]
+fn cli_swarm_plan_accepts_file_and_stdin_json() {
+    let t = TestRoot::new("cli-plan");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let out = run(&home, &root, &["swarm", "create", "--goal", "cli planned goal"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let swarm_id = serde_json::from_slice::<Value>(&out.stdout).unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plan_file = t.path.join("plan.json");
+    std::fs::write(
+        &plan_file,
+        r#"{"tasks":[{"ref":"one","title":"first"},{"ref":"two","title":"second","dependsOn":["one"]}]}"#,
+    )
+    .unwrap();
+    let out = run(
+        &home,
+        &root,
+        &["swarm", "plan", &swarm_id, "--file", plan_file.to_str().unwrap()],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let planned: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(planned["mode"], "explicit");
+    assert_eq!(planned["tasks"].as_array().unwrap().len(), 2);
+    let first = planned["tasks"][0]["taskId"].as_str().unwrap();
+    assert_eq!(planned["tasks"][1]["dependsOn"][0], first);
+
+    // Stdin JSON array works for piping model/CLI output into the planner.
+    let mut child = Command::new(bin())
+        .args(["swarm", "plan", &swarm_id, "--file", "-", "--root"])
+        .arg(root.path())
+        .env("TANGO_HOME", &home)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(br#"[{"ref":"pipe","title":"from stdin"}]"#)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let planned: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(planned["tasks"][0]["title"], "from stdin");
+
+    let out = run(&home, &root, &["stop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}

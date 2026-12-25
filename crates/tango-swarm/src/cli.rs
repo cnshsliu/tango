@@ -106,6 +106,12 @@ pub enum Command {
         limit: Option<usize>,
         json: bool,
     },
+    SwarmPlan {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        file: Option<String>,
+        mode: Option<String>,
+    },
     Tui {
         root: Option<PathBuf>,
         once: bool,
@@ -179,6 +185,7 @@ impl Command {
                 if *approved { "swarm approve" } else { "swarm deny" }
             }
             Command::SwarmEvents { .. } => "swarm events",
+            Command::SwarmPlan { .. } => "swarm plan",
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
@@ -227,6 +234,7 @@ USAGE:
     tango-swarm-runtime swarm approve <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--root <dir>]
     tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
+    tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
     tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
@@ -269,6 +277,8 @@ struct Opts {
     command: Option<String>,
     program: Option<String>,
     model: Option<String>,
+    file: Option<String>,
+    mode: Option<String>,
     once: bool,
     by: Option<String>,
     reason: Option<String>,
@@ -369,6 +379,12 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--model" => {
                 o.model = Some(take_value(tokens, &mut i, inline, "--model")?);
             }
+            "--file" => {
+                o.file = Some(take_value(tokens, &mut i, inline, "--file")?);
+            }
+            "--mode" => {
+                o.mode = Some(take_value(tokens, &mut i, inline, "--mode")?);
+            }
             "--by" => {
                 o.by = Some(take_value(tokens, &mut i, inline, "--by")?);
             }
@@ -418,7 +434,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 21] = [
+    let present: [(&str, bool); 23] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -435,6 +451,8 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--command", o.command.is_some()),
         ("--program", o.program.is_some()),
         ("--model", o.model.is_some()),
+        ("--file", o.file.is_some()),
+        ("--mode", o.mode.is_some()),
         ("--once", o.once),
         ("--by", o.by.is_some()),
         ("--reason", o.reason.is_some()),
@@ -787,8 +805,26 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 _ => ParseOutcome::UsageError("swarm events requires <swarmId>".into()),
             }
         }
+        "plan" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--file", "--mode"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmPlan {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    file: o.file,
+                    mode: o.mode,
+                }),
+                _ => ParseOutcome::UsageError("swarm plan requires <swarmId>".into()),
+            }
+        }
         other => ParseOutcome::UsageError(format!(
-            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, or events)"
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, or plan)"
         )),
     }
 }

@@ -87,6 +87,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> target
+      - name: install bubblewrap sandbox (ubuntu)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap
       - run: cargo test --locked -p tango-swarm
       - run: cargo build --release --locked -p tango-swarm
 
