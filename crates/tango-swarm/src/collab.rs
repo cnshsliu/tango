@@ -19,7 +19,7 @@ pub fn is_read_method(method: &str) -> bool {
         "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
-            | "worker.assignment"
+            | "worker.assignment" | "worker.list"
     )
 }
 
@@ -196,6 +196,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "audit.query" => audit_query(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
         "worker.assignment" => worker_assignment(conn, params),
+        "worker.list" => list_workers(conn, params),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }
@@ -2911,6 +2912,28 @@ pub(crate) fn sweep_expired_leases(
         }
     }
     Ok(())
+}
+
+fn list_workers(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let rows = list_rows(
+        conn,
+        "SELECT id,name,role,status,process_id,last_heartbeat_ms FROM swarm_members \
+         WHERE swarm_id=?1 ORDER BY created_at_ms, id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "memberId": r.get::<_, String>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "role": r.get::<_, String>(2)?,
+                "status": r.get::<_, String>(3)?,
+                "processId": r.get::<_, Option<String>>(4)?,
+                "lastHeartbeatMs": r.get::<_, Option<i64>>(5)?,
+            }))
+        },
+    )?;
+    Ok(json!({ "swarmId": swarm_id, "workers": rows }))
 }
 
 fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {

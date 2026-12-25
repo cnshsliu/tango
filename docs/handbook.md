@@ -847,10 +847,11 @@ high-risk Action Ledger transitions, CNY hard budgets, versioned handoff package
 worktrees per task and serial integration into the Swarm branch with conflict rework. Set
 `swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
-Approvals). `worker run` executes a task command inside its isolated worktree as a headless
-worker driver and completes/fails the task through its fenced lease. Live Tango Worker session
-spawning from the Runtime, Tauri embedding of the dashboard and OS-enforced sandbox/secrets
-broker are not implemented yet.
+Approvals). Runtime-managed workers can be launched with `worker.spawn` / stopped with
+`worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
+commands in worktrees with fenced leases and renews them while commands execute. Still pending:
+Tauri embedding of the dashboard, native Tango Session model-worker integration, and OS-enforced
+sandbox/secrets broker isolation.
 
 ## Using Tango inside an editor (ACP)
 

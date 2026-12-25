@@ -120,6 +120,12 @@ fn run_command(command: Command) -> i32 {
             member_id,
             command,
         } => run_worker_once(root, &swarm_id, &member_id, &command),
+        Command::WorkerLoop {
+            root,
+            swarm_id,
+            member_id,
+            command,
+        } => run_worker_loop(root, &swarm_id, &member_id, &command),
     }
 }
 
@@ -847,6 +853,116 @@ fn run_worker_once(
             true,
         );
         EXIT_ERROR
+    }
+}
+
+fn run_worker_loop(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    command: &str,
+) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let shutdown = lifecycle::install_shutdown_flags();
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: cannot locate worker executable: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let mut client: Option<Client> = None;
+    loop {
+        if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+            return EXIT_OK;
+        }
+        if client.is_none() {
+            client = Client::connect_local(&root).ok();
+            if client.is_none() {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        }
+        let c = client.as_ref().expect("client connected");
+        if c.request("member.heartbeat", json!({ "memberId": member_id })).is_err() {
+            client = None;
+            continue;
+        }
+        let assignment = match c.request(
+            "worker.assignment",
+            json!({ "swarmId": swarm_id, "memberId": member_id }),
+        ) {
+            Ok(value) => value["assignment"].clone(),
+            Err(_) => {
+                client = None;
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
+        if assignment.is_null() {
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
+        }
+        let lease_id = assignment["leaseId"].as_str().unwrap_or("").to_string();
+        let fencing_token = assignment["fencingToken"].as_i64().unwrap_or(0);
+        let mut child = match std::process::Command::new(&exe)
+            .arg("worker")
+            .arg("run")
+            .arg("--root")
+            .arg(root.path())
+            .arg("--swarm")
+            .arg(swarm_id)
+            .arg("--member")
+            .arg(member_id)
+            .arg("--command")
+            .arg(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("tango-swarm-runtime: failed to launch worker command process: {error}");
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+        };
+        let mut last_renew = Instant::now();
+        loop {
+            if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return EXIT_OK;
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) => {
+                    if last_renew.elapsed() >= Duration::from_secs(5) {
+                        last_renew = Instant::now();
+                        if let Some(c) = client.as_ref() {
+                            let _ = c.request(
+                                "lease.renew",
+                                json!({
+                                    "leaseId": lease_id,
+                                    "fencingToken": fencing_token,
+                                    "ttlMs": 30_000,
+                                }),
+                            );
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(_) => break,
+            }
+        }
+        // Loop immediately: the task may have been reassigned or another ready task granted.
     }
 }
 

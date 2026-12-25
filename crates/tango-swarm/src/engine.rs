@@ -10,13 +10,14 @@
 //! slow subscriber never blocks the Engine.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rusqlite::{params, Transaction};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -34,7 +35,9 @@ use crate::protocol::{
 };
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
-use crate::supervisor::{ProcessJournalOp, ProcessState, Supervisor};
+use crate::supervisor::{
+    ProcessJournalOp, ProcessState, SpawnedProcess, StopOutcome, Supervisor,
+};
 use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
@@ -236,6 +239,19 @@ pub struct BackupJobSuccess {
     pub database_bytes: u64,
 }
 
+pub struct WorkerSpawnSuccess {
+    pub swarm_id: String,
+    pub member_id: String,
+    pub process: SpawnedProcess,
+}
+
+pub struct WorkerStopSuccess {
+    pub swarm_id: String,
+    pub member_id: String,
+    pub process_id: String,
+    pub outcome: StopOutcome,
+}
+
 pub enum JobOutcome {
     Backup {
         result: Result<BackupJobSuccess, RpcError>,
@@ -245,6 +261,12 @@ pub enum JobOutcome {
     },
     PrepareUpgrade {
         result: Result<UpgradeState, RpcError>,
+    },
+    SpawnWorker {
+        result: Result<WorkerSpawnSuccess, RpcError>,
+    },
+    StopWorker {
+        result: Result<WorkerStopSuccess, RpcError>,
     },
 }
 
@@ -479,6 +501,7 @@ pub fn is_mutating_method(method: &str) -> bool {
         "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
     ) || crate::collab::is_write_method(method)
         || crate::delivery::is_write_method(method)
+        || matches!(method, "worker.spawn" | "worker.stop")
 }
 
 pub struct Engine;
@@ -1170,6 +1193,16 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
+            "worker.spawn" => {
+                match self.start_worker_spawn(conn, id, params) {
+                    Ok(()) => Handled::Deferred,
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
+            "worker.stop" => match self.start_worker_stop(conn, id, params) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             _ if crate::collab::is_read_method(method) => {
                 match crate::collab::query(self.store().connection(), method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
@@ -1746,6 +1779,111 @@ impl EngineCore {
                     }
                 }
             }
+            JobOutcome::SpawnWorker { result } => match result {
+                Ok(success) => {
+                    let process_id = success.process.id.clone();
+                    let pid = success.process.pid;
+                    let swarm_id = success.swarm_id.clone();
+                    let member_id = success.member_id.clone();
+                    let event = NewEvent::new(
+                        "member.worker_started",
+                        json!({
+                            "swarmId": swarm_id,
+                            "memberId": member_id,
+                            "processId": process_id,
+                            "pid": pid,
+                        }),
+                    );
+                    let member_for_update = member_id.clone();
+                    let process_for_update = process_id.clone();
+                    let now = now_ms();
+                    let updated = self.commit_write(Actor::runtime(), now, move |tx| {
+                        tx.execute(
+                            "UPDATE swarm_members SET process_id=?1, updated_at_ms=?2 WHERE id=?3",
+                            params![process_for_update, now, member_for_update],
+                        )?;
+                        Ok(((), vec![event]))
+                    });
+                    let response = match updated {
+                        Ok(_) => Response::ok(
+                            pending.request_id.clone().unwrap_or_default(),
+                            json!({ "memberId": member_id, "processId": process_id, "pid": pid }),
+                        ),
+                        Err(error) => Response::err(
+                            pending.request_id.clone().unwrap_or_default(),
+                            RpcError::new(ErrorCode::Internal, error),
+                        ),
+                    };
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(request_id, response);
+                    }
+                }
+                Err(error) => {
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::err(request_id.clone(), error),
+                        );
+                    }
+                }
+            },
+            JobOutcome::StopWorker { result } => match result {
+                Ok(success) => {
+                    let outcome = match success.outcome {
+                        StopOutcome::Exited => "exited",
+                        StopOutcome::Signaled => "signaled",
+                        StopOutcome::Killed => "killed",
+                    };
+                    let event = NewEvent::new(
+                        "member.worker_stopped",
+                        json!({
+                            "swarmId": success.swarm_id,
+                            "memberId": success.member_id,
+                            "processId": success.process_id,
+                            "outcome": outcome,
+                        }),
+                    );
+                    let member_for_update = success.member_id.clone();
+                    let now = now_ms();
+                    let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                        tx.execute(
+                            "UPDATE swarm_members SET process_id=NULL, updated_at_ms=?1 WHERE id=?2",
+                            params![now, member_for_update],
+                        )?;
+                        Ok(((), vec![event]))
+                    });
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::ok(
+                                request_id.clone(),
+                                json!({
+                                    "memberId": success.member_id,
+                                    "processId": success.process_id,
+                                    "stopped": true,
+                                    "outcome": outcome,
+                                }),
+                            ),
+                        );
+                    }
+                }
+                Err(error) => {
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::err(request_id.clone(), error),
+                        );
+                    }
+                }
+            },
         }
 
         if pending.mutating {
@@ -1864,6 +2002,256 @@ impl EngineCore {
                 format!("collaboration failed: {error}"),
             )),
         }
+    }
+
+    fn start_worker_spawn(
+        &mut self,
+        conn: &ConnectionHandle,
+        request_id: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+        let swarm_id = object
+            .get("swarmId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("swarmId must be a non-empty string"))?
+            .to_string();
+        let member_id = object
+            .get("memberId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("memberId must be a non-empty string"))?
+            .to_string();
+        let member_row: Option<(Option<String>, String)> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT process_id,status FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+                params![member_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker lookup: {e}")))?;
+        let Some((existing_process, member_status)) = member_row else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "member not found in swarm",
+            ));
+        };
+        if matches!(member_status.as_str(), "stopped") {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "member is stopped",
+            ));
+        }
+        let supervisor = self.supervisor.clone().ok_or_else(|| {
+            RpcError::new(ErrorCode::Internal, "process supervisor unavailable")
+        })?;
+        if let Some(process_id) = existing_process {
+            let active = supervisor
+                .list()
+                .into_iter()
+                .any(|record| record.id == process_id && !record.state.is_terminal());
+            if active {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "member already has a running worker process",
+                ));
+            }
+        }
+        let custom_program = object.get("program").and_then(Value::as_str);
+        let command = object.get("command").and_then(Value::as_str);
+        let program_path = match custom_program {
+            Some(program) if !program.trim().is_empty() => PathBuf::from(program),
+            _ => std::env::current_exe().map_err(|e| {
+                RpcError::new(
+                    ErrorCode::Internal,
+                    format!("cannot locate runtime executable: {e}"),
+                )
+            })?,
+        };
+        let args: Vec<String> = match object.get("args") {
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            RpcError::invalid_request("args must contain only strings")
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => return Err(RpcError::invalid_request("args must be an array of strings")),
+            None => {
+                let command = command.ok_or_else(|| {
+                    RpcError::invalid_request(
+                        "command is required when args are not provided",
+                    )
+                })?;
+                if command.trim().is_empty() {
+                    return Err(RpcError::invalid_request("command must not be empty"));
+                }
+                vec![
+                    "worker".to_string(),
+                    "loop".to_string(),
+                    "--root".to_string(),
+                    self.root.path().display().to_string(),
+                    "--swarm".to_string(),
+                    swarm_id.clone(),
+                    "--member".to_string(),
+                    member_id.clone(),
+                    "--command".to_string(),
+                    command.to_string(),
+                ]
+            }
+        };
+        if args.is_empty() {
+            return Err(RpcError::invalid_request("args must not be empty"));
+        }
+        let cwd = object
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.path().to_path_buf());
+        let log_dir = self.root.path().join("logs").join("workers");
+        let spec = crate::supervisor::ProcessSpec {
+            program: program_path,
+            args,
+            cwd,
+            env: Vec::new(),
+            log_dir,
+        };
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        self.pending_jobs.insert(
+            job_id,
+            PendingJob {
+                conn_id: Some(conn.id()),
+                conn: Some(conn.clone()),
+                request_id: Some(request_id.to_string()),
+                cancel: None,
+                backup: false,
+                mutating: true,
+            },
+        );
+        let tx = self.engine_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-worker-spawn-{job_id}"))
+            .spawn(move || {
+                let result = supervisor
+                    .spawn("swarm_member", &member_id, spec)
+                    .map(|process| WorkerSpawnSuccess {
+                        swarm_id,
+                        member_id,
+                        process,
+                    })
+                    .map_err(|error| {
+                        RpcError::new(
+                            ErrorCode::Internal,
+                            format!("worker spawn failed: {error}"),
+                        )
+                    });
+                let outcome = JobOutcome::SpawnWorker { result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start worker spawn thread: {error}"),
+            ));
+        }
+        Ok(())
+    }
+
+    fn start_worker_stop(
+        &mut self,
+        conn: &ConnectionHandle,
+        request_id: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+        let member_id = object
+            .get("memberId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| RpcError::invalid_request("memberId must be a non-empty string"))?
+            .to_string();
+        let grace_ms = object
+            .get("graceMs")
+            .and_then(Value::as_u64)
+            .unwrap_or(5000)
+            .min(MAX_SHUTDOWN_GRACE_MS);
+        let row: Option<(String, Option<String>)> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT swarm_id,process_id FROM swarm_members WHERE id=?1",
+                params![member_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker lookup: {e}")))?;
+        let Some((swarm_id, process_id)) = row else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "member not found",
+            ));
+        };
+        let process_id = process_id.ok_or_else(|| {
+            RpcError::new(ErrorCode::NotFound, "member has no supervised worker process")
+        })?;
+        let supervisor = self.supervisor.clone().ok_or_else(|| {
+            RpcError::new(ErrorCode::Internal, "process supervisor unavailable")
+        })?;
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        self.pending_jobs.insert(
+            job_id,
+            PendingJob {
+                conn_id: Some(conn.id()),
+                conn: Some(conn.clone()),
+                request_id: Some(request_id.to_string()),
+                cancel: None,
+                backup: false,
+                mutating: true,
+            },
+        );
+        let tx = self.engine_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("swarm-worker-stop-{job_id}"))
+            .spawn(move || {
+                let result = supervisor
+                    .stop(&process_id, Duration::from_millis(grace_ms))
+                    .map(|outcome| WorkerStopSuccess {
+                        swarm_id,
+                        member_id,
+                        process_id,
+                        outcome,
+                    })
+                    .map_err(|error| {
+                        RpcError::new(
+                            ErrorCode::Internal,
+                            format!("worker stop failed: {error}"),
+                        )
+                    });
+                let outcome = JobOutcome::StopWorker { result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawned {
+            self.pending_jobs.remove(&job_id);
+            return Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("failed to start worker stop thread: {error}"),
+            ));
+        }
+        Ok(())
     }
 
     fn run_delivery_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

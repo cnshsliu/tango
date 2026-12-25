@@ -1525,8 +1525,16 @@ tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
 ```
 
+`worker.spawn {swarmId,memberId,command?|program?,args?}` starts a Runtime-supervised worker
+process through the cross-platform process-tree supervisor (default: current runtime binary in
+`worker loop` mode), records its process row/ownership, rejects duplicate active workers for a
+member with `CONFLICT`, and broadcasts `process.starting`/`started` + `member.worker_started`;
+`worker.stop {memberId,graceMs?}` stops the tree (`member.worker_stopped`), clears the member's
+process id, and `worker.list {swarmId}` shows members' supervised process ids. Expired worker
+leases are swept automatically into a new attempt/fencing token or `task.attempts_exhausted`.
 `worker run` is a headless worker driver: it fetches the member's active assignment, reports
 started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
 `TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and `TANGO_WORKTREE`
