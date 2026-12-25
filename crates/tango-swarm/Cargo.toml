@@ -64,6 +64,10 @@ path = "tests/support/cli.rs"
 name = "collaboration"
 path = "tests/support/collaboration.rs"
 
+[[test]]
+name = "delivery"
+path = "tests/support/delivery.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

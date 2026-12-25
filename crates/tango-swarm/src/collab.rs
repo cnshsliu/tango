@@ -276,12 +276,12 @@ fn create_swarm(
     }
     let acceptance_json = serde_json::to_string(&normalized)
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
-    let integration_branch = format!("swarm/{id}");
+    let integration_branch = format!("swarm/{id}/integration");
     tx.execute(
         "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
          state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,\
-         integration_branch,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,1,?3,?4,?5,?6,?7,'running',?8,0,?9,?10,?11,?12,?13,?14,?15,?15)",
+         integration_branch,project_root,base_ref,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,1,?3,?4,?5,?6,?7,'running',?8,0,?9,?10,?11,?12,?13,?14,?15,?16,?17,?17)",
         params![
             id,
             goal,
@@ -297,6 +297,8 @@ fn create_swarm(
             depth,
             parent_id,
             integration_branch,
+            opt_str(object, "projectRoot"),
+            opt_str(object, "baseRef"),
             now_ms
         ],
     )
@@ -590,7 +592,7 @@ fn task_ready(
 
 /// Automatic Runtime dispatch: schedules dependency-satisfied tasks onto idle,
 /// capable, budget-eligible members within concurrency and attempt limits.
-fn schedule_swarm(
+pub(crate) fn schedule_swarm(
     tx: &Transaction<'_>,
     swarm_id: &str,
     now_ms: i64,
@@ -1152,6 +1154,15 @@ fn complete_task(
     )
     .map_err(tx_err)?;
     let mut events = Vec::new();
+    let branch_for_queue: Option<String> = tx
+        .query_row(
+            "SELECT branch FROM tasks WHERE id=?1",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .flatten();
     let final_status = if risk == "low" {
         tx.execute(
             "UPDATE tasks SET status='completed', lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
@@ -1188,6 +1199,25 @@ fn complete_task(
         "review"
     };
     if final_status == "completed" {
+        if let Some(branch) = branch_for_queue {
+            let queue_id: i64 = tx
+                .query_row(
+                    "INSERT INTO integration_queue(swarm_id,task_id,branch,status,created_at_ms,updated_at_ms) \
+                     VALUES(?1,?2,?3,'queued',?4,?4) RETURNING id",
+                    params![lease.swarm_id, lease.task_id, branch, now_ms],
+                    |r| r.get(0),
+                )
+                .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "integration.queued",
+                json!({
+                    "swarmId": lease.swarm_id,
+                    "taskId": lease.task_id,
+                    "queueId": queue_id,
+                    "branch": branch,
+                }),
+            ));
+        }
         schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
         check_swarm_completion(tx, &lease.swarm_id, now_ms, &mut events)?;
     }
@@ -1326,6 +1356,29 @@ fn review_task(
             "task.completed",
             json!({ "swarmId": swarm_id, "taskId": task_id, "reviewedBy": reviewer_id }),
         ));
+        let branch: Option<String> = tx
+            .query_row(
+                "SELECT branch FROM tasks WHERE id=?1",
+                params![task_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?
+            .flatten();
+        if let Some(branch) = branch {
+            let queue_id: i64 = tx
+                .query_row(
+                    "INSERT INTO integration_queue(swarm_id,task_id,branch,status,created_at_ms,updated_at_ms) \
+                     VALUES(?1,?2,?3,'queued',?4,?4) RETURNING id",
+                    params![swarm_id, task_id, branch, now_ms],
+                    |r| r.get(0),
+                )
+                .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "integration.queued",
+                json!({ "swarmId": swarm_id, "taskId": task_id, "queueId": queue_id, "branch": branch }),
+            ));
+        }
         schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
         check_swarm_completion(tx, &swarm_id, now_ms, &mut events)?;
         Ok((json!({ "taskId": task_id, "status": "completed" }), events))

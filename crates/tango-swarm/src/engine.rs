@@ -442,6 +442,7 @@ pub fn is_mutating_method(method: &str) -> bool {
         method,
         "runtime.shutdown" | "runtime.prepareUpgrade" | "backup.create"
     ) || crate::collab::is_write_method(method)
+        || crate::delivery::is_write_method(method)
 }
 
 pub struct Engine;
@@ -1132,6 +1133,18 @@ impl EngineCore {
                 Ok(value) => Handled::Response(Response::ok(id, value)),
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
+            _ if crate::delivery::is_read_method(method) => {
+                match crate::delivery::query(self.store().connection(), method, params) {
+                    Ok(value) => Handled::Response(Response::ok(id, value)),
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
+            _ if crate::delivery::is_write_method(method) => {
+                match self.run_delivery_write(method, params) {
+                    Ok(value) => Handled::Response(Response::ok(id, value)),
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
             _ => Handled::Response(Response::err(
                 id,
                 RpcError::new(ErrorCode::NotFound, format!("method not found: {method}")),
@@ -1728,6 +1741,39 @@ impl EngineCore {
             Err(error) => Err(RpcError::new(
                 ErrorCode::Internal,
                 format!("collaboration failed: {error}"),
+            )),
+        }
+    }
+
+    fn run_delivery_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
+        let now = now_ms();
+        let root = self.root.clone();
+        let mut rpc_error: Option<RpcError> = None;
+        let result = self.store_mut().write_tx_with_events(
+            Actor::runtime(),
+            now,
+            |tx| match crate::delivery::handle(tx, &root, method, params, now) {
+                Ok((value, events)) => Ok((value, events)),
+                Err(error) => {
+                    rpc_error = Some(error);
+                    Err(StoreError::Invalid("delivery rejected".into()))
+                }
+            },
+        );
+        match result {
+            Ok((value, records)) => {
+                self.broadcast(&records);
+                Ok(value)
+            }
+            Err(StoreError::Invalid(message))
+                if message == "delivery rejected" && rpc_error.is_some() =>
+            {
+                Err(rpc_error
+                    .unwrap_or_else(|| RpcError::new(ErrorCode::Internal, "delivery rejected")))
+            }
+            Err(error) => Err(RpcError::new(
+                ErrorCode::Internal,
+                format!("delivery failed: {error}"),
             )),
         }
     }
