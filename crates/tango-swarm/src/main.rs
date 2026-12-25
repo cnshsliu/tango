@@ -172,6 +172,12 @@ fn run_command(command: Command) -> i32 {
             swarm_id,
             json,
         } => run_swarm_messages(root, &swarm_id, json),
+        Command::SwarmTakeover {
+            root,
+            task_id,
+            to_member_id,
+            authorized_by,
+        } => run_swarm_takeover(root, &task_id, &to_member_id, &authorized_by),
         Command::Tui { root, once } => {
             let (root, config) = match load_context(root) {
                 Ok(context) => context,
@@ -1370,6 +1376,38 @@ fn run_worker_assignment_loop(
             }
         }
         // Loop immediately: the task may have been reassigned or another ready task granted.
+    }
+}
+
+fn run_swarm_takeover(
+    cmd_root: Option<PathBuf>,
+    task_id: &str,
+    to_member_id: &str,
+    authorized_by: &str,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request(
+        "task.takeover",
+        json!({
+            "taskId": task_id,
+            "toMemberId": to_member_id,
+            "authorizedBy": authorized_by,
+        }),
+    ) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm takeover failed: {error}");
+            EXIT_ERROR
+        }
     }
 }
 

@@ -45,6 +45,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.fail"
             | "task.review"
             | "task.release"
+            | "task.takeover"
             | "lease.renew"
             | "member.heartbeat"
             | "deliverable.add"
@@ -179,6 +180,7 @@ pub fn handle(
         "task.fail" => fail_task(tx, params, now_ms),
         "task.review" => review_task(tx, params, now_ms),
         "task.release" => release_task(tx, params, now_ms),
+        "task.takeover" => takeover_task(tx, params, now_ms),
         "lease.renew" => renew_lease(tx, params, now_ms),
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
@@ -2003,6 +2005,210 @@ fn release_task(
     )];
     schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
     Ok((json!({ "taskId": lease.task_id, "status": "rework" }), events))
+}
+
+fn takeover_task(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let to_member = req_str(object, "toMemberId")?;
+    let authorized_by = opt_str(object, "authorizedBy").unwrap_or("user");
+    let row: Option<(
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        i64,
+        Option<String>,
+        String,
+    )> = tx
+        .query_row(
+            "SELECT t.swarm_id,t.status,t.assignee_member_id,l.lease_id,l.member_id,l.fencing_token,\
+             l.attempt,l.workspace,t.required_capabilities_json FROM tasks t JOIN task_leases l \
+             ON l.task_id=t.id AND l.status='active' WHERE t.id=?1",
+            params![task_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((
+        swarm_id,
+        status,
+        _assignee,
+        old_lease_id,
+        old_member,
+        old_token,
+        attempt,
+        workspace,
+        required_caps_json,
+    )) = row
+    else {
+        return Err(conflict("task has no active lease to take over"));
+    };
+    let (swarm_state_value, ..) = swarm_state(tx, &swarm_id)?;
+    if !matches!(swarm_state_value.as_str(), "running" | "created") {
+        return Err(conflict(format!("cannot take over task while swarm is {swarm_state_value}")));
+    }
+    if !matches!(status.as_str(), "assigned" | "in_progress" | "blocked") {
+        return Err(conflict(format!("task in status {status} cannot be taken over")));
+    }
+    if old_member == to_member {
+        return Err(conflict("member already owns the task lease"));
+    }
+    let exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![to_member, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if exists == 0 {
+        return Err(not_found("target member not found in swarm"));
+    }
+    let target_caps_json: String = tx
+        .query_row(
+            "SELECT capabilities_json FROM swarm_members WHERE id=?1",
+            params![to_member],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let target_caps: Vec<String> = serde_json::from_str(&target_caps_json).unwrap_or_default();
+    let required_caps: Vec<String> =
+        serde_json::from_str(&required_caps_json).unwrap_or_default();
+    let missing: Vec<&String> = required_caps
+        .iter()
+        .filter(|required| {
+            !target_caps.iter().any(|cap| cap == *required || cap == "*")
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(conflict(format!(
+            "target member lacks required capabilities: {:?}",
+            missing
+        )));
+    }
+    let busy: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE member_id=?1 AND status='active'",
+            params![to_member],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if busy > 0 {
+        return Err(conflict("target member already holds an active lease"));
+    }
+    tx.execute(
+        "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE lease_id=?2",
+        params![now_ms, old_lease_id],
+    )
+    .map_err(tx_err)?;
+    let max_token: i64 = tx
+        .query_row(
+            "SELECT COALESCE(MAX(fencing_token),0) FROM task_leases WHERE task_id=?1",
+            params![task_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let new_token = max_token.max(old_token) + 1;
+    let new_lease_id = format!("lease-{}", uuid_v4());
+    let expires_at_ms = now_ms + DEFAULT_LEASE_TTL_MS;
+    tx.execute(
+        "INSERT INTO task_leases(lease_id,task_id,swarm_id,member_id,attempt,fencing_token,\
+         expires_at_ms,workspace,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'active',?9)",
+        params![
+            new_lease_id,
+            task_id,
+            swarm_id,
+            to_member,
+            attempt,
+            new_token,
+            expires_at_ms,
+            workspace,
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "UPDATE tasks SET status='assigned', assignee_member_id=?1, lease_id=?2, updated_at_ms=?3 WHERE id=?4",
+        params![to_member, new_lease_id, now_ms, task_id],
+    )
+    .map_err(tx_err)?;
+    let old_still_busy: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE member_id=?1 AND status='active'",
+            params![old_member],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if old_still_busy == 0 {
+        tx.execute(
+            "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2 AND status='busy'",
+            params![now_ms, old_member],
+        )
+        .map_err(tx_err)?;
+    }
+    tx.execute(
+        "UPDATE swarm_members SET status='busy', updated_at_ms=?1 WHERE id=?2",
+        params![now_ms, to_member],
+    )
+    .map_err(tx_err)?;
+    let events = vec![
+        NewEvent::new(
+            "task.takeover",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "fromMemberId": old_member,
+                "toMemberId": to_member,
+                "oldLeaseId": old_lease_id,
+                "newLeaseId": new_lease_id,
+                "authorizedBy": authorized_by,
+                "fencingToken": new_token,
+            }),
+        ),
+        NewEvent::new(
+            "lease.transferred",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "fromMemberId": old_member,
+                "toMemberId": to_member,
+                "fromLeaseId": old_lease_id,
+                "toLeaseId": new_lease_id,
+                "authorizedBy": authorized_by,
+                "fencingToken": new_token,
+            }),
+        ),
+    ];
+    Ok((
+        json!({
+            "taskId": task_id,
+            "status": "assigned",
+            "assigneeMemberId": to_member,
+            "leaseId": new_lease_id,
+            "fencingToken": new_token,
+            "expiresAtMs": expires_at_ms,
+            "previousLeaseId": old_lease_id,
+        }),
+        events,
+    ))
 }
 
 fn pause_swarm(

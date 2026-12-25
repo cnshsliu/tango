@@ -1498,7 +1498,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|plan`, `member.add|setStatus|heartbeat`,
-`task.create|dispatch|progress|complete|fail|review|release`, `lease.renew`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
@@ -1534,6 +1534,11 @@ and acceptance criteria must be satisfied by a non-implementer (or user) before 
 `worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in
 the task worktree with `TANGO_REVIEW=1`, and calls `task.review` with exit status/evidence;
 `worker review-loop` repeats under Runtime supervision. `pause` revokes active leases immediately; `resume` re-dispatches with new tokens.
+`task.takeover {taskId,toMemberId,authorizedBy?}` atomically revokes the current lease (so the
+stale writer is fenced out of progress/completion), validates the target member belongs to the
+Swarm, satisfies required capabilities and holds no other active lease, issues a fresh lease with
+strictly higher fencing token on the same workspace, updates assignee/member states, and emits
+`task.takeover` + `lease.transferred` audit events.
 Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
 `task.attempts_exhausted`. Messages are durable and idempotent per Swarm key; send validates both
 sender/recipient membership, delivery is recipient-only and idempotent, acceptance distinguishes
@@ -1573,6 +1578,7 @@ tango-swarm-runtime swarm deny <approvalId> [--by <name>] [--reason <text>] [--r
 tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
 tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
 tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]

@@ -127,6 +127,12 @@ pub enum Command {
         file: Option<String>,
         mode: Option<String>,
     },
+    SwarmTakeover {
+        root: Option<PathBuf>,
+        task_id: String,
+        to_member_id: String,
+        authorized_by: String,
+    },
     Tui {
         root: Option<PathBuf>,
         once: bool,
@@ -204,6 +210,7 @@ impl Command {
             Command::SwarmEvents { .. } => "swarm events",
             Command::SwarmMessages { .. } => "swarm messages",
             Command::SwarmPlan { .. } => "swarm plan",
+            Command::SwarmTakeover { .. } => "swarm takeover",
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
@@ -256,6 +263,7 @@ USAGE:
     tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json] [--root <dir>]
     tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
+    tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
     tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
@@ -301,6 +309,7 @@ struct Opts {
     file: Option<String>,
     mode: Option<String>,
     template: Option<String>,
+    to: Option<String>,
     once: bool,
     by: Option<String>,
     reason: Option<String>,
@@ -410,6 +419,9 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--template" => {
                 o.template = Some(take_value(tokens, &mut i, inline, "--template")?);
             }
+            "--to" => {
+                o.to = Some(take_value(tokens, &mut i, inline, "--to")?);
+            }
             "--by" => {
                 o.by = Some(take_value(tokens, &mut i, inline, "--by")?);
             }
@@ -459,7 +471,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 24] = [
+    let present: [(&str, bool); 25] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -479,6 +491,7 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--file", o.file.is_some()),
         ("--mode", o.mode.is_some()),
         ("--template", o.template.is_some()),
+        ("--to", o.to.is_some()),
         ("--once", o.once),
         ("--by", o.by.is_some()),
         ("--reason", o.reason.is_some()),
@@ -869,8 +882,30 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 _ => ParseOutcome::UsageError("swarm plan requires <swarmId>".into()),
             }
         }
+        "takeover" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--to", "--by"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match (o.positionals.as_slice(), o.to) {
+                ([task_id], Some(to_member_id)) => ParseOutcome::Run(Command::SwarmTakeover {
+                    root: o.root,
+                    task_id: task_id.clone(),
+                    to_member_id,
+                    authorized_by: o.by.unwrap_or_else(|| "cli-user".into()),
+                }),
+                ([], _) => ParseOutcome::UsageError("swarm takeover requires <taskId>".into()),
+                (_, None) => ParseOutcome::UsageError("swarm takeover requires --to <memberId>".into()),
+                _ => ParseOutcome::UsageError(
+                    "swarm takeover accepts exactly one <taskId>".into(),
+                ),
+            }
+        }
         other => ParseOutcome::UsageError(format!(
-            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, messages, or plan)"
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, messages, plan, or takeover)"
         )),
     }
 }
