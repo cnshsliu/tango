@@ -68,11 +68,13 @@ pub enum Command {
     },
     TemplateList {
         root: Option<PathBuf>,
+        project: Option<String>,
         json: bool,
     },
     TemplateShow {
         root: Option<PathBuf>,
         template_id: String,
+        project: Option<String>,
         json: bool,
     },
     SwarmList {
@@ -264,8 +266,8 @@ USAGE:
     tango-swarm-runtime upgrade status [--root <dir>] [--json]
     tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
                                      [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
-    tango-swarm-runtime template list [--json] [--root <dir>]
-    tango-swarm-runtime template show <templateId> [--json] [--root <dir>]
+    tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
+    tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
     tango-swarm-runtime swarm list [--json] [--root <dir>]
     tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
@@ -972,9 +974,10 @@ fn parse_template(args: &[String]) -> ParseOutcome {
     };
     let rest = &args[1..];
     match sub.as_str() {
-        "list" => match parse_simple(rest, &["--json"]) {
+        "list" => match parse_simple(rest, &["--json", "--project"]) {
             Ok(o) => ParseOutcome::Run(Command::TemplateList {
                 root: o.root,
+                project: o.project,
                 json: o.json,
             }),
             Err(e) => ParseOutcome::UsageError(e),
@@ -984,13 +987,14 @@ fn parse_template(args: &[String]) -> ParseOutcome {
                 Ok(o) => o,
                 Err(e) => return ParseOutcome::UsageError(e),
             };
-            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+            if let Err(e) = reject_unlisted_flags(&o, &["--json", "--project"]) {
                 return ParseOutcome::UsageError(e);
             }
             match o.positionals.as_slice() {
                 [template_id] => ParseOutcome::Run(Command::TemplateShow {
                     root: o.root,
                     template_id: template_id.clone(),
+                    project: o.project,
                     json: o.json,
                 }),
                 [] => ParseOutcome::UsageError("template show requires <templateId>".into()),

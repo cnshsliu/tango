@@ -123,12 +123,13 @@ fn run_command(command: Command) -> i32 {
             base_ref,
             template,
         ),
-        Command::TemplateList { root, json } => run_template_list(root, json),
+        Command::TemplateList { root, project, json } => run_template_list(root, project, json),
         Command::TemplateShow {
             root,
             template_id,
+            project,
             json,
-        } => run_template_show(root, &template_id, json),
+        } => run_template_show(root, &template_id, project, json),
         Command::SwarmList { root, json } => run_swarm_list(root, json),
         Command::SwarmStatus {
             root,
@@ -1809,7 +1810,11 @@ fn run_worker_review_loop(
     }
 }
 
-fn run_template_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+fn run_template_list(
+    cmd_root: Option<PathBuf>,
+    project: Option<String>,
+    json_output: bool,
+) -> i32 {
     let (_root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
         Err((code, message)) => {
@@ -1817,7 +1822,11 @@ fn run_template_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
             return code;
         }
     };
-    match client.request("template.list", json!({})) {
+    let mut params = serde_json::Map::new();
+    if let Some(project) = project {
+        params.insert("projectRoot".into(), json!(project));
+    }
+    match client.request("template.list", Value::Object(params)) {
         Ok(result) => {
             print_json(&result, json_output);
             EXIT_OK
@@ -1832,6 +1841,7 @@ fn run_template_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
 fn run_template_show(
     cmd_root: Option<PathBuf>,
     template_id: &str,
+    project: Option<String>,
     json_output: bool,
 ) -> i32 {
     let (_root, client) = match ensure_and_connect(cmd_root) {
@@ -1841,7 +1851,12 @@ fn run_template_show(
             return code;
         }
     };
-    match client.request("template.get", json!({ "templateId": template_id })) {
+    let mut params = serde_json::Map::new();
+    params.insert("templateId".into(), json!(template_id));
+    if let Some(project) = project {
+        params.insert("projectRoot".into(), json!(project));
+    }
+    match client.request("template.get", Value::Object(params)) {
         Ok(result) => {
             print_json(&result, json_output);
             EXIT_OK

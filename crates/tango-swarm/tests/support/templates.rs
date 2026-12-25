@@ -190,3 +190,199 @@ fn software_template_catalog_selects_roles_plan_and_respects_overrides() {
     assert_eq!(created["tasks"].as_array().unwrap().len(), 2);
     let _ = run_cli(&["stop"]);
 }
+
+#[test]
+fn user_and_project_template_catalogs_override_and_reject_permission_expansion() {
+    let t = TestRoot::new("templates-files");
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    std::fs::create_dir_all(root_path.join("templates")).unwrap();
+    std::fs::write(
+        root_path.join("templates").join("custom-ops.json"),
+        r#"{
+          "id": "custom-ops",
+          "version": 1,
+          "name": "Custom ops team",
+          "description": "ops audit review",
+          "tags": ["ops", "audit"],
+          "maxConcurrency": 2,
+          "maxAttempts": 2,
+          "suggestedBudgetCny": 15,
+          "autoPlan": true,
+          "roles": [
+            {"role": "builder", "name": "builder", "capabilities": ["code"]},
+            {"role": "auditor", "name": "auditor", "capabilities": ["review"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+    // User override of the built-in id at a newer version.
+    std::fs::write(
+        root_path.join("templates").join("software-v2.json"),
+        r#"{
+          "id": "software-delivery",
+          "version": 2,
+          "name": "User software override",
+          "roles": [{"role": "implementer", "capabilities": ["code"]}],
+          "maxConcurrency": 1
+        }"#,
+    )
+    .unwrap();
+
+    let project = t.path.join("project");
+    let project_templates = project.join(".tango").join("swarm-templates");
+    std::fs::create_dir_all(&project_templates).unwrap();
+    std::fs::write(
+        project_templates.join("web.json"),
+        r#"{
+          "id": "web-delivery",
+          "version": 2,
+          "tags": ["web"],
+          "suggestedBudgetCny": 250,
+          "roles": [
+            {"role": "implementer", "capabilities": ["code"]},
+            {"role": "reviewer", "capabilities": ["review"]}
+          ]
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project_templates.join("software-override.json"),
+        r#"{
+          "id": "software-delivery",
+          "version": 2,
+          "name": "Project software override",
+          "roles": [{"role": "implementer", "capabilities": ["code"]}],
+          "maxConcurrency": 1
+        }"#,
+    )
+    .unwrap();
+
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+
+    let listed = c.request("template.list", json!({})).unwrap();
+    let templates = listed["templates"].as_array().unwrap();
+    assert!(templates.iter().any(|tpl| tpl["id"] == "custom-ops" && tpl["source"] == "user"));
+    let software = templates
+        .iter()
+        .filter(|tpl| tpl["id"] == "software-delivery")
+        .max_by_key(|tpl| tpl["version"].as_i64().unwrap_or(0))
+        .unwrap();
+    assert_eq!(software["version"], 2);
+    assert_eq!(software["source"], "user");
+    assert_eq!(software["name"], "User software override");
+    assert!(!templates.iter().any(|tpl| tpl["id"] == "web-delivery"));
+
+    let v1 = c
+        .request(
+            "template.get",
+            json!({ "templateId": "software-delivery", "version": 1 }),
+        )
+        .unwrap();
+    assert_eq!(v1["template"]["source"], "builtin");
+    assert_eq!(v1["template"]["roles"].as_array().unwrap().len(), 3);
+
+    let with_project = c
+        .request("template.list", json!({ "projectRoot": project.display().to_string() }))
+        .unwrap();
+    let proj_templates = with_project["templates"].as_array().unwrap();
+    let web = proj_templates
+        .iter()
+        .find(|tpl| tpl["id"] == "web-delivery")
+        .expect("project template");
+    assert_eq!(web["source"], "project");
+    assert_eq!(web["version"], 2);
+    let project_software = proj_templates
+        .iter()
+        .filter(|tpl| tpl["id"] == "software-delivery")
+        .max_by_key(|tpl| tpl["version"].as_i64().unwrap_or(0))
+        .unwrap();
+    assert_eq!(project_software["source"], "project");
+    assert_eq!(project_software["name"], "Project software override");
+
+    // Automatic keyword selection can pick a user template.
+    let selected = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "run an ops audit", "templateId": "auto" }),
+        )
+        .unwrap();
+    assert_eq!(selected["template"]["id"], "custom-ops");
+    assert_eq!(selected["template"]["version"], 1);
+    assert_eq!(selected["template"]["members"].as_array().unwrap().len(), 2);
+    let selected_id = selected["swarmId"].as_str().unwrap().to_string();
+    let detail = c.request("swarm.get", json!({ "swarmId": selected_id })).unwrap();
+    assert_eq!(detail["swarm"]["budgetCny"], 15.0);
+    assert_eq!(detail["swarm"]["maxConcurrency"], 2);
+    assert_eq!(detail["swarm"]["maxAttempts"], 2);
+    assert_eq!(detail["swarm"]["templateVersion"], 1);
+
+    // Project templates are opt-in by projectRoot; large suggested budgets need explicit approval.
+    let no_budget = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "build a web app",
+                "templateId": "web-delivery",
+                "projectRoot": project.display().to_string(),
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(no_budget.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let approved = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "build a web app",
+                "templateId": "web-delivery",
+                "projectRoot": project.display().to_string(),
+                "budgetCny": 250,
+            }),
+        )
+        .unwrap();
+    assert_eq!(approved["template"]["id"], "web-delivery");
+    assert_eq!(approved["template"]["version"], 2);
+    let approved_detail = c
+        .request("swarm.get", json!({ "swarmId": approved["swarmId"] }))
+        .unwrap();
+    assert_eq!(approved_detail["swarm"]["budgetCny"], 250.0);
+    assert_eq!(approved_detail["swarm"]["templateId"], "web-delivery");
+
+    // A project template cannot smuggle directory/tool grants or credentials.
+    std::fs::write(
+        project_templates.join("bad-permission.json"),
+        r#"{
+          "id": "bad-permission",
+          "version": 1,
+          "allowedDirs": ["/"],
+          "roles": [{"role": "implementer", "capabilities": ["code"]}]
+        }"#,
+    )
+    .unwrap();
+    let denied = c
+        .request("template.list", json!({ "projectRoot": project.display().to_string() }))
+        .unwrap_err();
+    assert_eq!(denied.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    assert!(denied.message.contains("unknown field"), "{}", denied.message);
+    std::fs::remove_file(project_templates.join("bad-permission.json")).unwrap();
+    let unknown_role_field = project_templates.join("bad-role.json");
+    std::fs::write(
+        &unknown_role_field,
+        r#"{
+          "id": "bad-role",
+          "version": 1,
+          "roles": [{"role": "implementer", "grants": ["shell"]}]
+        }"#,
+    )
+    .unwrap();
+    let denied_role = c
+        .request("template.list", json!({ "projectRoot": project.display().to_string() }))
+        .unwrap_err();
+    assert_eq!(denied_role.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    std::fs::remove_file(&unknown_role_field).unwrap();
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}

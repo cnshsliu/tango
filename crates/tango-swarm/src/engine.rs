@@ -1266,7 +1266,7 @@ impl EngineCore {
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             _ if crate::collab::is_read_method(method) => {
-                match crate::collab::query(self.store().connection(), method, params) {
+                match crate::collab::query(self.store().connection(), &self.root, method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
@@ -2216,12 +2216,12 @@ impl EngineCore {
         if method == "runtime.status" || method == "swarm.get" || method == "swarm.list" {
             return match method {
                 "runtime.status" => self.status(),
-                "swarm.list" => crate::collab::query(self.store().connection(), method, params),
-                _ => crate::collab::query(self.store().connection(), method, params),
+                "swarm.list" => crate::collab::query(self.store().connection(), &self.root, method, params),
+                _ => crate::collab::query(self.store().connection(), &self.root, method, params),
             };
         }
         if crate::collab::is_read_method(method) {
-            return crate::collab::query(self.store().connection(), method, params);
+            return crate::collab::query(self.store().connection(), &self.root, method, params);
         }
         if crate::delivery::is_read_method(method) {
             return crate::delivery::query(self.store().connection(), method, params);
@@ -2253,11 +2253,12 @@ impl EngineCore {
     fn run_collab_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {
         let now = now_ms();
         let policy = self.risk_policy.clone();
+        let root = self.root.clone();
         let mut rpc_error: Option<RpcError> = None;
         let result = self.store_mut().write_tx_with_events(
             Actor::runtime(),
             now,
-            |tx| match crate::collab::handle(tx, method, params, now, &policy) {
+            |tx| match crate::collab::handle(tx, &root, method, params, now, &policy) {
                 Ok((value, events)) => Ok((value, events)),
                 Err(error) => {
                     rpc_error = Some(error);

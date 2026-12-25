@@ -1,77 +1,124 @@
-//! Built-in Phase 1 software-engineering team templates.
+//! Team template catalog: built-in software template plus user/project template files.
 //!
 //! Templates are declarative presets only: they suggest topology, limits, roles and the initial
 //! software DAG, but never override explicit user parameters, permissions, hard budgets or
-//! autonomy. The selected template id/version is persisted on the Swarm and emitted as an event.
+//! autonomy. Files that attempt to carry directory/tool grants, credentials or unknown fields are
+//! rejected. The selected template id/version is persisted on the Swarm and emitted as an event.
 
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::paths::SwarmRoot;
 
 #[derive(Debug, Clone)]
 pub struct TemplateRole {
-    pub role: &'static str,
-    pub name: &'static str,
-    pub capabilities: &'static [&'static str],
+    pub role: String,
+    pub name: String,
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct TeamTemplate {
-    pub id: &'static str,
+    pub id: String,
     pub version: i64,
-    pub source: &'static str,
-    pub name: &'static str,
-    pub description: &'static str,
-    pub tags: &'static [&'static str],
-    pub topology: &'static str,
+    pub source: String,
+    pub name: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub topology: String,
     pub max_concurrency: i64,
     pub max_attempts: i64,
     pub suggested_budget_cny: f64,
     pub auto_plan: bool,
-    pub roles: &'static [TemplateRole],
+    pub roles: Vec<TemplateRole>,
 }
 
-const SOFTWARE_ROLES: &[TemplateRole] = &[
-    TemplateRole {
-        role: "implementer",
-        name: "implementer",
-        capabilities: &["code"],
-    },
-    TemplateRole {
-        role: "tester",
-        name: "tester",
-        capabilities: &["test"],
-    },
-    TemplateRole {
-        role: "reviewer",
-        name: "reviewer",
-        capabilities: &["review"],
-    },
-];
-
-pub const SOFTWARE_DELIVERY: TeamTemplate = TeamTemplate {
-    id: "software-delivery",
-    version: 1,
-    source: "builtin",
-    name: "Software delivery team",
-    description: "Implementer + tester + independent reviewer with a plan → review → verify → integrate DAG.",
-    tags: &["software", "coding", "feature", "bugfix", "refactor", "delivery"],
-    topology: "adaptiveHybrid",
-    max_concurrency: 3,
-    max_attempts: 3,
-    suggested_budget_cny: 50.0,
-    auto_plan: true,
-    roles: SOFTWARE_ROLES,
-};
-
-pub fn builtin_templates() -> Vec<&'static TeamTemplate> {
-    vec![&SOFTWARE_DELIVERY]
+pub fn builtin_templates() -> Vec<TeamTemplate> {
+    vec![TeamTemplate {
+        id: "software-delivery".into(),
+        version: 1,
+        source: "builtin".into(),
+        name: "Software delivery team".into(),
+        description: "Implementer + tester + independent reviewer with a plan → review → verify → integrate DAG.".into(),
+        tags: [
+            "software", "coding", "feature", "bugfix", "refactor", "delivery",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect(),
+        topology: "adaptiveHybrid".into(),
+        max_concurrency: 3,
+        max_attempts: 3,
+        suggested_budget_cny: 50.0,
+        auto_plan: true,
+        roles: vec![
+            TemplateRole {
+                role: "implementer".into(),
+                name: "implementer".into(),
+                capabilities: vec!["code".into()],
+            },
+            TemplateRole {
+                role: "tester".into(),
+                name: "tester".into(),
+                capabilities: vec!["test".into()],
+            },
+            TemplateRole {
+                role: "reviewer".into(),
+                name: "reviewer".into(),
+                capabilities: vec!["review".into()],
+            },
+        ],
+    }]
 }
 
-pub fn get_template(id: &str) -> Option<&'static TeamTemplate> {
-    builtin_templates().into_iter().find(|t| t.id == id)
+fn recommend_from<'a>(templates: &'a [TeamTemplate], goal: &str) -> Option<&'a TeamTemplate> {
+    let lower = goal.to_lowercase();
+    let mut best: Option<(usize, usize, &TeamTemplate)> = None;
+    for (index, template) in templates.iter().enumerate() {
+        let mut score = 0usize;
+        for tag in &template.tags {
+            if !tag.is_empty() && lower.contains(&tag.to_lowercase()) {
+                score += 3;
+            }
+        }
+        for field in [&template.id, &template.name, &template.description] {
+            for word in field
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| w.len() >= 3)
+            {
+                if lower.contains(&word.to_lowercase()) {
+                    score += 1;
+                }
+            }
+        }
+        if score == 0 {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_score, best_index, _)) => {
+                score > best_score || (score == best_score && index > best_index)
+            }
+        };
+        if replace {
+            best = Some((score, index, template));
+        }
+    }
+    best.map(|(_, _, template)| template)
 }
 
-/// Deterministic template recommendation for Phase 1 software-engineering goals.
-pub fn recommend_template(goal: &str) -> Option<&'static TeamTemplate> {
+/// Deterministic Phase 1 software template recommendation (custom template tags/keywords win).
+pub fn recommend_template(goal: &str) -> Option<TeamTemplate> {
+    recommend_from(&builtin_templates(), goal).cloned()
+}
+
+pub fn recommend_in_catalog(templates: &[TeamTemplate], goal: &str) -> Option<TeamTemplate> {
+    if let Some(found) = recommend_from(templates, goal) {
+        return Some(found.clone());
+    }
+    // Built-in software hints as fallback when custom catalogs don't score.
     let lower = goal.to_lowercase();
     let software_hints = [
         "software",
@@ -100,10 +147,202 @@ pub fn recommend_template(goal: &str) -> Option<&'static TeamTemplate> {
         "服务",
     ];
     if software_hints.iter().any(|hint| lower.contains(hint)) {
-        Some(&SOFTWARE_DELIVERY)
+        templates
+            .iter()
+            .find(|t| t.id == "software-delivery")
+            .cloned()
     } else {
         None
     }
+}
+
+fn merge_template(
+    merged: &mut Vec<TeamTemplate>,
+    template: TeamTemplate,
+) -> Result<(), String> {
+    if merged
+        .iter()
+        .any(|existing| existing.id == template.id && existing.version == template.version)
+    {
+        if let Some(slot) = merged
+            .iter_mut()
+            .find(|existing| existing.id == template.id && existing.version == template.version)
+        {
+            *slot = template;
+            return Ok(());
+        }
+    }
+    merged.push(template);
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TemplateFile {
+    id: String,
+    version: i64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    topology: Option<String>,
+    #[serde(default)]
+    max_concurrency: Option<i64>,
+    #[serde(default)]
+    max_attempts: Option<i64>,
+    #[serde(default)]
+    suggested_budget_cny: Option<f64>,
+    #[serde(default)]
+    auto_plan: Option<bool>,
+    roles: Vec<TemplateRoleFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TemplateRoleFile {
+    role: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+fn parse_template_file(path: &Path, source: &str) -> Result<TeamTemplate, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("read template {}: {e}", path.display()))?;
+    let parsed: TemplateFile = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid template {}: {e}", path.display()))?;
+    if parsed.id.trim().is_empty() || parsed.id.len() > 64 {
+        return Err(format!("template {}: id must be 1..=64 characters", path.display()));
+    }
+    if parsed.version <= 0 {
+        return Err(format!("template {}: version must be positive", path.display()));
+    }
+    if parsed.roles.is_empty() {
+        return Err(format!("template {}: roles must not be empty", path.display()));
+    }
+    let mut roles = Vec::new();
+    for role in parsed.roles {
+        if role.role.trim().is_empty() {
+            return Err(format!("template {}: role name must not be empty", path.display()));
+        }
+        if roles.iter().any(|r: &TemplateRole| r.role == role.role) {
+            return Err(format!(
+                "template {}: duplicate role {:?}",
+                path.display(),
+                role.role
+            ));
+        }
+        if role.capabilities.iter().any(|c| c.trim().is_empty()) {
+            return Err(format!(
+                "template {}: capabilities must be non-empty strings",
+                path.display()
+            ));
+        }
+        roles.push(TemplateRole {
+            name: role.name.unwrap_or_else(|| role.role.clone()),
+            role: role.role,
+            capabilities: role.capabilities,
+        });
+    }
+    let max_concurrency = parsed.max_concurrency.unwrap_or(3);
+    let max_attempts = parsed.max_attempts.unwrap_or(3);
+    if max_concurrency <= 0 || max_attempts <= 0 {
+        return Err(format!("template {}: limits must be positive", path.display()));
+    }
+    let suggested_budget_cny = parsed.suggested_budget_cny.unwrap_or(50.0);
+    if !suggested_budget_cny.is_finite() || suggested_budget_cny < 0.0 {
+        return Err(format!(
+            "template {}: suggestedBudgetCny must be non-negative",
+            path.display()
+        ));
+    }
+    let topology = parsed
+        .topology
+        .unwrap_or_else(|| "adaptiveHybrid".into());
+    if topology.trim().is_empty() {
+        return Err(format!("template {}: topology must not be empty", path.display()));
+    }
+    Ok(TeamTemplate {
+        name: parsed.name.unwrap_or_else(|| parsed.id.clone()),
+        description: parsed.description.unwrap_or_default(),
+        id: parsed.id,
+        version: parsed.version,
+        source: source.to_string(),
+        tags: parsed.tags,
+        topology,
+        max_concurrency,
+        max_attempts,
+        suggested_budget_cny,
+        auto_plan: parsed.auto_plan.unwrap_or(true),
+        roles,
+    })
+}
+
+fn load_dir(
+    merged: &mut Vec<TeamTemplate>,
+    dir: &Path,
+    source: &str,
+) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("read template dir {}: {e}", dir.display()))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("json"))
+        .collect();
+    files.sort();
+    for path in files {
+        let template = parse_template_file(&path, source)?;
+        merge_template(merged, template)?;
+    }
+    Ok(())
+}
+
+/// Loads builtin → user (`<root>/templates/*.json`) → project
+/// (`<projectRoot>/.tango/swarm-templates/*.json`). Later catalogs override same id+version.
+pub fn load_catalog(
+    root: &SwarmRoot,
+    project_root: Option<&str>,
+) -> Result<Vec<TeamTemplate>, String> {
+    let mut merged = Vec::new();
+    for template in builtin_templates() {
+        merge_template(&mut merged, template)?;
+    }
+    load_dir(&mut merged, &root.path().join("templates"), "user")?;
+    if let Some(project) = project_root {
+        let project_path = PathBuf::from(project);
+        load_dir(
+            &mut merged,
+            &project_path.join(".tango").join("swarm-templates"),
+            "project",
+        )?;
+    }
+    Ok(merged)
+}
+
+pub fn get_template_from(
+    templates: &[TeamTemplate],
+    id: &str,
+    version: Option<i64>,
+) -> Option<TeamTemplate> {
+    if let Some(version) = version {
+        return templates
+            .iter()
+            .rev()
+            .find(|t| t.id == id && t.version == version)
+            .cloned();
+    }
+    templates
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.id == id)
+        .max_by_key(|(index, t)| (t.version, *index))
+        .map(|(_, t)| t.clone())
 }
 
 pub fn role_json(role: &TemplateRole) -> Value {
@@ -131,8 +370,8 @@ pub fn template_json(template: &TeamTemplate) -> Value {
     })
 }
 
-pub fn list_json() -> Value {
+pub fn list_json(templates: &[TeamTemplate]) -> Value {
     json!({
-        "templates": builtin_templates().iter().map(|t| template_json(t)).collect::<Vec<_>>()
+        "templates": templates.iter().map(template_json).collect::<Vec<_>>()
     })
 }

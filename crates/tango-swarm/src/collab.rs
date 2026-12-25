@@ -160,13 +160,14 @@ use crate::config::RiskPolicy;
 
 pub fn handle(
     tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
     method: &str,
     params: &Value,
     now_ms: i64,
     policy: &RiskPolicy,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     match method {
-        "swarm.create" => create_swarm(tx, params, now_ms),
+        "swarm.create" => create_swarm(tx, root, params, now_ms),
         "swarm.plan" => plan_swarm(tx, params, now_ms),
         "swarm.setGoal" => set_goal(tx, params, now_ms),
         "swarm.pause" => pause_swarm(tx, params, now_ms),
@@ -205,7 +206,12 @@ pub fn handle(
 }
 
 /// Executes one read-only method against the Engine connection.
-pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, RpcError> {
+pub fn query(
+    conn: &Connection,
+    root: &crate::paths::SwarmRoot,
+    method: &str,
+    params: &Value,
+) -> Result<Value, RpcError> {
     match method {
         "swarm.get" => get_swarm(conn, params),
         "swarm.list" => list_swarms(conn),
@@ -216,7 +222,13 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "message.list" => list_messages(conn, params),
         "action.list" => list_actions(conn, params),
         "handoff.list" => list_handoffs(conn, params),
-        "template.list" => Ok(crate::templates::list_json()),
+        "template.list" => {
+            let object = obj(params)?;
+            let project = opt_str(object, "projectRoot");
+            let catalog =
+                crate::templates::load_catalog(root, project).map_err(invalid)?;
+            Ok(crate::templates::list_json(&catalog))
+        }
         "template.get" => {
             let object = obj(params)?;
             let id = object
@@ -224,8 +236,17 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| invalid("templateId must be a non-empty string"))?;
-            match crate::templates::get_template(id) {
-                Some(template) => Ok(json!({ "template": crate::templates::template_json(template) })),
+            let version = object.get("version").and_then(Value::as_i64);
+            if object.get("version").is_some() && version.map(|v| v <= 0).unwrap_or(true) {
+                return Err(invalid("version must be a positive integer"));
+            }
+            let project = opt_str(object, "projectRoot");
+            let catalog =
+                crate::templates::load_catalog(root, project).map_err(invalid)?;
+            match crate::templates::get_template_from(&catalog, id, version) {
+                Some(template) => {
+                    Ok(json!({ "template": crate::templates::template_json(&template) }))
+                }
                 None => Err(not_found("template not found")),
             }
         }
@@ -253,6 +274,7 @@ fn swarm_exists(tx: &Transaction<'_>, id: &str) -> Result<bool, RpcError> {
 
 fn create_swarm(
     tx: &Transaction<'_>,
+    root: &crate::paths::SwarmRoot,
     params: &Value,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
@@ -269,14 +291,35 @@ fn create_swarm(
         .get("autoTemplate")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let project_root = opt_str(object, "projectRoot");
+    let catalog = crate::templates::load_catalog(root, project_root).map_err(invalid)?;
     let template = match requested_template {
-        Some("auto") => crate::templates::recommend_template(goal).ok_or_else(|| {
-            invalid("no built-in team template matched this goal; specify templateId explicitly")
+        Some("auto") => crate::templates::recommend_in_catalog(&catalog, goal).ok_or_else(|| {
+            invalid("no team template matched this goal; specify templateId explicitly")
         })?,
-        Some(id) => crate::templates::get_template(id)
-            .ok_or_else(|| not_found(format!("template not found: {id}")))?,
-        None if auto_template => crate::templates::recommend_template(goal).ok_or_else(|| {
-            invalid("no built-in team template matched this goal; specify templateId explicitly")
+        Some(id) => {
+            let latest = crate::templates::get_template_from(&catalog, id, None)
+                .ok_or_else(|| not_found(format!("template not found: {id}")))?;
+            if let Some(requested_version) =
+                object.get("templateVersion").and_then(Value::as_i64)
+            {
+                if requested_version != latest.version {
+                    crate::templates::get_template_from(&catalog, id, Some(requested_version))
+                        .ok_or_else(|| {
+                            conflict(format!(
+                                "template {id} version {requested_version} is not available (latest {})",
+                                latest.version
+                            ))
+                        })?
+                } else {
+                    latest
+                }
+            } else {
+                latest
+            }
+        }
+        None if auto_template => crate::templates::recommend_in_catalog(&catalog, goal).ok_or_else(|| {
+            invalid("no team template matched this goal; specify templateId explicitly")
         })?,
         None => {
             // Explicit templateVersion without templateId is only a legacy annotation.
@@ -316,15 +359,20 @@ fn create_swarm(
     if let Some(requested_version) = object.get("templateVersion").and_then(Value::as_i64) {
         if requested_version != template.version {
             return Err(conflict(format!(
-                "template {} version {} is not available (built-in version {})",
+                "template {} version {} is not available (selected version {})",
                 template.id, requested_version, template.version
             )));
         }
     }
-    let topology = opt_str(object, "topology").unwrap_or(template.topology);
+    let topology = opt_str(object, "topology").unwrap_or(template.topology.as_str());
     let budget_cny = if object.get("budgetCny").is_some() {
         opt_f64(object, "budgetCny", 100.0)?
     } else {
+        if template.suggested_budget_cny > 100.0 {
+            return Err(conflict(
+                "template suggested budget exceeds the default 100 CNY creation authorization; pass budgetCny explicitly",
+            ));
+        }
         template.suggested_budget_cny
     };
     let max_members = opt_i64(object, "maxMembers", 16)?;
@@ -355,7 +403,7 @@ fn create_swarm(
         max_members,
         max_concurrency,
         max_attempts,
-        Some(template),
+        Some(&template),
         auto_plan,
         now_ms,
     )
@@ -372,7 +420,7 @@ fn finish_create_swarm(
     max_members: i64,
     max_concurrency: i64,
     max_attempts: i64,
-    template: Option<&'static crate::templates::TeamTemplate>,
+    template: Option<&crate::templates::TeamTemplate>,
     auto_plan: bool,
     now_ms: i64,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
@@ -436,7 +484,7 @@ fn finish_create_swarm(
     }
     let acceptance_json = serde_json::to_string(&normalized)
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
-    let stored_template_id = template.map(|t| t.id);
+    let stored_template_id = template.map(|t| t.id.as_str());
     let stored_template_version =
         template.map(|t| t.version).or_else(|| object.get("templateVersion").and_then(Value::as_i64));
     let integration_branch = format!("swarm/{id}/integration");
@@ -505,12 +553,12 @@ fn finish_create_swarm(
             if (template.roles.len() as i64) > max_members {
                 return Err(conflict("swarm member limit reached"));
             }
-            for role in template.roles {
+            for role in &template.roles {
                 let member_id = format!("m-{}", uuid_v4());
                 let capabilities: Vec<String> = role
                     .capabilities
                     .iter()
-                    .map(|c| (*c).to_string())
+                    .map(|c| c.to_string())
                     .collect();
                 tx.execute(
                     "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
