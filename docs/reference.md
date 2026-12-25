@@ -1569,6 +1569,16 @@ method returning plaintext values; `secret.list` reports reference metadata plus
 while `secret.revoke` removes the reference. Resolution happens only inside the Runtime process for
 future broker-mediated credential injection.
 
+### Acceptance drills
+
+`tests/support/drill.rs` exercises a crash/restore drill end to end: start a real runtime
+process, deliver a task through a Runtime-supervised worker into an isolated worktree, integrate
+it on the Swarm branch, satisfy acceptance, create and verify a backup, SIGKILL the runtime while
+another supervised worker is running, restart on the same root (stale lock metadata recovered,
+orphan marked `unknown` + `process.recovered_orphaned` event), and verify delivery history,
+backups and shadow-restore preparation survive. The CI workflow runs the full `tango-swarm`
+suite on Ubuntu, macOS and Windows.
+
 ### Backups, restore, upgrades, supervision
 
 `backup.create` takes an online SQLite snapshot (Backup API, `integrity_check`) and copies

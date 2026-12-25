@@ -96,6 +96,10 @@ path = "tests/support/sandbox_isolation.rs"
 name = "secrets_broker"
 path = "tests/support/secrets_broker.rs"
 
+[[test]]
+name = "drill"
+path = "tests/support/drill.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
