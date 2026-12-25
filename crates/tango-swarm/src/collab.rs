@@ -20,6 +20,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
             | "worker.assignment" | "worker.list" | "sandbox.status"
+            | "secret.list"
     )
 }
 
@@ -52,6 +53,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "approval.request"
             | "approval.decide"
             | "cost.record"
+            | "secret.register"
+            | "secret.revoke"
     )
 }
 
@@ -176,6 +179,8 @@ pub fn handle(
         "approval.request" => request_approval(tx, params, now_ms),
         "approval.decide" => decide_approval(tx, params, now_ms),
         "cost.record" => record_cost(tx, params, now_ms),
+        "secret.register" => register_secret(tx, params, now_ms),
+        "secret.revoke" => revoke_secret(tx, params, now_ms),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }
@@ -198,6 +203,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "worker.assignment" => worker_assignment(conn, params),
         "worker.list" => list_workers(conn, params),
         "sandbox.status" => Ok(crate::sandbox::status_json()),
+        "secret.list" => list_secrets(conn, params),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }
@@ -2460,6 +2466,139 @@ fn list_deliverables(conn: &Connection, params: &Value) -> Result<Value, RpcErro
         },
     )?;
     Ok(json!({ "swarmId": swarm_id, "deliverables": rows }))
+}
+
+fn register_secret(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let name = req_str(object, "name")?;
+    let source = match opt_str(object, "source").unwrap_or("env_file") {
+        "env_file" => "env_file",
+        "environment" => "environment",
+        other => return Err(invalid(format!("unknown secret source {other:?}"))),
+    };
+    let variable = opt_str(object, "variable").unwrap_or(name);
+    if !crate::secrets::valid_variable_name(variable) {
+        return Err(invalid(
+            "variable must be a valid environment variable name",
+        ));
+    }
+    let swarm_id = opt_str(object, "swarmId");
+    if let Some(swarm_id) = swarm_id {
+        if !swarm_exists(tx, swarm_id)? {
+            return Err(not_found("swarm not found"));
+        }
+    }
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT id FROM secret_refs WHERE name=?1",
+            params![name],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some(existing) = existing {
+        return Err(conflict(format!("secret reference {name} already exists ({existing})")));
+    }
+    let id = format!("sec-{}", uuid_v4());
+    tx.execute(
+        "INSERT INTO secret_refs(id,name,source,variable,swarm_id,created_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6)",
+        params![id, name, source, variable, swarm_id, now_ms],
+    )
+    .map_err(tx_err)?;
+    // Events never contain secret values, only the reference metadata.
+    let events = vec![NewEvent::new(
+        "secret.registered",
+        json!({
+            "secretId": id,
+            "name": name,
+            "source": source,
+            "variable": variable,
+            "swarmId": swarm_id,
+        }),
+    )];
+    Ok((
+        json!({ "secretId": id, "name": name, "source": source, "variable": variable }),
+        events,
+    ))
+}
+
+fn revoke_secret(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let name = req_str(object, "name")?;
+    let deleted = tx
+        .execute("DELETE FROM secret_refs WHERE name=?1", params![name])
+        .map_err(tx_err)?;
+    if deleted == 0 {
+        return Err(not_found("secret reference not found"));
+    }
+    let events = vec![NewEvent::new(
+        "secret.revoked",
+        json!({ "name": name, "atMs": now_ms }),
+    )];
+    Ok((json!({ "name": name, "revoked": true }), events))
+}
+
+fn list_secrets(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = opt_str(object, "swarmId");
+    let sql = if swarm_id.is_some() {
+        "SELECT id,name,source,variable,swarm_id,created_at_ms FROM secret_refs WHERE swarm_id=?1 ORDER BY name"
+    } else {
+        "SELECT id,name,source,variable,swarm_id,created_at_ms FROM secret_refs ORDER BY name"
+    };
+    let mapper = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, Option<String>>(4)?,
+            r.get::<_, i64>(5)?,
+        ))
+    };
+    let rows: Vec<(String, String, String, String, Option<String>, i64)> =
+        if let Some(swarm_id) = swarm_id {
+            let mut stmt = conn.prepare(sql).map_err(internal)?;
+            let mapped = stmt.query_map(params![swarm_id], mapper).map_err(internal)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        } else {
+            let mut stmt = conn.prepare(sql).map_err(internal)?;
+            let mapped = stmt.query_map([], mapper).map_err(internal)?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?
+        };
+    let env_file = crate::secrets::default_env_file();
+    let secrets = rows
+        .into_iter()
+        .map(|(id, name, source, variable, swarm_id, created_at_ms)| {
+            let available = matches!(
+                crate::secrets::resolve_value(&source, &variable, &env_file),
+                Ok(Some(_))
+            );
+            json!({
+                "secretId": id,
+                "name": name,
+                "source": source,
+                "variable": variable,
+                "swarmId": swarm_id,
+                "available": available,
+                "createdAtMs": created_at_ms,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({ "secrets": secrets }))
 }
 
 fn list_rows(

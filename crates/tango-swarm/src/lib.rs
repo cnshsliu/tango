@@ -19,6 +19,7 @@ pub mod paths;
 pub mod protocol;
 pub mod restore;
 pub mod sandbox;
+pub mod secrets;
 pub mod server;
 pub mod store;
 pub mod supervisor;
