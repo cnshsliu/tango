@@ -1557,7 +1557,17 @@ tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--roo
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker review --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker review-loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+tango-swarm-runtime worker agent --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
+tango-swarm-runtime worker agent-loop --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
 ```
+
+`worker agent` is the native model-worker driver: it builds a structured task prompt from the
+Swarm goal and assignment, invokes the agent program directly (no shell quoting, so newlines in
+the prompt are preserved) inside the same OS sandbox with
+`<program> --format json --yes --cwd <worktree> [--model <m>] <prompt>`, exports
+`TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
+Defaults to `--program tango`; `worker agent-loop` repeats under lease renewal and Runtime
+supervision via `worker.spawn`.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),

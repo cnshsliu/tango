@@ -847,7 +847,8 @@ dependency-aware dispatch with
 capability/budget/concurrency checks, `autoPlan`/`swarm.plan` DAG creation for goal decomposition,
 leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
-independent review), durable idempotent messages, approval-gated
+independent review; `worker agent`/`agent-loop` run a Tango one-shot model session as the
+worker inside the sandboxed worktree), durable idempotent messages, approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework; completed

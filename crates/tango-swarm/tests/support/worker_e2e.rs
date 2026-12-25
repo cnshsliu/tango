@@ -339,3 +339,146 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn native_agent_worker_invokes_program_with_structured_task_prompt() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = TestRoot::new("worker-agent-e2e");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let fake_agent = t.path.join("fake-tango");
+    std::fs::write(
+        &fake_agent,
+        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > agent-args.txt\nprintf 'v-agent\\n' > app.txt\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "native agent goal",
+                "autonomy": "autonomous",
+                "budgetCny": 25,
+                "projectRoot": repo.display().to_string(),
+                "baseRef": "main",
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "agent-1",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "agent edits app",
+                "description": "change app.txt using the model",
+                "risk": "low",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let out = Command::new(bin())
+        .args([
+            "worker",
+            "agent",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &swarm_id,
+            "--member",
+            &member_id,
+            "--program",
+            fake_agent.to_str().unwrap(),
+            "--model",
+            "test/model",
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let delivered: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(delivered["status"], "completed");
+
+    let finished = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(finished["task"]["status"], "completed");
+    let evidence = &finished["deliverables"][0]["evidence"];
+    assert!(evidence["command"].as_str().unwrap().contains("fake-tango"));
+    assert!(finished["deliverables"][0]["refUri"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("git:"));
+
+    let branch = format!("swarm/{swarm_id}/integration");
+    assert!(
+        common::wait_until(
+            || {
+                c.request("integration.list", json!({ "swarmId": swarm_id }))
+                    .map(|v| v["queue"][0]["status"] == "merged")
+                    .unwrap_or(false)
+            },
+            std::time::Duration::from_secs(5)
+        ),
+        "agent delivery was not integrated"
+    );
+    assert_eq!(
+        git(&repo, &["show", &format!("{branch}:app.txt")]).trim(),
+        "v-agent"
+    );
+    let argv = git(&repo, &["show", &format!("{branch}:agent-args.txt")]);
+    for expected in [
+        "--format",
+        "json",
+        "--yes",
+        "--cwd",
+        "--model",
+        "test/model",
+        "native agent goal",
+        "agent edits app",
+        "change app.txt using the model",
+    ] {
+        assert!(argv.contains(expected), "missing {expected} in agent argv: {argv}");
+    }
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}

@@ -122,6 +122,20 @@ pub enum Command {
         member_id: String,
         command: String,
     },
+    WorkerAgent {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        member_id: String,
+        program: String,
+        model: Option<String>,
+    },
+    WorkerAgentLoop {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        member_id: String,
+        program: String,
+        model: Option<String>,
+    },
     WorkerReview {
         root: Option<PathBuf>,
         swarm_id: String,
@@ -168,6 +182,8 @@ impl Command {
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
+            Command::WorkerAgent { .. } => "worker agent",
+            Command::WorkerAgentLoop { .. } => "worker agent-loop",
             Command::WorkerReview { .. } => "worker review",
             Command::WorkerReviewLoop { .. } => "worker review-loop",
             Command::Help => "help",
@@ -216,6 +232,8 @@ USAGE:
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker review --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker review-loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
+    tango-swarm-runtime worker agent --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
+    tango-swarm-runtime worker agent-loop --swarm <id> --member <id> [--program <tango>] [--model <m>] [--root <dir>]
     tango-swarm-runtime help
 
 ENVIRONMENT:
@@ -249,6 +267,8 @@ struct Opts {
     swarm: Option<String>,
     member: Option<String>,
     command: Option<String>,
+    program: Option<String>,
+    model: Option<String>,
     once: bool,
     by: Option<String>,
     reason: Option<String>,
@@ -343,6 +363,12 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--command" => {
                 o.command = Some(take_value(tokens, &mut i, inline, "--command")?);
             }
+            "--program" => {
+                o.program = Some(take_value(tokens, &mut i, inline, "--program")?);
+            }
+            "--model" => {
+                o.model = Some(take_value(tokens, &mut i, inline, "--model")?);
+            }
             "--by" => {
                 o.by = Some(take_value(tokens, &mut i, inline, "--by")?);
             }
@@ -392,7 +418,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 19] = [
+    let present: [(&str, bool); 21] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -407,6 +433,8 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--swarm", o.swarm.is_some()),
         ("--member", o.member.is_some()),
         ("--command", o.command.is_some()),
+        ("--program", o.program.is_some()),
+        ("--model", o.model.is_some()),
         ("--once", o.once),
         ("--by", o.by.is_some()),
         ("--reason", o.reason.is_some()),
@@ -810,8 +838,39 @@ fn parse_worker(args: &[String]) -> ParseOutcome {
                 )),
             }
         }
+        "agent" | "agent-loop" => {
+            let o = match parse_simple(rest, &["--swarm", "--member", "--program", "--model"]) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            match (o.swarm, o.member) {
+                (Some(swarm_id), Some(member_id)) => {
+                    let program = o.program.unwrap_or_else(|| "tango".into());
+                    if sub == "agent" {
+                        ParseOutcome::Run(Command::WorkerAgent {
+                            root: o.root,
+                            swarm_id,
+                            member_id,
+                            program,
+                            model: o.model,
+                        })
+                    } else {
+                        ParseOutcome::Run(Command::WorkerAgentLoop {
+                            root: o.root,
+                            swarm_id,
+                            member_id,
+                            program,
+                            model: o.model,
+                        })
+                    }
+                }
+                _ => ParseOutcome::UsageError(
+                    "worker agent requires --swarm <id> --member <id>".into(),
+                ),
+            }
+        }
         other => ParseOutcome::UsageError(format!(
-            "unknown worker subcommand {other:?} (expected run, loop, review, or review-loop)"
+            "unknown worker subcommand {other:?} (expected run, loop, review, review-loop, agent, or agent-loop)"
         )),
     }
 }

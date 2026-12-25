@@ -169,19 +169,14 @@ fn macos_profile(cwd: &Path) -> String {
     )
 }
 
-/// Builds the shell command used to execute a worker task command, applying
-/// an OS sandbox when available. Returns the command and whether confinement
-/// was actually applied.
-pub fn shell_command(command: &str, cwd: &Path) -> (Command, bool) {
+/// Runs an executable directly inside the OS sandbox (no shell parsing), preserving argument
+/// boundaries exactly — used by the native agent worker so task prompts can contain newlines.
+pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, bool) {
     let available = probe_available();
     #[cfg(target_os = "macos")]
     if available {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p")
-            .arg(macos_profile(cwd))
-            .arg("/bin/sh")
-            .arg("-c")
-            .arg(command);
+        cmd.arg("-p").arg(macos_profile(cwd)).arg(program).args(args);
         return (cmd, true);
     }
     #[cfg(target_os = "linux")]
@@ -201,27 +196,29 @@ pub fn shell_command(command: &str, cwd: &Path) -> (Command, bool) {
             if cwd_text != temp_text && !cwd_text.starts_with(&temp_text) {
                 cmd.args(["--bind", "/tmp", "/tmp"]);
             }
-            cmd.args(["--chdir", &cwd_text, "/bin/sh", "-c", command]);
+            cmd.args(["--chdir", &cwd_text, program]).args(args);
             return (cmd, true);
         }
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let _ = available;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    (cmd, false)
+}
+
+/// Builds the shell command used to execute a worker task command, applying
+/// an OS sandbox when available. Returns the command and whether confinement
+/// was actually applied.
+pub fn shell_command(command: &str, cwd: &Path) -> (Command, bool) {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", command]);
         return (cmd, false);
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
-        let _ = cwd;
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", command]);
-        return (cmd, false);
-    }
-    #[cfg(unix)]
-    {
-        let mut cmd = Command::new("/bin/sh");
-        cmd.args(["-c", command]);
-        (cmd, false)
+        program_command("/bin/sh", &["-c".to_string(), command.to_string()], cwd)
     }
 }

@@ -169,6 +169,20 @@ fn run_command(command: Command) -> i32 {
             member_id,
             command,
         } => run_worker_review_loop(root, &swarm_id, &member_id, &command),
+        Command::WorkerAgent {
+            root,
+            swarm_id,
+            member_id,
+            program,
+            model,
+        } => run_worker_agent_once(root, &swarm_id, &member_id, &program, model.as_deref()),
+        Command::WorkerAgentLoop {
+            root,
+            swarm_id,
+            member_id,
+            program,
+            model,
+        } => run_worker_agent_loop(root, &swarm_id, &member_id, &program, model.as_deref()),
     }
 }
 
@@ -751,11 +765,99 @@ fn truncate_text(value: &str, max: usize) -> String {
     format!("{}…", &value[..end])
 }
 
+enum WorkerInvocation {
+    Shell(String),
+    Agent {
+        program: String,
+        model: Option<String>,
+    },
+}
+
+impl WorkerInvocation {
+    fn label(&self) -> String {
+        match self {
+            WorkerInvocation::Shell(command) => command.clone(),
+            WorkerInvocation::Agent { program, model } => match model {
+                Some(model) => format!("{program} --format json --yes --model {model} <task prompt>"),
+                None => format!("{program} --format json --yes <task prompt>"),
+            },
+        }
+    }
+}
+
+fn agent_task_prompt(
+    client: &Client,
+    swarm_id: &str,
+    member_id: &str,
+    assignment: &Value,
+) -> String {
+    let goal = client
+        .request("swarm.get", json!({ "swarmId": swarm_id }))
+        .ok()
+        .and_then(|value| {
+            value
+                .get("swarm")
+                .and_then(|swarm| swarm.get("goal"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    format!(
+        "You are a supervised worker in the Tango Swarm (swarm {swarm_id}, member {member_id}).\n\
+         Swarm goal: {goal}\n\
+         Task title: {}\n\
+         Task ID: {}\n\
+         Task risk: {}\n\
+         Task description:\n{}\n\n\
+         Work only inside the current git worktree. Implement the task completely, make the \
+         smallest coherent changes, and run relevant tests or checks when possible. Do not push, \
+         reset, switch branches, or touch the user's checkout outside this worktree. The Runtime \
+         records your uncommitted changes as the deliverable and runs independent review. Finish \
+         with a concise summary of what changed and how it was verified.",
+        assignment["title"].as_str().unwrap_or(""),
+        assignment["taskId"].as_str().unwrap_or(""),
+        assignment["risk"].as_str().unwrap_or("low"),
+        assignment["description"].as_str().unwrap_or(""),
+    )
+}
+
 fn run_worker_once(
     cmd_root: Option<PathBuf>,
     swarm_id: &str,
     member_id: &str,
     command: &str,
+) -> i32 {
+    run_worker_invocation(
+        cmd_root,
+        swarm_id,
+        member_id,
+        WorkerInvocation::Shell(command.to_string()),
+    )
+}
+
+fn run_worker_agent_once(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    program: &str,
+    model: Option<&str>,
+) -> i32 {
+    run_worker_invocation(
+        cmd_root,
+        swarm_id,
+        member_id,
+        WorkerInvocation::Agent {
+            program: program.to_string(),
+            model: model.map(str::to_string),
+        },
+    )
+}
+
+fn run_worker_invocation(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    invocation: WorkerInvocation,
 ) -> i32 {
     let (root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
@@ -836,9 +938,35 @@ fn run_worker_once(
         eprintln!("tango-swarm-runtime: {reason}");
         return EXIT_ERROR;
     }
+    let command_label = invocation.label();
+    let agent_prompt = match &invocation {
+        WorkerInvocation::Agent { .. } => {
+            Some(agent_task_prompt(&client, swarm_id, member_id, &assignment))
+        }
+        WorkerInvocation::Shell(_) => None,
+    };
     let output = {
-        let (mut process, confined) = tango_swarm::sandbox::shell_command(command, &cwd);
-        let output = process
+        let (mut process, confined) = match &invocation {
+            WorkerInvocation::Shell(command) => {
+                tango_swarm::sandbox::shell_command(command, &cwd)
+            }
+            WorkerInvocation::Agent { program, model } => {
+                let mut args = vec![
+                    "--format".to_string(),
+                    "json".to_string(),
+                    "--yes".to_string(),
+                    "--cwd".to_string(),
+                    cwd.display().to_string(),
+                ];
+                if let Some(model) = model {
+                    args.push("--model".to_string());
+                    args.push(model.clone());
+                }
+                args.push(agent_prompt.clone().unwrap_or_default());
+                tango_swarm::sandbox::program_command(program, &args, &cwd)
+            }
+        };
+        process
             .current_dir(&cwd)
             .env("TANGO_SWARM_ID", swarm_id)
             .env("TANGO_MEMBER_ID", member_id)
@@ -863,8 +991,12 @@ fn run_worker_once(
                 } else {
                     "none".to_string()
                 },
-            )
-            .output();
+            );
+        let output = if let Some(prompt) = &agent_prompt {
+            process.env("TANGO_WORKER_PROMPT", prompt).output()
+        } else {
+            process.output()
+        };
         (output, confined)
     };
     let (output, confined) = output;
@@ -947,7 +1079,7 @@ fn run_worker_once(
                 "exitCode": exit_code,
                 "stdout": truncate_text(&stdout, 32 * 1024),
                 "stderr": truncate_text(&stderr, 8 * 1024),
-                "command": command,
+                "command": command_label,
                 "commit": head_commit,
                 "sandbox": {
                     "confined": confined,
@@ -1009,6 +1141,37 @@ fn run_worker_loop(
     member_id: &str,
     command: &str,
 ) -> i32 {
+    run_worker_assignment_loop(
+        cmd_root,
+        swarm_id,
+        member_id,
+        "run",
+        &["--command".to_string(), command.to_string()],
+    )
+}
+
+fn run_worker_agent_loop(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    program: &str,
+    model: Option<&str>,
+) -> i32 {
+    let mut args = vec!["--program".to_string(), program.to_string()];
+    if let Some(model) = model {
+        args.push("--model".to_string());
+        args.push(model.to_string());
+    }
+    run_worker_assignment_loop(cmd_root, swarm_id, member_id, "agent", &args)
+}
+
+fn run_worker_assignment_loop(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    subcommand: &str,
+    extra_args: &[String],
+) -> i32 {
     let (root, _config) = match load_context(cmd_root) {
         Ok(context) => context,
         Err(error) => {
@@ -1060,15 +1223,14 @@ fn run_worker_loop(
         let fencing_token = assignment["fencingToken"].as_i64().unwrap_or(0);
         let mut child = match std::process::Command::new(&exe)
             .arg("worker")
-            .arg("run")
+            .arg(subcommand)
             .arg("--root")
             .arg(root.path())
             .arg("--swarm")
             .arg(swarm_id)
             .arg("--member")
             .arg(member_id)
-            .arg("--command")
-            .arg(command)
+            .args(extra_args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
