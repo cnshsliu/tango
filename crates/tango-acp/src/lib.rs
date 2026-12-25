@@ -12,7 +12,7 @@
 //! shell in `main.rs` is the only part that touches stdin, the client and the child process, so
 //! the mapping is testable byte for byte (see the tests at the bottom of this file).
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use tango_client::frame::{Frame, Hello, ToolResult};
 use tango_core::serve::VERSION;
 use wire::*;
@@ -36,6 +36,8 @@ pub enum Intent {
         name: &'static str,
         extra: Vec<(&'static str, Value)>,
     },
+    /// run ONE automatic background-result reconciliation, waiting for its final outcome
+    BackgroundReconcile { uids: Vec<String> },
     /// `history` — the answer replays as session updates (load)
     History,
     /// `compact` — the answer ends the `acp_id` turn
@@ -55,6 +57,8 @@ pub enum Pending {
     Prompt { acp_id: Value },
     Compact { acp_id: Value },
     History,
+    /// an automatic background-result turn: no user JSON-RPC id waits for it
+    BackgroundReconcile,
     Ignored,
 }
 
@@ -83,6 +87,11 @@ struct Turn {
     message: String,
     thought: String,
     cancelled: bool,
+    /// automatic background-result turn: buffer its text until `message` so a `…` no-op
+    /// can be suppressed instead of leaking a chunk to the editor
+    background: bool,
+    buffered_text: String,
+    buffered_thinking: String,
 }
 
 /// One tool call the client has been told about.
@@ -116,6 +125,22 @@ pub struct Adapter {
     perms_by_serve: HashMap<u64, String>,
     /// where an image a client sends is written (the shell owns the disk; a test owns nothing)
     images: Option<Box<dyn FnMut(&str, &str) -> Option<String> + Send>>,
+    /// The ACP side of the Background Center handshake: live `continue` completions wait
+    /// for a real user prompt in this serve and an idle, permission-free boundary, then run
+    /// as ONE batched `background_reconcile` with `waitForOutcome: true`.
+    bg_pending: BTreeSet<String>,
+    bg_inflight: Vec<String>,
+    bg_ride: BTreeSet<String>,
+    bg_running: BTreeSet<String>,
+    bg_seen_finished: BTreeSet<String>,
+    bg_waiting: bool,
+    bg_user_prompted: bool,
+    bg_wait_prompt: bool,
+    bg_retry_at: Option<std::time::Instant>,
+    bg_attempts: u8,
+    bg_busy_attempts: u8,
+    /// a `/compact` request is in flight: keep the automatic handshake idle until it answers
+    compact_waiting: bool,
 }
 
 impl std::fmt::Debug for Adapter {
@@ -184,6 +209,7 @@ impl Adapter {
                         ))]
                     }
                 };
+                self.reset_background_session();
                 self.spawn = Some(SpawnAsk::New { acp_id: id });
                 self.cwd = Some(cwd.clone());
                 let mut out = Vec::new();
@@ -200,6 +226,7 @@ impl Adapter {
                     return vec![Intent::ToClient(error(&id, INVALID_PARAMS, "no sessionId"))];
                 };
                 let cwd = params["cwd"].as_str().map(String::from);
+                self.reset_background_session();
                 self.spawn = Some(if method == "session/load" {
                     SpawnAsk::Load { acp_id: id, session: session.clone() }
                 } else {
@@ -287,10 +314,12 @@ impl Adapter {
         // the one slash command the adapter advertises is the adapter's to run
         if let Some(cmd) = p.text.trim().strip_prefix('/') {
             if cmd.split_whitespace().next() == Some("compact") {
+                self.compact_waiting = true;
                 return vec![Intent::Compact { acp_id: id }];
             }
         }
         self.next_msg = 0;
+        self.note_user_prompt_sent();
         self.turn = Some(Turn::default());
         vec![Intent::Prompt { acp_id: id, text: p.text, images: p.images }]
     }
@@ -349,6 +378,8 @@ impl Adapter {
 
     /// The serve child said hello: answer the request that started it.
     pub fn on_hello(&mut self, hello: &Hello) -> Vec<Intent> {
+        // a fresh serve never inherits an automatic turn or its user-prompt gate
+        self.reset_background_session();
         self.session = hello.session_id.clone();
         self.mode = hello.mode.clone();
         let Some(ask) = self.spawn.take() else {
@@ -425,6 +456,8 @@ impl Adapter {
                     if let Some(turn) = self.turn.as_mut() {
                         turn.message.clear();
                         turn.thought.clear();
+                        turn.buffered_text.clear();
+                        turn.buffered_thinking.clear();
                     }
                     // calls the discarded attempt had in flight are void too: a late delta for
                     // one of their ids is ignored instead of resurrecting a ghost tool card
@@ -519,13 +552,17 @@ impl Adapter {
             Frame::TrustRequest(t) => self.extension("trust_request", json!({"root": t.root})),
             Frame::Steered(s) => self.extension("steered", json!({"display": s.display, "text": s.text})),
             // a Background Center transition passes through as an extension, whole
-            Frame::Background(b) => self.extension(
-                "background",
-                json!({"event": b.event, "item": b.item, "pendingReconcile": b.pending_reconcile}),
-            ),
+            Frame::Background(b) => {
+                self.observe_background(b);
+                self.extension(
+                    "background",
+                    json!({"event": b.event, "item": b.item, "pendingReconcile": b.pending_reconcile}),
+                )
+            }
+            Frame::Message => self.flush_background_message(),
             // a side question's deltas belong to a `btw` ask the adapter never sends; a secret
             // prompt needs the TUI, and the tool reports that itself when no client answers
-            Frame::Message | Frame::BtwStream(_) | Frame::SecretRequest(_) | Frame::Unknown { .. } => Vec::new(),
+            Frame::BtwStream(_) | Frame::SecretRequest(_) | Frame::Unknown { .. } => Vec::new(),
         }
     }
 
@@ -574,6 +611,7 @@ impl Adapter {
         match pending {
             Pending::Ignored => Vec::new(),
             Pending::Compact { acp_id } => {
+                self.compact_waiting = false;
                 if !ok {
                     return vec![Intent::ToClient(error(&acp_id, INTERNAL_ERROR, err.unwrap_or_else(|| "compact failed".into())))];
                 }
@@ -591,6 +629,14 @@ impl Adapter {
             }
             Pending::Prompt { acp_id } => {
                 let cancelled = self.turn.as_ref().is_some_and(|t| t.cancelled);
+                let accepted = !cancelled
+                    && ok
+                    && data["blocked"] != json!(true)
+                    && !matches!(
+                        data["stopReason"].as_str(),
+                        Some("aborted" | "content_filter" | "error" | "omit_images")
+                    );
+                self.finish_user_prompt_background(accepted);
                 self.turn = None;
                 if cancelled {
                     return vec![Intent::ToClient(result(&acp_id, json!({"stopReason": "cancelled"})))];
@@ -627,6 +673,9 @@ impl Adapter {
                 let _ = (id, ok, data, err);
                 Vec::new()
             }
+            Pending::BackgroundReconcile => {
+                self.on_background_result(ok, &data, std::time::Instant::now())
+            }
         }
     }
 
@@ -646,6 +695,12 @@ impl Adapter {
                         .or(it["text"].as_str())
                         .unwrap_or("");
                     if text.is_empty() {
+                        continue;
+                    }
+                    if kind == "user" && it["displayKind"] == json!("background") {
+                        // automatic background-result turns are muted harness notices,
+                        // not something the person typed
+                        out.extend(self.background_notice(&format!("· {text}")));
                         continue;
                     }
                     let update = if kind == "user" {
@@ -703,6 +758,289 @@ impl Adapter {
 
     // ---- the pieces ----
 
+    fn bg_delay(attempt: u8) -> std::time::Duration {
+        std::time::Duration::from_secs(match attempt {
+            0 | 1 => 2,
+            2 => 4,
+            3 => 8,
+            4 => 16,
+            _ => 30,
+        })
+    }
+
+    fn reset_background_session(&mut self) {
+        self.bg_pending.clear();
+        self.bg_inflight.clear();
+        self.bg_ride.clear();
+        self.bg_running.clear();
+        self.bg_seen_finished.clear();
+        self.bg_waiting = false;
+        self.bg_user_prompted = false;
+        self.bg_wait_prompt = false;
+        self.bg_retry_at = None;
+        self.bg_attempts = 0;
+        self.bg_busy_attempts = 0;
+        self.compact_waiting = false;
+        if self.turn.as_ref().is_some_and(|t| t.background) {
+            self.turn = None;
+        }
+    }
+
+    /// The serve child exited: nothing it was doing can start an automatic turn any more.
+    pub fn on_serve_gone(&mut self) {
+        self.compact_waiting = false;
+        self.bg_user_prompted = false;
+        self.bg_waiting = false;
+        self.bg_inflight.clear();
+        self.bg_wait_prompt = false;
+        self.bg_retry_at = None;
+        if self.turn.as_ref().is_some_and(|t| t.background) {
+            self.turn = None;
+        }
+    }
+
+    fn note_user_prompt_sent(&mut self) {
+        self.bg_user_prompted = true;
+        self.bg_wait_prompt = false;
+        self.bg_retry_at = None;
+        self.bg_attempts = 0;
+        self.bg_busy_attempts = 0;
+        let pending: Vec<String> = self.bg_pending.iter().cloned().collect();
+        self.bg_pending.clear();
+        for uid in pending {
+            self.bg_ride.insert(uid);
+        }
+    }
+
+    fn finish_user_prompt_background(&mut self, accepted: bool) {
+        let ridden: Vec<String> = self.bg_ride.iter().cloned().collect();
+        self.bg_ride.clear();
+        if accepted || ridden.is_empty() {
+            return;
+        }
+        for uid in ridden {
+            self.bg_pending.insert(uid);
+        }
+        self.bg_busy_attempts = 0;
+        self.bg_attempts = self.bg_attempts.saturating_add(1);
+        if self.bg_attempts >= 3 {
+            self.bg_wait_prompt = true;
+            self.bg_retry_at = None;
+        } else {
+            self.bg_retry_at = Some(std::time::Instant::now() + Self::bg_delay(self.bg_attempts));
+        }
+    }
+
+    fn observe_background(&mut self, b: &tango_client::frame::Background) {
+        let Some(uid) = b.item["uid"].as_str().filter(|u| !u.is_empty()).map(String::from) else {
+            return;
+        };
+        match b.event.as_deref() {
+            Some("started") => {
+                self.bg_running.insert(uid);
+            }
+            Some("finished") => {
+                self.bg_running.remove(&uid);
+                if !self.bg_seen_finished.insert(uid.clone()) {
+                    return;
+                }
+                let status = b.item["status"].as_str().unwrap_or("");
+                let policy = b.item["onComplete"].as_str().unwrap_or("");
+                if b.pending_reconcile
+                    && policy == "continue"
+                    && matches!(status, "done" | "failed")
+                {
+                    self.bg_pending.insert(uid);
+                    self.bg_attempts = 0;
+                    self.bg_busy_attempts = 0;
+                    self.bg_retry_at = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn background_reconcile_safe(&self) -> bool {
+        self.bg_user_prompted
+            && self.session.is_some()
+            && self.spawn.is_none()
+            && self.loading.is_none()
+            && self.turn.is_none()
+            && self.perms.is_empty()
+            && !self.bg_waiting
+            && !self.compact_waiting
+    }
+
+    fn background_notice(&self, text: &str) -> Vec<Intent> {
+        if self.notices {
+            vec![Intent::ToClient(notification(
+                "session/update",
+                json!({"sessionId": self.session, "update": {
+                    "sessionUpdate": "notice", "severity": "info", "title": text,
+                }}),
+            ))]
+        } else {
+            self.extension("notice", json!({"text": text}))
+        }
+    }
+
+    /// Heartbeat: start one batched background reconciliation when this session is safe.
+    pub fn tick(&mut self, now: std::time::Instant) -> Vec<Intent> {
+        if self.bg_pending.is_empty()
+            || self.bg_wait_prompt
+            || !self.background_reconcile_safe()
+        {
+            return Vec::new();
+        }
+        if self.bg_retry_at.is_some_and(|at| now < at) {
+            return Vec::new();
+        }
+        let uids: Vec<String> = self.bg_pending.iter().cloned().collect();
+        self.bg_pending.clear();
+        self.bg_inflight = uids.clone();
+        self.bg_waiting = true;
+        self.next_msg = 0;
+        self.turn = Some(Turn { background: true, ..Turn::default() });
+        vec![Intent::BackgroundReconcile { uids }]
+    }
+
+    fn flush_background_message(&mut self) -> Vec<Intent> {
+        let session = self.session.clone();
+        let Some(turn) = self.turn.as_mut() else {
+            return Vec::new();
+        };
+        if !turn.background {
+            return Vec::new();
+        }
+        let thinking = std::mem::take(&mut turn.buffered_thinking);
+        let text = std::mem::take(&mut turn.buffered_text);
+        let mut out = Vec::new();
+        if !thinking.trim().is_empty() {
+            if turn.thought.is_empty() {
+                self.next_msg += 1;
+                turn.thought = format!("t{}", self.next_msg);
+            }
+            out.push(Intent::ToClient(notification(
+                "session/update",
+                json!({"sessionId": session, "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": thinking},
+                    "messageId": turn.thought,
+                }}),
+            )));
+        }
+        if !text.trim().is_empty() && text.trim() != "…" {
+            if turn.message.is_empty() {
+                self.next_msg += 1;
+                turn.message = format!("m{}", self.next_msg);
+            }
+            out.push(Intent::ToClient(notification(
+                "session/update",
+                json!({"sessionId": session, "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": text},
+                    "messageId": turn.message,
+                }}),
+            )));
+        }
+        out
+    }
+
+    /// The final `waitForOutcome` reply of an automatic background reconcile turn.
+    pub fn on_background_result(
+        &mut self,
+        ok: bool,
+        data: &Value,
+        now: std::time::Instant,
+    ) -> Vec<Intent> {
+        if !self.bg_waiting {
+            return Vec::new();
+        }
+        let batch = std::mem::take(&mut self.bg_inflight);
+        self.bg_waiting = false;
+        let mut out = self.flush_background_message();
+        if self.turn.as_ref().is_some_and(|t| t.background) {
+            self.turn = None;
+        }
+        let count = batch.len();
+        if ok && data["started"] == json!(false) {
+            match data["reason"].as_str().unwrap_or("") {
+                "notify-only" => {
+                    for uid in &batch {
+                        self.bg_pending.remove(uid);
+                    }
+                    self.bg_attempts = 0;
+                    self.bg_busy_attempts = 0;
+                    self.bg_retry_at = None;
+                    out.extend(self.background_notice("Background results already handled · 后台结果无需处理"));
+                }
+                "restart" => {
+                    for uid in batch {
+                        self.bg_pending.insert(uid);
+                    }
+                    self.bg_wait_prompt = true;
+                    self.bg_retry_at = None;
+                    out.extend(self.background_notice(&format!(
+                        "⏳ {count} background result(s) wait for your next prompt · 下次提问时一并处理"
+                    )));
+                }
+                _ => {
+                    for uid in batch {
+                        self.bg_pending.insert(uid);
+                    }
+                    self.bg_busy_attempts = self.bg_busy_attempts.saturating_add(1).min(5);
+                    self.bg_retry_at = Some(now + Self::bg_delay(self.bg_busy_attempts));
+                    out.extend(self.background_notice(
+                        "⏳ Background results pending; will retry · 后台结果稍后自动继续",
+                    ));
+                }
+            }
+        } else if ok && data["completed"] == json!(true) {
+            for uid in &batch {
+                self.bg_pending.remove(uid);
+            }
+            self.bg_attempts = 0;
+            self.bg_busy_attempts = 0;
+            self.bg_retry_at = None;
+            self.bg_wait_prompt = false;
+            let running = self.bg_running.len();
+            let text = if running > 0 {
+                format!(
+                    "✓ Background results handled · 后台结果已处理 · {running} still running"
+                )
+            } else {
+                "✓ Background results handled · 后台结果已处理".to_string()
+            };
+            out.extend(self.background_notice(&text));
+        } else {
+            for uid in batch {
+                self.bg_pending.insert(uid);
+            }
+            if data["interrupted"] == json!(true) {
+                self.bg_wait_prompt = true;
+                self.bg_retry_at = None;
+                out.extend(self.background_notice(&format!(
+                    "⏸ {count} background result(s) kept for your next prompt · 已暂停，下次提问时一并处理"
+                )));
+            } else {
+                self.bg_attempts = self.bg_attempts.saturating_add(1);
+                if self.bg_attempts >= 3 {
+                    self.bg_wait_prompt = true;
+                    self.bg_retry_at = None;
+                    out.extend(self.background_notice(&format!(
+                        "! {count} background result(s) not handled yet; kept for the next prompt or completion · 已保留"
+                    )));
+                } else {
+                    self.bg_retry_at = Some(now + Self::bg_delay(self.bg_attempts));
+                    out.extend(self.background_notice(
+                        "! Background result handling failed; will retry · 稍后自动重试",
+                    ));
+                }
+            }
+        }
+        out
+    }
+
     fn chunk(&mut self, assistant: bool, delta: &str) -> Vec<Intent> {
         if delta.is_empty() {
             return Vec::new();
@@ -710,6 +1048,14 @@ impl Adapter {
         let Some(turn) = self.turn.as_mut() else {
             return Vec::new();
         };
+        if turn.background {
+            if assistant {
+                turn.buffered_text.push_str(delta);
+            } else {
+                turn.buffered_thinking.push_str(delta);
+            }
+            return Vec::new();
+        }
         if assistant && turn.message.is_empty() {
             self.next_msg += 1;
             turn.message = format!("m{}", self.next_msg);
@@ -1262,6 +1608,193 @@ mod tests {
         assert_eq!(locations(&json!({"path": "rel/b.rs"})), Vec::<Value>::new(), "ACP requires absolute paths");
         assert_eq!(locations(&json!({"command": "ls"})), Vec::<Value>::new());
     }
+
+    fn bg(event: &str, uid: &str, status: &str, on_complete: &str, pending: bool) -> Frame {
+        Frame::from_json(json!({
+            "type": "background", "event": event,
+            "item": {
+                "uid": uid, "id": "p1", "kind": "process", "title": "cargo test", "cwd": "/w",
+                "status": status, "startedAt": "2026-12-25T00:00:00Z", "endedAt": "2026-12-25T00:01:00Z",
+                "sessionId": null, "unread": false, "onComplete": on_complete
+            },
+            "pendingReconcile": pending
+        }))
+    }
+
+    fn user_turn(a: &mut Adapter, acp: u64) {
+        let _ = client(a, json!({"jsonrpc": "2.0", "id": acp, "method": "session/prompt", "params": {
+            "prompt": [{"type": "text", "text": "run the build"}]
+        }}));
+        let _ = a.on_result(Pending::Prompt { acp_id: json!(acp) }, acp, true, json!({"stopReason": "stop"}), None);
+    }
+
+    fn reconcile_intent(out: &[Intent]) -> Option<Vec<String>> {
+        out.iter().find_map(|i| match i {
+            Intent::BackgroundReconcile { uids } => Some(uids.clone()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_continue_completion_auto_reconciles_only_at_a_safe_boundary_and_once() {
+        let now = std::time::Instant::now();
+        let mut a = started();
+        // a restart with no prompt in this serve never starts a turn; the first user
+        // prompt claims that old receipt and rides it as harness context instead
+        let _ = a.on_frame(&bg("finished", "process:old", "done", "continue", true));
+        assert!(a.tick(now).is_empty(), "no user prompt yet");
+        // a user turn is a busy boundary: wait for its result
+        let out = client(&mut a, json!({"jsonrpc": "2.0", "id": 10, "method": "session/prompt", "params": {
+            "prompt": [{"type": "text", "text": "start it"}]
+        }}));
+        assert!(matches!(out.as_slice(), [Intent::Prompt { .. }]));
+        let _ = a.on_frame(&bg("started", "process:a", "running", "continue", false));
+        let _ = a.on_frame(&bg("finished", "process:a", "done", "continue", true));
+        let _ = a.on_frame(&bg("started", "process:b", "running", "continue", false));
+        let _ = a.on_frame(&bg("finished", "process:b", "done", "continue", true));
+        let _ = a.on_frame(&bg("finished", "process:n", "done", "notify", false));
+        assert!(a.tick(now).is_empty(), "the user turn is still running");
+        let _ = a.on_result(Pending::Prompt { acp_id: json!(10) }, 1, true, json!({"stopReason": "stop"}), None);
+        // a permission dialog holds the boundary until answered
+        let ask = lines(&a.on_frame(&Frame::from_json(json!({
+            "type": "permission_request", "request": 7,
+            "call": {"id": "c1", "name": "bash", "input": {"command": "echo hi"}},
+            "reason": "run it"
+        }))));
+        let our = ask[0]["id"].as_str().unwrap().to_string();
+        assert!(a.tick(now).is_empty(), "permission unanswered");
+        let _ = client(&mut a, json!({"jsonrpc": "2.0", "id": our, "result": {"outcome": {"optionId": "allow"}}}));
+        let out = a.tick(now);
+        assert_eq!(reconcile_intent(&out), Some(vec!["process:a".into(), "process:b".into()]), "{out:?}");
+        assert!(a.tick(now).is_empty(), "in-flight batch must not be sent twice");
+        let notice = lines(&a.on_result(
+            Pending::BackgroundReconcile,
+            2,
+            true,
+            json!({"started": true, "batch": ["process:a", "process:b"], "completed": true, "interrupted": false}),
+            None,
+        ));
+        assert!(notice.iter().any(|l| l.to_string().contains("Background results handled")), "{notice:?}");
+        assert!(a.tick(now + std::time::Duration::from_secs(10)).is_empty(), "completed once");
+    }
+
+    #[test]
+    fn an_acp_auto_reconcile_buffers_its_reply_and_hides_ellipsis() {
+        let now = std::time::Instant::now();
+        let mut a = started();
+        user_turn(&mut a, 10);
+        let _ = a.on_frame(&bg("finished", "process:a", "done", "continue", true));
+        assert_eq!(reconcile_intent(&a.tick(now)).as_deref(), Some(["process:a".to_string()].as_slice()));
+        // the model says there is nothing to tell: no agent_message_chunk goes out
+        let _ = a.on_frame(&Frame::from_json(json!({"type": "stream", "event": {"type": "text", "delta": "…"}})));
+        let outs = a.on_frame(&Frame::Message);
+        assert!(outs.is_empty(), "ellipsis-only reply is suppressed: {outs:?}");
+        let _ = a.on_background_result(
+            true,
+            &json!({"started": true, "batch": ["process:a"], "completed": true, "interrupted": false}),
+            now,
+        );
+        // a real follow-up is buffered as one message instead of leaking half a progress line
+        let _ = a.on_frame(&bg("finished", "process:b", "done", "continue", true));
+        assert_eq!(reconcile_intent(&a.tick(now)).as_deref(), Some(["process:b".to_string()].as_slice()));
+        let _ = a.on_frame(&Frame::from_json(json!({"type": "stream", "event": {"type": "text", "delta": "refreshed the build"}})));
+        let out = lines(&a.on_frame(&Frame::Message));
+        assert!(
+            out.iter().any(|l| l["params"]["update"]["content"]["text"] == "refreshed the build"),
+            "the follow-up reaches the editor: {out:?}"
+        );
+        let _ = a.on_background_result(
+            true,
+            &json!({"started": true, "batch": ["process:b"], "completed": true, "interrupted": false}),
+            now,
+        );
+    }
+
+    #[test]
+    fn acp_background_busy_declines_back_off_and_interrupts_wait_for_a_prompt() {
+        let now = std::time::Instant::now();
+        let mut a = started();
+        user_turn(&mut a, 10);
+        let _ = a.on_frame(&bg("finished", "process:x", "done", "continue", true));
+        assert!(reconcile_intent(&a.tick(now)).is_some());
+        let _ = a.on_result(
+            Pending::BackgroundReconcile,
+            2,
+            true,
+            json!({"started": false, "reason": "busy"}),
+            None,
+        );
+        assert!(a.tick(now + std::time::Duration::from_millis(100)).is_empty(), "backoff");
+        let out = a.tick(now + std::time::Duration::from_secs(3));
+        assert_eq!(reconcile_intent(&out).as_deref(), Some(["process:x".to_string()].as_slice()));
+        let _ = a.on_result(
+            Pending::BackgroundReconcile,
+            3,
+            true,
+            json!({"started": true, "batch": ["process:x"], "completed": false, "interrupted": true}),
+            None,
+        );
+        assert!(a.tick(now + std::time::Duration::from_secs(100)).is_empty(), "a stopped turn waits");
+        // the next user prompt rides the kept receipt instead of triggering a second turn
+        let _ = client(&mut a, json!({"jsonrpc": "2.0", "id": 11, "method": "session/prompt", "params": {
+            "prompt": [{"type": "text", "text": "what happened?"}]
+        }}));
+        assert!(a.tick(now + std::time::Duration::from_secs(101)).is_empty());
+        // that prompt failed: keep the riding receipt for the next offer
+        let _ = a.on_result(Pending::Prompt { acp_id: json!(11) }, 4, false, json!({}), Some("HTTP 500".into()));
+        assert!(!a.tick(now + std::time::Duration::from_secs(110)).is_empty(), "a failed ride is offered again");
+    }
+
+    #[test]
+    fn acp_compaction_keeps_the_automatic_background_turn_waiting() {
+        let now = std::time::Instant::now();
+        let mut a = started();
+        user_turn(&mut a, 10);
+        let _ = a.on_frame(&bg("finished", "process:z", "done", "continue", true));
+        let out = client(&mut a, json!({"jsonrpc": "2.0", "id": 20, "method": "session/prompt", "params": {
+            "prompt": [{"type": "text", "text": "/compact"}]
+        }}));
+        assert!(matches!(out.as_slice(), [Intent::Compact { .. }]));
+        assert!(a.tick(now).is_empty(), "/compact is still running");
+        let _ = a.on_result(
+            Pending::Compact { acp_id: json!(20) },
+            5,
+            true,
+            json!({"contextTokens": 1, "contextWindow": 100}),
+            None,
+        );
+        assert_eq!(
+            reconcile_intent(&a.tick(now)).as_deref(),
+            Some(["process:z".to_string()].as_slice()),
+            "the batch starts once compaction is done"
+        );
+    }
+
+    #[test]
+    fn background_harness_turns_replay_as_notices_not_user_messages() {
+        let mut a = started();
+        let out = a.on_history(&json!({"items": [
+            {"kind": "user", "text": "后台结果处理", "display": "后台结果处理", "displayKind": "background"},
+            {"kind": "assistant", "text": "done"}
+        ]}));
+        let l = lines(&out);
+        assert!(
+            l.iter().all(|v| v["params"]["update"]["sessionUpdate"] != "user_message_chunk"),
+            "the automatic background prompt is not something the user typed: {l:?}"
+        );
+        assert!(l.iter().any(|v| v.to_string().contains("后台结果处理")), "{l:?}");
+        assert_eq!(l.last().unwrap()["params"]["update"]["content"]["text"], "done");
+    }
+
+    #[test]
+    fn a_new_acp_session_resets_the_automatic_gate() {
+        let now = std::time::Instant::now();
+        let mut a = started();
+        user_turn(&mut a, 10);
+        let _ = a.on_frame(&bg("finished", "process:r", "done", "continue", true));
+        let _ = a.on_frame(&hello("s2"));
+        assert!(a.tick(now).is_empty(), "a fresh hello/session never inherits a pending auto turn");
+    }
 }
 
 
@@ -1315,71 +1848,77 @@ pub fn serve_stdio() -> i32 {
 
     loop {
         // the last sender is `tx`; once the reader thread is gone and no child holds a lane,
-        // recv fails and the loop ends
-        let Ok(msg) = rx.recv() else { break };
-        let intents = match msg {
-            Msg::Eof => {
-                if let Some(mut c) = child.take() {
-                    c.shutdown("acp", Duration::from_millis(1500));
+        // recv fails and the loop ends. The timeout is the heartbeat for an idle automatic
+        // background reconciliation (retry backoff, draft-free editor).
+        let mut intents = match rx.recv_timeout(Duration::from_millis(250)) {
+            Ok(msg) => match msg {
+                Msg::Eof => {
+                    if let Some(mut c) = child.take() {
+                        c.shutdown("acp", Duration::from_millis(1500));
+                    }
+                    return 0;
                 }
-                return 0;
-            }
-            Msg::Client(line) => adapter.on_client(&line),
-            Msg::Serve(e, line) => {
-                if Some(e) != (child.as_ref().map(|_| epoch)) {
-                    Vec::new() // a replaced child's late output
-                } else {
-                    match line {
-                        Line::Out(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                            Ok(v) => {
-                                let frame = Frame::from_json(v);
-                                match frame {
-                                    Frame::Result(r) => {
-                                        let kind = pending.remove(&r.id.unwrap_or(0)).unwrap_or(Pending::Ignored);
-                                        match kind {
-                                            Pending::History => adapter.on_history(&r.data),
-                                            kind => adapter.on_result(
-                                                kind,
-                                                r.id.unwrap_or(0),
-                                                r.ok,
-                                                r.data,
-                                                r.error,
-                                            ),
+                Msg::Client(line) => adapter.on_client(&line),
+                Msg::Serve(e, line) => {
+                    if Some(e) != (child.as_ref().map(|_| epoch)) {
+                        Vec::new() // a replaced child's late output
+                    } else {
+                        match line {
+                            Line::Out(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+                                Ok(v) => {
+                                    let frame = Frame::from_json(v);
+                                    match frame {
+                                        Frame::Result(r) => {
+                                            let kind = pending.remove(&r.id.unwrap_or(0)).unwrap_or(Pending::Ignored);
+                                            match kind {
+                                                Pending::History => adapter.on_history(&r.data),
+                                                kind => adapter.on_result(
+                                                    kind,
+                                                    r.id.unwrap_or(0),
+                                                    r.ok,
+                                                    r.data,
+                                                    r.error,
+                                                ),
+                                            }
                                         }
+                                        frame => adapter.on_frame(&frame),
                                     }
-                                    frame => adapter.on_frame(&frame),
                                 }
+                                Err(_) => Vec::new(),
+                            },
+                            // serve's human log: the editor's output pane, never the protocol
+                            Line::Err(l) => {
+                                eprintln!("{l}");
+                                Vec::new()
                             }
-                            Err(_) => Vec::new(),
-                        },
-                        // serve's human log: the editor's output pane, never the protocol
-                        Line::Err(l) => {
-                            eprintln!("{l}");
-                            Vec::new()
-                        }
-                        Line::Gone => {
-                            // the session died: whatever was waiting on it is answered with an
-                            // error, never left hanging
-                            child = None;
-                            let waiting: Vec<Pending> = pending.drain().map(|(_, kind)| kind).collect();
-                            let mut out = Vec::new();
-                            for kind in waiting {
-                                let acp_id = match kind {
-                                    Pending::Prompt { acp_id } | Pending::Compact { acp_id } => acp_id,
-                                    _ => continue,
-                                };
-                                out.push(Intent::ToClient(wire::error(
-                                    &acp_id,
-                                    wire::INTERNAL_ERROR,
-                                    "tango serve exited",
-                                )));
+                            Line::Gone => {
+                                // the session died: whatever was waiting on it is answered with an
+                                // error, never left hanging
+                                child = None;
+                                adapter.on_serve_gone();
+                                let waiting: Vec<Pending> = pending.drain().map(|(_, kind)| kind).collect();
+                                let mut out = Vec::new();
+                                for kind in waiting {
+                                    let acp_id = match kind {
+                                        Pending::Prompt { acp_id } | Pending::Compact { acp_id } => acp_id,
+                                        _ => continue,
+                                    };
+                                    out.push(Intent::ToClient(wire::error(
+                                        &acp_id,
+                                        wire::INTERNAL_ERROR,
+                                        "tango serve exited",
+                                    )));
+                                }
+                                out
                             }
-                            out
                         }
                     }
                 }
-            }
+            },
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Vec::new(),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        intents.extend(adapter.tick(std::time::Instant::now()));
         for intent in intents {
             match intent {
                 Intent::ToClient(line) => {
@@ -1411,6 +1950,20 @@ pub fn serve_stdio() -> i32 {
                     if let Some(c) = child.as_mut() {
                         let id = c.command("history", vec![]);
                         pending.insert(id, Pending::History);
+                    }
+                }
+                Intent::BackgroundReconcile { uids } => {
+                    if let Some(c) = child.as_mut() {
+                        let id = c.command(
+                            "background_reconcile",
+                            vec![
+                                ("uids", json!(uids)),
+                                ("waitForOutcome", json!(true)),
+                            ],
+                        );
+                        pending.insert(id, Pending::BackgroundReconcile);
+                    } else {
+                        adapter.on_serve_gone();
                     }
                 }
                 Intent::Serve { name, extra } => {
@@ -1465,6 +2018,7 @@ pub fn serve_stdio() -> i32 {
                     }
                 }
                 Intent::StopServe => {
+                    adapter.on_serve_gone();
                     if let Some(mut c) = child.take() {
                         c.shutdown("switch", Duration::from_millis(1500));
                     }

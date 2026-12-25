@@ -4,7 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { escapeHtml, renderMarkdown } from '../markdown.js';
-import { Session, toolKind, tokens, cost, briefOf, parseBrief, commit, updateCard } from '../view.js';
+import { Session, BackgroundReconciler, toolKind, tokens, cost, briefOf, parseBrief, commit, updateCard } from '../view.js';
 
 // ---- markdown: escaping first, formatting second
 
@@ -140,6 +140,131 @@ test('counts read like a status line', () => {
   assert.equal(cost(0), '$0.00');
   assert.equal(cost(0.0043), '$0.0043');
   assert.equal(cost(1.5), '$1.50');
+});
+
+// ---- background result continuation (same handshake as the TUI)
+
+test('background reconciler batches continue finishes after a prompt at a safe boundary once', () => {
+  const r = new BackgroundReconciler();
+  assert.equal(r.poll(0, true), null, 'no prompt yet: a restart never starts a turn');
+  r.noteUserPrompt();
+  r.onBackground({ event: 'started', item: { uid: 'process:a' } });
+  assert.equal(r.poll(0, true), null, 'still running');
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:a', status: 'done', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:b', status: 'failed', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:n', status: 'done', onComplete: 'notify' },
+    pendingReconcile: false,
+  });
+  assert.equal(r.poll(1000, false), null, 'unsafe UI waits');
+  const action = r.poll(1000, true);
+  assert.deepEqual(action.uids, ['process:a', 'process:b']);
+  assert.equal(r.poll(1100, true), null, 'the in-flight batch is not sent twice');
+  const done = r.onResult(
+    true,
+    { started: true, batch: ['process:a', 'process:b'], completed: true, interrupted: false },
+    1200,
+  );
+  assert.match(done.notice.text, /handled/i);
+  assert.equal(r.poll(2000, true), null, 'completed results are not re-run');
+});
+
+test('background reconciler backs off on busy and stops bounded failure retries', () => {
+  const r = new BackgroundReconciler();
+  r.noteUserPrompt();
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:x', status: 'done', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  assert.equal(r.poll(0, true).uids.length, 1);
+  r.onResult(true, { started: false, reason: 'busy' }, 10);
+  assert.equal(r.poll(100, true), null, 'backoff holds the retry');
+  const retry = r.poll(3000, true);
+  assert.deepEqual(retry.uids, ['process:x']);
+  for (let attempt = 1; attempt <= 3; attempt += 1) {
+    r.onResult(
+      true,
+      { started: true, batch: ['process:x'], completed: false, interrupted: false },
+      attempt * 100000,
+    );
+    if (attempt < 3) {
+      assert.equal(r.poll(attempt * 100000 + 60000, true) !== null, true);
+    }
+  }
+  assert.equal(r.waitPrompt, true);
+  assert.equal(r.poll(999999, true), null, 'three failures wait for the next prompt');
+  r.noteUserPrompt();
+  assert.equal(r.waitPrompt, false);
+  assert.equal(r.ride.has('process:x'), true, 'the next prompt rides the pending result');
+});
+
+test('background reconciler interrupted result waits for a prompt and rides it', () => {
+  const r = new BackgroundReconciler();
+  r.noteUserPrompt();
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:i', status: 'done', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  assert.ok(r.poll(0, true));
+  r.onResult(true, { started: true, batch: ['process:i'], completed: false, interrupted: true }, 5);
+  assert.equal(r.waitPrompt, true);
+  assert.equal(r.pending.has('process:i'), true);
+  assert.equal(r.poll(100000, true), null, 'a user stop is not retried automatically');
+  r.noteUserPrompt();
+  assert.equal(r.waitPrompt, false);
+  assert.equal(r.pending.size, 0);
+  assert.equal(r.ride.has('process:i'), true);
+  r.onUserPromptResult(false, { stopReason: 'error' }, 90000);
+  assert.equal(r.pending.has('process:i'), true, 'a failed riding prompt keeps the result');
+});
+
+test('a prompt that never reached serve returns its ridden results to the queue', () => {
+  const r = new BackgroundReconciler();
+  r.noteUserPrompt();
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:s', status: 'done', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  assert.ok(r.poll(0, true));
+  r.onResult(true, { started: true, batch: ['process:s'], completed: false, interrupted: true }, 1);
+  r.noteUserPrompt();
+  assert.equal(r.ride.has('process:s'), true);
+  r.userPromptSendFailed(10);
+  assert.equal(r.pending.has('process:s'), true);
+  assert.equal(r.ride.size, 0);
+  assert.equal(r.poll(500, true), null, 'brief backoff after the failed prompt write');
+  assert.deepEqual(r.poll(3000, true).uids, ['process:s']);
+});
+
+test('background reconciler restart decline stays pending until the next prompt', () => {
+  const r = new BackgroundReconciler();
+  r.noteUserPrompt();
+  r.onBackground({
+    event: 'finished',
+    item: { uid: 'process:r', status: 'done', onComplete: 'continue' },
+    pendingReconcile: true,
+  });
+  assert.ok(r.poll(0, true));
+  r.onResult(true, { started: false, reason: 'restart' }, 1);
+  assert.equal(r.waitPrompt, true);
+  assert.equal(r.poll(999999, true), null);
+  r.noteUserPrompt();
+  assert.equal(r.ride.has('process:r'), true);
+  r.reset();
+  assert.equal(r.ride.size, 0, 'a new serve/session starts clean');
+  assert.equal(r.poll(0, true), null);
 });
 
 // ---- the update card

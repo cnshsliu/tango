@@ -4,7 +4,7 @@
 // itself); the view model in view.js says where a frame lands; this file draws it and sends
 // what the user does.
 import { renderMarkdown } from './markdown.js';
-import { Session, toolKind, tokens, cost, commit, updateCard } from './view.js';
+import { Session, BackgroundReconciler, toolKind, tokens, cost, commit, updateCard } from './view.js';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -80,6 +80,8 @@ const state = {
   images: [], // {path, name}
   permission: null,
   connected: false,
+  background: new BackgroundReconciler(),
+  backgroundLine: null,
 };
 
 const view = new Session();
@@ -117,6 +119,63 @@ async function send(frame, what = null) {
 function scrollToBottom(force = false) {
   const near = el.chat.scrollHeight - el.chat.scrollTop - el.chat.clientHeight < 140;
   if (force || near) el.chat.scrollTop = el.chat.scrollHeight;
+}
+
+/** One mutable line for automatic background-result work, like the TUI's status line. */
+function backgroundStatus(text, tone = 'muted') {
+  const kind = tone === 'warn' ? 'error' : 'notice';
+  if (state.backgroundLine && view.lines.includes(state.backgroundLine)) {
+    state.backgroundLine.text = text;
+    state.backgroundLine.kind = kind;
+  } else {
+    state.backgroundLine = { kind, text };
+    view.lines.push(state.backgroundLine);
+  }
+  renderChat();
+  scrollToBottom();
+}
+
+/** Can an automatic background-result turn start without touching what the user is doing? */
+function backgroundSafe() {
+  return (
+    state.connected &&
+    !view.busy &&
+    !state.permission &&
+    !el.perm.open &&
+    !el.picker.open &&
+    !view.choices &&
+    el.choices.classList.contains('hidden') &&
+    !(el.input.value ?? '').trim() &&
+    state.images.length === 0 &&
+    view.queue.length === 0
+  );
+}
+
+/** The window's side of the background-result safety handshake (same protocol as the TUI). */
+async function pumpBackground() {
+  if (!state.connected) return;
+  const next = state.background.poll(Date.now(), backgroundSafe());
+  if (!next) return;
+  view.busy = true;
+  state.busy = true;
+  backgroundStatus(
+    `⟳ Processing ${next.uids.length} background result(s)… · 正在处理后台结果`,
+    'muted',
+  );
+  renderStatus();
+  renderChat();
+  const id = await send(
+    { cmd: 'background_reconcile', uids: next.uids, waitForOutcome: true },
+    'background-reconcile',
+  );
+  if (id == null) {
+    state.background.sendFailed(Date.now());
+    view.busy = false;
+    state.busy = false;
+    backgroundStatus('! Background result handling failed to start; will retry · 稍后重试', 'warn');
+    renderStatus();
+    renderChat();
+  }
 }
 
 // ---------------------------------------------------------------- rendering
@@ -313,6 +372,8 @@ function onFrame(f) {
   if (f._epoch && state.epoch && f._epoch !== state.epoch) return; // a replaced child's late frame
   switch (f.type) {
     case 'hello': {
+      state.background.reset();
+      state.backgroundLine = null;
       state.sessionId = f.sessionId ?? '';
       state.model = f.model ?? '';
       state.effort = f.effort ?? '';
@@ -332,6 +393,25 @@ function onFrame(f) {
       send(cmd('history'), 'history');
       send(cmd('sessions'), 'sessions');
       send(cmd('models'), 'models');
+      break;
+    }
+    case 'background': {
+      state.background.onBackground(f);
+      if (
+        f.event === 'finished' &&
+        f.item &&
+        (f.item.kind === 'process' || f.item.kind === 'bg')
+      ) {
+        const ok = f.item.status === 'done';
+        const word = ok ? '完成' : f.item.status === 'failed' ? '失败' : '已结束';
+        view.lines.push({
+          kind: 'notice',
+          text: `${ok ? '✓' : '✗'} 后台 ${f.item.id || f.item.uid || '?'} ${word}`,
+        });
+        renderChat();
+        scrollToBottom();
+      }
+      pumpBackground();
       break;
     }
     case 'stream':
@@ -359,6 +439,7 @@ function onFrame(f) {
       view.stream = { text: '', thinking: '' };
       if (thinking) view.lines.push({ kind: 'thinking', text: thinking });
       if (!text.trim()) break;
+      if (state.background.waiting && text.trim() === '…') break;
       const row = { kind: 'assistant', text };
       view.lines.push(row);
       invoke('markers', { text })
@@ -396,6 +477,7 @@ function onFrame(f) {
       const what = state.pending.get(f.id);
       state.pending.delete(f.id);
       if (what === 'prompt') {
+        state.background.onUserPromptResult(f.ok, f.data ?? {}, Date.now());
         view.busy = false;
         state.busy = false;
         renderStatus();
@@ -409,6 +491,17 @@ function onFrame(f) {
           toast(msg, 6000);
         }
         pumpQueue();
+        pumpBackground();
+      } else if (what === 'background-reconcile') {
+        const out = state.background.onResult(f.ok, f.data ?? {}, Date.now());
+        view.busy = false;
+        state.busy = false;
+        if (out?.notice) backgroundStatus(out.notice.text, out.notice.tone);
+        renderStatus();
+        renderChat();
+        // a prompt queued while the automatic turn ran goes first, like the TUI
+        pumpQueue();
+        pumpBackground();
       } else if (what === 'sessions') {
         state.sessions = (f.data?.sessions ?? []).map((s) => ({
           id: s.id,
@@ -464,7 +557,9 @@ function lastQuestion(text) {
 function loadHistory(items) {
   view.lines = [];
   for (const it of items) {
-    if (it.kind === 'user' || it.kind === 'assistant') {
+    if (it.kind === 'user' && it.displayKind === 'background') {
+      view.lines.push({ kind: 'notice', text: `· ${it.display || it.text || '后台结果处理'}` });
+    } else if (it.kind === 'user' || it.kind === 'assistant') {
       view.lines.push({ kind: it.kind, text: it.display || it.text || '' });
     } else if (it.kind === 'thinking') {
       view.lines.push({ kind: 'thinking', text: it.text ?? '' });
@@ -497,14 +592,20 @@ function autosize() {
 function pumpQueue() {
   if (view.busy || !view.queue.length) return;
   const next = view.queue.shift();
+  state.busy = true;
+  view.busy = true;
+  state.background.noteUserPrompt();
   renderStatus();
   send({ cmd: 'prompt', text: next.text, images: next.images, display: next.text }, 'prompt').then((id) => {
     if (id != null) {
-      state.busy = true;
-      view.busy = true;
       view.promptSent(id, next.text);
       renderChat();
       scrollToBottom(true);
+    } else {
+      state.busy = false;
+      view.busy = false;
+      state.background.userPromptSendFailed(Date.now());
+      renderStatus();
     }
   });
 }
@@ -531,10 +632,17 @@ function submit(text, steer = false) {
     }
     return;
   }
+  state.busy = true;
+  view.busy = true;
+  state.background.noteUserPrompt();
   send({ cmd: 'prompt', text: body, images, display: body }, 'prompt').then((id) => {
-    if (id == null) return;
-    state.busy = true;
-    view.busy = true;
+    if (id == null) {
+      state.busy = false;
+      view.busy = false;
+      state.background.userPromptSendFailed(Date.now());
+      renderStatus();
+      return;
+    }
     view.promptSent(id, body);
     renderChat();
     scrollToBottom(true);
@@ -548,6 +656,9 @@ async function openSession(id) {
     view.busy = false;
     view.queue = [];
     view.todos = [];
+    view.choices = null;
+    state.background.reset();
+    state.backgroundLine = null;
     state.connected = false;
     state.sessionId = '';
     state.epoch = 0; // until the new child's hello, nothing it says is trusted
@@ -566,6 +677,9 @@ async function newSession() {
     view.busy = false;
     view.queue = [];
     view.todos = [];
+    view.choices = null;
+    state.background.reset();
+    state.backgroundLine = null;
     state.connected = false;
     state.sessionId = '';
     state.epoch = 0;
@@ -786,10 +900,14 @@ async function boot() {
     state.connected = false;
     view.busy = false;
     state.busy = false;
+    state.background.reset();
     renderStatus();
     toast('tango serve 已退出 / tango serve exited', 6000);
   });
 
+  setInterval(() => {
+    pumpBackground();
+  }, 1000);
   newSession();
   // once the session is up: a newer release is a corner note, not the first thing seen
   setTimeout(checkForUpdate, 4000);

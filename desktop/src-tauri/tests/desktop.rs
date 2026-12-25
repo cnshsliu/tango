@@ -86,10 +86,16 @@ fn fake_model(replies: Vec<Value>) -> String {
             }
             let reply = replies.get(n).cloned().unwrap_or_else(|| json!({"content": "done"}));
             let (delta, finish) = match reply.get("tool").and_then(Value::as_str) {
-                Some(command) => (
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": command}).to_string()}}]}),
-                    "tool_calls",
-                ),
+                Some(command) => {
+                    let mut input = json!({"command": command});
+                    if reply.get("background") == Some(&json!(true)) {
+                        input["background"] = json!(true);
+                    }
+                    (
+                        json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": input.to_string()}}]}),
+                        "tool_calls",
+                    )
+                }
                 None => (json!({"content": reply["content"].as_str().unwrap_or("done")}), "stop"),
             };
             let chunk = json!({"choices": [{"delta": delta, "finish_reason": finish}]});
@@ -313,6 +319,59 @@ fn switching_sessions_replaces_the_child_and_old_frames_are_epoch_tagged() {
     // every frame this backend emitted belongs to one of the two epochs
     let epochs: std::collections::HashSet<u64> = f.frames_from(epoch1).iter().filter_map(|v| v["_epoch"].as_u64()).collect();
     assert_eq!(epochs.len(), 1, "a replaced child's frames are told apart");
+}
+
+#[test]
+fn a_background_finish_and_outcome_handshake_pass_through_the_desktop_backend() {
+    let _serial = serial();
+    let f = start(
+        vec![
+            json!({"tool": "sleep 3", "background": true}),
+            json!({"content": "started"}),
+            json!({"content": "background handled"}),
+        ],
+        "auto",
+    );
+    f.backend
+        .start(StartArgs { cwd: Some(f.ws.to_string_lossy().into_owned()), resume: None })
+        .unwrap();
+    f.until("hello", |e, v| e == "frame" && v["type"] == "hello");
+    f.backend
+        .send(&json!({"id": 10, "cmd": "prompt", "text": "start the long build"}).to_string())
+        .unwrap();
+    let end = f.until("the first turn's result", |e, v| {
+        e == "frame" && v["type"] == "result" && v["id"] == 10
+    });
+    assert_eq!(end["ok"], true, "{end}");
+    assert_eq!(end["data"]["stopReason"], "stop", "{end}");
+
+    let bg = f.until("the live background finished frame", |e, v| {
+        e == "frame" && v["type"] == "background" && v["event"] == "finished"
+    });
+    assert_eq!(bg["pendingReconcile"], true, "{bg}");
+    let uid = bg["item"]["uid"].as_str().expect("uid").to_string();
+
+    // the window's BackgroundReconciler sends this exact handshake when its safe predicate holds
+    f.backend
+        .send(
+            &json!({"id": 11, "cmd": "background_reconcile", "uids": [uid], "waitForOutcome": true})
+                .to_string(),
+        )
+        .unwrap();
+    let done = f.until("the reconciliation outcome", |e, v| {
+        e == "frame" && v["type"] == "result" && v["id"] == 11
+    });
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(done["data"]["completed"], true, "{done}");
+    let follow = f.until("the automatic follow-up text", |e, v| {
+        e == "frame"
+            && v["type"] == "stream"
+            && v["event"]["type"] == "text"
+            && v["event"]["delta"]
+                .as_str()
+                .is_some_and(|d| d.contains("background handled"))
+    });
+    assert!(!follow.is_null());
 }
 
 #[test]

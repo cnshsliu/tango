@@ -177,6 +177,214 @@ export class Session {
   }
 }
 
+/** Delay before re-offering a declined/failed automatic background reconciliation (ms). */
+export function backgroundRetryDelay(attempt) {
+  const secs = [0, 2, 4, 8, 16, 30][Math.min(Math.max(attempt, 0), 5)];
+  return secs * 1000;
+}
+
+/**
+ * The desktop side of the same background-result handshake the TUI speaks:
+ * observe live `background` frames, wait for a user prompt in this serve and a safe UI
+ * boundary, then ask the caller to send ONE `background_reconcile` with waitForOutcome.
+ * Pure state machine: no DOM, timers, or invoke; `now` is passed in milliseconds so tests
+ * are deterministic.
+ */
+export class BackgroundReconciler {
+  constructor() {
+    this.reset();
+  }
+
+  /** A new serve/session: history/receipts from the old one never trigger a turn here. */
+  reset() {
+    this.pending = new Set();
+    this.inflight = [];
+    this.ride = new Set();
+    this.running = new Set();
+    this.seenFinished = new Set();
+    this.waiting = false;
+    this.waitPrompt = false;
+    this.retryAt = 0;
+    this.attempts = 0;
+    this.busyAttempts = 0;
+    this.userPrompted = false;
+  }
+
+  /** A real user prompt is being sent: its server turn claims pending results and rides them. */
+  noteUserPrompt() {
+    this.userPrompted = true;
+    this.waitPrompt = false;
+    this.retryAt = 0;
+    this.attempts = 0;
+    this.busyAttempts = 0;
+    for (const uid of this.pending) this.ride.add(uid);
+    this.pending.clear();
+  }
+
+  /** A live Background Center transition from serve. */
+  onBackground(frame) {
+    const item = frame?.item;
+    const uid = item?.uid;
+    if (!uid) return;
+    if (frame.event === 'started') {
+      this.running.add(uid);
+      return;
+    }
+    if (frame.event !== 'finished') return;
+    this.running.delete(uid);
+    if (this.seenFinished.has(uid)) return;
+    this.seenFinished.add(uid);
+    if (
+      frame.pendingReconcile &&
+      item.onComplete === 'continue' &&
+      (item.status === 'done' || item.status === 'failed')
+    ) {
+      this.pending.add(uid);
+      this.attempts = 0;
+      this.busyAttempts = 0;
+      this.retryAt = 0;
+    }
+  }
+
+  /**
+   * Ask for the next automatic batch, or null. `safe` is the window's local boundary:
+   * idle, no draft/images, no permission/picker/choices/queue.
+   */
+  poll(now, safe) {
+    if (!this.userPrompted || !safe || this.waiting || this.waitPrompt) return null;
+    if (!this.pending.size) return null;
+    if (this.retryAt && now < this.retryAt) return null;
+    const uids = [...this.pending];
+    this.pending.clear();
+    this.inflight = uids;
+    this.waiting = true;
+    return { uids };
+  }
+
+  /** The window could not write the request (disconnected): keep it for a later try. */
+  sendFailed(now) {
+    if (!this.waiting) return null;
+    const batch = this.inflight.slice();
+    this.inflight = [];
+    this.waiting = false;
+    for (const uid of batch) this.pending.add(uid);
+    this.attempts = Math.min(this.attempts + 1, 5);
+    this.retryAt = now + backgroundRetryDelay(this.attempts);
+    return batch;
+  }
+
+  /** A user prompt could not be written to serve: keep the results it was meant to ride. */
+  userPromptSendFailed(now) {
+    const ridden = [...this.ride];
+    this.ride.clear();
+    for (const uid of ridden) this.pending.add(uid);
+    if (ridden.length) this.retryAt = now + backgroundRetryDelay(1);
+    return ridden;
+  }
+
+  /** The final result of the in-flight reconcile turn. */
+  onResult(ok, data, now) {
+    if (!this.waiting) return null;
+    const batch = this.inflight.slice();
+    this.inflight = [];
+    this.waiting = false;
+    if (ok && data?.started === false) {
+      if (data.reason === 'notify-only') {
+        this.pending = new Set([...this.pending].filter((u) => !batch.includes(u)));
+        this.attempts = 0;
+        this.retryAt = 0;
+        return { batch, notice: { tone: 'muted', text: 'Background results already handled · 后台结果无需处理' } };
+      }
+      for (const uid of batch) this.pending.add(uid);
+      this.retryAt = 0;
+      if (data.reason === 'restart') {
+        this.waitPrompt = true;
+        return {
+          batch,
+          notice: {
+            tone: 'muted',
+            text: `⏳ ${batch.length} background result(s) wait for your next prompt · 下次提问时一并处理`,
+          },
+        };
+      }
+      this.busyAttempts = Math.min(this.busyAttempts + 1, 5);
+      this.retryAt = now + backgroundRetryDelay(this.busyAttempts);
+      return {
+        batch,
+        notice: { tone: 'muted', text: '⏳ Background results pending; will retry · 后台结果稍后自动继续' },
+      };
+    }
+    if (ok && data?.completed === true) {
+      this.pending = new Set([...this.pending].filter((u) => !batch.includes(u)));
+      this.attempts = 0;
+      this.busyAttempts = 0;
+      this.retryAt = 0;
+      this.waitPrompt = false;
+      const running = this.running.size;
+      return {
+        batch,
+        notice: {
+          tone: 'ok',
+          text: running
+            ? `✓ Background results handled · 后台结果已处理 · ${running} still running`
+            : '✓ Background results handled · 后台结果已处理',
+        },
+      };
+    }
+    for (const uid of batch) this.pending.add(uid);
+    if (data?.interrupted === true) {
+      this.waitPrompt = true;
+      this.retryAt = 0;
+      return {
+        batch,
+        notice: {
+          tone: 'muted',
+          text: `⏸ ${batch.length} background result(s) kept for your next prompt · 已暂停，下次提问时一并处理`,
+        },
+      };
+    }
+    this.attempts += 1;
+    if (this.attempts >= 3) {
+      this.waitPrompt = true;
+      this.retryAt = 0;
+      return {
+        batch,
+        notice: {
+          tone: 'warn',
+          text: `! ${batch.length} background result(s) not handled yet; kept for the next prompt or completion · 已保留`,
+        },
+      };
+    }
+    this.retryAt = now + backgroundRetryDelay(this.attempts);
+    return {
+      batch,
+      notice: { tone: 'warn', text: '! Background result handling failed; will retry · 稍后自动重试' },
+    };
+  }
+
+  /** Result of an ordinary user prompt that may have carried (ridden) pending receipts. */
+  onUserPromptResult(ok, data, now) {
+    const ridden = [...this.ride];
+    this.ride.clear();
+    if (!ridden.length) return null;
+    const accepted =
+      ok &&
+      !data?.blocked &&
+      !['aborted', 'content_filter', 'error', 'omit_images'].includes(data?.stopReason);
+    if (accepted) return null;
+    for (const uid of ridden) this.pending.add(uid);
+    this.busyAttempts = 0;
+    this.attempts += 1;
+    if (this.attempts >= 3) {
+      this.waitPrompt = true;
+      this.retryAt = 0;
+    } else {
+      this.retryAt = now + backgroundRetryDelay(this.attempts);
+    }
+    return { batch: ridden };
+  }
+}
+
 /** The command a partial JSON argument stream is writing, once it is whole. */
 export function parseBrief(args) {
   if (!args) return '';

@@ -371,23 +371,27 @@ title redacted like every other notice, never the log). That line is the shell p
 task's; a `/subagent` or `task` worker keeps its own `⑂` notice (the summary / the report line)
 as the one completion line, so nothing prints twice. That is the UI channel only: whether the
 model is told or asked to continue (`onComplete`: `notify` / `continue`) is a separate channel
-and never delays the badge, the panel or the notice. With `continue` (the default), the TUI
-schedules serve's `background_reconcile` by itself — no extra "continue" from you — and it runs
-ONE normal model turn with the finished work enumerated: command, status, timestamps, a
-bounded redacted result tail. The chat shows a muted status line while it runs and
+and never delays the badge, the panel or the notice. With `continue` (the default), the TUI,
+the ACP adapter and the desktop window each schedule serve's `background_reconcile` by
+themselves using the same handshake — no extra "continue" from you — and it runs ONE normal
+model turn with the finished work enumerated: command, status, timestamps, a bounded redacted
+result tail. The chat shows a status line while it runs and
 `✓ 后台结果已处理` (with the remaining running count, if any) when done; a reply of exactly `…`
 is suppressed so nothing noisy is printed. `notify` (e.g. a dev server's
-`onComplete: "notify"`) only updates the Center and never starts a turn. The TUI sends the
-batch only at a safe boundary: after your first prompt in this serve, with no turn running,
-no draft or image in the input, no picker/popup/permission request, no unanswered `?choice`, no
-open manager, and no queued prompt. Completing work while you are busy or typing waits until
-those clear; the check also runs on the TUI heartbeat, so it does not wait for another keypress.
-A new completion arriving during a turn is kept for the next batch.
+`onComplete: "notify"`) only updates the Center and never starts a turn. Each client sends the
+batch only at its own safe boundary: after your first prompt in this serve, with no turn
+running and no queued prompt; the TUI additionally waits for an empty draft/image box and no
+picker/popup/permission request/unanswered `?choice`/open manager, ACP waits for a loaded
+session, idle between prompts and no pending permission ask, and the desktop waits for
+connected, idle, empty draft/images, no permission dialog, picker, choice panel or queue.
+Completing work while you are busy or typing waits until those clear; the check also runs on
+each client's heartbeat, so it does not wait for another keypress. A new completion arriving
+during a turn is kept for the next batch.
 
 A batch is offered once: receipts live in `background-state.json` and are marked handled only
-when that turn succeeds. If the server is busy, it declines and the TUI retries with backoff;
-a model failure also retries with backoff (a few attempts), then keeps the receipt pending for
-your next prompt or a new completion instead of spinning. Interrupting the automatic turn stops
+when that turn succeeds. If the server is busy, it declines and the client retries with
+backoff; a model failure also retries with backoff (a few attempts), then keeps the receipt
+pending for your next prompt or a new completion instead of spinning. Interrupting the automatic turn stops
 it and keeps the results for your next prompt. A restart never starts an automatic turn: before
 your first prompt in a new serve, old history stays quiet; if you send a prompt first, it claims
 and rides the pending results as harness context, and a server-side reconcile request racing

@@ -75,10 +75,16 @@ fn fake_model(replies: Vec<Value>) -> String {
             }
             let reply = replies.get(n).cloned().unwrap_or_else(|| json!({"content": "done"}));
             let (delta, finish) = match reply.get("tool").and_then(Value::as_str) {
-                Some(command) => (
-                    json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": json!({"command": command}).to_string()}}]}),
-                    "tool_calls",
-                ),
+                Some(command) => {
+                    let mut input = json!({"command": command});
+                    if reply.get("background") == Some(&json!(true)) {
+                        input["background"] = json!(true);
+                    }
+                    (
+                        json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "bash", "arguments": input.to_string()}}]}),
+                        "tool_calls",
+                    )
+                }
                 None => (json!({"content": reply["content"].as_str().unwrap_or("done")}), "stop"),
             };
             let chunk = json!({"choices": [{"delta": delta, "finish_reason": finish}]});
@@ -291,6 +297,44 @@ fn a_prompt_runs_a_tool_behind_a_permission_ask_and_ends_the_turn() {
     });
     let loaded = f.until("the load answer", |v| v["id"] == json!(load));
     assert!(loaded["result"]["modes"]["availableModes"].is_array(), "{loaded}");
+}
+
+/// A `continue` background process ends after the user's only prompt: ACP triggers the
+/// reconciliation itself at the idle boundary, and the follow-up reaches the editor without
+/// another session/prompt.
+#[test]
+fn a_background_completion_continues_without_a_second_user_prompt() {
+    let mut f = start(
+        vec![
+            json!({"tool": "sleep 3", "background": true}),
+            json!({"content": "started it"}),
+            json!({"content": "background follow-up: build is green"}),
+        ],
+        "auto",
+    );
+    let _session = handshake(&mut f);
+    let prompt = f.send(
+        "session/prompt",
+        json!({"prompt": [{"type": "text", "text": "start the long build"}]}),
+    );
+    let turn = f.until("the first prompt's answer", |v| v["id"] == json!(prompt));
+    assert_eq!(turn["result"]["stopReason"], "end_turn", "{turn}");
+
+    // no second session/prompt is sent: the adapter's own idle heartbeat asks serve once
+    let follow = f.until("the automatic background follow-up", |v| {
+        v["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+            && v["params"]["update"]["content"]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("background follow-up"))
+    });
+    assert!(
+        follow["params"]["sessionId"].as_str().is_some(),
+        "the update belongs to the session: {follow}"
+    );
+    let done = f.until("the background handling notice", |v| {
+        v.to_string().contains("Background results handled")
+    });
+    assert!(done.is_object(), "{done}");
 }
 
 #[test]
