@@ -168,6 +168,102 @@ fn events_round_trip_with_actor_payload_and_filters() {
 }
 
 #[test]
+fn events_after_kind_filters_prefix_exact_empty_and_limits() {
+    let t = TestRoot::new("events-filters");
+    let mut s = open(&t);
+    s.migrate().unwrap();
+    let mut append = |kind: &str, at_ms: i64| {
+        s.write_tx(Actor::runtime(), at_ms, |_| {
+            Ok(((), vec![NewEvent::new(kind, serde_json::json!({}))]))
+        })
+        .unwrap();
+    };
+    append("task.created", 1000);
+    append("object.put", 1001);
+    append("task.updated", 1002);
+    append("test.one", 1003);
+    append("task.created", 1004);
+
+    let kinds_of = |evs: &[tango_swarm::events::EventRecord]| -> Vec<String> {
+        evs.iter().map(|e| e.kind.clone()).collect()
+    };
+
+    let all = s.events_after(0, None, 10).unwrap();
+    assert_eq!(
+        kinds_of(&all),
+        [
+            "task.created",
+            "object.put",
+            "task.updated",
+            "test.one",
+            "task.created"
+        ]
+    );
+    assert!(all.windows(2).all(|w| w[0].seq < w[1].seq));
+
+    // Prefix filter matches task.* only, never object.put.
+    let task = s.events_after(0, Some(&["task.".to_string()]), 10).unwrap();
+    assert_eq!(
+        kinds_of(&task),
+        ["task.created", "task.updated", "task.created"]
+    );
+    assert!(task
+        .iter()
+        .all(|e| e.kind.starts_with("task.") && e.kind != "object.put"));
+
+    // Exact filter matches only the exact kind.
+    let exact = s
+        .events_after(0, Some(&["test.one".to_string()]), 10)
+        .unwrap();
+    assert_eq!(kinds_of(&exact), ["test.one"]);
+    let exact_task = s
+        .events_after(0, Some(&["task.created".to_string()]), 10)
+        .unwrap();
+    assert_eq!(kinds_of(&exact_task), ["task.created", "task.created"]);
+
+    // Several filters OR together.
+    let mixed = s
+        .events_after(
+            0,
+            Some(&["test.one".to_string(), "object.".to_string()]),
+            10,
+        )
+        .unwrap();
+    assert_eq!(kinds_of(&mixed), ["object.put", "test.one"]);
+
+    // Some(&[]) is no filter, same as None.
+    let empty_filter = s.events_after(0, Some(&[]), 10).unwrap();
+    assert_eq!(kinds_of(&empty_filter), kinds_of(&all));
+
+    // seq > boundary excludes the boundary row itself.
+    let after_second = s.events_after(all[1].seq, None, 10).unwrap();
+    assert_eq!(
+        kinds_of(&after_second),
+        ["task.updated", "test.one", "task.created"]
+    );
+    assert!(after_second.iter().all(|e| e.seq > all[1].seq));
+    let after_second_task = s
+        .events_after(all[1].seq, Some(&["task.".to_string()]), 10)
+        .unwrap();
+    assert_eq!(
+        kinds_of(&after_second_task),
+        ["task.updated", "task.created"]
+    );
+    assert!(s.events_after(all[4].seq, None, 10).unwrap().is_empty());
+
+    // limit is honored, with and without filters.
+    let limit2 = s.events_after(0, None, 2).unwrap();
+    assert_eq!(kinds_of(&limit2), ["task.created", "object.put"]);
+    let limit2_task = s.events_after(0, Some(&["task.".to_string()]), 2).unwrap();
+    assert_eq!(kinds_of(&limit2_task), ["task.created", "task.updated"]);
+    let after_with_limit = s
+        .events_after(all[0].seq, Some(&["task.".to_string()]), 1)
+        .unwrap();
+    assert_eq!(kinds_of(&after_with_limit), ["task.updated"]);
+    assert!(s.events_after(0, None, 0).unwrap().is_empty());
+}
+
+#[test]
 fn pragmas_and_readonly_connection_behave() {
     let t = TestRoot::new("pragmas");
     let root = tango_swarm::paths::SwarmRoot::at(&t.path);

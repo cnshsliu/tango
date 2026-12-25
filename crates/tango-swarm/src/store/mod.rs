@@ -307,19 +307,20 @@ impl Store {
         );
         let mut values: Vec<SqlValue> = vec![SqlValue::Integer(seq_i)];
         if let Some(kinds) = kinds {
-            if kinds.is_empty() {
-                return Ok(Vec::new());
-            }
-            sql.push_str(" AND kind IN (");
-            for (i, kind) in kinds.iter().enumerate() {
-                if i > 0 {
-                    sql.push(',');
+            if !kinds.is_empty() {
+                sql.push_str(" AND (");
+                for (i, kind) in kinds.iter().enumerate() {
+                    if i > 0 {
+                        sql.push_str(" OR ");
+                    }
+                    let len_idx = values.len() + 1;
+                    let pat_idx = len_idx + 1;
+                    sql.push_str(&format!("substr(kind, 1, length(?{len_idx})) = ?{pat_idx}"));
+                    values.push(SqlValue::Text(kind.clone()));
+                    values.push(SqlValue::Text(kind.clone()));
                 }
-                sql.push('?');
-                sql.push_str(&(values.len() + 1).to_string());
-                values.push(SqlValue::Text(kind.clone()));
+                sql.push(')');
             }
-            sql.push(')');
         }
         values.push(SqlValue::Integer(limit_i));
         sql.push_str(&format!(" ORDER BY seq ASC LIMIT ?{}", values.len()));
