@@ -4,12 +4,16 @@
 //! shared protocol, storage, and lifecycle primitives used by its clients.
 
 pub mod cli;
+pub mod client;
 pub mod config;
+pub mod engine;
 pub mod events;
 pub mod ipc;
+pub mod lifecycle;
 pub mod objects;
 pub mod paths;
 pub mod protocol;
+pub mod server;
 pub mod store;
 pub mod util;
 #[cfg(windows)]
