@@ -11,6 +11,7 @@ the [README](../README.md) and the [reference](reference.md).
   - [Worktrees](#worktrees)
   - [Time travel](#time-travel)
   - [Permissions](#permissions)
+- [Swarm Runtime (Phase 1 · M0)](#swarm-runtime-phase-1--m0)
 - [Slash-command reference](#slash-command-reference)
 
 ## Get started
@@ -803,6 +804,38 @@ row (or `"snapshotAsk": false` in `~/.tango/config.json`) stops it for good.
 Until you say yes they stay off; everything else in the file applies right away. The answer is
 remembered per repo (worktrees included). `/trust` shows the state and asks again; `/trust yes`
 or `/trust no` changes it and restarts the session's backend.
+
+## Swarm Runtime (Phase 1 · M0)
+
+M0 delivers the local **Runtime foundation** only: Swarm orchestration, the task graph,
+Coordinator/Workers, worktrees and the dashboard do not exist yet (they are M1–M4). The
+foundation is the independent `tango-swarm-runtime` binary with the same root layout, SQLite
+event log, object store, IPC and protocol described in `docs/reference.md` ("Swarm Runtime").
+
+- **Start on demand:** `tango-swarm-runtime connect --root <dir>` probes the endpoint, starts a
+  detached runtime if needed, completes the authenticated handshake and prints `runtime.status`.
+  Clients and UIs never own runtime state; closing them does not stop an active runtime.
+- **Inspect and stop:** `status [--json]` connects only to a running runtime. `doctor [--json]`
+  inspects config, token permissions, metadata, DB integrity/schema, objects, backups and pending
+  upgrade state without modifying live data (exit 4 when unhealthy). `stop` asks for graceful
+  shutdown (idempotent when stopped). The runtime also exits after `idleExitSeconds` with no
+  subscriptions, mutations, backups or supervised processes, and on SIGTERM/SIGINT/Windows
+  console close events.
+- **Backups:** automatic backups run every `backupEveryMinutes` (`backupKeep` retention);
+  `backup create` takes a verified online snapshot, `backup list` shows manifests, and
+  `backup verify <id>` re-checks database and object hashes (exit 4 on corruption).
+- **Restore:** `restore --backup <id>` prepares and verifies a shadow directory without touching
+  live state; `restore --shadow <id> --activate` is an explicit offline switch that refuses a
+  running runtime, re-validates the shadow, and keeps the replaced data under `restore/replaced-*`.
+- **Upgrades:** `upgrade prepare --to-version <v>` requires an idle runtime, takes a verified
+  pre-upgrade backup, writes `upgrade.json`, stops the runtime and exits **75**. Replace the
+  binary, then the next start either migrates (with snapshot rollback on failure and a
+  `rolledBack` diagnostic state) or refuses an incompatible protocol before touching the DB.
+  `upgrade rollback` restores the pre-upgrade backup offline; `upgrade status --json` reports
+  the current state.
+- **Operations:** supervisable process trees are recorded in `supervised_processes` with
+  `process.starting`/`started`/`exited`/`stopped`/`failed` events; crash leftovers become
+  `unknown` with `process.recovered_orphaned` and unrelated PIDs are never killed.
 
 ## Using Tango inside an editor (ACP)
 

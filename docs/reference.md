@@ -35,6 +35,7 @@ frame, environment variable and TUI key action tango has. The day-to-day guide i
 - [Coding feedback loop](#coding-feedback-loop)
 - [ACP (editors)](#acp-editors)
 - [Desktop app (Tauri)](#desktop-app-tauri)
+- [Swarm Runtime](#swarm-runtime)
 - [Layout](#layout)
 - [Development](#development)
 
@@ -1385,6 +1386,120 @@ sidecar; `desktop/package.sh` is tauri's bundler for the Windows setup exe and M
 `.deb`, `.AppImage` and `.rpm`, each built on its own platform (CI's `desktop-bundle` job). The
 frontend is plain ES modules: no bundler, no framework, no npm install.
 
+## Swarm Runtime
+
+The Phase 1 foundation is a separate local process, `tango-swarm-runtime` (crate
+`crates/tango-swarm`, library `tango_swarm`). It owns a single root directory (`--root`, else
+`TANGO_SWARM_HOME`, else `<tango home>/swarm`): an OS file lock (`runtime.lock`/`start.lock`),
+`runtime.json` metadata, `auth.token` (0600, 64 hex chars, never rotated on restart),
+`db/swarm.db` (SQLite WAL, single writer, versioned migrations), the SHA-256 CAS object store,
+`backups/`, `restore/`, `logs/runtime.log`, and `upgrade.json` while an upgrade is pending. IPC
+uses a Unix domain socket at `run/r.sock` (or a short `/tmp/tango-swarm-<uid>-<hash12>.sock`
+fallback) on macOS/Linux and a named pipe `\\.\pipe\tango-swarm-<hash16>` on Windows.
+
+### CLI
+
+```text
+tango-swarm-runtime serve [--root <dir>]
+tango-swarm-runtime connect [--root <dir>]
+tango-swarm-runtime status [--root <dir>] [--json]
+tango-swarm-runtime stop [--root <dir>] [--grace-ms N]
+tango-swarm-runtime doctor [--root <dir>] [--json]
+tango-swarm-runtime backup create [--root <dir>]
+tango-swarm-runtime backup list [--root <dir>] [--json]
+tango-swarm-runtime backup verify [--root <dir>] <backupId>
+tango-swarm-runtime restore [--root <dir>] --backup <backupId> [--shadow <dir>]
+tango-swarm-runtime restore [--root <dir>] --shadow <shadowId> --activate
+tango-swarm-runtime upgrade prepare [--root <dir>] --to-version <v>
+tango-swarm-runtime upgrade rollback [--root <dir>]
+tango-swarm-runtime upgrade status [--root <dir>] [--json]
+```
+
+`connect` starts a runtime on demand if needed (connect-or-start) and prints its status. `status`
+only connects to an existing runtime. `stop` is idempotent when no runtime is running.
+Exit codes: `0` success, `1` general error, `2` usage error, `3` runtime unavailable / failed to
+connect or start, `4` verification failed / corrupt data, `75` upgrade prepared and restart
+permitted (both `upgrade prepare` and the Runtime's own shutdown exit code).
+
+### Configuration and environment
+
+Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCase keys):
+
+| Key | Default | Constraint |
+|---|---|---|
+| `idleExitSeconds` | 60 | 0 disables idle exit |
+| `backupEveryMinutes` | 60 | 0 disables automatic backups |
+| `backupKeep` | 7 | ≥ 1 |
+| `maxConnections` | 32 | > 0; excess connections get `BUSY` |
+| `maxFrameBytes` | 1048576 | 4096..=16 MiB |
+| `handshakeTimeoutMs` | 2000 | ≥ 100 |
+| `shutdownGraceMs` | 5000 | ≥ 0 |
+| `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
+
+Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
+`config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
+
+### Protocol (v1)
+
+Every IPC frame is one compact UTF-8 JSON object on a line (`\n` terminated); frames larger than
+`maxFrameBytes` get `FRAME_TOO_LARGE` and the connection closes. Field names are camelCase; unknown
+fields are ignored, unknown `type`s are `INVALID_REQUEST`. Handshake must finish within
+`handshakeTimeoutMs`:
+
+```jsonc
+{"type":"hello","protocolVersion":1,"token":"…","client":{"name":"tango-tui","version":"0.3.0","pid":123}}
+{"type":"hello_ack","protocolVersion":1,"runtimeId":"…","runtimeVersion":"0.3.0","schemaVersion":1,"lastEventSeq":42,"pid":123,"capabilities":["events","backup","upgrade"]}
+{"type":"request","id":"c-1","method":"runtime.status","params":{}}
+{"type":"response","id":"c-1","ok":true,"result":{…}}
+{"type":"response","id":"c-1","ok":false,"error":{"code":"BUSY","message":"…","details":{}}}
+{"type":"cancel","id":"c-1"}
+{"type":"ping"} / {"type":"pong"}
+{"type":"event","subscriptionId":"s-1","seq":43,"eventId":"…","occurredAtMs":1760000000000,"kind":"object.put","payload":{…}}
+{"type":"stream_closed","subscriptionId":"s-1","reason":"lag","lastDeliveredSeq":42}
+```
+
+Tokens compare in constant time. Before `hello`, any other frame (including unknown types) gets
+`UNAUTHENTICATED` and closes; unsupported protocol versions get `UNSUPPORTED_PROTOCOL` with
+`details.supported`. Error codes are fixed: `INVALID_REQUEST`, `UNAUTHENTICATED`,
+`UNSUPPORTED_PROTOCOL`, `FRAME_TOO_LARGE`, `NOT_FOUND`, `CONFLICT`, `BUSY`, `SHUTTING_DOWN`,
+`CANCELLED`, `INTERNAL`. Request ids are unique per connection while in flight; duplicate
+concurrent ids get `INVALID_REQUEST`.
+
+v1 methods: `runtime.status` (`{state,runtimeId,pid,runtimeVersion,protocolVersion,schemaVersion,startedAtMs,uptimeMs,lastEventSeq,activeSubscriptions,activeProcesses,lastBackup,disk:{objects,bytes}}`),
+`events.subscribe` (`{afterSeq?:u64,kinds?:[string]}` → `{subscriptionId,replayThroughSeq}`),
+`events.unsubscribe` (`{subscriptionId}` → `{}`), `backup.create` (`{kind?:"manual"|"auto"}` →
+`{backupId,objectCount,databaseBytes}`), `backup.list`, `backup.verify` (`{backupId}` →
+`{ok,errors,checkedObjects,databaseOk}`), `runtime.prepareUpgrade` (`{targetVersion?}` →
+`{accepted:true}`, then exit 75) and `runtime.shutdown` (`{graceMs?}` → `{accepted:true}`).
+
+Subscriptions replay `seq > afterSeq` (omitting `afterSeq` starts at the current head, returned as
+`replayThroughSeq`) and switch to live without gaps or duplicates. `kinds` filters by exact kind or
+prefix (`task.` matches `task.created`); filtered events do not queue, though the cursor stays
+global. Each subscription has a bounded queue (default 2048 frames / 4 MiB); a consumer that falls
+behind receives `stream_closed {reason:"lag"}` with `lastDeliveredSeq` and can resume from that
+cursor with `afterSeq`. Shutdown pushes `stream_closed {reason:"shutdown"}`. While draining only
+mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final responses still work.
+
+### Backups, restore, upgrades, supervision
+
+`backup.create` takes an online SQLite snapshot (Backup API, `integrity_check`) and copies
+referenced objects into the shared backup CAS after SHA-256 verification; `manifest.json` and a
+`verified.json` sidecar are written atomically. Manifest format v1, kinds `auto`, `manual`,
+`beforeMigration`, `beforeUpgrade`. Retention keeps `backupKeep` newest (pre-upgrade/migration
+outrank regular backups at equal timestamps), never removes the last verified backup, and GCs
+unreferenced backup objects. `restore --backup` builds and verifies a shadow under `restore/`
+without touching live state; `restore --shadow … --activate` refuses to run while a Runtime holds
+`runtime.lock`, re-validates the shadow, preserves the replaced live directory as
+`restore/replaced-*`, migrates if needed and emits `restore.activated`. `upgrade prepare` requires
+an idle runtime, creates a verified `beforeUpgrade` backup, writes `upgrade.json` phase
+`prepared`, and exits 75; the next boot checks protocol compatibility before touching the
+database, runs migrations transactionally with a snapshot rollback on failure (`rolledBack` and
+`upgrade.completed` events) or rejects incompatibly; `upgrade rollback` restores the pre-upgrade
+backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
+groups, Windows Job Objects with `KILL_ON_JOB_CLOSE`), journals process lifecycle events through
+the Engine, kills remaining trees during drain, and marks crashed `starting`/`running` rows
+`unknown` with `process.recovered_orphaned` on next start.
+
 ## Layout
 
 ```
@@ -1414,6 +1529,7 @@ tui/src/                     the TUI (a Rust binary that embeds the core): app.r
 crates/tango-guard/          the repo's own guards (docs coverage, hook tests): the tango-guard
                             binary, run as tango hooks and by CI
 crates/tango-acp/            `tango acp`: the Agent Client Protocol face
+crates/tango-swarm/          the local Swarm Runtime foundation (`tango-swarm-runtime`, Phase 1 M0)
 desktop/src-tauri/           the Tauri window: Backend over the same serve child (own workspace)
 desktop/ui/                  the window's page: ES modules, no bundler, no framework
 ```
