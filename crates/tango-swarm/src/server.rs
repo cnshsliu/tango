@@ -10,7 +10,7 @@ use std::io::BufReader;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -125,6 +125,37 @@ impl ConnectionIo {
         }
     }
 
+    /// Asks the writer thread to flush already-queued frames (for example
+    /// responses to requests accepted before drain) and then close the stream.
+    /// Returns false when the connection was already closed or the command
+    /// could not be queued (it is hard-closed in that case).
+    pub fn begin_graceful_close(&self) -> bool {
+        if self.closed.load(Ordering::SeqCst) {
+            self.close();
+            return false;
+        }
+        match self.writer_tx.try_send(WriterCmd::Close) {
+            Ok(()) => true,
+            Err(_) => {
+                self.close();
+                false
+            }
+        }
+    }
+
+    /// Waits until the writer thread finished the graceful close, hard-closing
+    /// the stream if `deadline` passes first.
+    pub fn wait_closed_until(&self, deadline: Instant) -> bool {
+        while !self.closed.load(Ordering::SeqCst) {
+            if Instant::now() >= deadline {
+                self.close();
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn test_io() -> Arc<Self> {
         let (writer_tx, rx) = mpsc::sync_channel::<WriterCmd>(16);
@@ -167,6 +198,7 @@ fn writer_main(
             }
             WriterCmd::Close => {
                 let _ = stream.shutdown();
+                closed.store(true, Ordering::SeqCst);
                 break;
             }
         }
@@ -334,8 +366,8 @@ impl ServerState {
     }
 
     fn release_reserved(&self) {
-        decrement(&self.active);
         let _guard = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        decrement(&self.active);
         self.closed_cv.notify_all();
     }
 
@@ -345,12 +377,9 @@ impl ServerState {
     }
 
     fn unregister(&self, id: u64) {
-        {
-            let mut map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
-            map.remove(&id);
-        }
+        let mut map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+        map.remove(&id);
         decrement(&self.active);
-        let _guard = self.connections.lock().unwrap_or_else(|p| p.into_inner());
         self.closed_cv.notify_all();
     }
 
@@ -358,7 +387,7 @@ impl ServerState {
         self.active.load(Ordering::SeqCst)
     }
 
-    /// Closes every live connection (used while draining).
+    /// Closes every live connection immediately (used for hard shutdown paths).
     pub fn close_all_connections(&self) {
         let ios: Vec<Arc<ConnectionIo>> = {
             let map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
@@ -366,6 +395,26 @@ impl ServerState {
         };
         for io in ios {
             io.close();
+        }
+    }
+
+    /// Gracefully closes every live connection: queued responses are flushed,
+    /// then the stream is shut down so reader threads exit. Connections that do
+    /// not finish within `timeout` are hard-closed.
+    pub fn close_all_connections_gracefully(&self, timeout: Duration) {
+        let ios: Vec<Arc<ConnectionIo>> = {
+            let map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
+            map.values().cloned().collect()
+        };
+        let pending: Vec<Arc<ConnectionIo>> = ios
+            .into_iter()
+            .filter(|io| io.begin_graceful_close())
+            .collect();
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(Instant::now);
+        for io in pending {
+            io.wait_closed_until(deadline);
         }
     }
 
@@ -379,11 +428,12 @@ impl ServerState {
         }
     }
 
-    /// Waits until all connection reader threads have unregistered.
+    /// Waits until all connection reader threads have unregistered and no
+    /// connection slot is reserved or live.
     pub fn wait_connections_closed(&self, deadline: std::time::Instant) -> bool {
         let mut map = self.connections.lock().unwrap_or_else(|p| p.into_inner());
         loop {
-            if map.is_empty() {
+            if map.is_empty() && self.active.load(Ordering::SeqCst) == 0 {
                 return true;
             }
             let now = std::time::Instant::now();
@@ -437,21 +487,59 @@ impl Drop for ConnectionGuard {
     }
 }
 
-/// Accepts one already-reserved connection and serves it on a new thread.
+/// Accepts one already-reserved connection and serves it on a new thread. The
+/// connection is registered before the reader thread starts so drain never sees
+/// an empty registry while a starting connection thread still lives.
 pub fn spawn_connection(state: &Arc<ServerState>, id: u64, stream: PlatformStream) {
+    let writer_stream = match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(e) => {
+            state
+                .log
+                .warn("runtime.connection_io_error", json!({ "error": e.to_string() }));
+            state.release_reserved();
+            return;
+        }
+    };
+    let shutdown_stream = match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(e) => {
+            state
+                .log
+                .warn("runtime.connection_io_error", json!({ "error": e.to_string() }));
+            state.release_reserved();
+            return;
+        }
+    };
+    let io = match ConnectionIo::start(id, writer_stream, shutdown_stream, state.max_frame_bytes) {
+        Ok(io) => io,
+        Err(e) => {
+            state
+                .log
+                .warn("runtime.connection_io_error", json!({ "error": e.to_string() }));
+            state.release_reserved();
+            return;
+        }
+    };
+    state.register(io.clone());
+    if state.engine.shared().is_draining() {
+        io.close();
+        state.unregister(id);
+        return;
+    }
     let thread_state = state.clone();
     let spawned = std::thread::Builder::new()
         .name(format!("swarm-conn-{id}"))
         .spawn(move || {
-            let guard = ConnectionGuard {
+            let _guard = ConnectionGuard {
                 state: thread_state.clone(),
                 id,
             };
-            handle_connection(stream, id, &thread_state);
-            drop(guard);
+            handle_connection(stream, id, &thread_state, io);
         });
     if spawned.is_err() {
-        state.release_reserved();
+        state.close_connection(id);
+        state.unregister(id);
     }
 }
 
@@ -469,25 +557,12 @@ pub fn try_admit(state: &ServerState) -> Option<u64> {
     }
 }
 
-fn handle_connection(stream: PlatformStream, id: u64, state: &Arc<ServerState>) {
-    let writer_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let shutdown_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let io = match ConnectionIo::start(id, writer_stream, shutdown_stream, state.max_frame_bytes) {
-        Ok(io) => io,
-        Err(e) => {
-            state
-                .log
-                .warn("runtime.connection_io_error", json!({ "error": e.to_string() }));
-            return;
-        }
-    };
-    state.register(io.clone());
+fn handle_connection(
+    stream: PlatformStream,
+    id: u64,
+    state: &Arc<ServerState>,
+    io: Arc<ConnectionIo>,
+) {
     let conn = ConnectionHandle::new(id, io.clone());
     let mut reader = BufReader::new(stream);
 
@@ -536,7 +611,16 @@ fn handshake(
             return Err(());
         }
         Err(ReadError::InvalidFrame(e)) => {
-            send_error_and_mark(conn, e);
+            if e.message == "unknown frame type" {
+                // Spec §4.1: before hello, any frame other than hello (even a
+                // frame type this protocol does not know) is UNAUTHENTICATED.
+                send_error_and_mark(
+                    conn,
+                    RpcError::new(ErrorCode::Unauthenticated, "handshake required"),
+                );
+            } else {
+                send_error_and_mark(conn, e);
+            }
             return Err(());
         }
         Err(ReadError::Io(e)) => {
@@ -628,7 +712,7 @@ fn request_loop(
                 }
                 Frame::Pong => {}
                 Frame::Request(request) => {
-                    let id_for_error = request.id.clone();
+                    let id = request.id.clone();
                     match conn.begin_request(&request.id) {
                         Err(error) => {
                             let _ = conn.send_frame(Frame::Response(Response::err(
@@ -637,20 +721,39 @@ fn request_loop(
                         }
                         Ok(token) => {
                             drop(token);
-                            let send = state.engine.send(EngineMsg::Request {
-                                conn: conn.clone(),
-                                id: id_for_error.clone(),
-                                method: request.method,
-                                params: request.params,
-                            });
-                            if send.is_err() {
+                            let shared = state.engine.shared();
+                            if !shared.try_start_request() {
+                                // Drain already finished; no new request may start.
                                 let _ = conn.respond_by_id(
-                                    &id_for_error,
+                                    &id,
                                     Response::err(
-                                        id_for_error.clone(),
-                                        RpcError::new(ErrorCode::Internal, "runtime unavailable"),
+                                        id.clone(),
+                                        RpcError::new(
+                                            ErrorCode::ShuttingDown,
+                                            "runtime is shutting down",
+                                        ),
                                     ),
                                 );
+                            } else {
+                                let send = state.engine.send(EngineMsg::Request {
+                                    conn: conn.clone(),
+                                    id: id.clone(),
+                                    method: request.method,
+                                    params: request.params,
+                                });
+                                if send.is_err() {
+                                    shared.request_finished();
+                                    let _ = conn.respond_by_id(
+                                        &id,
+                                        Response::err(
+                                            id.clone(),
+                                            RpcError::new(
+                                                ErrorCode::Internal,
+                                                "runtime unavailable",
+                                            ),
+                                        ),
+                                    );
+                                }
                             }
                         }
                     }

@@ -27,6 +27,39 @@ fn acquire_retrying(root: &SwarmRoot, timeout: Duration) -> Option<RootLock> {
     }
 }
 
+/// Opens a raw connection, completes the hello handshake, and returns a buffered
+/// reader positioned after the hello_ack frame.
+fn hello_reader(root: &SwarmRoot) -> std::io::BufReader<tango_swarm::ipc::PlatformStream> {
+    use tango_swarm::ipc::connect;
+    use tango_swarm::protocol::*;
+    let token = std::fs::read_to_string(root.auth_token()).unwrap();
+    let mut stream = connect(&root.endpoint(), Duration::from_secs(2)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    write_frame(
+        &mut stream,
+        &Frame::Hello(Hello {
+            protocol_version: 1,
+            token: token.trim().to_string(),
+            client: ClientInfo {
+                name: "t".into(),
+                version: "0".into(),
+                pid: 1,
+            },
+        }),
+        4096,
+    )
+    .unwrap();
+    stream.flush().unwrap();
+    let mut reader = std::io::BufReader::new(stream);
+    match read_frame(&mut reader, 4096).unwrap().unwrap() {
+        Frame::HelloAck(_) => {}
+        other => panic!("expected hello_ack, got {other:?}"),
+    }
+    reader
+}
+
 #[test]
 fn root_lock_is_exclusive_and_released_on_drop() {
     let t = TestRoot::new("lock");
@@ -46,7 +79,9 @@ fn root_lock_is_exclusive_across_threads() {
     root.ensure_dirs().unwrap();
     let first = RootLock::acquire(&root).unwrap();
     let root2 = root.clone();
-    let held = std::thread::spawn(move || RootLock::acquire(&root2).is_err()).join().unwrap();
+    let held = std::thread::spawn(move || RootLock::acquire(&root2).is_err())
+        .join()
+        .unwrap();
     assert!(held, "another thread must not acquire the held runtime lock");
     drop(first);
     let _second = acquire_retrying(&root, Duration::from_millis(500))
@@ -190,6 +225,44 @@ fn wrong_token_and_pre_handshake_request_are_rejected() {
 }
 
 #[test]
+fn pre_handshake_ping_and_unknown_frame_types_are_unauthenticated() {
+    use tango_swarm::ipc::connect;
+    use tango_swarm::protocol::*;
+    let t = TestRoot::new("pre-handshake-ping");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let ep = root.endpoint();
+
+    let mut s = connect(&ep, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    write_frame(&mut s, &Frame::Ping, 4096).unwrap();
+    s.flush().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&mut s).read_line(&mut line).unwrap();
+    match decode_line(line.trim_end().as_bytes()).unwrap() {
+        Frame::Error(e) => assert_eq!(e.code, ErrorCode::Unauthenticated),
+        other => panic!("expected UNAUTHENTICATED for pre-handshake ping, got {other:?}"),
+    }
+    drop(s);
+
+    let mut s = connect(&ep, Duration::from_secs(2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    s.write_all(b"{\"type\":\"mystery\"}\n").unwrap();
+    s.flush().unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(&mut s).read_line(&mut line).unwrap();
+    match decode_line(line.trim_end().as_bytes()).unwrap() {
+        Frame::Error(e) => assert_eq!(e.code, ErrorCode::Unauthenticated),
+        other => panic!("expected UNAUTHENTICATED for unknown pre-handshake frame, got {other:?}"),
+    }
+    drop(s);
+
+    let c = client::Client::connect_local(&root).unwrap();
+    c.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
 fn wrong_protocol_version_and_bad_handshake_frames_are_rejected() {
     use tango_swarm::ipc::connect;
     use tango_swarm::protocol::*;
@@ -276,6 +349,32 @@ fn wrong_protocol_version_and_bad_handshake_frames_are_rejected() {
 }
 
 #[test]
+fn post_handshake_oversized_frame_returns_frame_too_large() {
+    use tango_swarm::protocol::*;
+    let t = TestRoot::new("oversize-post");
+    let root = SwarmRoot::at(&t.path);
+    let mut cfg = SwarmConfig::default();
+    cfg.max_frame_bytes = 4096;
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let mut reader = hello_reader(&root);
+    let big = format!(
+        "{{\"type\":\"request\",\"id\":\"big\",\"method\":\"runtime.status\",\"params\":{{\"pad\":\"{}\"}}}}\n",
+        "x".repeat(5000)
+    );
+    reader.get_mut().write_all(big.as_bytes()).unwrap();
+    reader.get_mut().flush().unwrap();
+    match read_frame(&mut reader, 65536).unwrap().unwrap() {
+        Frame::Error(e) => assert_eq!(e.code, ErrorCode::FrameTooLarge),
+        other => panic!("expected FRAME_TOO_LARGE, got {other:?}"),
+    }
+    drop(reader);
+
+    let c = client::Client::connect_local(&root).unwrap();
+    c.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
 fn handshake_ack_reports_runtime_identity_and_capabilities() {
     use tango_swarm::ipc::connect;
     use tango_swarm::protocol::*;
@@ -341,7 +440,12 @@ fn handshake_ack_reports_runtime_identity_and_capabilities() {
             other => panic!("unexpected frame {other:?}"),
         }
     }
-    assert!(ok_seen && dup_seen, "first request succeeds, duplicate id is rejected");
+    assert!(ok_seen, "the first request must succeed");
+    // Duplicate ids are only rejected while the previous id is still in flight;
+    // a fast runtime may complete the first request before reading the second.
+    // Deterministic duplicate rejection is covered by the server unit test
+    // `duplicate_in_flight_request_ids_are_invalid_request`.
+    let _ = dup_seen;
     drop(reader);
 
     let c = client::Client::connect_local(&root).unwrap();
@@ -428,6 +532,280 @@ fn connect_or_start_spawns_once_and_idle_exit_stops_it() {
     );
     c2.request("runtime.shutdown", serde_json::json!({})).unwrap();
     assert!(wait_until(|| !root.runtime_meta().exists(), Duration::from_secs(5)));
+}
+
+#[test]
+fn concurrent_ensure_runtime_spawns_one_runtime_for_both_callers() {
+    let t = TestRoot::new("ensure-concurrent");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        r#"{"swarm":{"shutdownGraceMs":500}}"#,
+    )
+    .unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let binary = std::path::PathBuf::from(bin());
+
+    let spawn = |root: SwarmRoot, home: std::path::PathBuf, binary: std::path::PathBuf| {
+        std::thread::spawn(move || {
+            let cfg = SwarmConfig::load_from_home(&home).unwrap();
+            client::ensure_runtime_with_binary(&root, &cfg, Some(&home), &binary)
+        })
+    };
+    let h1 = spawn(root.clone(), home.clone(), binary.clone());
+    let h2 = spawn(root.clone(), home.clone(), binary.clone());
+    let c1 = h1.join().unwrap().expect("first ensure_runtime");
+    let c2 = h2.join().unwrap().expect("second ensure_runtime");
+    assert_eq!(
+        c1.hello_ack().runtime_id,
+        c2.hello_ack().runtime_id,
+        "both callers must connect to the same runtime"
+    );
+    assert_eq!(c1.hello_ack().pid, c2.hello_ack().pid);
+    let meta: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.runtime_meta()).unwrap()).unwrap();
+    assert_eq!(meta["pid"], serde_json::json!(c1.hello_ack().pid));
+    assert_eq!(
+        c1.request("runtime.status", serde_json::json!({})).unwrap()["runtimeId"],
+        meta["runtimeId"]
+    );
+    assert_eq!(
+        c2.request("runtime.status", serde_json::json!({})).unwrap()["state"],
+        "running"
+    );
+    c1.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    assert!(wait_until(
+        || !root.runtime_meta().exists(),
+        Duration::from_secs(5)
+    ));
+    assert!(
+        acquire_retrying(&root, Duration::from_millis(1000)).is_some(),
+        "lock must be released after shutdown"
+    );
+    drop(c1);
+    drop(c2);
+}
+
+#[test]
+fn emit_event_increments_status_last_event_seq() {
+    let t = TestRoot::new("emit");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = client::Client::connect_local(&root).unwrap();
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["lastEventSeq"],
+        0
+    );
+    assert_eq!(
+        srv.emit_event("test.event", serde_json::json!({"n": 1}))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["lastEventSeq"],
+        1
+    );
+    assert_eq!(
+        srv.emit_event("test.event", serde_json::json!({"n": 2}))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["lastEventSeq"],
+        2
+    );
+    drop(c);
+    let c2 = client::Client::connect_local(&root).unwrap();
+    assert_eq!(c2.hello_ack().last_event_seq, 2);
+    c2.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn runtime_id_is_stable_across_restarts() {
+    let t = TestRoot::new("runtime-id");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let first: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.runtime_meta()).unwrap()).unwrap();
+    let c = client::Client::connect_local(&root).unwrap();
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["runtimeId"],
+        first["runtimeId"]
+    );
+    c.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    srv.wait().unwrap();
+
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let second: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.runtime_meta()).unwrap()).unwrap();
+    assert_eq!(first["runtimeId"], second["runtimeId"]);
+    let c = client::Client::connect_local(&root).unwrap();
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["runtimeId"],
+        first["runtimeId"]
+    );
+    c.request("runtime.shutdown", serde_json::json!({})).unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn startup_failure_on_corrupt_database_cleans_up_and_returns_store_error() {
+    let t = TestRoot::new("corrupt-db");
+    let root = SwarmRoot::at(&t.path);
+    root.ensure_dirs().unwrap();
+    std::fs::write(root.db_path(), b"this is not a sqlite database").unwrap();
+    let started = Instant::now();
+    let err = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default()))
+        .err()
+        .expect("startup must fail on a corrupt database");
+    assert!(
+        matches!(err, tango_swarm::lifecycle::ServerError::Store(_)),
+        "expected the real store error, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "startup error must not wait for the 10s ready timeout"
+    );
+    assert!(!root.runtime_meta().exists());
+    #[cfg(unix)]
+    if let tango_swarm::paths::Endpoint::Unix(path) = root.endpoint() {
+        assert!(!path.exists(), "startup failure must not leave a socket");
+    }
+    assert!(
+        acquire_retrying(&root, Duration::from_millis(500)).is_some(),
+        "startup failure must release the lock"
+    );
+    assert!(!root.path().join("logs").join("runtime.log").exists());
+}
+
+#[test]
+fn startup_failure_on_ensure_dirs_returns_io_error_immediately() {
+    let t = TestRoot::new("bad-root");
+    let blocked = t.path.join("root-is-a-file");
+    std::fs::write(&blocked, b"x").unwrap();
+    let root = SwarmRoot::at(&blocked);
+    let started = Instant::now();
+    let err = RunningServer::start(ServerOptions::new(root, SwarmConfig::default()))
+        .err()
+        .expect("startup must fail when the root path is a file");
+    assert!(
+        matches!(err, tango_swarm::lifecycle::ServerError::Io(_)),
+        "expected the underlying I/O error, got {err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "ensure_dirs error must not wait for the 10s ready timeout"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn startup_failure_on_bind_cleans_up_and_returns_bind_error() {
+    let t = TestRoot::new("bind-fail");
+    let root = SwarmRoot::at(&t.path);
+    root.ensure_dirs().unwrap();
+    let endpoint_path = match root.endpoint() {
+        tango_swarm::paths::Endpoint::Unix(path) => path,
+        other => panic!("expected a unix endpoint, got {other:?}"),
+    };
+    std::fs::write(&endpoint_path, b"foreign file").unwrap();
+    let started = Instant::now();
+    let err = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default()))
+        .err()
+        .expect("startup must fail when the endpoint is not a socket");
+    assert!(
+        matches!(err, tango_swarm::lifecycle::ServerError::Bind(_)),
+        "expected the real bind error, got {err:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(!root.runtime_meta().exists());
+    assert!(
+        endpoint_path.exists(),
+        "a foreign file at the endpoint path must not be removed"
+    );
+    assert_eq!(std::fs::read(&endpoint_path).unwrap(), b"foreign file");
+    assert!(
+        acquire_retrying(&root, Duration::from_millis(500)).is_some(),
+        "startup failure must release the lock"
+    );
+}
+
+#[test]
+fn runtime_shutdown_clamps_huge_grace_ms() {
+    let t = TestRoot::new("huge-grace");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = client::Client::connect_local(&root).unwrap();
+    let err = c
+        .request("runtime.shutdown", serde_json::json!({"graceMs": -1}))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    assert_eq!(
+        c.request("runtime.status", serde_json::json!({})).unwrap()["state"],
+        "running"
+    );
+
+    let started = Instant::now();
+    let shutdown = c
+        .request("runtime.shutdown", serde_json::json!({"graceMs": u64::MAX}))
+        .unwrap();
+    assert_eq!(shutdown["accepted"], true);
+    drop(c);
+    let outcome = srv.wait().unwrap();
+    assert_eq!(outcome.exit_code, 0);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "huge graceMs must not hang shutdown"
+    );
+    assert!(!root.runtime_meta().exists());
+}
+
+#[test]
+fn drain_completes_queued_read_only_request_and_rejects_mutations() {
+    use tango_swarm::protocol::*;
+    let t = TestRoot::new("drain-order");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let mut reader = hello_reader(&root);
+    let pipelined = concat!(
+        "{\"type\":\"request\",\"id\":\"sd\",\"method\":\"runtime.shutdown\",\"params\":{\"graceMs\":1000}}\n",
+        "{\"type\":\"request\",\"id\":\"st\",\"method\":\"runtime.status\",\"params\":{}}\n",
+        "{\"type\":\"request\",\"id\":\"bk\",\"method\":\"backup.create\",\"params\":{}}\n"
+    );
+    reader.get_mut().write_all(pipelined.as_bytes()).unwrap();
+    reader.get_mut().flush().unwrap();
+    let mut responses = std::collections::HashMap::new();
+    for _ in 0..3 {
+        match read_frame(&mut reader, 4096).unwrap().unwrap() {
+            Frame::Response(r) => {
+                responses.insert(r.id.clone(), r);
+            }
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+    assert!(
+        responses["sd"].ok,
+        "shutdown must be accepted: {:?}",
+        responses["sd"].error
+    );
+    let status = &responses["st"];
+    assert!(
+        status.ok,
+        "queued read-only status must complete during drain: {:?}",
+        status.error
+    );
+    assert_eq!(status.result.as_ref().unwrap()["state"], "draining");
+    let backup = &responses["bk"];
+    assert!(!backup.ok);
+    assert_eq!(
+        backup.error.as_ref().unwrap().code,
+        ErrorCode::ShuttingDown
+    );
+    drop(reader);
+    let outcome = srv.wait().unwrap();
+    assert_eq!(outcome.exit_code, 0);
 }
 
 #[test]
@@ -536,6 +914,16 @@ fn client_request_error_mapping_and_not_running() {
     let shutdown = c.request("runtime.shutdown", serde_json::json!({})).unwrap();
     assert_eq!(shutdown["accepted"], true);
     srv.wait().unwrap();
+
+    // With the token still on disk but no runtime listening, connect_local must
+    // fail fast instead of retrying a full 2s connect timeout.
+    let started = Instant::now();
+    let err = client::Client::connect_local(&root).err().unwrap();
+    assert!(matches!(err, ClientError::NotRunning), "got {err:?}");
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "connect_local must fail fast for a stopped runtime"
+    );
 }
 
 #[cfg(unix)]
@@ -675,30 +1063,40 @@ fn connection_limit_and_oversized_handshake_return_structured_errors() {
     }
     drop(second);
     drop(first);
-    // Give the first connection's reader a moment to release its slot.
-    std::thread::sleep(Duration::from_millis(100));
 
     let token = std::fs::read_to_string(root.auth_token()).unwrap();
-    let mut third = connect(&root.endpoint(), Duration::from_secs(2)).unwrap();
-    third.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
     let hello = format!(
         "{{\"type\":\"hello\",\"protocolVersion\":1,\"token\":\"{}\",\"client\":{{\"name\":\"t\",\"version\":\"0\",\"pid\":1}},\"pad\":\"{}\"}}\n",
         token.trim(),
         "x".repeat(5000)
     );
-    third.write_all(hello.as_bytes()).unwrap();
-    third.flush().unwrap();
-    let mut line = String::new();
-    std::io::BufReader::new(&mut third).read_line(&mut line).unwrap();
-    match decode_line(line.trim_end().as_bytes()).unwrap() {
-        Frame::Error(e) => assert_eq!(e.code, ErrorCode::FrameTooLarge),
-        other => panic!("expected FRAME_TOO_LARGE, got {other:?}"),
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut third = connect(&root.endpoint(), Duration::from_secs(2)).unwrap();
+        third.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        third.write_all(hello.as_bytes()).unwrap();
+        third.flush().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&mut third).read_line(&mut line).unwrap();
+        match decode_line(line.trim_end().as_bytes()).unwrap() {
+            Frame::Error(e) if e.code == ErrorCode::FrameTooLarge => break,
+            Frame::Error(e) if e.code == ErrorCode::Busy && Instant::now() < deadline => {
+                // The first connection's slot may not be released yet.
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
+            }
+            other => panic!("expected FRAME_TOO_LARGE, got {other:?}"),
+        }
     }
-    drop(third);
 
+    let deadline = Instant::now() + Duration::from_secs(5);
     let c = loop {
-        if let Ok(c) = client::Client::connect_local(&root) {
-            break c;
+        match client::Client::connect_local(&root) {
+            Ok(c) => break c,
+            Err(_) if Instant::now() >= deadline => {
+                panic!("runtime did not accept a new connection after the limit test")
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(25)),
         }
     };
     c.request("runtime.shutdown", serde_json::json!({})).unwrap();

@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::events::{Actor, NewEvent};
-use crate::lifecycle::{RuntimeLog, ShutdownSignal};
+use crate::lifecycle::{RuntimeLog, ShutdownSignal, MAX_SHUTDOWN_GRACE_MS};
 use crate::protocol::{ErrorCode, HelloAck, Response, RpcError, PROTOCOL_VERSION};
 use crate::server::ConnectionHandle;
 use crate::store::Store;
@@ -41,7 +41,9 @@ pub struct SharedState {
     pub started_instant: Instant,
     pub pid: u32,
     pub draining: AtomicBool,
-    /// Requests currently being handled by the Engine (used by drain).
+    /// Requests accepted for the Engine and not yet completed (used by drain).
+    /// A request is counted when the connection reader enqueues it, so requests
+    /// waiting in the Engine channel are included.
     pub active_requests: AtomicUsize,
     /// Mutating requests in flight (used by idle exit; read-only requests never
     /// touch this counter).
@@ -53,7 +55,9 @@ pub struct SharedState {
     /// Supervised processes still running (Task 8).
     pub active_processes: AtomicUsize,
     pub last_backup: Mutex<Option<LastBackupInfo>>,
-    drain_lock: Mutex<()>,
+    /// Serializes request admission with drain completion. The bool becomes
+    /// true when the drain wait ends, closing admission for new requests.
+    drain_lock: Mutex<bool>,
     drain_cv: Condvar,
 }
 
@@ -82,7 +86,7 @@ impl SharedState {
             active_backups: AtomicUsize::new(0),
             active_processes: AtomicUsize::new(0),
             last_backup: Mutex::new(None),
-            drain_lock: Mutex::new(()),
+            drain_lock: Mutex::new(false),
             drain_cv: Condvar::new(),
         }
     }
@@ -91,8 +95,21 @@ impl SharedState {
         self.draining.load(Ordering::SeqCst)
     }
 
-    pub fn request_started(&self) {
+    /// Marks the runtime as draining as soon as shutdown is requested, so
+    /// subsequent mutating requests are rejected immediately.
+    pub fn start_draining(&self) {
+        self.draining.store(true, Ordering::SeqCst);
+    }
+
+    /// Admits one request before it is enqueued to the Engine. Returns false
+    /// once the drain wait has completed and new requests are closed out.
+    pub fn try_start_request(&self) -> bool {
+        let gate = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
+        if *gate {
+            return false;
+        }
         self.active_requests.fetch_add(1, Ordering::SeqCst);
+        true
     }
 
     pub fn request_finished(&self) {
@@ -116,24 +133,29 @@ impl SharedState {
     }
 
     /// Waits until no request or backup job is in flight, or `deadline` passes.
+    /// Once it returns (whether drained or timed out) the admission gate is
+    /// closed, so no new request can start after this point.
     pub fn wait_requests_drained(&self, deadline: Instant) -> bool {
         let mut guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
-        loop {
+        let drained = loop {
             if self.active_requests.load(Ordering::SeqCst) == 0
                 && self.active_backups.load(Ordering::SeqCst) == 0
             {
-                return true;
+                break true;
             }
             let now = Instant::now();
             if now >= deadline {
-                return false;
+                break false;
             }
             let (next, _) = self
                 .drain_cv
                 .wait_timeout(guard, deadline.saturating_duration_since(now))
                 .unwrap_or_else(|p| p.into_inner());
             guard = next;
-        }
+        };
+        *guard = true;
+        self.drain_cv.notify_all();
+        drained
     }
 
     pub fn set_last_backup(&self, info: Option<LastBackupInfo>) {
@@ -395,7 +417,6 @@ impl EngineCore {
     }
 
     fn on_request(&mut self, conn: ConnectionHandle, id: String, method: String, params: Value) {
-        self.shared.request_started();
         let key = (conn.id(), id.clone());
         self.active.insert(key.clone());
         let mutating = is_mutating_method(&method);
@@ -422,7 +443,9 @@ impl EngineCore {
                 if !acked {
                     self.log.info("runtime.shutdown_response_failed", json!({}));
                 }
-                let grace = grace_ms.unwrap_or(self.default_shutdown_grace_ms);
+                let grace = grace_ms
+                    .unwrap_or(self.default_shutdown_grace_ms)
+                    .min(MAX_SHUTDOWN_GRACE_MS);
                 self.signal.request(Some(grace), 0);
             }
         }
@@ -449,7 +472,7 @@ impl EngineCore {
                 let grace = match params.get("graceMs") {
                     None | Some(Value::Null) => None,
                     Some(value) => match value.as_u64() {
-                        Some(ms) => Some(ms),
+                        Some(ms) => Some(ms.min(MAX_SHUTDOWN_GRACE_MS)),
                         None => {
                             return Handled::Response(Response::err(
                                 id,
@@ -460,6 +483,10 @@ impl EngineCore {
                         }
                     },
                 };
+                // Enter draining before the response is acknowledged and before
+                // the lifecycle loop sees the shutdown signal, so any queued or
+                // subsequent mutating request gets SHUTTING_DOWN.
+                self.shared.start_draining();
                 Handled::Shutdown {
                     response: Response::ok(id, json!({ "accepted": true })),
                     grace_ms: grace,

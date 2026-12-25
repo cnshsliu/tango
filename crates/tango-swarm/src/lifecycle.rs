@@ -4,7 +4,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -27,6 +27,10 @@ use crate::util::{now_ms, uuid_v4};
 const IDLE_TICK: Duration = Duration::from_millis(50);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(10);
 const CONNECTION_CLOSE_WAIT: Duration = Duration::from_millis(500);
+/// Upper bound for `runtime.shutdown {graceMs}` and configured draining. Grace
+/// is a maximum wait, so clamping only caps a stalled drain and keeps deadline
+/// arithmetic bounded.
+pub const MAX_SHUTDOWN_GRACE_MS: u64 = 300_000;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -135,12 +139,22 @@ impl RootLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            opts.share_mode(0);
-        }
-        let file = opts.open(path)?;
+        // On Windows the lock file uses the default share mode; exclusivity
+        // comes from LockFileEx below, so open() never fails with a sharing
+        // violation before LockFileEx can report the held lock.
+        let file = match opts.open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                #[cfg(windows)]
+                {
+                    // ERROR_SHARING_VIOLATION (32) / ERROR_LOCK_VIOLATION (33)
+                    if matches!(error.raw_os_error(), Some(32) | Some(33)) {
+                        return Err(LockError::Held);
+                    }
+                }
+                return Err(LockError::Io(error));
+            }
+        };
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
@@ -162,11 +176,11 @@ impl RootLock {
         }
         #[cfg(windows)]
         {
-            use std::os::windows::fs::OpenOptionsExt;
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::IO::{
-                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, OVERLAPPED,
+            use windows_sys::Win32::Storage::FileSystem::{
+                LockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
             };
+            use windows_sys::Win32::System::IO::OVERLAPPED;
             let mut overlapped: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
             let ok = unsafe {
                 LockFileEx(
@@ -207,7 +221,7 @@ impl Drop for RootLock {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::System::IO::UnlockFileEx;
+            use windows_sys::Win32::Storage::FileSystem::UnlockFileEx;
             unsafe {
                 UnlockFileEx(
                     self.file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE,
@@ -244,53 +258,56 @@ pub struct RuntimeMeta {
 // Shutdown signal
 // ---------------------------------------------------------------------------
 
-/// Cross-thread shutdown request: first request wins (grace + exit code).
-pub struct ShutdownSignal {
-    requested: AtomicBool,
-    exit_code: AtomicI32,
-    grace_ms: AtomicU64,
-    grace_set: AtomicBool,
+#[derive(Debug, Clone, Copy)]
+struct ShutdownDecision {
+    requested: bool,
+    grace_ms: Option<u64>,
+    exit_code: i32,
 }
 
-const NO_GRACE: u64 = u64::MAX;
+/// Cross-thread shutdown request: first request wins (grace + exit code).
+pub struct ShutdownSignal {
+    state: Mutex<ShutdownDecision>,
+}
 
 impl ShutdownSignal {
     pub fn new() -> Self {
         Self {
-            requested: AtomicBool::new(false),
-            exit_code: AtomicI32::new(0),
-            grace_ms: AtomicU64::new(NO_GRACE),
-            grace_set: AtomicBool::new(false),
+            state: Mutex::new(ShutdownDecision {
+                requested: false,
+                grace_ms: None,
+                exit_code: 0,
+            }),
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ShutdownDecision> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Requests shutdown. `grace_ms = None` means "use the configured default".
-    /// The first request decides the exit code and grace period.
+    /// The first request decides the exit code and grace period; the decision
+    /// is published atomically together with `requested = true`.
     pub fn request(&self, grace_ms: Option<u64>, exit_code: i32) {
-        if !self.grace_set.swap(true, Ordering::SeqCst) {
-            self.grace_ms
-                .store(grace_ms.unwrap_or(NO_GRACE), Ordering::SeqCst);
-            self.exit_code.store(exit_code, Ordering::SeqCst);
+        let mut state = self.lock();
+        if !state.requested {
+            state.grace_ms = grace_ms;
+            state.exit_code = exit_code;
+            state.requested = true;
         }
-        self.requested.store(true, Ordering::SeqCst);
     }
 
     pub fn is_requested(&self) -> bool {
-        self.requested.load(Ordering::SeqCst)
+        self.lock().requested
     }
 
     pub fn exit_code(&self) -> i32 {
-        self.exit_code.load(Ordering::SeqCst)
+        self.lock().exit_code
     }
 
     /// `Some(ms)` if a grace was given, `None` for the configured default.
     pub fn grace_ms(&self) -> Option<u64> {
-        let value = self.grace_ms.load(Ordering::SeqCst);
-        if value == NO_GRACE {
-            None
-        } else {
-            Some(value)
-        }
+        self.lock().grace_ms
     }
 }
 
@@ -621,6 +638,7 @@ impl RunningServer {
     }
 
     pub fn request_shutdown(&self, grace_ms: Option<u64>, exit_code: i32) {
+        self.engine.shared().start_draining();
         self.signal.request(grace_ms, exit_code);
     }
 
@@ -938,11 +956,19 @@ fn run_server(
     let log = RuntimeLog::open(&root, &opts.config.log_level);
 
     // 1. Directories and the single-instance lock.
-    root.ensure_dirs()
-        .map_err(|e| io_err("failed to create root directories", e))?;
+    if let Err(e) = root.ensure_dirs() {
+        let error = io_err("failed to create root directories", e);
+        notify_error(&ready, &error);
+        return Err(error);
+    }
     let lock = match RootLock::acquire(&root) {
         Ok(lock) => lock,
         Err(LockError::Held) => {
+            // Spec §3.2 also describes probing runtime.json and handshaking when
+            // the lock is held; M0 treats a held runtime.lock as "another live
+            // instance owns the root" (it may still be draining), returns
+            // AlreadyRunning, and lets connect-or-start retry/probe until that
+            // owner is ready or exits.
             let error = ServerError::AlreadyRunning;
             notify_error(&ready, &error);
             return Err(error);
@@ -1044,6 +1070,7 @@ fn run_server(
     // 10. Accept loop until a shutdown request (RPC, idle, or process signal).
     loop {
         if !signal.is_requested() && external_signal() {
+            engine.shared().start_draining();
             log.info("runtime.signal", json!({}));
             signal.request(None, 0);
         }
@@ -1051,10 +1078,18 @@ fn run_server(
             break;
         }
         match listener.accept() {
-            Ok(Some(stream)) => match server::try_admit(&server_state) {
-                Some(id) => server::spawn_connection(&server_state, id, stream),
-                None => server::reject_busy(&server_state, stream),
-            },
+            Ok(Some(stream)) => {
+                if signal.is_requested() || external_signal() {
+                    // Shutdown raced with accept: drop the stream and let the
+                    // loop observe the signal on its next iteration.
+                    drop(stream);
+                } else {
+                    match server::try_admit(&server_state) {
+                        Some(id) => server::spawn_connection(&server_state, id, stream),
+                        None => server::reject_busy(&server_state, stream),
+                    }
+                }
+            }
             Ok(None) => {}
             Err(error) => {
                 log.warn("runtime.accept_error", json!({ "error": error.to_string() }));
@@ -1064,16 +1099,25 @@ fn run_server(
     }
 
     // 11. Graceful drain.
-    let grace_ms = signal.grace_ms().unwrap_or(opts.config.shutdown_grace_ms);
     let shared = engine.shared().clone();
-    shared.draining.store(true, Ordering::SeqCst);
+    shared.start_draining();
+    let grace_ms = signal
+        .grace_ms()
+        .unwrap_or(opts.config.shutdown_grace_ms)
+        .min(MAX_SHUTDOWN_GRACE_MS);
+    let drain_started = Instant::now();
+    let deadline = drain_started
+        .checked_add(Duration::from_millis(grace_ms))
+        .unwrap_or_else(|| drain_started + Duration::from_millis(MAX_SHUTDOWN_GRACE_MS));
     log.info("runtime.draining", json!({ "graceMs": grace_ms }));
 
-    // Stop accepting and release the listening socket/pipe.
+    // Stop accepting and release the listening socket/pipe so new probes fail
+    // fast. runtime.json stays until the very end, while the lock is held.
     drop(listener);
 
-    // Wait for in-flight requests (and backup jobs) up to grace.
-    let deadline = Instant::now() + Duration::from_millis(grace_ms);
+    // Wait for in-flight requests (including requests queued for the Engine)
+    // and backup jobs up to grace. The wait closes request admission before it
+    // returns, so every accepted request completes (or the grace expires).
     if !shared.wait_requests_drained(deadline) {
         log.warn(
             "runtime.drain_timeout",
@@ -1081,9 +1125,12 @@ fn run_server(
         );
     }
 
-    // Close all live connections (unblocks readers and writers).
-    server_state.close_all_connections();
-    let close_deadline = Instant::now() + CONNECTION_CLOSE_WAIT;
+    // Flush queued responses, then close all live connections and wait for
+    // their reader threads to unregister.
+    server_state.close_all_connections_gracefully(CONNECTION_CLOSE_WAIT);
+    let close_deadline = Instant::now()
+        .checked_add(CONNECTION_CLOSE_WAIT)
+        .unwrap_or_else(Instant::now);
     if !server_state.wait_connections_closed(close_deadline) {
         log.warn(
             "runtime.connections_close_timeout",
@@ -1149,6 +1196,7 @@ fn spawn_idle_thread(
                         "runtime.idle_exit",
                         json!({ "idleExitSeconds": idle_seconds }),
                     );
+                    shared.start_draining();
                     signal.request(Some(0), 0);
                     break;
                 }

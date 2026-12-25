@@ -25,8 +25,8 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE,
-    FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, SetNamedPipeHandleState, PIPE_READMODE_BYTE,
@@ -560,22 +560,16 @@ impl Write for PlatformStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        let ok = unsafe { FlushFileBuffers(self.handle.raw()) };
-        if ok != 0 {
-            return Ok(());
+        // `FlushFileBuffers` on a named pipe blocks until the peer has read all
+        // queued data and cannot be cancelled through a duplicated handle, so
+        // per-frame flush would let a stalled peer wedge the writer thread.
+        // Overlapped `WriteFile` already enforces the write timeout and observes
+        // the shared closed flag (unblocked by shutdown/CancelIoEx), and byte-
+        // mode pipe data is visible to the reader as soon as the write completes.
+        if self.shared.closed.load(Ordering::SeqCst) {
+            return Err(closed_error());
         }
-        let code = unsafe { GetLastError() };
-        if matches!(
-            code,
-            ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA
-        ) {
-            Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "pipe peer disconnected",
-            ))
-        } else {
-            Err(io::Error::from_raw_os_error(code as i32))
-        }
+        Ok(())
     }
 }
 

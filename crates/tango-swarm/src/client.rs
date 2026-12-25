@@ -3,7 +3,7 @@
 
 use std::io::BufReader;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -22,12 +22,22 @@ use crate::protocol::{
 /// Largest frame a client will accept or send (matches the maxFrameBytes cap).
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Short connect attempt for `Client::connect_local` so probes and commands
+/// fail fast when no runtime is listening.
+const LOCAL_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const START_TIMEOUT: Duration = Duration::from_secs(10);
-const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
-const PROBE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(800);
+const PROBE_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const PROBE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(500);
+/// How long connect-or-start retries the initial probe before taking the start
+/// lock (spec §3.3 step 2).
+const PROBE_RETRY_WINDOW: Duration = Duration::from_millis(500);
 const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Bound on how many detached children connect-or-start will launch in one
+/// call (e.g. one exiting with AlreadyRunning while the previous runtime
+/// finishes draining).
+const MAX_START_SPAWN_ATTEMPTS: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientError {
@@ -120,8 +130,11 @@ impl Client {
     }
 
     /// Connects to the runtime for `root` using `<root>/auth.token`.
+    ///
+    /// The connect attempt is short so callers probing a stopped runtime fail
+    /// fast; connect-or-start retries this with its own bounded window.
     pub fn connect_local(root: &SwarmRoot) -> Result<Self, ClientError> {
-        connect_local_inner(root, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT)
+        connect_local_inner(root, LOCAL_CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT)
     }
 
     pub fn endpoint(&self) -> Endpoint {
@@ -332,6 +345,21 @@ fn probe_local(root: &SwarmRoot) -> Option<Client> {
     }
 }
 
+/// Retries the probe for at most `window` before connect-or-start takes the
+/// start lock, covering a runtime that is just starting or just exiting.
+fn probe_local_retrying(root: &SwarmRoot, window: Duration) -> Option<Client> {
+    let deadline = Instant::now() + window;
+    loop {
+        if let Some(client) = probe_local(root) {
+            return Some(client);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(START_POLL_INTERVAL);
+    }
+}
+
 /// Connects to an existing runtime for `root`, or starts one with the current
 /// executable.
 pub fn ensure_runtime(root: &SwarmRoot, config: &SwarmConfig) -> Result<Client, ClientError> {
@@ -343,6 +371,10 @@ pub fn ensure_runtime(root: &SwarmRoot, config: &SwarmConfig) -> Result<Client, 
 /// Connects to an existing runtime for `root`, or spawns `binary serve --root
 /// <root>` detached while holding `start.lock`, waits up to 10 s for it to
 /// become ready, then releases the start lock.
+///
+/// `config` is the caller's already-loaded configuration; the spawned child
+/// loads its own configuration from `home` (via `TANGO_HOME`) because the
+/// runtime CLI has no config-file flag.
 pub fn ensure_runtime_with_binary(
     root: &SwarmRoot,
     config: &SwarmConfig,
@@ -353,7 +385,9 @@ pub fn ensure_runtime_with_binary(
     let log_path = root.path().join("logs").join("runtime.log");
     let deadline = Instant::now() + START_TIMEOUT;
 
-    if let Some(client) = probe_local(root) {
+    // Spec §3.3 steps 1-2: retry the probe briefly (~500 ms) on connect or
+    // handshake failure before taking start.lock.
+    if let Some(client) = probe_local_retrying(root, PROBE_RETRY_WINDOW) {
         return Ok(client);
     }
 
@@ -384,11 +418,93 @@ pub fn ensure_runtime_with_binary(
 
     // Re-check after acquiring the lock: the previous holder may have started
     // the runtime just before releasing it.
-    if let Some(client) = probe_local(root) {
+    if let Some(client) = probe_local_retrying(root, PROBE_RETRY_WINDOW) {
         drop(start_lock);
         return Ok(client);
     }
 
+    let start_deadline = Instant::now() + START_TIMEOUT;
+    let mut child: Option<Child> = None;
+    let mut last_exit: Option<std::process::ExitStatus> = None;
+    let mut spawn_attempts = 0u32;
+    loop {
+        if let Some(client) = probe_local(root) {
+            drop(start_lock);
+            if let Some(child) = child.take() {
+                reap_detached(child);
+            }
+            return Ok(client);
+        }
+        if Instant::now() >= start_deadline {
+            if let Some(mut child) = child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let detail = match last_exit {
+                Some(status) => format!("runtime exited during startup ({status})"),
+                None => format!(
+                    "timed out after {}s waiting for runtime to become ready",
+                    START_TIMEOUT.as_secs()
+                ),
+            };
+            return Err(ClientError::StartFailed(format!(
+                "{detail}; see {}",
+                log_path.display()
+            )));
+        }
+        if child.is_none() {
+            if spawn_attempts >= MAX_START_SPAWN_ATTEMPTS {
+                let detail = match last_exit {
+                    Some(status) => format!("runtime exited during startup ({status})"),
+                    None => "runtime failed to start".to_string(),
+                };
+                return Err(ClientError::StartFailed(format!(
+                    "{detail}; see {}",
+                    log_path.display()
+                )));
+            }
+            // Only spawn once the single-instance lock is free: a child that
+            // starts while another runtime (e.g. one draining) holds the lock
+            // would exit with AlreadyRunning, so wait for it to finish instead.
+            match RootLock::acquire(root) {
+                Ok(lock) => drop(lock),
+                Err(LockError::Held) => {
+                    std::thread::sleep(START_POLL_INTERVAL);
+                    continue;
+                }
+                Err(LockError::Io(e)) => {
+                    return Err(ClientError::StartFailed(format!(
+                        "cannot inspect runtime lock: {e}; see {}",
+                        log_path.display()
+                    )));
+                }
+            }
+            spawn_attempts += 1;
+            child = Some(spawn_runtime_process(binary, root, home, &log_path)?);
+        }
+        let current = child.as_mut().expect("child was just spawned");
+        match current.try_wait() {
+            Ok(Some(status)) => {
+                last_exit = Some(status);
+                child = None;
+            }
+            Ok(None) => std::thread::sleep(START_POLL_INTERVAL),
+            Err(e) => {
+                return Err(ClientError::StartFailed(format!(
+                    "failed to check runtime process: {e}; see {}",
+                    log_path.display()
+                )));
+            }
+        }
+    }
+}
+
+fn spawn_runtime_process(
+    binary: &Path,
+    root: &SwarmRoot,
+    home: Option<&Path>,
+    log_path: &Path,
+) -> Result<Child, ClientError> {
     let mut cmd = Command::new(binary);
     cmd.arg("serve").arg("--root").arg(root.path());
     if let Some(home) = home {
@@ -415,45 +531,22 @@ pub fn ensure_runtime_with_binary(
         // CREATE_NO_WINDOW: detached, hidden console.
         cmd.creation_flags(0x0800_0000);
     }
-
-    let mut child = cmd.spawn().map_err(|e| {
+    cmd.spawn().map_err(|e| {
         ClientError::StartFailed(format!(
             "failed to spawn {}: {e}; see {}",
             binary.display(),
             log_path.display()
         ))
-    })?;
+    })
+}
 
-    let start_deadline = Instant::now() + START_TIMEOUT;
-    loop {
-        if let Some(client) = probe_local(root) {
-            drop(start_lock);
-            return Ok(client);
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return Err(ClientError::StartFailed(format!(
-                    "runtime exited during startup ({status}); see {}",
-                    log_path.display()
-                )));
-            }
-            Ok(None) => {}
-            Err(e) => {
-                return Err(ClientError::StartFailed(format!(
-                    "failed to check runtime process: {e}; see {}",
-                    log_path.display()
-                )));
-            }
-        }
-        if Instant::now() >= start_deadline {
-            let _ = child.kill();
+/// Reaps a detached runtime process on a background thread so it never becomes
+/// a zombie after the caller has disconnected and the runtime exits.
+fn reap_detached(child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("swarm-reap".into())
+        .spawn(move || {
+            let mut child = child;
             let _ = child.wait();
-            return Err(ClientError::StartFailed(format!(
-                "timed out after {}s waiting for runtime to become ready; see {}",
-                START_TIMEOUT.as_secs(),
-                log_path.display()
-            )));
-        }
-        std::thread::sleep(START_POLL_INTERVAL);
-    }
+        });
 }
