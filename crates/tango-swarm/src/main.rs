@@ -93,6 +93,27 @@ fn run_command(command: Command) -> i32 {
         } => run_upgrade_prepare(root, &target_version),
         Command::UpgradeRollback { root } => run_upgrade_rollback(root),
         Command::UpgradeStatus { root, json } => run_upgrade_status(root, json),
+        Command::SwarmCreate {
+            root,
+            goal,
+            autonomy,
+            budget_cny,
+            project_root,
+            base_ref,
+        } => run_swarm_create(root, &goal, autonomy, budget_cny, project_root, base_ref),
+        Command::SwarmList { root, json } => run_swarm_list(root, json),
+        Command::SwarmStatus {
+            root,
+            swarm_id,
+            json,
+        } => run_swarm_status(root, &swarm_id, json),
+        Command::SwarmPause { root, swarm_id } => run_swarm_action(root, &swarm_id, "pause"),
+        Command::SwarmResume { root, swarm_id } => run_swarm_action(root, &swarm_id, "resume"),
+        Command::SwarmTasks {
+            root,
+            swarm_id,
+            json,
+        } => run_swarm_tasks(root, &swarm_id, json),
     }
 }
 
@@ -659,6 +680,128 @@ fn run_upgrade_status(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
         }
         Err(error) => {
             eprintln!("tango-swarm-runtime: upgrade status failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_create(
+    cmd_root: Option<PathBuf>,
+    goal: &str,
+    autonomy: Option<String>,
+    budget_cny: Option<f64>,
+    project_root: Option<String>,
+    base_ref: Option<String>,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("goal".into(), json!(goal));
+    if let Some(autonomy) = autonomy {
+        params.insert("autonomy".into(), json!(autonomy));
+    }
+    if let Some(budget) = budget_cny {
+        params.insert("budgetCny".into(), json!(budget));
+    }
+    if let Some(project) = project_root {
+        params.insert("projectRoot".into(), json!(project));
+    }
+    if let Some(base) = base_ref {
+        params.insert("baseRef".into(), json!(base));
+    }
+    match client.request("swarm.create", Value::Object(params)) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm create failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("swarm.list", json!({})) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm list failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_status(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("swarm.get", json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm status failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_action(cmd_root: Option<PathBuf>, swarm_id: &str, action: &str) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let method = format!("swarm.{action}");
+    match client.request(&method, json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm {action} failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_tasks(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("task.list", json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm tasks failed: {error}");
             EXIT_ERROR
         }
     }

@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Command {
     Serve {
         root: Option<PathBuf>,
@@ -57,6 +57,36 @@ pub enum Command {
         root: Option<PathBuf>,
         json: bool,
     },
+    SwarmCreate {
+        root: Option<PathBuf>,
+        goal: String,
+        autonomy: Option<String>,
+        budget_cny: Option<f64>,
+        project_root: Option<String>,
+        base_ref: Option<String>,
+    },
+    SwarmList {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    SwarmStatus {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        json: bool,
+    },
+    SwarmPause {
+        root: Option<PathBuf>,
+        swarm_id: String,
+    },
+    SwarmResume {
+        root: Option<PathBuf>,
+        swarm_id: String,
+    },
+    SwarmTasks {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        json: bool,
+    },
     Help,
 }
 
@@ -77,12 +107,18 @@ impl Command {
             Command::UpgradePrepare { .. } => "upgrade prepare",
             Command::UpgradeRollback { .. } => "upgrade rollback",
             Command::UpgradeStatus { .. } => "upgrade status",
+            Command::SwarmCreate { .. } => "swarm create",
+            Command::SwarmList { .. } => "swarm list",
+            Command::SwarmStatus { .. } => "swarm status",
+            Command::SwarmPause { .. } => "swarm pause",
+            Command::SwarmResume { .. } => "swarm resume",
+            Command::SwarmTasks { .. } => "swarm tasks",
             Command::Help => "help",
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ParseOutcome {
     Run(Command),
     Help,
@@ -107,6 +143,13 @@ USAGE:
     tango-swarm-runtime upgrade prepare [--root <dir>] --to-version <v>
     tango-swarm-runtime upgrade rollback [--root <dir>]
     tango-swarm-runtime upgrade status [--root <dir>] [--json]
+    tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
+                                     [--project <dir>] [--base-ref <ref>] [--root <dir>]
+    tango-swarm-runtime swarm list [--json] [--root <dir>]
+    tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
+    tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
+    tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
+    tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime help
 
 ENVIRONMENT:
@@ -132,6 +175,11 @@ struct Opts {
     shadow: Option<String>,
     activate: bool,
     to_version: Option<String>,
+    goal: Option<String>,
+    autonomy: Option<String>,
+    budget_cny: Option<f64>,
+    project: Option<String>,
+    base_ref: Option<String>,
     positionals: Vec<String>,
 }
 
@@ -190,6 +238,28 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--to-version" => {
                 o.to_version = Some(take_value(tokens, &mut i, inline, "--to-version")?);
             }
+            "--goal" => {
+                o.goal = Some(take_value(tokens, &mut i, inline, "--goal")?);
+            }
+            "--autonomy" => {
+                o.autonomy = Some(take_value(tokens, &mut i, inline, "--autonomy")?);
+            }
+            "--budget" => {
+                let v = take_value(tokens, &mut i, inline, "--budget")?;
+                let n = v.parse::<f64>().map_err(|_| {
+                    format!("--budget expects a non-negative number, got {v:?}")
+                })?;
+                if !n.is_finite() || n < 0.0 {
+                    return Err(format!("--budget expects a non-negative number, got {v:?}"));
+                }
+                o.budget_cny = Some(n);
+            }
+            "--project" => {
+                o.project = Some(take_value(tokens, &mut i, inline, "--project")?);
+            }
+            "--base-ref" => {
+                o.base_ref = Some(take_value(tokens, &mut i, inline, "--base-ref")?);
+            }
             "--json" => {
                 if inline.is_some() {
                     return Err("--json takes no value".into());
@@ -211,13 +281,18 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 6] = [
+    let present: [(&str, bool); 11] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
         ("--shadow", o.shadow.is_some()),
         ("--activate", o.activate),
         ("--to-version", o.to_version.is_some()),
+        ("--goal", o.goal.is_some()),
+        ("--autonomy", o.autonomy.is_some()),
+        ("--budget", o.budget_cny.is_some()),
+        ("--project", o.project.is_some()),
+        ("--base-ref", o.base_ref.is_some()),
     ];
     for (name, on) in present {
         if on && !allowed.contains(&name) {
@@ -282,6 +357,7 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         "backup" => parse_backup(&args[1..]),
         "restore" => parse_restore(&args[1..]),
         "upgrade" => parse_upgrade(&args[1..]),
+        "swarm" => parse_swarm(&args[1..]),
         other => ParseOutcome::UsageError(format!("unknown command {other:?}")),
     }
 }
@@ -394,6 +470,113 @@ fn parse_upgrade(args: &[String]) -> ParseOutcome {
         },
         other => ParseOutcome::UsageError(format!(
             "unknown upgrade subcommand {other:?} (expected prepare, rollback, or status)"
+        )),
+    }
+}
+
+fn parse_swarm(args: &[String]) -> ParseOutcome {
+    let Some(sub) = args.first() else {
+        return ParseOutcome::UsageError(
+            "swarm requires a subcommand: create | list | status | pause | resume | tasks".into(),
+        );
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "create" => {
+            let o = match parse_simple(
+                rest,
+                &[
+                    "--goal",
+                    "--autonomy",
+                    "--budget",
+                    "--project",
+                    "--base-ref",
+                ],
+            ) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            match o.goal {
+                Some(goal) => ParseOutcome::Run(Command::SwarmCreate {
+                    root: o.root,
+                    goal,
+                    autonomy: o.autonomy,
+                    budget_cny: o.budget_cny,
+                    project_root: o.project,
+                    base_ref: o.base_ref,
+                }),
+                None => ParseOutcome::UsageError("swarm create requires --goal <text>".into()),
+            }
+        }
+        "list" => match parse_simple(rest, &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::SwarmList {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "status" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmStatus {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    json: o.json,
+                }),
+                [] => ParseOutcome::UsageError("swarm status requires <swarmId>".into()),
+                _ => ParseOutcome::UsageError("swarm status accepts only one <swarmId>".into()),
+            }
+        }
+        "pause" | "resume" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &[]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(if sub == "pause" {
+                    Command::SwarmPause {
+                        root: o.root,
+                        swarm_id: swarm_id.clone(),
+                    }
+                } else {
+                    Command::SwarmResume {
+                        root: o.root,
+                        swarm_id: swarm_id.clone(),
+                    }
+                }),
+                _ => ParseOutcome::UsageError(format!(
+                    "swarm {sub} requires exactly one <swarmId>"
+                )),
+            }
+        }
+        "tasks" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmTasks {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    json: o.json,
+                }),
+                _ => ParseOutcome::UsageError("swarm tasks requires <swarmId>".into()),
+            }
+        }
+        other => ParseOutcome::UsageError(format!(
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, or tasks)"
         )),
     }
 }

@@ -202,3 +202,30 @@ fn runtime_wires_supervisor_events_idle_and_drain_tree_kill() {
         tango_swarm::supervisor::ProcessState::Stopped
     );
 }
+
+#[test]
+fn cli_swarm_control_workflow() {
+    let t = TestRoot::new("cli-swarm");
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    let root = SwarmRoot::at(&t.path);
+    let out = run(&home, &root, &["swarm", "create", "--goal", "cli goal", "--budget", "10"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let created: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let swarm_id = created["swarmId"].as_str().unwrap().to_string();
+    let out = run(&home, &root, &["swarm", "list", "--json"]);
+    let listed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(listed["swarms"][0]["swarmId"], swarm_id);
+    let out = run(&home, &root, &["swarm", "status", &swarm_id, "--json"]);
+    let status: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["swarm"]["state"], "running");
+    let out = run(&home, &root, &["swarm", "pause", &swarm_id]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let out = run(&home, &root, &["swarm", "resume", &swarm_id]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+    let out = run(&home, &root, &["swarm", "tasks", &swarm_id, "--json"]);
+    let tasks: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(tasks["tasks"].as_array().unwrap().len(), 0);
+    let out = run(&home, &root, &["stop"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out));
+}
