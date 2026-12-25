@@ -1,0 +1,26 @@
+//! Compiled-in schema migrations and their checksums.
+
+use sha2::{Digest, Sha256};
+
+use crate::paths::hex;
+
+/// One ordered, immutable schema migration.
+#[derive(Debug, Clone, Copy)]
+pub struct Migration {
+    pub version: i64,
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    name: "001_init",
+    sql: include_str!("../../migrations/001_init.sql"),
+}];
+
+pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;
+
+/// SHA-256 of the migration SQL text, lowercase hex.
+pub fn checksum(sql: &str) -> String {
+    hex(&Sha256::digest(sql.as_bytes()))
+}

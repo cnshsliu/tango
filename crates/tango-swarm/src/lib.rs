@@ -5,6 +5,10 @@
 
 pub mod cli;
 pub mod config;
+pub mod events;
 pub mod paths;
+pub mod store;
+pub mod util;
 
 pub use config::ConfigError;
+pub use store::{Store, StoreError};
