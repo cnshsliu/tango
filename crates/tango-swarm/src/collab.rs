@@ -25,7 +25,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "worker.reviewAssignment"
             | "secret.list" | "template.list" | "template.get"
             | "archive.list" | "archive.get" | "archive.export"
-            | "team.list" | "team.get"
+            | "team.list" | "team.get" | "proposal.list"
     )
 }
 
@@ -61,6 +61,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "message.deliver"
             | "message.ack"
             | "message.expire"
+            | "proposal.create"
+            | "proposal.decide"
             | "action.begin"
             | "action.update"
             | "handoff.create"
@@ -202,6 +204,8 @@ pub fn handle(
         "message.deliver" => deliver_message(tx, params, now_ms),
         "message.ack" => ack_message(tx, params, now_ms),
         "message.expire" => expire_message(tx, params, now_ms),
+        "proposal.create" => create_proposal(tx, params, now_ms),
+        "proposal.decide" => decide_proposal(tx, params, now_ms),
         "action.begin" => begin_action(tx, params, now_ms, policy),
         "action.update" => update_action(tx, params, now_ms),
         "handoff.create" => create_handoff(tx, params, now_ms),
@@ -255,6 +259,7 @@ pub fn query(
                 Err(error) => Err(not_found(error)),
             }
         }
+        "proposal.list" => list_proposals(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -3717,6 +3722,510 @@ fn expire_message(
             ))
         }
     }
+}
+
+fn proposal_kind_valid(kind: &str) -> bool {
+    matches!(
+        kind,
+        "share_context"
+            | "report_blocker"
+            | "report_risk"
+            | "propose_task"
+            | "propose_split"
+            | "request_help"
+            | "request_takeover"
+            | "request_release"
+            | "missing_acceptance"
+    )
+}
+
+fn proposal_terminal(status: &str) -> bool {
+    !matches!(status, "open" | "deferred")
+}
+
+fn list_proposals(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let status_filter = opt_str(object, "status");
+    let proposer = opt_str(object, "proposerMemberId");
+    let task_id = opt_str(object, "taskId");
+    if !swarm_exists_conn(conn, swarm_id)? {
+        return Err(not_found("swarm not found"));
+    }
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id,payload_json FROM messages WHERE swarm_id=?1 AND intent='proposal' \
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(internal)?;
+        let mapped = stmt
+            .query_map(params![swarm_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        mapped
+    };
+    let mut proposals = Vec::new();
+    for (id, raw) in rows {
+        let mut doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if let Some(obj) = doc.as_object_mut() {
+            obj.entry("proposalId".to_string())
+                .or_insert_with(|| Value::String(id));
+        }
+        if let Some(status) = status_filter {
+            if doc["status"].as_str() != Some(status) {
+                continue;
+            }
+        }
+        if let Some(proposer) = proposer {
+            if doc["proposerMemberId"].as_str() != Some(proposer) {
+                continue;
+            }
+        }
+        if let Some(task_id) = task_id {
+            let matches_main = doc["taskId"].as_str() == Some(task_id);
+            let matches_related = doc["relatedTaskIds"]
+                .as_array()
+                .map(|rows| rows.iter().any(|v| v.as_str() == Some(task_id)))
+                .unwrap_or(false);
+            if !matches_main && !matches_related {
+                continue;
+            }
+        }
+        proposals.push(doc);
+    }
+    Ok(json!({ "swarmId": swarm_id, "proposals": proposals }))
+}
+
+fn swarm_exists_conn(conn: &Connection, id: &str) -> Result<bool, RpcError> {
+    conn.query_row(
+        "SELECT COUNT(*) FROM swarms WHERE id=?1",
+        params![id],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|n| n > 0)
+    .map_err(internal)
+}
+
+fn create_proposal(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    swarm_state(tx, swarm_id)?;
+    let proposer = req_str(object, "proposerMemberId")?;
+    let proposer_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![proposer, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if proposer_exists == 0 {
+        return Err(not_found("proposer member not found in swarm"));
+    }
+    let kind = req_str(object, "kind")?;
+    if !proposal_kind_valid(kind) {
+        return Err(invalid(format!("unknown proposal kind {kind:?}")));
+    }
+    let payload = object
+        .get("payload")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    if !payload.is_object() {
+        return Err(invalid("proposal payload must be an object"));
+    }
+    let task_id = opt_str(object, "taskId").map(str::to_string);
+    let related = string_list(object.get("relatedTaskIds"), "relatedTaskIds")?;
+    for id in task_id.iter().chain(related.iter()) {
+        let exists: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![id, swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if exists == 0 {
+            return Err(not_found(format!("task {id} not found in swarm")));
+        }
+    }
+    let priority = if kind == "report_risk" {
+        opt_i64(object, "priority", 10)?.max(10)
+    } else {
+        opt_i64(object, "priority", 0)?
+    };
+    let digest_input = format!(
+        "{kind}|{}|{}|{}",
+        task_id.as_deref().unwrap_or(""),
+        related.join(","),
+        serde_json::to_string(&payload).unwrap_or_default()
+    );
+    let digest = crate::objects::sha256_hex(digest_input.as_bytes());
+    let idempotency = opt_str(object, "idempotencyKey");
+    if let Some(key) = idempotency {
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id,payload_json FROM messages WHERE swarm_id=?1 AND idempotency_key=?2 AND intent='proposal'",
+                params![swarm_id, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        if let Some((existing_id, raw)) = existing {
+            let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            return Ok((
+                json!({
+                    "proposalId": existing_id,
+                    "status": doc["status"],
+                    "duplicate": true,
+                }),
+                Vec::new(),
+            ));
+        }
+    }
+    // Deduplicate identical proposals by content digest + kind + task association.
+    let existing: Vec<(String, String)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id,payload_json FROM messages WHERE swarm_id=?1 AND intent='proposal' \
+                 ORDER BY created_at_ms DESC, id DESC LIMIT 500",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![swarm_id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for (existing_id, raw) in existing {
+        let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+        if doc["contentDigest"].as_str() != Some(digest.as_str())
+            || doc["kind"].as_str() != Some(kind)
+            || doc["taskId"].as_str() != task_id.as_deref()
+        {
+            continue;
+        }
+        let status = doc["status"].as_str().unwrap_or("open");
+        if status == "rejected" {
+            continue;
+        }
+        return Ok((
+            json!({
+                "proposalId": existing_id,
+                "status": status,
+                "mergedInto": doc.get("mergedInto").cloned().unwrap_or(Value::Null),
+                "duplicate": true,
+            }),
+            Vec::new(),
+        ));
+    }
+    let proposal_id = format!("prop-{}", uuid_v4());
+    let doc = json!({
+        "proposalId": proposal_id,
+        "swarmId": swarm_id,
+        "kind": kind,
+        "proposerMemberId": proposer,
+        "taskId": task_id,
+        "relatedTaskIds": related,
+        "payload": payload,
+        "contentDigest": digest,
+        "priority": priority,
+        "status": "open",
+        "createdAtMs": now_ms,
+        "updatedAtMs": now_ms,
+        "decidedBy": Value::Null,
+        "decision": Value::Null,
+        "reason": Value::Null,
+        "mergedInto": Value::Null,
+        "mergedProposals": [],
+        "result": Value::Null,
+    });
+    tx.execute(
+        "INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,group_name,intent,\
+         correlation_id,payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms) \
+         VALUES(?1,?2,?3,?4,NULL,'coordinator','proposal',?5,?6,?7,?8,'queued',?9,NULL)",
+        params![
+            proposal_id,
+            swarm_id,
+            task_id,
+            proposer,
+            format!("proposal:{digest}"),
+            doc.to_string(),
+            priority,
+            idempotency,
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let event = NewEvent::new(
+        "proposal.created",
+        json!({
+            "proposalId": proposal_id,
+            "swarmId": swarm_id,
+            "kind": kind,
+            "proposerMemberId": proposer,
+            "taskId": task_id,
+            "relatedTaskIds": related,
+            "contentDigest": digest,
+            "priority": priority,
+            "status": "open",
+        }),
+    );
+    Ok((
+        json!({
+            "proposalId": proposal_id,
+            "status": "open",
+            "duplicate": false,
+            "priority": priority,
+        }),
+        vec![event],
+    ))
+}
+
+fn load_proposal(
+    tx: &Transaction<'_>,
+    proposal_id: &str,
+) -> Result<(String, String, String, Value), RpcError> {
+    let row: Option<(String, String, String, String)> = tx
+        .query_row(
+            "SELECT swarm_id,status,payload_json,id FROM messages WHERE id=?1 AND intent='proposal'",
+            params![proposal_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, message_status, raw, id)) = row else {
+        return Err(not_found("proposal not found"));
+    };
+    let doc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    Ok((swarm_id, message_status, raw, doc))
+        .map(|(swarm, status, _raw, doc)| (swarm, status, id, doc))
+}
+
+fn update_proposal_doc(
+    tx: &Transaction<'_>,
+    proposal_id: &str,
+    doc: &Value,
+    message_status: &str,
+) -> Result<(), RpcError> {
+    tx.execute(
+        "UPDATE messages SET payload_json=?1,status=?2 WHERE id=?3",
+        params![doc.to_string(), message_status, proposal_id],
+    )
+    .map_err(tx_err)?;
+    Ok(())
+}
+
+fn decide_proposal(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let proposal_id = req_str(object, "proposalId")?;
+    let decided_by = opt_str(object, "decidedBy").unwrap_or("coordinator");
+    let decision = match opt_str(object, "decision").unwrap_or("accept") {
+        "accept" => "accept",
+        "reject" => "reject",
+        "merge" => "merge",
+        "mute" => "mute",
+        "escalate" => "escalate",
+        "defer" => "defer",
+        other => return Err(invalid(format!("unknown proposal decision {other:?}"))),
+    };
+    let (swarm_id, _message_status, _id, mut doc) = load_proposal(tx, proposal_id)?;
+    let current_status = doc["status"].as_str().unwrap_or("open").to_string();
+    if proposal_terminal(&current_status) {
+        return Err(conflict(format!("proposal is already {current_status}")));
+    }
+    let kind = doc["kind"].as_str().unwrap_or("").to_string();
+    let reason = opt_str(object, "reason").map(str::to_string);
+    let mut events = Vec::new();
+    let mut result = Value::Null;
+    let mut merged_into = Value::Null;
+    let new_status = match decision {
+        "accept" => {
+            let payload = doc["payload"].clone();
+            match kind.as_str() {
+                "propose_task" => {
+                    let task = payload
+                        .get("task")
+                        .cloned()
+                        .unwrap_or_else(|| payload.clone());
+                    let Some(task_obj) = task.as_object() else {
+                        return Err(invalid("propose_task payload.task must be an object"));
+                    };
+                    let mut task_params = task_obj.clone();
+                    task_params.insert("swarmId".into(), json!(swarm_id));
+                    let (created, task_events) =
+                        create_task(tx, &Value::Object(task_params), now_ms)?;
+                    result = created;
+                    events.extend(task_events);
+                }
+                "propose_split" => {
+                    let tasks = payload.get("tasks").cloned().ok_or_else(|| {
+                        invalid("propose_split payload.tasks must be an array")
+                    })?;
+                    let (goal, acceptance_json): (String, String) = tx
+                        .query_row(
+                            "SELECT goal,acceptance_json FROM swarms WHERE id=?1",
+                            params![swarm_id],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .map_err(internal)?;
+                    let acceptance: Vec<Value> =
+                        serde_json::from_str(&acceptance_json).unwrap_or_default();
+                    let (planned, plan_events) = plan_and_insert_tasks(
+                        tx,
+                        &swarm_id,
+                        &goal,
+                        &acceptance,
+                        Some(&tasks),
+                        now_ms,
+                    )?;
+                    result = json!({ "tasks": planned });
+                    events.extend(plan_events);
+                }
+                "request_takeover" => {
+                    let task_id = payload["taskId"]
+                        .as_str()
+                        .ok_or_else(|| invalid("request_takeover payload.taskId is required"))?;
+                    let to_member = payload["toMemberId"]
+                        .as_str()
+                        .ok_or_else(|| invalid("request_takeover payload.toMemberId is required"))?;
+                    let (taken, take_events) = takeover_task(
+                        tx,
+                        &json!({
+                            "taskId": task_id,
+                            "toMemberId": to_member,
+                            "authorizedBy": decided_by,
+                        }),
+                        now_ms,
+                    )?;
+                    result = taken;
+                    events.extend(take_events);
+                }
+                "request_release" => {
+                    let lease_id = payload["leaseId"]
+                        .as_str()
+                        .ok_or_else(|| invalid("request_release payload.leaseId is required"))?;
+                    let token = payload["fencingToken"]
+                        .as_i64()
+                        .ok_or_else(|| invalid("request_release payload.fencingToken is required"))?;
+                    let (released, release_events) = release_task(
+                        tx,
+                        &json!({ "leaseId": lease_id, "fencingToken": token }),
+                        now_ms,
+                    )?;
+                    result = released;
+                    events.extend(release_events);
+                }
+                "request_help" if payload.get("task").is_some() => {
+                    let Some(task_obj) = payload["task"].as_object() else {
+                        return Err(invalid("request_help payload.task must be an object"));
+                    };
+                    let mut task_params = task_obj.clone();
+                    task_params.insert("swarmId".into(), json!(swarm_id));
+                    let (created, task_events) =
+                        create_task(tx, &Value::Object(task_params), now_ms)?;
+                    result = created;
+                    events.extend(task_events);
+                }
+                _ => {
+                    result = json!({ "acknowledged": true, "kind": kind });
+                }
+            }
+            "accepted"
+        }
+        "reject" => "rejected",
+        "mute" => "muted",
+        "escalate" => "escalated",
+        "defer" => "deferred",
+        "merge" => {
+            let target_id = req_str(object, "mergeIntoProposalId")?;
+            if target_id == proposal_id {
+                return Err(invalid("a proposal cannot merge into itself"));
+            }
+            let (_target_swarm, _target_status, _target_id, mut target_doc) =
+                load_proposal(tx, target_id)?;
+            let target_status = target_doc["status"].as_str().unwrap_or("open");
+            if proposal_terminal(target_status) {
+                return Err(conflict(format!(
+                    "merge target proposal is already {target_status}"
+                )));
+            }
+            let mut merged = target_doc["mergedProposals"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            if !merged.iter().any(|v| v.as_str() == Some(proposal_id)) {
+                merged.push(json!(proposal_id));
+            }
+            target_doc["mergedProposals"] = json!(merged);
+            target_doc["updatedAtMs"] = json!(now_ms);
+            update_proposal_doc(tx, target_id, &target_doc, "queued")?;
+            merged_into = json!(target_id);
+            "merged"
+        }
+        _ => unreachable!(),
+    };
+    doc["status"] = json!(new_status);
+    doc["decision"] = json!(decision);
+    doc["decidedBy"] = json!(decided_by);
+    doc["reason"] = reason.clone().map(Value::String).unwrap_or(Value::Null);
+    doc["updatedAtMs"] = json!(now_ms);
+    doc["result"] = result.clone();
+    doc["mergedInto"] = merged_into.clone();
+    let message_status = match new_status {
+        "rejected" => "rejected",
+        "deferred" => "queued",
+        _ => "processed",
+    };
+    update_proposal_doc(tx, proposal_id, &doc, message_status)?;
+    let event_kind = format!("proposal.{}", match new_status {
+        "accepted" => "accepted",
+        "rejected" => "rejected",
+        "merged" => "merged",
+        "muted" => "muted",
+        "escalated" => "escalated",
+        "deferred" => "deferred",
+        _ => "handled",
+    });
+    events.insert(
+        0,
+        NewEvent::new(
+            &event_kind,
+            json!({
+                "proposalId": proposal_id,
+                "swarmId": swarm_id,
+                "kind": kind,
+                "decision": decision,
+                "status": new_status,
+                "decidedBy": decided_by,
+                "reason": reason,
+                "mergedInto": merged_into,
+                "result": result,
+            }),
+        ),
+    );
+    Ok((
+        json!({
+            "proposalId": proposal_id,
+            "status": new_status,
+            "decision": decision,
+            "mergedInto": merged_into,
+            "result": result,
+        }),
+        events,
+    ))
 }
 
 fn policy_match<'a>(action_kind: &str, patterns: &'a [String]) -> Option<&'a str> {

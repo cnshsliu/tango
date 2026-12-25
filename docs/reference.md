@@ -1500,14 +1500,14 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
-`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `action.begin|update`,
+`deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
-`archive.list|get|export`, `team.list|get`.
+`archive.list|get|export`, `team.list|get`, `proposal.list`.
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
@@ -1580,7 +1580,17 @@ sender/recipient membership, delivery is recipient-only and idempotent, acceptan
 `processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
 `expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline
 mailboxes cannot execute stale work; `message.list` filters by sender/recipient/intent/status/
-correlation/task. High-risk/irreversible
+correlation/task. Proactive collaboration uses the same durable ledger via
+`proposal.create {swarmId,proposerMemberId,kind,taskId?,relatedTaskIds?,payload,priority?,
+idempotencyKey?}` (`share_context`, `report_blocker`, `report_risk` auto-priority 10,
+`propose_task`, `propose_split`, `request_help`, `request_takeover`, `request_release`,
+`missing_acceptance`) and `proposal.decide {proposalId,decision,decidedBy,reason?,
+mergeIntoProposalId?}`. Identical content+kind+task proposals deduplicate (including muted/merged
+targets), while `proposal.accept` commits only through validated runtime operations (`create_task`
+/ plan / takeover / release) so budgets, capabilities, quality gates and approvals cannot be
+bypassed; proposals themselves never mutate the task graph. Decisions support
+accept/reject/merge/mute/escalate/defer, preserve evidence/reasons, and `proposal.list` filters by
+status/proposer/task. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
 transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
 recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when
