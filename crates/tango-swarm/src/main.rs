@@ -178,6 +178,18 @@ fn run_command(command: Command) -> i32 {
             to_member_id,
             authorized_by,
         } => run_swarm_takeover(root, &task_id, &to_member_id, &authorized_by),
+        Command::SwarmSetGoal {
+            root,
+            swarm_id,
+            goal,
+            reason,
+            changed_by,
+        } => run_swarm_set_goal(root, &swarm_id, &goal, reason, &changed_by),
+        Command::SwarmGoalHistory {
+            root,
+            swarm_id,
+            json,
+        } => run_swarm_goal_history(root, &swarm_id, json),
         Command::Tui { root, once } => {
             let (root, config) = match load_context(root) {
                 Ok(context) => context,
@@ -1376,6 +1388,59 @@ fn run_worker_assignment_loop(
             }
         }
         // Loop immediately: the task may have been reassigned or another ready task granted.
+    }
+}
+
+fn run_swarm_set_goal(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    goal: &str,
+    reason: Option<String>,
+    changed_by: &str,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut params = serde_json::Map::new();
+    params.insert("swarmId".into(), json!(swarm_id));
+    params.insert("goal".into(), json!(goal));
+    params.insert("changedBy".into(), json!(changed_by));
+    if let Some(reason) = reason {
+        params.insert("reason".into(), json!(reason));
+    }
+    match client.request("swarm.setGoal", Value::Object(params)) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm set-goal failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_goal_history(cmd_root: Option<PathBuf>, swarm_id: &str, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("swarm.goalHistory", json!({ "swarmId": swarm_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm goal-history failed: {error}");
+            EXIT_ERROR
+        }
     }
 }
 

@@ -1497,11 +1497,11 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|plan`, `member.add|setStatus|heartbeat`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
-`worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
+`worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list|goalHistory`,
 `task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
 `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`,
 `worker.assignment`, `worker.reviewAssignment`, `template.list`, `template.get`.
@@ -1521,7 +1521,18 @@ atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`
 `dependsOn` refs or existing task ids) or, with `tasks` omitted/`mode: "software"`, the built-in
 software plan (`implement` medium/code task followed by a dependent `verify` low/test task).
 Plans validate refs/dependencies atomically, emit `task.created` + `swarm.planned`, and schedule
-ready roots immediately. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
+ready roots immediately.
+
+`swarm.setGoal {swarmId, goal, reason?, changedBy?, acceptance?, cancelTaskIds?,
+pauseTaskIds?, revalidateTaskIds?, tasks?, estimatedCostCny?}` increments the Swarm goal version
+atomically. It snapshots prior acceptance criteria/states into a `swarm.goal_updated` audit event
+before resetting current criteria to pending, cancels queued/active tasks (revoking leases),
+pauses tasks, returns completed tasks to rework for revalidation while retaining deliverables,
+can add newly planned tasks, and revokes/pauses all work with `swarm.paused` when the supplied cost
+estimate exceeds the remaining hard budget. Impact lists are validated up front and rejected
+atomically on unknown/duplicate/completed-task conflicts. `swarm.goalHistory {swarmId}` reconstructs
+the version chain (goal, acceptance, operator, reason, timestamp, prior acceptance states) from the
+append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
 same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
 software plan from the shell.
 
@@ -1579,6 +1590,8 @@ tango-swarm-runtime swarm events <swarmId> [--after <seq>] [--limit <n>] [--json
 tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
 tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
+tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
+tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime tui [--once] [--root <dir>]
 tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]

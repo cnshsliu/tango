@@ -18,7 +18,7 @@ const MAX_RECURSION_DEPTH: i64 = 3;
 pub fn is_read_method(method: &str) -> bool {
     matches!(
         method,
-        "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
+        "swarm.get" | "swarm.list" | "swarm.goalHistory" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
             | "worker.assignment" | "worker.list" | "sandbox.status"
@@ -35,6 +35,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.resume"
             | "swarm.cancel"
             | "swarm.setBudget"
+            | "swarm.setGoal"
             | "swarm.plan"
             | "member.add"
             | "member.setStatus"
@@ -167,6 +168,7 @@ pub fn handle(
     match method {
         "swarm.create" => create_swarm(tx, params, now_ms),
         "swarm.plan" => plan_swarm(tx, params, now_ms),
+        "swarm.setGoal" => set_goal(tx, params, now_ms),
         "swarm.pause" => pause_swarm(tx, params, now_ms),
         "swarm.resume" => resume_swarm(tx, params, now_ms),
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
@@ -207,6 +209,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
     match method {
         "swarm.get" => get_swarm(conn, params),
         "swarm.list" => list_swarms(conn),
+        "swarm.goalHistory" => goal_history(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -486,6 +489,7 @@ fn finish_create_swarm(
             "recursionDepth": depth,
             "parentSwarmId": parent_id,
             "criteriaIds": criteria_events,
+            "acceptance": normalized,
         }),
     )];
     let mut created_members = Vec::new();
@@ -2354,6 +2358,431 @@ fn set_budget(
         }),
     )];
     Ok((json!({ "swarmId": swarm_id, "budgetCny": budget }), events))
+}
+
+fn set_goal(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let goal = req_str(object, "goal")?;
+    let reason = opt_str(object, "reason").unwrap_or("goal updated");
+    let changed_by = opt_str(object, "changedBy").unwrap_or("user");
+    let row: Option<(String, String, i64, String, String, f64, f64)> = tx
+        .query_row(
+            "SELECT state,goal,goal_version,acceptance_json,autonomy,budget_cny,spent_cny FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((state, old_goal, old_version, old_acceptance_json, _autonomy, budget, spent)) = row
+    else {
+        return Err(not_found("swarm not found"));
+    };
+    if matches!(state.as_str(), "completed" | "cancelled") {
+        return Err(conflict(format!("cannot change goal while swarm is {state}")));
+    }
+    let old_acceptance: Vec<Value> =
+        serde_json::from_str(&old_acceptance_json).unwrap_or_default();
+    let prior_states = list_rows(
+        tx,
+        "SELECT criterion_id,status,evidence_json,updated_by,updated_at_ms \
+         FROM acceptance_states WHERE swarm_id=?1 ORDER BY criterion_id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "criterionId": r.get::<_, String>(0)?,
+                "status": r.get::<_, String>(1)?,
+                "evidence": parse_json(&r.get::<_, String>(2)?),
+                "updatedBy": r.get::<_, Option<String>>(3)?,
+                "updatedAtMs": r.get::<_, i64>(4)?,
+            }))
+        },
+    )?;
+    let new_acceptance: Vec<Value> = match object.get("acceptance") {
+        None | Some(Value::Null) => old_acceptance.clone(),
+        Some(Value::Array(items)) => {
+            let mut normalized = Vec::new();
+            for (index, item) in items.iter().enumerate() {
+                let criterion = item
+                    .as_object()
+                    .ok_or_else(|| invalid("acceptance criteria must be objects"))?;
+                let text = criterion
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid("acceptance criterion requires non-empty text"))?;
+                let criterion_id = criterion
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("c-{}", index + 1));
+                let required = criterion
+                    .get("required")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let task_id = criterion
+                    .get("taskId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                normalized.push(json!({
+                    "id": criterion_id,
+                    "text": text,
+                    "required": required,
+                    "taskId": task_id,
+                }));
+            }
+            normalized
+        }
+        Some(_) => return Err(invalid("acceptance must be an array")),
+    };
+    let acceptance_json = serde_json::to_string(&new_acceptance)
+        .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
+    let new_version = old_version + 1;
+    tx.execute(
+        "UPDATE swarms SET goal=?1, goal_version=?2, acceptance_json=?3, updated_at_ms=?4 WHERE id=?5",
+        params![goal, new_version, acceptance_json, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    // Old acceptance evidence remains in the event log; the current version starts unverified.
+    tx.execute(
+        "DELETE FROM acceptance_states WHERE swarm_id=?1",
+        params![swarm_id],
+    )
+    .map_err(tx_err)?;
+    for criterion in &new_acceptance {
+        if let Some(criterion_id) = criterion.get("id").and_then(Value::as_str) {
+            tx.execute(
+                "INSERT INTO acceptance_states(swarm_id,criterion_id,status,evidence_json,updated_at_ms) \
+                 VALUES(?1,?2,'pending','{}',?3)",
+                params![swarm_id, criterion_id, now_ms],
+            )
+            .map_err(tx_err)?;
+        }
+    }
+    let cancel_ids = string_list(object.get("cancelTaskIds"), "cancelTaskIds")?;
+    let pause_ids = string_list(object.get("pauseTaskIds"), "pauseTaskIds")?;
+    let revalidate_ids = string_list(object.get("revalidateTaskIds"), "revalidateTaskIds")?;
+    let mut seen = std::collections::HashSet::new();
+    for id in cancel_ids.iter().chain(pause_ids.iter()).chain(revalidate_ids.iter()) {
+        if !seen.insert(id.clone()) {
+            return Err(invalid(format!("task {id} appears in multiple impact lists")));
+        }
+    }
+    let mut events = vec![NewEvent::new(
+        "swarm.goal_updated",
+        json!({
+            "swarmId": swarm_id,
+            "oldVersion": old_version,
+            "newVersion": new_version,
+            "oldGoal": old_goal,
+            "goal": goal,
+            "reason": reason,
+            "changedBy": changed_by,
+            "atMs": now_ms,
+            "previousAcceptance": old_acceptance,
+            "acceptance": new_acceptance,
+            "previousAcceptanceStates": prior_states,
+            "cancelTaskIds": cancel_ids,
+            "pauseTaskIds": pause_ids,
+            "revalidateTaskIds": revalidate_ids,
+        }),
+    )];
+    let mut cancelled = Vec::new();
+    let mut paused = Vec::new();
+    let mut revalidated = Vec::new();
+    let task_exists = |id: &str| -> Result<String, RpcError> {
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![id, swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(internal)?;
+        status.ok_or_else(|| not_found(format!("task {id} not found in swarm")))
+    };
+    for task_id in &cancel_ids {
+        let status = task_exists(task_id)?;
+        if status == "completed" {
+            return Err(conflict(format!("completed task {task_id} cannot be cancelled")));
+        }
+        if status == "cancelled" {
+            continue;
+        }
+        let revoked: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT lease_id FROM task_leases WHERE task_id=?1 AND status='active'",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![task_id], |r| r.get::<_, String>(0))
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        for lease_id in &revoked {
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE lease_id=?2",
+                params![now_ms, lease_id],
+            )
+            .map_err(tx_err)?;
+        }
+        tx.execute(
+            "UPDATE tasks SET status='cancelled', assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.cancelled",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "reason": "goal_changed",
+                "previousStatus": status,
+                "revokedLeases": revoked.len(),
+            }),
+        ));
+        cancelled.push(task_id.clone());
+    }
+    for task_id in &pause_ids {
+        let status = task_exists(task_id)?;
+        if matches!(status.as_str(), "completed" | "cancelled") {
+            return Err(conflict(format!("task {task_id} in status {status} cannot be paused")));
+        }
+        if status == "paused" {
+            continue;
+        }
+        tx.execute(
+            "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE task_id=?2 AND status='active'",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE tasks SET status='paused', lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.paused",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "reason": "goal_changed",
+                "previousStatus": status,
+            }),
+        ));
+        paused.push(task_id.clone());
+    }
+    for task_id in &revalidate_ids {
+        let status = task_exists(task_id)?;
+        if status != "completed" {
+            return Err(conflict(format!(
+                "task {task_id} must be completed before revalidation (is {status})"
+            )));
+        }
+        tx.execute(
+            "UPDATE tasks SET status='rework', assignee_member_id=NULL, lease_id=NULL, \
+             review_passed=0, reviewed_by=NULL, updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "task.revalidation_required",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "goalVersion": new_version,
+                "reason": "goal changed; prior evidence retained but not valid for new version",
+            }),
+        ));
+        revalidated.push(task_id.clone());
+    }
+    let added_tasks = if object.get("tasks").is_some() {
+        let (planned, plan_events) = plan_and_insert_tasks(
+            tx,
+            swarm_id,
+            goal,
+            &new_acceptance,
+            object.get("tasks"),
+            now_ms,
+        )?;
+        events.extend(plan_events);
+        planned
+    } else {
+        Vec::new()
+    };
+    let mut paused_for_budget = false;
+    if let Some(value) = object.get("estimatedCostCny") {
+        let estimate = value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .ok_or_else(|| invalid("estimatedCostCny must be a non-negative number"))?;
+        if budget > 0.0 && spent + estimate > budget + 1e-9 {
+            let revocations: i64 = tx
+                .execute(
+                    "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'",
+                    params![now_ms, swarm_id],
+                )
+                .map_err(tx_err)? as i64;
+            tx.execute(
+                "UPDATE tasks SET status='paused', lease_id=NULL, updated_at_ms=?1 \
+                 WHERE swarm_id=?2 AND status IN ('assigned','in_progress','blocked','ready','rework')",
+                params![now_ms, swarm_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE swarm_members SET status='paused', updated_at_ms=?1 WHERE swarm_id=?2 AND status='busy'",
+                params![now_ms, swarm_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE swarms SET state='paused', updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, swarm_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "swarm.paused",
+                json!({
+                    "swarmId": swarm_id,
+                    "reason": "goal_budget_approval_required",
+                    "estimatedCostCny": estimate,
+                    "spentCny": spent,
+                    "budgetCny": budget,
+                    "revokedLeases": revocations,
+                }),
+            ));
+            paused_for_budget = true;
+        }
+    }
+    if paused_for_budget {
+        // Budget pause already moved affected tasks to paused; leave them paused.
+    } else {
+        schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    }
+    let final_state: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok((
+        json!({
+            "swarmId": swarm_id,
+            "state": final_state,
+            "goal": goal,
+            "goalVersion": new_version,
+            "acceptance": new_acceptance,
+            "pausedForBudget": paused_for_budget,
+            "impact": {
+                "cancelledTasks": cancelled,
+                "pausedTasks": paused,
+                "revalidationTasks": revalidated,
+                "addedTasks": added_tasks,
+                "previousAcceptanceStates": prior_states,
+            },
+        }),
+        events,
+    ))
+}
+
+fn goal_history(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let current: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT goal,goal_version,acceptance_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((current_goal, current_version, current_acceptance_json)) = current else {
+        return Err(not_found("swarm not found"));
+    };
+    let pattern = format!("%{swarm_id}%");
+    let rows = list_rows(
+        conn,
+        "SELECT seq,occurred_at_ms,kind,payload_json FROM events \
+         WHERE payload_json LIKE ?1 AND kind IN ('swarm.created','swarm.goal_updated') \
+         ORDER BY seq ASC",
+        &[&pattern],
+        |r| {
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "atMs": r.get::<_, i64>(1)?,
+                "kind": r.get::<_, String>(2)?,
+                "payload": parse_json(&r.get::<_, String>(3)?),
+            }))
+        },
+    )?;
+    let mut goals = Vec::new();
+    for row in rows {
+        let kind = row["kind"].as_str().unwrap_or("");
+        let payload = &row["payload"];
+        if payload["swarmId"].as_str() != Some(swarm_id) {
+            continue;
+        }
+        if kind == "swarm.created" {
+            goals.push(json!({
+                "version": 1,
+                "goal": payload["goal"],
+                "acceptance": payload.get("acceptance").cloned().unwrap_or(Value::Null),
+                "atMs": row["atMs"],
+                "seq": row["seq"],
+                "changedBy": "create",
+                "reason": "initial goal",
+            }));
+        } else if kind == "swarm.goal_updated" {
+            goals.push(json!({
+                "version": payload["newVersion"],
+                "previousVersion": payload["oldVersion"],
+                "previousGoal": payload["oldGoal"],
+                "goal": payload["goal"],
+                "acceptance": payload.get("acceptance").cloned().unwrap_or(Value::Null),
+                "atMs": payload.get("atMs").cloned().unwrap_or(row["atMs"].clone()),
+                "seq": row["seq"],
+                "changedBy": payload["changedBy"],
+                "reason": payload["reason"],
+                "previousAcceptanceStates": payload.get("previousAcceptanceStates").cloned().unwrap_or(json!([])),
+            }));
+        }
+    }
+    if !goals
+        .iter()
+        .any(|entry| entry["version"].as_i64() == Some(current_version))
+    {
+        goals.push(json!({
+            "version": current_version,
+            "goal": current_goal,
+            "acceptance": parse_json(&current_acceptance_json),
+            "changedBy": "unknown",
+            "reason": "reconstructed from current state",
+        }));
+    }
+    Ok(json!({
+        "swarmId": swarm_id,
+        "currentVersion": current_version,
+        "currentGoal": current_goal,
+        "goals": goals,
+    }))
 }
 
 fn evaluate_acceptance(

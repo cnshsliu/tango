@@ -133,6 +133,18 @@ pub enum Command {
         to_member_id: String,
         authorized_by: String,
     },
+    SwarmSetGoal {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        goal: String,
+        reason: Option<String>,
+        changed_by: String,
+    },
+    SwarmGoalHistory {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        json: bool,
+    },
     Tui {
         root: Option<PathBuf>,
         once: bool,
@@ -211,6 +223,8 @@ impl Command {
             Command::SwarmMessages { .. } => "swarm messages",
             Command::SwarmPlan { .. } => "swarm plan",
             Command::SwarmTakeover { .. } => "swarm takeover",
+            Command::SwarmSetGoal { .. } => "swarm set-goal",
+            Command::SwarmGoalHistory { .. } => "swarm goal-history",
             Command::Tui { .. } => "tui",
             Command::WorkerRun { .. } => "worker run",
             Command::WorkerLoop { .. } => "worker loop",
@@ -264,6 +278,8 @@ USAGE:
     tango-swarm-runtime swarm messages <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm plan <swarmId> [--file <path|->] [--mode software] [--root <dir>]
     tango-swarm-runtime swarm takeover <taskId> --to <memberId> [--by <name>] [--root <dir>]
+    tango-swarm-runtime swarm set-goal <swarmId> --goal <text> [--reason <text>] [--by <name>] [--root <dir>]
+    tango-swarm-runtime swarm goal-history <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime tui [--once] [--root <dir>]
     tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime worker loop --swarm <id> --member <id> --command <cmd> [--root <dir>]
@@ -904,8 +920,48 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                 ),
             }
         }
+        "set-goal" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--goal", "--reason", "--by"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match (o.positionals.as_slice(), o.goal) {
+                ([swarm_id], Some(goal)) => ParseOutcome::Run(Command::SwarmSetGoal {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    goal,
+                    reason: o.reason,
+                    changed_by: o.by.unwrap_or_else(|| "cli-user".into()),
+                }),
+                ([], _) => ParseOutcome::UsageError("swarm set-goal requires <swarmId>".into()),
+                (_, None) => ParseOutcome::UsageError("swarm set-goal requires --goal <text>".into()),
+                _ => ParseOutcome::UsageError(
+                    "swarm set-goal accepts exactly one <swarmId>".into(),
+                ),
+            }
+        }
+        "goal-history" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [swarm_id] => ParseOutcome::Run(Command::SwarmGoalHistory {
+                    root: o.root,
+                    swarm_id: swarm_id.clone(),
+                    json: o.json,
+                }),
+                _ => ParseOutcome::UsageError("swarm goal-history requires <swarmId>".into()),
+            }
+        }
         other => ParseOutcome::UsageError(format!(
-            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, messages, plan, or takeover)"
+            "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, messages, plan, takeover, set-goal, or goal-history)"
         )),
     }
 }

@@ -842,7 +842,8 @@ event log, object store, IPC and protocol described in `docs/reference.md` ("Swa
 M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 `swarm create/list/status/pause/resume/tasks/approvals/approve/deny/events/messages`,
 `swarm plan <id> --file <json|-> | --mode software`,
-`swarm takeover <taskId> --to <memberId>`, built-in `template list/show` and
+`swarm takeover <taskId> --to <memberId>`, `swarm set-goal <id> --goal <text>` and
+`swarm goal-history <id>`, built-in `template list/show` and
 `swarm create --template software-delivery|auto`, plus the interactive
 `tui` observer (Swarms, Tasks, Approvals, Activity; `p` pause/resume, `a`/`d` approve/deny with
 `y` confirmation, event replay on reconnect, or `--once` for a text snapshot). Automatic
