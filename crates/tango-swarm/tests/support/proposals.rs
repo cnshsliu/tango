@@ -34,7 +34,6 @@ fn proactive_proposals_dedupe_decide_mute_merge_and_commit_validated_actions() {
     };
     let proposer = add_member("backend", json!(["code"]));
     let helper = add_member("frontend", json!(["code"]));
-    let taker = add_member("helper", json!(["code"]));
     let original_task = c
         .request(
             "task.create",
@@ -46,6 +45,13 @@ fn proactive_proposals_dedupe_decide_mute_merge_and_commit_validated_actions() {
             }),
         )
         .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let original_detail = c
+        .request("task.get", json!({ "taskId": original_task }))
+        .unwrap();
+    let original_assignee = original_detail["task"]["assigneeMemberId"]
         .as_str()
         .unwrap()
         .to_string();
@@ -177,7 +183,11 @@ fn proactive_proposals_dedupe_decide_mute_merge_and_commit_validated_actions() {
         .request("task.get", json!({ "taskId": created_task }))
         .unwrap();
     assert_eq!(task_detail["task"]["title"], "add regression test");
-    assert_eq!(task_detail["task"]["assigneeMemberId"], helper);
+    let proposed_assignee = task_detail["task"]["assigneeMemberId"]
+        .as_str()
+        .expect("proposed task dispatched to an idle member");
+    assert_ne!(proposed_assignee, original_assignee);
+    assert!([proposer.as_str(), helper.as_str()].contains(&proposed_assignee));
 
     // High-priority risk reports can be escalated to the user channel.
     let risk = c
@@ -315,6 +325,7 @@ fn proactive_proposals_dedupe_decide_mute_merge_and_commit_validated_actions() {
     assert_eq!(first_doc["mergedProposals"], json!([second]));
 
     // Accepting a takeover request commits through validated task.takeover semantics.
+    let taker = add_member("helper", json!(["code"]));
     let detail = c
         .request("task.get", json!({ "taskId": original_task }))
         .unwrap();

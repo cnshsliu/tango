@@ -857,7 +857,8 @@ worker inside the sandboxed worktree), structured messages with delivery/process
 expired lifecycle and idempotent correlation chains, proactive proposals/requests with
 deduplication, mute/merge/escalation and Coordinator actions committed only through Runtime
 validation, tiered dispute arbitration with evidence priority, bounded negotiation, independent
-review, user-only escalation and task-scoped blocking, automatic completed-Swarm archives and
+review, user-only escalation and task-scoped blocking, auditable additive member capability
+grants/revocations with active-lease fencing, automatic completed-Swarm archives and
 reusable long-term team profiles that never carry permission grants/credentials/budgets,
 versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action

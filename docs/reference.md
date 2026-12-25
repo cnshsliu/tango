@@ -1498,7 +1498,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat|grant|revoke`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -1509,7 +1509,7 @@ Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic w
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
-`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`.
+`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`, `member.grants`.
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
@@ -1603,7 +1603,14 @@ reproducible objective evidence, L2 negotiation presence, L3 coordinator decisio
 negotiation and never overriding reproducible evidence, L4 independent reviewer membership outside
 the disputing parties/authorship, and L5 user-only decisions for scope/permission/budget/security/
 risk disputes. Resolution restores blocked tasks to ready/rework with fresh dispatch while keeping
-decision/evidence history queryable via `dispute.get|list`. High-risk/irreversible
+decision/evidence history queryable via `dispute.get|list`. Member authorization changes use
+`member.grant` / `member.revoke {memberId, capabilities?, allowedDirs?, allowedTools?,
+grantedBy?, reason?}`: grants are additive and auditable (`member.grants_changed` with
+before/after sets, added/removed entries, approver and reason), revocations require the member to
+hold each entry, and revoking a capability required by an active task immediately revokes its
+lease, fences the old worker, returns the task to rework/ready for dispatch, and emits
+`task.capability_revoked`. `member.grants {memberId}` returns effective capabilities/dirs/tools
+plus change history. High-risk/irreversible
 Action Ledger entries create pending approvals and cannot leave `intended` until approved; denial
 transition is terminal. Local `riskPolicy` rules apply before autonomy: forbidden kinds are
 recorded as `denied` with `action.denied` audit events, and listed kinds require approval even when

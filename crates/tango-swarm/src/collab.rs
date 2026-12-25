@@ -26,6 +26,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "secret.list" | "template.list" | "template.get"
             | "archive.list" | "archive.get" | "archive.export"
             | "team.list" | "team.get" | "proposal.list" | "dispute.list" | "dispute.get"
+            | "member.grants"
     )
 }
 
@@ -45,6 +46,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.plan"
             | "member.add"
             | "member.setStatus"
+            | "member.grant"
+            | "member.revoke"
             | "task.create"
             | "task.dispatch"
             | "task.progress"
@@ -191,6 +194,8 @@ pub fn handle(
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
         "swarm.setBudget" => set_budget(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
+        "member.grant" => grant_member(tx, params, now_ms, true),
+        "member.revoke" => grant_member(tx, params, now_ms, false),
         "member.setStatus" => set_member_status(tx, params, now_ms),
         "task.create" => create_task(tx, params, now_ms),
         "task.dispatch" => dispatch(tx, params, now_ms),
@@ -270,6 +275,7 @@ pub fn query(
         "proposal.list" => list_proposals(conn, params),
         "dispute.list" => list_disputes(conn, params),
         "dispute.get" => get_dispute(conn, params),
+        "member.grants" => member_grants(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -780,6 +786,307 @@ fn add_member(
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
     Ok((
         json!({ "memberId": id, "status": "idle", "role": role }),
+        events,
+    ))
+}
+
+fn member_grants(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let member_id = req_str(object, "memberId")?;
+    let row: Option<(String, String, String, String, String)> = conn
+        .query_row(
+            "SELECT swarm_id,role,name,capabilities_json,allowed_dirs_json FROM swarm_members WHERE id=?1",
+            params![member_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, role, name, capabilities_json, allowed_dirs_json)) = row else {
+        return Err(not_found("member not found"));
+    };
+    let allowed_tools_json: String = conn
+        .query_row(
+            "SELECT allowed_tools_json FROM swarm_members WHERE id=?1",
+            params![member_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let pattern = format!("%{member_id}%");
+    let history = list_rows(
+        conn,
+        "SELECT seq,occurred_at_ms,payload_json FROM events \
+         WHERE kind='member.grants_changed' AND payload_json LIKE ?1 \
+         ORDER BY seq DESC LIMIT 100",
+        &[&pattern],
+        |r| {
+            let payload = parse_json(&r.get::<_, String>(2)?);
+            if payload["memberId"].as_str() != Some(member_id) {
+                return Ok(Value::Null);
+            }
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "atMs": r.get::<_, i64>(1)?,
+                "payload": payload,
+            }))
+        },
+    )?
+    .into_iter()
+    .filter(|v| !v.is_null())
+    .collect::<Vec<_>>();
+    Ok(json!({
+        "memberId": member_id,
+        "swarmId": swarm_id,
+        "role": role,
+        "name": name,
+        "capabilities": parse_json(&capabilities_json),
+        "allowedDirs": parse_json(&allowed_dirs_json),
+        "allowedTools": parse_json(&allowed_tools_json),
+        "history": history,
+    }))
+}
+
+fn member_grant_field(
+    object: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, RpcError> {
+    match object.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let value = item
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| invalid(format!("{key} entries must be non-empty strings")))?;
+                if !out.iter().any(|existing: &String| existing == value) {
+                    out.push(value.to_string());
+                }
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(invalid(format!("{key} must be an array of strings"))),
+    }
+}
+
+fn grant_member(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+    grant: bool,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let member_id = req_str(object, "memberId")?;
+    let row: Option<(
+        String,
+        Option<String>,
+        String,
+        String,
+        String,
+    )> = tx
+        .query_row(
+            "SELECT swarm_id,model,capabilities_json,allowed_dirs_json,allowed_tools_json \
+             FROM swarm_members WHERE id=?1",
+            params![member_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, _model, caps_json, dirs_json, tools_json)) = row else {
+        return Err(not_found("member not found"));
+    };
+    let caps_in = member_grant_field(object, "capabilities")?;
+    let dirs_in = member_grant_field(object, "allowedDirs")?;
+    let tools_in = member_grant_field(object, "allowedTools")?;
+    if caps_in.is_none() && dirs_in.is_none() && tools_in.is_none() {
+        return Err(invalid(
+            "member.grant/revoke requires capabilities, allowedDirs or allowedTools",
+        ));
+    }
+    let before_caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
+    let before_dirs: Vec<String> = serde_json::from_str(&dirs_json).unwrap_or_default();
+    let before_tools: Vec<String> = serde_json::from_str(&tools_json).unwrap_or_default();
+
+    let apply = |before: &[String], requested: &Option<Vec<String>>| -> (Vec<String>, Vec<String>) {
+        let mut after = before.to_vec();
+        let mut changed = Vec::new();
+        if let Some(requested) = requested {
+            for item in requested {
+                if grant {
+                    if !after.contains(item) {
+                        after.push(item.clone());
+                        changed.push(item.clone());
+                    }
+                } else if let Some(pos) = after.iter().position(|existing| existing == item) {
+                    after.remove(pos);
+                    changed.push(item.clone());
+                }
+            }
+        }
+        (after, changed)
+    };
+    let (after_caps, changed_caps) = apply(&before_caps, &caps_in);
+    let (after_dirs, changed_dirs) = apply(&before_dirs, &dirs_in);
+    let (after_tools, changed_tools) = apply(&before_tools, &tools_in);
+    if !grant {
+        for (requested, before, label) in [
+            (&caps_in, &before_caps, "capability"),
+            (&dirs_in, &before_dirs, "allowedDir"),
+            (&tools_in, &before_tools, "allowedTool"),
+        ] {
+            if let Some(requested) = requested {
+                for item in requested {
+                    if !before.contains(item) {
+                        return Err(conflict(format!(
+                            "cannot revoke {label} {item:?}: member does not hold it"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let changed = !changed_caps.is_empty() || !changed_dirs.is_empty() || !changed_tools.is_empty();
+    let action = if grant { "grant" } else { "revoke" };
+    if !changed {
+        return Ok((
+            json!({
+                "memberId": member_id,
+                "swarmId": swarm_id,
+                "changed": false,
+                "capabilities": before_caps,
+                "allowedDirs": before_dirs,
+                "allowedTools": before_tools,
+            }),
+            Vec::new(),
+        ));
+    }
+    let granted_by = opt_str(object, "grantedBy").unwrap_or("user");
+    let reason = opt_str(object, "reason").unwrap_or("").to_string();
+    tx.execute(
+        "UPDATE swarm_members SET capabilities_json=?1,allowed_dirs_json=?2,allowed_tools_json=?3,\
+         updated_at_ms=?4 WHERE id=?5",
+        params![
+            json_array(&after_caps),
+            json_array(&after_dirs),
+            json_array(&after_tools),
+            now_ms,
+            member_id
+        ],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "member.grants_changed",
+        json!({
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "action": action,
+            "capabilitiesBefore": before_caps,
+            "capabilitiesAfter": after_caps,
+            "addedCapabilities": if grant { changed_caps.clone() } else { Vec::<String>::new() },
+            "removedCapabilities": if grant { Vec::<String>::new() } else { changed_caps.clone() },
+            "allowedDirsBefore": before_dirs,
+            "allowedDirsAfter": after_dirs,
+            "changedDirs": changed_dirs,
+            "allowedToolsBefore": before_tools,
+            "allowedToolsAfter": after_tools,
+            "changedTools": changed_tools,
+            "grantedBy": granted_by,
+            "reason": reason,
+            "changedAtMs": now_ms,
+        }),
+    )];
+    let mut released_tasks = Vec::new();
+    if !grant && !changed_caps.is_empty() {
+        // Revocation immediately fences active work that now exceeds the member's grants.
+        let leases: Vec<(String, String, String, String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT l.lease_id,l.task_id,l.swarm_id,t.required_capabilities_json,l.fencing_token \
+                     FROM task_leases l JOIN tasks t ON t.id=l.task_id \
+                     WHERE l.member_id=?1 AND l.status='active'",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![member_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        for (lease_id, task_id, lease_swarm, required_json, token) in leases {
+            let required: Vec<String> = serde_json::from_str(&required_json).unwrap_or_default();
+            let missing: Vec<&String> = required
+                .iter()
+                .filter(|need| !after_caps.iter().any(|cap| cap == *need || cap == "*"))
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE lease_id=?2",
+                params![now_ms, lease_id],
+            )
+            .map_err(tx_err)?;
+            tx.execute(
+                "UPDATE tasks SET status='rework', assignee_member_id=NULL, lease_id=NULL, updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            events.push(NewEvent::new(
+                "task.capability_revoked",
+                json!({
+                    "swarmId": lease_swarm,
+                    "taskId": task_id,
+                    "memberId": member_id,
+                    "leaseId": lease_id,
+                    "fencingToken": token,
+                    "missingCapabilities": missing,
+                    "reason": "member capability grant revoked",
+                }),
+            ));
+            released_tasks.push(json!({
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "missingCapabilities": missing,
+            }));
+        }
+        if !released_tasks.is_empty() {
+            tx.execute(
+                "UPDATE swarm_members SET status='idle', updated_at_ms=?1 WHERE id=?2 AND status='busy'",
+                params![now_ms, member_id],
+            )
+            .map_err(tx_err)?;
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
+    }
+    schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    Ok((
+        json!({
+            "memberId": member_id,
+            "swarmId": swarm_id,
+            "changed": true,
+            "capabilities": after_caps,
+            "allowedDirs": after_dirs,
+            "allowedTools": after_tools,
+            "releasedTasks": released_tasks,
+        }),
         events,
     ))
 }
