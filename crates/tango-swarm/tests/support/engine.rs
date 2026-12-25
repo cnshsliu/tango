@@ -255,8 +255,8 @@ fn replay_longer_than_live_queue_limit_streams_deterministically() {
     assert_eq!(seqs, vec![1, 2, 3, 4, 5]);
     // Live backlog is still bounded: emitting more than `max_frames` events
     // without reading ends the stream with lag.
-    let big = "y".repeat(8 * 1024);
-    for n in 0..10 {
+    let big = "y".repeat(240 * 1024);
+    for n in 0..60 {
         srv.emit_event("live", serde_json::json!({"n": n, "blob": big}))
             .unwrap();
     }

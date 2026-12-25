@@ -92,9 +92,16 @@ impl SwarmRoot {
         let normalized = normalize_for_hash(&self.path);
         #[cfg(unix)]
         {
-            let p = self.default_socket();
-            if p.as_os_str().len() <= 100 {
-                return Endpoint::Unix(p);
+            let original = self.default_socket();
+            let normalized_socket = normalized.join("run").join("r.sock");
+            if original.as_os_str().len() <= 100 {
+                // Prefer the canonical spelling when both fit (symlink/target share one socket).
+                // If canonicalization expanded an OS alias past the limit (e.g. macOS
+                // /var -> /private/var), keep the original short path.
+                if normalized_socket.as_os_str().len() <= 100 {
+                    return Endpoint::Unix(normalized_socket);
+                }
+                return Endpoint::Unix(original);
             }
             let h = hex(&Sha256::digest(normalized.to_string_lossy().as_bytes()));
             Endpoint::Unix(PathBuf::from(format!(

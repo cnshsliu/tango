@@ -133,6 +133,21 @@ fn contact_logs(dir: &std::path::Path) -> Logs {
 }
 
 #[cfg(unix)]
+fn process_is_dead(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if let Some(close) = stat.rfind(')') {
+            let state = stat.get(close + 1..).map(str::trim_start).and_then(|s| s.chars().next());
+            if state == Some('Z') {
+                return true; // zombie already terminated, just not reaped by a container init
+            }
+        }
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(unix)]
 #[test]
 fn stop_terminates_supervisor_and_descendant_processes() {
     let t = TestRoot::new("sup-tree");
@@ -174,11 +189,7 @@ fn stop_terminates_supervisor_and_descendant_processes() {
         .is_some());
     for pid in ids {
         let dead = wait_until(
-            || {
-                let rc = unsafe { libc::kill(pid, 0) };
-                rc == -1
-                    && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
-            },
+            || process_is_dead(pid),
             Duration::from_secs(3),
         );
         assert!(dead, "process {pid} survived tree stop");

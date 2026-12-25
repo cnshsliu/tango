@@ -138,16 +138,19 @@ fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn quote_profile_path(path: &Path) -> String {
     let text = path.display().to_string();
     let escaped = text.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
 }
 
+#[cfg(target_os = "macos")]
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+#[cfg(target_os = "macos")]
 fn macos_profile(cwd: &Path) -> String {
     let mut allow = vec![
         quote_profile_path(&canonical_or_self(cwd)),
