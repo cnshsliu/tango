@@ -64,6 +64,16 @@ pub enum Command {
         budget_cny: Option<f64>,
         project_root: Option<String>,
         base_ref: Option<String>,
+        template: Option<String>,
+    },
+    TemplateList {
+        root: Option<PathBuf>,
+        json: bool,
+    },
+    TemplateShow {
+        root: Option<PathBuf>,
+        template_id: String,
+        json: bool,
     },
     SwarmList {
         root: Option<PathBuf>,
@@ -175,6 +185,8 @@ impl Command {
             Command::UpgradeRollback { .. } => "upgrade rollback",
             Command::UpgradeStatus { .. } => "upgrade status",
             Command::SwarmCreate { .. } => "swarm create",
+            Command::TemplateList { .. } => "template list",
+            Command::TemplateShow { .. } => "template show",
             Command::SwarmList { .. } => "swarm list",
             Command::SwarmStatus { .. } => "swarm status",
             Command::SwarmPause { .. } => "swarm pause",
@@ -224,7 +236,9 @@ USAGE:
     tango-swarm-runtime upgrade rollback [--root <dir>]
     tango-swarm-runtime upgrade status [--root <dir>] [--json]
     tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
-                                     [--project <dir>] [--base-ref <ref>] [--root <dir>]
+                                     [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
+    tango-swarm-runtime template list [--json] [--root <dir>]
+    tango-swarm-runtime template show <templateId> [--json] [--root <dir>]
     tango-swarm-runtime swarm list [--json] [--root <dir>]
     tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
@@ -279,6 +293,7 @@ struct Opts {
     model: Option<String>,
     file: Option<String>,
     mode: Option<String>,
+    template: Option<String>,
     once: bool,
     by: Option<String>,
     reason: Option<String>,
@@ -385,6 +400,9 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--mode" => {
                 o.mode = Some(take_value(tokens, &mut i, inline, "--mode")?);
             }
+            "--template" => {
+                o.template = Some(take_value(tokens, &mut i, inline, "--template")?);
+            }
             "--by" => {
                 o.by = Some(take_value(tokens, &mut i, inline, "--by")?);
             }
@@ -434,7 +452,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 23] = [
+    let present: [(&str, bool); 24] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -453,6 +471,7 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--model", o.model.is_some()),
         ("--file", o.file.is_some()),
         ("--mode", o.mode.is_some()),
+        ("--template", o.template.is_some()),
         ("--once", o.once),
         ("--by", o.by.is_some()),
         ("--reason", o.reason.is_some()),
@@ -523,6 +542,7 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         "restore" => parse_restore(&args[1..]),
         "upgrade" => parse_upgrade(&args[1..]),
         "swarm" => parse_swarm(&args[1..]),
+        "template" => parse_template(&args[1..]),
         "worker" => parse_worker(&args[1..]),
         "tui" => match parse_simple(&args[1..], &["--once"]) {
             Ok(o) => ParseOutcome::Run(Command::Tui {
@@ -664,6 +684,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                     "--budget",
                     "--project",
                     "--base-ref",
+                    "--template",
                 ],
             ) {
                 Ok(o) => o,
@@ -677,6 +698,7 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                     budget_cny: o.budget_cny,
                     project_root: o.project,
                     base_ref: o.base_ref,
+                    template: o.template,
                 }),
                 None => ParseOutcome::UsageError("swarm create requires --goal <text>".into()),
             }
@@ -825,6 +847,45 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
         }
         other => ParseOutcome::UsageError(format!(
             "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, tasks, approvals, approve, deny, events, or plan)"
+        )),
+    }
+}
+
+fn parse_template(args: &[String]) -> ParseOutcome {
+    let Some(sub) = args.first() else {
+        return ParseOutcome::UsageError("template requires a subcommand: list | show".into());
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "list" => match parse_simple(rest, &["--json"]) {
+            Ok(o) => ParseOutcome::Run(Command::TemplateList {
+                root: o.root,
+                json: o.json,
+            }),
+            Err(e) => ParseOutcome::UsageError(e),
+        },
+        "show" => {
+            let o = match scan(rest) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if let Err(e) = reject_unlisted_flags(&o, &["--json"]) {
+                return ParseOutcome::UsageError(e);
+            }
+            match o.positionals.as_slice() {
+                [template_id] => ParseOutcome::Run(Command::TemplateShow {
+                    root: o.root,
+                    template_id: template_id.clone(),
+                    json: o.json,
+                }),
+                [] => ParseOutcome::UsageError("template show requires <templateId>".into()),
+                _ => ParseOutcome::UsageError(
+                    "template show accepts only one <templateId>".into(),
+                ),
+            }
+        }
+        other => ParseOutcome::UsageError(format!(
+            "unknown template subcommand {other:?} (expected list or show)"
         )),
     }
 }

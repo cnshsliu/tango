@@ -1504,7 +1504,16 @@ Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic w
 `worktree.create`, `integration.enqueue|process|retry`. Read methods: `swarm.get|list`,
 `task.list|get`, `message.list`, `action.list`, `approval.list`, `budget.status`,
 `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`, `worktree.list`,
-`worker.assignment`, `worker.reviewAssignment`.
+`worker.assignment`, `worker.reviewAssignment`, `template.list`, `template.get`.
+
+Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
+implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
+topology, max concurrency 3, max attempts 3, suggested budget ¥50 and the default plan → verify
+DAG. `swarm.create` accepts `templateId: "software-delivery"` or `"auto"` (keyword-based selection;
+an unmatched automatic goal fails clearly) plus `autoTeam`/`autoPlan` overrides; explicit caller
+fields win over template defaults, and template id/version are stored on the Swarm with a
+`template.applied` audit event listing roles and provisioned member ids. `template.list` and
+`template.get` expose the catalog.
 
 `swarm.create` accepts `autoPlan: true` (or an explicit `tasks` array) to insert a planned DAG
 atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`,
@@ -1546,7 +1555,9 @@ CLI additions:
 
 ```text
 tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
-                                 [--project <dir>] [--base-ref <ref>] [--root <dir>]
+                                 [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
+tango-swarm-runtime template list [--json] [--root <dir>]
+tango-swarm-runtime template show <templateId> [--json] [--root <dir>]
 tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]

@@ -22,6 +22,7 @@ pub mod restore;
 pub mod sandbox;
 #[cfg(windows)]
 pub mod sandbox_win;
+pub mod templates;
 pub mod secrets;
 pub mod server;
 pub mod store;

@@ -113,7 +113,22 @@ fn run_command(command: Command) -> i32 {
             budget_cny,
             project_root,
             base_ref,
-        } => run_swarm_create(root, &goal, autonomy, budget_cny, project_root, base_ref),
+            template,
+        } => run_swarm_create(
+            root,
+            &goal,
+            autonomy,
+            budget_cny,
+            project_root,
+            base_ref,
+            template,
+        ),
+        Command::TemplateList { root, json } => run_template_list(root, json),
+        Command::TemplateShow {
+            root,
+            template_id,
+            json,
+        } => run_template_show(root, &template_id, json),
         Command::SwarmList { root, json } => run_swarm_list(root, json),
         Command::SwarmStatus {
             root,
@@ -1666,6 +1681,50 @@ fn run_worker_review_loop(
     }
 }
 
+fn run_template_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("template.list", json!({})) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: template list failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_template_show(
+    cmd_root: Option<PathBuf>,
+    template_id: &str,
+    json_output: bool,
+) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("template.get", json!({ "templateId": template_id })) {
+        Ok(result) => {
+            print_json(&result, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: template show failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
 fn run_swarm_create(
     cmd_root: Option<PathBuf>,
     goal: &str,
@@ -1673,6 +1732,7 @@ fn run_swarm_create(
     budget_cny: Option<f64>,
     project_root: Option<String>,
     base_ref: Option<String>,
+    template: Option<String>,
 ) -> i32 {
     let (_root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
@@ -1694,6 +1754,9 @@ fn run_swarm_create(
     }
     if let Some(base) = base_ref {
         params.insert("baseRef".into(), json!(base));
+    }
+    if let Some(template) = template {
+        params.insert("templateId".into(), json!(template));
     }
     match client.request("swarm.create", Value::Object(params)) {
         Ok(result) => {

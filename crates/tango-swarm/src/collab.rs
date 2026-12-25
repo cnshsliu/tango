@@ -23,7 +23,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
             | "worker.assignment" | "worker.list" | "sandbox.status"
             | "worker.reviewAssignment"
-            | "secret.list"
+            | "secret.list" | "template.list" | "template.get"
     )
 }
 
@@ -204,6 +204,19 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "message.list" => list_messages(conn, params),
         "action.list" => list_actions(conn, params),
         "handoff.list" => list_handoffs(conn, params),
+        "template.list" => Ok(crate::templates::list_json()),
+        "template.get" => {
+            let object = obj(params)?;
+            let id = object
+                .get("templateId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("templateId must be a non-empty string"))?;
+            match crate::templates::get_template(id) {
+                Some(template) => Ok(json!({ "template": crate::templates::template_json(template) })),
+                None => Err(not_found("template not found")),
+            }
+        }
         "coordinator.status" => coordinator_status(conn, params),
         "approval.list" => list_approvals(conn, params),
         "budget.status" => budget_status(conn, params),
@@ -239,14 +252,118 @@ fn create_swarm(
         "supervised" => "supervised",
         other => return Err(invalid(format!("unknown autonomy {other:?}"))),
     };
-    let topology = opt_str(object, "topology").unwrap_or("adaptiveHybrid");
-    let budget_cny = opt_f64(object, "budgetCny", 100.0)?;
+    let requested_template = opt_str(object, "templateId");
+    let auto_template = object
+        .get("autoTemplate")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let template = match requested_template {
+        Some("auto") => crate::templates::recommend_template(goal).ok_or_else(|| {
+            invalid("no built-in team template matched this goal; specify templateId explicitly")
+        })?,
+        Some(id) => crate::templates::get_template(id)
+            .ok_or_else(|| not_found(format!("template not found: {id}")))?,
+        None if auto_template => crate::templates::recommend_template(goal).ok_or_else(|| {
+            invalid("no built-in team template matched this goal; specify templateId explicitly")
+        })?,
+        None => {
+            // Explicit templateVersion without templateId is only a legacy annotation.
+            if let Some(version) = object.get("templateVersion").and_then(Value::as_i64) {
+                if object.get("templateId").is_none() && version <= 0 {
+                    return Err(invalid("templateVersion must be positive"));
+                }
+            }
+            let topology = opt_str(object, "topology").unwrap_or("adaptiveHybrid");
+            let budget_cny = opt_f64(object, "budgetCny", 100.0)?;
+            let max_members = opt_i64(object, "maxMembers", 16)?;
+            let max_concurrency = opt_i64(object, "maxConcurrency", 4)?;
+            let max_attempts = opt_i64(object, "maxAttempts", 3)?;
+            if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
+                return Err(invalid("limits must be positive integers"));
+            }
+            let explicit_auto_plan = object
+                .get("autoPlan")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return finish_create_swarm(
+                tx,
+                object,
+                goal,
+                autonomy,
+                topology,
+                budget_cny,
+                max_members,
+                max_concurrency,
+                max_attempts,
+                None,
+                explicit_auto_plan,
+                now_ms,
+            );
+        }
+    };
+    if let Some(requested_version) = object.get("templateVersion").and_then(Value::as_i64) {
+        if requested_version != template.version {
+            return Err(conflict(format!(
+                "template {} version {} is not available (built-in version {})",
+                template.id, requested_version, template.version
+            )));
+        }
+    }
+    let topology = opt_str(object, "topology").unwrap_or(template.topology);
+    let budget_cny = if object.get("budgetCny").is_some() {
+        opt_f64(object, "budgetCny", 100.0)?
+    } else {
+        template.suggested_budget_cny
+    };
     let max_members = opt_i64(object, "maxMembers", 16)?;
-    let max_concurrency = opt_i64(object, "maxConcurrency", 4)?;
-    let max_attempts = opt_i64(object, "maxAttempts", 3)?;
+    let max_concurrency = if object.get("maxConcurrency").is_some() {
+        opt_i64(object, "maxConcurrency", 4)?
+    } else {
+        template.max_concurrency
+    };
+    let max_attempts = if object.get("maxAttempts").is_some() {
+        opt_i64(object, "maxAttempts", 3)?
+    } else {
+        template.max_attempts
+    };
     if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
         return Err(invalid("limits must be positive integers"));
     }
+    let auto_plan = object
+        .get("autoPlan")
+        .and_then(Value::as_bool)
+        .unwrap_or(template.auto_plan);
+    finish_create_swarm(
+        tx,
+        object,
+        goal,
+        autonomy,
+        topology,
+        budget_cny,
+        max_members,
+        max_concurrency,
+        max_attempts,
+        Some(template),
+        auto_plan,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_create_swarm(
+    tx: &Transaction<'_>,
+    object: &serde_json::Map<String, Value>,
+    goal: &str,
+    autonomy: &str,
+    topology: &str,
+    budget_cny: f64,
+    max_members: i64,
+    max_concurrency: i64,
+    max_attempts: i64,
+    template: Option<&'static crate::templates::TeamTemplate>,
+    auto_plan: bool,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let parent_id = opt_str(object, "parentSwarmId").map(str::to_string);
     let mut depth = 0i64;
     if let Some(parent) = &parent_id {
@@ -307,6 +424,9 @@ fn create_swarm(
     }
     let acceptance_json = serde_json::to_string(&normalized)
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
+    let stored_template_id = template.map(|t| t.id);
+    let stored_template_version =
+        template.map(|t| t.version).or_else(|| object.get("templateVersion").and_then(Value::as_i64));
     let integration_branch = format!("swarm/{id}/integration");
     tx.execute(
         "INSERT INTO swarms(id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
@@ -319,8 +439,8 @@ fn create_swarm(
             acceptance_json,
             autonomy,
             topology,
-            opt_str(object, "templateId"),
-            object.get("templateVersion").and_then(Value::as_i64),
+            stored_template_id,
+            stored_template_version,
             budget_cny,
             max_members,
             max_concurrency,
@@ -349,6 +469,8 @@ fn create_swarm(
             "goal": goal,
             "autonomy": autonomy,
             "topology": topology,
+            "templateId": stored_template_id,
+            "templateVersion": stored_template_version,
             "budgetCny": budget_cny,
             "maxMembers": max_members,
             "maxConcurrency": max_concurrency,
@@ -358,10 +480,79 @@ fn create_swarm(
             "criteriaIds": criteria_events,
         }),
     )];
-    let auto_plan = object
-        .get("autoPlan")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let mut created_members = Vec::new();
+    if let Some(template) = template {
+        let auto_team = object
+            .get("autoTeam")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let allowed_dirs = string_list(object.get("allowedDirs"), "allowedDirs")?;
+        let allowed_tools = string_list(object.get("allowedTools"), "allowedTools")?;
+        if auto_team {
+            if (template.roles.len() as i64) > max_members {
+                return Err(conflict("swarm member limit reached"));
+            }
+            for role in template.roles {
+                let member_id = format!("m-{}", uuid_v4());
+                let capabilities: Vec<String> = role
+                    .capabilities
+                    .iter()
+                    .map(|c| (*c).to_string())
+                    .collect();
+                tx.execute(
+                    "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
+                     allowed_tools_json,model,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+                     VALUES(?1,?2,?3,'ephemeral',?4,?5,?6,?7,NULL,'idle',0,0,?8,?8)",
+                    params![
+                        member_id,
+                        id,
+                        role.role,
+                        role.name,
+                        json_array(&capabilities),
+                        json_array(&allowed_dirs),
+                        json_array(&allowed_tools),
+                        now_ms
+                    ],
+                )
+                .map_err(tx_err)?;
+                events.push(NewEvent::new(
+                    "member.added",
+                    json!({
+                        "swarmId": id,
+                        "memberId": member_id,
+                        "role": role.role,
+                        "name": role.name,
+                        "kind": "ephemeral",
+                        "capabilities": capabilities,
+                        "model": Value::Null,
+                        "fromTemplate": template.id,
+                    }),
+                ));
+                created_members.push(json!({
+                    "memberId": member_id,
+                    "role": role.role,
+                    "name": role.name,
+                    "capabilities": capabilities,
+                }));
+            }
+        }
+        events.push(NewEvent::new(
+            "template.applied",
+            json!({
+                "swarmId": id,
+                "templateId": template.id,
+                "templateVersion": template.version,
+                "source": template.source,
+                "autoPlan": auto_plan,
+                "autoTeam": auto_team,
+                "roles": template.roles.iter().map(crate::templates::role_json).collect::<Vec<_>>(),
+                "memberIds": created_members
+                    .iter()
+                    .filter_map(|m| m["memberId"].as_str())
+                    .collect::<Vec<_>>(),
+            }),
+        ));
+    }
     let plan_tasks = if auto_plan || object.get("tasks").is_some() {
         let (planned, plan_events) = plan_and_insert_tasks(
             tx,
@@ -383,6 +574,13 @@ fn create_swarm(
             "integrationBranch": integration_branch,
             "criteria": normalized,
             "tasks": plan_tasks.unwrap_or_default(),
+            "template": template.map(|t| json!({
+                "id": t.id,
+                "version": t.version,
+                "source": t.source,
+                "roles": t.roles.iter().map(crate::templates::role_json).collect::<Vec<_>>(),
+                "members": created_members,
+            })),
         }),
         events,
     ))
@@ -3048,8 +3246,8 @@ fn list_swarms(conn: &Connection) -> Result<Value, RpcError> {
     let rows = list_rows(
         conn,
         "SELECT id,goal,autonomy,topology,state,budget_cny,spent_cny,max_members,max_concurrency,max_attempts,\
-         recursion_depth,parent_swarm_id,integration_branch,created_at_ms,updated_at_ms FROM swarms \
-         ORDER BY created_at_ms ASC, id ASC",
+         recursion_depth,parent_swarm_id,integration_branch,created_at_ms,updated_at_ms,template_id,template_version \
+         FROM swarms ORDER BY created_at_ms ASC, id ASC",
         &[],
         |r| {
             Ok(json!({
@@ -3068,6 +3266,8 @@ fn list_swarms(conn: &Connection) -> Result<Value, RpcError> {
                 "integrationBranch": r.get::<_, Option<String>>(12)?,
                 "createdAtMs": r.get::<_, i64>(13)?,
                 "updatedAtMs": r.get::<_, i64>(14)?,
+                "templateId": r.get::<_, Option<String>>(15)?,
+                "templateVersion": r.get::<_, Option<i64>>(16)?,
             }))
         },
     )?;
@@ -3081,7 +3281,7 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,goal,goal_version,acceptance_json,autonomy,topology,state,budget_cny,spent_cny,\
              max_members,max_concurrency,max_attempts,recursion_depth,parent_swarm_id,integration_branch,\
-             created_at_ms,updated_at_ms FROM swarms WHERE id=?1",
+             created_at_ms,updated_at_ms,template_id,template_version FROM swarms WHERE id=?1",
             params![swarm_id],
             |r| {
                 Ok(json!({
@@ -3102,6 +3302,8 @@ fn get_swarm(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "integrationBranch": r.get::<_, Option<String>>(14)?,
                     "createdAtMs": r.get::<_, i64>(15)?,
                     "updatedAtMs": r.get::<_, i64>(16)?,
+                    "templateId": r.get::<_, Option<String>>(17)?,
+                    "templateVersion": r.get::<_, Option<i64>>(18)?,
                 }))
             },
         )
