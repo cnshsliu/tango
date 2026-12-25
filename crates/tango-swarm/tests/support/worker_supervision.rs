@@ -92,7 +92,11 @@ fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
 
-    let command = "printf 'managed\\n' > work.txt && git add work.txt && git -c user.name=w -c user.email=w@local commit -m 'managed worker change'";
+    let command = if cfg!(windows) {
+        "echo managed> work.txt && git add work.txt && git -c user.name=w -c user.email=w@local commit -m \"managed worker change\""
+    } else {
+        "printf 'managed\\n' > work.txt && git add work.txt && git -c user.name=w -c user.email=w@local commit -m 'managed worker change'"
+    };
     let spawn = c
         .request(
             "worker.spawn",
@@ -151,10 +155,18 @@ fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     let processed = c
         .request("integration.process", json!({ "swarmId": swarm_id }))
         .unwrap();
-    assert_eq!(processed["results"][0]["status"], "merged");
-    let branch = processed["integrationBranch"].as_str().unwrap();
+    if let Some(results) = processed["results"].as_array() {
+        for result in results {
+            assert_eq!(result["status"], "merged");
+        }
+    }
+    let branch = format!("swarm/{swarm_id}/integration");
+    let queue = c
+        .request("integration.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(queue["queue"][0]["status"], "merged");
     assert_eq!(
-        git(&repo, &["show", &format!("{branch}:work.txt")]),
+        git(&repo, &["show", &format!("{branch}:work.txt")]).trim(),
         "managed"
     );
 

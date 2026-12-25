@@ -94,6 +94,11 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
         .unwrap();
     assert!(wt["branch"].as_str().unwrap().starts_with("swarm/"));
 
+    let implement_command = if cfg!(windows) {
+        "if not defined TANGO_TASK_TITLE exit /b 1 & if not defined TANGO_TASK_DESCRIPTION exit /b 1 & echo v1-worker> app.txt"
+    } else {
+        "test -n \"$TANGO_TASK_TITLE\" && test -n \"$TANGO_TASK_DESCRIPTION\" && printf 'v1-worker\\n' > app.txt"
+    };
     let out = Command::new(bin())
         .args([
             "worker",
@@ -105,7 +110,7 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
             "--member",
             &member_id,
             "--command",
-            "test -n \"$TANGO_TASK_TITLE\" && test -n \"$TANGO_TASK_DESCRIPTION\" && printf 'v1-worker\\n' > app.txt",
+            implement_command,
         ])
         .env("TANGO_HOME", t.config_home())
         .output()
@@ -147,7 +152,7 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
         .unwrap();
     assert_eq!(queue["queue"][0]["status"], "merged");
     assert_eq!(
-        git(&repo, &["show", &format!("{branch}:app.txt")]),
+        git(&repo, &["show", &format!("{branch}:app.txt")]).trim(),
         "v1-worker"
     );
     // User's working tree/main branch stay untouched.
@@ -234,6 +239,11 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
         .to_string();
 
     // No explicit worktree.create: the worker provisions the isolated worktree itself.
+    let implement_command = if cfg!(windows) {
+        "echo v1-reviewed> app.txt"
+    } else {
+        "printf 'v1-reviewed\\n' > app.txt"
+    };
     let out = Command::new(bin())
         .args([
             "worker",
@@ -245,7 +255,7 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
             "--member",
             &implementer,
             "--command",
-            "printf 'v1-reviewed\\n' > app.txt",
+            implement_command,
         ])
         .env("TANGO_HOME", t.config_home())
         .output()
@@ -271,6 +281,11 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
         .unwrap();
     assert!(idle["assignment"].is_null());
 
+    let review_command = if cfg!(windows) {
+        "if not \"%TANGO_TASK_RISK%\"==\"medium\" exit /b 1 & findstr /C:\"v1-reviewed\" app.txt >nul"
+    } else {
+        "test \"$TANGO_TASK_RISK\" = medium && grep -q v1-reviewed app.txt"
+    };
     let out = Command::new(bin())
         .args([
             "worker",
@@ -282,7 +297,7 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
             "--member",
             &reviewer,
             "--command",
-            "test \"$TANGO_TASK_RISK\" = medium && grep -q v1-reviewed app.txt",
+            review_command,
         ])
         .env("TANGO_HOME", t.config_home())
         .output()

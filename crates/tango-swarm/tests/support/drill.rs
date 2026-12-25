@@ -124,7 +124,11 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         .to_string();
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
-    let command = "printf 'version=2\\n' > service.txt && git add service.txt && git -c user.name=w -c user.email=w@local commit -m v2";
+    let command = if cfg!(windows) {
+        "echo version=2> service.txt && git add service.txt && git -c user.name=w -c user.email=w@local commit -m v2"
+    } else {
+        "printf 'version=2\\n' > service.txt && git add service.txt && git -c user.name=w -c user.email=w@local commit -m v2"
+    };
     c.request(
         "worker.spawn",
         json!({
@@ -173,7 +177,7 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         .request("integration.process", json!({ "swarmId": swarm_id }))
         .unwrap();
     assert_eq!(
-        git(&repo, &["show", &format!("{branch}:service.txt")]),
+        git(&repo, &["show", &format!("{branch}:service.txt")]).trim(),
         "version=2"
     );
     c.request(
@@ -202,7 +206,12 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
                     "--root", root_path.display().to_string(),
                     "--swarm", swarm_id,
                     "--member", idle_member,
-                    "--command", "sleep 60",
+                    "--command",
+                    if cfg!(windows) {
+                        "ping -n 60 127.0.0.1 >nul"
+                    } else {
+                        "sleep 60"
+                    },
                 ],
                 "cwd": t.path.display().to_string(),
             }),
@@ -225,6 +234,12 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
     unsafe {
         libc::kill(-sleeper_pid, libc::SIGKILL);
         libc::kill(sleeper_pid, libc::SIGKILL);
+    }
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &sleeper_pid.to_string(), "/T", "/F"])
+            .output();
     }
 
     // Restart on the same root: stale state is recovered and the orphan is journaled.

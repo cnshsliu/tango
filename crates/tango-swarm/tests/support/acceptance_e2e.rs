@@ -146,7 +146,7 @@ fn production_acceptance_parallel_delivery_review_integration_and_verification()
             "echo alpha-v1> alpha.txt",
             "echo beta-v1> beta.txt",
             "if exist alpha.txt (exit /b 0) else if exist beta.txt (exit /b 0) else exit /b 1",
-            "if not exist alpha.txt exit /b 1 && if not exist beta.txt exit /b 1 && echo verified> verify.txt",
+            "(if not exist alpha.txt exit /b 1) & (if not exist beta.txt exit /b 1) & echo verified> verify.txt",
         )
     } else {
         (

@@ -107,10 +107,14 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         .to_string();
     c.request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
-    let command = format!(
-        "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
-        repo.join("escape.txt").display()
-    );
+    let command = if cfg!(windows) {
+        "powershell -NoProfile -Command \"$a = if ($null -eq $env:TKNET_API_KEY) { 'missing' } else { 'leak' }; $b = if ($null -eq $env:TANGO_TEST_SECRET) { 'missing' } else { 'leak' }; Set-Content -Path probe.txt -Value ($a + '|' + $b)\" && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe".to_string()
+    } else {
+        format!(
+            "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && git add probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
+            repo.join("escape.txt").display()
+        )
+    };
     c.request(
         "worker.spawn",
         json!({
@@ -146,7 +150,7 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         .unwrap()
         .to_string();
     assert_eq!(
-        git(&repo, &["show", &format!("{branch}:probe.txt")]),
+        git(&repo, &["show", &format!("{branch}:probe.txt")]).trim(),
         "missing|missing",
         "host secrets leaked into managed worker environment"
     );
