@@ -352,13 +352,29 @@ title redacted like every other notice, never the log). That line is the shell p
 task's; a `/subagent` or `task` worker keeps its own `⑂` notice (the summary / the report line)
 as the one completion line, so nothing prints twice. That is the UI channel only: whether the
 model is told or asked to continue (`onComplete`: `notify` / `continue`) is a separate channel
-and never delays the badge, the panel or the notice. With `continue` (the default), serve's
-`background_reconcile` runs ONE normal model turn at a safe boundary (idle, no prompt queued)
-with the finished work enumerated — command, status, timestamps, a bounded redacted result
-tail — so the model can follow up or reply `…` for nothing; `notify` (e.g. a dev server's
-`onComplete: "notify"`) only updates the Center. A batch is offered once: receipts live in
-`background-state.json` and are marked handled only when that turn succeeds; a restart never
-starts an automatic turn, and an unhandled result rides the next prompt you send instead.
+and never delays the badge, the panel or the notice. With `continue` (the default), the TUI
+schedules serve's `background_reconcile` by itself — no extra "continue" from you — and it runs
+ONE normal model turn with the finished work enumerated: command, status, timestamps, a
+bounded redacted result tail. The chat shows a muted status line while it runs and
+`✓ 后台结果已处理` (with the remaining running count, if any) when done; a reply of exactly `…`
+is suppressed so nothing noisy is printed. `notify` (e.g. a dev server's
+`onComplete: "notify"`) only updates the Center and never starts a turn. The TUI sends the
+batch only at a safe boundary: after your first prompt in this serve, with no turn running,
+no draft or image in the input, no picker/popup/permission request, no unanswered `?choice`, no
+open manager, and no queued prompt. Completing work while you are busy or typing waits until
+those clear; the check also runs on the TUI heartbeat, so it does not wait for another keypress.
+A new completion arriving during a turn is kept for the next batch.
+
+A batch is offered once: receipts live in `background-state.json` and are marked handled only
+when that turn succeeds. If the server is busy, it declines and the TUI retries with backoff;
+a model failure also retries with backoff (a few attempts), then keeps the receipt pending for
+your next prompt or a new completion instead of spinning. Interrupting the automatic turn stops
+it and keeps the results for your next prompt. A restart never starts an automatic turn: before
+your first prompt in a new serve, old history stays quiet; if you send a prompt first, it claims
+and rides the pending results as harness context, and a server-side reconcile request racing
+your prompt either declines (`busy`) so the batch rides yours, or — if it claimed the turn first
+— runs once and your prompt queues behind it, never as a duplicate injection. `notify` items are
+never included.
 Unread rules: only
 a live finish — an item this session saw running — becomes unread; a finished frame for old
 history at startup updates the cache quietly, with no unread mark, no `✓` badge and no notice;

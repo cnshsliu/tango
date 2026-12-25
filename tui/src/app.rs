@@ -730,7 +730,7 @@ enum Pending {
     Loop,
     Worktree,
     Bg,
-    /// the Background Center: list, one item + log tail, stop, mark read, reconcile (Phase 3).
+    /// the Background Center: list, one item + log tail, stop, mark read, or a completion batch.
     /// `open` rides the list request: only its own reply opens the manager, so a slow or
     /// failing cache-only refresh can never consume another request's open intent.
     BackgroundList {
@@ -739,7 +739,6 @@ enum Pending {
     BackgroundShow,
     BackgroundStop,
     BackgroundMarkRead,
-    #[allow(dead_code)] // Phase 3 wires auto-reconcile; the variant is settled now
     BackgroundReconcile,
     StopTask,
     AgentsShow,
@@ -3599,6 +3598,16 @@ pub struct App {
     /// uids whose `finished` frame was already handled: a repeated frame never appends
     /// a second notice and never re-marks an item the user already read
     background_finished: BTreeSet<String>,
+    /// finished `continue` items not yet accepted by serve; sent as one safe-boundary batch
+    background_reconcile_pending: BTreeSet<String>,
+    background_reconcile_inflight: BTreeSet<String>,
+    background_ride_uids: BTreeSet<String>,
+    background_retry: Option<std::time::Instant>,
+    background_retry_attempts: u8,
+    background_wait_prompt: bool,
+    background_reconcile_line: Option<usize>,
+    background_user_prompted: bool,
+    background_reconcile_id: Option<u64>,
     /// the history emoji at the left end of the status bar, rebuilt every draw (a click
     /// opens /history)
     history_area: Rect,
@@ -3917,6 +3926,15 @@ impl App {
             background_all_dirs: false,
             background_live: BTreeSet::new(),
             background_finished: BTreeSet::new(),
+            background_reconcile_pending: BTreeSet::new(),
+            background_reconcile_inflight: BTreeSet::new(),
+            background_ride_uids: BTreeSet::new(),
+            background_retry: None,
+            background_retry_attempts: 0,
+            background_wait_prompt: false,
+            background_reconcile_line: None,
+            background_user_prompted: false,
+            background_reconcile_id: None,
             history_area: Rect::default(),
             start_picker: std::env::var_os("TANGO_PICK_SESSION").is_some(),
             snapshot_asked: false,
@@ -5439,14 +5457,13 @@ impl App {
     }
 
     /// A live Background Center transition from serve's `background` frame. The item is in
-    /// the cache, the badge and the panel at once — no prompt is sent, and model
-    /// reconciliation (`pendingReconcile` / `onComplete`) is a separate channel that never
-    /// runs here:
+    /// the cache, the badge and the panel at once:
     /// - `started`: the item (running) appears, no chat notice;
     /// - `finished`: a finish of live work (its `started` frame was seen this session, or
     ///   the cache knew it as Running) becomes unread and appends one ✓/✗ notice; a finish
     ///   for old history, or a repeated `finished` frame for the same uid, updates the
-    ///   cache quietly — no unread mark, no notice.
+    ///   cache quietly — no unread mark, no notice. A live `continue` finish also queues its
+    ///   uid for one batched `background_reconcile` at the next safe boundary.
     fn handle_background_event(&mut self, bg: &tango_client::frame::Background) {
         let event = bg.event.as_deref().unwrap_or("");
         if event != "started" && event != "finished" {
@@ -5482,6 +5499,15 @@ impl App {
         // a repeated `finished` frame for the same uid: keep the unread state as it is
         // now (a row the user read stays read) and never append a second notice
         let duplicate = !self.background_finished.insert(uid.clone());
+        if was_live && !duplicate && bg.pending_reconcile
+            && item.on_complete == tango_core::background::OnComplete::Continue
+            && matches!(item.status, BgStatus::Done | BgStatus::Failed)
+        {
+            self.background_reconcile_pending.insert(uid.clone());
+            // a fresh completion gets a fresh retry budget (a manual stop's wait_prompt stays)
+            self.background_retry_attempts = 0;
+            self.background_retry = None;
+        }
         item.unread = if duplicate {
             self.background_items.get(&uid).is_some_and(|i| i.unread)
         } else {
@@ -6826,6 +6852,207 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         }
     }
 
+    fn background_reconcile_safe(&self) -> bool {
+        self.background_user_prompted
+            && self.prompt_sent
+            && !self.busy
+            && self.background_reconcile_id.is_none()
+            && self.background_reconcile_inflight.is_empty()
+            && self.input.is_empty()
+            && self.images.is_empty()
+            && self.permission.is_none()
+            && self.picker.is_none()
+            && self.popup.is_none()
+            && self.viewer.is_none()
+            && self.prompt_menu.is_none()
+            && self.choices.is_none()
+            && self.full_access.is_none()
+            && self.modal_rect.is_none()
+            && self.vim_command.is_none()
+            && self.nvim_request.is_none()
+            && self.restart.is_none()
+            && self.respawn.is_none()
+            && !self.quit
+            && !self.todo_manage
+            && !self.queue_manage
+            && !self.problems_manage
+            && !self.background_manage
+            && self.deferred.is_empty()
+            && self.local_queue.is_empty()
+            && self.steering.is_empty()
+    }
+
+    fn background_retry_delay(attempt: u8) -> std::time::Duration {
+        std::time::Duration::from_secs(match attempt {
+            0 | 1 => 2,
+            2 => 4,
+            3 => 8,
+            4 => 16,
+            _ => 30,
+        })
+    }
+
+    fn note_user_prompt_sent(&mut self) {
+        self.prompt_sent = true;
+        self.background_user_prompted = true;
+        self.background_wait_prompt = false;
+        self.background_retry = None;
+        self.background_retry_attempts = 0;
+        // the server's next prompt turn claims these pending continue receipts and rides them
+        // as harness context; keep them only until that turn's outcome is known
+        let pending = std::mem::take(&mut self.background_reconcile_pending);
+        self.background_ride_uids.extend(pending);
+    }
+
+    fn set_background_status_line(&mut self, text: String, tone: Tone) {
+        if let Some(i) = self.background_reconcile_line
+            && let Some(line) = self.lines.get_mut(i)
+        {
+            line.text = text;
+            line.tone = tone;
+            line.notice = true;
+            return;
+        }
+        self.push(text, tone);
+        if let Some(line) = self.lines.last_mut() {
+            line.notice = true;
+        }
+        self.background_reconcile_line = Some(self.lines.len().saturating_sub(1));
+    }
+
+    fn maybe_reconcile_background(&mut self, serve: &mut Serve) {
+        if self.background_reconcile_pending.is_empty()
+            || self.background_wait_prompt
+            || self.background_reconcile_id.is_some()
+            || !self.background_reconcile_safe()
+        {
+            return;
+        }
+        if self.background_retry.is_some_and(|at| std::time::Instant::now() < at) {
+            return;
+        }
+        let batch = std::mem::take(&mut self.background_reconcile_pending);
+        let count = batch.len();
+        let uids: Vec<Value> = batch.iter().map(|uid| json!(uid)).collect();
+        let id = serve.command(
+            "background_reconcile",
+            vec![("uids", json!(uids)), ("waitForOutcome", json!(true))],
+        );
+        self.background_reconcile_inflight = batch;
+        self.background_reconcile_id = Some(id);
+        self.pending.push((id, Pending::BackgroundReconcile));
+        self.busy = true;
+        self.turn_started = Some(std::time::Instant::now());
+        self.turn_chars = 0;
+        self.last_output = self.turn_started;
+        self.last_kind = None;
+        self.last_retry = None;
+        self.current_prompt = Some(t("后台结果处理", "Background results").to_string());
+        let text = tr!(
+            "⟳ 正在处理 {count} 项后台结果…" | "⟳ Processing {count} background result(s)…"
+        );
+        self.set_background_status_line(text, Tone::Muted);
+    }
+
+    fn finish_background_reconcile(&mut self, serve: &mut Serve, ok: bool, d: &Value) {
+        let batch = std::mem::take(&mut self.background_reconcile_inflight);
+        self.background_reconcile_id = None;
+        let count = batch.len();
+        self.busy = false;
+        self.turn_started = None;
+        self.turn_chars = 0;
+        self.current_prompt = None;
+        self.last_kind = None;
+        self.last_retry = None;
+        self.running_tools.clear();
+        self.tool_args.clear();
+
+        if ok && d["started"] == json!(false) {
+            match d["reason"].as_str().unwrap_or("") {
+                "notify-only" => {
+                    self.background_reconcile_pending.retain(|uid| !batch.contains(uid));
+                    self.background_retry = None;
+                    self.background_retry_attempts = 0;
+                    self.set_background_status_line(
+                        t("后台结果已处理，无需再次运行", "Background results already handled").to_string(),
+                        Tone::Muted,
+                    );
+                }
+                "restart" => {
+                    self.background_reconcile_pending.extend(batch);
+                    self.background_wait_prompt = true;
+                    self.background_retry = None;
+                    let text = tr!(
+                        "⏳ {count} 项后台结果等你下次提问时一并处理"
+                            | "⏳ {count} background result(s) wait for your next prompt"
+                    );
+                    self.set_background_status_line(text, Tone::Muted);
+                }
+                _ => {
+                    self.background_reconcile_pending.extend(batch);
+                    self.background_retry_attempts =
+                        self.background_retry_attempts.saturating_add(1).min(5);
+                    let delay = Self::background_retry_delay(self.background_retry_attempts);
+                    self.background_retry = Some(std::time::Instant::now() + delay);
+                    let text = tr!(
+                        "⏳ {count} 项后台结果待处理，稍后自动继续…"
+                            | "⏳ {count} background result(s) pending; will retry…"
+                    );
+                    self.set_background_status_line(text, Tone::Muted);
+                }
+            }
+        } else if ok && d["completed"] == json!(true) {
+            self.background_reconcile_pending.retain(|uid| !batch.contains(uid));
+            self.background_retry = None;
+            self.background_retry_attempts = 0;
+            self.background_wait_prompt = false;
+            let running = self.background_running_count();
+            let text = if running > 0 {
+                tr!(
+                    "✓ 后台结果已处理 · 仍在运行 {running} 项"
+                        | "✓ Background results handled · {running} still running"
+                )
+            } else {
+                tr!("✓ 后台结果已处理" | "✓ Background results handled")
+            };
+            self.set_background_status_line(text, Tone::Success);
+        } else {
+            self.background_reconcile_pending.extend(batch);
+            if d["interrupted"] == json!(true) {
+                self.background_wait_prompt = true;
+                self.background_retry = None;
+                let text = tr!(
+                    "⏸ {count} 项后台结果已保留，下次提问时一并处理"
+                        | "⏸ {count} background result(s) kept for your next prompt"
+                );
+                self.set_background_status_line(text, Tone::Muted);
+            } else {
+                self.background_retry_attempts =
+                    self.background_retry_attempts.saturating_add(1);
+                if self.background_retry_attempts >= 3 {
+                    self.background_wait_prompt = true;
+                    self.background_retry = None;
+                    let text = tr!(
+                        "！{count} 项后台结果暂未处理，已保留；下次提问或新的完成后会再试"
+                            | "! {count} background result(s) not handled yet; kept for the next prompt or completion"
+                    );
+                    self.set_background_status_line(text, Tone::Warning);
+                } else {
+                    let delay = Self::background_retry_delay(self.background_retry_attempts);
+                    self.background_retry = Some(std::time::Instant::now() + delay);
+                    let text = tr!(
+                        "！{count} 项后台结果处理失败，稍后自动重试…"
+                            | "! {count} background result(s) failed; will retry…"
+                    );
+                    self.set_background_status_line(text, Tone::Warning);
+                }
+            }
+        }
+        // prompts queued locally while the automatic turn ran go first
+        self.turn_over(serve);
+        self.maybe_reconcile_background(serve);
+    }
+
     /// A question is on screen (the panel holds the box's rule): other panels step aside.
     fn choices_pending(&self) -> bool {
         self.choices
@@ -7696,6 +7923,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             return;
         }
         let s = std::mem::take(&mut self.stream);
+        // an automatic background-result turn answers `…` when there is nothing to tell.
+        // Keep it out of the transcript; the muted status line already says it was handled.
+        if self.background_reconcile_id.is_some() && s.trim() == "…" {
+            return;
+        }
         self.assistant_replies.push(s.trim_end().to_string());
         if self.assistant_replies.len() > 20 {
             self.assistant_replies.remove(0);
@@ -11444,8 +11676,11 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 return true;
             }
             Event::Stderr(l) => self.push(format!("! {l}"), Tone::Muted),
-            // 1s heartbeat: nothing to handle, the main loop just redraws
-            Event::Tick => self.poll_restart_request(),
+            // 1s heartbeat: idle reconciliation is retried after drafts, dialogs or busy turns clear
+            Event::Tick => {
+                self.poll_restart_request();
+                self.maybe_reconcile_background(serve);
+            }
             Event::Resized(_, _) => self.last_visual_total = 0,
             Event::Paste(s) => {
                 if self.permission.is_none()
@@ -12525,7 +12760,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.jump_to_bottom();
         self.busy = true;
         self.turn_begun();
-        self.prompt_sent = true;
+        self.note_user_prompt_sent();
         let mut extras = prompt_extras(text, images);
         if let Some(d) = display {
             extras.push(("display", Value::String(d)));
@@ -14573,7 +14808,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
         self.turn_chars = 0;
         self.last_output = self.turn_started;
         self.turn_begun();
-        self.prompt_sent = true;
+        self.note_user_prompt_sent();
         let mut extras = prompt_extras(expanded, images);
         if let Some(sel) = one_shot {
             extras.push(("oneShotModel", Value::String(sel)));
@@ -14612,6 +14847,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 // what this session holds; a prompt sent since counts too, from this serve only
                 self.session_holds_content = h.holds_content.unwrap_or(true);
                 self.prompt_sent = false;
+                // a new serve/session starts with its own clean reconciliation gate
+                self.background_user_prompted = false;
+                self.background_reconcile_pending.clear();
+                self.background_reconcile_inflight.clear();
+                self.background_ride_uids.clear();
+                self.background_reconcile_id = None;
+                self.background_retry = None;
+                self.background_retry_attempts = 0;
+                self.background_wait_prompt = false;
+                self.background_reconcile_line = None;
                 // the interface language: the setting, unless --language pinned this run
                 if !self.language_pinned
                     && let Some(language) =
@@ -15083,7 +15328,10 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ServeFrame::TurnEnd(te) => {
                 self.running_tools.clear();
                 self.tool_args.clear();
-                self.turn_finished();
+                // an automatic background-result turn has no user prompt of its own to time
+                if self.background_reconcile_id.is_none() {
+                    self.turn_finished();
+                }
                 if let Some(id) = te.model.filter(|id| !id.is_empty()) {
                     let home = self.model_home == id;
                     self.display_model(id);
@@ -15142,6 +15390,12 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
             ServeFrame::Result(r) => {
                 let id = r.id.unwrap_or(0);
                 let ok = r.ok;
+                let prompt_accepted = ok
+                    && r.data["blocked"] != json!(true)
+                    && !matches!(
+                        r.data["stopReason"].as_str(),
+                        Some("aborted" | "content_filter" | "error" | "omit_images")
+                    );
                 if id == self.prompt_id {
                     self.busy = false;
                     self.turn_finished();
@@ -15150,6 +15404,22 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.last_kind = None;
                     self.last_retry = None;
                     self.current_prompt = None; // the pin retires with the turn
+                    // a prompt's claimed background results are handled only if that turn
+                    // succeeded; otherwise keep them for another offer instead of dropping them
+                    let ridden = std::mem::take(&mut self.background_ride_uids);
+                    if !prompt_accepted && !ridden.is_empty() {
+                        self.background_reconcile_pending.extend(ridden);
+                        self.background_retry_attempts =
+                            self.background_retry_attempts.saturating_add(1);
+                        if self.background_retry_attempts >= 3 {
+                            self.background_wait_prompt = true;
+                            self.background_retry = None;
+                        } else {
+                            let delay =
+                                Self::background_retry_delay(self.background_retry_attempts);
+                            self.background_retry = Some(std::time::Instant::now() + delay);
+                        }
+                    }
                     // kept slash commands, then the local queue: the next ask goes out now
                     self.turn_over(serve);
                     // auto recap: the answer's whole first line, so a glance reconstructs
@@ -15215,6 +15485,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                             }
                         }
                     }
+                    self.maybe_reconcile_background(serve);
                     return;
                 }
                 if let Some(pos) = self.pending.iter().position(|(pid, _)| *pid == id) {
@@ -17460,7 +17731,9 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                                 .and_then(|u| uids.iter().position(|x| *x == u))
                                 .unwrap_or_else(|| sel.min(uids.len().saturating_sub(1)));
                         }
-                        (Pending::BackgroundReconcile, _) => {}
+                        (Pending::BackgroundReconcile, _) => {
+                            self.finish_background_reconcile(serve, ok, d);
+                        }
                         (Pending::StopTask, true) => {
                             self.push(t("后台任务已停止", "Background task stopped"), Tone::Muted);
                             // the badge cache still counts the task as running: refresh it
@@ -32818,6 +33091,279 @@ mod tests {
         })
     }
 
+    fn live_finish(app: &mut App, serve: &mut Serve, uid: &str, resume: bool) {
+        for (event, status) in [("started", "running"), ("finished", "done")] {
+            let mut item = bg_item(uid, "p4", "process", "cargo test", "/w", status);
+            item["onComplete"] = json!(if resume { "continue" } else { "notify" });
+            app.frame(json!({"type":"background", "event":event, "item":item,
+                "pendingReconcile":resume && event == "finished"}), serve);
+        }
+    }
+
+    #[test]
+    fn bg_auto_reconcile_live_batch_once() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.prompt_sent = true;
+        app.background_user_prompted = true;
+        live_finish(&mut app, &mut serve, "process:quiet", false);
+        app.handle(Event::Tick, &mut serve);
+        assert!(serve.sent.is_empty());
+        live_finish(&mut app, &mut serve, "process:a", true);
+        live_finish(&mut app, &mut serve, "process:b", true);
+        app.handle(Event::Tick, &mut serve);
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(serve.sent.len(), 1);
+        let cmd: Value = serde_json::from_str(&serve.sent[0]).unwrap();
+        assert_eq!(cmd["cmd"], "background_reconcile");
+        assert_eq!(cmd["uids"], json!(["process:a", "process:b"]));
+    }
+
+    #[test]
+    fn bg_auto_reconcile_waits_for_safe_input() {
+        let mut app = App::new();
+        let mut serve = Serve::mock();
+        app.submit_text(&mut serve, "run tests".into(), vec![]);
+        serve.sent.clear();
+        live_finish(&mut app, &mut serve, "process:x", true);
+        app.handle(Event::Tick, &mut serve);
+        app.busy = false;
+        app.input = "draft".chars().collect();
+        app.handle(Event::Tick, &mut serve);
+        app.input.clear();
+        app.background_manage = true;
+        app.handle(Event::Tick, &mut serve);
+        assert!(serve.sent.is_empty());
+        app.background_manage = false;
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(serve.sent.len(), 1);
+    }
+
+    fn bg_reconcile_count(serve: &Serve) -> usize {
+        serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .filter(|v| v["cmd"] == "background_reconcile")
+            .count()
+    }
+
+    fn bg_armed_app() -> App {
+        let mut app = App::new();
+        app.prompt_sent = true;
+        app.background_user_prompted = true;
+        app
+    }
+
+    #[test]
+    fn bg_auto_reconcile_waits_for_outcome_and_finishes_once() {
+        let mut serve = Serve::mock();
+        let mut app = bg_armed_app();
+        live_finish(&mut app, &mut serve, "process:a", true);
+        app.handle(Event::Tick, &mut serve);
+        let sent: Value = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["cmd"] == "background_reconcile")
+            .unwrap();
+        assert_eq!(sent["uids"], json!(["process:a"]));
+        assert_eq!(sent["waitForOutcome"], json!(true));
+        assert!(app.busy, "the automatic turn is visibly in progress");
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("正在处理") || l.text.contains("Processing")),
+            "a visible status line starts the work"
+        );
+        // the model's no-op answer is not printed as a stray transcript line
+        app.frame(
+            json!({"type":"stream","event":{"type":"text","delta":"…"}}),
+            &mut serve,
+        );
+        app.frame(
+            json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"…"}]}}),
+            &mut serve,
+        );
+        assert!(
+            !app.lines.iter().any(|l| l.text.trim() == "…"),
+            "the ellipsis-only reply is suppressed"
+        );
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{
+                "started":true,"batch":["process:a"],"completed":true
+            }}),
+            &mut serve,
+        );
+        assert!(!app.busy, "the automatic turn released busy");
+        assert!(app.background_reconcile_pending.is_empty());
+        assert!(app.background_reconcile_inflight.is_empty());
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("后台结果已处理") || l.text.contains("Background results handled")),
+            "the completion is readable in chat: {:?}",
+            app.lines.iter().map(|l| &l.text).collect::<Vec<_>>()
+        );
+        app.handle(Event::Tick, &mut serve);
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 1, "completed once, never repeated");
+    }
+
+    #[test]
+    fn bg_auto_reconcile_decline_keeps_batch_and_retries_after_backoff() {
+        let mut serve = Serve::mock();
+        let mut app = bg_armed_app();
+        live_finish(&mut app, &mut serve, "process:b", true);
+        app.handle(Event::Tick, &mut serve);
+        let first: Value = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["cmd"] == "background_reconcile")
+            .unwrap();
+        app.frame(
+            json!({"type":"result","id":first["id"],"ok":true,"data":{
+                "started":false,"reason":"busy"
+            }}),
+            &mut serve,
+        );
+        assert!(!app.busy);
+        assert!(app.background_reconcile_pending.contains("process:b"));
+        assert!(app.background_retry.is_some(), "a backoff is armed");
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 1, "no hot retry before the backoff");
+        app.background_retry = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 2, "offered again after the backoff");
+    }
+
+    #[test]
+    fn bg_auto_reconcile_stops_retrying_a_failing_model() {
+        let mut serve = Serve::mock();
+        let mut app = bg_armed_app();
+        live_finish(&mut app, &mut serve, "process:c", true);
+        for attempt in 1..=3 {
+            app.background_retry = None;
+            app.handle(Event::Tick, &mut serve);
+            let sent: Value = serve
+                .sent
+                .iter()
+                .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+                .filter(|v| v["cmd"] == "background_reconcile")
+                .last()
+                .unwrap();
+            app.frame(
+                json!({"type":"result","id":sent["id"],"ok":true,"data":{
+                    "started":true,"batch":["process:c"],"completed":false,"interrupted":false
+                }}),
+                &mut serve,
+            );
+            assert_eq!(bg_reconcile_count(&serve), attempt);
+            assert!(app.background_reconcile_pending.contains("process:c"));
+        }
+        assert!(app.background_wait_prompt, "bounded retries wait for the next prompt");
+        app.background_retry = None;
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 3, "no endless automatic retry loop");
+    }
+
+    #[test]
+    fn bg_auto_reconcile_interrupt_waits_for_next_user_prompt() {
+        let mut serve = Serve::mock();
+        let mut app = bg_armed_app();
+        live_finish(&mut app, &mut serve, "process:d", true);
+        app.handle(Event::Tick, &mut serve);
+        let sent: Value = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["cmd"] == "background_reconcile")
+            .unwrap();
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{
+                "started":true,"batch":["process:d"],"completed":false,"interrupted":true
+            }}),
+            &mut serve,
+        );
+        assert!(!app.busy);
+        assert!(app.background_wait_prompt);
+        assert!(app.background_reconcile_pending.contains("process:d"));
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 1, "a stopped automatic turn stays stopped");
+        serve.sent.clear();
+        app.submit_text(&mut serve, "next question".into(), vec![]);
+        assert!(!app.background_wait_prompt);
+        assert!(app.background_reconcile_pending.is_empty());
+        assert!(app.background_ride_uids.contains("process:d"));
+    }
+
+    #[test]
+    fn bg_reconcile_safety_blocks_dialogs_and_questions() {
+        let mut app = bg_armed_app();
+        assert!(app.background_reconcile_safe());
+        app.permission = Some(Permission {
+            request: 1,
+            name: "bash".into(),
+            detail: "ls".into(),
+            reason: "test".into(),
+            brief: String::new(),
+            rules: Vec::new(),
+        });
+        assert!(!app.background_reconcile_safe(), "permission request blocks it");
+        app.permission = None;
+        app.choices = Some(Choices {
+            question: "pick".into(),
+            preview: Vec::new(),
+            options: Vec::new(),
+            sel: 0,
+            suggest: None,
+            predicted: false,
+            quick: false,
+        });
+        assert!(!app.background_reconcile_safe(), "an unanswered choice blocks it");
+        app.choices = None;
+        app.full_access = Some(false);
+        assert!(!app.background_reconcile_safe(), "a modal confirmation blocks it");
+        app.full_access = None;
+        app.queue_manage = true;
+        assert!(!app.background_reconcile_safe(), "an open manager blocks it");
+        app.queue_manage = false;
+        app.deferred.push("/compact".into());
+        assert!(!app.background_reconcile_safe(), "a deferred slash command goes first");
+        app.deferred.clear();
+        assert!(app.background_reconcile_safe());
+    }
+
+    #[test]
+    fn bg_auto_reconcile_restart_decline_waits_for_prompt() {
+        let mut serve = Serve::mock();
+        let mut app = bg_armed_app();
+        live_finish(&mut app, &mut serve, "process:e", true);
+        app.handle(Event::Tick, &mut serve);
+        let sent: Value = serve
+            .sent
+            .iter()
+            .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+            .find(|v| v["cmd"] == "background_reconcile")
+            .unwrap();
+        app.frame(
+            json!({"type":"result","id":sent["id"],"ok":true,"data":{
+                "started":false,"reason":"restart"
+            }}),
+            &mut serve,
+        );
+        assert!(app.background_wait_prompt);
+        assert!(app.background_reconcile_pending.contains("process:e"));
+        app.handle(Event::Tick, &mut serve);
+        assert_eq!(bg_reconcile_count(&serve), 1);
+        serve.sent.clear();
+        app.submit_text(&mut serve, "hello".into(), vec![]);
+        assert!(!app.background_wait_prompt);
+        assert!(app.background_ride_uids.contains("process:e"));
+        assert!(app.background_reconcile_pending.is_empty());
+    }
+
     #[test]
     fn bg_tasks_stop_wire_up() {
         let mut app = App::new();
@@ -33813,7 +34359,7 @@ mod tests {
     /// Restarting tango replays the persisted list through the quiet cache-only
     /// refresh: a finished item from before lands under History (never Running),
     /// the badge stays quiet, the panel stays closed and no reconcile goes out
-    /// (auto-reconcile is Phase 3).
+    /// before the user's first prompt in this serve.
     #[test]
     fn bg_restart_history_is_quiet_and_stays_out_of_running() {
         let mut app = App::new();
@@ -33855,13 +34401,15 @@ mod tests {
             "the persisted items sit under History, not Running: {rows:?}"
         );
         assert_eq!(rows.len(), 3, "one section header, two history rows: {rows:?}");
+        app.handle(Event::Tick, &mut serve);
+        app.handle(Event::Tick, &mut serve);
         assert!(
             serve
                 .sent
                 .iter()
                 .filter_map(|s| serde_json::from_str::<Value>(s).ok())
                 .all(|v| v["cmd"] != "background_reconcile"),
-            "reconcile stays unwired: {:?}",
+            "restart history must not start an automatic turn: {:?}",
             serve.sent
         );
     }
@@ -35247,6 +35795,28 @@ mod tests {
         assert!(app.background_manage);
         app.background_all_dirs = true;
         shot("background-center-history", &mut app);
+
+        // automatic reconciliation: a completion notice, the running count in the badge,
+        // and the visible "processing background results" state (no extra prompt typed)
+        let mut app = bg_armed_app();
+        let mut serve = Serve::mock();
+        app.serve_cwd = Some("/w".into());
+        live_finish(&mut app, &mut serve, "process:a", true);
+        let mut running = bg_item("task:r1", "r1", "bg", "全量回归测试", "/w", "running");
+        running["onComplete"] = json!("continue");
+        app.frame(
+            json!({"type": "background", "event": "started", "item": running,
+                "pendingReconcile": false}),
+            &mut serve,
+        );
+        app.handle(Event::Tick, &mut serve);
+        assert!(app.busy);
+        assert!(
+            app.lines
+                .iter()
+                .any(|l| l.text.contains("正在处理") || l.text.contains("Processing"))
+        );
+        shot("background-center-reconcile", &mut app);
     }
 
     #[test]

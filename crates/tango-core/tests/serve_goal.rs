@@ -104,6 +104,17 @@ impl Serve {
     }
 }
 
+impl Drop for Serve {
+    fn drop(&mut self) {
+        // normal shutdown() already waited: never signal a pid that was reaped
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// An OpenAI-compatible endpoint that ends every turn with "ok". The test makes one turn so the
 /// session holds content: an empty session is removed on exit and cannot be resumed.
 /// The goal's done-check ("目标是否已达成？") is answered NO, so a finished turn auto-continues,

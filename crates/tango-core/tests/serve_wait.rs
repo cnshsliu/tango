@@ -95,6 +95,17 @@ impl Serve {
     }
 }
 
+impl Drop for Serve {
+    fn drop(&mut self) {
+        // normal shutdown() already waited: never signal a pid that was reaped
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// An OpenAI-compatible endpoint: the first request asks for `sleep 2` in bash, every request
 /// after that answers "done". `hits` counts the model round trips.
 fn fake_model(hits: Arc<AtomicUsize>) -> String {

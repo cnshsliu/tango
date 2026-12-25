@@ -60,9 +60,11 @@ The log is append-only; nothing is lost going back.
 returns only its report; `/bg` and `/subagent` work in a separate worktree while you keep typing;
 the Background Center (`/tasks`) gathers all background work — shell processes, `/bg`,
 `/subagent`, task workers — into one panel with running/unread/history sections, a restart-proof
-history and an unread badge; `/stop` stops what you point it at (a `task` worker has no stop
-command, and its row says so instead of claiming a stop). Model roles (`/agents`) put each
-on a model of its own.
+history and an unread badge; a background finish marked `continue` is reconciled by one batched
+model turn at the next safe idle boundary, without needing another "continue" from you (busy
+turns, drafts and dialogs wait; `notify` never starts a turn); `/stop` stops what you point it
+at (a `task` worker has no stop command, and its row says so instead of claiming a stop).
+Model roles (`/agents`) put each on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in
 `~/.tango/tasks.json`, run by `tango task run --loop` (or the launchd wrapper), reported to a

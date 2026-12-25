@@ -2898,7 +2898,8 @@ impl Serve {
         // claimed its own, and one running concurrently wins), this turn claims the pending
         // `continue` completions now. The claim is settled below: marked handled (and the
         // watermark advanced) only when this turn's outcome is recorded as Ok.
-        if self.background.claimed.lock().unwrap_or_else(|p| p.into_inner()).is_none() {
+        if !auto {
+            self.mark_background_prompted();
             let _ = self.claim_background(None, false);
         }
         let r = loop {
@@ -2978,11 +2979,19 @@ impl Serve {
         // The claimed background batch's receipt: recorded only when this turn succeeded and
         // was not interrupted. An error, a content block, an abort or a hook-blocked prompt
         // leaves every uid pending, to be offered again.
+        let bg_interrupted = self.abort.load(Ordering::SeqCst)
+            || matches!(&r, Ok(m) if m["stopReason"].as_str() == Some("aborted"));
         let bg_ok = matches!(
             &r,
-            Ok(m) if m["stopReason"].as_str() != Some("aborted") && !self.abort.load(Ordering::SeqCst)
+            Ok(m) if !matches!(m["stopReason"].as_str(), Some("aborted" | "content_filter" | "error" | "omit_images")) && !bg_interrupted
         );
         self.settle_background(agent, bg_ok);
+        if cmd["reconcile"].is_array() && cmd["waitForOutcome"] == true {
+            self.ok(cmd, json!({
+                "started": true, "batch": cmd["reconcile"],
+                "completed": bg_ok, "interrupted": bg_interrupted
+            }));
+        }
         if !auto {
             match r {
                 Ok(msg) => {
@@ -3937,12 +3946,7 @@ impl Serve {
             }
             _ => {
                 let mut was_queued = false;
-                let mut bg_claimed = false;
-                // The flow lock is held from the busy/queue decision through `tx.send`, and the
-                // background claim is taken under it: a `background_reconcile` on the reader lane
-                // takes the same lock to decide, so a user prompt either sees the reconcile's
-                // claim (and rides its batch) or the reconcile sees this prompt queued/in flight
-                // and declines with "busy" — never two turns, never a lost batch.
+                // Queueing a later prompt must not release the running worker's claim.
                 let mut f = self.flow.lock().unwrap();
                 if name == "prompt" {
                     let text = cmd["text"].as_str().unwrap_or("").to_string();
@@ -3958,22 +3962,9 @@ impl Serve {
                         f.in_flight = true;
                         f.running_text = Some(text);
                     }
-                    // this prompt may claim (or already owns) the pending background batch
-                    bg_claimed = self
-                        .background
-                        .claimed
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .is_some();
                 }
                 let gen = f.gen;
                 let _ = tx.send(Job::Cmd(cmd, gen, was_queued));
-                drop(f);
-                // settled after the send: a worker that emptied the queue meanwhile (its `prompt`
-                // tail) also holds the flow lock, so it cannot miss a queued prompt this way
-                if bg_claimed && was_queued {
-                    self.settle_background_claim();
-                }
             }
         }
     }

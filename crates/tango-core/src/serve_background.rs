@@ -308,6 +308,15 @@ pub fn reconcile_prompt(items: &[BgWorkItem], tails: &BTreeMap<String, String>) 
         if let Some(pid) = item.pid {
             out.push_str(&format!("   pid {pid}\n"));
         }
+        if item.kind == BgKind::Process {
+            let ending = match item.status {
+                BgStatus::Done => "exit 0",
+                BgStatus::Failed => "exited with a non-zero status",
+                BgStatus::Stopped => "stopped by a signal",
+                _ => "exit status unknown",
+            };
+            out.push_str(&format!("   {ending}\n"));
+        }
         let tail = tails.get(&item.uid).map(|t| t.trim()).unwrap_or("");
         if tail.is_empty() {
             out.push_str("   (no output available)\n");
@@ -932,32 +941,34 @@ impl Serve {
         // idle: claim under the flow lock (the same lock `dispatch` holds when it decides
         // whether a user prompt is queued), so a concurrent prompt cannot slip in between the
         // check above and the claim.
-        let claimed = {
-            let f = self.flow.lock().unwrap_or_else(|p| p.into_inner());
-            if f.in_flight || !f.queued.is_empty() {
-                return decline("busy");
-            }
-            self.claim_background(only_ref, true)
-        };
-        let Some((items, claim)) = claimed else {
+        let Some(tx) = self.jobs.lock().unwrap().clone() else { return decline("unavailable") };
+        let mut flow = self.flow.lock().unwrap();
+        if flow.in_flight || !flow.queued.is_empty() {
+            return decline("busy");
+        }
+        let Some((items, claim)) = self.claim_background(only_ref, true) else {
             return decline("notify-only");
         };
         let text = self.reconcile_prompt_for(&items);
-        let uids: Vec<Value> = claim.uids.iter().map(|u| json!(u)).collect();
-        self.ok(
-            cmd,
-            json!({"started": true, "batch": uids, "count": claim.uids.len()}),
-        );
+        let wait = cmd["waitForOutcome"] == true;
         let job = json!({
-            "cmd": "prompt",
-            "text": text,
-            "display": "后台结果处理",
-            "displayKind": "background",
-            "auto": true,
-            "reconcile": uids,
+            "cmd":"prompt", "text":text, "display":"后台结果处理",
+            "displayKind":"background", "auto":true, "reconcile":claim.uids,
+            "id":if wait { cmd["id"].clone() } else { Value::Null },
+            "waitForOutcome":wait
         });
-        self.enqueue_prompt(job);
-        json!({"started": true, "batch": uids})
+        flow.in_flight = true;
+        flow.running_text = Some(text);
+        let gen = flow.gen;
+        if tx.send(Job::Cmd(job, gen, false)).is_err() {
+            flow.in_flight = false;
+            flow.running_text = None;
+            self.background.claimed.lock().unwrap().take();
+            return decline("unavailable");
+        }
+        let data = json!({"started":true,"batch":claim.uids,"count":claim.uids.len()});
+        if !wait { self.ok(cmd, data.clone()); }
+        data
     }
 
     /// `background_mark_read`: clear the unread marker of `uid`, or of every item currently

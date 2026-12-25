@@ -121,6 +121,33 @@ impl Srv {
     }
 }
 
+impl Drop for Srv {
+    fn drop(&mut self) {
+        // normal shutdown() already waited: never signal a pid that was reaped
+        if matches!(self.child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn background_reconcile_waits_for_outcome() {
+    let f = fake();
+    let h = f.home("outcome");
+    let cwd = h.to_string_lossy().into_owned();
+    let mut s = start(&h);
+    assert_eq!(s.cmd(json!({"cmd":"prompt","text":"hello"}))["ok"], true);
+    let (pid, start, end) = started_at("outcome");
+    write_bg_results(&h, &cwd, &[result_line_with(&cwd, pid, start, end, "cargo test", "ONCE-MARK")]);
+    let r = s.cmd(json!({"cmd":"background_reconcile","waitForOutcome":true}));
+    assert_eq!(r["data"]["completed"], true, "{r}");
+    assert_eq!(f.bodies().last().unwrap().matches("ONCE-MARK").count(), 1);
+    s.shutdown();
+    let _ = std::fs::remove_dir_all(h);
+}
+
 /// An OpenAI-compatible endpoint that ends every turn with "ok" (or, on the first request of a
 /// prompt containing `start it`, launches one background `bg_command`). `hits` counts model
 /// requests.

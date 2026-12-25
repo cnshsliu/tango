@@ -1792,28 +1792,12 @@ impl<M: ModelStream, T: ToolExec, E: EventSink, C: ContextSource> Agent<M, T, E,
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
-        let results_note = match self.ctx.serve_background_results(&cwd, self.bg_told_at) {
-            // under a serve: each ended process is announced only when its completion policy
-            // is `continue` (the process's own `onComplete`, coordination's override; a fresh
-            // finish still being recorded counts as continue) — a `notify` process never asks
-            // the model for a turn or a note
-            Some(note) => note.and_then(|n| {
-                let serve = self.ctx.background_serve()?;
-                if !serve.any_continue_results(&cwd, self.bg_told_at) {
-                    return None;
-                }
-                Some(n)
-            }),
-            None => self.ctx.background_results(&cwd, self.bg_told_at),
-        };
-        if let Some(note) = results_note {
-            self.append_wait_note(&note);
-            self.bg_told_at = now_ms;
-        }
-        if let Some(sv) = self.ctx.background_serve() {
-            // the first prompt of this serve: the pending continue completions ride it
-            // (claimed in `prompt_body` before this call); nothing here starts a turn
-            sv.mark_background_prompted();
+        // Serve owns delivery through its claim. Only standalone agents use the legacy note.
+        if self.ctx.background_serve().is_none() {
+            if let Some(note) = self.ctx.background_results(&cwd, self.bg_told_at) {
+                self.append_wait_note(&note);
+                self.bg_told_at = now_ms;
+            }
         }
         // a user prompt that carries a claimed Background Center batch gets the same
         // enumeration a reconcile turn would send (a reconcile claim itself already has it as
