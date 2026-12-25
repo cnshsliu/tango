@@ -6,6 +6,8 @@
 //! noise or a repeat, which lines belong to a `?todos` block. Whether a panel opens, what a line
 //! looks like, and where a click goes stay with the face.
 
+use serde_json::{json, Value};
+
 /// The junk a `?done` may wear at its edges: punctuation, emphasis, a bullet, a tick.
 pub fn is_done_decoration(c: char) -> bool {
     c.is_whitespace()
@@ -233,6 +235,116 @@ pub fn prune_items(lines: &[&str], i: usize) -> (Vec<usize>, usize) {
     (out, j)
 }
 
+/// Drop the real `?choice` blocks (the marker line, its `| preview` lines, the numbered options
+/// and the indented notes under them) from an assistant's text, keeping the question above each
+/// block and every line of ordinary prose. This is the *outgoing* projection: the session file
+/// and the replay keep the text as the model wrote it, but a model that keeps seeing its own
+/// options starts answering them again — and the person already answered. A `?choice` inside a
+/// fenced code block, inline code, or with words after it on the line is prose and stays.
+pub fn strip_choice_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut fence: Option<char> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if let Some(f) = fence {
+            if trimmed.starts_with(f) && trimmed.trim_end().chars().all(|c| c == f || c.is_whitespace()) {
+                fence = None;
+            }
+            out.push(line);
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = trimmed.chars().next();
+            out.push(line);
+            i += 1;
+            continue;
+        }
+        if directive_pos(line, "?choice", true).is_none() {
+            out.push(line);
+            i += 1;
+            continue;
+        }
+        // the marker line itself goes; read the block under it with the chat's own grammar
+        let mut labels: Vec<&str> = Vec::new();
+        let mut skipped = false;
+        let mut end = i + 1;
+        while end < lines.len() {
+            match choice_step(lines[end], skipped, &labels) {
+                Step::Option(l) => {
+                    labels.push(l);
+                    skipped = false;
+                }
+                Step::Skip => skipped = true,
+                Step::Preview(_) | Step::Note(_) => skipped = false,
+                Step::Await => {}
+                Step::Close => break,
+            }
+            end += 1;
+        }
+        // nothing the grammar reads: the line was not a block after all, keep it
+        if labels.is_empty() {
+            out.push(line);
+            i += 1;
+            continue;
+        }
+        // blank lines between the question and the marker belong to the block's padding
+        let mut keep = out.len();
+        while keep > 0 && out[keep - 1].trim().is_empty() {
+            keep -= 1;
+        }
+        out.truncate(keep);
+        if end < lines.len() && !lines[end].trim().is_empty() {
+            // a line of prose closed the block; leave one blank between it and the question
+            out.push("");
+        }
+        i = end;
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+/// The history a model is sent: [`strip_choice_blocks`] over every assistant text block. Nothing
+/// in the session changes; the caller builds this fresh for each request.
+pub fn for_model(messages: &[Value]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|m| {
+            if m["role"] != "assistant" {
+                return m.clone();
+            }
+            let Some(blocks) = m["content"].as_array() else {
+                return m.clone();
+            };
+            if !blocks.iter().any(|b| b["type"] == "text") {
+                return m.clone();
+            }
+            let mut m = m.clone();
+            m["content"] = Value::Array(
+                blocks
+                    .iter()
+                    .map(|b| {
+                        if b["type"] == "text" {
+                            if let Some(t) = b["text"].as_str() {
+                                let cleaned = strip_choice_blocks(t);
+                                if cleaned != t {
+                                    let mut b = b.clone();
+                                    b["text"] = json!(cleaned);
+                                    return b;
+                                }
+                            }
+                        }
+                        b.clone()
+                    })
+                    .collect(),
+            );
+            m
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -450,5 +562,94 @@ mod choice_block_tests {
         // never panic on a shape the caller did not mean
         let block = choice_block("q", &json!(null));
         assert_eq!(block, "q\n\n?choice\n");
+    }
+}
+
+#[cfg(test)]
+mod strip_choice_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A block the model wrote (or the harness's budget gate wrote) loses its marker, its
+    /// preview lines, its options and the notes under them — the question above stays.
+    #[test]
+    fn a_real_block_is_removed_and_the_question_kept() {
+        let text = "我先看了两个方案。\n\n要不要恢复依赖？\n\n?choice\n| 恢复依赖 (3) · 跳过 (12)\n1. 恢复依赖\n   跑 pnpm install，锁文件会更新\n2. 跳过，先跑单测\n3. 跳过，先跑单测\n\n后面的话。";
+        let out = strip_choice_blocks(text);
+        assert_eq!(out, "我先看了两个方案。\n\n要不要恢复依赖？\n\n后面的话。", "{out}");
+        assert!(!out.contains("?choice"));
+        assert!(!out.contains("恢复依赖 (3)"));
+        assert!(!out.contains("1. 恢复依赖"));
+        assert!(!out.contains("锁文件会更新"));
+    }
+
+    /// The harness's own budget block reads the same way.
+    #[test]
+    fn the_budget_block_strips_to_its_question() {
+        let options = json!([
+            {"label": "压缩上下文后继续", "note": "保留最近 20K 原文，其余摘要"},
+            {"label": "换个便宜模型继续"},
+            {"label": "就这样继续（本次不再提醒）"},
+            {"label": "停下，结束这一轮"},
+        ]);
+        let block = choice_block("会话已花 ¥133.00，继续吗？", &options);
+        assert_eq!(strip_choice_blocks(&block), "会话已花 ¥133.00，继续吗？");
+        // and the session text (the very string built here) is untouched by the projection
+        assert!(block.contains("?choice"));
+        assert!(block.contains("1. 压缩上下文后继续"));
+    }
+
+    /// A block at the very end with no prose after it keeps no trailing blank lines.
+    #[test]
+    fn a_trailing_block_leaves_no_dangling_blank_lines() {
+        let text = "选哪个？\n\n?choice\n1. a\n2. b\n3. c\n";
+        assert_eq!(strip_choice_blocks(text), "选哪个？");
+    }
+
+    /// Things that only look like a choice are prose and stay byte for byte.
+    #[test]
+    fn code_and_prose_about_the_marker_are_left_alone() {
+        let fenced = "看这段：\n\n```\n?choice\n1. a\n2. b\n```\n\n就这样。";
+        assert_eq!(strip_choice_blocks(fenced), fenced, "a fenced block is code");
+        let tilde = "~~~md\n?choice\n1. a\n~~~";
+        assert_eq!(strip_choice_blocks(tilde), tilde);
+        for prose in [
+            "用 `?choice` 表示选择",
+            "`?choice`",
+            "?choice 这个标记表示选择",
+            "?choice\n\nnothing numbered follows, just prose.",
+            "前文\n\n?choice\n\n1.ship\n\n后文",
+        ] {
+            assert_eq!(strip_choice_blocks(prose), prose, "prose stays: {prose}");
+        }
+    }
+
+    /// A block closed by prose, then another block after it, both go.
+    #[test]
+    fn several_blocks_in_one_reply_are_all_removed() {
+        let text = "第一问？\n\n?choice\n1. 是\n2. 否\n好，下一个。\n\n第二问？\n?choice\n| x\n1. 甲\n2. 乙\n收尾。";
+        let out = strip_choice_blocks(text);
+        assert_eq!(out, "第一问？\n\n好，下一个。\n\n第二问？\n\n收尾。", "{out}");
+    }
+
+    /// Only assistant text is projected: user text and thinking blocks, tool calls are untouched.
+    #[test]
+    fn for_model_touches_only_assistant_text() {
+        let msgs = vec![
+            json!({"role":"user","content":[{"type":"text","text":"?choice\n1. a"}]}),
+            json!({"role":"assistant","content":[
+                {"type":"thinking","text":"?choice\n1. a"},
+                {"type":"text","text":"要试吗？\n\n?choice\n1. 要\n   会跑测试\n2. 不要"},
+                {"type":"tool_call","id":"c1","name":"bash","input":{"command":"?choice\n1. a"}}
+            ]}),
+            json!({"role":"user","content":[{"type":"tool_result","toolCallId":"c1","content":[{"type":"text","text":"?choice\n1. a"}]}]}),
+        ];
+        let out = for_model(&msgs);
+        assert_eq!(out[0], msgs[0], "user text stays");
+        assert_eq!(out[1]["content"][0], msgs[1]["content"][0], "thinking stays");
+        assert_eq!(out[1]["content"][1]["text"], json!("要试吗？"));
+        assert_eq!(out[1]["content"][2], msgs[1]["content"][2], "tool calls stay");
+        assert_eq!(out[2], msgs[2], "tool results stay");
+        assert_eq!(msgs[1]["content"][1]["text"].as_str().unwrap().contains("?choice\n1. 要"), true, "the input is not mutated");
     }
 }

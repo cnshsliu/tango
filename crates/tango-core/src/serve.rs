@@ -111,6 +111,9 @@ pub struct Serve {
     flow: Shared<Flow>,
     stats: Shared<Stats>,
     pending: Shared<HashMap<u64, mpsc::Sender<bool>>>,
+    /// secret prompts waiting for a `secret_answer` command, keyed like `pending`
+    secret_pending: Shared<HashMap<u64, mpsc::Sender<Option<String>>>>,
+    secret_seq: AtomicU64,
     /// one `editlast` at a time: two rewinds racing would each compute from a session the other rewrites
     edit_last: Mutex<()>,
     req_seq: AtomicU64,
@@ -120,7 +123,8 @@ pub struct Serve {
     project: Option<Value>,
     hygiene_skills: Vec<crate::context::SkillInfo>,
     hygiene_disabled: Shared<Vec<String>>,
-    hygiene_days: f64,
+    /// the idle threshold; /hygiene adjusts it at runtime (←→ on its threshold row)
+    hygiene_days: Shared<f64>,
     mcp_chars: HashMap<String, usize>,
     goal: Shared<Goal>,
     priced: Vec<Value>,
@@ -209,8 +213,9 @@ pub fn sessions_dir() -> std::path::PathBuf {
     crate::paths::tango_dir().join("sessions")
 }
 
-/// An id prefix, the id's last '-' part, or an alias (case-insensitive, whole or prefix);
-/// empty sessions count (a /send target just opened).
+/// An id prefix, the last '-' part (exact, a prefix of it, or extra characters after a
+/// unique last part), or an alias (case-insensitive, whole or prefix); empty sessions
+/// count (a /send target just opened).
 pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let all = SessionStore::list(&sessions_dir(), true);
     let p = prefix.to_lowercase();
@@ -218,9 +223,7 @@ pub fn resolve_session_id(prefix: &str) -> Result<String, String> {
     let mut by_alias: Vec<String> = Vec::new();
     for s in &all {
         let Some(id) = s["id"].as_str() else { continue };
-        if id.starts_with(prefix)
-            || (!prefix.is_empty() && !prefix.contains('-') && id.ends_with(&format!("-{prefix}")))
-        {
+        if crate::session::session_id_answers(id, prefix) {
             hits.push(id.to_string());
         } else if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
             let a = a.to_lowercase();
@@ -344,8 +347,9 @@ pub fn sha1_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, discuss_back, discuss_back_effort, discuss_confirm, discuss_confirmed_prompt, discuss_directive,
-        discuss_exec, discuss_pick_sel, discuss_route, discuss_split,
+        DISCUSS_CONFIRM_EN, DISCUSS_CONFIRM_ZH, Serve, discuss_back, discuss_back_effort,
+        discuss_confirm, discuss_confirmed_prompt, discuss_directive, discuss_exec,
+        discuss_pick_sel, discuss_route, discuss_split,
     };
     use serde_json::{Value, json};
 
@@ -506,13 +510,37 @@ mod tests {
     }
 
     #[test]
-    fn the_discussion_brief_carries_the_verbatim_confirm_row_and_only_that_row_confirms() {
+    fn choice_answers_carry_their_question_without_the_option_list() {
+        let zh = Serve::choice_prompt(true, "要允许哪种访问？", "只读");
+        assert!(zh.contains("要允许哪种访问？") && zh.contains("只读"), "{zh}");
+        assert!(!zh.contains("读写"), "options never enter the prompt: {zh}");
+        let en = Serve::choice_prompt(false, "Which access?", "read-only");
+        assert!(en.contains("Which access?") && en.contains("read-only"), "{en}");
+        assert!(!en.contains("read-write"), "options never enter the prompt: {en}");
+    }
+
+    #[test]
+    fn the_discussion_brief_gates_the_confirm_row_on_a_settled_understanding() {
         for zh in [true, false] {
             let d = discuss_directive(zh);
             let confirm = if zh { DISCUSS_CONFIRM_ZH } else { DISCUSS_CONFIRM_EN };
             assert!(d.contains("?choice"), "{d}");
             assert!(d.contains(confirm), "the row the model must reproduce: {d}");
             assert!(d.contains(if zh { "只读" } else { "read-only" }), "{d}");
+            // the confirm block is tied to having no open questions; while questions remain the
+            // brief forbids it (and forbids a go-ahead option)
+            assert!(
+                d.contains(if zh { "没有任何悬而未决的问题" } else { "nothing is left open" }),
+                "the confirm block needs its condition: {d}"
+            );
+            assert!(
+                d.contains(if zh { "不要输出下面的确认块" } else { "Do not output the confirm block" }),
+                "open questions must suppress the confirm block: {d}"
+            );
+            assert!(
+                d.contains(if zh { "确认动作列为选项" } else { "confirmation as an option" }),
+                "open questions must not get a go-ahead option: {d}"
+            );
             assert!(discuss_confirm(confirm));
             assert!(discuss_confirm(&format!("  {confirm}  ")), "picked text may be padded");
             assert!(!discuss_exec(zh).is_empty());
@@ -641,6 +669,15 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
         .map_err(|e| e.to_string())?
     };
     SessionStore::sweep_empty(&dir, Some(&store.id), 10 * 60_000);
+    // the recycle bin's retention: whatever has been in there 30 days (trashRetentionDays)
+    // goes, off the startup path so it never delays opening a session
+    {
+        let dir = dir.clone();
+        std::thread::spawn(move || {
+            let days = crate::session_index::trash_retention_days();
+            crate::session_index::purge_expired(&dir, days);
+        });
+    }
     let mut moved_from = None;
     let mut cwd = args
         .cwd
@@ -858,15 +895,17 @@ pub(crate) fn discuss_confirm(text: &str) -> bool {
 }
 
 /// The brief every discussion turn carries. The model must not act (read-only backs that
-/// up), must say what it understood and ask whether it got it right, and must end with the
-/// confirm row verbatim — the harness recognises that row, not a paraphrase.
+/// up), must say what it understood, and — only once nothing is left open — ask whether it got
+/// it right and end with the confirm row verbatim (the harness recognises that row, not a
+/// paraphrase). While open questions or contradictions remain it asks those instead: the
+/// confirm row is a closing signal, never a fixed ending.
 pub(crate) fn discuss_directive(zh: bool) -> String {
     if zh {
         format!(
             "[讨论模式 /discuss] 现在不是执行阶段：不要修改任何文件，也不要运行有副作用的命令（只读权限已开启）。\n\
              1. 用你自己的话复述你对用户需求的理解：目标、范围、约束，以及你不确定或觉得矛盾的地方。\n\
-             2. 有必要时提出最关键的 1-3 个澄清问题。\n\
-             3. 结尾必须问“我的理解是否正确？”，并原样输出下面这个 ?choice 块（不要增加或改写选项）：\n\n\
+             2. 如果还有悬而未决的问题或矛盾：提出最关键的 1-3 个疑问，并以这些提问结尾——不要输出下面的确认块，也不要把“理解正确，请执行”或“开始执行”之类的确认动作列为选项。某个疑问有明确的候选答案时，可以把候选答案做成带真实选项的 ?choice（2-4 个）；开放问题直接以文字提问即可。\n\
+             3. 只有当你的理解已经完整、没有任何悬而未决的问题时：结尾才问“我的理解是否正确？”，并原样输出下面这个 ?choice 块（不要增加或改写选项）：\n\n\
              ?choice\n\
              1. {DISCUSS_CONFIRM_ZH}\n\
              \x20  讨论结束，按刚才达成的理解开始执行\n\n\
@@ -876,8 +915,8 @@ pub(crate) fn discuss_directive(zh: bool) -> String {
         format!(
             "[Discussion mode /discuss] This is not the execution stage: change no files and run nothing with side effects (read-only is on).\n\
              1. In your own words, say what you understand of the request: the goal, the scope, the constraints, and anything unclear or contradictory.\n\
-             2. Ask the one to three questions that matter most, if any.\n\
-             3. End by asking \"Did I get that right?\", and reproduce this ?choice block verbatim (no extra or reworded options):\n\n\
+             2. If anything is still unresolved — open questions or contradictions: ask the one to three questions that matter most and end on those questions. Do not output the confirm block below, and do not offer \"go ahead\"/\"understood\"-style confirmation as an option. When a question has concrete candidate answers, put those answers in a ?choice (2-4 options); an open question can simply be asked in prose.\n\
+             3. Only when your understanding is complete and nothing is left open: end by asking \"Did I get that right?\", and reproduce this ?choice block verbatim (no extra or reworded options):\n\n\
              ?choice\n\
              1. {DISCUSS_CONFIRM_EN}\n\
              \x20  End the discussion and act on what we agreed\n\n\
@@ -1153,9 +1192,12 @@ impl Serve {
         let now = now_ms();
         let disabled = self.hygiene_disabled.lock().unwrap().clone();
         let cfg = self.config.lock().unwrap().clone();
+        let days = *self.hygiene_days.lock().unwrap();
+        let td = crate::paths::tango_dir().to_string_lossy().into_owned();
         let mut items: Vec<Value> = Vec::new();
         for k in &self.hygiene_skills {
-            items.push(json!({"kind": "skill", "name": k.name, "enabled": !disabled.contains(&k.name), "days": crate::hygiene::item_age_days(&u, "skills", &k.name, now), "tokens": crate::hygiene::est_tokens(crate::jsstr::len16(&k.name) + crate::jsstr::len16(&k.description) + 8), "stale": false}));
+            let scope = if k.path.starts_with(&td) { "global" } else { "project" };
+            items.push(json!({"kind": "skill", "name": k.name, "enabled": !disabled.contains(&k.name), "days": crate::hygiene::item_age_days(&u, "skills", &k.name, now), "tokens": crate::hygiene::est_tokens(crate::jsstr::len16(&k.name) + crate::jsstr::len16(&k.description) + 8), "stale": false, "description": k.description, "scope": scope, "path": k.path}));
         }
         if let Some(m) = cfg["mcpServers"].as_object() {
             for (name, spec) in m {
@@ -1164,7 +1206,7 @@ impl Serve {
         }
         for it in items.iter_mut() {
             let stale = it["enabled"] == json!(true)
-                && it["days"].as_f64().unwrap_or(0.0) >= self.hygiene_days;
+                && it["days"].as_f64().unwrap_or(0.0) >= days;
             it["stale"] = json!(stale);
         }
         items
@@ -1515,36 +1557,6 @@ impl Serve {
         }));
     }
 
-    fn sessions(&self, cmd: &Value) {
-        let mut list: Vec<Value> = SessionStore::list(&sessions_dir(), false)
-            .into_iter()
-            .filter(|s| s["parent"].is_null())
-            .collect();
-        if cmd["live"] == json!(true) {
-            let live: Vec<String> = crate::session_lock::live_session_locks()
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            list.retain(|s| live.iter().any(|l| Some(l.as_str()) == s["id"].as_str()));
-        }
-        let me = self.st().id.clone();
-        let now = now_ms() as f64;
-        let mut rows: Vec<Value> = list.iter().take(40).map(|s| {
-            let created = s["createdAt"].as_str().unwrap_or("");
-            json!({
-                "id": s["id"], "createdAt": crate::jsstr::take16(created, 16), "ago": crate::session::relative_time(created, now),
-                "branch": s["branch"].as_str().unwrap_or(""), "messages": s["messages"], "cwd": s["cwd"],
-                "name": s["name"].as_str().unwrap_or(""), "topic": s["topic"].as_str().unwrap_or(""), "current": s["id"].as_str() == Some(me.as_str()),
-            })
-        }).collect();
-        // Rust-only field: present just for a session that has one
-        for (r, s) in rows.iter_mut().zip(list.iter()) {
-            if let Some(a) = s["alias"].as_str().filter(|a| !a.is_empty()) {
-                r["alias"] = json!(a);
-            }
-        }
-        self.ok(cmd, json!({"sessions": rows}));
-    }
 }
 
 impl Serve {
@@ -1578,19 +1590,33 @@ impl Serve {
                     for b in m["content"].as_array().unwrap_or(&vec![]) {
                         match b["type"].as_str().unwrap_or("") {
                             "text" if !crate::jsstr::trim(b["text"].as_str().unwrap_or("")).is_empty() => {
-                                let mut it = json!({"kind": role, "text": b["text"]});
-                                if role == "user" {
-                                    if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
-                                        it["display"] = json!(d);
+                                // an old assistant text block may still carry inline think tags
+                                // written before the stream fold split them: the reasoning becomes
+                                // its own thinking item and the answer stays clean
+                                let raw = b["text"].as_str().unwrap_or("");
+                                if role == "assistant" {
+                                    let (thinking, answer) = crate::thinktag::split_text(raw);
+                                    if !crate::jsstr::trim(&thinking).is_empty() {
+                                        items.push(json!({"kind": "thinking", "text": thinking}));
                                     }
-                                    // the message's display kind ("background": a muted harness
-                                    // notice, not a user bubble) drives how a resumed session
-                                    // draws it
-                                    if let Some(k) = e["displayKind"].as_str().filter(|k| !k.is_empty()) {
-                                        it["displayKind"] = json!(k);
+                                    if !crate::jsstr::trim(&answer).is_empty() {
+                                        items.push(json!({"kind": role, "text": answer}));
                                     }
+                                } else {
+                                    let mut it = json!({"kind": role, "text": raw});
+                                    if role == "user" {
+                                        if let Some(d) = e["display"].as_str().filter(|d| !d.is_empty()) {
+                                            it["display"] = json!(d);
+                                        }
+                                        // the message's display kind ("background": a muted
+                                        // harness notice, not a user bubble) drives how a
+                                        // resumed session draws it
+                                        if let Some(k) = e["displayKind"].as_str().filter(|k| !k.is_empty()) {
+                                            it["displayKind"] = json!(k);
+                                        }
+                                    }
+                                    items.push(it);
                                 }
-                                items.push(it);
                             }
                             "image" => items.push(json!({"kind": role, "text": match b["path"].as_str() { Some(p) if !p.is_empty() => format!("[图片 {p}]"), _ => format!("[图片 {}]", b["mimeType"].as_str().unwrap_or("")) }})),
                             "tool_call" => {
@@ -1755,15 +1781,17 @@ impl Serve {
 
     fn hygiene(&self, cmd: &Value) {
         let snoozed = self.config.lock().unwrap()["hygieneSnooze"] == json!(true);
-        self.ok(cmd, json!({"items": self.hygiene_items(), "days": jsnum(self.hygiene_days), "snoozed": snoozed}));
+        self.ok(cmd, json!({"items": self.hygiene_items(), "days": jsnum(*self.hygiene_days.lock().unwrap()), "snoozed": snoozed}));
     }
 
     fn hygiene_snooze(&self, cmd: &Value) {
+        // `snoozed` (default true) lets the manager toggle reminders back on, not only off
+        let snoozed = cmd["snoozed"].as_bool().unwrap_or(true);
         let mut cfg = crate::config::load_config();
-        cfg["hygieneSnooze"] = json!(true);
+        cfg["hygieneSnooze"] = json!(snoozed);
         let _ = crate::config::save_config(&cfg);
-        self.config.lock().unwrap()["hygieneSnooze"] = json!(true);
-        self.ok(cmd, json!({"snoozed": true}));
+        self.config.lock().unwrap()["hygieneSnooze"] = json!(snoozed);
+        self.ok(cmd, json!({"snoozed": snoozed}));
     }
 }
 
@@ -1822,6 +1850,15 @@ fn release_cwd_lock(file: &std::path::Path) {
     }
 }
 
+/// Files that belong to a session besides its log: its checkpoints under
+/// `~/.tango/snapshots/<id>/` and its goal file `~/.tango/goal/<id>.json`. Removed when
+/// `/exit --purge` deletes the session for good, so no orphan is left behind.
+fn remove_session_sidecars(session_id: &str) {
+    let home = crate::paths::tango_dir();
+    let _ = std::fs::remove_dir_all(home.join("snapshots").join(session_id));
+    let _ = std::fs::remove_file(home.join("goal").join(format!("{session_id}.json")));
+}
+
 /// MCP servers from config, bridged as tools: (tools, chars per server for hygiene).
 fn connect_mcp(
     cfg: &Value,
@@ -1868,8 +1905,10 @@ fn connect_mcp(
 /// Jobs for the worker thread (the serial queue).
 pub enum Job {
     Cmd(Value, u64, bool),
-    /// close: SessionEnd hooks, then (for `shutdown`) answer and exit
-    End(String, Option<Value>),
+    /// close: SessionEnd hooks, then (for `shutdown`) answer and exit. The third field is the
+    /// session's fate on the way out: `Some("trash")` moves its file to the recycle bin,
+    /// `Some("purge")` deletes it — after the session is closed and its lock released.
+    End(String, Option<Value>, Option<String>),
     /// signalled when the queue reaches it (the /loop timer re-arms after its tick ran)
     Notify(mpsc::Sender<()>),
     /// a keep-alive ask on the worker (session warming)
@@ -1921,6 +1960,9 @@ pub fn run(mut args: Args) -> i32 {
     let _ = resumed_at_open;
     let store = Arc::new(Mutex::new(store));
     let mut perm = PermState::new(&mode);
+    // `/plan on` carried across a `/restart`: the fresh serve starts in plan mode; the TUI's
+    // badge comes from hello's `plan` field. Anything else (unset, "0", garbage) is off.
+    perm.plan = plan_env_on(std::env::var("TANGO_PLAN").ok().as_deref());
     perm.rules = config["permissions"]["allow"]
         .as_array()
         .map(|a| {
@@ -2044,6 +2086,8 @@ pub fn run(mut args: Args) -> i32 {
             ..Default::default()
         })),
         pending: Default::default(),
+        secret_pending: Default::default(),
+        secret_seq: AtomicU64::new(0),
         edit_last: Mutex::new(()),
         req_seq: AtomicU64::new(0),
         config: Arc::new(Mutex::new(config.clone())),
@@ -2052,7 +2096,7 @@ pub fn run(mut args: Args) -> i32 {
         project,
         hygiene_skills,
         hygiene_disabled: Arc::new(Mutex::new(hygiene_disabled)),
-        hygiene_days,
+        hygiene_days: Arc::new(Mutex::new(hygiene_days)),
         mcp_chars,
         goal: Arc::new(Mutex::new(Goal {
             max_rounds: 20,
@@ -2131,7 +2175,7 @@ impl Serve {
             "staleSnapshots": {"sessions": stale.len(), "bytes": bytes, "days": crate::git_snapshot::STALE_SESSION_MS / 86_400_000},
             "snapshotAsk": cfg["snapshotAsk"] != json!(false), "model": model["id"], "modelHome": home, "cwd": cwd,
             "branch": meta["branch"].as_str().unwrap_or(""), "sessionName": meta["name"].as_str().unwrap_or(""),
-            "mode": mode, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
+            "mode": mode, "plan": self.perm.lock().unwrap().plan, "effort": effort.unwrap_or_else(|| "off".into()), "efforts": crate::reasoning::efforts_for(&model),
             "discuss": self.live.lock().unwrap().discuss,
             "modelBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["model"].as_str()),
             "effortBefore": self.live.lock().unwrap().discuss_route.as_ref().and_then(|r| r["effort"].as_str()),
@@ -2406,9 +2450,36 @@ impl Serve {
         })
     }
 
+    /// The `ask_secret` tool's ask: a `secret_request` frame, answered by a `secret_answer`
+    /// command (a string value, or null/empty when cancelled). Blocking, like `ask_fn`.
+    fn ask_secret_fn(self: &Arc<Self>) -> crate::host::SecretAskFn {
+        let sv = self.clone();
+        Arc::new(move |name: &str, prompt: &str| {
+            let request = sv.secret_seq.fetch_add(1, Ordering::SeqCst) + 1;
+            let (tx, rx) = mpsc::channel();
+            sv.secret_pending.lock().unwrap().insert(request, tx);
+            sv.out.send(json!({
+                "type": "secret_request",
+                "request": request,
+                "name": name,
+                "prompt": if prompt.is_empty() { Value::Null } else { json!(prompt) },
+            }));
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(v) => break v,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !sv.abort.load(Ordering::SeqCst) => {}
+                    Err(_) => break None,
+                }
+            }
+        })
+    }
+
     fn deny_pending(&self) {
         for (_, tx) in self.pending.lock().unwrap().drain() {
             let _ = tx.send(false);
+        }
+        for (_, tx) in self.secret_pending.lock().unwrap().drain() {
+            let _ = tx.send(None);
         }
     }
 }
@@ -2584,15 +2655,26 @@ impl Serve {
         }))
     }
 
+/// The user-facing answer for a `?choice` stays the bare label in the session's display
+/// field; this is the *model-facing* prompt: the question and the chosen/typed answer
+/// travel together, with no option list copied into the conversation.
+fn choice_prompt(zh: bool, question: &str, answer: &str) -> String {
+    if zh {
+        format!("我回答的问题是：{question}\n我的回答：{answer}")
+    } else {
+        format!("The question I am answering: {question}\nMy answer: {answer}")
+    }
+}
+
 /// What the model is actually asked while /discuss is on. The person's own words are the
     /// display either way: the discussion brief rides in front of them, and the confirm line
     /// becomes the execution brief (and ends the discussion).
-    fn discuss_rewrite(&self, text: String) -> String {
+    fn discuss_rewrite(&self, text: String, answer: &str) -> String {
         if !self.live.lock().unwrap().discuss {
             return text;
         }
         let zh = self.ui("zh", "en") == "zh";
-        if discuss_confirm(&text) {
+        if discuss_confirm(answer) {
             let borrowed = self.live.lock().unwrap().model["id"].as_str().unwrap_or("").to_string();
             let ended = self.end_discuss();
             let decision = ended.as_ref().map(|_| ()).map_err(|e| e.clone());
@@ -2706,10 +2788,18 @@ impl Serve {
         // person answers it the way they answer any other: with their next message. Three of the
         // four answers are things they do themselves (`/compact`, `/model`, stop); "continue
         // anyway" is the one the harness has to honor, and honoring it means remembering it.
-        self.note_budget_answer(&text);
+        // A choice answer may arrive with the question that prompted it. Keep the bare answer
+        // for the budget/discuss controls, and give the model the pairing explicitly so a
+        // later compaction cannot leave an answer floating without its question.
+        let answer = text.clone();
+        let text = match cmd["choiceQuestion"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
+            Some(q) => Self::choice_prompt(self.ui("zh", "en") == "zh", q, &text),
+            None => text,
+        };
+        self.note_budget_answer(&answer);
         // /discuss rewrites what the model is asked (the person's words stay the display):
         // a discussion turn while it is on, an execution turn on the confirm line
-        let text = self.discuss_rewrite(text);
+        let text = self.discuss_rewrite(text, &answer);
         self.merge_inbox();
         self.receive_mail();
         self.live.lock().unwrap().system_suffix = self.perm.lock().unwrap().plan.then(|| "\n# Plan mode\n当前处于 plan 模式：只做研究和计划，不要尝试写入或执行修改；产出清晰执行计划，等用户批准后 /plan off 再执行。".to_string());
@@ -3176,6 +3266,7 @@ impl Serve {
                     || self.tool_cmds(cmd, other)
                     || self.more_cmds(cmd, other)
                     || self.session_cmds(cmd, other)
+                    || self.manager_cmds(cmd, other)
                     || self.setting(cmd, other)
                     || self.config_cmds(cmd, other)
                     || self.dir_cmds(cmd, other)
@@ -3223,7 +3314,11 @@ const IMMEDIATE: &[&str] = &[
     "hygiene",
     "hygiene_set",
     "hygiene_close_all",
+    "hygiene_open_all",
+    "hygiene_days",
     "hygiene_snooze",
+    "cleanup_plan",
+    "cleanup_run",
     "config_show",
     "trust_status",
     "set_trust",
@@ -3350,6 +3445,7 @@ fn run_serve(
         mcp: mcp.clone(),
         sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
         task: Some(crate::host::task_runner(sub)),
+        ask_secret: Some(sv.ask_secret_fn()),
         readonly: false,
     };
     let mut bus = HostBus::new(
@@ -3449,7 +3545,7 @@ fn run_serve(
                 f.gen += 1;
             }
             sv2.stop_loop();
-            let _ = tx2.send(Job::End("sigterm".into(), None));
+            let _ = tx2.send(Job::End("sigterm".into(), None, None));
         });
     }
     let svw = sv.clone();
@@ -3457,6 +3553,8 @@ fn run_serve(
     let cleanup = move || {
         crate::session_lock::release_session_lock(&svc.st().id);
         release_cwd_lock(&lock_file);
+        // nothing started by this session's bash background calls may outlive it
+        crate::processes::stop_all(crate::processes::STOP_ALL_GRACE_MS);
         for t in mcp.lock().unwrap().iter() {
             t.server.stop();
         }
@@ -3513,7 +3611,7 @@ fn run_serve(
                 }
                 Job::Warm => svw.warm(&mut agent),
                 Job::Predict => svw.predict(),
-                Job::End(reason, id) => {
+                Job::End(reason, id, discard) => {
                     // P0-3: the session's bill, so a long session ends by saying what it cost
                     // rather than leaving the number to the provider's statement. Only when
                     // something was actually spent, and never for an unpriced model (a confident
@@ -3535,6 +3633,21 @@ fn run_serve(
                     }
                     agent.end(&reason);
                     cleanup();
+                    // `/exit --discard` / `/exit --purge`: the session is closed and its lock
+                    // released, so the file can be trashed or deleted now
+                    if let Some(fate) = discard {
+                        let sid = svw.st().id.clone();
+                        let dir = sessions_dir();
+                        let done = if fate == "purge" {
+                            crate::session_index::purge_sessions(&dir, std::slice::from_ref(&sid))
+                                .map(|_| remove_session_sidecars(&sid))
+                        } else {
+                            crate::session_index::trash(&dir, std::slice::from_ref(&sid)).map(|_| ())
+                        };
+                        if let Err(e) = done {
+                            svw.out.send(json!({"type": "error", "message": format!("session {fate}: {e}")}));
+                        }
+                    }
                     if let Some(id) = id {
                         svw.out
                             .send(json!({"type": "result", "id": id, "ok": true, "data": {}}));
@@ -3548,7 +3661,7 @@ fn run_serve(
     sv.read_loop(&tx);
     sv.warming.lock().unwrap().closing = true;
     sv.stop_loop();
-    let _ = tx.send(Job::End("eof".into(), None));
+    let _ = tx.send(Job::End("eof".into(), None, None));
     let _ = worker.join();
     0
 }
@@ -3568,6 +3681,9 @@ impl Serve {
         if let Some(text) = model_note {
             self.notice(text);
         }
+        if let Some((zh, en)) = crate::gateways::hub_key_notice() {
+            self.notice(self.ui(&zh, &en));
+        }
         let idle: Vec<Value> = self
             .hygiene_items()
             .into_iter()
@@ -3575,7 +3691,7 @@ impl Serve {
             .collect();
         if !idle.is_empty() && cfg["hygieneSnooze"] != json!(true) {
             let tok: u64 = idle.iter().map(|i| i["tokens"].as_u64().unwrap_or(0)).sum();
-            let (n, d) = (idle.len(), jsnum(self.hygiene_days));
+            let (n, d) = (idle.len(), jsnum(*self.hygiene_days.lock().unwrap()));
             self.notice(self.ui(&format!("🧹 {n} 项技能/MCP 已 ≥{d} 天未使用，约 {tok} token 随每次请求携带 · /hygiene 查看或一键关闭"), &format!("🧹 {n} skill(s)/MCP unused for ≥{d} days, ~{tok} tokens riding every request · /hygiene to review or close them")));
         }
         let rescued = std::env::var("TANGO_LAUNCH_NOTICE")
@@ -3660,16 +3776,25 @@ impl Serve {
         });
     }
 
-    /// The 2s idle poll: /send mail and queued briefs land while no turn runs.
+    /// The 2s idle poll: /send mail and queued briefs land while no turn runs, and every ~20s
+    /// the scheduler tick starts the due tasks if no other tango is already on them.
     fn idle_poll(self: Arc<Self>) {
-        std::thread::spawn(move || loop {
-            std::thread::sleep(std::time::Duration::from_millis(2000));
-            if !self.flow.lock().unwrap().in_flight {
-                self.adopt_goal_file(true);
-                self.receive_mail();
-                self.merge_inbox();
+        std::thread::spawn(move || {
+            let mut ticks = 0u32;
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                if !self.flow.lock().unwrap().in_flight {
+                    self.adopt_goal_file(true);
+                    self.receive_mail();
+                    self.merge_inbox();
+                }
+                self.check_subtasks();
+                ticks += 1;
+                if ticks >= 10 {
+                    ticks = 0;
+                    crate::scheduler::tick();
+                }
             }
-            self.check_subtasks();
         });
     }
 
@@ -3744,6 +3869,17 @@ impl Serve {
     }
 }
 
+/// TANGO_PLAN values that mean `/plan on`; everything else is off.
+fn plan_env_on(raw: Option<&str>) -> bool {
+    raw.map(|s| {
+        matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes"
+        )
+    })
+    .unwrap_or(false)
+}
+
 impl Serve {
     /// stdin → the two lanes, until EOF.
     fn read_loop(self: &Arc<Self>, tx: &mpsc::Sender<Job>) {
@@ -3813,7 +3949,13 @@ impl Serve {
                 self.interrupt();
                 let reason = cmd["reason"].as_str().unwrap_or("exit").to_string();
                 let id = cmd.get("id").filter(|v| !v.is_null()).cloned();
-                let _ = tx.send(Job::End(reason, id));
+                // `discard`: what happens to this session's file once it is closed —
+                // "trash" moves it to the recycle bin, "purge" deletes it (anything else: keep)
+                let discard = cmd["discard"]
+                    .as_str()
+                    .filter(|d| matches!(*d, "trash" | "purge"))
+                    .map(String::from);
+                let _ = tx.send(Job::End(reason, id, discard));
             }
             "interrupt" => {
                 self.interrupt();
@@ -3923,6 +4065,19 @@ impl Serve {
                     let _ = tx.send(allow);
                 }
             }
+            "secret_answer" => {
+                let req = cmd["request"]
+                    .as_f64()
+                    .map(|n| n as u64)
+                    .or_else(|| cmd["request"].as_str().and_then(|s| s.parse().ok()));
+                if let Some(tx) = req.and_then(|r| self.secret_pending.lock().unwrap().remove(&r)) {
+                    let value = cmd["value"]
+                        .as_str()
+                        .filter(|v| !v.trim().is_empty())
+                        .map(String::from);
+                    let _ = tx.send(value);
+                }
+            }
             n if IMMEDIATE.contains(&n) => {
                 self.handle_immediate(&cmd, n);
                 self.check_subtasks_later();
@@ -3978,6 +4133,8 @@ mod background;
 mod cmds;
 #[path = "serve_more.rs"]
 mod more;
+#[path = "serve_manager.rs"]
+mod manager;
 #[path = "serve_sessions.rs"]
 mod sessions_cmds;
 #[path = "serve_tasks.rs"]
@@ -4017,3 +4174,19 @@ mod signal {
 }
 #[path = "serve_predict.rs"]
 mod predict;
+
+#[cfg(test)]
+mod plan_env_tests {
+    use super::plan_env_on;
+
+    #[test]
+    fn restart_plan_flag_reads_truthy_values_only() {
+        for v in ["1", "on", "ON", " true ", "yes"] {
+            assert!(plan_env_on(Some(v)), "{v:?} keeps plan on");
+        }
+        for v in ["", "0", "off", "false", "no", "garbage"] {
+            assert!(!plan_env_on(Some(v)), "{v:?} is plan off");
+        }
+        assert!(!plan_env_on(None));
+    }
+}

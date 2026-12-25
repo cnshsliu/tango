@@ -41,6 +41,42 @@ pub const GATEWAYS: &[Gateway] = &[
     },
 ];
 
+/// The two hub sources whose model catalog tango fetches automatically once their key is set:
+/// (key variable, hub host), in the order the startup notice names them.
+const HUB_KEYS: [(&str, &str); 2] = [
+    ("HUB_RUAARA_API_KEY", "hub.ruaara.com"),
+    ("HUB_TKNET_API_KEY", "hub.tknet.ai"),
+];
+
+/// The startup notice when a hub key is found: which hubs will load their models on their own.
+/// `(zh, en)`; `None` when neither hub key is set.
+pub fn hub_key_notice() -> Option<(String, String)> {
+    let found: Vec<(&str, &str)> = HUB_KEYS
+        .iter()
+        .copied()
+        .filter(|(env, _)| {
+            crate::env_file::env_value(env).is_some_and(|v| !v.trim().is_empty())
+        })
+        .collect();
+    if found.is_empty() {
+        return None;
+    }
+    let envs: Vec<&str> = found.iter().map(|(e, _)| *e).collect();
+    let hosts: Vec<&str> = found.iter().map(|(_, h)| *h).collect();
+    Some((
+        format!(
+            "检测到环境变量 {} — 将自动从 {} 加载模型",
+            envs.join("、"),
+            hosts.join(" / ")
+        ),
+        format!(
+            "Found env {} — will load models from {} automatically",
+            envs.join(", "),
+            hosts.join(" / ")
+        ),
+    ))
+}
+
 pub fn gateways() -> Vec<Gateway> {
     if let Ok(raw) = std::env::var("TANGO_GATEWAYS_JSON") {
         if let Ok(v) = serde_json::from_str::<Vec<Value>>(&raw) {
@@ -88,12 +124,12 @@ pub fn key_help(env: &str) -> Option<String> {
     let env_file = crate::paths::env_file_path();
     Some(if g.site.is_empty() {
         format!(
-            "set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            "set it as an environment variable (export {env}=...), put {env}=... in a .env in the project folder, or add a line {env}=... to {}",
             env_file.display()
         )
     } else {
         format!(
-            "create a key at {} and set it as an environment variable (export {env}=...) or add a line {env}=... to {}",
+            "create a key at {} and set it as an environment variable (export {env}=...), put {env}=... in a .env in the project folder, or add a line {env}=... to {}",
             g.site,
             env_file.display()
         )
@@ -229,6 +265,9 @@ pub fn catalog_specs() -> Vec<Value> {
             if let Some(cost) = meta.and_then(|m| price_from_meta(m, rate)) {
                 spec["cost"] = cost;
             }
+            if meta.is_some_and(vision_from_meta) {
+                spec["vision"] = json!(true);
+            }
             out.push(spec);
         }
     }
@@ -276,6 +315,12 @@ pub fn limits_from_meta(m: &Value) -> (Option<u64>, Option<u64>) {
         m["meta"]["context_window"].as_u64(),
         m["max_output_tokens"].as_u64(),
     )
+}
+
+/// The pricing row's `meta.vision` flag. Absent or not `true` means unmarked — tango still
+/// sends images, and the TUI only skips the "not marked vision-capable" notice when this is set.
+pub fn vision_from_meta(m: &Value) -> bool {
+    m["meta"]["vision"].as_bool() == Some(true)
 }
 
 /// The pricing endpoint for a gateway.
@@ -470,6 +515,8 @@ mod tests {
         let (window, max_out) = limits_from_meta(&m);
         assert_eq!(window, Some(1_048_576));
         assert_eq!(max_out, Some(128_000));
+        assert!(vision_from_meta(&m), "the pricing row's meta.vision is the mark");
+        assert!(!vision_from_meta(&json!({"type":"llm"})));
     }
 
     /// An image model, or a row with no price at all, yields no table rather than a zero one:
@@ -648,6 +695,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Ruaara's pricing feed already sets `meta.vision`; the live catalog row has to carry it
+    /// or the TUI treats a vision model as unmarked (`ruaara/deepseek-v4.1-flash-1214-test`).
+    #[test]
+    fn catalog_specs_copy_vision_from_pricing_meta() {
+        let dir = std::env::temp_dir().join(format!("tango-gw-rs-vision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let prev = std::env::var_os("TANGO_HOME");
+        std::env::set_var("TANGO_HOME", &dir);
+        std::fs::write(
+            cache_file(),
+            r#"{
+ "ruaara": {
+  "fetchedAt": "2026-12-20T00:00:00.000Z",
+  "ids": ["deepseek-v4.1-flash-1214-test", "text-only-chat"],
+  "meta": {
+   "deepseek-v4.1-flash-1214-test": {
+    "type": "llm",
+    "max_output_tokens": 128000,
+    "meta": {"context_window": 1048576, "vision": true}
+   },
+   "text-only-chat": {
+    "type": "llm",
+    "meta": {"context_window": 128000}
+   }
+  }
+ }
+}"#,
+        )
+        .unwrap();
+        let specs = catalog_specs();
+        let vision = specs
+            .iter()
+            .find(|m| m["id"] == "ruaara/deepseek-v4.1-flash-1214-test")
+            .expect("the test id is in the catalog");
+        assert_eq!(vision["vision"], true, "pricing meta.vision becomes the catalog mark");
+        let text = specs
+            .iter()
+            .find(|m| m["id"] == "ruaara/text-only-chat")
+            .expect("the unmarked id stays listed");
+        assert!(
+            text.get("vision").is_none() || text["vision"] != true,
+            "no vision flag when the pricing row omitted it: {text}"
+        );
+        match prev {
+            Some(v) => std::env::set_var("TANGO_HOME", v),
+            None => std::env::remove_var("TANGO_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A stale catalog and a source that never answers: the cache-only read returns at once
     /// with the old ids, and the background fetch it starts writes the next ones.
     #[test]
@@ -698,6 +797,49 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the background fetch never landed");
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup notice names the hub keys that are set — both, one, or none.
+    #[test]
+    fn hub_keys_found_give_the_startup_notice() {
+        let _g = crate::ENV_MUTEX.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("tango-hub-notice-rs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = [
+            "TANGO_HOME",
+            "TANGO_ENV_FROM_FILE",
+            "HUB_TKNET_API_KEY",
+            "HUB_RUAARA_API_KEY",
+        ];
+        let saved: Vec<_> = names
+            .iter()
+            .map(|k| ((*k).to_string(), std::env::var_os(k)))
+            .collect();
+        std::env::set_var("TANGO_HOME", &dir);
+        std::env::remove_var("TANGO_ENV_FROM_FILE");
+        std::env::remove_var("HUB_TKNET_API_KEY");
+        std::env::remove_var("HUB_RUAARA_API_KEY");
+        assert!(hub_key_notice().is_none(), "no hub key: no notice");
+        std::env::set_var("HUB_TKNET_API_KEY", "sk-tg-one");
+        let (zh, en) = hub_key_notice().unwrap();
+        assert!(en.contains("Found env HUB_TKNET_API_KEY"), "{en}");
+        assert!(en.contains("load models from hub.tknet.ai automatically"), "{en}");
+        assert!(!en.contains("HUB_RUAARA_API_KEY") && !en.contains("hub.ruaara.com"), "{en}");
+        assert!(zh.contains("HUB_TKNET_API_KEY") && zh.contains("hub.tknet.ai"), "{zh}");
+        std::env::set_var("HUB_RUAARA_API_KEY", "sk-tg-two");
+        let (_, both) = hub_key_notice().unwrap();
+        assert_eq!(
+            both,
+            "Found env HUB_RUAARA_API_KEY, HUB_TKNET_API_KEY — will load models from hub.ruaara.com / hub.tknet.ai automatically"
+        );
         for (k, v) in saved {
             match v {
                 Some(v) => std::env::set_var(k, v),

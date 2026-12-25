@@ -97,6 +97,12 @@ export class Session {
             const brief = parseBrief(t.call);
             if (brief) t.text = brief;
           }
+        } else if (ev.type === 'reset') {
+          // the attempt died mid-stream on a hub that retries one (transport.rs) and the request
+          // is going out again: nothing it showed is part of the answer, and the calls it had
+          // started never ran (the `retry` frame right after says what happened)
+          this.stream = { text: '', thinking: '' };
+          this.lines = this.lines.filter((l) => !(l.kind === 'tool' && l.status === 'running'));
         }
         break;
       }

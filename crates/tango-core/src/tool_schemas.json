@@ -412,6 +412,10 @@
             "readonly",
             "auto"
           ]
+        },
+        "timeoutMinutes": {
+          "type": "number",
+          "description": "Optional wall-clock limit for one run, greater than 0 and at most 1440 minutes"
         }
       },
       "required": [
@@ -480,6 +484,26 @@
       "required": [
         "op",
         "path"
+      ]
+    }
+  },
+  {
+    "name": "ask_secret",
+    "description": "Ask the user to type a secret (an API key or token) into a masked prompt in the TUI and save it to ~/.tango/env under the given variable name. The value never shows up in the transcript, logs or your context: only the variable name comes back, so you can reference it as apiKey in ~/.tango/local-models.json or models.json (e.g. \"LOCAL_192_168_1_20_11434_API_KEY\") and retry. Use when a local service answers 401/403 or needs a key. Without an interactive TUI client it fails and the user must run /secret themselves.",
+    "input": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Environment variable name to store it under: letters, digits and _, e.g. LOCAL_192_168_1_20_11434_API_KEY"
+        },
+        "prompt": {
+          "type": "string",
+          "description": "One line shown to the user: which service/host this key is for"
+        }
+      },
+      "required": [
+        "name"
       ]
     }
   }

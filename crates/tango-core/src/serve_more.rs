@@ -126,6 +126,8 @@ impl Serve {
             }
             "hygiene_set" => self.hygiene_set(cmd),
             "hygiene_close_all" => self.hygiene_close_all(cmd),
+            "hygiene_open_all" => self.hygiene_open_all(cmd),
+            "hygiene_days" => self.hygiene_set_days(cmd),
             "flow" => {
                 let want = crate::jsstr::trim(&arg(cmd, "on")).to_string();
                 if !want.is_empty() {
@@ -777,6 +779,62 @@ impl Serve {
         c["mcpServers"] = s;
         drop(c);
         self.ok(cmd, json!({"closed": idle.len(), "restart": touched}));
+    }
+
+    /// The manager's "reopen all closed": every skill in `disabledSkills` and every MCP server
+    /// switched off comes back. The mirror of `hygiene_close_all`, same restart caveat.
+    fn hygiene_open_all(&self, cmd: &Value) {
+        let cfg = crate::config::load_config();
+        let list: Vec<String> = cfg["disabledSkills"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let opened_skills = list.len();
+        let mut servers = cfg["mcpServers"].as_object().cloned().unwrap_or_default();
+        let mut opened_mcp = 0;
+        for (_, spec) in servers.iter_mut() {
+            if spec["enabled"] == json!(false) {
+                spec["enabled"] = json!(true);
+                opened_mcp += 1;
+            }
+        }
+        let s = Value::Object(servers);
+        let _ = crate::config::update_config(|m| {
+            m.insert("disabledSkills".into(), json!(Vec::<String>::new()));
+            m.insert("mcpServers".into(), s.clone());
+        });
+        let mut c = self.config.lock().unwrap();
+        c["disabledSkills"] = json!(Vec::<String>::new());
+        c["mcpServers"] = s;
+        drop(c);
+        self.hygiene_disabled.lock().unwrap().clear();
+        self.ok(
+            cmd,
+            json!({"opened": opened_skills + opened_mcp, "restart": opened_mcp > 0}),
+        );
+    }
+
+    /// `/hygiene`'s threshold row (←→): set `hygieneDays` at runtime, 1–365. Answers with the
+    /// full hygiene payload so the picker refreshes in the same round trip.
+    fn hygiene_set_days(&self, cmd: &Value) {
+        let days = cmd["days"].as_f64().unwrap_or(0.0);
+        if !(1.0..=365.0).contains(&days) || days.fract() != 0.0 {
+            return self.fail(cmd, "hygiene: days must be a whole number 1–365");
+        }
+        let _ = crate::config::update_config(|m| {
+            m.insert("hygieneDays".into(), json!(days as i64));
+        });
+        *self.hygiene_days.lock().unwrap() = days;
+        self.config.lock().unwrap()["hygieneDays"] = json!(days as i64);
+        let snoozed = self.config.lock().unwrap()["hygieneSnooze"] == json!(true);
+        self.ok(
+            cmd,
+            json!({"items": self.hygiene_items(), "days": jsnum(days), "snoozed": snoozed}),
+        );
     }
 }
 

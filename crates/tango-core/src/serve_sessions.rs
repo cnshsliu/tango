@@ -63,7 +63,18 @@ impl Serve {
                     Ok(other) => {
                         let mut lines: Vec<String> = Vec::new();
                         for m in other.all_visible_messages() {
-                            let t = text_of(&m, " ");
+                            let raw = text_of(&m, " ");
+                            let t = if m["role"] == "assistant" {
+                                // old blocks may still carry inline think tags: preview the answer
+                                let (thinking, answer) = crate::thinktag::split_text(&raw);
+                                if crate::jsstr::trim(&answer).is_empty() {
+                                    thinking
+                                } else {
+                                    answer
+                                }
+                            } else {
+                                raw
+                            };
                             if crate::jsstr::trim(&t).is_empty() {
                                 continue;
                             }
@@ -382,10 +393,21 @@ impl Serve {
             let role = e["message"]["role"].as_str().unwrap_or("");
             for b in e["message"]["content"].as_array().unwrap_or(&vec![]) {
                 match b["type"].as_str() {
-                    Some("text") => lines.push(format!(
-                        "{tag} {role}: {}",
-                        b["text"].as_str().unwrap_or("")
-                    )),
+                    Some("text") => {
+                        let raw = b["text"].as_str().unwrap_or("");
+                        // an old assistant block may keep inline think tags; show them apart
+                        if role == "assistant" {
+                            let (thinking, answer) = crate::thinktag::split_text(raw);
+                            if !thinking.is_empty() {
+                                lines.push(format!("{tag} {role} (thinking): {thinking}"));
+                            }
+                            if !answer.is_empty() {
+                                lines.push(format!("{tag} {role}: {answer}"));
+                            }
+                        } else {
+                            lines.push(format!("{tag} {role}: {raw}"));
+                        }
+                    }
                     Some("tool_call") => lines.push(format!(
                         "{tag} tool {}: {}",
                         b["name"].as_str().unwrap_or(""),

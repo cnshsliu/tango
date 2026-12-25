@@ -22,7 +22,7 @@ pub fn expand_headers(headers: &Value) -> Result<Vec<(String, String)>, String> 
                 match crate::env_file::env_value(name) {
                     Some(val) => val,
                     None => {
-                        err = Some(format!("header {k}: environment variable {name} is not set (export it, or add it to ~/.tango/env)"));
+                        err = Some(format!("header {k}: environment variable {name} is not set (export it, add it to ~/.tango/env, or put it in the project's .env)"));
                         String::new()
                     }
                 }

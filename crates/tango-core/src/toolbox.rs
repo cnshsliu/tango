@@ -157,13 +157,15 @@ pub fn execute(
         "process_stop" => tools::process_stop_tool(&s("id")),
         "process_list" => tools::process_list_tool(),
         "schedule_list" => tools::schedule_list_tool(),
-        "schedule_create" => tools::schedule_create_tool(
-            &s("name"),
-            &s("every"),
-            &s("prompt"),
-            i["mode"].as_str().unwrap_or("readonly"),
-            cwd,
-        ),
+        "schedule_create" => {
+            match crate::scheduler::task_timeout(i) {
+                Err(e) => tools::error(e),
+                Ok(timeout) => tools::schedule_create_tool(
+                    &s("name"), &s("every"), &s("prompt"),
+                    i["mode"].as_str().unwrap_or("readonly"), cwd, timeout,
+                ),
+            }
+        },
         "schedule_remove" => tools::schedule_remove_tool(&s("name")),
         "lsp" => crate::lsp::lsp_tool(cwd, i),
         _ => return None,

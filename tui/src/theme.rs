@@ -106,6 +106,20 @@ impl Theme {
         }
     }
 
+    /// A clickable markdown link: a filled accent chip, not just coloured text, so it
+    /// catches the eye whatever the line's own tone (the user bubble is cyan already).
+    pub fn link(self) -> Style {
+        let (fg, bg) = if self.light {
+            (Color::White, Color::Blue)
+        } else {
+            (Color::Black, Color::Cyan)
+        };
+        Style::new()
+            .fg(fg)
+            .bg(bg)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    }
+
     pub fn style(self, tone: Tone) -> Style {
         match (self.light, tone) {
             (_, Tone::Muted) => Style::new().fg(Color::DarkGray),
@@ -170,6 +184,20 @@ mod tests {
         // and the badge still fills — that is what separates the two
         let s = Theme::dark().style(Tone::Badge);
         assert!(s.bg.is_some());
+    }
+
+    /// A markdown link is a filled chip — fg and bg set, bold and underlined — so it
+    /// stands out from body text and from the cyan user bubble alike, in both themes.
+    #[test]
+    fn link_style_fills_its_background_and_underlines() {
+        for theme in [Theme::dark(), Theme::light()] {
+            let s = theme.link();
+            assert!(s.fg.is_some(), "a link needs a text colour");
+            assert!(s.bg.is_some(), "a link fills its background");
+            assert!(s.fg != s.bg, "the label must contrast with its chip");
+            assert!(s.add_modifier.contains(Modifier::BOLD));
+            assert!(s.add_modifier.contains(Modifier::UNDERLINED));
+        }
     }
 
     /// Every tone answers in both themes (a new tone added to the enum shows up here)

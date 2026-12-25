@@ -19,10 +19,27 @@ usage:
   tango [prompt...]      run one prompt and exit (scripts, pipes)
   tango --models         list models and which have keys
   tango --sessions       list sessions, newest first
+    [--idle 7d] [--since 7d] [--state live|closed|archived|trash|pinned]
+    [--cwd <dir>] [--search <text>] [--sort created|activity|messages|size]
+    [--limit N] [--offset N] [--json]
+  tango sessions list    same as --sessions, as a subcommand
+  tango sessions gc --idle 7d [--cwd <dir>] [--dry-run | --trash | --purge --yes]
+                         [--no-keep-latest]
+                         the idle-session collector: dry run by default; --trash moves
+                         matches to the recycle bin (recoverable), --purge deletes them
+  tango sessions trash <id|alias>…  move sessions to the recycle bin
+  tango sessions restore --last | <id>  take back the last trash/archive or one session
+  tango sessions purge --trash <id>…    permanently delete from the recycle bin
+  tango sessions purge --expired [--days N]  remove what has sat in the recycle bin for
+                         trashRetentionDays (default 30) or more
+  tango sessions cleanup [--apply] [empty|trash|snapshots|locks|goals|all]
+                         the /storage panel from the shell: empty sessions, expired
+                         recycle-bin files, orphan snapshots/locks/goals; dry run
+                         unless --apply
   tango task             list scheduled tasks
-  tango task add <name> <interval:30m|2h> <prompt...> [--mode auto]
+  tango task add <name> <interval:30m|2h> <prompt...> [--mode auto] [--timeout 30m|2h]
   tango task rm <name>   remove a task
-  tango task run [--loop]  run due tasks once, or keep running as a daemon
+  tango task run [--loop]  run due tasks once, or keep running in the foreground
   tango bg [results]     what became of background processes (bash background: true) in this
                           directory — [--cwd <dir>] another one, --all every directory,
                           --format json the lines as they are stored; the next prompt is
@@ -101,6 +118,22 @@ pub struct Args {
     pub budget: Option<f64>,
     /// `--budget-hard`: a headless run stops at the pause line instead of only warning
     pub budget_hard: bool,
+    /// `tango sessions …`: the session manager subcommands (list | gc | trash | restore | purge)
+    pub sessions: Option<Vec<String>>,
+    /// `--sessions` / `sessions list`: print the rows as one JSON array
+    pub json: bool,
+    /// only sessions whose last activity is at least N days old (`--idle 7d`)
+    pub idle: Option<f64>,
+    /// only sessions whose last activity is within N days (`--since 7d`)
+    pub since: Option<f64>,
+    /// metadata search: name, alias, topic, cwd, branch, id
+    pub search: Option<String>,
+    /// state filter: live | closed | archived | trash | pinned
+    pub state: Option<String>,
+    /// sort: created (default) | activity | messages | size
+    pub sort: Option<String>,
+    pub limit: Option<usize>,
+    pub offset: Option<usize>,
 }
 
 /// Number(raw) for the flags that take a count: integers only, hex and exponents included.
@@ -154,6 +187,63 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
             "-V" | "--version" => a.version = true,
             "--models" => a.list_models = true,
             "--sessions" => a.list_sessions = true,
+            "--json" => a.json = true,
+            "--idle" | "--since" => {
+                let d = next.and_then(crate::session_index::parse_days);
+                if d.is_none() {
+                    return Err(format!(
+                        "{v}: expected days like 7d (or 7), got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                if v == "--idle" {
+                    a.idle = d.map(|n| n as f64);
+                } else {
+                    a.since = d.map(|n| n as f64);
+                }
+                i += 1;
+            }
+            "--search" => {
+                a.search = next.map(String::from);
+                i += 1;
+            }
+            "--state" => {
+                let s = next.unwrap_or("");
+                if !["live", "closed", "archived", "trash", "pinned"].contains(&s) {
+                    return Err(format!(
+                        "--state: expected live, closed, archived, trash or pinned, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                a.state = next.map(String::from);
+                i += 1;
+            }
+            "--sort" => {
+                let s = next.unwrap_or("");
+                if !["created", "activity", "recent", "messages", "size"].contains(&s) {
+                    return Err(format!(
+                        "--sort: expected created, activity, messages or size, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                a.sort = next.map(String::from);
+                i += 1;
+            }
+            "--limit" | "--offset" => {
+                let n = next.and_then(|s| s.trim().parse::<usize>().ok());
+                if n.is_none() {
+                    return Err(format!(
+                        "{v}: expected a non-negative integer, got {}",
+                        next.unwrap_or("(nothing)")
+                    ));
+                }
+                if v == "--limit" {
+                    a.limit = n;
+                } else {
+                    a.offset = n;
+                }
+                i += 1;
+            }
             "-c" | "--continue" => a.cont = true,
             "-r" | "--resume" => {
                 // a bare -r picks from the session list first
@@ -208,6 +298,7 @@ pub fn parse_args(argv: &[String]) -> Result<Args, String> {
     }
     match rest.first() {
         Some(&"task") => a.task = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
+        Some(&"sessions") => a.sessions = Some(rest[1..].iter().map(|s| s.to_string()).collect()),
         Some(&"serve") => a.serve = true,
         Some(&"tui") => a.tui = true,
         Some(&"doctor") => a.doctor = true,
@@ -476,6 +567,7 @@ fn make_agent(
         mcp: Default::default(),
         sub_agents: config["subAgents"].as_array().cloned().unwrap_or_default(),
         task: Some(crate::host::task_runner(sub)),
+        ask_secret: None,
         readonly: false,
     };
     let mut bus = HostBus::new(
@@ -655,14 +747,109 @@ fn out_write(s: &str) {
     let _ = o.flush();
 }
 
+/// The terminal's width in columns for the wrap-aware erase. On a real terminal the kernel's
+/// answer (`TIOCGWINSZ` on stdout) is authoritative; `COLUMNS` is only the test/non-tty override
+/// (bash and zsh do not export it, and a stale one would over-count rows and over-erase into the
+/// shell's earlier output); 80 is the last resort.
+fn terminal_columns() -> usize {
+    let tty_cols = if std::io::stdout().is_terminal() {
+        tty_columns()
+    } else {
+        0
+    };
+    pick_columns(tty_cols, std::env::var("COLUMNS").ok().as_deref())
+}
+
+/// The width the terminal itself reports for stdout, or 0 when that cannot be known (ioctl
+/// failed, zero columns, or a non-unix platform — then `COLUMNS`/80 decide).
+#[cfg(unix)]
+fn tty_columns() -> usize {
+    // SAFETY: `winsize` is plain data, zeroed first; TIOCGWINSZ writes into it and nothing else
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if r == 0 { ws.ws_col as usize } else { 0 }
+}
+
+#[cfg(not(unix))]
+fn tty_columns() -> usize {
+    0
+}
+
+/// Choose a width: a positive kernel tty width first, then `COLUMNS` when it is a positive
+/// integer, then 80.
+fn pick_columns(tty_cols: usize, columns_env: Option<&str>) -> usize {
+    if tty_cols > 0 {
+        return tty_cols;
+    }
+    columns_env
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(80)
+}
+
+/// How many physical rows `text` occupies when printed on a terminal `cols` columns wide: each
+/// logical line wraps to ceil(display_width / cols) rows, at least one. A trailing newline ends
+/// the last content line and leaves the cursor on the next row; it is not a row by itself.
+fn wrapped_rows(text: &str, cols: usize) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let cols = cols.max(1);
+    let line_rows = |line: &str| {
+        use unicode_width::UnicodeWidthStr;
+        UnicodeWidthStr::width(line).div_ceil(cols).max(1)
+    };
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    body.split('\n').map(line_rows).sum()
+}
+
+/// What to write so a discarded partial stops being part of the answer. On a terminal the rows
+/// it printed are stepped over upwards and cleared (wrapping included); on a pipe nothing can be
+/// taken back, so the retry at least starts on a line of its own instead of continuing the
+/// sentence.
+fn erase_partial(text: &str, cols: usize, tty: bool) -> String {
+    if !tty {
+        return "\n".to_string();
+    }
+    let rows = wrapped_rows(text, cols);
+    // a trailing newline leaves the cursor on a fresh row below the text; otherwise the cursor
+    // rests on the text's last printed row, so one row fewer is stepped over
+    let up = if rows == 0 {
+        0
+    } else if text.ends_with('\n') {
+        rows
+    } else {
+        rows - 1
+    };
+    if up == 0 {
+        return "\r\x1b[J".to_string();
+    }
+    format!("\r\x1b[{up}A\x1b[J")
+}
+
 /// `tango "<prompt>"`: stream the answer's text, then close the session.
 pub fn run_once(agent: &mut A, input: &str) -> Result<i32, String> {
     let mut streamed = false;
+    // what the answer being printed has written: `reset` (transport.rs) throws it away and the
+    // retry starts again, so the rows it printed have to be taken back off the terminal
+    let mut shown = String::new();
+    let cols = terminal_columns();
+    let tty = std::io::stdout().is_terminal();
     agent.flow_once = agent.live.lock().unwrap().flow.enabled();
     let r = agent.prompt(input, vec![], None, &mut |ev: &Value| {
-        if ev["type"] == "text" {
-            streamed = true;
-            out_write(ev["delta"].as_str().unwrap_or(""));
+        match ev["type"].as_str().unwrap_or("") {
+            "text" => {
+                let d = ev["delta"].as_str().unwrap_or("");
+                streamed = true;
+                shown.push_str(d);
+                out_write(d);
+            }
+            "reset" if streamed => {
+                out_write(&erase_partial(&shown, cols, tty));
+                streamed = false;
+                shown.clear();
+            }
+            _ => {}
         }
     });
     out_write("\n");
@@ -954,6 +1141,9 @@ fn open_cli_agent(
 ) -> Result<Open, String> {
     let o = open_agent(args, perm.clone(), abort.clone(), cli_listeners())?;
     stderr_lines(&o, true);
+    if let Some((zh, en)) = crate::gateways::hub_key_notice() {
+        eprintln!("{}", dim(if cli_lang_zh() { &zh } else { &en }));
+    }
     // a one-shot has no trust prompt: gated project keys stay off until trusted in the TUI
     if let Some(p) = o.project.as_ref().filter(|p| p["trusted"] != json!(true)) {
         let gated: Vec<&str> = p["gated"]
@@ -982,17 +1172,13 @@ fn now_ms() -> u64 {
 
 struct RunOutcome {
     ok: bool,
+    timed_out: bool,
     output: String,
     quiet: bool,
 }
 
 /// One scheduled task: a headless prompt in its own session; a quiet run leaves no session.
-fn run_task(
-    t: &Value,
-    args: &Args,
-    perm: &Shared<PermState>,
-    abort: &Arc<AtomicBool>,
-) -> Result<RunOutcome, String> {
+fn run_task(t: &Value, args: &Args, perm: &Shared<PermState>) -> Result<RunOutcome, String> {
     perm.lock().unwrap().mode = if t["mode"] == "auto" {
         "auto".into()
     } else {
@@ -1008,17 +1194,50 @@ fn run_task(
         .map(String::from)
         .or_else(|| args.cwd.clone());
     a.yes = t["mode"] == "auto";
-    let o = open_cli_agent(&a, perm, abort)?;
+    let timeout = crate::scheduler::task_timeout(t)?;
+    let task_abort = Arc::new(AtomicBool::new(false));
+    let o = open_cli_agent(&a, perm, &task_abort)?;
     let mut agent = o.agent;
-    let msg = agent
-        .prompt(
-            t["prompt"].as_str().unwrap_or(""),
-            vec![],
-            None,
-            &mut |_| {},
-        )
-        .map_err(|e| e.message())?;
+    let timeout = timeout.or_else(|| {
+        agent.wait_guard.as_ref().and_then(|guard| {
+            let minutes = guard.turn_minutes();
+            (minutes > 0.0).then_some(minutes)
+        })
+    });
+    if let Some(minutes) = timeout {
+        if let Some(guard) = agent.wait_guard.as_mut() {
+            guard.set_turn_minutes(minutes);
+        } else {
+            agent.wait_guard = Some(crate::waitguard::WaitGuard::new(crate::waitguard::Limits {
+                sleep_seconds: 0.0,
+                minutes: 0.0,
+                repeats: 0,
+                turn_minutes: minutes,
+            }));
+        }
+    }
+    // Start only once agent setup is complete: startup time is not task execution time.
+    let timeout_timer = timeout.map(|minutes| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(minutes * 60.0);
+        if let Some(guard) = agent.wait_guard.as_mut() {
+            guard.align_deadline(deadline);
+        }
+        crate::scheduler::abort_at(task_abort.clone(), deadline)
+    });
+    let prompt = agent.prompt(t["prompt"].as_str().unwrap_or(""), vec![], None, &mut |_| {});
+    let timed_out = timeout_timer.is_some_and(|timer| timer.finish());
+    let _ = task_abort.compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst);
+    if timed_out {
+        agent.end("timeout");
+        return Ok(RunOutcome {
+            ok: false,
+            timed_out: true,
+            output: format!("[task timed out after {} minutes]", timeout.unwrap()),
+            quiet: false,
+        });
+    }
     agent.end("exit");
+    let msg = prompt.map_err(|e| e.message())?;
     let text = crate::jsstr::trim(&text_of(&msg)).to_string();
     let quiet = crate::scheduler::is_quiet(&text);
     if quiet {
@@ -1049,6 +1268,7 @@ fn run_task(
     }
     Ok(RunOutcome {
         ok: stop != "error" && stop != "aborted",
+        timed_out: false,
         output,
         quiet,
     })
@@ -1193,16 +1413,46 @@ fn restart_main(args: &Args, wanted: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-/// A session by id, its last '-' part or a prefix — the way `/resume` takes one.
+/// A session by id, its last '-' part or a prefix, or an alias — the way `/resume` and
+/// `/send` take one.
 fn resolve_session(live: &[String], want: &str) -> Result<String, String> {
+    let stores = crate::session::SessionStore::list(&crate::serve::sessions_dir(), true);
+    let alias_of = |id: &str| -> Option<String> {
+        stores
+            .iter()
+            .find(|s| s["id"].as_str() == Some(id))
+            .and_then(|s| s["alias"].as_str())
+            .filter(|a| !a.is_empty())
+            .map(String::from)
+    };
+    resolve_session_with(live, want, &alias_of)
+}
+
+/// `resolve_session` over an alias lookup: an exact alias wins, otherwise id matches and
+/// alias equals/prefix matches are candidates together (case-insensitive).
+fn resolve_session_with(
+    live: &[String],
+    want: &str,
+    alias_of: &dyn Fn(&str) -> Option<String>,
+) -> Result<String, String> {
     let q = want.to_lowercase();
-    let hits: Vec<&String> = live
+    let exact: Vec<&String> = live
         .iter()
-        .filter(|id| {
-            let l = id.to_lowercase();
-            l == q || crate::session::short_id(id).to_lowercase() == q || l.starts_with(&q)
-        })
+        .filter(|id| alias_of(id).is_some_and(|a| a.eq_ignore_ascii_case(want)))
         .collect();
+    let hits: Vec<&String> = if exact.len() == 1 {
+        exact
+    } else {
+        live.iter()
+            .filter(|id| {
+                crate::session::session_id_answers(id, &q)
+                    || alias_of(id).is_some_and(|a| {
+                        let a = a.to_lowercase();
+                        a == q || (!q.is_empty() && a.starts_with(&q))
+                    })
+            })
+            .collect()
+    };
     match hits.as_slice() {
         [one] => Ok((*one).clone()),
         [] => Err(format!(
@@ -1222,7 +1472,7 @@ fn task_main(
     args: &Args,
     rest: &[String],
     perm: &Shared<PermState>,
-    abort: &Arc<AtomicBool>,
+    _abort: &Arc<AtomicBool>,
 ) -> Result<i32, String> {
     let a = rest;
     let sub = a.first().map(String::as_str).unwrap_or("");
@@ -1270,7 +1520,7 @@ fn task_main(
         let _ = writeln!(
             o,
             "{}",
-            dim("\ndaemon: tango task run --loop · run once now: tango task run")
+            dim("\ntasks run while any tango window or `tango serve` is open · run due now: tango task run")
         );
         return Ok(0);
     }
@@ -1280,24 +1530,38 @@ fn task_main(
         let (Some(name), Some(every)) = (name, every) else {
             return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
         };
-        let mut prompt: Vec<&str> = a[3..].iter().map(String::as_str).collect();
-        if prompt.is_empty() {
-            return Err("usage: tango task add <name> <interval:30m|2h> <prompt...>".into());
-        }
-        let mut mode = "readonly".to_string();
-        if let Some(mi) = prompt.iter().position(|p| *p == "--mode") {
-            let v = prompt.get(mi + 1).copied();
-            if v != Some("auto") && v != Some("readonly") {
-                return Err("--mode must be auto or readonly (headless tasks never ask)".into());
+        let mut words = a[3..].iter().map(String::as_str);
+        let mut prompt = Vec::new();
+        let mut mode = "readonly";
+        let mut timeout = None;
+        while let Some(word) = words.next() {
+            match word {
+                "--mode" => {
+                    mode = words.next().filter(|v| matches!(*v, "auto" | "readonly"))
+                        .ok_or("--mode must be auto or readonly (headless tasks never ask)")?;
+                }
+                "--timeout" => {
+                    let v = words.next().ok_or("--timeout requires a duration (e.g. 30m)")?;
+                    timeout = Some(crate::scheduler::parse_timeout(v)?);
+                }
+                _ => prompt.push(word),
             }
-            mode = v.unwrap_or_default().to_string();
-            prompt.drain(mi..mi + 2);
         }
-        crate::scheduler::add_task(
-            json!({"name": name, "prompt": prompt.join(" "), "everyMinutes": crate::scheduler::parse_interval(every)?, "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(), "mode": mode}),
-        )?;
+        let prompt = prompt.join(" ");
+        if prompt.trim().is_empty() {
+            return Err("task add requires a non-empty prompt".into());
+        }
+        let mut task = json!({
+            "name": name, "prompt": prompt, "mode": mode,
+            "everyMinutes": crate::scheduler::parse_interval(every)?,
+            "cwd": std::env::current_dir().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+        });
+        if let Some(minutes) = timeout {
+            task["timeoutMinutes"] = json!(minutes);
+        }
+        crate::scheduler::add_task(task)?;
         print(&dim(&format!(
-            "task \"{name}\" added; starts on the next \"tango task run --loop\" tick"
+            "task \"{name}\" added; runs while a tango window is open (now: tango task run)"
         )));
         return Ok(0);
     }
@@ -1314,20 +1578,46 @@ fn task_main(
     }
     if sub == "run" {
         let p = perm.clone();
-        let ab = abort.clone();
         let args2 = args.clone();
         let mut runner = move |t: &Value| {
-            run_task(t, &args2, &p, &ab).map(|r| crate::scheduler::RunResult {
+            run_task(t, &args2, &p).map(|r| crate::scheduler::RunResult {
                 ok: r.ok,
                 output: r.output,
                 quiet: r.quiet,
+                timed_out: r.timed_out,
             })
         };
         if !a.iter().any(|x| x == "--loop") {
-            crate::scheduler::run_due_once(&mut runner)?;
+            // TUI/serve-spawned workers arrive already holding the lock (TANGO_TASK_LOCK_FD);
+            // a manual run takes it itself and steps aside when another tango is on it
+            let inherited = crate::scheduler::take_inherited_leader();
+            let _leader = if inherited {
+                None
+            } else {
+                match crate::scheduler::try_acquire_leader() {
+                    Some(g) => Some(g),
+                    None => {
+                        print(&dim("another tango is already running due tasks"));
+                        return Ok(0);
+                    }
+                }
+            };
+            let done = crate::scheduler::run_due_once(&mut runner);
+            // the lock file goes away with this sweep; the inherited descriptor held it
+            if inherited {
+                crate::scheduler::unlink_leader_file();
+            }
+            done?;
             return Ok(0);
         }
-        print(&dim("tango task daemon: ctrl-c to stop"));
+        let _leader = match crate::scheduler::try_acquire_leader() {
+            Some(g) => g,
+            None => {
+                print(&dim("another tango is already running due tasks"));
+                return Ok(0);
+            }
+        };
+        print(&dim("tango task loop: ctrl-c to stop"));
         let stop = Arc::new(AtomicBool::new(false));
         daemon_signals(&stop);
         crate::scheduler::daemon_loop(runner, 1.0, &stop);
@@ -1338,7 +1628,7 @@ fn task_main(
     ))
 }
 
-/// ctrl-c / SIGTERM end the task daemon.
+/// ctrl-c / SIGTERM end the foreground task loop.
 #[cfg(unix)]
 fn daemon_signals(stop: &Arc<AtomicBool>) {
     use std::sync::atomic::AtomicPtr;
@@ -1549,13 +1839,16 @@ pub fn run(argv: Vec<String>, tui: Option<&dyn Fn(&Args) -> i32>) -> i32 {
             eprintln!("{}", dim(&format!("{rescued} — {tail}")));
         }
     }
-    match main_rest(args, tui) {
+    let code = match main_rest(args, tui) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("{}", red(&e));
             1
         }
-    }
+    };
+    // a one-shot / task run ends here: stop every `bash` background process it started
+    crate::processes::stop_all(crate::processes::STOP_ALL_GRACE_MS);
+    code
 }
 
 fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, String> {
@@ -1589,12 +1882,10 @@ fn main_rest(args: Args, tui: Option<&dyn Fn(&Args) -> i32>) -> Result<i32, Stri
         return Ok(0);
     }
     if args.list_sessions {
-        let list: Vec<Value> = crate::session::SessionStore::list(&sessions_dir(), false)
-            .into_iter()
-            .filter(|x| x["parent"].is_null())
-            .collect();
-        print_sessions(&list);
-        return Ok(0);
+        return crate::session_cli::list_cmd(&args);
+    }
+    if let Some(rest) = &args.sessions {
+        return crate::session_cli::sessions_cmd(&args, rest);
     }
     if args.doctor {
         return print_doctor(&args).map(|_| 0);
@@ -1744,8 +2035,68 @@ pub fn logout_cmd(rest: &[String]) -> Result<i32, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{bg_line, parse_args, JsonRun};
+    use super::{
+        bg_line, erase_partial, parse_args, pick_columns, terminal_columns, wrapped_rows, JsonRun,
+    };
     use serde_json::json;
+
+    /// A logical line wider than the terminal wraps onto more physical rows, so the erase has
+    /// to count those rows too — otherwise the earlier wrapped rows stay on screen.
+    #[test]
+    fn wrapped_rows_counts_terminal_wrapping() {
+        assert_eq!(wrapped_rows("", 20), 0);
+        assert_eq!(wrapped_rows("short", 20), 1);
+        assert_eq!(wrapped_rows(&"x".repeat(50), 20), 3, "50 chars at 20 columns");
+        assert_eq!(wrapped_rows(&"x".repeat(20), 20), 1, "exactly one row");
+        assert_eq!(wrapped_rows(&"x".repeat(21), 20), 2);
+        // a wrapped first line, a short second line, and a trailing partial line
+        assert_eq!(
+            wrapped_rows(&format!("{}\nshort\nxy", "x".repeat(50)), 20),
+            3 + 1 + 1
+        );
+        // a trailing newline ends the last content line; it is not a row of its own
+        assert_eq!(wrapped_rows(&format!("{}\n", "x".repeat(50)), 20), 3);
+        assert_eq!(wrapped_rows("a\nb\n", 20), 2);
+        assert_eq!(wrapped_rows("a\n\nb", 20), 3);
+        // display width, not bytes: CJK takes two cells
+        assert_eq!(wrapped_rows(&"中".repeat(11), 20), 2, "22 cells wrap to two rows");
+    }
+
+    /// A discarded partial must leave the terminal clean: back over the rows it printed and
+    /// clear them; through a pipe, where nothing can be taken back, at least break the line.
+    #[test]
+    fn a_discarded_partial_is_erased_on_a_terminal_and_broken_on_a_pipe() {
+        // 50 chars on a 20-column terminal: 3 rows, cursor on the third -> step up 2
+        assert_eq!(erase_partial(&"x".repeat(50), 20, true), "\r\x1b[2A\x1b[J");
+        // two complete lines: cursor on the fresh third row -> step up 2
+        assert_eq!(erase_partial("a\nb\n", 20, true), "\r\x1b[2A\x1b[J");
+        // one line, no newline: cursor sits on it, just clear to the end
+        assert_eq!(erase_partial("hello", 20, true), "\r\x1b[J");
+        assert_eq!(erase_partial("", 20, true), "\r\x1b[J", "nothing printed");
+        assert_eq!(erase_partial("a\nb", 20, false), "\n");
+        // wrapped line with a newline: 3 rows plus cursor on the next row -> step up 3
+        assert_eq!(
+            erase_partial(&format!("{}\n", "x".repeat(50)), 20, true),
+            "\r\x1b[3A\x1b[J"
+        );
+    }
+
+    /// A real tty's kernel width wins over `COLUMNS` (which bash/zsh do not export, so a stale 80
+    /// fallback would over-count rows on a wide terminal and erase too far); `COLUMNS` is the
+    /// override for a non-tty run (tests, pipes) when it is a positive integer; 80 otherwise.
+    #[test]
+    fn terminal_width_prefers_the_tty_then_columns_then_80() {
+        assert_eq!(pick_columns(132, Some("20")), 132, "the tty width is authoritative");
+        assert_eq!(pick_columns(0, Some("20")), 20, "COLUMNS pins a non-tty width");
+        assert_eq!(pick_columns(0, Some(" 40 ")), 40);
+        assert_eq!(pick_columns(0, Some("0")), 80, "zero is not a width");
+        assert_eq!(pick_columns(0, Some("wide")), 80);
+        assert_eq!(pick_columns(0, None), 80);
+        assert!(terminal_columns() > 0, "always a usable width");
+        // forced COLUMNS feeds straight into the erase math: 50 chars on 20 columns -> step up 2
+        let cols = pick_columns(0, Some("20"));
+        assert_eq!(erase_partial(&"x".repeat(50), cols, true), "\r\x1b[2A\x1b[J");
+    }
 
     /// P0-3 names `step_finish` specifically: the step's own cost and the session total, in CNY
     /// beside the USD the accounting uses. A script reading the JSONL sees what it has spent
@@ -1794,8 +2145,8 @@ mod tests {
         assert_eq!(a.format.as_deref(), Some("json"));
         let e = parse_args(&["bg".into(), "foo".into()]).unwrap_err();
         assert!(e.contains("expected `tango bg [results]"), "{e}");
-        let e = parse_args(&["bg".into(), "--json".into()]).unwrap_err();
-        assert!(e.contains("--json") || e.contains("unknown"), "no --json flag: {e}");
+        let e = parse_args(&["bg".into(), "--nope".into()]).unwrap_err();
+        assert!(e.contains("expected `tango bg [results]"), "unknown flag: {e}");
         // the word on its own is still a prompt
         let a = parse_args(&["bgresult".into()]).unwrap();
         assert!(!a.bg && a.input.is_some());
@@ -1872,5 +2223,34 @@ mod tests {
         // the words after a plain argument still form a prompt
         let a = parse_args(&["explain".into(), "this".into()]).unwrap();
         assert!(a.restart.is_none() && a.input.is_some());
+    }
+
+    #[test]
+    fn restart_accepts_a_running_sessions_alias_too() {
+        let live = vec![
+            "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb".to_string(),
+            "cccccccc-1111-4222-8333-dddddddddddd".to_string(),
+        ];
+        let alias_of = |id: &str| match id {
+            "aaaaaaaa-1111-4222-8333-bbbbbbbbbbbb" => Some("投稿".to_string()),
+            "cccccccc-1111-4222-8333-dddddddddddd" => Some("deploy".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            super::resolve_session_with(&live, "投稿", &alias_of).unwrap(),
+            live[0],
+            "an exact alias resolves"
+        );
+        assert_eq!(
+            super::resolve_session_with(&live, "DEP", &alias_of).unwrap(),
+            live[1],
+            "alias is case-insensitive and a unique prefix resolves"
+        );
+        assert_eq!(
+            super::resolve_session_with(&live, "bbbb", &alias_of).unwrap(),
+            live[0],
+            "an id prefix still works"
+        );
+        assert!(super::resolve_session_with(&live, "nope", &alias_of).is_err());
     }
 }

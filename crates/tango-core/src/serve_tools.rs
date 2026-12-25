@@ -235,7 +235,7 @@ impl Serve {
         let mut c = std::process::Command::new(&inv.file);
         c.args(&inv.args)
             .current_dir(cwd)
-            .envs(crate::env_file::child_env(&Default::default()))
+            .envs(crate::env_file::child_env_at(cwd, &Default::default()))
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());

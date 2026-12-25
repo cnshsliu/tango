@@ -143,9 +143,19 @@ impl Serve {
 
 impl Serve {
     /// Ask serve to close the session (SessionEnd hooks run there), then wait a short grace
-    /// period for it to exit. Drop still kills whatever is left.
+    /// period for it to exit. Drop still kills whatever is left. With `discard` (`"trash"` or
+    /// `"purge"`), serve also moves the session file to the recycle bin or deletes it once the
+    /// session is closed and its lock released.
     pub fn shutdown(&mut self, reason: &str) {
-        self.write_line(&json!({ "cmd": "shutdown", "reason": reason }).to_string());
+        self.shutdown_with(reason, None);
+    }
+
+    pub fn shutdown_with(&mut self, reason: &str, discard: Option<&str>) {
+        let mut v = json!({ "cmd": "shutdown", "reason": reason });
+        if let Some(d) = discard {
+            v["discard"] = json!(d);
+        }
+        self.write_line(&v.to_string());
         #[cfg(not(test))]
         if let Some(c) = self.child.as_mut() {
             c.shutdown_after(Duration::from_millis(3000));
@@ -227,5 +237,23 @@ mod tests {
             !alive.success(),
             "serve child {pid} was killed but not reaped (zombie)"
         );
+    }
+
+    #[test]
+    fn shutdown_frames_carry_discard_only_when_asked() {
+        let mut serve = Serve::mock();
+        serve.shutdown("exit");
+        serve.shutdown_with("exit", Some("trash"));
+        serve.shutdown_with("exit", Some("purge"));
+        let seen: Vec<serde_json::Value> = serve
+            .sent
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(seen[0]["cmd"], "shutdown");
+        assert!(seen[0].get("discard").is_none(), "{}", seen[0]);
+        assert_eq!(seen[1]["discard"], "trash", "{}", seen[1]);
+        assert_eq!(seen[2]["discard"], "purge", "{}", seen[2]);
+        assert_eq!(seen[2]["reason"], "exit");
     }
 }

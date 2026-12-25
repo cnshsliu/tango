@@ -27,6 +27,12 @@ pub fn env_file_path() -> PathBuf {
     tango_dir().join("env")
 }
 
+/// Models served by local inference services, written by the local-models skill and read by
+/// the model loader on every load (never merged into models.json).
+pub fn local_models_path() -> PathBuf {
+    tango_dir().join("local-models.json")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

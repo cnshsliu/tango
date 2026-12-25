@@ -40,6 +40,8 @@ pub enum Frame {
     ToolResult(ToolResult),
     /// a tool call needs the user's answer
     PermissionRequest(PermissionRequest),
+    /// an agent tool asks for a secret value: masked input, answered by `secret_answer`
+    SecretRequest(SecretRequest),
     /// the turn ended: usage, context, cost
     TurnEnd(TurnEnd),
     /// a side question's delta, tagged with its request id; never in the session history
@@ -73,6 +75,7 @@ impl Frame {
             Frame::Notice(_) => "notice",
             Frame::ToolResult(_) => "tool_result",
             Frame::PermissionRequest(_) => "permission_request",
+            Frame::SecretRequest(_) => "secret_request",
             Frame::TurnEnd(_) => "turn_end",
             Frame::BtwStream(_) => "btw_stream",
             Frame::Result(_) => "result",
@@ -99,6 +102,7 @@ impl Frame {
             "notice" => Frame::Notice(Notice::read(&v)),
             "tool_result" => Frame::ToolResult(ToolResult::read(&v)),
             "permission_request" => Frame::PermissionRequest(PermissionRequest::read(&v)),
+            "secret_request" => Frame::SecretRequest(SecretRequest::read(&v)),
             "turn_end" => Frame::TurnEnd(TurnEnd::read(&v)),
             "btw_stream" => Frame::BtwStream(BtwStream::read(&v)),
             "result" => Frame::Result(Reply::read(&v)),
@@ -139,6 +143,8 @@ pub struct Hello {
     /// the effort levels the model takes
     pub efforts: Vec<String>,
     pub mode: Option<String>,
+    /// `/plan on` in force (carried across `/restart` through TANGO_PLAN)
+    pub plan: Option<bool>,
     pub cwd: Option<String>,
     pub branch: Option<String>,
     pub session_name: Option<String>,
@@ -192,6 +198,7 @@ impl Hello {
             effort: text(v, "effort"),
             efforts: strings(v, "efforts"),
             mode: text(v, "mode"),
+            plan: flag(v, "plan"),
             cwd: text(v, "cwd"),
             branch: text(v, "branch"),
             session_name: text(v, "sessionName"),
@@ -470,6 +477,27 @@ impl PermissionRequest {
     }
 }
 
+/// An `ask_secret` tool call waiting for the person to type a secret in a masked prompt.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SecretRequest {
+    /// the id the answer's `secret_answer` command names
+    pub request: Option<u64>,
+    /// the env variable the value will be saved under
+    pub name: Option<String>,
+    /// one line shown above the masked input (which service this is for)
+    pub prompt: Option<String>,
+}
+
+impl SecretRequest {
+    fn read(v: &Value) -> SecretRequest {
+        SecretRequest {
+            request: num(v, "request"),
+            name: text(v, "name"),
+            prompt: text(v, "prompt"),
+        }
+    }
+}
+
 /// The end of a turn.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TurnEnd {
@@ -717,6 +745,9 @@ mod tests {
         assert_eq!(pr.request, Some(7));
         assert_eq!(pr.call.input["command"], "rm");
         assert_eq!(pr.rules, ["bash(rm)"]);
+
+        let Frame::SecretRequest(sr) = Frame::from_json(json!({"type":"secret_request","request":3,"name":"LOCAL_X_API_KEY","prompt":"key for ollama"})) else { panic!() };
+        assert_eq!((sr.request, sr.name.as_deref(), sr.prompt.as_deref()), (Some(3), Some("LOCAL_X_API_KEY"), Some("key for ollama")));
 
         let Frame::TurnEnd(te) = Frame::from_json(json!({"type":"turn_end","totalCostUsd":0.25,"contextTokens":900,"contextWindow":200000,"usage":{"input":1000}})) else { panic!() };
         assert_eq!(te.total_cost_usd, Some(0.25));

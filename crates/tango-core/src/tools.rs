@@ -1,6 +1,6 @@
 //! Built-in file/search/shell tools. Mirrors src/core/tools/{fs,search,bash}.ts (foreground bash;
 //! background process management lands with M4b). Outputs are byte-identical to the TS tools.
-use crate::env_file::child_env;
+use crate::env_file::child_env_at;
 use crate::shell::{kill_process_tree, shell_invocation};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -407,7 +407,7 @@ pub fn bash_tool_until(
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env(&Default::default()))
+        .envs(child_env_at(cwd, &Default::default()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -1155,12 +1155,19 @@ pub fn schedule_list_tool() -> Value {
                     )
                 })
                 .collect();
-            text(rows.join("\n") + "\n\nThey run while `tango task run --loop` is running (or the launchd agent).")
+            text(rows.join("\n") + "\n\nThey run while any tango window (or `tango serve`) is open; a task missed while tango was closed runs as soon as one is open again.")
         }
     }
 }
 
-pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, cwd: &str) -> Value {
+pub fn schedule_create_tool(
+    name: &str,
+    every: &str,
+    prompt: &str,
+    mode: &str,
+    cwd: &str,
+    timeout_minutes: Option<f64>,
+) -> Value {
     if name.trim().is_empty() || prompt.trim().is_empty() {
         return error("name and prompt must not be empty".into());
     }
@@ -1171,10 +1178,21 @@ pub fn schedule_create_tool(name: &str, every: &str, prompt: &str, mode: &str, c
         Ok(m) => m,
         Err(e) => return error(e),
     };
-    let t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
+    let mut t = json!({"name": name.trim(), "prompt": prompt.trim(), "everyMinutes": minutes, "cwd": cwd, "mode": mode});
+    if let Some(v) = timeout_minutes {
+        if !v.is_finite() || v <= 0.0 || v > 1440.0 {
+            return error("timeoutMinutes must be > 0 and <= 1440".into());
+        }
+        t["timeoutMinutes"] = json!(v);
+    }
     match scheduler::add_task(t) {
         Err(e) => error(e),
-        Ok(()) => text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}. It runs while `tango task run --loop` is running.", name.trim())),
+        Ok(()) => {
+            let timeout = timeout_minutes
+                .map(|v| format!(" · timeout {v}m"))
+                .unwrap_or_default();
+            text(format!("scheduled \"{}\" every {minutes}m ({mode}) in {cwd}{timeout}. It runs while any tango window (or `tango serve`) is open.", name.trim()))
+        }
     }
 }
 

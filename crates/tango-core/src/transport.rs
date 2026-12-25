@@ -378,6 +378,31 @@ fn take_aborted(fold: &Fold) -> Result<Value, StreamFail> {
     Ok(msg)
 }
 
+/// The hosts whose answer dies mid-stream on a transient upstream failure: they send HTTP 200,
+/// stream a little, then send `{"code":"service_unavailable","message":"The model service is
+/// temporarily unavailable. Please try again later.","type":"api_error"}` as an SSE event. The
+/// half an answer on screen is worthless there, so the turn is worth sending again — and it is
+/// safe to: `stream_once` builds a fresh folder per attempt and the session has stored nothing.
+/// Any other host keeps the old rule (a started stream is not retried); `retryMidStream` in a
+/// `models.json` row forces it either way.
+fn mid_stream_retry(spec: &Value) -> bool {
+    if let Some(on) = spec.get("retryMidStream").and_then(Value::as_bool) {
+        return on;
+    }
+    let raw = spec["baseUrl"].as_str().unwrap_or("").trim();
+    let rest = raw
+        .strip_prefix("https://")
+        .or_else(|| raw.strip_prefix("http://"))
+        .unwrap_or(raw);
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = hostport.rsplit('@').next().unwrap_or(hostport);
+    let host = hostport.split(':').next().unwrap_or("");
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "hub.tknet.ai" | "hub.ruaara.com"
+    )
+}
+
 /// Aliyun Token Plan publishes one base path per protocol. The console's Anthropic
 /// URL ends at `/apps/anthropic` because those clients append `/v1/messages`. Tango
 /// appends `/messages` and `/chat/completions`, so the paths it must call are
@@ -534,20 +559,33 @@ fn stream_once(
     fold.finish().map_err(StreamFail::plain)
 }
 
-/// streamWithRetry: a failure before the first event is retried; after it, passed on.
+/// streamWithRetry: a failure before the first event is retried; after it, passed on — except on
+/// the hubs that answer a transient failure mid-stream (see [`mid_stream_retry`]), where the
+/// partial is discarded with a `reset` event and the request is made again.
 pub fn stream(
     r: &Request,
     on_event: &mut dyn FnMut(&Value),
     on_retry: &mut dyn FnMut(Value),
 ) -> Result<Value, StreamFail> {
     let max = crate::modelutil::retry_count(r.spec, r.retries);
+    let mid = mid_stream_retry(r.spec);
     let mut attempt: u64 = 0;
     loop {
         let mut started = false;
         match stream_once(r, on_event, on_retry, &mut started, &mut attempt) {
             Ok(m) => return Ok(m),
             Err(mut e) => {
-                if started
+                // A started stream normally ends the turn: the text is already on screen and a
+                // retry would repeat it. On a hub that answers `service_unavailable` part way
+                // through, the half an answer is going nowhere, so it is discarded first and the
+                // same rules (retryable class, a reason to show, not interrupted) decide.
+                let discard_and_retry = mid
+                    && started
+                    && !e.aborted
+                    && e.retry != "no"
+                    && !e.reason.is_empty()
+                    && !r.abort.load(Ordering::Relaxed);
+                if (started && !discard_and_retry)
                     || r.abort.load(Ordering::Relaxed)
                     || e.aborted
                     || e.retry == "no"
@@ -561,15 +599,26 @@ pub fn stream(
                 } else {
                     max
                 };
+                // whatever the faces hold from this attempt is wrong now: say so before the
+                // retry line, and before the give-up too, so a discarded partial never survives
+                if started {
+                    on_event(&json!({"type": "reset", "reason": e.reason.clone()}));
+                }
                 if attempt >= limit {
                     e.message += &gave_up(attempt);
+                    e.started = started;
                     return Err(e);
                 }
                 let wait = (RETRY_BASE_MS << attempt.min(20)).min(RETRY_MAX_MS);
                 on_retry(
                     json!({"attempt": attempt + 1, "max": limit, "reason": e.reason, "delayMs": wait}),
                 );
-                sleep_abortable(wait, &r.abort)?;
+                if let Err(mut ab) = sleep_abortable(wait, &r.abort) {
+                    // interrupted while waiting to send again: the partial is already discarded,
+                    // and the attempt that showed it is over
+                    ab.started = false;
+                    return Err(ab);
+                }
                 attempt += 1;
             }
         }
@@ -580,6 +629,238 @@ pub fn stream(
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    /// The shape hub.tknet.ai uses when its upstream is away: HTTP 200, one real delta, then a
+    /// transient `error` event, then the connection ends.
+    fn flaky_body(error: Value) -> String {
+        format!(
+            "data: {}\n\ndata: {}\n\n",
+            json!({"choices": [{"delta": {"content": "part"}}]}),
+            json!({"error": error})
+        )
+    }
+
+    fn transient_error() -> Value {
+        json!({
+            "code": "service_unavailable",
+            "message": "The model service is temporarily unavailable. Please try again later.",
+            "type": "api_error",
+        })
+    }
+
+    fn unclassified_error() -> Value {
+        json!({"code": "weird", "message": "something odd", "type": "odd"})
+    }
+
+    fn call_all(spec: &Value) -> (Result<Value, StreamFail>, Vec<Value>, Vec<Value>) {
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let abort = Arc::new(AtomicBool::new(false));
+        let r = Request { spec: &spec, req: &req, retries: None, abort };
+        let mut events = Vec::new();
+        let mut retries = Vec::new();
+        let out = stream(
+            &r,
+            &mut |v| events.push(v.clone()),
+            &mut |v| retries.push(v.clone()),
+        );
+        (out, events, retries)
+    }
+
+    #[test]
+    fn mid_stream_retry_names_the_two_hubs() {
+        assert!(mid_stream_retry(&json!({"baseUrl": "https://hub.tknet.ai/v1"})));
+        assert!(mid_stream_retry(&json!({"baseUrl": "https://hub.ruaara.com/v1"})));
+        // case, port and path do not matter; a lookalike host does
+        assert!(mid_stream_retry(&json!({"baseUrl": "https://HUB.TKNET.AI:443/v1/"})));
+        assert!(mid_stream_retry(&json!({"baseUrl": "hub.tknet.ai"})));
+        assert!(!mid_stream_retry(&json!({"baseUrl": "https://tknet.ai/v1"})));
+        assert!(!mid_stream_retry(&json!({"baseUrl": "https://hub.tknet.ai.evil.test/v1"})));
+        assert!(!mid_stream_retry(&json!({"baseUrl": "https://api.openai.com/v1"})));
+        assert!(!mid_stream_retry(&json!({})));
+        // a models.json row can force it either way
+        assert!(!mid_stream_retry(
+            &json!({"baseUrl": "https://hub.tknet.ai/v1", "retryMidStream": false})
+        ));
+        assert!(mid_stream_retry(
+            &json!({"baseUrl": "https://api.openai.com/v1", "retryMidStream": true})
+        ));
+        // a non-bool is not an override
+        assert!(mid_stream_retry(
+            &json!({"baseUrl": "https://hub.tknet.ai/v1", "retryMidStream": "off"})
+        ));
+    }
+
+    /// The contract this feature is about: a hub that starts answering and then reports the model
+    /// service away retries on its own, after telling every face to drop the partial.
+    #[test]
+    fn a_hub_retries_a_transient_error_after_its_first_event() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, _) = gateway(vec![Script::Flaky, Script::Answer]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k",
+            "retries": 3, "retryMidStream": true,
+        });
+        let (out, events, retries) = call_all(&spec);
+        let m = out.expect("the second attempt answered");
+        assert_eq!(m["content"][0]["text"], "ok", "the retry regenerates: {m}");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert_eq!(events.len(), 3, "partial, reset, answer: {events:?}");
+        assert_eq!(events[0]["type"], "text");
+        assert_eq!(events[1]["type"], "reset");
+        assert_eq!(events[2]["type"], "text");
+        assert_eq!(events[2]["delta"], "ok");
+        let reason = events[1]["reason"].as_str().unwrap_or("").to_string();
+        assert!(
+            reason.contains("unavailable") && reason.contains("api_error"),
+            "{reason}"
+        );
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// Any other host keeps the old contract: once a token has been shown the turn is not sent
+    /// again, and no reset event is invented for it.
+    #[test]
+    fn another_host_still_does_not_retry_once_the_stream_started() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Flaky, Script::Answer]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k", "retries": 3,
+        });
+        let (out, events, retries) = call_all(&spec);
+        let e = match out {
+            Err(e) => e,
+            Ok(m) => panic!("a plain host must not retry a started stream: {m}"),
+        };
+        assert!(e.started, "the partial was shown: failover stays suppressed");
+        assert!(e.message.contains("service_unavailable"), "{}", e.message);
+        assert!(retries.is_empty(), "{retries:?}");
+        assert_eq!(events.len(), 1, "no reset for a host that does not retry: {events:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "one request, no second attempt");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// When the hub's budget runs out mid-stream, the partial is discarded all the same (the
+    /// error frame follows it) and the failure still says it had already started.
+    #[test]
+    fn a_hub_that_keeps_failing_resets_and_gives_up_as_a_started_stream() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, _) = gateway(vec![Script::Flaky; 6]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k",
+            "retries": 1, "retryMidStream": true,
+        });
+        let (out, events, retries) = call_all(&spec);
+        let e = match out {
+            Err(e) => e,
+            Ok(m) => panic!("the hub never answered: {m}"),
+        };
+        assert!(e.message.contains("gave up after 1 retry"), "{}", e.message);
+        assert!(e.started, "a discarded partial is still a started stream");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        let resets = events.iter().filter(|e| e["type"] == "reset").count();
+        assert_eq!(resets, 2, "one before the retry, one at the give-up: {events:?}");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// A connection that dies after the first event is the same class of failure as the hub's
+    /// `service_unavailable` event: the gate retries it and resets the partial first.
+    #[test]
+    fn a_mid_stream_cut_is_retried_after_a_reset() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, _) = gateway(vec![Script::CutMid, Script::Answer]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k",
+            "retries": 3, "retryMidStream": true,
+        });
+        let (out, events, retries) = call_all(&spec);
+        let m = out.expect("the second attempt answered");
+        assert_eq!(m["content"][0]["text"], "ok", "{m}");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        // the IO failure is retry:"yes", so getting here at all proves it passed the gate
+        let retry = &retries[0];
+        assert_eq!(retry["reason"], "the connection closed mid-answer", "{retry}");
+        assert_eq!(retry["attempt"], 1, "{retry}");
+        assert_eq!(events.len(), 3, "partial, reset, answer: {events:?}");
+        assert_eq!(events[0]["type"], "text");
+        assert_eq!(events[1]["type"], "reset");
+        assert_eq!(events[2]["type"], "text");
+        assert_eq!(events[2]["delta"], "ok");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// A mid-stream error the classifier cannot place ("maybe") keeps the unclassified cap:
+    /// min(max, UNCLASSIFIED_RETRIES = 3), never the full retry budget.
+    #[test]
+    fn a_mid_stream_maybe_error_keeps_the_unclassified_cap() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::FlakyMaybe; 8]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k",
+            "retries": 5, "retryMidStream": true,
+        });
+        let (out, events, retries) = call_all(&spec);
+        let e = match out {
+            Err(e) => e,
+            Ok(m) => panic!("the hub never answered: {m}"),
+        };
+        assert!(
+            e.message.contains("gave up after 3 retries"),
+            "{}",
+            e.message
+        );
+        assert_eq!(retries.len(), 3, "capped at UNCLASSIFIED_RETRIES: {retries:?}");
+        assert!(retries.iter().all(|r| r["max"] == 3), "{retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 4, "one attempt plus 3 retries");
+        let resets = events.iter().filter(|e| e["type"] == "reset").count();
+        assert_eq!(resets, 4, "one before each retry and one at the give-up: {events:?}");
+        std::env::remove_var("NO_PROXY");
+    }
+
+    /// An interrupt during the backoff sleep after a mid-stream reset stops the retry: the
+    /// partial is already discarded, the error is an abort, and nothing restarts the stream.
+    #[test]
+    fn an_interrupt_during_the_mid_stream_backoff_stops_the_retry() {
+        let _guard = crate::ENV_MUTEX.lock().unwrap();
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost");
+        let (base, accepted) = gateway(vec![Script::Flaky, Script::Answer]);
+        let spec = json!({
+            "id": "t/m", "api": "openai-completions", "baseUrl": base, "apiKey": "k",
+            "retries": 3, "retryMidStream": true,
+        });
+        let req = json!({"system": "s", "messages": [], "tools": []});
+        let abort = Arc::new(AtomicBool::new(false));
+        let r = Request { spec: &spec, req: &req, retries: None, abort: abort.clone() };
+        let mut events = Vec::new();
+        let mut retries = Vec::new();
+        let flag = abort.clone();
+        let t0 = std::time::Instant::now();
+        let out = stream(
+            &r,
+            &mut |v| events.push(v.clone()),
+            &mut |v| {
+                retries.push(v.clone());
+                flag.store(true, Ordering::Relaxed);
+            },
+        );
+        let elapsed = t0.elapsed();
+        let e = match out {
+            Err(e) => e,
+            Ok(m) => panic!("an abort must not return an answer: {m}"),
+        };
+        assert!(e.aborted, "{e:?}");
+        assert!(!e.started, "the discarded attempt is not a started stream: {e:?}");
+        assert_eq!(events.len(), 2, "partial, reset: {events:?}");
+        assert_eq!(events[1]["type"], "reset");
+        assert_eq!(retries.len(), 1, "{retries:?}");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "the second attempt never went out");
+        assert!(elapsed < Duration::from_secs(1), "the abort waited {elapsed:?}");
+        std::env::remove_var("NO_PROXY");
+    }
 
     #[test]
     fn aliyun_token_plan_uses_the_protocol_base() {
@@ -638,9 +919,12 @@ mod tests {
     /// next request, as a keep-alive server's would.
     #[derive(Clone, Copy, Debug)]
     enum Script {
-        Close,  // hang up before the status line
-        Cut,    // 200 and chunked headers, then nothing: the body dies before its first event
-        Answer, // a complete answer
+        Close,      // hang up before the status line
+        Cut,        // 200 and chunked headers, then nothing: the body dies before its first event
+        CutMid,     // 200, one event, then the connection dies mid-body
+        Flaky,      // 200, one event, then a transient error event: the body dies mid-answer
+        FlakyMaybe, // 200, one event, then an error the classifier cannot place
+        Answer,     // a complete answer
     }
 
     fn gateway(script: Vec<Script>) -> (String, Arc<AtomicUsize>) {
@@ -659,10 +943,38 @@ mod tests {
                     }
                     match script.get(n).copied().unwrap_or(Script::Answer) {
                         Script::Close => break,
+                        Script::Flaky | Script::FlakyMaybe => {
+                            let error = if matches!(script.get(n), Some(Script::FlakyMaybe)) {
+                                unclassified_error()
+                            } else {
+                                transient_error()
+                            };
+                            let body = flaky_body(error);
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = s.flush();
+                            break;
+                        }
                         Script::Cut => {
                             let _ = write!(
                                 s,
                                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                            );
+                            let _ = s.flush();
+                            break;
+                        }
+                        Script::CutMid => {
+                            let ev = format!(
+                                "data: {}\n\n",
+                                json!({"choices": [{"delta": {"content": "part"}}]})
+                            );
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{ev}\r\n",
+                                ev.len()
                             );
                             let _ = s.flush();
                             break;

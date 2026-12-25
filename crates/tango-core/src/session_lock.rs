@@ -83,6 +83,43 @@ pub fn live_session_locks() -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Lock files whose process died or whose pid was recycled — the orphan locks the cleanup
+/// panel lists and removes: `(id-or-name, bytes)` per file, both lock directories included.
+pub fn stale_locks() -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = Vec::new();
+    for dir in [lock_root(), lock_dir()] {
+        let Some(files) = json_files(&dir) else {
+            continue;
+        };
+        let mut locks: Vec<(PathBuf, String, u32, Option<String>)> = Vec::new();
+        for f in files {
+            let p = dir.join(&f);
+            if let Some(v) = read_json(&p) {
+                if let Some(pid) = pid_of(&v) {
+                    locks.push((p, f, pid, v["at"].as_str().map(String::from)));
+                }
+            }
+        }
+        let starts = process_starts(&locks.iter().map(|l| l.2).collect::<Vec<_>>());
+        for (file, name, pid, at) in locks {
+            if is_same_process(pid, at.as_deref(), starts.get(&pid).copied()) {
+                continue;
+            }
+            // the same double check clean_stale_locks does: re-read and require still_holds false
+            let Some(again) = read_json(&file) else { continue };
+            let stale = match pid_of(&again) {
+                Some(p) => !still_holds(p, again["at"].as_str()),
+                None => false,
+            };
+            if stale {
+                let bytes = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+                out.push((name, bytes));
+            }
+        }
+    }
+    out
+}
+
 /// Remove lock files whose process died or whose pid was recycled. Returns how many went.
 pub fn clean_stale_locks() -> usize {
     let mut removed = 0;

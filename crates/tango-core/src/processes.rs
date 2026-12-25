@@ -1,6 +1,6 @@
 //! Background shell processes (bash background: true). Mirrors src/core/processes.ts:
 //! own process group, bounded output tail, SIGTERM→3s→SIGKILL stop, at most 8 running.
-use crate::env_file::child_env;
+use crate::env_file::child_env_at;
 use crate::shell::{kill_process_tree, shell_invocation};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -135,7 +135,7 @@ pub fn start_process_with_policy(command: &str, cwd: &str, policy: &str) -> Resu
     let mut cmd = std::process::Command::new(&inv.file);
     cmd.args(&inv.args)
         .current_dir(cwd)
-        .envs(child_env(&Default::default()))
+        .envs(child_env_at(cwd, &Default::default()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -391,6 +391,30 @@ pub fn wait_for_test(id: &str, timeout: Duration) -> BgProcess {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// How long `stop_all` waits after SIGTERM before it SIGKILLs what is left.
+pub const STOP_ALL_GRACE_MS: u64 = 2000;
+
+/// Stop every background process this process started (its whole tree): SIGTERM first,
+/// then up to `grace_ms` in total for them to end, then SIGKILL the rest. Called when
+/// tango closes, so a `bash` background command never outlives the session that started it.
+pub fn stop_all(grace_ms: u64) {
+    let procs = running();
+    if procs.is_empty() {
+        return;
+    }
+    for p in &procs {
+        crate::shell::kill_process_tree_sig(p.pid, crate::shell::SIGTERM);
+    }
+    let deadline = Instant::now() + Duration::from_millis(grace_ms);
+    while !running().is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for p in running() {
+        kill_process_tree(p.pid);
+    }
+    *PROCS.lock().unwrap() = None;
 }
 
 /// Processes that finished since the last call: the ones the UI should be told about now,

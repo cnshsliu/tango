@@ -4,6 +4,11 @@
   `git show ts-final:<path>`, never add TS). Tests are `cargo test -p tango-core` and `cargo test`
   in `tui/`, and `cargo test -p tango-guard` for the repo guards; there is no parity harness
   and no Node any more (the guards are the `crates/tango-guard` binary).
+- On macOS, overwriting a running `tui/target/release/tango-tui` in place SIGKILLs it
+  (`killed`, crash report "Code Signature Invalid") and every later `tango` exec of that
+  path. `tui/build.rs` unlinks the binary before each link so ld creates a new inode.
+  If a binary is already poisoned: `codesign --force -s - tui/target/release/tango-tui`.
+  Rebuild with `cargo build --release --manifest-path tui/Cargo.toml`.
 - Hook events: adding one to `HOOK_EVENTS` in `crates/tango-core/src/hooks.rs` means adding a
   `#[test]` in `crates/tango-core/src` that names the event (a blocking exit-2 case and a payload
   case; `crates/tango-core/src/host_hook_tests.rs` has one per event, through the real bus),

@@ -35,15 +35,19 @@ a permission dialog for every risky call, session picker, model picker, time tra
 
 **💬 Every model that speaks** — Anthropic and OpenAI-compatible APIs behind one interface, with
 three hosted gateways (Tknet, TokenHub, Ruaara) whose live model catalogs merge into the picker.
-Add any other service in `~/.tango/models.json`. Fuzzy model matching: `sonnet` finds
+Add any other service in `~/.tango/models.json`. Local inference servers (Ollama, vLLM,
+llama.cpp, LM Studio …) found by the `local-models` skill land in `~/.tango/local-models.json`
+and appear as `local/…` ids. Fuzzy model matching: `sonnet` finds
 `tknet/claude-sonnet-5-5`; a saved model that disappeared never bricks a start. On a model
 group (`fast`, `smart`), a model that rereads the same file region over and over is skipped
 and the next model in that group continues, without the repeated reads. A pinned model
 stays, and those same repeats are still left out of the next request.
 
-**🧰 21 built-in tools** — `read` `write` `edit` `bash` `grep` `find` `ls` `lsp` `web_search`
+**🧰 22 built-in tools** — `read` `write` `edit` `bash` `grep` `find` `ls` `lsp` `web_search`
 `web_fetch` `office_read` `office_write` `notify` `diff` `session_search`
-`process_logs` `process_stop` `process_list` `schedule_list` `schedule_create` `schedule_remove`.
+`process_logs` `process_stop` `process_list` `schedule_list` `schedule_create` `schedule_remove`
+`ask_secret`. `/secret <VAR>` and `ask_secret` take an API key through a masked prompt straight into
+`~/.tango/env` — never echoed, never in the transcript or the model's context.
 Language-server navigation, office-file parsing, scheduled tasks, background processes — no plugin
 install needed. MCP servers and plugins slot in when you want more.
 
@@ -67,8 +71,8 @@ at (a `task` worker has no stop command, and its row says so instead of claiming
 Model roles (`/agents`) put each on a model of its own.
 
 **🔁 Scheduled tasks** — ask in plain words: "每两小时检查一次 CI，有失败发飞书". Stored in
-`~/.tango/tasks.json`, run by `tango task run --loop` (or the launchd wrapper), reported to a
-Feishu/Lark webhook. `cron` works too.
+`~/.tango/tasks.json`, run by any open tango window while it runs (one elected with a lock, so
+several windows never double-run), reported to a Feishu/Lark webhook.
 
 **🧠 Long sessions that stay sane** — automatic compaction that summarizes instead of truncating
 and continues after a context-length rejection,
@@ -107,7 +111,7 @@ can embed.
 | Interfaces | TUI + desktop (Tauri) + ACP + JSONL protocol | CLI (+ IDE plugins) | CLI |
 | Hooks | 17 lifecycle events, JSON steering | limited | none |
 | Time travel | git checkpoints, `/rewind` `/undo` `/redo` | session resume | git commits |
-| Scheduled tasks | built-in daemon + Feishu report | none | none |
+| Scheduled tasks | built-in leader among open windows + Feishu report | none | none |
 
 ## Docs
 

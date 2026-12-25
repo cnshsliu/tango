@@ -214,3 +214,15 @@ pub fn build_context(cwd: &str, date: Option<&str>) -> ContextInfo {
 pub fn today_iso() -> String {
     crate::session::iso_of(std::time::SystemTime::now())[..10].to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ask_protocol_forbids_stopping_on_a_proposal_or_bare_question() {
+        let p = super::ASK_PROTOCOL;
+        assert!(p.contains("do not stop after describing a recommendation or plan"));
+        assert!(p.contains("including accepting a recommendation, plan or next step"));
+        assert!(p.contains("do not leave\nthe turn sitting on a bare prose question"));
+        assert!(!p.contains("leave the floor in plain prose"));
+    }
+}

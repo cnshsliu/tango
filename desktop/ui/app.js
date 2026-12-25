@@ -466,6 +466,8 @@ function loadHistory(items) {
   for (const it of items) {
     if (it.kind === 'user' || it.kind === 'assistant') {
       view.lines.push({ kind: it.kind, text: it.display || it.text || '' });
+    } else if (it.kind === 'thinking') {
+      view.lines.push({ kind: 'thinking', text: it.text ?? '' });
     } else if (it.kind === 'tool') {
       view.lines.push({
         kind: 'tool',
