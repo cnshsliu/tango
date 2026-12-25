@@ -400,11 +400,18 @@ impl ObjectStore {
     }
 
     pub fn scan(&self, store: &Store) -> Result<Vec<ObjectIssue>, ObjectError> {
+        self.scan_connection(store.connection())
+    }
+
+    /// Read-only scan against an existing connection (used by `doctor` while a
+    /// runtime may be running).
+    pub fn scan_connection(
+        &self,
+        conn: &rusqlite::Connection,
+    ) -> Result<Vec<ObjectIssue>, ObjectError> {
         let mut issues = Vec::new();
         let rows: Vec<(String, i64)> = {
-            let mut stmt = store
-                .connection()
-                .prepare("SELECT digest, size FROM objects ORDER BY digest")?;
+            let mut stmt = conn.prepare("SELECT digest, size FROM objects ORDER BY digest")?;
             let mapped = stmt.query_map([], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
             })?;

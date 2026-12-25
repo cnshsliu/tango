@@ -551,6 +551,23 @@ fn metadata_mtime_ms(path: &Path) -> i64 {
 }
 
 pub fn verify_backup(root: &SwarmRoot, backup_id: &str) -> Result<VerifyReport, BackupError> {
+    verify_backup_inner(root, backup_id, true)
+}
+
+/// Read-only verification (does not update `verified.json`), used by `doctor`
+/// and CLI verify commands that must not mutate backup directories.
+pub fn verify_backup_readonly(
+    root: &SwarmRoot,
+    backup_id: &str,
+) -> Result<VerifyReport, BackupError> {
+    verify_backup_inner(root, backup_id, false)
+}
+
+fn verify_backup_inner(
+    root: &SwarmRoot,
+    backup_id: &str,
+    update_sidecar: bool,
+) -> Result<VerifyReport, BackupError> {
     if backup_id.contains('/') || backup_id.contains('\\') || backup_id.starts_with('.') {
         return Err(BackupError::Invalid("invalid backup id".into()));
     }
@@ -663,7 +680,7 @@ pub fn verify_backup(root: &SwarmRoot, backup_id: &str) -> Result<VerifyReport, 
     }
 
     let ok = errors.is_empty() && database_ok;
-    if ok {
+    if ok && update_sidecar {
         let manifest_sha = sha256_file(&dir.join("manifest.json"))
             .map(|(digest, _)| digest)
             .unwrap_or_default();

@@ -16,7 +16,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use rusqlite::Transaction;
+use rusqlite::{params, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -34,6 +34,7 @@ use crate::protocol::{
 };
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
+use crate::supervisor::{ProcessJournalOp, ProcessState, Supervisor};
 use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
@@ -281,6 +282,14 @@ pub enum EngineMsg {
     },
     TriggerAutoBackup,
     CancelBackupJobs,
+    ProcessJournal {
+        op: ProcessJournalOp,
+        reply: Sender<Result<(), String>>,
+    },
+    SetSupervisor {
+        supervisor: Arc<Supervisor>,
+        reply: Sender<()>,
+    },
     Shutdown {
         done: Sender<Result<(), String>>,
     },
@@ -372,6 +381,37 @@ impl EngineHandle {
         let _ = self.tx.send(EngineMsg::CancelBackupJobs);
     }
 
+    /// Installs the runtime's Supervisor so status and idle/busy checks see
+    /// live supervised process counts.
+    pub fn set_supervisor(&self, supervisor: Arc<Supervisor>) {
+        let (reply, rx) = mpsc::channel();
+        if self
+            .tx
+            .send(EngineMsg::SetSupervisor {
+                supervisor,
+                reply,
+            })
+            .is_ok()
+        {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    }
+
+    /// Creates a durable journal that commits process transitions through the
+    /// Engine thread and broadcasts their events.
+    pub fn process_journal(&self) -> crate::supervisor::EngineJournal {
+        let tx = self.tx.clone();
+        crate::supervisor::EngineJournal::new(Box::new(move |op| {
+            let (reply, rx) = mpsc::channel();
+            tx.send(EngineMsg::ProcessJournal { op, reply })
+                .map_err(|_| "engine is not running".to_string())?;
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(result) => result,
+                Err(_) => Err("process journal update timed out".to_string()),
+            }
+        }))
+    }
+
     /// Stops the Engine: checkpoints the WAL, closes the Store, and joins the
     /// Engine thread. Safe to call once from the lifecycle thread.
     pub fn shutdown(&self) -> Result<(), String> {
@@ -441,6 +481,7 @@ impl Engine {
                     subscriptions: HashMap::new(),
                     cancelled: HashSet::new(),
                     active: HashSet::new(),
+                    supervisor: None,
                 };
                 let _ = ready_tx.send(());
                 core.run(rx);
@@ -774,6 +815,7 @@ struct EngineCore {
     subscriptions: HashMap<String, SubscriptionEntry>,
     cancelled: HashSet<(u64, String)>,
     active: HashSet<(u64, String)>,
+    supervisor: Option<Arc<Supervisor>>,
 }
 
 impl EngineCore {
@@ -855,6 +897,14 @@ impl EngineCore {
                             }
                         }
                     }
+                }
+                EngineMsg::ProcessJournal { op, reply } => {
+                    let result = self.handle_process_journal(op);
+                    let _ = reply.send(result);
+                }
+                EngineMsg::SetSupervisor { supervisor, reply } => {
+                    self.supervisor = Some(supervisor);
+                    let _ = reply.send(());
                 }
                 EngineMsg::Shutdown { done } => {
                     let result = self.shutdown();
@@ -1052,6 +1102,11 @@ impl EngineCore {
                 // This request itself counts as one active mutation.
                 let busy = self.shared.active_mutations.load(Ordering::SeqCst) > 1
                     || self.shared.active_backups.load(Ordering::SeqCst) > 0
+                    || self
+                        .supervisor
+                        .as_ref()
+                        .map(|s| s.active_count() > 0)
+                        .unwrap_or(false)
                     || self.shared.active_processes.load(Ordering::SeqCst) > 0
                     || self.shared.active_subscriptions.load(Ordering::SeqCst) > 0
                     || self.has_active_process_rows();
@@ -1327,6 +1382,102 @@ impl EngineCore {
         matches!(count, Ok(n) if n > 0)
     }
 
+    fn handle_process_journal(&mut self, op: ProcessJournalOp) -> Result<(), String> {
+        let now = now_ms();
+        match op {
+            ProcessJournalOp::Starting(record) => {
+                let id = record.id;
+                let owner_kind = record.owner_kind;
+                let owner_id = record.owner_id;
+                let spec_json = record.spec_json;
+                let started_at_ms = record.started_at_ms;
+                let event = NewEvent::new(
+                    "process.starting",
+                    json!({
+                        "processId": id,
+                        "ownerKind": owner_kind,
+                        "ownerId": owner_id,
+                    }),
+                );
+                self.commit_write(Actor::runtime(), now, move |tx| {
+                    tx.execute(
+                        "INSERT INTO supervised_processes(id,owner_kind,owner_id,spec_json,state,started_at_ms) \
+                         VALUES(?1,?2,?3,?4,'starting',?5)",
+                        params![id, owner_kind, owner_id, spec_json, started_at_ms],
+                    )?;
+                    Ok(((), vec![event]))
+                })
+                .map(|_| ())
+            }
+            ProcessJournalOp::Running { id, pid, boot_key } => {
+                let event = NewEvent::new(
+                    "process.started",
+                    json!({ "processId": id, "pid": pid }),
+                );
+                self.commit_write(Actor::runtime(), now, move |tx| {
+                    tx.execute(
+                        "UPDATE supervised_processes SET pid=?1, boot_key=?2, state='running' WHERE id=?3",
+                        params![pid as i64, boot_key, id],
+                    )?;
+                    Ok(((), vec![event]))
+                })
+                .map(|_| ())
+            }
+            ProcessJournalOp::Finished {
+                id,
+                state,
+                exit,
+                ended_at_ms,
+            } => {
+                let kind = match state {
+                    ProcessState::Exited => "process.exited",
+                    ProcessState::Stopped => "process.stopped",
+                    ProcessState::Failed => "process.failed",
+                    ProcessState::Unknown => "process.recovered_orphaned",
+                    ProcessState::Starting | ProcessState::Running => "process.finished",
+                };
+                let exit_json = serde_json::to_string(&exit).ok();
+                let event = NewEvent::new(
+                    kind,
+                    json!({
+                        "processId": id,
+                        "state": state.as_str(),
+                        "exit": exit,
+                    }),
+                );
+                self.commit_write(Actor::runtime(), now, move |tx| {
+                    tx.execute(
+                        "UPDATE supervised_processes SET state=?1, ended_at_ms=?2, exit_json=?3 WHERE id=?4",
+                        params![state.as_str(), ended_at_ms, exit_json, id],
+                    )?;
+                    Ok(((), vec![event]))
+                })
+                .map(|_| ())
+            }
+            ProcessJournalOp::Orphaned(record) => {
+                let id = record.id;
+                let previous_state = record.state.as_str();
+                let pid = record.pid;
+                let event = NewEvent::new(
+                    "process.recovered_orphaned",
+                    json!({
+                        "processId": id,
+                        "pid": pid,
+                        "previousState": previous_state,
+                    }),
+                );
+                self.commit_write(Actor::runtime(), now, move |tx| {
+                    tx.execute(
+                        "UPDATE supervised_processes SET state='unknown' WHERE id=?1",
+                        params![id],
+                    )?;
+                    Ok(((), vec![event]))
+                })
+                .map(|_| ())
+            }
+        }
+    }
+
     fn start_upgrade_job(
         &mut self,
         target_version: String,
@@ -1550,14 +1701,18 @@ impl EngineCore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("status query failed: {e}")))?;
-        let active_processes: i64 = store
-            .connection()
-            .query_row(
-                "SELECT COUNT(*) FROM supervised_processes WHERE state IN ('starting','running')",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
+        let active_processes: i64 = if let Some(supervisor) = &self.supervisor {
+            supervisor.active_count() as i64
+        } else {
+            store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM supervised_processes WHERE state IN ('starting','running')",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0)
+        };
         let last_backup = self
             .shared
             .last_backup

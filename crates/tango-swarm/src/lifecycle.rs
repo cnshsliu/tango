@@ -23,6 +23,7 @@ use crate::protocol::{PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 use crate::server::{self, ServerState};
 use crate::store::migrations::{MIGRATIONS, SCHEMA_VERSION_LATEST};
 use crate::store::{Store, StoreError};
+use crate::supervisor::{recover_orphaned_processes, Supervisor};
 use crate::util::{now_ms, uuid_v4};
 
 const IDLE_TICK: Duration = Duration::from_millis(50);
@@ -595,6 +596,7 @@ pub struct RunningServer {
     endpoint: Endpoint,
     signal: Arc<ShutdownSignal>,
     engine: EngineHandle,
+    supervisor: Arc<Supervisor>,
     join: Option<JoinHandle<Result<ShutdownOutcome, ServerError>>>,
 }
 
@@ -606,18 +608,20 @@ impl RunningServer {
         let root = opts.root.clone();
         let endpoint = root.endpoint();
         let signal = Arc::new(ShutdownSignal::new());
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<EngineHandle, ServerError>>();
+        let (ready_tx, ready_rx) =
+            mpsc::channel::<Result<(EngineHandle, Arc<Supervisor>), ServerError>>();
         let thread_signal = signal.clone();
         let join = std::thread::Builder::new()
             .name("swarm-runtime".into())
             .spawn(move || run_server(opts, thread_signal, Some(ready_tx)))
             .map_err(|e| ServerError::Internal(format!("spawn server thread: {e}")))?;
         match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(Ok(engine)) => Ok(Self {
+            Ok(Ok((engine, supervisor))) => Ok(Self {
                 root,
                 endpoint,
                 signal,
                 engine,
+                supervisor,
                 join: Some(join),
             }),
             Ok(Err(error)) => {
@@ -632,6 +636,10 @@ impl RunningServer {
                 ))
             }
         }
+    }
+
+    pub fn supervisor(&self) -> Arc<Supervisor> {
+        self.supervisor.clone()
     }
 
     pub fn wait(mut self) -> Result<ShutdownOutcome, ServerError> {
@@ -960,10 +968,11 @@ fn open_store(root: &SwarmRoot) -> Result<(Store, String, i64), ServerError> {
 fn run_server(
     opts: ServerOptions,
     signal: Arc<ShutdownSignal>,
-    ready: Option<Sender<Result<EngineHandle, ServerError>>>,
+    ready: Option<Sender<Result<(EngineHandle, Arc<Supervisor>), ServerError>>>,
 ) -> Result<ShutdownOutcome, ServerError> {
     let notify_error =
-        |ready: &Option<Sender<Result<EngineHandle, ServerError>>>, error: &ServerError| {
+        |ready: &Option<Sender<Result<(EngineHandle, Arc<Supervisor>), ServerError>>>,
+         error: &ServerError| {
             if let Some(tx) = ready {
                 let _ = tx.send(Err(error.clone()));
             }
@@ -1003,6 +1012,7 @@ fn run_server(
         (
             PlatformListener,
             EngineHandle,
+            Arc<Supervisor>,
             JoinHandle<()>,
             Option<JoinHandle<()>>,
             String,
@@ -1033,7 +1043,15 @@ fn run_server(
         }
 
         // 4-5. Store, migrations, runtime id.
-        let (store, runtime_id, schema_version) = open_store(&root)?;
+        let (mut store, runtime_id, schema_version) = open_store(&root)?;
+        let recovered = recover_orphaned_processes(&mut store, now_ms())
+            .map_err(|e| ServerError::Store(format!("orphan recovery failed: {e}")))?;
+        if !recovered.is_empty() {
+            log.info(
+                "runtime.orphans_recovered",
+                json!({ "count": recovered.len() }),
+            );
+        }
 
         // 6. Bind IPC.
         let listener = PlatformListener::bind(&endpoint)
@@ -1101,14 +1119,34 @@ fn run_server(
             }),
         );
 
-        // 9. Idle maintenance thread.
-        let idle_join = spawn_idle_thread(&opts, engine.shared().clone(), signal.clone(), log.clone());
-        // 10. Automatic backup scheduler.
+        // 9. Supervisor and its Engine-backed journal.
+        let journal = Arc::new(engine.process_journal());
+        let supervisor = Arc::new(
+            Supervisor::new(journal).map_err(|e| ServerError::Internal(e.to_string()))?,
+        );
+        engine.set_supervisor(supervisor.clone());
+
+        // 10. Idle maintenance thread.
+        let idle_join = spawn_idle_thread(
+            &opts,
+            engine.shared().clone(),
+            signal.clone(),
+            log.clone(),
+            supervisor.clone(),
+        );
+        // 11. Automatic backup scheduler.
         let backup_join = spawn_backup_thread(&opts, engine.clone(), signal.clone(), log.clone());
-        Ok((listener, engine, idle_join, backup_join, token))
+        Ok((
+            listener,
+            engine,
+            supervisor,
+            idle_join,
+            backup_join,
+            token,
+        ))
     })();
 
-    let (listener, engine, idle_join, backup_join, token) = match startup {
+    let (listener, engine, supervisor, idle_join, backup_join, token) = match startup {
         Ok(started) => started,
         Err(error) => {
             // CleanupGuard drops here and removes metadata/socket; the lock is
@@ -1128,7 +1166,7 @@ fn run_server(
     ));
 
     if let Some(tx) = &ready {
-        let _ = tx.send(Ok(engine.clone()));
+        let _ = tx.send(Ok((engine.clone(), supervisor.clone())));
     }
 
     // 10. Accept loop until a shutdown request (RPC, idle, or process signal).
@@ -1227,6 +1265,15 @@ fn run_server(
         );
     }
 
+    // Terminate any supervised process trees before closing the store so the
+    // final process.stopped/process.failed journal events are still committed.
+    if let Err(error) = supervisor.stop_all(deadline.saturating_duration_since(Instant::now())) {
+        log.warn(
+            "runtime.supervisor_stop_failed",
+            json!({ "error": error.to_string() }),
+        );
+    }
+
     // Stop the engine: WAL checkpoint (TRUNCATE), close the Store, join.
     if let Err(error) = engine.shutdown() {
         log.warn("runtime.engine_shutdown_failed", json!({ "error": error }));
@@ -1299,6 +1346,7 @@ fn spawn_idle_thread(
     shared: Arc<SharedState>,
     signal: Arc<ShutdownSignal>,
     log: RuntimeLog,
+    supervisor: Arc<Supervisor>,
 ) -> JoinHandle<()> {
     let idle_seconds = opts.config.idle_exit_seconds;
     let idle_gate = opts.idle_gate.clone();
@@ -1317,7 +1365,8 @@ fn spawn_idle_thread(
                 let busy = shared.active_mutations.load(Ordering::SeqCst) > 0
                     || shared.active_subscriptions.load(Ordering::SeqCst) > 0
                     || shared.active_backups.load(Ordering::SeqCst) > 0
-                    || shared.active_processes.load(Ordering::SeqCst) > 0;
+                    || shared.active_processes.load(Ordering::SeqCst) > 0
+                    || supervisor.active_count() > 0;
                 let idle = gate_idle && !busy;
                 let now = now_ms();
                 tracker.set_idle(idle, now);

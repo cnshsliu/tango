@@ -1,7 +1,27 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+use tango_swarm::backup::{
+    list_backups, verify_backup_readonly, BackupState,
+};
 use tango_swarm::cli::{self, Command, ParseOutcome};
+use tango_swarm::client::{Client, ClientError};
 use tango_swarm::config::SwarmConfig;
-use tango_swarm::lifecycle::{self, ServerOptions};
+use tango_swarm::lifecycle::{self, RootLock, ServerOptions};
+use tango_swarm::objects::ObjectStore;
 use tango_swarm::paths::{tango_home, SwarmRoot};
+use tango_swarm::restore::{activate_shadow, prepare_shadow, RestoreError};
+use tango_swarm::store::migrations::SCHEMA_VERSION_LATEST;
+use tango_swarm::store::Store;
+use tango_swarm::upgrade::{
+    read_state, rollback_upgrade, UpgradeError, EXIT_UPGRADE_RESTART,
+};
+
+const EXIT_OK: i32 = 0;
+const EXIT_ERROR: i32 = 1;
+const EXIT_UNAVAILABLE: i32 = 3;
+const EXIT_VERIFY: i32 = 4;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -9,17 +29,10 @@ fn main() {
         ParseOutcome::Help => {
             print!("{}", cli::help_text());
         }
-        ParseOutcome::Run(command) => match command {
-            Command::Serve { root } => run_serve(root),
-            other => {
-                // Task 12 wires the remaining admin subcommands.
-                eprintln!(
-                    "tango-swarm-runtime: '{}' is not implemented yet",
-                    other.label()
-                );
-                std::process::exit(1);
-            }
-        },
+        ParseOutcome::Run(command) => {
+            let code = run_command(command);
+            std::process::exit(code);
+        }
         ParseOutcome::UsageError(message) => {
             eprintln!("tango-swarm-runtime: {message}");
             eprintln!();
@@ -29,23 +42,624 @@ fn main() {
     }
 }
 
-fn run_serve(cmd_root: Option<std::path::PathBuf>) {
-    lifecycle::install_shutdown_flags();
+fn load_context(
+    cmd_root: Option<PathBuf>,
+) -> Result<(SwarmRoot, SwarmConfig), String> {
     let home = tango_home();
-    let config = match SwarmConfig::load_from_home(&home) {
-        Ok(cfg) => cfg,
+    let config = SwarmConfig::load_from_home(&home).map_err(|e| e.to_string())?;
+    let root = SwarmRoot::resolve_with_config(
+        cmd_root.as_deref(),
+        config.root.as_deref(),
+        Some(&home),
+    );
+    Ok((root, config))
+}
+
+fn print_json(value: &Value, compact: bool) {
+    let text = if compact {
+        serde_json::to_string(value)
+    } else {
+        serde_json::to_string_pretty(value)
+    };
+    match text {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("tango-swarm-runtime: failed to serialize JSON: {error}"),
+    }
+}
+
+fn run_command(command: Command) -> i32 {
+    match command {
+        Command::Help => {
+            print!("{}", cli::help_text());
+            EXIT_OK
+        }
+        Command::Serve { root } => run_serve(root),
+        Command::Connect { root } => run_connect(root),
+        Command::Status { root, json } => run_status(root, json),
+        Command::Stop { root, grace_ms } => run_stop(root, grace_ms),
+        Command::Doctor { root, json } => run_doctor(root, json),
+        Command::BackupCreate { root } => run_backup_create(root),
+        Command::BackupList { root, json } => run_backup_list(root, json),
+        Command::BackupVerify { root, backup_id } => run_backup_verify(root, &backup_id),
+        Command::RestoreShadow {
+            root,
+            backup_id,
+            shadow,
+        } => run_restore_shadow(root, &backup_id, shadow.as_deref()),
+        Command::RestoreActivate { root, shadow } => run_restore_activate(root, &shadow),
+        Command::UpgradePrepare {
+            root,
+            target_version,
+        } => run_upgrade_prepare(root, &target_version),
+        Command::UpgradeRollback { root } => run_upgrade_rollback(root),
+        Command::UpgradeStatus { root, json } => run_upgrade_status(root, json),
+    }
+}
+
+fn run_serve(cmd_root: Option<PathBuf>) -> i32 {
+    lifecycle::install_shutdown_flags();
+    let (root, config) = match load_context(cmd_root) {
+        Ok(context) => context,
         Err(error) => {
             eprintln!("tango-swarm-runtime: {error}");
-            std::process::exit(1);
+            return EXIT_ERROR;
         }
     };
-    let root = SwarmRoot::resolve_with_config(cmd_root.as_deref(), config.root.as_deref(), Some(&home));
     let opts = ServerOptions::new(root, config);
     match lifecycle::serve(opts) {
-        Ok(outcome) => std::process::exit(outcome.exit_code),
+        Ok(outcome) => outcome.exit_code,
         Err(error) => {
             eprintln!("tango-swarm-runtime: serve failed: {error}");
-            std::process::exit(1);
+            EXIT_ERROR
+        }
+    }
+}
+
+fn ensure_and_connect(
+    cmd_root: Option<PathBuf>,
+) -> Result<(SwarmRoot, Client), (i32, String)> {
+    let (root, config) = load_context(cmd_root).map_err(|e| (EXIT_ERROR, e))?;
+    let client =
+        tango_swarm::client::ensure_runtime(&root, &config).map_err(|e| {
+            (
+                EXIT_UNAVAILABLE,
+                format!("runtime unavailable: {e}"),
+            )
+        })?;
+    Ok((root, client))
+}
+
+fn run_connect(root: Option<PathBuf>) -> i32 {
+    match ensure_and_connect(root) {
+        Ok((_root, client)) => match client.request("runtime.status", json!({})) {
+            Ok(status) => {
+                print_json(&status, true);
+                EXIT_OK
+            }
+            Err(error) => {
+                eprintln!("tango-swarm-runtime: status failed: {error}");
+                EXIT_ERROR
+            }
+        },
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            code
+        }
+    }
+}
+
+fn run_status(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let client = match Client::connect_local(&root) {
+        Ok(client) => client,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: runtime unavailable: {error}");
+            return EXIT_UNAVAILABLE;
+        }
+    };
+    match client.request("runtime.status", json!({})) {
+        Ok(status) => {
+            print_json(&status, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: status failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_stop(cmd_root: Option<PathBuf>, grace_ms: Option<u64>) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let client = match Client::connect_local(&root) {
+        Ok(client) => client,
+        Err(ClientError::NotRunning) => return EXIT_OK,
+        Err(ClientError::Io(_)) => return EXIT_OK,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: runtime unavailable: {error}");
+            return EXIT_UNAVAILABLE;
+        }
+    };
+    let params = match grace_ms {
+        Some(ms) => json!({ "graceMs": ms }),
+        None => json!({}),
+    };
+    if let Err(error) = client.request("runtime.shutdown", params) {
+        eprintln!("tango-swarm-runtime: shutdown failed: {error}");
+        return EXIT_UNAVAILABLE;
+    }
+    let wait_ms = grace_ms.unwrap_or(5000).saturating_add(3000);
+    let deadline = Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        if !root.runtime_meta().exists() {
+            if let Ok(lock) = RootLock::acquire(&root) {
+                drop(lock);
+                return EXIT_OK;
+            }
+        }
+        if Instant::now() >= deadline {
+            eprintln!("tango-swarm-runtime: runtime did not stop before timeout");
+            return EXIT_UNAVAILABLE;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn run_doctor(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (root, config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let mut checks: Vec<(String, bool, String)> = Vec::new();
+    checks.push((
+        "config".into(),
+        config.validate().is_ok(),
+        match config.validate() {
+            Ok(()) => "configuration valid".into(),
+            Err(error) => error.to_string(),
+        },
+    ));
+
+    let start_guard = RootLock::acquire_start(&root);
+    checks.push((
+        "startLock".into(),
+        start_guard.is_ok(),
+        if start_guard.is_ok() {
+            "start lock available".into()
+        } else {
+            "start lock held by another operation".into()
+        },
+    ));
+
+    // Auth token presence and permissions.
+    let token_path = root.auth_token();
+    match std::fs::read_to_string(&token_path) {
+        Ok(text) => {
+            let token = text.trim();
+            let valid = token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit());
+            let mut private = true;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&token_path) {
+                    private = meta.permissions().mode() & 0o077 == 0;
+                }
+            }
+            checks.push((
+                "authToken".into(),
+                valid && private,
+                if valid && private {
+                    "auth.token valid and private".into()
+                } else {
+                    "auth.token invalid or permissions too broad".into()
+                },
+            ));
+        }
+        Err(error) => checks.push((
+            "authToken".into(),
+            false,
+            format!("auth.token unreadable: {error}"),
+        )),
+    }
+
+    // Runtime metadata / reachability.
+    let mut running = false;
+    if root.runtime_meta().exists() {
+        match std::fs::read_to_string(root.runtime_meta())
+            .map_err(|e| e.to_string())
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(|e| e.to_string()))
+        {
+            Ok(meta) => {
+                let alive = Client::connect_local(&root).is_ok();
+                running = alive;
+                checks.push((
+                    "runtime".into(),
+                    true,
+                    if alive {
+                        format!(
+                            "running (pid {})",
+                            meta.get("pid").and_then(Value::as_u64).unwrap_or(0)
+                        )
+                    } else {
+                        "runtime.json present but not reachable (stale metadata?)".into()
+                    },
+                ));
+            }
+            Err(error) => checks.push((
+                "runtime".into(),
+                false,
+                format!("runtime.json invalid: {error}"),
+            )),
+        }
+    } else {
+        let alive = Client::connect_local(&root).is_ok();
+        running = alive;
+        checks.push((
+            "runtime".into(),
+            true,
+            if alive {
+                "running".into()
+            } else {
+                "not running".into()
+            },
+        ));
+    }
+
+    // Database, objects, and backups.
+    if root.db_path().exists() {
+        match Store::open_readonly(&root.db_path()) {
+            Ok(conn) => {
+                let quick: Result<String, _> =
+                    conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0));
+                let version: i64 = conn
+                    .query_row("PRAGMA user_version", [], |r| r.get(0))
+                    .unwrap_or(-1);
+                let db_ok = matches!(&quick, Ok(v) if v == "ok")
+                    && version > 0
+                    && version <= SCHEMA_VERSION_LATEST;
+                checks.push((
+                    "database".into(),
+                    db_ok,
+                    format!(
+                        "quick_check={:?} schemaVersion={version} supported={SCHEMA_VERSION_LATEST}",
+                        quick.unwrap_or_else(|e| e.to_string())
+                    ),
+                ));
+                let object_store = ObjectStore::new(&root);
+                match object_store.scan_connection(&conn) {
+                    Ok(issues) => checks.push((
+                        "objects".into(),
+                        issues.is_empty(),
+                        if issues.is_empty() {
+                            "all registered objects verified".into()
+                        } else {
+                            format!("{} object issue(s) found", issues.len())
+                        },
+                    )),
+                    Err(error) => checks.push((
+                        "objects".into(),
+                        false,
+                        format!("object scan failed: {error}"),
+                    )),
+                }
+            }
+            Err(error) => checks.push((
+                "database".into(),
+                false,
+                format!("database unreadable: {error}"),
+            )),
+        }
+    } else {
+        checks.push((
+            "database".into(),
+            true,
+            "database not initialized".into(),
+        ));
+    }
+
+    match list_backups(&root) {
+        Ok(backups) => {
+            let mut bad = Vec::new();
+            for backup in &backups {
+                if backup.state != BackupState::Complete {
+                    bad.push(format!("{}: {}", backup.id, "invalid manifest"));
+                    continue;
+                }
+                match verify_backup_readonly(&root, &backup.id) {
+                    Ok(report) if report.ok => {}
+                    Ok(report) => bad.push(format!("{}: {}", backup.id, report.errors.join(", "))),
+                    Err(error) => bad.push(format!("{}: {error}", backup.id)),
+                }
+            }
+            checks.push((
+                "backups".into(),
+                bad.is_empty(),
+                if bad.is_empty() {
+                    format!("{} backup(s) verified", backups.len())
+                } else {
+                    bad.join("; ")
+                },
+            ));
+        }
+        Err(error) => checks.push((
+            "backups".into(),
+            false,
+            format!("backup scan failed: {error}"),
+        )),
+    }
+
+    match read_state(&root) {
+        Ok(Some(state)) => checks.push((
+            "upgrade".into(),
+            state.format_version == 1,
+            format!("pending upgrade phase {:?}", state.phase),
+        )),
+        Ok(None) => checks.push(("upgrade".into(), true, "no pending upgrade".into())),
+        Err(error) => checks.push((
+            "upgrade".into(),
+            false,
+            format!("upgrade state invalid: {error}"),
+        )),
+    }
+
+    let _ = running;
+    let healthy = checks.iter().all(|(_, ok, _)| *ok);
+    let json = json!({
+        "healthy": healthy,
+        "root": root.path().display().to_string(),
+        "checks": checks
+            .iter()
+            .map(|(name, ok, detail)| {
+                json!({ "name": name, "ok": ok, "detail": detail })
+            })
+            .collect::<Vec<_>>(),
+    });
+    if json_output {
+        print_json(&json, true);
+    } else {
+        println!(
+            "{} ({})",
+            if healthy { "healthy" } else { "issues found" },
+            root.path().display()
+        );
+        for (name, ok, detail) in &checks {
+            println!("  [{}] {name}: {detail}", if *ok { "ok" } else { "FAIL" });
+        }
+    }
+    drop(start_guard);
+    if healthy {
+        EXIT_OK
+    } else {
+        EXIT_VERIFY
+    }
+}
+
+fn run_backup_create(cmd_root: Option<PathBuf>) -> i32 {
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("backup.create", json!({ "kind": "manual" })) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: backup failed: {error}");
+            EXIT_VERIFY
+        }
+    }
+}
+
+fn run_backup_list(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match list_backups(&root) {
+        Ok(backups) => {
+            let value = json!({ "backups": backups });
+            print_json(&value, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: list backups failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_backup_verify(cmd_root: Option<PathBuf>, backup_id: &str) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match verify_backup_readonly(&root, backup_id) {
+        Ok(report) => {
+            let ok = report.ok;
+            let value = json!({
+                "ok": report.ok,
+                "errors": report.errors,
+                "checkedObjects": report.checked_objects,
+                "databaseOk": report.database_ok,
+            });
+            print_json(&value, true);
+            if ok {
+                EXIT_OK
+            } else {
+                EXIT_VERIFY
+            }
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: backup verify failed: {error}");
+            EXIT_VERIFY
+        }
+    }
+}
+
+fn run_restore_shadow(
+    cmd_root: Option<PathBuf>,
+    backup_id: &str,
+    shadow: Option<&std::path::Path>,
+) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match prepare_shadow(&root, backup_id, shadow) {
+        Ok(report) => {
+            let ok = report.ok;
+            match serde_json::to_value(&report) {
+                Ok(value) => print_json(&value, true),
+                Err(error) => eprintln!("tango-swarm-runtime: {error}"),
+            }
+            if ok {
+                EXIT_OK
+            } else {
+                EXIT_VERIFY
+            }
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: prepare shadow failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_restore_activate(cmd_root: Option<PathBuf>, shadow_ref: &str) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match activate_shadow(&root, shadow_ref) {
+        Ok(report) => {
+            let value = json!({
+                "activated": report.activated,
+                "shadowId": report.shadow_id,
+                "backupId": report.backup_id,
+                "replacedDir": report.replaced_dir.display().to_string(),
+                "reportPath": report.report_path.display().to_string(),
+            });
+            print_json(&value, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: activate shadow failed: {error}");
+            match error {
+                RestoreError::RuntimeRunning | RestoreError::NotFound(_) => EXIT_UNAVAILABLE,
+                RestoreError::NotVerified(_) => EXIT_VERIFY,
+                _ => EXIT_ERROR,
+            }
+        }
+    }
+}
+
+fn run_upgrade_prepare(cmd_root: Option<PathBuf>, target_version: &str) -> i32 {
+    let (root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request(
+        "runtime.prepareUpgrade",
+        json!({ "targetVersion": target_version }),
+    ) {
+        Ok(result) => {
+            print_json(&result, true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while root.runtime_meta().exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            drop(client);
+            EXIT_UPGRADE_RESTART
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: prepare upgrade failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_upgrade_rollback(cmd_root: Option<PathBuf>) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match rollback_upgrade(&root) {
+        Ok(report) => {
+            let value = json!({
+                "activated": report.activated,
+                "backupId": report.backup_id,
+                "replacedDir": report.replaced_dir.display().to_string(),
+            });
+            print_json(&value, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: upgrade rollback failed: {error}");
+            match error {
+                UpgradeError::Busy => EXIT_UNAVAILABLE,
+                _ => EXIT_VERIFY,
+            }
+        }
+    }
+}
+
+fn run_upgrade_status(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
+    let (root, _config) = match load_context(cmd_root) {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    match read_state(&root) {
+        Ok(Some(state)) => {
+            print_json(&state.to_json(), json_output);
+            EXIT_OK
+        }
+        Ok(None) => {
+            print_json(&Value::Null, json_output);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: upgrade status failed: {error}");
+            EXIT_ERROR
         }
     }
 }
