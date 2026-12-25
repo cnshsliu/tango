@@ -1524,7 +1524,14 @@ tango-swarm-runtime swarm list [--json] [--root <dir>]
 tango-swarm-runtime swarm status <swarmId> [--json] [--root <dir>]
 tango-swarm-runtime swarm pause|resume <swarmId> [--root <dir>]
 tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
 ```
+
+`worker run` is a headless worker driver: it fetches the member's active assignment, reports
+started progress/heartbeat, runs the command in the task worktree with `TANGO_SWARM_ID`,
+`TANGO_MEMBER_ID`, `TANGO_TASK_ID`, `TANGO_LEASE_ID`, `TANGO_FENCING_TOKEN` and `TANGO_WORKTREE`
+set, records a verified command deliverable/evidence and completes or fails the task with its
+lease fencing token. Failed commands feed the normal retry/attempt-limit path.
 
 ### Command-center dashboard
 

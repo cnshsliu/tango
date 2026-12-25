@@ -19,6 +19,7 @@ pub fn is_read_method(method: &str) -> bool {
         "swarm.get" | "swarm.list" | "task.list" | "task.get" | "message.list"
             | "action.list" | "handoff.list" | "coordinator.status"
             | "approval.list" | "budget.status" | "audit.query" | "deliverable.list"
+            | "worker.assignment"
     )
 }
 
@@ -194,6 +195,7 @@ pub fn query(conn: &Connection, method: &str, params: &Value) -> Result<Value, R
         "budget.status" => budget_status(conn, params),
         "audit.query" => audit_query(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
+        "worker.assignment" => worker_assignment(conn, params),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
 }
@@ -2909,6 +2911,39 @@ pub(crate) fn sweep_expired_leases(
         }
     }
     Ok(())
+}
+
+fn worker_assignment(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let member_id = req_str(object, "memberId")?;
+    let row = conn
+        .query_row(
+            "SELECT l.lease_id,l.fencing_token,l.expires_at_ms,t.id,t.title,t.description,t.status,\
+             t.risk,t.attempt,t.branch,t.worktree_path,s.project_root \
+             FROM task_leases l JOIN tasks t ON t.id=l.task_id JOIN swarms s ON s.id=t.swarm_id \
+             WHERE l.swarm_id=?1 AND l.member_id=?2 AND l.status='active' ORDER BY l.created_at_ms DESC LIMIT 1",
+            params![swarm_id, member_id],
+            |r| {
+                Ok(json!({
+                    "leaseId": r.get::<_, String>(0)?,
+                    "fencingToken": r.get::<_, i64>(1)?,
+                    "expiresAtMs": r.get::<_, i64>(2)?,
+                    "taskId": r.get::<_, String>(3)?,
+                    "title": r.get::<_, String>(4)?,
+                    "description": r.get::<_, String>(5)?,
+                    "status": r.get::<_, String>(6)?,
+                    "risk": r.get::<_, String>(7)?,
+                    "attempt": r.get::<_, i64>(8)?,
+                    "branch": r.get::<_, Option<String>>(9)?,
+                    "worktreePath": r.get::<_, Option<String>>(10)?,
+                    "projectRoot": r.get::<_, Option<String>>(11)?,
+                }))
+            },
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(json!({ "swarmId": swarm_id, "memberId": member_id, "assignment": row }))
 }
 
 fn coordinator_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {

@@ -114,6 +114,12 @@ fn run_command(command: Command) -> i32 {
             swarm_id,
             json,
         } => run_swarm_tasks(root, &swarm_id, json),
+        Command::WorkerRun {
+            root,
+            swarm_id,
+            member_id,
+            command,
+        } => run_worker_once(root, &swarm_id, &member_id, &command),
     }
 }
 
@@ -682,6 +688,165 @@ fn run_upgrade_status(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
             eprintln!("tango-swarm-runtime: upgrade status failed: {error}");
             EXIT_ERROR
         }
+    }
+}
+
+fn truncate_text(value: &str, max: usize) -> String {
+    if value.len() <= max {
+        return value.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &value[..end])
+}
+
+fn run_worker_once(
+    cmd_root: Option<PathBuf>,
+    swarm_id: &str,
+    member_id: &str,
+    command: &str,
+) -> i32 {
+    let (root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let _ = client.request("member.heartbeat", json!({ "memberId": member_id }));
+    let assignment = match client.request(
+        "worker.assignment",
+        json!({ "swarmId": swarm_id, "memberId": member_id }),
+    ) {
+        Ok(value) => value["assignment"].clone(),
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: worker assignment failed: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    if assignment.is_null() {
+        eprintln!("tango-swarm-runtime: no active assignment for member {member_id}");
+        return EXIT_ERROR;
+    }
+    let task_id = assignment["taskId"].as_str().unwrap_or("").to_string();
+    let lease_id = assignment["leaseId"].as_str().unwrap_or("").to_string();
+    let fencing_token = assignment["fencingToken"].as_i64().unwrap_or(0);
+    let cwd = if let Some(relative) = assignment["worktreePath"].as_str() {
+        root.path().join(relative)
+    } else if let Some(project) = assignment["projectRoot"].as_str() {
+        PathBuf::from(project)
+    } else {
+        std::env::current_dir().unwrap_or_else(|_| root.path().to_path_buf())
+    };
+    if let Err(error) = client.request(
+        "task.progress",
+        json!({
+            "leaseId": lease_id,
+            "fencingToken": fencing_token,
+            "stage": "started",
+            "message": "worker process started command",
+        }),
+    ) {
+        eprintln!("tango-swarm-runtime: task start rejected: {error}");
+        return EXIT_ERROR;
+    }
+    let output = {
+        #[cfg(windows)]
+        let mut process = std::process::Command::new("cmd");
+        #[cfg(windows)]
+        process.args(["/C", command]);
+        #[cfg(not(windows))]
+        let mut process = std::process::Command::new("/bin/sh");
+        #[cfg(not(windows))]
+        process.args(["-c", command]);
+        process
+            .current_dir(&cwd)
+            .env("TANGO_SWARM_ID", swarm_id)
+            .env("TANGO_MEMBER_ID", member_id)
+            .env("TANGO_TASK_ID", &task_id)
+            .env("TANGO_LEASE_ID", &lease_id)
+            .env("TANGO_FENCING_TOKEN", fencing_token.to_string())
+            .env("TANGO_WORKTREE", &cwd)
+            .output()
+    };
+    let output = match output {
+        Ok(output) => output,
+        Err(error) => {
+            let reason = format!("failed to execute worker command: {error}");
+            let _ = client.request(
+                "task.fail",
+                json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+            );
+            eprintln!("tango-swarm-runtime: {reason}");
+            return EXIT_ERROR;
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let exit_code = output.status.code().unwrap_or(-1);
+    if output.status.success() {
+        let summary = format!(
+            "worker command succeeded: {}",
+            truncate_text(stdout.trim(), 200)
+        );
+        let deliverable = json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": fencing_token,
+            "kind": "command",
+            "summary": summary,
+            "evidence": {
+                "exitCode": exit_code,
+                "stdout": truncate_text(&stdout, 32 * 1024),
+                "stderr": truncate_text(&stderr, 8 * 1024),
+                "command": command,
+            },
+        });
+        if let Err(error) = client.request("deliverable.add", deliverable) {
+            eprintln!("tango-swarm-runtime: deliverable rejected: {error}");
+            return EXIT_ERROR;
+        }
+        match client.request(
+            "task.complete",
+            json!({ "leaseId": lease_id, "fencingToken": fencing_token }),
+        ) {
+            Ok(result) => {
+                print_json(
+                    &json!({
+                        "taskId": task_id,
+                        "status": result["status"],
+                        "exitCode": exit_code,
+                    }),
+                    true,
+                );
+                EXIT_OK
+            }
+            Err(error) => {
+                eprintln!("tango-swarm-runtime: task completion rejected: {error}");
+                EXIT_ERROR
+            }
+        }
+    } else {
+        let reason = format!(
+            "command exited {exit_code}: {}",
+            truncate_text(stderr.trim(), 500)
+        );
+        let _ = client.request(
+            "task.fail",
+            json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+        );
+        print_json(
+            &json!({
+                "taskId": task_id,
+                "status": "failed",
+                "exitCode": exit_code,
+                "stderr": truncate_text(&stderr, 2000),
+            }),
+            true,
+        );
+        EXIT_ERROR
     }
 }
 

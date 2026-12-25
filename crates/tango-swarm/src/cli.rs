@@ -87,6 +87,12 @@ pub enum Command {
         swarm_id: String,
         json: bool,
     },
+    WorkerRun {
+        root: Option<PathBuf>,
+        swarm_id: String,
+        member_id: String,
+        command: String,
+    },
     Help,
 }
 
@@ -113,6 +119,7 @@ impl Command {
             Command::SwarmPause { .. } => "swarm pause",
             Command::SwarmResume { .. } => "swarm resume",
             Command::SwarmTasks { .. } => "swarm tasks",
+            Command::WorkerRun { .. } => "worker run",
             Command::Help => "help",
         }
     }
@@ -150,6 +157,7 @@ USAGE:
     tango-swarm-runtime swarm pause <swarmId> [--root <dir>]
     tango-swarm-runtime swarm resume <swarmId> [--root <dir>]
     tango-swarm-runtime swarm tasks <swarmId> [--json] [--root <dir>]
+    tango-swarm-runtime worker run --swarm <id> --member <id> --command <cmd> [--root <dir>]
     tango-swarm-runtime help
 
 ENVIRONMENT:
@@ -180,6 +188,9 @@ struct Opts {
     budget_cny: Option<f64>,
     project: Option<String>,
     base_ref: Option<String>,
+    swarm: Option<String>,
+    member: Option<String>,
+    command: Option<String>,
     positionals: Vec<String>,
 }
 
@@ -260,6 +271,15 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             "--base-ref" => {
                 o.base_ref = Some(take_value(tokens, &mut i, inline, "--base-ref")?);
             }
+            "--swarm" => {
+                o.swarm = Some(take_value(tokens, &mut i, inline, "--swarm")?);
+            }
+            "--member" => {
+                o.member = Some(take_value(tokens, &mut i, inline, "--member")?);
+            }
+            "--command" => {
+                o.command = Some(take_value(tokens, &mut i, inline, "--command")?);
+            }
             "--json" => {
                 if inline.is_some() {
                     return Err("--json takes no value".into());
@@ -281,7 +301,7 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
 }
 
 fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
-    let present: [(&str, bool); 11] = [
+    let present: [(&str, bool); 14] = [
         ("--json", o.json),
         ("--grace-ms", o.grace_ms.is_some()),
         ("--backup", o.backup.is_some()),
@@ -293,6 +313,9 @@ fn reject_unlisted_flags(o: &Opts, allowed: &[&str]) -> Result<(), String> {
         ("--budget", o.budget_cny.is_some()),
         ("--project", o.project.is_some()),
         ("--base-ref", o.base_ref.is_some()),
+        ("--swarm", o.swarm.is_some()),
+        ("--member", o.member.is_some()),
+        ("--command", o.command.is_some()),
     ];
     for (name, on) in present {
         if on && !allowed.contains(&name) {
@@ -358,6 +381,7 @@ pub fn parse(args: &[String]) -> ParseOutcome {
         "restore" => parse_restore(&args[1..]),
         "upgrade" => parse_upgrade(&args[1..]),
         "swarm" => parse_swarm(&args[1..]),
+        "worker" => parse_worker(&args[1..]),
         other => ParseOutcome::UsageError(format!("unknown command {other:?}")),
     }
 }
@@ -577,6 +601,37 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
         }
         other => ParseOutcome::UsageError(format!(
             "unknown swarm subcommand {other:?} (expected create, list, status, pause, resume, or tasks)"
+        )),
+    }
+}
+
+fn parse_worker(args: &[String]) -> ParseOutcome {
+    let Some(sub) = args.first() else {
+        return ParseOutcome::UsageError("worker requires a subcommand: run".into());
+    };
+    let rest = &args[1..];
+    match sub.as_str() {
+        "run" => {
+            let o = match parse_simple(rest, &["--swarm", "--member", "--command"]) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            match (o.swarm, o.member, o.command) {
+                (Some(swarm_id), Some(member_id), Some(command)) => {
+                    ParseOutcome::Run(Command::WorkerRun {
+                        root: o.root,
+                        swarm_id,
+                        member_id,
+                        command,
+                    })
+                }
+                _ => ParseOutcome::UsageError(
+                    "worker run requires --swarm <id> --member <id> --command <cmd>".into(),
+                ),
+            }
+        }
+        other => ParseOutcome::UsageError(format!(
+            "unknown worker subcommand {other:?} (expected run)"
         )),
     }
 }
