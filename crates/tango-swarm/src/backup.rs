@@ -235,6 +235,10 @@ fn sync_dir(path: &Path) {
     let _ = path;
 }
 
+pub(crate) fn sync_dir_for_test(path: &Path) {
+    sync_dir(path);
+}
+
 fn sha256_file(path: &Path) -> Result<(String, u64), BackupError> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();

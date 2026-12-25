@@ -48,6 +48,10 @@ path = "tests/support/supervisor.rs"
 name = "backup"
 path = "tests/support/backup.rs"
 
+[[test]]
+name = "restore"
+path = "tests/support/restore.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
