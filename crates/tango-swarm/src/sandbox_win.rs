@@ -592,3 +592,66 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utf16_text(line: &[u16]) -> String {
+        String::from_utf16_lossy(&line[..line.len().saturating_sub(1)])
+    }
+
+    #[test]
+    fn cmd_shell_commands_use_raw_slash_c_quoting() {
+        let program = Path::new(r"C:\Windows\System32\cmd.exe");
+        let line = build_command_line(
+            program,
+            &[
+                "/C".to_string(),
+                r#"powershell -NoProfile -Command "$a = 'x'" & echo done"#.to_string(),
+            ],
+        );
+        assert_eq!(
+            utf16_text(&line),
+            r#""C:\Windows\System32\cmd.exe" /S /C "powershell -NoProfile -Command "$a = 'x'" & echo done""#
+        );
+    }
+
+    #[test]
+    fn direct_program_arguments_preserve_newlines_in_quotes() {
+        let program = Path::new(r"C:\tools\tango.exe");
+        let line = build_command_line(
+            program,
+            &[
+                "--format".to_string(),
+                "json".to_string(),
+                "Implement:\nline two".to_string(),
+            ],
+        );
+        let text = utf16_text(&line);
+        assert!(text.contains("\"C:\\tools\\tango.exe\" --format json \"Implement:\nline two\""));
+    }
+
+    #[test]
+    fn helper_parser_requires_profile_cwd_and_program() {
+        assert!(parse_args(&["--profile".into()]).is_err());
+        let parsed = parse_args(&[
+            "--profile".into(),
+            "p".into(),
+            "--cwd".into(),
+            r"C:\work".into(),
+            "--writable".into(),
+            r"C:\work".into(),
+            "--".into(),
+            "cmd".into(),
+            "/C".into(),
+            "echo hi".into(),
+        ])
+        .unwrap();
+        assert_eq!(parsed.0, "p");
+        assert_eq!(parsed.1, PathBuf::from(r"C:\work"));
+        assert_eq!(parsed.2, vec![PathBuf::from(r"C:\work")]);
+        assert_eq!(parsed.3, PathBuf::from("cmd"));
+        assert_eq!(parsed.4, vec!["/C".to_string(), "echo hi".to_string()]);
+    }
+}
