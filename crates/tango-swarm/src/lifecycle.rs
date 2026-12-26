@@ -644,9 +644,9 @@ impl RunningServer {
 
     pub fn wait(mut self) -> Result<ShutdownOutcome, ServerError> {
         match self.join.take() {
-            Some(join) => join.join().unwrap_or_else(|_| {
-                Err(ServerError::Internal("server thread panicked".into()))
-            }),
+            Some(join) => join
+                .join()
+                .unwrap_or_else(|_| Err(ServerError::Internal("server thread panicked".into()))),
             None => Ok(ShutdownOutcome { exit_code: 0 }),
         }
     }
@@ -747,7 +747,9 @@ fn remove_endpoint_file(_endpoint: &Endpoint) {
 fn remove_stale_endpoint(endpoint: &Endpoint) -> Result<(), ServerError> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let Endpoint::Unix(path) = endpoint else {
-        return Err(ServerError::Bind("unix transport requires a unix endpoint".into()));
+        return Err(ServerError::Bind(
+            "unix transport requires a unix endpoint".into(),
+        ));
     };
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -761,8 +763,7 @@ fn remove_stale_endpoint(endpoint: &Endpoint) -> Result<(), ServerError> {
                     "endpoint path is owned by another user".into(),
                 ));
             }
-            std::fs::remove_file(path)
-                .map_err(|e| io_err("failed to remove stale socket", e))?;
+            std::fs::remove_file(path).map_err(|e| io_err("failed to remove stale socket", e))?;
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -889,9 +890,11 @@ fn is_uuid_v4(value: &str) -> bool {
 /// rename over the destination, fsync the parent directory on Unix.
 fn write_runtime_meta(root: &SwarmRoot, meta: &RuntimeMeta) -> Result<(), ServerError> {
     let dest = root.runtime_meta();
-    let tmp = root
-        .path()
-        .join(format!("runtime.json.tmp-{}-{}", std::process::id(), uuid_v4()));
+    let tmp = root.path().join(format!(
+        "runtime.json.tmp-{}-{}",
+        std::process::id(),
+        uuid_v4()
+    ));
     let body = serde_json::to_vec(meta)
         .map_err(|e| ServerError::Internal(format!("serialize runtime.json: {e}")))?;
     let result = (|| -> std::io::Result<()> {
@@ -1089,6 +1092,12 @@ fn run_server(
                 &opts.config.global_max_concurrency.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist concurrency limit failed: {e}")))?;
+        store
+            .meta_set(
+                "max_recursion_depth",
+                &opts.config.max_recursion_depth.to_string(),
+            )
+            .map_err(|e| ServerError::Store(format!("persist recursion depth failed: {e}")))?;
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             root.clone(),
@@ -1178,14 +1187,14 @@ fn run_server(
 
     let (listener, engine, supervisor, idle_join, backup_join, dashboard_join, sweep_join, token) =
         match startup {
-        Ok(started) => started,
-        Err(error) => {
-            // CleanupGuard drops here and removes metadata/socket; the lock is
-            // released when `lock` drops after the guard.
-            notify_error(&ready, &error);
-            return Err(error);
-        }
-    };
+            Ok(started) => started,
+            Err(error) => {
+                // CleanupGuard drops here and removes metadata/socket; the lock is
+                // released when `lock` drops after the guard.
+                notify_error(&ready, &error);
+                return Err(error);
+            }
+        };
 
     let server_state = Arc::new(ServerState::new(
         engine.clone(),
@@ -1225,7 +1234,10 @@ fn run_server(
             }
             Ok(None) => {}
             Err(error) => {
-                log.warn("runtime.accept_error", json!({ "error": error.to_string() }));
+                log.warn(
+                    "runtime.accept_error",
+                    json!({ "error": error.to_string() }),
+                );
                 std::thread::sleep(ACCEPT_ERROR_BACKOFF);
             }
         }

@@ -861,6 +861,10 @@ validation, tiered dispute arbitration with evidence priority, bounded negotiati
 review, user-only escalation and task-scoped blocking, auditable additive member capability
 grants/revocations with active-lease fencing, automatic completed-Swarm archives and
 reusable long-term team profiles that never carry permission grants/credentials/budgets,
+recursive Swarm-of-Swarms delegation with hard `swarm.maxRecursionDepth`, parent reserved budgets
+charged once in the global ledger, inherited/narrowed capability ceilings that template/member
+grants cannot expand, parent-pause cascade and deadline sweeps, and parent acceptance/rework
+decisions (`delegation.decide/list/lineage`),
 versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git

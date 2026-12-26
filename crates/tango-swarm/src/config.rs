@@ -30,6 +30,7 @@ pub struct SwarmConfig {
     pub risk_policy: RiskPolicy,
     /// Runtime-wide cap on active task leases across all Swarms; 0 means unlimited.
     pub global_max_concurrency: u64,
+    pub max_recursion_depth: i64,
 }
 
 impl Default for SwarmConfig {
@@ -47,6 +48,7 @@ impl Default for SwarmConfig {
             dashboard_port: 0,
             risk_policy: RiskPolicy::default(),
             global_max_concurrency: 0,
+            max_recursion_depth: 3,
         }
     }
 }
@@ -62,9 +64,7 @@ impl SwarmConfig {
             ));
         }
         if self.max_connections == 0 {
-            return Err(ConfigError::Invalid(
-                "maxConnections must be > 0".into(),
-            ));
+            return Err(ConfigError::Invalid("maxConnections must be > 0".into()));
         }
         if self.handshake_timeout_ms < 100 {
             return Err(ConfigError::Invalid(
@@ -77,7 +77,10 @@ impl SwarmConfig {
             ));
         }
         for (field, list) in [
-            ("riskPolicy.forbiddenKinds", &self.risk_policy.forbidden_kinds),
+            (
+                "riskPolicy.forbiddenKinds",
+                &self.risk_policy.forbidden_kinds,
+            ),
             (
                 "riskPolicy.requireApprovalKinds",
                 &self.risk_policy.require_approval_kinds,
@@ -94,6 +97,11 @@ impl SwarmConfig {
         if self.global_max_concurrency > 10_000 {
             return Err(ConfigError::Invalid(
                 "globalMaxConcurrency must be <= 10000".into(),
+            ));
+        }
+        if !(0..=16).contains(&self.max_recursion_depth) {
+            return Err(ConfigError::Invalid(
+                "maxRecursionDepth must be in 0..=16".into(),
             ));
         }
         Ok(())
@@ -143,9 +151,8 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
             "logLevel" => cfg.log_level = parse_field::<String>(key, value)?,
             "dashboardPort" => cfg.dashboard_port = parse_field::<u16>(key, value)?,
             "riskPolicy" => cfg.risk_policy = parse_field::<RiskPolicy>(key, value)?,
-            "globalMaxConcurrency" => {
-                cfg.global_max_concurrency = parse_field::<u64>(key, value)?
-            }
+            "globalMaxConcurrency" => cfg.global_max_concurrency = parse_field::<u64>(key, value)?,
+            "maxRecursionDepth" => cfg.max_recursion_depth = parse_field::<i64>(key, value)?,
             unknown => {
                 return Err(ConfigError::Invalid(format!(
                     "config.json: unknown key \"swarm.{unknown}\""

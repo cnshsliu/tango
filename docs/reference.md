@@ -1450,6 +1450,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `riskPolicy.forbiddenKinds` | `[]` | Action kinds (exact or prefix, e.g. `"email."`) always denied and recorded as `action.denied`, even in autonomous mode |
 | `riskPolicy.requireApprovalKinds` | `[]` | Action kinds that always require explicit approval regardless of declared risk/autonomy |
 | `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
+| `maxRecursionDepth` | 3 | Hard cap on Swarm-of-Swarms delegation depth (0..=16). A child at depth `parent + 1` beyond the cap is rejected regardless of template or Coordinator request |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1497,8 +1498,9 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 
 ### Phase 1 M1–M3 domain protocol and CLI
 
-Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `member.add|setStatus|heartbeat|grant|revoke`,
+Schema v4 adds collaboration/delivery/governance and delegation tables. Write methods (atomic with events):
+`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `delegation.decide`,
+`member.add|setStatus|heartbeat|grant|revoke`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -1509,7 +1511,30 @@ Schema v3 adds collaboration/delivery/governance tables. Write methods (atomic w
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
-`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`, `member.grants`.
+`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`, `member.grants`,
+`delegation.list|lineage`.
+
+**Swarm of Swarms.** `swarm.create` with `parentSwarmId` creates a delegated child with its own
+Coordinator, task graph, members, budget view and audit trail. Delegation requires an explicit
+positive `budgetCny`, reserves that amount from the parent's remaining hard budget (checked again by
+`cost.record`/`setBudget` on the parent), inherits/validates `projectRoot` and `baseRef`, and stores
+lineage, deadline and capability ceilings in `delegations`. The effective capability ceiling is the
+intersection of the parent's own delegation ceiling (or its members' union) with the requested
+`allowedCapabilities`/`allowedDirs`/`allowedTools`; template roles, `member.add` and `member.grant`
+cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` defaults to and cannot
+exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
+Child costs are written once to `resource_usage` under the child; `budget.status` reports the
+child's allocation plus the parent's `reservedBudgetCny`, `unreservedCny` and rolled-up
+`descendantSpentCny` without double-charging. Parent pause recursively revokes leases and safely
+pauses all running descendants (`cascadedFrom` events); resume cascades back, and new
+tasks/delegations under a paused/terminal ancestor are rejected. Passing the child's own acceptance
+does not complete the parent: parent completion waits for no active children/open delegations, and
+the parent decision is recorded with `delegation.decide {delegationId, decision:
+accept|rework|reject|cancel, decidedByMemberId?, reason?, summary?}`. `accept` returns the child
+(with `delegation.accepted`) and re-checks parent completion; `rework` reopens the child and adds a
+rework task with the reason; `cancel` cancels the child subtree and releases the reservation;
+deadlines are swept by maintenance into `delegation.expired` plus safe pause. `delegation.list`
+and `delegation.lineage` expose lineage/ceilings/decisions/descendants.
 
 Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`

@@ -26,18 +26,14 @@ use crate::backup::{
     BackupSummary, VerifyReport,
 };
 use crate::events::{Actor, EventRecord, NewEvent};
-use crate::lifecycle::{
-    RuntimeLog, ShutdownSignal, SubscriptionLimits, MAX_SHUTDOWN_GRACE_MS,
-};
+use crate::lifecycle::{RuntimeLog, ShutdownSignal, SubscriptionLimits, MAX_SHUTDOWN_GRACE_MS};
 use crate::paths::SwarmRoot;
 use crate::protocol::{
     ErrorCode, EventFrame, Frame, HelloAck, Response, RpcError, StreamClosed, PROTOCOL_VERSION,
 };
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
-use crate::supervisor::{
-    ProcessJournalOp, ProcessState, SpawnedProcess, StopOutcome, Supervisor,
-};
+use crate::supervisor::{ProcessJournalOp, ProcessState, SpawnedProcess, StopOutcome, Supervisor};
 use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
@@ -153,9 +149,7 @@ impl SharedState {
     }
 
     pub fn request_finished(&self) {
-        let prev = self
-            .active_requests
-            .fetch_sub(1, Ordering::SeqCst);
+        let prev = self.active_requests.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0, "request_finished called without matching start");
         let _guard = self.drain_lock.lock().unwrap_or_else(|p| p.into_inner());
         self.drain_cv.notify_all();
@@ -166,9 +160,7 @@ impl SharedState {
     }
 
     pub fn mutation_finished(&self) {
-        let prev = self
-            .active_mutations
-            .fetch_sub(1, Ordering::SeqCst);
+        let prev = self.active_mutations.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(prev > 0, "mutation_finished called without matching start");
     }
 
@@ -371,7 +363,9 @@ impl EngineHandle {
     }
 
     pub fn send(&self, msg: EngineMsg) -> Result<(), String> {
-        self.tx.send(msg).map_err(|_| "engine is not running".to_string())
+        self.tx
+            .send(msg)
+            .map_err(|_| "engine is not running".to_string())
     }
 
     pub fn handshake_info(&self) -> Result<HandshakeInfo, RpcError> {
@@ -448,10 +442,7 @@ impl EngineHandle {
         let (reply, rx) = mpsc::channel();
         if self
             .tx
-            .send(EngineMsg::SetSupervisor {
-                supervisor,
-                reply,
-            })
+            .send(EngineMsg::SetSupervisor { supervisor, reply })
             .is_ok()
         {
             let _ = rx.recv_timeout(Duration::from_secs(5));
@@ -461,11 +452,7 @@ impl EngineHandle {
     /// Requests a sweep of expired task leases (lease recovery).
     pub fn sweep_expired_leases(&self) {
         let (done, rx) = mpsc::channel();
-        if self
-            .tx
-            .send(EngineMsg::SweepExpiredLeases { done })
-            .is_ok()
-        {
+        if self.tx.send(EngineMsg::SweepExpiredLeases { done }).is_ok() {
             let _ = rx.recv_timeout(Duration::from_secs(5));
         }
     }
@@ -541,11 +528,7 @@ impl EngineHandle {
             },
             Err(_) => Ok(()),
         };
-        let handle = self
-            .join
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let handle = self.join.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(handle) = handle {
             let _ = handle.join();
         }
@@ -715,19 +698,13 @@ impl SubscriptionHandle {
         let encoded_len = serde_json::to_string(&Frame::Event(frame.clone()))
             .map(|text| text.len())
             .unwrap_or(usize::MAX);
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.closed || st.stop {
             return PushOutcome::Closed;
         }
         let exceeds_frames = st.queued_events.saturating_add(1) > self.inner.limits.max_frames;
-        let exceeds_bytes = st
-            .queued_bytes
-            .saturating_add(encoded_len)
-            > self.inner.limits.max_bytes;
+        let exceeds_bytes =
+            st.queued_bytes.saturating_add(encoded_len) > self.inner.limits.max_bytes;
         if exceeds_frames || exceeds_bytes {
             // Consumer fell too far behind: drop queued work (including replay
             // boundaries) and enqueue one terminal close frame for the pump.
@@ -747,11 +724,7 @@ impl SubscriptionHandle {
     }
 
     fn push_replay(&self, frame: EventFrame) -> PushOutcome {
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.closed || st.stop {
             return PushOutcome::Closed;
         }
@@ -761,11 +734,7 @@ impl SubscriptionHandle {
     }
 
     fn push_boundary(&self, seq: u64) {
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.closed || st.stop {
             return;
         }
@@ -776,11 +745,7 @@ impl SubscriptionHandle {
     /// Queues a terminal close frame for drain/shutdown. Existing queued
     /// events stay ahead of it so subscribers can read final events.
     fn begin_shutdown_close(&self, reason: &str) {
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.closed || st.stop || st.finished {
             return;
         }
@@ -793,11 +758,7 @@ impl SubscriptionHandle {
 
     /// Stops only this subscription; the connection stays open.
     fn stop(&self) {
-        let mut st = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
         st.stop = true;
         st.queue.clear();
         st.queued_events = 0;
@@ -814,11 +775,7 @@ impl SubscriptionHandle {
             .is_err()
         {
             self.inner.conn.close();
-            let mut st = self
-                .inner
-                .state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut st = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
             st.finished = true;
             if st.shutdown_counted {
                 st.shutdown_counted = false;
@@ -841,10 +798,7 @@ fn pump_loop(inner: Arc<SubscriptionInner>) {
 
 impl SubscriptionInner {
     fn is_stopped(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .stop
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).stop
     }
 
     fn run_pump(&self) {
@@ -1063,10 +1017,12 @@ impl EngineCore {
     }
 
     fn handshake_info(&self) -> Result<HandshakeInfo, RpcError> {
-        let last_event_seq = self
-            .store()
-            .last_event_seq()
-            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("event sequence unavailable: {e}")))?;
+        let last_event_seq = self.store().last_event_seq().map_err(|e| {
+            RpcError::new(
+                ErrorCode::Internal,
+                format!("event sequence unavailable: {e}"),
+            )
+        })?;
         Ok(HandshakeInfo {
             runtime_id: self.shared.runtime_id.clone(),
             runtime_version: self.shared.runtime_version.clone(),
@@ -1158,9 +1114,7 @@ impl EngineCore {
                         None => {
                             return Handled::Response(Response::err(
                                 id,
-                                RpcError::invalid_request(
-                                    "graceMs must be a non-negative integer",
-                                ),
+                                RpcError::invalid_request("graceMs must be a non-negative integer"),
                             ))
                         }
                     },
@@ -1209,10 +1163,7 @@ impl EngineCore {
                 }
             }
             "backup.list" => match list_backups(&self.root) {
-                Ok(backups) => Handled::Response(Response::ok(
-                    id,
-                    json!({ "backups": backups }),
-                )),
+                Ok(backups) => Handled::Response(Response::ok(id, json!({ "backups": backups }))),
                 Err(error) => Handled::Response(Response::err(
                     id,
                     RpcError::new(ErrorCode::Internal, format!("list backups: {error}")),
@@ -1240,9 +1191,7 @@ impl EngineCore {
                     Some(_) => {
                         return Handled::Response(Response::err(
                             id,
-                            RpcError::invalid_request(
-                                "targetVersion must be a non-empty string",
-                            ),
+                            RpcError::invalid_request("targetVersion must be a non-empty string"),
                         ))
                     }
                 };
@@ -1268,12 +1217,10 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
-            "worker.spawn" => {
-                match self.start_worker_spawn(conn, id, params) {
-                    Ok(()) => Handled::Deferred,
-                    Err(error) => Handled::Response(Response::err(id, error)),
-                }
-            }
+            "worker.spawn" => match self.start_worker_spawn(conn, id, params) {
+                Ok(()) => Handled::Deferred,
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
             "worker.stop" => match self.start_worker_stop(conn, id, params) {
                 Ok(()) => Handled::Deferred,
                 Err(error) => Handled::Response(Response::err(id, error)),
@@ -1288,11 +1235,12 @@ impl EngineCore {
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
             }
-            _ if crate::collab::is_write_method(method) => match self.run_collab_write(method, params)
-            {
-                Ok(value) => Handled::Response(Response::ok(id, value)),
-                Err(error) => Handled::Response(Response::err(id, error)),
-            },
+            _ if crate::collab::is_write_method(method) => {
+                match self.run_collab_write(method, params) {
+                    Ok(value) => Handled::Response(Response::ok(id, value)),
+                    Err(error) => Handled::Response(Response::err(id, error)),
+                }
+            }
             _ if crate::delivery::is_read_method(method) => {
                 match crate::delivery::query(self.store().connection(), method, params) {
                     Ok(value) => Handled::Response(Response::ok(id, value)),
@@ -1409,10 +1357,7 @@ impl EngineCore {
             decrement_by(&self.shared.active_subscriptions, 1);
             return Ok(());
         }
-        Err(RpcError::new(
-            ErrorCode::NotFound,
-            "subscription not found",
-        ))
+        Err(RpcError::new(ErrorCode::NotFound, "subscription not found"))
     }
 
     fn start_backup_job(
@@ -1466,10 +1411,13 @@ impl EngineCore {
                     Ok(summary) => {
                         let _ = prune_backups(&root, backup_keep, now_ms());
                         let manifest = std::fs::read_to_string(crate::backup::manifest_path(
-                            &root, &summary.id,
+                            &root,
+                            &summary.id,
                         ))
                         .ok()
-                        .and_then(|text| serde_json::from_str::<crate::backup::Manifest>(&text).ok());
+                        .and_then(|text| {
+                            serde_json::from_str::<crate::backup::Manifest>(&text).ok()
+                        });
                         let (object_count, database_bytes) = manifest
                             .map(|m| (m.objects.len(), m.database.size))
                             .unwrap_or((0, 0));
@@ -1594,10 +1542,8 @@ impl EngineCore {
                 .map(|_| ())
             }
             ProcessJournalOp::Running { id, pid, boot_key } => {
-                let event = NewEvent::new(
-                    "process.started",
-                    json!({ "processId": id, "pid": pid }),
-                );
+                let event =
+                    NewEvent::new("process.started", json!({ "processId": id, "pid": pid }));
                 self.commit_write(Actor::runtime(), now, move |tx| {
                     tx.execute(
                         "UPDATE supervised_processes SET pid=?1, boot_key=?2, state='running' WHERE id=?3",
@@ -1746,13 +1692,10 @@ impl EngineCore {
                                 "kind": kind,
                             }),
                         );
-                        if let Err(error) =
-                            self.commit_event(Actor::runtime(), completed, now_ms())
+                        if let Err(error) = self.commit_event(Actor::runtime(), completed, now_ms())
                         {
-                            self.log.warn(
-                                "backup.completed_event_failed",
-                                json!({ "error": error }),
-                            );
+                            self.log
+                                .warn("backup.completed_event_failed", json!({ "error": error }));
                         }
                         self.shared.set_last_backup(Some(LastBackupInfo {
                             id: id.clone(),
@@ -1781,19 +1724,18 @@ impl EngineCore {
                         if let Err(emit_error) =
                             self.commit_event(Actor::runtime(), failed, now_ms())
                         {
-                            self.log.warn(
-                                "backup.failed_event_failed",
-                                json!({ "error": emit_error }),
-                            );
+                            self.log
+                                .warn("backup.failed_event_failed", json!({ "error": emit_error }));
                         }
                         self.shared.set_last_backup(Some(LastBackupInfo {
                             id: format!("failed-{job_id}"),
                             at_ms: now_ms(),
                             ok: false,
                         }));
-                        pending.request_id.as_ref().map(|request_id| {
-                            Response::err(request_id.clone(), error)
-                        })
+                        pending
+                            .request_id
+                            .as_ref()
+                            .map(|request_id| Response::err(request_id.clone(), error))
                     }
                 };
                 if let (Some(conn), Some(request_id), Some(response)) =
@@ -1826,38 +1768,32 @@ impl EngineCore {
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
                     {
-                        let _ = conn.respond_by_id(request_id, Response::ok(request_id.clone(), response));
+                        let _ = conn
+                            .respond_by_id(request_id, Response::ok(request_id.clone(), response));
                     }
                 }
             }
-            JobOutcome::PrepareUpgrade { result } => {
-                match result {
-                    Ok(_state) => {
-                        if let (Some(conn), Some(request_id)) =
-                            (pending.conn.as_ref(), pending.request_id.as_ref())
-                        {
-                            let _ = conn.respond_by_id(
-                                request_id,
-                                Response::ok(
-                                    request_id.clone(),
-                                    json!({ "accepted": true }),
-                                ),
-                            );
-                        }
-                        shutdown_for_upgrade = true;
+            JobOutcome::PrepareUpgrade { result } => match result {
+                Ok(_state) => {
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn.respond_by_id(
+                            request_id,
+                            Response::ok(request_id.clone(), json!({ "accepted": true })),
+                        );
                     }
-                    Err(error) => {
-                        if let (Some(conn), Some(request_id)) =
-                            (pending.conn.as_ref(), pending.request_id.as_ref())
-                        {
-                            let _ = conn.respond_by_id(
-                                request_id,
-                                Response::err(request_id.clone(), error),
-                            );
-                        }
+                    shutdown_for_upgrade = true;
+                }
+                Err(error) => {
+                    if let (Some(conn), Some(request_id)) =
+                        (pending.conn.as_ref(), pending.request_id.as_ref())
+                    {
+                        let _ = conn
+                            .respond_by_id(request_id, Response::err(request_id.clone(), error));
                     }
                 }
-            }
+            },
             JobOutcome::SpawnWorker { result } => match result {
                 Ok(success) => {
                     let process_id = success.process.id.clone();
@@ -1903,10 +1839,8 @@ impl EngineCore {
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
                     {
-                        let _ = conn.respond_by_id(
-                            request_id,
-                            Response::err(request_id.clone(), error),
-                        );
+                        let _ = conn
+                            .respond_by_id(request_id, Response::err(request_id.clone(), error));
                     }
                 }
             },
@@ -1956,10 +1890,8 @@ impl EngineCore {
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
                     {
-                        let _ = conn.respond_by_id(
-                            request_id,
-                            Response::err(request_id.clone(), error),
-                        );
+                        let _ = conn
+                            .respond_by_id(request_id, Response::err(request_id.clone(), error));
                     }
                 }
             },
@@ -2052,10 +1984,8 @@ impl EngineCore {
                     if let (Some(conn), Some(request_id)) =
                         (pending.conn.as_ref(), pending.request_id.as_ref())
                     {
-                        let _ = conn.respond_by_id(
-                            request_id,
-                            Response::err(request_id.clone(), error),
-                        );
+                        let _ = conn
+                            .respond_by_id(request_id, Response::err(request_id.clone(), error));
                     }
                 }
             },
@@ -2077,19 +2007,24 @@ impl EngineCore {
         let now = now_ms();
         let mut rpc_error: Option<RpcError> = None;
         let mut count = 0usize;
-        let result = self.store_mut().write_tx_with_events(
-            Actor::runtime(),
-            now,
-            |tx| {
+        let result = self
+            .store_mut()
+            .write_tx_with_events(Actor::runtime(), now, |tx| {
                 let mut events = Vec::new();
                 match crate::collab::sweep_expired_leases(tx, now, &mut events) {
                     Ok(()) => match crate::collab::sweep_expired_messages(tx, now, &mut events) {
                         Ok(()) => {
-                            count = events
-                                .iter()
-                                .filter(|e| e.kind == "lease.expired")
-                                .count();
-                            Ok(((), events))
+                            match crate::collab::sweep_expired_delegations(tx, now, &mut events) {
+                                Ok(()) => {
+                                    count =
+                                        events.iter().filter(|e| e.kind == "lease.expired").count();
+                                    Ok(((), events))
+                                }
+                                Err(error) => {
+                                    rpc_error = Some(error);
+                                    Err(StoreError::Invalid("delegation sweep rejected".into()))
+                                }
+                            }
                         }
                         Err(error) => {
                             rpc_error = Some(error);
@@ -2101,8 +2036,7 @@ impl EngineCore {
                         Err(StoreError::Invalid("lease sweep rejected".into()))
                     }
                 }
-            },
-        );
+            });
         match result {
             Ok((_, records)) => {
                 self.broadcast(&records);
@@ -2119,9 +2053,7 @@ impl EngineCore {
             let mut stmt = self
                 .store()
                 .connection()
-                .prepare(
-                    "SELECT DISTINCT swarm_id FROM integration_queue WHERE status='queued'",
-                )
+                .prepare("SELECT DISTINCT swarm_id FROM integration_queue WHERE status='queued'")
                 .map_err(|e| format!("integration queue scan: {e}"))?;
             let rows = stmt
                 .query_map([], |r| r.get::<_, String>(0))
@@ -2136,10 +2068,9 @@ impl EngineCore {
             let root = self.root.clone();
             let mut rpc_error: Option<RpcError> = None;
             let mut batch = 0usize;
-            let result = self.store_mut().write_tx_with_events(
-                Actor::runtime(),
-                now,
-                |tx| {
+            let result = self
+                .store_mut()
+                .write_tx_with_events(Actor::runtime(), now, |tx| {
                     match crate::delivery::handle(
                         tx,
                         &root,
@@ -2148,10 +2079,8 @@ impl EngineCore {
                         now,
                     ) {
                         Ok((value, events)) => {
-                            batch = value
-                                .get("processed")
-                                .and_then(Value::as_u64)
-                                .unwrap_or(0) as usize;
+                            batch = value.get("processed").and_then(Value::as_u64).unwrap_or(0)
+                                as usize;
                             Ok(((), events))
                         }
                         Err(error) => {
@@ -2159,15 +2088,16 @@ impl EngineCore {
                             Err(StoreError::Invalid("integration rejected".into()))
                         }
                     }
-                },
-            );
+                });
             match result {
                 Ok((_, records)) => {
                     processed += batch;
                     self.broadcast(&records);
                 }
                 Err(error) => {
-                    let _ = rpc_error.map(|e| e.message).unwrap_or_else(|| error.to_string());
+                    let _ = rpc_error
+                        .map(|e| e.message)
+                        .unwrap_or_else(|| error.to_string());
                 }
             }
         }
@@ -2220,18 +2150,20 @@ impl EngineCore {
         }
         let now = now_ms();
         let mut rpc_error: Option<RpcError> = None;
-        let result = self.store_mut().write_tx_with_events(Actor::runtime(), now, |tx| {
-            let mut events = Vec::new();
-            for swarm_id in &swarms {
-                if let Err(error) =
-                    crate::collab::schedule_swarm_fair(tx, swarm_id, now, &mut events)
-                {
-                    rpc_error = Some(error);
-                    return Err(StoreError::Invalid("fair scheduling rejected".into()));
+        let result = self
+            .store_mut()
+            .write_tx_with_events(Actor::runtime(), now, |tx| {
+                let mut events = Vec::new();
+                for swarm_id in &swarms {
+                    if let Err(error) =
+                        crate::collab::schedule_swarm_fair(tx, swarm_id, now, &mut events)
+                    {
+                        rpc_error = Some(error);
+                        return Err(StoreError::Invalid("fair scheduling rejected".into()));
+                    }
                 }
-            }
-            Ok(((), events))
-        });
+                Ok(((), events))
+            });
         match result {
             Ok((_, records)) => {
                 let granted = records
@@ -2266,10 +2198,7 @@ impl EngineCore {
             if crate::archive::archive_path(&self.root, &swarm_id).exists() {
                 continue;
             }
-            let doc = match crate::archive::build_archive(
-                self.store().connection(),
-                &swarm_id,
-            ) {
+            let doc = match crate::archive::build_archive(self.store().connection(), &swarm_id) {
                 Ok(doc) => doc,
                 Err(_) => continue,
             };
@@ -2278,23 +2207,21 @@ impl EngineCore {
             }
             let event_swarm = swarm_id.clone();
             let now = now_ms();
-            let outcome = self.store_mut().write_tx_with_events(
-                Actor::runtime(),
-                now,
-                move |_tx| {
-                    Ok((
-                        (),
-                        vec![NewEvent::new(
-                            "swarm.archived",
-                            json!({
-                                "swarmId": event_swarm,
-                                "archiveId": event_swarm,
-                                "schemaVersion": 1,
-                            }),
-                        )],
-                    ))
-                },
-            );
+            let outcome =
+                self.store_mut()
+                    .write_tx_with_events(Actor::runtime(), now, move |_tx| {
+                        Ok((
+                            (),
+                            vec![NewEvent::new(
+                                "swarm.archived",
+                                json!({
+                                    "swarmId": event_swarm,
+                                    "archiveId": event_swarm,
+                                    "schemaVersion": 1,
+                                }),
+                            )],
+                        ))
+                    });
             if let Ok((_, records)) = outcome {
                 self.broadcast(&records);
                 archived += 1;
@@ -2307,7 +2234,9 @@ impl EngineCore {
         if method == "runtime.status" || method == "swarm.get" || method == "swarm.list" {
             return match method {
                 "runtime.status" => self.status(),
-                "swarm.list" => crate::collab::query(self.store().connection(), &self.root, method, params),
+                "swarm.list" => {
+                    crate::collab::query(self.store().connection(), &self.root, method, params)
+                }
                 _ => crate::collab::query(self.store().connection(), &self.root, method, params),
             };
         }
@@ -2346,17 +2275,17 @@ impl EngineCore {
         let policy = self.risk_policy.clone();
         let root = self.root.clone();
         let mut rpc_error: Option<RpcError> = None;
-        let result = self.store_mut().write_tx_with_events(
-            Actor::runtime(),
-            now,
-            |tx| match crate::collab::handle(tx, &root, method, params, now, &policy) {
-                Ok((value, events)) => Ok((value, events)),
-                Err(error) => {
-                    rpc_error = Some(error);
-                    Err(StoreError::Invalid("collaboration rejected".into()))
+        let result = self
+            .store_mut()
+            .write_tx_with_events(Actor::runtime(), now, |tx| {
+                match crate::collab::handle(tx, &root, method, params, now, &policy) {
+                    Ok((value, events)) => Ok((value, events)),
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        Err(StoreError::Invalid("collaboration rejected".into()))
+                    }
                 }
-            },
-        );
+            });
         match result {
             Ok((value, records)) => {
                 self.broadcast(&records);
@@ -2414,14 +2343,12 @@ impl EngineCore {
             ));
         };
         if matches!(member_status.as_str(), "stopped") {
-            return Err(RpcError::new(
-                ErrorCode::Conflict,
-                "member is stopped",
-            ));
+            return Err(RpcError::new(ErrorCode::Conflict, "member is stopped"));
         }
-        let supervisor = self.supervisor.clone().ok_or_else(|| {
-            RpcError::new(ErrorCode::Internal, "process supervisor unavailable")
-        })?;
+        let supervisor = self
+            .supervisor
+            .clone()
+            .ok_or_else(|| RpcError::new(ErrorCode::Internal, "process supervisor unavailable"))?;
         if let Some(process_id) = existing_process {
             let active = supervisor
                 .list()
@@ -2451,17 +2378,17 @@ impl EngineCore {
                 .map(|item| {
                     item.as_str()
                         .map(str::to_string)
-                        .ok_or_else(|| {
-                            RpcError::invalid_request("args must contain only strings")
-                        })
+                        .ok_or_else(|| RpcError::invalid_request("args must contain only strings"))
                 })
                 .collect::<Result<Vec<_>, _>>()?,
-            Some(_) => return Err(RpcError::invalid_request("args must be an array of strings")),
+            Some(_) => {
+                return Err(RpcError::invalid_request(
+                    "args must be an array of strings",
+                ))
+            }
             None => {
                 let command = command.ok_or_else(|| {
-                    RpcError::invalid_request(
-                        "command is required when args are not provided",
-                    )
+                    RpcError::invalid_request("command is required when args are not provided")
                 })?;
                 if command.trim().is_empty() {
                     return Err(RpcError::invalid_request("command must not be empty"));
@@ -2543,10 +2470,7 @@ impl EngineCore {
                         process,
                     })
                     .map_err(|error| {
-                        RpcError::new(
-                            ErrorCode::Internal,
-                            format!("worker spawn failed: {error}"),
-                        )
+                        RpcError::new(ErrorCode::Internal, format!("worker spawn failed: {error}"))
                     });
                 let outcome = JobOutcome::SpawnWorker { result };
                 let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
@@ -2592,17 +2516,18 @@ impl EngineCore {
             .optional()
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker lookup: {e}")))?;
         let Some((swarm_id, process_id)) = row else {
-            return Err(RpcError::new(
-                ErrorCode::NotFound,
-                "member not found",
-            ));
+            return Err(RpcError::new(ErrorCode::NotFound, "member not found"));
         };
         let process_id = process_id.ok_or_else(|| {
-            RpcError::new(ErrorCode::NotFound, "member has no supervised worker process")
+            RpcError::new(
+                ErrorCode::NotFound,
+                "member has no supervised worker process",
+            )
         })?;
-        let supervisor = self.supervisor.clone().ok_or_else(|| {
-            RpcError::new(ErrorCode::Internal, "process supervisor unavailable")
-        })?;
+        let supervisor = self
+            .supervisor
+            .clone()
+            .ok_or_else(|| RpcError::new(ErrorCode::Internal, "process supervisor unavailable"))?;
         self.next_job_id = self.next_job_id.wrapping_add(1);
         let job_id = self.next_job_id;
         self.pending_jobs.insert(
@@ -2629,10 +2554,7 @@ impl EngineCore {
                         outcome,
                     })
                     .map_err(|error| {
-                        RpcError::new(
-                            ErrorCode::Internal,
-                            format!("worker stop failed: {error}"),
-                        )
+                        RpcError::new(ErrorCode::Internal, format!("worker stop failed: {error}"))
                     });
                 let outcome = JobOutcome::StopWorker { result };
                 let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
@@ -2662,7 +2584,9 @@ impl EngineCore {
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
-                .ok_or_else(|| RpcError::invalid_request(format!("{key} must be a non-empty string")))
+                .ok_or_else(|| {
+                    RpcError::invalid_request(format!("{key} must be a non-empty string"))
+                })
         };
         let secret_name = req_str("secretName")?;
         let url = req_str("url")?;
@@ -2693,8 +2617,7 @@ impl EngineCore {
                 .ok_or_else(|| RpcError::invalid_request("maxAttempts must be between 1 and 5"))?
                 as usize,
         };
-        let parsed = crate::broker::parse_http_url(&url)
-            .map_err(RpcError::invalid_request)?;
+        let parsed = crate::broker::parse_http_url(&url).map_err(RpcError::invalid_request)?;
 
         let member_caps: Option<String> = self
             .store()
@@ -2705,7 +2628,9 @@ impl EngineCore {
                 |r| r.get(0),
             )
             .optional()
-            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker member lookup: {e}")))?;
+            .map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("broker member lookup: {e}"))
+            })?;
         let Some(member_caps) = member_caps else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
@@ -2731,7 +2656,9 @@ impl EngineCore {
                     params![task_id, swarm_id],
                     |r| r.get(0),
                 )
-                .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker task lookup: {e}")))?;
+                .map_err(|e| {
+                    RpcError::new(ErrorCode::Internal, format!("broker task lookup: {e}"))
+                })?;
             if ok == 0 {
                 return Err(RpcError::new(
                     ErrorCode::NotFound,
@@ -2758,7 +2685,9 @@ impl EngineCore {
                 },
             )
             .optional()
-            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("broker secret lookup: {e}")))?;
+            .map_err(|e| {
+                RpcError::new(ErrorCode::Internal, format!("broker secret lookup: {e}"))
+            })?;
         let Some((source, variable, scoped_swarm, hosts_json, inject_header, inject_format)) =
             secret_row
         else {
@@ -2779,7 +2708,10 @@ impl EngineCore {
         if allowed_hosts.is_empty() || !crate::broker::host_allowed(&allowed_hosts, &parsed) {
             return Err(RpcError::new(
                 ErrorCode::Conflict,
-                format!("host {} is not allowed for secret {secret_name}", parsed.host),
+                format!(
+                    "host {} is not allowed for secret {secret_name}",
+                    parsed.host
+                ),
             ));
         }
         let env_file = crate::secrets::default_env_file();
@@ -2941,17 +2873,17 @@ impl EngineCore {
         let now = now_ms();
         let root = self.root.clone();
         let mut rpc_error: Option<RpcError> = None;
-        let result = self.store_mut().write_tx_with_events(
-            Actor::runtime(),
-            now,
-            |tx| match crate::delivery::handle(tx, &root, method, params, now) {
-                Ok((value, events)) => Ok((value, events)),
-                Err(error) => {
-                    rpc_error = Some(error);
-                    Err(StoreError::Invalid("delivery rejected".into()))
+        let result = self
+            .store_mut()
+            .write_tx_with_events(Actor::runtime(), now, |tx| {
+                match crate::delivery::handle(tx, &root, method, params, now) {
+                    Ok((value, events)) => Ok((value, events)),
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        Err(StoreError::Invalid("delivery rejected".into()))
+                    }
                 }
-            },
-        );
+            });
         match result {
             Ok((value, records)) => {
                 self.broadcast(&records);
@@ -3115,17 +3047,16 @@ impl EngineCore {
         }
         decrement_by(&self.shared.active_subscriptions, count);
         if let Some(store) = self.store.take() {
-            let checkpoint = store.connection().query_row(
-                "PRAGMA wal_checkpoint(TRUNCATE)",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            );
+            let checkpoint =
+                store
+                    .connection()
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    });
             match checkpoint {
                 Ok((busy, log, checkpointed)) => {
                     if busy != 0 {
@@ -3136,8 +3067,10 @@ impl EngineCore {
                     }
                 }
                 Err(e) => {
-                    self.log
-                        .warn("runtime.wal_checkpoint_failed", json!({ "error": e.to_string() }));
+                    self.log.warn(
+                        "runtime.wal_checkpoint_failed",
+                        json!({ "error": e.to_string() }),
+                    );
                 }
             }
             drop(store);
@@ -3164,12 +3097,13 @@ fn parse_subscribe_params(params: &Value) -> Result<(Option<u64>, Option<Vec<Str
     let object = params
         .as_object()
         .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
-    let after_seq = match object.get("afterSeq") {
-        None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().ok_or_else(|| {
-            RpcError::invalid_request("afterSeq must be a non-negative integer")
-        })?),
-    };
+    let after_seq =
+        match object.get("afterSeq") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(value.as_u64().ok_or_else(|| {
+                RpcError::invalid_request("afterSeq must be a non-negative integer")
+            })?),
+        };
     let kinds = match object.get("kinds") {
         None | Some(Value::Null) => None,
         Some(Value::Array(items)) => {
@@ -3219,7 +3153,10 @@ mod tests {
         assert!(kind_matches("task.created", &["task.".into()]));
         assert!(kind_matches("task.created", &["task.created".into()]));
         assert!(!kind_matches("task.created", &["object.".into()]));
-        assert!(!kind_matches("task.created", &["task.created.extra".into()]));
+        assert!(!kind_matches(
+            "task.created",
+            &["task.created.extra".into()]
+        ));
         assert!(kind_matches(
             "object.put",
             &["task.".into(), "object.put".into()]
