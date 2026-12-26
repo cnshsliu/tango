@@ -4413,7 +4413,10 @@ fn review_task(
             "reviewer needs review capability, a reviewer/evaluator role, or a fenced review writer",
         ));
     }
-    if reviewer_role == "implementer" && !reviewer_caps.iter().any(|cap| cap == "review") {
+    if reviewer_role == "implementer"
+        && !reviewer_caps.iter().any(|cap| cap == "review")
+        && fenced_review_writer == 0
+    {
         return Err(conflict("implementer cannot independently review their own work"));
     }
     tx.execute(
