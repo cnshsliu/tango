@@ -2022,7 +2022,11 @@ suite on Ubuntu, macOS and Windows.
 `backup.create` takes an online SQLite snapshot (Backup API, `integrity_check`) and copies
 referenced objects into the shared backup CAS after SHA-256 verification; `manifest.json` and a
 `verified.json` sidecar are written atomically. Manifest format v1, kinds `auto`, `manual`,
-`beforeMigration`, `beforeUpgrade`. Retention keeps `backupKeep` newest (pre-upgrade/migration
+`beforeMigration`, `beforeUpgrade`. `manifest.json` also records `gitRefs` (project repo, ref or
+deliverable name, commit) captured from Swarms/deliverables; backup verify and shadow restore fail
+when a recorded Git commit object is missing. Shadow validation also checks task graph/member,
+lease, approval, delegation, secret-reference and acceptance-state references. Retention keeps
+`backupKeep` newest (pre-upgrade/migration
 outrank regular backups at equal timestamps), never removes the last verified backup, and GCs
 unreferenced backup objects. `restore --backup` builds and verifies a shadow under `restore/`
 without touching live state; `restore --shadow … --activate` refuses to run while a Runtime holds

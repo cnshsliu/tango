@@ -9,6 +9,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags};
@@ -168,6 +169,14 @@ pub struct ObjectEntry {
     pub size: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitRefEntry {
+    pub repo: String,
+    pub name: String,
+    pub commit: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Manifest {
@@ -181,6 +190,115 @@ pub struct Manifest {
     pub database: DatabaseEntry,
     pub objects: Vec<ObjectEntry>,
     pub object_store: String,
+    /// Git refs/commits referenced by Swarms and deliverables at backup time.
+    /// Empty for legacy manifests without Git metadata.
+    #[serde(default)]
+    pub git_refs: Vec<GitRefEntry>,
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn collect_git_refs(snapshot: &Connection) -> Result<Vec<GitRefEntry>, BackupError> {
+    let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut add = |repo: &str, name: &str, commit: &str| {
+        if commit.is_empty() {
+            return;
+        }
+        let key = (repo.to_string(), name.to_string(), commit.to_string());
+        if seen.insert(key.clone()) {
+            entries.push(GitRefEntry {
+                repo: key.0,
+                name: key.1,
+                commit: key.2,
+            });
+        }
+    };
+    let mut stmt = snapshot.prepare(
+        "SELECT DISTINCT project_root, COALESCE(base_ref,''), COALESCE(integration_branch,'') \
+         FROM swarms WHERE project_root IS NOT NULL AND project_root != ''",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (repo, base_ref, integration_branch) = row?;
+        let repo_path = Path::new(&repo);
+        if !repo_path.exists() {
+            continue;
+        }
+        for ref_name in [base_ref, integration_branch] {
+            if ref_name.is_empty() {
+                continue;
+            }
+            let spec = format!("{ref_name}^{{commit}}");
+            if let Some(commit) = git_output(repo_path, &["rev-parse", "--verify", &spec]) {
+                add(&repo, &ref_name, &commit);
+            }
+        }
+        if let Some(refs) = git_output(
+            repo_path,
+            &["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/swarm"],
+        ) {
+            for line in refs.lines() {
+                if let Some((name, commit)) = line.split_once(' ') {
+                    add(&repo, name, commit);
+                }
+            }
+        }
+    }
+    let mut stmt = snapshot.prepare(
+        "SELECT DISTINCT s.project_root, d.ref_uri FROM deliverables d \
+         JOIN swarms s ON s.id = d.swarm_id \
+         WHERE s.project_root IS NOT NULL AND s.project_root != '' \
+           AND d.ref_uri LIKE 'git:%'",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })?;
+    for row in rows {
+        let (repo, ref_uri) = row?;
+        let commit = ref_uri.trim_start_matches("git:").trim();
+        if commit.len() >= 7 && commit.len() <= 64 && commit.chars().all(|c| c.is_ascii_hexdigit()) {
+            add(&repo, &format!("deliverable:{commit}"), commit);
+        }
+    }
+    entries.sort_by(|a, b| {
+        (&a.repo, &a.name, &a.commit).cmp(&(&b.repo, &b.name, &b.commit))
+    });
+    Ok(entries)
+}
+
+fn git_commit_exists(repo: &str, commit: &str) -> bool {
+    if commit.is_empty() || !Path::new(repo).exists() {
+        return false;
+    }
+    let spec = format!("{commit}^{{commit}}");
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["cat-file", "-e", &spec])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,7 +449,7 @@ fn create_backup_inner(
         }
 
         // 2. Collect objects referenced by the snapshot database.
-        let snapshot_objects: Vec<ObjectEntry> = {
+        let (snapshot_objects, snapshot_git_refs): (Vec<ObjectEntry>, Vec<GitRefEntry>) = {
             let snap = Connection::open_with_flags(
                 &snapshot_path,
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
@@ -343,7 +461,9 @@ fn create_backup_inner(
                     size: row.get::<_, i64>(1)? as u64,
                 })
             })?;
-            rows.collect::<Result<Vec<_>, _>>()?
+            let objects = rows.collect::<Result<Vec<_>, _>>()?;
+            let git_refs = collect_git_refs(&snap)?;
+            (objects, git_refs)
         };
 
         let shared_objects = root.backups_dir().join("objects");
@@ -407,6 +527,7 @@ fn create_backup_inner(
             },
             objects: snapshot_objects,
             object_store: "shared".to_string(),
+            git_refs: snapshot_git_refs,
         };
         let manifest_json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| BackupError::Invalid(format!("serialize manifest: {e}")))?;
@@ -654,6 +775,15 @@ fn verify_backup_inner(
                 }
             }
             Err(_) => errors.push(format!("object {} missing or unreadable", object.digest)),
+        }
+    }
+
+    for git_ref in &manifest.git_refs {
+        if !git_commit_exists(&git_ref.repo, &git_ref.commit) {
+            errors.push(format!(
+                "git commit {} ({}) missing or unreadable in {}",
+                git_ref.commit, git_ref.name, git_ref.repo
+            ));
         }
     }
 

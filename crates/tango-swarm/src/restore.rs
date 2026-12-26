@@ -414,6 +414,7 @@ pub fn prepare_shadow(
                         }
                     }
                 }
+                validate_shadow_graph(&conn, &mut errors);
             }
             Err(error) => errors.push(format!("open shadow database: {error}")),
         }
@@ -439,6 +440,79 @@ pub fn prepare_shadow(
     };
     write_report_atomic(&shadow_dir, &report)?;
     Ok(report)
+}
+
+
+fn validate_shadow_graph(conn: &Connection, errors: &mut Vec<String>) {
+    let table_exists = |name: &str| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+            [name],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|found| found != 0)
+        .unwrap_or(false)
+    };
+    let checks: [(&str, &[&str], &str); 7] = [
+        (
+            "task assignee/member swarm mismatch",
+            &["tasks", "swarm_members"],
+            "SELECT COUNT(*) FROM tasks t JOIN swarm_members m ON m.id=t.assignee_member_id \
+             WHERE m.swarm_id != t.swarm_id",
+        ),
+        (
+            "task lease/task/member swarm mismatch",
+            &["task_leases", "tasks", "swarm_members"],
+            "SELECT COUNT(*) FROM task_leases l JOIN tasks t ON t.id=l.task_id \
+             JOIN swarm_members m ON m.id=l.member_id \
+             WHERE l.swarm_id != t.swarm_id OR l.swarm_id != m.swarm_id",
+        ),
+        (
+            "task references a lease that does not belong to it",
+            &["tasks", "task_leases"],
+            "SELECT COUNT(*) FROM tasks t WHERE t.lease_id IS NOT NULL AND NOT EXISTS (\
+             SELECT 1 FROM task_leases l WHERE l.lease_id=t.lease_id AND l.task_id=t.id)",
+        ),
+        (
+            "action ledger references a missing approval",
+            &["action_ledger", "approvals"],
+            "SELECT COUNT(*) FROM action_ledger l WHERE l.approval_id IS NOT NULL AND NOT EXISTS (\
+             SELECT 1 FROM approvals a WHERE a.id=l.approval_id)",
+        ),
+        (
+            "secret reference references a missing swarm",
+            &["secret_refs", "swarms"],
+            "SELECT COUNT(*) FROM secret_refs s WHERE s.swarm_id IS NOT NULL AND NOT EXISTS (\
+             SELECT 1 FROM swarms w WHERE w.id=s.swarm_id)",
+        ),
+        (
+            "delegation references a missing parent or child swarm",
+            &["delegations", "swarms"],
+            "SELECT COUNT(*) FROM delegations d WHERE NOT EXISTS (\
+             SELECT 1 FROM swarms p WHERE p.id=d.parent_swarm_id) OR NOT EXISTS (\
+             SELECT 1 FROM swarms c WHERE c.id=d.child_swarm_id)",
+        ),
+        (
+            "acceptance state references a missing swarm",
+            &["acceptance_states", "swarms"],
+            "SELECT COUNT(*) FROM acceptance_states a WHERE NOT EXISTS (\
+             SELECT 1 FROM swarms s WHERE s.id=a.swarm_id)",
+        ),
+    ];
+    for (label, tables, sql) in checks {
+        if !tables.iter().all(|table| table_exists(table)) {
+            continue;
+        }
+        match conn.query_row(sql, [], |row| row.get::<_, i64>(0)) {
+            Ok(0) => {}
+            Ok(count) => errors.push(format!(
+                "shadow task graph/lease/auth check failed: {label}: {count} row(s)"
+            )),
+            Err(error) => errors.push(format!(
+                "shadow graph check query failed ({label}): {error}"
+            )),
+        }
+    }
 }
 
 pub fn find_shadow(root: &SwarmRoot, shadow_ref: &str) -> Result<(PathBuf, ShadowReport), RestoreError> {

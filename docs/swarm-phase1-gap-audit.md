@@ -329,3 +329,7 @@
 - 真实模型供应商链路尚未验证（fake loopback 已覆盖协议/密钥/审批/幂等/审计）。
 - GitHub Actions 三平台 `swarm-runtime` 矩阵未产生远端运行记录（分支未推送）；本地三平台 VM 证据已有。
 - 备份恢复演练需覆盖真实激活恢复后的 Runtime 查询与缺失 Git commit/secret 扫描。
+
+## 审计后已补修复
+
+- **038 备份/恢复**：`manifest.json` 新增 `gitRefs`（project repo / ref / commit），备份校验与 Shadow 恢复检测缺失 Git commit；Shadow 增加任务图/成员/租约/审批/委托/secret 引用/验收状态一致性校验；新增 missing-commit、损坏备份对象、备份无 secret 且恢复后 broker 引用可用的测试。见 `src/backup.rs`、`src/restore.rs`、`tests/support/restore.rs`。
