@@ -2205,22 +2205,47 @@ impl EngineCore {
             if crate::archive::write_archive(&self.root, &swarm_id, &doc).is_err() {
                 continue;
             }
-            let event_swarm = swarm_id.clone();
             let now = now_ms();
+            let record = crate::retrospective::record_after_archive(
+                &self.root,
+                self.store().connection(),
+                &doc,
+                now,
+            )
+            .ok();
+            let mut event_pairs: Vec<(String, Value)> = vec![(
+                "swarm.archived".into(),
+                json!({
+                    "swarmId": swarm_id,
+                    "archiveId": swarm_id,
+                    "schemaVersion": 1,
+                }),
+            )];
+            if let Some(record) = &record {
+                event_pairs.push((
+                    "retrospective.generated".into(),
+                    json!({
+                        "retrospectiveId": record.retrospective["retrospectiveId"],
+                        "swarmId": swarm_id,
+                        "teamId": record.retrospective["teamId"],
+                        "confidence": record.retrospective["confidence"],
+                        "evidenceSufficiency": record.retrospective["evidenceSufficiency"],
+                        "completedTasks": record.retrospective["metrics"]["tasksCompleted"],
+                        "averageAttempts": record.retrospective["metrics"]["averageAttempts"],
+                        "firstPassRate": record.retrospective["metrics"]["firstPassRate"],
+                        "canInferCausality": false,
+                    }),
+                ));
+                event_pairs.extend(record.events.clone());
+            }
             let outcome =
                 self.store_mut()
                     .write_tx_with_events(Actor::runtime(), now, move |_tx| {
-                        Ok((
-                            (),
-                            vec![NewEvent::new(
-                                "swarm.archived",
-                                json!({
-                                    "swarmId": event_swarm,
-                                    "archiveId": event_swarm,
-                                    "schemaVersion": 1,
-                                }),
-                            )],
-                        ))
+                        let events = event_pairs
+                            .into_iter()
+                            .map(|(kind, payload)| NewEvent::new(kind, payload))
+                            .collect();
+                        Ok(((), events))
                     });
             if let Ok((_, records)) = outcome {
                 self.broadcast(&records);

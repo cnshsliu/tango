@@ -160,6 +160,10 @@ path = "tests/support/delegation.rs"
 name = "creation"
 path = "tests/support/creation.rs"
 
+[[test]]
+name = "team_learning"
+path = "tests/support/team_learning.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

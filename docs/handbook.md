@@ -861,6 +861,11 @@ validation, tiered dispute arbitration with evidence priority, bounded negotiati
 review, user-only escalation and task-scoped blocking, auditable additive member capability
 grants/revocations with active-lease fencing, automatic completed-Swarm archives and
 reusable long-term team profiles that never carry permission grants/credentials/budgets,
+automatic structured retrospectives with raw evidence/cost/model statistics (no causal claims or
+member rankings; uncertain when evidence is thin) and immutable versioned team profiles:
+repeated same-project runs can optimize model hints/retry preference without changing
+capabilities, permissions, budgets or independent review, with diff/pin/pending-suggestion/
+rollback/pause-auto controls and project-scope isolation,
 recursive Swarm-of-Swarms delegation with hard `swarm.maxRecursionDepth`, parent reserved budgets
 charged once in the global ledger, inherited/narrowed capability ceilings that template/member
 grants cannot expand, parent-pause cascade and deadline sweeps, and parent acceptance/rework

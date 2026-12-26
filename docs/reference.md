@@ -1498,7 +1498,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 
 ### Phase 1 M1–M3 domain protocol and CLI
 
-Schema v4 adds collaboration/delivery/governance and delegation tables. Write methods (atomic with events):
+Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `delegation.decide`,
 `member.add|setStatus|heartbeat|grant|revoke`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover`, `lease.renew`,
@@ -1507,12 +1507,14 @@ Schema v4 adds collaboration/delivery/governance and delegation tables. Write me
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
-`team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory|define`,
+`team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
+Read methods: `swarm.get|list|goalHistory|define`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
-`archive.list|get|export`, `team.list|get`, `proposal.list`, `dispute.list|get`, `member.grants`,
-`delegation.list|lineage`.
+`archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
+`proposal.list`, `dispute.list|get`, `member.grants`,
+`delegation.list|lineage`, `retro.list|get|export`.
 
 **Swarm of Swarms.** `swarm.create` with `parentSwarmId` creates a delegated child with its own
 Coordinator, task graph, members, budget view and audit trail. Delegation requires an explicit
@@ -1607,6 +1609,34 @@ olderThanDays?}` refuses archives whose Swarm is active/has active leases and em
 inspect it, `team.apply {swarmId,teamId}` idempotently adds fresh members with empty
 `allowedDirs`/`allowedTools` and zero member budget (fresh authorization required, event
 `team.applied`), and `team.delete` removes the profile.
+
+**Retrospectives and evidence-driven team profiles.** Automatic archiving also writes a
+structured retrospective to `<root>/retrospectives/<swarmId>.json` and emits
+`retrospective.generated`. It records outcome facts (state, duration, acceptance counts,
+completed/failed/rework tasks, attempts, first-pass rate, deliverables), CNY spend/cost by kind,
+per-member raw contribution counts (explicitly `contributionRanking: null`, not a ranking),
+model observations from `task_attempts` (`modelStats` per role/model), evidence references and
+data-derived recommendations. Missing/ambiguous evidence is marked `evidenceSufficiency:
+insufficient|limited`, `confidence: low|medium`, `uncertain`, and every retrospective has
+`canInferCausality: false` / `metrics.causalClaim: "none"`; raw messages, credentials, grants and
+raw project paths are excluded (project isolation uses only `projectScopeHash`).
+`retro.list|get|export` inspect or export metadata. Team documents created by `team.promote`
+carry a versioned immutable profile (`currentVersion`, `pinnedVersion`, `autoOptimize`,
+`pendingSuggestion`, `versions[]` with basis, impact prediction, evaluation window, rollback
+point, config and metrics) and `projectScopeHash`; `team.apply` refuses another project scope,
+stores `team_id`/`team_profile_version` on the Swarm, applies the pinned or current profile's role
+model hints, and enforces that new profile versions only affect future runs. `team.profile`
+returns effective version/config; `team.profile.diff {teamId,fromVersion,toVersion}` lists changes;
+`team.profile.pin {teamId,version?,reason?}` fixes a stable version, `team.profile.unpin
+{teamId,applyPending?}` clears the pin, `team.profile.applySuggestion {teamId}` applies a pending
+suggestion only when unpinned, `team.profile.rollback {teamId,toVersion,reason?}` appends a new
+version restoring an old config (clearing pin/pending), and `team.profile.auto {teamId,enabled}`
+pauses/resumes automatic optimization. Automatic optimization needs >= 2 same-project completed
+runs and >= 2 observations per candidate model; it may only change model hints within existing
+roles, retry preference, or tighten independent-review requirements—never add capabilities,
+permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
+(`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
+(`profile.suggestion_pending`) while pinned.
 
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a

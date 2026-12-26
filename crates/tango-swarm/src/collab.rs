@@ -50,6 +50,11 @@ pub fn is_read_method(method: &str) -> bool {
             | "dispute.get"
             | "delegation.list"
             | "delegation.lineage"
+            | "retro.list"
+            | "retro.get"
+            | "retro.export"
+            | "team.profile"
+            | "team.profile.diff"
             | "member.grants"
     )
 }
@@ -68,6 +73,11 @@ pub fn is_write_method(method: &str) -> bool {
             | "team.promote"
             | "team.apply"
             | "team.delete"
+            | "team.profile.pin"
+            | "team.profile.unpin"
+            | "team.profile.applySuggestion"
+            | "team.profile.rollback"
+            | "team.profile.auto"
             | "swarm.plan"
             | "member.add"
             | "member.setStatus"
@@ -399,6 +409,17 @@ pub fn handle(
         "team.promote" => promote_team_cmd(tx, root, params, now_ms),
         "team.apply" => apply_team_cmd(tx, root, params, now_ms),
         "team.delete" => delete_team_cmd(tx, root, params, now_ms),
+        "team.profile.pin" => profile_write(root, params, now_ms, crate::profiles::pin_profile),
+        "team.profile.unpin" => profile_write(root, params, now_ms, crate::profiles::unpin_profile),
+        "team.profile.applySuggestion" => {
+            profile_write(root, params, now_ms, crate::profiles::apply_suggestion)
+        }
+        "team.profile.rollback" => {
+            profile_write(root, params, now_ms, crate::profiles::rollback_profile)
+        }
+        "team.profile.auto" => {
+            profile_write(root, params, now_ms, crate::profiles::set_auto_optimize)
+        }
         "swarm.pause" => pause_swarm(tx, params, now_ms),
         "swarm.resume" => resume_swarm(tx, params, now_ms),
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
@@ -474,6 +495,31 @@ pub fn query(
             let teams = crate::archive::list_teams(root)
                 .map_err(|e| RpcError::new(ErrorCode::Internal, format!("team list: {e}")))?;
             Ok(json!({ "teams": teams }))
+        }
+        "team.profile" => crate::profiles::get_profile(root, params).map_err(profile_error),
+        "team.profile.diff" => crate::profiles::diff_profile(root, params).map_err(profile_error),
+        "retro.list" => {
+            let summaries = crate::retrospective::list_summaries(root)
+                .map_err(|e| RpcError::new(ErrorCode::Internal, format!("retro list: {e}")))?;
+            Ok(json!({ "retrospectives": summaries }))
+        }
+        "retro.get" | "retro.export" => {
+            let object = obj(params)?;
+            let retrospective_id = req_str(object, "retrospectiveId")?;
+            match crate::retrospective::read_document(root, retrospective_id) {
+                Ok(doc) => {
+                    if method == "retro.export" {
+                        Ok(json!({
+                            "retrospective": doc,
+                            "exportedAtMs": crate::util::now_ms(),
+                            "metadataOnly": true,
+                        }))
+                    } else {
+                        Ok(json!({ "retrospective": doc }))
+                    }
+                }
+                Err(error) => Err(not_found(error)),
+            }
         }
         "team.get" => {
             let object = obj(params)?;
@@ -2319,16 +2365,23 @@ fn schedule_swarm_impl(
             serde_json::from_str(&raw).unwrap_or_default()
         };
         // Eligible: idle member with required capabilities and remaining budget.
-        let members_collected: Vec<(String, String, String, f64, f64)> = {
+        let members_collected: Vec<(String, String, String, f64, f64, Option<String>)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id,capabilities_json,role,budget_cny,spent_cny FROM swarm_members \
+                    "SELECT id,capabilities_json,role,budget_cny,spent_cny,model FROM swarm_members \
                      WHERE swarm_id=?1 AND status='idle' ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(internal)?;
             let rows = stmt
                 .query_map(params![swarm_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get::<_, Option<String>>(5)?,
+                    ))
                 })
                 .map_err(internal)?
                 .collect::<Result<Vec<_>, _>>()
@@ -2339,7 +2392,7 @@ fn schedule_swarm_impl(
         let chosen =
             members
                 .into_iter()
-                .find(|(_, caps_json, role, member_budget, member_spent)| {
+                .find(|(_, caps_json, role, member_budget, member_spent, _)| {
                     if role == "user" {
                         return false;
                     }
@@ -2351,7 +2404,7 @@ fn schedule_swarm_impl(
                         .iter()
                         .all(|needed| caps.iter().any(|c| c == needed))
                 });
-        let Some((member_id, _caps, _role, _mb, _ms)) = chosen else {
+        let Some((member_id, _caps, _role, _mb, _ms, member_model)) = chosen else {
             tx.execute(
                 "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
                 params![now_ms, task_id],
@@ -2391,13 +2444,14 @@ fn schedule_swarm_impl(
         )
         .map_err(tx_err)?;
         tx.execute(
-            "INSERT INTO task_attempts(task_id,member_id,attempt,reason,started_at_ms) \
-             VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO task_attempts(task_id,member_id,attempt,reason,model,started_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,?6)",
             params![
                 task_id,
                 member_id,
                 new_attempt,
                 if attempt == 0 { "initial" } else { "retry" },
+                member_model,
                 now_ms
             ],
         )
@@ -4009,6 +4063,38 @@ fn archive_error(error: String, default_code: ErrorCode) -> RpcError {
     }
 }
 
+fn profile_error(error: String) -> RpcError {
+    let lower = error.to_lowercase();
+    if lower.contains("not found") || lower.contains("no such file") {
+        not_found(error)
+    } else if lower.contains("must be")
+        || lower.contains("stale")
+        || lower.contains("pinned")
+        || lower.contains("no pending")
+        || lower.contains("not found")
+    {
+        conflict(error)
+    } else {
+        RpcError::new(ErrorCode::Internal, error)
+    }
+}
+
+fn profile_write(
+    root: &crate::paths::SwarmRoot,
+    params: &Value,
+    now_ms: i64,
+    op: fn(&crate::paths::SwarmRoot, &Value, i64) -> Result<(Value, Vec<(String, Value)>), String>,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let (value, events) = op(root, params, now_ms).map_err(profile_error)?;
+    Ok((
+        value,
+        events
+            .into_iter()
+            .map(|(kind, payload)| NewEvent::new(kind, payload))
+            .collect(),
+    ))
+}
+
 fn prune_archive(
     tx: &Transaction<'_>,
     root: &crate::paths::SwarmRoot,
@@ -4142,9 +4228,56 @@ fn apply_team_cmd(
     if !matches!(state.as_str(), "running" | "created") {
         return Err(conflict(format!("swarm is {state}")));
     }
+    let target_project: Option<String> = tx
+        .query_row(
+            "SELECT project_root FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if let Some(scope) = team.get("projectScopeHash").and_then(Value::as_str) {
+        if crate::archive::project_scope_hash(target_project.as_deref()).as_deref() != Some(scope) {
+            return Err(conflict(
+                "team profile belongs to a different project scope; project-isolated experience cannot cross projects",
+            ));
+        }
+    }
+    let (profile_version, profile_config) =
+        crate::profiles::effective_profile(&team).map_err(profile_error)?;
+    let existing_link: (Option<String>, Option<i64>) = tx
+        .query_row(
+            "SELECT team_id,team_profile_version FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    if let Some(linked_team) = &existing_link.0 {
+        if linked_team != team_id {
+            return Err(conflict(
+                "swarm is already linked to another long-term team",
+            ));
+        }
+        if let Some(linked_version) = existing_link.1 {
+            if linked_version != profile_version {
+                return Err(conflict(format!(
+                    "swarm is already linked to profile version {linked_version}; new profile versions apply to future runs only"
+                )));
+            }
+        }
+    }
+    if existing_link.0.is_none() {
+        tx.execute(
+            "UPDATE swarms SET team_id=?1,team_profile_version=?2,updated_at_ms=?3 WHERE id=?4",
+            params![team_id, profile_version, now_ms, swarm_id],
+        )
+        .map_err(tx_err)?;
+    }
     let (_, _, _, max_members, _, _) = swarm_state(tx, swarm_id)?;
-    let roles = team["roles"]
-        .as_array()
+    let roles: Vec<Value> = profile_config
+        .get("roles")
+        .and_then(Value::as_array)
+        .cloned()
+        .or_else(|| team["roles"].as_array().cloned())
         .ok_or_else(|| invalid("team roles are invalid"))?;
     let existing: Vec<(String, String)> = {
         let mut stmt = tx
@@ -4161,7 +4294,7 @@ fn apply_team_cmd(
     let mut added = Vec::new();
     let mut skipped = Vec::new();
     let mut events = Vec::new();
-    for role in roles {
+    for role in &roles {
         let role_name = role["role"]
             .as_str()
             .filter(|s| !s.is_empty())
@@ -4181,18 +4314,20 @@ fn apply_team_cmd(
             .get("capabilities")
             .cloned()
             .unwrap_or_else(|| json!([]));
+        let model = role.get("model").and_then(Value::as_str);
         let member_id = format!("m-{}", uuid_v4());
         // Reused teams never carry directory/tool grants or budgets from the old Swarm.
         tx.execute(
             "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
              allowed_tools_json,model,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
-             VALUES(?1,?2,?3,'ephemeral',?4,?5,'[]','[]',NULL,'idle',0,0,?6,?6)",
+             VALUES(?1,?2,?3,'ephemeral',?4,?5,'[]','[]',?6,'idle',0,0,?7,?7)",
             params![
                 member_id,
                 swarm_id,
                 role_name,
                 name,
                 capabilities.to_string(),
+                model,
                 now_ms
             ],
         )
@@ -4207,7 +4342,9 @@ fn apply_team_cmd(
                 "name": name,
                 "kind": "ephemeral",
                 "capabilities": capabilities,
+                "model": model,
                 "fromTeam": team_id,
+                "teamProfileVersion": profile_version,
             }),
         ));
         added.push(json!({
@@ -4215,6 +4352,7 @@ fn apply_team_cmd(
             "role": role_name,
             "name": name,
             "capabilities": capabilities,
+            "model": model,
         }));
     }
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
@@ -4223,6 +4361,7 @@ fn apply_team_cmd(
         json!({
             "swarmId": swarm_id,
             "teamId": team_id,
+            "teamProfileVersion": profile_version,
             "name": team["name"],
             "addedMembers": added,
             "skippedRoles": skipped,
@@ -4232,6 +4371,7 @@ fn apply_team_cmd(
         json!({
             "swarmId": swarm_id,
             "teamId": team_id,
+            "teamProfileVersion": profile_version,
             "addedMembers": added,
             "skippedRoles": skipped,
             "freshAuthorizationRequired": true,

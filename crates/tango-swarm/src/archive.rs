@@ -15,6 +15,23 @@ use crate::paths::SwarmRoot;
 const ARCHIVE_SCHEMA_VERSION: i64 = 1;
 const TEAM_SCHEMA_VERSION: i64 = 1;
 
+/// Stable hash for project isolation of team profiles: the raw project path never enters teams
+/// or retrospective documents, only this digest (absent when the swarm had no project root).
+pub fn project_scope_hash(project_root: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    project_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|path| crate::paths::hex(&Sha256::digest(path.as_bytes())))
+}
+
+pub fn write_team(root: &SwarmRoot, team_id: &str, value: &Value) -> Result<(), String> {
+    if !safe_id(team_id) {
+        return Err("invalid team id".into());
+    }
+    write_json_private(&teams_dir(root), &team_path(root, team_id), value)
+}
+
 pub fn archives_dir(root: &SwarmRoot) -> PathBuf {
     root.path().join("archives")
 }
@@ -88,17 +105,10 @@ pub fn list_archives(root: &SwarmRoot) -> Result<Vec<Value>, String> {
             Err(_) => continue,
         };
         let task_count = doc["tasks"].as_array().map(|a| a.len()).unwrap_or(0);
-        let deliverables = doc["deliverables"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
+        let deliverables = doc["deliverables"].as_array().map(|a| a.len()).unwrap_or(0);
         let satisfied = doc["acceptanceStates"]
             .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .filter(|r| r["status"] == "satisfied")
-                    .count()
-            })
+            .map(|rows| rows.iter().filter(|r| r["status"] == "satisfied").count())
             .unwrap_or(0);
         let criteria = doc["acceptanceStates"]
             .as_array()
@@ -150,15 +160,54 @@ fn parse_json(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or(Value::Null)
 }
 
-/// Builds the shareable archive document for a Swarm from authoritative database state.
-pub fn build_archive(
-    conn: &Connection,
-    swarm_id: &str,
-) -> Result<Value, String> {
+fn initial_profile(team_id: &str, archive: &Value, roles: &[Value], now_ms: i64) -> Value {
+    let require_independent_review = roles.iter().any(|role| {
+        role["capabilities"]
+            .as_array()
+            .map(|caps| caps.iter().any(|c| c == "review"))
+            .unwrap_or(false)
+    });
+    let config = json!({
+        "roles": roles,
+        "topology": archive["swarm"]["topology"],
+        "assignmentPreferences": {
+            "retryStrategy": "same_member",
+            "preferredRolesByCapability": {},
+        },
+        "modelPreferences": {},
+        "verification": {
+            "requireIndependentReview": require_independent_review,
+        },
+    });
+    json!({
+        "currentVersion": 1,
+        "pinnedVersion": Value::Null,
+        "autoOptimize": true,
+        "pendingSuggestion": Value::Null,
+        "evaluations": [],
+        "versions": [{
+            "version": 1,
+            "createdAtMs": now_ms,
+            "source": "promoted",
+            "basis": {
+                "reason": "initial team profile promoted from a completed Swarm",
+                "sourceSwarmId": archive["sourceSwarmId"],
+                "teamId": team_id,
+            },
+            "impactPrediction": "baseline profile; no behavior change predicted",
+            "evaluationWindow": { "runs": 2, "completedRuns": 0 },
+            "rollbackVersion": Value::Null,
+            "config": config,
+            "metrics": Value::Null,
+        }],
+    })
+}
+
+pub fn build_archive(conn: &Connection, swarm_id: &str) -> Result<Value, String> {
     let swarm = conn
         .query_row(
             "SELECT id,goal,goal_version,acceptance_json,autonomy,topology,template_id,template_version,\
-             state,integration_branch,created_at_ms,updated_at_ms FROM swarms WHERE id=?1",
+             state,integration_branch,created_at_ms,updated_at_ms,project_root FROM swarms WHERE id=?1",
             params![swarm_id],
             |r| {
                 Ok(json!({
@@ -174,6 +223,7 @@ pub fn build_archive(
                     "integrationBranch": r.get::<_, Option<String>>(9)?,
                     "createdAtMs": r.get::<_, i64>(10)?,
                     "updatedAtMs": r.get::<_, i64>(11)?,
+                    "projectScopeHash": project_scope_hash(r.get::<_, Option<String>>(12)?.as_deref()),
                 }))
             },
         )
@@ -182,7 +232,7 @@ pub fn build_archive(
         .ok_or_else(|| "swarm not found".to_string())?;
     let members = list_rows(
         conn,
-        "SELECT id,role,kind,name,capabilities_json,status FROM swarm_members \
+        "SELECT id,role,kind,name,capabilities_json,status,model FROM swarm_members \
          WHERE swarm_id=?1 ORDER BY created_at_ms, id",
         &[&swarm_id],
         |r| {
@@ -193,6 +243,7 @@ pub fn build_archive(
                 "name": r.get::<_, String>(3)?,
                 "capabilities": parse_json(&r.get::<_, String>(4)?),
                 "finalStatus": r.get::<_, String>(5)?,
+                "model": r.get::<_, Option<String>>(6)?,
             }))
         },
     )?;
@@ -273,12 +324,14 @@ pub fn build_archive(
             }))
         },
     )?;
+    let scope_hash = swarm["projectScopeHash"].clone();
     Ok(json!({
         "schemaVersion": ARCHIVE_SCHEMA_VERSION,
         "archiveId": swarm_id,
         "sourceSwarmId": swarm_id,
         "archivedAtMs": crate::util::now_ms(),
         "swarm": swarm,
+        "projectScopeHash": scope_hash,
         "members": members,
         "tasks": tasks,
         "acceptanceStates": acceptance_states,
@@ -297,7 +350,9 @@ pub fn promote_team(
     let archive = build_archive(conn, swarm_id)?;
     let state = archive["swarm"]["state"].as_str().unwrap_or("");
     if state != "completed" {
-        return Err(format!("swarm must be completed before promoting a team (is {state})"));
+        return Err(format!(
+            "swarm must be completed before promoting a team (is {state})"
+        ));
     }
     let team_id = format!("team-{}", crate::util::uuid_v4());
     let roles: Vec<Value> = archive["members"]
@@ -310,6 +365,7 @@ pub fn promote_team(
                         "role": m["role"],
                         "name": m["name"],
                         "capabilities": m["capabilities"],
+                        "model": m.get("model").cloned().unwrap_or(Value::Null),
                     })
                 })
                 .collect()
@@ -337,6 +393,7 @@ pub fn promote_team(
         "name": name.unwrap_or_else(|| archive["swarm"]["goal"].as_str().unwrap_or("Reusable team")),
         "createdAtMs": now_ms,
         "sourceSwarmId": swarm_id,
+        "projectScopeHash": archive["projectScopeHash"],
         "roles": roles,
         "experience": {
             "goal": archive["swarm"]["goal"],
@@ -345,6 +402,7 @@ pub fn promote_team(
             "acceptanceStates": archive["acceptanceStates"],
             "deliverables": deliverables,
         },
+        "profile": initial_profile(&team_id, &archive, &roles, now_ms),
     });
     write_json_private(&teams_dir(root), &team_path(root, &team_id), &team)?;
     Ok(team)
