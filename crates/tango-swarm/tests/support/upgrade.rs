@@ -13,7 +13,9 @@ fn fixture(tag: &str) -> (TestRoot, SwarmRoot) {
     let root = SwarmRoot::at(&t.path);
     root.ensure_dirs().unwrap();
     let mut s = Store::open(&root.db_path(), 3).unwrap();
-    s.migrate().unwrap();
+    // Simulate a pre-upgrade database frozen at schema v3 using the historical migrations.
+    s.migrate_with(&MIGRATIONS[..3]).unwrap();
+    assert_eq!(s.schema_version().unwrap(), 3);
     s.write_tx(Actor::runtime(), 100, |_| {
         Ok((
             (),
