@@ -68,6 +68,8 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.resume"
             | "swarm.cancel"
             | "swarm.setBudget"
+            | "swarm.setConcurrency"
+            | "resource.setConcurrency"
             | "swarm.setGoal"
             | "delegation.decide"
             | "archive.prune"
@@ -426,6 +428,8 @@ pub fn handle(
         "swarm.resume" => resume_swarm(tx, params, now_ms),
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
         "swarm.setBudget" => set_budget(tx, params, now_ms),
+        "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
+        "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
         "member.grant" => grant_member(tx, params, now_ms, true),
         "member.revoke" => grant_member(tx, params, now_ms, false),
@@ -3756,6 +3760,201 @@ fn cancel_swarm(
         json!({ "swarmId": swarm_id }),
     )];
     Ok((json!({ "swarmId": swarm_id, "state": "cancelled" }), events))
+}
+
+fn set_global_concurrency(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let requested = object
+        .get("globalMaxConcurrency")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("globalMaxConcurrency must be an integer"))?;
+    if !(0..=10_000).contains(&requested) {
+        return Err(invalid("globalMaxConcurrency must be in 0..=10000"));
+    }
+    let before: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='global_max_concurrency'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(0);
+    tx.execute(
+        "INSERT INTO runtime_meta(key,value) VALUES('global_max_concurrency',?1) \
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![requested.to_string()],
+    )
+    .map_err(tx_err)?;
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let queued_tasks: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE status IN ('pending','ready','rework')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let pressure = requested > 0 && active_leases >= requested;
+    let changed_by = opt_str(object, "changedBy").unwrap_or("user");
+    let reason = opt_str(object, "reason").unwrap_or("");
+    let mut events = vec![NewEvent::new(
+        "resource.concurrency_changed",
+        json!({
+            "scope": "runtime",
+            "beforeGlobalMaxConcurrency": before,
+            "globalMaxConcurrency": requested,
+            "activeLeases": active_leases,
+            "queuedTasks": queued_tasks,
+            "pressure": pressure,
+            "changedBy": changed_by,
+            "reason": reason,
+            "atMs": now_ms,
+        }),
+    )];
+    if requested > 0 && active_leases > requested {
+        events.push(NewEvent::new(
+            "resource.pressure",
+            json!({
+                "scope": "runtime",
+                "reason": "active_leases_exceed_new_limit",
+                "globalMaxConcurrency": requested,
+                "activeLeases": active_leases,
+                "queuedTasks": queued_tasks,
+                "policy": "existing workers are not killed; no new dispatches start until active leases drop below the new limit",
+            }),
+        ));
+    }
+    // Re-evaluate queued work immediately under the new runtime cap so raising/unlimited takes
+    // effect without waiting for another unrelated event.
+    let swarms_with_work: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT s.id FROM swarms s \
+                 WHERE s.state IN ('running','created') \
+                   AND EXISTS(SELECT 1 FROM tasks t WHERE t.swarm_id=s.id AND t.status IN ('pending','ready','rework')) \
+                 ORDER BY (SELECT COUNT(*) FROM task_leases l WHERE l.swarm_id=s.id AND l.status='active') ASC, \
+                          s.spent_cny ASC, s.created_at_ms ASC, s.id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(internal)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(internal)?;
+        rows
+    };
+    for swarm_id in swarms_with_work {
+        if requested > 0 {
+            schedule_swarm_fair(tx, &swarm_id, now_ms, &mut events)?;
+        } else {
+            schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+        }
+    }
+    Ok((
+        json!({
+            "globalMaxConcurrency": requested,
+            "beforeGlobalMaxConcurrency": before,
+            "activeLeases": active_leases,
+            "queuedTasks": queued_tasks,
+            "pressure": pressure,
+        }),
+        events,
+    ))
+}
+
+fn set_swarm_concurrency(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let requested = object
+        .get("maxConcurrency")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("maxConcurrency must be an integer"))?;
+    if !(1..=1000).contains(&requested) {
+        return Err(invalid("maxConcurrency must be in 1..=1000"));
+    }
+    let (state, _, _, _, before, _) = swarm_state(tx, swarm_id)?;
+    if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
+        return Err(conflict(format!(
+            "cannot adjust limits for swarm in state {state}"
+        )));
+    }
+    tx.execute(
+        "UPDATE swarms SET max_concurrency=?1, updated_at_ms=?2 WHERE id=?3",
+        params![requested, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let active_leases: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_leases WHERE swarm_id=?1 AND status='active'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    let pressure = active_leases > requested;
+    let mut events = vec![NewEvent::new(
+        "swarm.concurrency_changed",
+        json!({
+            "swarmId": swarm_id,
+            "beforeMaxConcurrency": before,
+            "maxConcurrency": requested,
+            "activeLeases": active_leases,
+            "pressure": pressure,
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+            "reason": opt_str(object, "reason").unwrap_or(""),
+            "atMs": now_ms,
+        }),
+    )];
+    if pressure {
+        events.push(NewEvent::new(
+            "resource.pressure",
+            json!({
+                "scope": "swarm",
+                "swarmId": swarm_id,
+                "reason": "active_leases_exceed_new_limit",
+                "maxConcurrency": requested,
+                "activeLeases": active_leases,
+                "policy": "running leases finish normally; new dispatches wait until capacity frees",
+            }),
+        ));
+    }
+    let global_limit: i64 = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='global_max_concurrency'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(0);
+    if global_limit > 0 {
+        schedule_swarm_fair(tx, swarm_id, now_ms, &mut events)?;
+    } else {
+        schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    }
+    Ok((
+        json!({
+            "swarmId": swarm_id,
+            "maxConcurrency": requested,
+            "beforeMaxConcurrency": before,
+            "activeLeases": active_leases,
+            "pressure": pressure,
+        }),
+        events,
+    ))
 }
 
 fn set_budget(

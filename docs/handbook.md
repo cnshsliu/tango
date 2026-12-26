@@ -850,7 +850,8 @@ M1–M3 backend primitives are available over the same Runtime protocol and CLI:
 `y` confirmation, event replay on reconnect, or `--once` for a text snapshot). Automatic
 dependency-aware dispatch with
 capability/budget/concurrency checks and optional runtime-wide `globalMaxConcurrency` fair-share
-capacity, `autoPlan`/`swarm.plan` DAG creation for goal decomposition,
+capacity (live-adjustable via `resource.setConcurrency`/`swarm.setConcurrency` with pressure and
+queue evidence), `autoPlan`/`swarm.plan` DAG creation for goal decomposition,
 leases with fencing tokens and attempt caps, structured
 progress/deliverable/review and acceptance gates (`worker review`/`review-loop` automate
 independent review; `worker agent`/`agent-loop` run a Tango one-shot model session as the

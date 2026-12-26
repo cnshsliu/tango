@@ -1500,7 +1500,8 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|plan`, `delegation.decide`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|plan`, `delegation.decide`,
+`resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
@@ -1638,6 +1639,17 @@ roles, retry preference, or tighten independent-review requirements—never add 
 permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
 (`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
 (`profile.suggestion_pending`) while pinned.
+
+**Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
+updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
+re-evaluates queued work under the new cap; `swarm.setConcurrency {swarmId,maxConcurrency,
+changedBy?,reason?}` adjusts one Swarm's per-Swarm slot limit (`1..=1000`). Both emit
+`resource.concurrency_changed` / `swarm.concurrency_changed` with before/after values, active
+leases and queue depth. Lowering a cap below active leases never kills running leases: it emits
+`resource.pressure` (`active_leases_exceed_new_limit`) with the wait policy, allows current leases
+to finish and blocks new dispatches until capacity frees; raising the cap (or setting 0) dispatches
+waiting work immediately, preserving all prior events as audit evidence. Runtime overrides reset
+to `config.json` on restart; the adjustment events remain in the log.
 
 **Task hard budgets, infeasibility and stalls.** `task.create` accepts `budgetCny` (0 means no
 task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
