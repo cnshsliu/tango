@@ -1613,9 +1613,9 @@ Swarm definitions/events once autonomy and budget are fixed.
 
 Completed Swarms are archived automatically by maintenance into
 `<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
-history, members' logical role/name/capabilities, tasks, deliverables/evidence, acceptance states
-and integration metadata while excluding permission grants, secret references, message payloads
-and budget limits. `archive.list|get|export` inspect them and include an `integrity` block
+history, members' logical role/name/capabilities, tasks, deliverables/evidence, acceptance states,
+integration metadata, approvals, handoffs, Action Ledger entries and key decision events while
+excluding permission grants, secret references, message payloads and budget limits. `archive.list|get|export` inspect them and include an `integrity` block
 (`degraded`, `missingObjectDigests`, `note`) computed against the CAS object store: a missing
 referenced object is reported explicitly as degraded rather than presenting old validation as
 current; `archive.prune {archiveId?,
@@ -1690,7 +1690,16 @@ cap is rejected with `CONFLICT` even when the team budget remains; reaching it p
 revokes its active lease (fencing out the old worker), frees the member and emits
 `task.budget_exhausted`. `task.setBudget {taskId,budgetCny,reason?,changedBy?}` cannot lower below
 spent; raising above spent resumes a budget-paused task into normal dispatch with a new attempt/
-fencing token and emits `task.budget_changed`; `budget.status` lists per-task budget/spent/remaining.
+fencing token and emits `task.budget_changed`; `swarm.setBudget {swarmId,budgetCny,changedBy?,reason?}` records the operator
+in `swarm.budget_changed` and, when raised while the Swarm is running/created, re-runs dispatch so
+queued or budget-paused work can proceed; `budget.status` lists per-task budget/spent/remaining.
+`action.begin` accepts optional `compensationFor` linking a new compensating action to an existing
+action in the same Swarm (recorded in `action.list`); `action.update` enforces the Action Ledger
+state transitions (`intended→dispatched`, `dispatched/unknown→succeeded|failed|unknown|compensated`,
+`succeeded→compensated`; `denied` is terminal). Broker/model transport failures after dispatch
+record `unknown` rather than `failed`, and on Runtime startup any persisted `dispatched` action is
+reconciled to `unknown` with an `action.reconciled_unknown` event so it is verified instead of
+blindly retried.
 When dispatch finds no member holding required capabilities, the task stays `ready` and emits
 `task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
 `missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.

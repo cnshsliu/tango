@@ -356,6 +356,80 @@ pub fn build_archive(conn: &Connection, swarm_id: &str) -> Result<Value, String>
             }))
         },
     )?;
+    let approvals = list_rows(
+        conn,
+        "SELECT id,kind,status,requested_by,decided_by,reason,created_at_ms,decided_at_ms \
+         FROM approvals WHERE swarm_id=?1 ORDER BY created_at_ms, id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "approvalId": r.get::<_, String>(0)?,
+                "kind": r.get::<_, String>(1)?,
+                "status": r.get::<_, String>(2)?,
+                "requestedBy": r.get::<_, Option<String>>(3)?,
+                "decidedBy": r.get::<_, Option<String>>(4)?,
+                "reason": r.get::<_, Option<String>>(5)?,
+                "createdAtMs": r.get::<_, i64>(6)?,
+                "decidedAtMs": r.get::<_, Option<i64>>(7)?,
+            }))
+        },
+    )?;
+    let handoffs = list_rows(
+        conn,
+        "SELECT id,task_id,version,from_member_id,to_member_id,acknowledged_at_ms,created_at_ms \
+         FROM handoff_packages WHERE swarm_id=?1 ORDER BY created_at_ms, id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "handoffId": r.get::<_, String>(0)?,
+                "taskId": r.get::<_, String>(1)?,
+                "version": r.get::<_, i64>(2)?,
+                "fromMemberId": r.get::<_, Option<String>>(3)?,
+                "toMemberId": r.get::<_, Option<String>>(4)?,
+                "acknowledgedAtMs": r.get::<_, Option<i64>>(5)?,
+                "createdAtMs": r.get::<_, i64>(6)?,
+            }))
+        },
+    )?;
+    let actions = list_rows(
+        conn,
+        "SELECT id,task_id,actor,action_kind,risk,state,approval_id,compensation_for,created_at_ms,updated_at_ms \
+         FROM action_ledger WHERE swarm_id=?1 ORDER BY created_at_ms, id",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "actionId": r.get::<_, String>(0)?,
+                "taskId": r.get::<_, Option<String>>(1)?,
+                "actor": r.get::<_, String>(2)?,
+                "actionKind": r.get::<_, String>(3)?,
+                "risk": r.get::<_, String>(4)?,
+                "state": r.get::<_, String>(5)?,
+                "approvalId": r.get::<_, Option<String>>(6)?,
+                "compensationFor": r.get::<_, Option<String>>(7)?,
+                "createdAtMs": r.get::<_, i64>(8)?,
+                "updatedAtMs": r.get::<_, i64>(9)?,
+            }))
+        },
+    )?;
+    let decisions = list_rows(
+        conn,
+        "SELECT seq,event_id,occurred_at_ms,kind,actor_json,task_id,payload_json FROM events \
+         WHERE swarm_id=?1 AND kind IN ('approval.decided','proposal.decided','proposal.accepted',\
+           'proposal.rejected','proposal.merged','dispute.opened','dispute.decided',\
+           'swarm.goal_updated','handoff.acknowledged') ORDER BY seq",
+        &[&swarm_id],
+        |r| {
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "eventId": r.get::<_, String>(1)?,
+                "occurredAtMs": r.get::<_, i64>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "actor": parse_json(&r.get::<_, String>(4)?),
+                "taskId": r.get::<_, Option<String>>(5)?,
+                "payload": parse_json(&r.get::<_, String>(6)?),
+            }))
+        },
+    )?;
     let scope_hash = swarm["projectScopeHash"].clone();
     Ok(json!({
         "schemaVersion": ARCHIVE_SCHEMA_VERSION,
@@ -369,6 +443,10 @@ pub fn build_archive(conn: &Connection, swarm_id: &str) -> Result<Value, String>
         "acceptanceStates": acceptance_states,
         "deliverables": deliverables,
         "integration": integration,
+        "approvals": approvals,
+        "handoffs": handoffs,
+        "actions": actions,
+        "decisions": decisions,
     }))
 }
 

@@ -2021,8 +2021,8 @@ impl EngineCore {
                     let now = now_ms();
                     let _ = self.commit_write(Actor::runtime(), now, move |tx| {
                         tx.execute(
-                            "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
-                            params![json!({ "error": message }).to_string(), now, action_id],
+                            "UPDATE action_ledger SET state='unknown', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            params![json!({ "error": message, "outcome": "unknown" }).to_string(), now, action_id],
                         )?;
                         Ok(((), vec![event]))
                     });
@@ -2111,8 +2111,8 @@ impl EngineCore {
                         let now = now_ms();
                         let _ = self.commit_write(Actor::runtime(), now, move |tx| {
                             tx.execute(
-                                "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
-                                params![json!({ "errorCode": format!("{:?}", error.code) }).to_string(), now, action_id],
+                                "UPDATE action_ledger SET state='unknown', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                                params![json!({ "errorCode": format!("{:?}", error.code), "outcome": "unknown" }).to_string(), now, action_id],
                             )?;
                             Ok(((), vec![event]))
                         });

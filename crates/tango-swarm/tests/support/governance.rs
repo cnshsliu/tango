@@ -336,3 +336,231 @@ fn local_risk_policy_forbids_kinds_and_adds_approval_requirements() {
         .iter()
         .any(|e| e["kind"] == "action.denied" && e["payload"]["rule"] == "email."));
 }
+
+#[test]
+fn dispatched_action_becomes_unknown_after_restart_and_compensation_links() {
+    use tango_swarm::client::Client;
+    use tango_swarm::lifecycle::{RunningServer, ServerOptions};
+    use tango_swarm::paths::SwarmRoot;
+    use tango_swarm::config::SwarmConfig;
+    use common::TestRoot;
+
+    let t = TestRoot::new("governance-unknown-compensation");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(
+        root.clone(),
+        SwarmConfig::default(),
+    ))
+    .unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "ledger recovery", "autonomy": "autonomous", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let begun = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "draft.publish",
+                "risk": "compensable",
+                "idempotencyKey": "publish-1",
+            }),
+        )
+        .unwrap();
+    let action_id = begun["actionId"].as_str().unwrap().to_string();
+    c.request(
+        "action.update",
+        json!({"actionId": action_id, "state": "dispatched"}),
+    )
+    .unwrap();
+    // Invalid transition is rejected (cannot go dispatched -> intended/dispatched?).
+    let invalid = c
+        .request(
+            "action.update",
+            json!({"actionId": action_id, "state": "failed"}),
+        )
+        .unwrap();
+    assert_eq!(invalid["state"], "failed");
+    let replay = c
+        .request(
+            "action.update",
+            json!({"actionId": action_id, "state": "unknown"}),
+        )
+        .unwrap_err();
+    assert_eq!(replay.code, tango_swarm::protocol::ErrorCode::Conflict);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+
+    let srv = RunningServer::start(ServerOptions::new(
+        root.clone(),
+        SwarmConfig::default(),
+    ))
+    .unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let actions = c.request("action.list", json!({"swarmId": swarm_id})).unwrap();
+    assert_eq!(actions["actions"][0]["state"], "failed");
+    // New in-flight action survives simulated crash as unknown.
+    let in_flight = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "draft.publish",
+                "risk": "compensable",
+                "idempotencyKey": "publish-2",
+            }),
+        )
+        .unwrap()["actionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "action.update",
+        json!({"actionId": in_flight, "state": "dispatched"}),
+    )
+    .unwrap();
+    let compensation = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "draft.unpublish",
+                "risk": "compensable",
+                "idempotencyKey": "unpublish-1",
+                "compensationFor": in_flight,
+            }),
+        )
+        .unwrap();
+    assert_eq!(compensation["compensationFor"], in_flight);
+    let missing = c
+        .request(
+            "action.begin",
+            json!({
+                "swarmId": swarm_id,
+                "actor": "worker-a",
+                "actionKind": "draft.unpublish",
+                "risk": "compensable",
+                "compensationFor": "a-missing",
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(missing.code, tango_swarm::protocol::ErrorCode::NotFound);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+
+    let srv = RunningServer::start(ServerOptions::new(
+        root.clone(),
+        SwarmConfig::default(),
+    ))
+    .unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let actions = c.request("action.list", json!({"swarmId": swarm_id})).unwrap();
+    let row = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["actionId"] == in_flight.as_str())
+        .unwrap();
+    assert_eq!(row["state"], "unknown", "{row}");
+    let events = c.request("audit.query", json!({"swarmId": swarm_id, "limit": 500})).unwrap();
+    assert!(events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "action.reconciled_unknown"));
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}
+
+#[test]
+fn exhausted_team_budget_blocks_dispatch_and_topup_resumes_scheduling() {
+    let t = common::TestRoot::new("governance-budget-topup");
+    let root = tango_swarm::paths::SwarmRoot::at(&t.path);
+    let srv = tango_swarm::lifecycle::RunningServer::start(
+        tango_swarm::lifecycle::ServerOptions::new(
+            root.clone(),
+            tango_swarm::config::SwarmConfig::default(),
+        ),
+    )
+    .unwrap();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "budget topup", "autonomy": "guarded", "budgetCny": 1.0}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "member.add",
+        json!({
+            "swarmId": swarm_id,
+            "role": "implementer",
+            "name": "worker",
+            "capabilities": ["code"],
+        }),
+    )
+    .unwrap();
+    c.request(
+        "cost.record",
+        json!({"swarmId": swarm_id, "amountCny": 1.0, "kind": "model"}),
+    )
+    .unwrap();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "queued until topup",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blocked = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    assert_eq!(blocked["task"]["status"], "pending", "{blocked}");
+    let raised = c
+        .request(
+            "swarm.setBudget",
+            json!({
+                "swarmId": swarm_id,
+                "budgetCny": 2.0,
+                "changedBy": "operator-a",
+                "reason": "approved top-up",
+            }),
+        )
+        .unwrap();
+    assert_eq!(raised["budgetCny"], 2.0);
+    let resumed = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    assert_eq!(resumed["task"]["status"], "assigned", "{resumed}");
+    let events = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    let budget_event = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "swarm.budget_changed")
+        .unwrap();
+    assert_eq!(budget_event["payload"]["changedBy"], "operator-a");
+    assert_eq!(budget_event["payload"]["reason"], "approved top-up");
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

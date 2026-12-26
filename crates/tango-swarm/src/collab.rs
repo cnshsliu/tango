@@ -5458,7 +5458,7 @@ fn set_budget(
     if object.get("budgetCny").is_none() {
         return Err(invalid("budgetCny is required"));
     }
-    let (_, old_budget, spent, ..) = swarm_state(tx, swarm_id)?;
+    let (state, old_budget, spent, ..) = swarm_state(tx, swarm_id)?;
     if budget < spent {
         return Err(conflict("new budget is below already-spent amount"));
     }
@@ -5497,15 +5497,22 @@ fn set_budget(
         params![budget, now_ms, swarm_id],
     )
     .map_err(tx_err)?;
-    let events = vec![NewEvent::new(
+    let mut events = vec![NewEvent::new(
         "swarm.budget_changed",
         json!({
             "swarmId": swarm_id,
             "beforeCny": old_budget,
             "afterCny": budget,
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
             "reason": opt_str(object, "reason").unwrap_or(""),
         }),
     )];
+    if matches!(state.as_str(), "running" | "created")
+        && budget > old_budget
+        && !has_non_running_ancestor(tx, swarm_id)?
+    {
+        schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+    }
     Ok((json!({ "swarmId": swarm_id, "budgetCny": budget }), events))
 }
 
@@ -8778,6 +8785,23 @@ pub(crate) fn begin_action(
     let policy_approval = policy_match(action_kind, &policy.require_approval_kinds);
     let requires_approval =
         matches!(risk, "irreversible" | "high_risk") || policy_approval.is_some();
+    let compensation_for = opt_str(object, "compensationFor");
+    if let Some(target_id) = compensation_for {
+        let target: Option<(Option<String>, String)> = tx
+            .query_row(
+                "SELECT swarm_id,state FROM action_ledger WHERE id=?1",
+                params![target_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((target_swarm, _target_state)) = target else {
+            return Err(not_found("compensation target action not found"));
+        };
+        if target_swarm.as_deref() != swarm_id {
+            return Err(conflict("compensation target belongs to another swarm"));
+        }
+    }
     let id = format!("a-{}", uuid_v4());
     let state = "intended";
     let denied = false;
@@ -8788,8 +8812,8 @@ pub(crate) fn begin_action(
     };
     tx.execute(
         "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,target_service,\
-         params_digest,state,authorization,approval_id,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?13)",
+         params_digest,state,authorization,approval_id,compensation_for,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
         params![
             id,
             swarm_id,
@@ -8803,6 +8827,7 @@ pub(crate) fn begin_action(
             state,
             if requires_approval { "requires_approval" } else { "authorized" },
             approval_id,
+            compensation_for,
             now_ms
         ],
     )
@@ -8854,7 +8879,8 @@ pub(crate) fn begin_action(
             "requiresApproval": requires_approval,
             "approvalId": approval_id,
             "denied": denied,
-            "policyRule": policy_approval
+            "policyRule": policy_approval,
+            "compensationFor": compensation_for
         }),
         events,
     ))
@@ -8885,8 +8911,25 @@ fn update_action(
     let Some((old_state, _actor, swarm_id)) = existing else {
         return Err(not_found("action not found"));
     };
-    if old_state == "denied" && state != "denied" {
-        return Err(conflict("denied action cannot transition"));
+    let allowed_transition = old_state == state
+        || matches!(
+            (old_state.as_str(), state),
+            ("intended", "dispatched")
+                | ("intended", "unknown")
+                | ("intended", "denied")
+                | ("dispatched", "succeeded")
+                | ("dispatched", "failed")
+                | ("dispatched", "unknown")
+                | ("dispatched", "compensated")
+                | ("unknown", "succeeded")
+                | ("unknown", "failed")
+                | ("unknown", "compensated")
+                | ("succeeded", "compensated")
+        );
+    if !allowed_transition {
+        return Err(conflict(format!(
+            "invalid action transition {old_state} -> {state}"
+        )));
     }
     let approval_status: Option<(Option<String>, Option<String>)> = tx
         .query_row(

@@ -797,6 +797,36 @@ pub fn recover_orphaned_processes(
             record.ended_at_ms = None;
             recovered.push(record);
         }
+        // A dispatched external action whose runtime died has an unknown outcome;
+        // keep it blocked until verified instead of treating it as failed/retryable.
+        let dispatched: Vec<(String, Option<String>, Option<String>, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id,swarm_id,task_id,action_kind FROM action_ledger \
+                 WHERE state='dispatched' ORDER BY created_at_ms,id",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        for (action_id, swarm_id, task_id, action_kind) in dispatched {
+            tx.execute(
+                "UPDATE action_ledger SET state='unknown', updated_at_ms=?1 \
+                 WHERE id=?2 AND state='dispatched'",
+                params![now_ms, action_id],
+            )?;
+            events.push(NewEvent::new(
+                "action.reconciled_unknown",
+                json!({
+                    "actionId": action_id,
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "actionKind": action_kind,
+                    "previousState": "dispatched",
+                    "reason": "runtime restarted while action was in flight; verify before retrying",
+                }),
+            ));
+        }
         Ok((recovered, events))
     })
 }
