@@ -4385,15 +4385,28 @@ fn review_task(
             "implementer cannot independently review their own work",
         ));
     }
-    let reviewer_exists: i64 = tx
+    let reviewer_info: Option<(String, String)> = tx
         .query_row(
-            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            "SELECT role,capabilities_json FROM swarm_members WHERE id=?1 AND swarm_id=?2",
             params![reviewer_id, swarm_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
+        .optional()
         .map_err(internal)?;
-    if reviewer_exists == 0 {
+    let Some((reviewer_role, reviewer_caps_json)) = reviewer_info else {
         return Err(not_found("reviewer member not found in swarm"));
+    };
+    let reviewer_caps: Vec<String> =
+        serde_json::from_str(&reviewer_caps_json).unwrap_or_default();
+    let can_review = matches!(reviewer_role.as_str(), "reviewer" | "evaluator")
+        || reviewer_caps.iter().any(|cap| cap == "review");
+    if !can_review {
+        return Err(conflict(
+            "reviewer needs review capability or a reviewer/evaluator role",
+        ));
+    }
+    if reviewer_role == "implementer" && !reviewer_caps.iter().any(|cap| cap == "review") {
+        return Err(conflict("implementer cannot independently review their own work"));
     }
     tx.execute(
         "UPDATE task_attempts SET evidence_json=?1 WHERE task_id=?2 AND attempt=?3",

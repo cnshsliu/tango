@@ -259,6 +259,8 @@ fn native_worker_sandbox_hides_host_credentials_and_keeps_worktree_metadata() {
         assert!(!status.degraded_reasons.is_empty());
         return;
     }
+    let network_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let network_port = network_listener.local_addr().unwrap().port();
 
     let t = TestRoot::new("sandbox-credentials");
     let home = t.path.join("home");
@@ -352,6 +354,11 @@ check() {{
   check sibling_task {}
   check home_subdir {}
 }} > secrets-probe.txt
+if python3 -c "import socket,sys; s=socket.socket(); s.settimeout(1); s.connect(('127.0.0.1', {network_port})); sys.exit(0)" 2>/dev/null; then
+  echo connected > net-probe.txt
+else
+  echo blocked > net-probe.txt
+fi
 git add -A
 git -c user.name=probe -c user.email=probe@local commit -m "sandbox probe" >/dev/null
 "#,
@@ -429,6 +436,14 @@ git -c user.name=probe -c user.email=probe@local commit -m "sandbox probe" >/dev
         "git metadata became unwritable"
     );
 
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("net-probe.txt"))
+            .unwrap()
+            .trim(),
+        "blocked",
+        "sandboxed worker reached host loopback network"
+    );
+    let _ = &network_listener;
     let secrets = std::fs::read_to_string(worktree.join("secrets-probe.txt")).unwrap();
     for (label, secret) in [
         ("home_env", "HOME_ENV_SECRET"),

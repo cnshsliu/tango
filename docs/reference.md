@@ -1800,7 +1800,7 @@ export so callers only receive events within their requested scope.
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a
 monotonic fencing token. Stale or revoked leases are rejected as `CONFLICT`. Completion requires a
-deliverable; medium/high risk tasks require independent review (implementer cannot self-review),
+deliverable; medium/high risk tasks require independent review (implementer cannot self-review; reviewer must have a reviewer/evaluator role or the `review` capability),
 and acceptance criteria must be satisfied by a non-implementer (or user) before the Swarm becomes
 `completed`. Review can be automated by a reviewer worker: `worker review` fetches a
 `worker.reviewAssignment` (tasks in `review` implemented by another member), runs its command in
