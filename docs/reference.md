@@ -1507,7 +1507,7 @@ Schema v4 adds collaboration/delivery/governance and delegation tables. Write me
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
-`team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory`,
+`team.promote|apply|delete`. Read methods: `swarm.get|list|goalHistory|define`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
 `budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
@@ -1574,6 +1574,27 @@ the version chain (goal, acceptance, operator, reason, timestamp, prior acceptan
 append-only event log plus current state. `swarm plan <swarmId> [--file <path|-> | --mode software]` submits the
 same explicit JSON (`[...]` or `{ "tasks": [...] }`, `--file -` reads stdin) or the built-in
 software plan from the shell.
+
+**Unified creation entry.** `swarm.define {goal, templateId?, templateVersion?, autonomy?,
+budgetCny?, acceptance?, tasks?, mode?, projectRoot?, baseRef?, allowedDirs?, allowedTools?}` is a
+read-only preview shared by natural language, interactive wizard and declarative file entry
+points: it matches/recommends a template, lists its roles, normalizes/suggests acceptance criteria
+(warning when inferred), previews planned tasks, reports `suggestedBudgetCny`,
+`missingConfirmations` (e.g. `autonomy`, `budgetCny`) and warnings (e.g. no template matched),
+and returns a `definition` object ready to pass to `swarm.create` after explicit choices. It
+never creates or mutates a Swarm. `tango-swarm-runtime swarm define --goal <text> [--template
+<id|auto>] [--project <dir>] [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
+[--file <json|->]` prints that preview; `swarm create --file <json|-> [overrides]` accepts a
+declarative definition matching `swarm.create` fields (strict field set) and requires explicit
+`autonomy`, `budgetCny` and at least one acceptance criterion in the file or CLI overrides.
+Permission claims (`allowedDirs`/`allowedTools`) inside declarative files are stripped with a
+warning and must be granted explicitly after creation (`member.grant`); unknown fields fail with
+exit 2. `swarm wizard [--goal <text>] [--template <id|auto|none>] [--project <dir>]
+[--base-ref <ref>]` runs the interactive flow on stdin/stderr: it shows the recommended
+configuration, requires an explicit autonomy choice, asks for the hard budget (Enter accepts the
+suggestion), then calls the same `swarm.create` RPC. All three paths record `creationSource`
+(`natural`/`wizard`/`file`/`cli`/`api`) in the `swarm.created` audit event and produce equivalent
+Swarm definitions/events once autonomy and budget are fixed.
 
 Completed Swarms are archived automatically by maintenance into
 `<root>/archives/<swarmId>.json` (`swarm.archived` event); archive documents keep goal/acceptance
@@ -1655,7 +1676,13 @@ CLI additions:
 
 ```text
 tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
-                                 [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
+                                 [--project <dir>] [--base-ref <ref>] [--template <id|auto>]
+                                 [--file <json|->] [--root <dir>]
+tango-swarm-runtime swarm define --goal <text> [--template <id|auto>] [--project <dir>]
+                                 [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
+                                 [--file <json|->] [--root <dir>]
+tango-swarm-runtime swarm wizard [--goal <text>] [--template <id|auto|none>] [--project <dir>]
+                                 [--base-ref <ref>] [--root <dir>]
 tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
 tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
 tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]

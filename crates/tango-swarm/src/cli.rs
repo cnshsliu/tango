@@ -59,12 +59,30 @@ pub enum Command {
     },
     SwarmCreate {
         root: Option<PathBuf>,
-        goal: String,
+        goal: Option<String>,
         autonomy: Option<String>,
         budget_cny: Option<f64>,
         project_root: Option<String>,
         base_ref: Option<String>,
         template: Option<String>,
+        file: Option<String>,
+    },
+    SwarmDefine {
+        root: Option<PathBuf>,
+        goal: Option<String>,
+        autonomy: Option<String>,
+        budget_cny: Option<f64>,
+        project_root: Option<String>,
+        base_ref: Option<String>,
+        template: Option<String>,
+        file: Option<String>,
+    },
+    SwarmWizard {
+        root: Option<PathBuf>,
+        goal: Option<String>,
+        template: Option<String>,
+        project_root: Option<String>,
+        base_ref: Option<String>,
     },
     TemplateList {
         root: Option<PathBuf>,
@@ -215,6 +233,8 @@ impl Command {
             Command::UpgradeRollback { .. } => "upgrade rollback",
             Command::UpgradeStatus { .. } => "upgrade status",
             Command::SwarmCreate { .. } => "swarm create",
+            Command::SwarmDefine { .. } => "swarm define",
+            Command::SwarmWizard { .. } => "swarm wizard",
             Command::TemplateList { .. } => "template list",
             Command::TemplateShow { .. } => "template show",
             Command::Rpc { .. } => "rpc",
@@ -225,7 +245,11 @@ impl Command {
             Command::SwarmTasks { .. } => "swarm tasks",
             Command::SwarmApprovals { .. } => "swarm approvals",
             Command::SwarmDecide { approved, .. } => {
-                if *approved { "swarm approve" } else { "swarm deny" }
+                if *approved {
+                    "swarm approve"
+                } else {
+                    "swarm deny"
+                }
             }
             Command::SwarmEvents { .. } => "swarm events",
             Command::SwarmMessages { .. } => "swarm messages",
@@ -271,7 +295,13 @@ USAGE:
     tango-swarm-runtime upgrade rollback [--root <dir>]
     tango-swarm-runtime upgrade status [--root <dir>] [--json]
     tango-swarm-runtime swarm create --goal <text> [--autonomy <mode>] [--budget <cny>]
-                                     [--project <dir>] [--base-ref <ref>] [--template <id|auto>] [--root <dir>]
+                                     [--project <dir>] [--base-ref <ref>] [--template <id|auto>]
+                                     [--file <json|->] [--root <dir>]
+    tango-swarm-runtime swarm define --goal <text> [--template <id|auto>] [--project <dir>]
+                                     [--base-ref <ref>] [--autonomy <mode>] [--budget <cny>]
+                                     [--file <json|->] [--root <dir>]
+    tango-swarm-runtime swarm wizard [--goal <text>] [--template <id|auto>] [--project <dir>]
+                                     [--base-ref <ref>] [--root <dir>]
     tango-swarm-runtime template list [--project <dir>] [--json] [--root <dir>]
     tango-swarm-runtime template show <templateId> [--project <dir>] [--json] [--root <dir>]
     tango-swarm-runtime rpc <method> [--file <json|->] [--root <dir>]
@@ -384,9 +414,9 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             }
             "--grace-ms" => {
                 let v = take_value(tokens, &mut i, inline, "--grace-ms")?;
-                let n = v.parse::<u64>().map_err(|_| {
-                    format!("--grace-ms expects a non-negative integer, got {v:?}")
-                })?;
+                let n = v
+                    .parse::<u64>()
+                    .map_err(|_| format!("--grace-ms expects a non-negative integer, got {v:?}"))?;
                 o.grace_ms = Some(n);
             }
             "--backup" => {
@@ -406,9 +436,9 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             }
             "--budget" => {
                 let v = take_value(tokens, &mut i, inline, "--budget")?;
-                let n = v.parse::<f64>().map_err(|_| {
-                    format!("--budget expects a non-negative number, got {v:?}")
-                })?;
+                let n = v
+                    .parse::<f64>()
+                    .map_err(|_| format!("--budget expects a non-negative number, got {v:?}"))?;
                 if !n.is_finite() || n < 0.0 {
                     return Err(format!("--budget expects a non-negative number, got {v:?}"));
                 }
@@ -455,15 +485,16 @@ fn scan(tokens: &[String]) -> Result<Opts, String> {
             }
             "--after" => {
                 let v = take_value(tokens, &mut i, inline, "--after")?;
-                o.after = Some(v.parse::<u64>().map_err(|_| {
-                    format!("--after expects a non-negative integer, got {v:?}")
-                })?);
+                o.after =
+                    Some(v.parse::<u64>().map_err(|_| {
+                        format!("--after expects a non-negative integer, got {v:?}")
+                    })?);
             }
             "--limit" => {
                 let v = take_value(tokens, &mut i, inline, "--limit")?;
-                let n = v.parse::<usize>().map_err(|_| {
-                    format!("--limit expects a positive integer, got {v:?}")
-                })?;
+                let n = v
+                    .parse::<usize>()
+                    .map_err(|_| format!("--limit expects a positive integer, got {v:?}"))?;
                 if n == 0 {
                     return Err("--limit expects a positive integer, got 0".into());
                 }
@@ -693,7 +724,9 @@ fn parse_upgrade(args: &[String]) -> ParseOutcome {
                     root: o.root,
                     target_version,
                 }),
-                None => ParseOutcome::UsageError("upgrade prepare requires --to-version <v>".into()),
+                None => {
+                    ParseOutcome::UsageError("upgrade prepare requires --to-version <v>".into())
+                }
             }
         }
         "rollback" => match parse_simple(rest, &[]) {
@@ -731,23 +764,75 @@ fn parse_swarm(args: &[String]) -> ParseOutcome {
                     "--project",
                     "--base-ref",
                     "--template",
+                    "--file",
                 ],
             ) {
                 Ok(o) => o,
                 Err(e) => return ParseOutcome::UsageError(e),
             };
-            match o.goal {
-                Some(goal) => ParseOutcome::Run(Command::SwarmCreate {
-                    root: o.root,
-                    goal,
-                    autonomy: o.autonomy,
-                    budget_cny: o.budget_cny,
-                    project_root: o.project,
-                    base_ref: o.base_ref,
-                    template: o.template,
-                }),
-                None => ParseOutcome::UsageError("swarm create requires --goal <text>".into()),
+            if o.goal.is_none() && o.file.is_none() {
+                return ParseOutcome::UsageError(
+                    "swarm create requires --goal <text> or --file <json|->".into(),
+                );
             }
+            ParseOutcome::Run(Command::SwarmCreate {
+                root: o.root,
+                goal: o.goal,
+                autonomy: o.autonomy,
+                budget_cny: o.budget_cny,
+                project_root: o.project,
+                base_ref: o.base_ref,
+                template: o.template,
+                file: o.file,
+            })
+        }
+        "define" => {
+            let o = match parse_simple(
+                rest,
+                &[
+                    "--goal",
+                    "--autonomy",
+                    "--budget",
+                    "--project",
+                    "--base-ref",
+                    "--template",
+                    "--file",
+                ],
+            ) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            if o.goal.is_none() && o.file.is_none() {
+                return ParseOutcome::UsageError(
+                    "swarm define requires --goal <text> or --file <json|->".into(),
+                );
+            }
+            ParseOutcome::Run(Command::SwarmDefine {
+                root: o.root,
+                goal: o.goal,
+                autonomy: o.autonomy,
+                budget_cny: o.budget_cny,
+                project_root: o.project,
+                base_ref: o.base_ref,
+                template: o.template,
+                file: o.file,
+            })
+        }
+        "wizard" => {
+            let o = match parse_simple(
+                rest,
+                &["--goal", "--project", "--base-ref", "--template"],
+            ) {
+                Ok(o) => o,
+                Err(e) => return ParseOutcome::UsageError(e),
+            };
+            ParseOutcome::Run(Command::SwarmWizard {
+                root: o.root,
+                goal: o.goal,
+                template: o.template,
+                project_root: o.project,
+                base_ref: o.base_ref,
+            })
         }
         "list" => match parse_simple(rest, &["--json"]) {
             Ok(o) => ParseOutcome::Run(Command::SwarmList {
@@ -1006,9 +1091,7 @@ fn parse_template(args: &[String]) -> ParseOutcome {
                     json: o.json,
                 }),
                 [] => ParseOutcome::UsageError("template show requires <templateId>".into()),
-                _ => ParseOutcome::UsageError(
-                    "template show accepts only one <templateId>".into(),
-                ),
+                _ => ParseOutcome::UsageError("template show accepts only one <templateId>".into()),
             }
         }
         other => ParseOutcome::UsageError(format!(
@@ -1138,10 +1221,7 @@ mod tests {
 
     #[test]
     fn parses_every_spec_subcommand() {
-        assert_eq!(
-            parse_ok(&["serve"]),
-            Command::Serve { root: None }
-        );
+        assert_eq!(parse_ok(&["serve"]), Command::Serve { root: None });
         assert_eq!(
             parse_ok(&["connect", "--root", "/r"]),
             Command::Connect {
@@ -1198,9 +1278,7 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_ok(&[
-                "restore", "--root", "/r", "--backup", "b-1", "--shadow", "/s"
-            ]),
+            parse_ok(&["restore", "--root", "/r", "--backup", "b-1", "--shadow", "/s"]),
             Command::RestoreShadow {
                 root: Some(PathBuf::from("/r")),
                 backup_id: "b-1".into(),
@@ -1216,7 +1294,12 @@ mod tests {
         );
         assert_eq!(
             parse_ok(&[
-                "upgrade", "prepare", "--root", "/r", "--to-version", "0.4.0"
+                "upgrade",
+                "prepare",
+                "--root",
+                "/r",
+                "--to-version",
+                "0.4.0"
             ]),
             Command::UpgradePrepare {
                 root: Some(PathBuf::from("/r")),
@@ -1266,8 +1349,9 @@ mod tests {
         assert!(parse_err(&["restore"]).contains("restore requires"));
         assert!(parse_err(&["restore", "--shadow", "s"]).contains("restore requires"));
         assert!(parse_err(&["restore", "--activate"]).contains("restore requires"));
-        assert!(parse_err(&["restore", "--backup", "b", "--activate"])
-            .contains("cannot be combined"));
+        assert!(
+            parse_err(&["restore", "--backup", "b", "--activate"]).contains("cannot be combined")
+        );
         assert!(parse_err(&["restore", "--backup", "b", "extra"]).contains("unexpected"));
         assert!(parse_err(&["upgrade"]).contains("upgrade requires"));
         assert!(parse_err(&["upgrade", "bogus"]).contains("unknown upgrade"));

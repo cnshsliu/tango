@@ -2,9 +2,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tango_swarm::backup::{
-    list_backups, verify_backup_readonly, BackupState,
-};
+use tango_swarm::backup::{list_backups, verify_backup_readonly, BackupState};
 use tango_swarm::cli::{self, Command, ParseOutcome};
 use tango_swarm::client::{Client, ClientError};
 use tango_swarm::config::SwarmConfig;
@@ -14,9 +12,7 @@ use tango_swarm::paths::{tango_home, SwarmRoot};
 use tango_swarm::restore::{activate_shadow, prepare_shadow, RestoreError};
 use tango_swarm::store::migrations::SCHEMA_VERSION_LATEST;
 use tango_swarm::store::Store;
-use tango_swarm::upgrade::{
-    read_state, rollback_upgrade, UpgradeError, EXIT_UPGRADE_RESTART,
-};
+use tango_swarm::upgrade::{read_state, rollback_upgrade, UpgradeError, EXIT_UPGRADE_RESTART};
 
 mod swarm_tui;
 
@@ -55,16 +51,11 @@ fn main() {
     }
 }
 
-fn load_context(
-    cmd_root: Option<PathBuf>,
-) -> Result<(SwarmRoot, SwarmConfig), String> {
+fn load_context(cmd_root: Option<PathBuf>) -> Result<(SwarmRoot, SwarmConfig), String> {
     let home = tango_home();
     let config = SwarmConfig::load_from_home(&home).map_err(|e| e.to_string())?;
-    let root = SwarmRoot::resolve_with_config(
-        cmd_root.as_deref(),
-        config.root.as_deref(),
-        Some(&home),
-    );
+    let root =
+        SwarmRoot::resolve_with_config(cmd_root.as_deref(), config.root.as_deref(), Some(&home));
     Ok((root, config))
 }
 
@@ -114,16 +105,48 @@ fn run_command(command: Command) -> i32 {
             project_root,
             base_ref,
             template,
+            file,
         } => run_swarm_create(
             root,
-            &goal,
+            goal,
             autonomy,
             budget_cny,
             project_root,
             base_ref,
             template,
+            file,
         ),
-        Command::TemplateList { root, project, json } => run_template_list(root, project, json),
+        Command::SwarmDefine {
+            root,
+            goal,
+            autonomy,
+            budget_cny,
+            project_root,
+            base_ref,
+            template,
+            file,
+        } => run_swarm_define(
+            root,
+            goal,
+            autonomy,
+            budget_cny,
+            project_root,
+            base_ref,
+            template,
+            file,
+        ),
+        Command::SwarmWizard {
+            root,
+            goal,
+            template,
+            project_root,
+            base_ref,
+        } => run_swarm_wizard(root, goal, template, project_root, base_ref),
+        Command::TemplateList {
+            root,
+            project,
+            json,
+        } => run_template_list(root, project, json),
         Command::TemplateShow {
             root,
             template_id,
@@ -262,17 +285,10 @@ fn run_serve(cmd_root: Option<PathBuf>) -> i32 {
     }
 }
 
-fn ensure_and_connect(
-    cmd_root: Option<PathBuf>,
-) -> Result<(SwarmRoot, Client), (i32, String)> {
+fn ensure_and_connect(cmd_root: Option<PathBuf>) -> Result<(SwarmRoot, Client), (i32, String)> {
     let (root, config) = load_context(cmd_root).map_err(|e| (EXIT_ERROR, e))?;
-    let client =
-        tango_swarm::client::ensure_runtime(&root, &config).map_err(|e| {
-            (
-                EXIT_UNAVAILABLE,
-                format!("runtime unavailable: {e}"),
-            )
-        })?;
+    let client = tango_swarm::client::ensure_runtime(&root, &config)
+        .map_err(|e| (EXIT_UNAVAILABLE, format!("runtime unavailable: {e}")))?;
     Ok((root, client))
 }
 
@@ -515,11 +531,7 @@ fn run_doctor(cmd_root: Option<PathBuf>, json_output: bool) -> i32 {
             )),
         }
     } else {
-        checks.push((
-            "database".into(),
-            true,
-            "database not initialized".into(),
-        ));
+        checks.push(("database".into(), true, "database not initialized".into()));
     }
 
     match list_backups(&root) {
@@ -838,7 +850,9 @@ impl WorkerInvocation {
         match self {
             WorkerInvocation::Shell(command) => command.clone(),
             WorkerInvocation::Agent { program, model } => match model {
-                Some(model) => format!("{program} --format json --yes --model {model} <task prompt>"),
+                Some(model) => {
+                    format!("{program} --format json --yes --model {model} <task prompt>")
+                }
                 None => format!("{program} --format json --yes <task prompt>"),
             },
         }
@@ -993,10 +1007,7 @@ fn run_worker_invocation(
     let lease_id = assignment["leaseId"].as_str().unwrap_or("").to_string();
     let fencing_token = assignment["fencingToken"].as_i64().unwrap_or(0);
     if assignment["worktreePath"].is_null() {
-        if let Some(project) = assignment["projectRoot"]
-            .as_str()
-            .filter(|p| !p.is_empty())
-        {
+        if let Some(project) = assignment["projectRoot"].as_str().filter(|p| !p.is_empty()) {
             let _ = project;
             match client.request("worktree.create", json!({ "taskId": task_id })) {
                 Ok(worktree) => {
@@ -1037,8 +1048,7 @@ fn run_worker_invocation(
     let risk = assignment["risk"].as_str().unwrap_or("low").to_string();
     let sandbox_status = tango_swarm::sandbox::status();
     if risk == "high" && !sandbox_status.available {
-        let reason =
-            "high-risk task refused: OS-enforced sandbox is unavailable on this platform";
+        let reason = "high-risk task refused: OS-enforced sandbox is unavailable on this platform";
         let _ = client.request(
             "task.fail",
             json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
@@ -1059,9 +1069,7 @@ fn run_worker_invocation(
     };
     let output = {
         let (mut process, confined) = match &invocation {
-            WorkerInvocation::Shell(command) => {
-                tango_swarm::sandbox::shell_command(command, &cwd)
-            }
+            WorkerInvocation::Shell(command) => tango_swarm::sandbox::shell_command(command, &cwd),
             WorkerInvocation::Agent { program, model } => {
                 let mut args = vec![
                     "--format".to_string(),
@@ -1083,7 +1091,10 @@ fn run_worker_invocation(
             .env("TANGO_SWARM_ID", swarm_id)
             .env("TANGO_MEMBER_ID", member_id)
             .env("TANGO_TASK_ID", &task_id)
-            .env("TANGO_TASK_TITLE", assignment["title"].as_str().unwrap_or(""))
+            .env(
+                "TANGO_TASK_TITLE",
+                assignment["title"].as_str().unwrap_or(""),
+            )
             .env(
                 "TANGO_TASK_DESCRIPTION",
                 assignment["description"].as_str().unwrap_or(""),
@@ -1318,7 +1329,9 @@ fn run_worker_assignment_loop(
             }
         }
         let c = client.as_ref().expect("client connected");
-        if c.request("member.heartbeat", json!({ "memberId": member_id })).is_err() {
+        if c.request("member.heartbeat", json!({ "memberId": member_id }))
+            .is_err()
+        {
             client = None;
             continue;
         }
@@ -1545,7 +1558,9 @@ fn run_swarm_plan(
             match value.get("tasks").cloned() {
                 Some(tasks) => tasks,
                 None => {
-                    eprintln!("tango-swarm-runtime: plan JSON must be an array or {{ \"tasks\": [...] }}");
+                    eprintln!(
+                        "tango-swarm-runtime: plan JSON must be an array or {{ \"tasks\": [...] }}"
+                    );
                     return EXIT_ERROR;
                 }
             }
@@ -1637,13 +1652,19 @@ fn run_worker_review_once(
             .env("TANGO_MEMBER_ID", member_id)
             .env("TANGO_REVIEW", "1")
             .env("TANGO_TASK_ID", &task_id)
-            .env("TANGO_TASK_TITLE", assignment["title"].as_str().unwrap_or(""))
+            .env(
+                "TANGO_TASK_TITLE",
+                assignment["title"].as_str().unwrap_or(""),
+            )
             .env(
                 "TANGO_TASK_DESCRIPTION",
                 assignment["description"].as_str().unwrap_or(""),
             )
             .env("TANGO_TASK_RISK", &risk)
-            .env("TANGO_TASK_BRANCH", assignment["branch"].as_str().unwrap_or(""))
+            .env(
+                "TANGO_TASK_BRANCH",
+                assignment["branch"].as_str().unwrap_or(""),
+            )
             .env("TANGO_WORKTREE", &cwd)
             .env(
                 "TANGO_PROJECT_ROOT",
@@ -1827,7 +1848,9 @@ fn run_rpc(cmd_root: Option<PathBuf>, method: &str, file: Option<String>) -> i32
                 match std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer) {
                     Ok(_) => buffer,
                     Err(error) => {
-                        eprintln!("tango-swarm-runtime: read rpc params from stdin failed: {error}");
+                        eprintln!(
+                            "tango-swarm-runtime: read rpc params from stdin failed: {error}"
+                        );
                         return EXIT_ERROR;
                     }
                 }
@@ -1835,7 +1858,9 @@ fn run_rpc(cmd_root: Option<PathBuf>, method: &str, file: Option<String>) -> i32
                 match std::fs::read_to_string(&file) {
                     Ok(text) => text,
                     Err(error) => {
-                        eprintln!("tango-swarm-runtime: read rpc params file {file:?} failed: {error}");
+                        eprintln!(
+                            "tango-swarm-runtime: read rpc params file {file:?} failed: {error}"
+                        );
                         return EXIT_ERROR;
                     }
                 }
@@ -1865,11 +1890,7 @@ fn run_rpc(cmd_root: Option<PathBuf>, method: &str, file: Option<String>) -> i32
     }
 }
 
-fn run_template_list(
-    cmd_root: Option<PathBuf>,
-    project: Option<String>,
-    json_output: bool,
-) -> i32 {
+fn run_template_list(cmd_root: Option<PathBuf>, project: Option<String>, json_output: bool) -> i32 {
     let (_root, client) = match ensure_and_connect(cmd_root) {
         Ok(value) => value,
         Err((code, message)) => {
@@ -1923,24 +1944,88 @@ fn run_template_show(
     }
 }
 
-fn run_swarm_create(
-    cmd_root: Option<PathBuf>,
-    goal: &str,
+fn read_json_object_file(file: &str, what: &str) -> Result<serde_json::Map<String, Value>, String> {
+    let raw = if file == "-" {
+        let mut buffer = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut buffer)
+            .map_err(|error| format!("read {what} from stdin failed: {error}"))?;
+        buffer
+    } else {
+        std::fs::read_to_string(file)
+            .map_err(|error| format!("read {what} file {file:?} failed: {error}"))?
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(Value::Object(object)) => Ok(object),
+        Ok(_) => Err(format!("{what} must be a JSON object")),
+        Err(error) => Err(format!("{what} is not valid JSON: {error}")),
+    }
+}
+
+const FILE_CREATE_KEYS: &[&str] = &[
+    "goal",
+    "autonomy",
+    "budgetCny",
+    "topology",
+    "maxMembers",
+    "maxConcurrency",
+    "maxAttempts",
+    "autoPlan",
+    "autoTeam",
+    "acceptance",
+    "templateId",
+    "templateVersion",
+    "projectRoot",
+    "baseRef",
+    "allowedDirs",
+    "allowedTools",
+    "tasks",
+    "mode",
+    "parentSwarmId",
+    "allowedCapabilities",
+    "deadlineAtMs",
+    "creationSource",
+];
+
+/// Loads a declarative Swarm definition and merges explicit CLI overrides.
+fn build_create_params(
+    goal: Option<String>,
     autonomy: Option<String>,
     budget_cny: Option<f64>,
     project_root: Option<String>,
     base_ref: Option<String>,
     template: Option<String>,
-) -> i32 {
-    let (_root, client) = match ensure_and_connect(cmd_root) {
-        Ok(value) => value,
-        Err((code, message)) => {
-            eprintln!("tango-swarm-runtime: {message}");
-            return code;
-        }
+    file: Option<String>,
+    for_define: bool,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let from_file = file.is_some();
+    let mut params = match file {
+        Some(path) => read_json_object_file(&path, "swarm definition")?,
+        None => serde_json::Map::new(),
     };
-    let mut params = serde_json::Map::new();
-    params.insert("goal".into(), json!(goal));
+    if from_file {
+        for key in params.keys() {
+            if !FILE_CREATE_KEYS.contains(&key.as_str()) {
+                return Err(format!(
+                    "swarm definition contains unsupported field {key:?}"
+                ));
+            }
+        }
+        let mut ignored = Vec::new();
+        for key in ["allowedDirs", "allowedTools"] {
+            if params.remove(key).is_some() {
+                ignored.push(key);
+            }
+        }
+        if !ignored.is_empty() && !for_define {
+            eprintln!(
+                "tango-swarm-runtime: ignored declarative permission fields {}; grant these explicitly after creation (member.grant)",
+                ignored.join(", ")
+            );
+        }
+    }
+    if let Some(goal) = goal {
+        params.insert("goal".into(), json!(goal));
+    }
     if let Some(autonomy) = autonomy {
         params.insert("autonomy".into(), json!(autonomy));
     }
@@ -1956,6 +2041,288 @@ fn run_swarm_create(
     if let Some(template) = template {
         params.insert("templateId".into(), json!(template));
     }
+    let goal_ok = params
+        .get("goal")
+        .and_then(Value::as_str)
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if !goal_ok {
+        return Err("swarm create/define requires a non-empty goal".into());
+    }
+    if from_file && !for_define {
+        if params.get("autonomy").and_then(Value::as_str).is_none() {
+            return Err(
+                "declarative swarm definition must set autonomy explicitly (guarded|autonomous|supervised)"
+                    .into(),
+            );
+        }
+        if params.get("budgetCny").and_then(Value::as_f64).is_none() {
+            return Err("declarative swarm definition must set budgetCny explicitly".into());
+        }
+        let acceptance_ok = params
+            .get("acceptance")
+            .and_then(Value::as_array)
+            .map(|items| !items.is_empty())
+            .unwrap_or(false);
+        if !acceptance_ok {
+            return Err(
+                "declarative swarm definition must provide at least one verifiable acceptance criterion"
+                    .into(),
+            );
+        }
+        params.insert("creationSource".into(), json!("file"));
+    } else if !from_file {
+        params.insert("creationSource".into(), json!("cli"));
+    }
+    Ok(params)
+}
+
+fn run_swarm_create(
+    cmd_root: Option<PathBuf>,
+    goal: Option<String>,
+    autonomy: Option<String>,
+    budget_cny: Option<f64>,
+    project_root: Option<String>,
+    base_ref: Option<String>,
+    template: Option<String>,
+    file: Option<String>,
+) -> i32 {
+    let params = match build_create_params(
+        goal,
+        autonomy,
+        budget_cny,
+        project_root,
+        base_ref,
+        template,
+        file,
+        false,
+    ) {
+        Ok(params) => Value::Object(params),
+        Err(message) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return 2;
+        }
+    };
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("swarm.create", params) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm create failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn run_swarm_define(
+    cmd_root: Option<PathBuf>,
+    goal: Option<String>,
+    autonomy: Option<String>,
+    budget_cny: Option<f64>,
+    project_root: Option<String>,
+    base_ref: Option<String>,
+    template: Option<String>,
+    file: Option<String>,
+) -> i32 {
+    let params = match build_create_params(
+        goal,
+        autonomy,
+        budget_cny,
+        project_root,
+        base_ref,
+        template,
+        file,
+        true,
+    ) {
+        Ok(params) => Value::Object(params),
+        Err(message) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return 2;
+        }
+    };
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    match client.request("swarm.define", params) {
+        Ok(result) => {
+            print_json(&result, true);
+            EXIT_OK
+        }
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm define failed: {error}");
+            EXIT_ERROR
+        }
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String, String> {
+    use std::io::Write;
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    let read = std::io::BufRead::read_line(&mut std::io::stdin().lock(), &mut line)
+        .map_err(|error| format!("read stdin failed: {error}"))?;
+    if read == 0 {
+        return Err("unexpected end of input".into());
+    }
+    Ok(line.trim().to_string())
+}
+
+fn run_swarm_wizard(
+    cmd_root: Option<PathBuf>,
+    goal: Option<String>,
+    template: Option<String>,
+    project_root: Option<String>,
+    base_ref: Option<String>,
+) -> i32 {
+    let goal = match goal {
+        Some(goal) if !goal.trim().is_empty() => goal,
+        _ => match prompt_line("Goal: ") {
+            Ok(goal) if !goal.is_empty() => goal,
+            Ok(_) => {
+                eprintln!("tango-swarm-runtime: goal must not be empty");
+                return 2;
+            }
+            Err(message) => {
+                eprintln!("tango-swarm-runtime: {message}");
+                return 2;
+            }
+        },
+    };
+    let template = match template {
+        Some(template) => template,
+        None => match prompt_line("Team template [auto] (id|auto|none): ") {
+            Ok(value) if value.is_empty() => "auto".to_string(),
+            Ok(value) => value,
+            Err(message) => {
+                eprintln!("tango-swarm-runtime: {message}");
+                return 2;
+            }
+        },
+    };
+    let (_root, client) = match ensure_and_connect(cmd_root) {
+        Ok(value) => value,
+        Err((code, message)) => {
+            eprintln!("tango-swarm-runtime: {message}");
+            return code;
+        }
+    };
+    let mut define_params = serde_json::Map::new();
+    define_params.insert("goal".into(), json!(goal));
+    if template != "none" {
+        define_params.insert("templateId".into(), json!(template));
+    }
+    if let Some(project) = project_root {
+        define_params.insert("projectRoot".into(), json!(project));
+    }
+    if let Some(base) = base_ref {
+        define_params.insert("baseRef".into(), json!(base));
+    }
+    let preview = match client.request("swarm.define", Value::Object(define_params)) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("tango-swarm-runtime: swarm define failed: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    eprintln!("Recommended configuration:");
+    if let Some(template) = preview.get("template").filter(|v| v.is_object()) {
+        eprintln!(
+            "  team: {} v{} ({})",
+            template["name"].as_str().unwrap_or("template"),
+            template["version"],
+            template["source"].as_str().unwrap_or("?")
+        );
+        for role in template["roles"].as_array().into_iter().flatten() {
+            eprintln!(
+                "    - {} / {}: {}",
+                role["role"].as_str().unwrap_or("?"),
+                role["name"].as_str().unwrap_or("?"),
+                role["capabilities"]
+                    .as_array()
+                    .map(|caps| caps
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","))
+                    .unwrap_or_default()
+            );
+        }
+    } else {
+        eprintln!("  team: none (add members manually)");
+    }
+    if let Some(criteria) = preview["definition"]["acceptance"].as_array() {
+        eprintln!("  acceptance:");
+        for criterion in criteria {
+            eprintln!("    - {}", criterion["text"].as_str().unwrap_or(""));
+        }
+    }
+    if let Some(tasks) = preview["planPreview"].as_array() {
+        if !tasks.is_empty() {
+            eprintln!("  planned tasks:");
+            for task in tasks {
+                eprintln!("    - {}", task["title"].as_str().unwrap_or(""));
+            }
+        }
+    }
+    eprintln!(
+        "  suggested budget: CNY {}",
+        preview["suggestedBudgetCny"].as_f64().unwrap_or(100.0)
+    );
+    for warning in preview["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            eprintln!("  warning: {text}");
+        }
+    }
+    eprintln!("Advanced options stay folded; edit a declarative file via `swarm define --file` to change them.");
+    let autonomy = loop {
+        match prompt_line("Autonomy (guarded|autonomous|supervised): ") {
+            Ok(value) if matches!(value.as_str(), "guarded" | "autonomous" | "supervised") => {
+                break value
+            }
+            Ok(_) => eprintln!("Please choose guarded, autonomous or supervised."),
+            Err(message) => {
+                eprintln!("tango-swarm-runtime: {message}");
+                return 2;
+            }
+        }
+    };
+    let suggested = preview["suggestedBudgetCny"].as_f64().unwrap_or(100.0);
+    let budget = loop {
+        match prompt_line(&format!("Hard budget CNY [{suggested}]: ")) {
+            Ok(value) if value.is_empty() => break suggested,
+            Ok(value) => match value.parse::<f64>() {
+                Ok(n) if n.is_finite() && n > 0.0 => break n,
+                _ => eprintln!("Budget must be a positive number."),
+            },
+            Err(message) => {
+                eprintln!("tango-swarm-runtime: {message}");
+                return 2;
+            }
+        }
+    };
+    let mut params = match preview.get("definition").and_then(Value::as_object) {
+        Some(definition) => definition.clone(),
+        None => {
+            eprintln!("tango-swarm-runtime: swarm.define returned no definition");
+            return EXIT_ERROR;
+        }
+    };
+    params.insert("autonomy".into(), json!(autonomy));
+    params.insert("budgetCny".into(), json!(budget));
+    params.insert("creationSource".into(), json!("wizard"));
     match client.request("swarm.create", Value::Object(params)) {
         Ok(result) => {
             print_json(&result, true);

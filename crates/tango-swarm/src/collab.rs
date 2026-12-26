@@ -21,6 +21,7 @@ pub fn is_read_method(method: &str) -> bool {
         "swarm.get"
             | "swarm.list"
             | "swarm.goalHistory"
+            | "swarm.define"
             | "resource.status"
             | "task.list"
             | "task.get"
@@ -452,6 +453,7 @@ pub fn query(
         "swarm.get" => get_swarm(conn, params),
         "swarm.list" => list_swarms(conn),
         "swarm.goalHistory" => goal_history(conn, params),
+        "swarm.define" => define_swarm(root, params),
         "delegation.list" => list_delegations(conn, params),
         "delegation.lineage" => delegation_lineage(conn, params),
         "resource.status" => resource_status(conn, params),
@@ -528,6 +530,184 @@ pub fn query(
         "secret.list" => list_secrets(conn, params),
         _ => Err(not_found(format!("method not found: {method}"))),
     }
+}
+
+fn planned_task_json(task: &PlannedTask) -> Value {
+    json!({
+        "ref": task.ref_id,
+        "title": task.title,
+        "description": task.description,
+        "risk": task.risk,
+        "priority": task.priority,
+        "requiredCapabilities": task.required_capabilities,
+        "acceptance": task.acceptance,
+        "dependsOn": task.depends_on,
+        "maxAttempts": task.max_attempts,
+    })
+}
+
+/// Unified creation preview shared by natural-language, wizard and declarative-file entry points.
+/// It never mutates Runtime state; callers turn the returned definition into `swarm.create` once
+/// required confirmations (autonomy, budgetCny, reviewable acceptance) are supplied.
+fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let goal = req_str(object, "goal")?;
+    let mut warnings: Vec<String> = Vec::new();
+    let raw_acceptance = match object.get("acceptance") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err(invalid("acceptance must be an array")),
+    };
+    let mut acceptance = Vec::new();
+    for (index, item) in raw_acceptance.iter().enumerate() {
+        let criterion = item
+            .as_object()
+            .ok_or_else(|| invalid("acceptance criteria must be objects"))?;
+        let text = criterion
+            .get("text")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| invalid("acceptance criterion requires non-empty text"))?;
+        acceptance.push(json!({
+            "id": criterion.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("c-{}", index + 1)),
+            "text": text,
+            "required": criterion.get("required").and_then(Value::as_bool).unwrap_or(true),
+        }));
+    }
+    if acceptance.is_empty() {
+        acceptance.push(json!({
+            "id": "c-1",
+            "text": format!("Outcome is demonstrated with verifiable evidence: {goal}"),
+            "required": true,
+        }));
+        warnings.push(
+            "acceptance criteria were inferred from the goal; clarify them before creating".into(),
+        );
+    }
+    let project_root = opt_str(object, "projectRoot");
+    let catalog = crate::templates::load_catalog(root, project_root).map_err(invalid)?;
+    let requested_template = opt_str(object, "templateId");
+    let template = match requested_template {
+        Some("auto") => crate::templates::recommend_in_catalog(&catalog, goal),
+        Some(id) => Some(
+            crate::templates::get_template_from(&catalog, id, None)
+                .ok_or_else(|| not_found(format!("template not found: {id}")))?,
+        ),
+        None => crate::templates::recommend_in_catalog(&catalog, goal),
+    };
+    if template.is_none() {
+        warnings.push(
+            "no team template matched this goal; choose templateId explicitly or rely on manual members"
+                .into(),
+        );
+    }
+    let topology = opt_str(object, "topology")
+        .or_else(|| template.as_ref().map(|t| t.topology.as_str()))
+        .unwrap_or("adaptiveHybrid");
+    let budget_cny = match object.get("budgetCny") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|n| n.is_finite() && *n >= 0.0)
+                .ok_or_else(|| invalid("budgetCny must be a non-negative number"))?,
+        ),
+    };
+    let suggested_budget = template
+        .as_ref()
+        .map(|t| t.suggested_budget_cny)
+        .unwrap_or(100.0);
+    let max_members = opt_i64(object, "maxMembers", 16)?;
+    let max_concurrency = opt_i64(
+        object,
+        "maxConcurrency",
+        template.as_ref().map(|t| t.max_concurrency).unwrap_or(4),
+    )?;
+    let max_attempts = opt_i64(
+        object,
+        "maxAttempts",
+        template.as_ref().map(|t| t.max_attempts).unwrap_or(3),
+    )?;
+    if max_members <= 0 || max_concurrency <= 0 || max_attempts <= 0 {
+        return Err(invalid("limits must be positive integers"));
+    }
+    let auto_plan = object
+        .get("autoPlan")
+        .and_then(Value::as_bool)
+        .or_else(|| template.as_ref().map(|t| t.auto_plan))
+        .unwrap_or(false);
+    let mode = opt_str(object, "mode");
+    let planned: Vec<PlannedTask> = if object.get("tasks").is_some() {
+        let (specs, _) = parse_plan_tasks(object.get("tasks"), goal, &acceptance)?;
+        specs
+    } else if auto_plan || mode == Some("software") {
+        plan_mode_software(goal, &acceptance)
+    } else {
+        Vec::new()
+    };
+    let autonomy = match opt_str(object, "autonomy") {
+        Some(value @ ("guarded" | "autonomous" | "supervised")) => Some(value.to_string()),
+        Some(other) => return Err(invalid(format!("unknown autonomy {other:?}"))),
+        None => None,
+    };
+    let mut missing: Vec<&str> = Vec::new();
+    if autonomy.is_none() {
+        missing.push("autonomy");
+    }
+    if budget_cny.is_none() {
+        missing.push("budgetCny");
+    }
+    let mut definition = serde_json::Map::new();
+    definition.insert("goal".into(), json!(goal));
+    definition.insert(
+        "autonomy".into(),
+        autonomy.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    definition.insert(
+        "budgetCny".into(),
+        budget_cny.map(Value::from).unwrap_or(Value::Null),
+    );
+    definition.insert("topology".into(), json!(topology));
+    definition.insert("maxMembers".into(), json!(max_members));
+    definition.insert("maxConcurrency".into(), json!(max_concurrency));
+    definition.insert("maxAttempts".into(), json!(max_attempts));
+    definition.insert("autoPlan".into(), json!(auto_plan));
+    definition.insert("autoTeam".into(), json!(true));
+    definition.insert("acceptance".into(), json!(acceptance));
+    if let Some(template) = &template {
+        definition.insert("templateId".into(), json!(template.id));
+        definition.insert("templateVersion".into(), json!(template.version));
+    }
+    if let Some(project) = project_root {
+        definition.insert("projectRoot".into(), json!(project));
+    }
+    if let Some(base) = opt_str(object, "baseRef") {
+        definition.insert("baseRef".into(), json!(base));
+    }
+    if let Some(dirs) = object.get("allowedDirs") {
+        definition.insert("allowedDirs".into(), dirs.clone());
+    }
+    if let Some(tools) = object.get("allowedTools") {
+        definition.insert("allowedTools".into(), tools.clone());
+    }
+    if !planned.is_empty() {
+        definition.insert(
+            "tasks".into(),
+            Value::Array(planned.iter().map(planned_task_json).collect()),
+        );
+    }
+    Ok(json!({
+        "requiresConfirmation": true,
+        "definition": Value::Object(definition),
+        "missingConfirmations": missing,
+        "warnings": warnings,
+        "autonomyOptions": ["guarded", "autonomous", "supervised"],
+        "suggestedBudgetCny": suggested_budget,
+        "template": template.as_ref().map(crate::templates::template_json),
+        "planPreview": planned.iter().map(planned_task_json).collect::<Vec<_>>(),
+    }))
 }
 
 fn swarm_exists(tx: &Transaction<'_>, id: &str) -> Result<bool, RpcError> {
@@ -961,6 +1141,7 @@ fn finish_create_swarm(
             "recursionDepth": depth,
             "parentSwarmId": parent_id,
             "delegationId": delegation_id,
+            "creationSource": opt_str(object, "creationSource").unwrap_or("api"),
             "criteriaIds": criteria_events,
             "acceptance": normalized,
         }),

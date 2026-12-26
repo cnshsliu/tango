@@ -864,7 +864,12 @@ reusable long-term team profiles that never carry permission grants/credentials/
 recursive Swarm-of-Swarms delegation with hard `swarm.maxRecursionDepth`, parent reserved budgets
 charged once in the global ledger, inherited/narrowed capability ceilings that template/member
 grants cannot expand, parent-pause cascade and deadline sweeps, and parent acceptance/rework
-decisions (`delegation.decide/list/lineage`),
+decisions (`delegation.decide/list/lineage`); unified creation entry through `swarm define`
+(read-only preview of matched template, roles, suggested acceptance/budget/plan and missing
+confirmations), `swarm create --file <json|->` (strict declarative definition; explicit
+autonomy/budget/acceptance required, permission fields stripped unless granted afterwards) and
+`swarm wizard` (interactive configuration confirmation), all calling the same `swarm.create`
+validation and audit path,
 versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets, versioned handoff packages, isolated Git
