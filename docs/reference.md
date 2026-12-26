@@ -1510,7 +1510,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
 Read methods: `swarm.get|list|goalHistory|define`,
 `resource.status`, `task.list|get`, `message.list`, `action.list`, `approval.list`,
-`budget.status`, `audit.query`, `handoff.list`, `coordinator.status`, `integration.list`,
+`budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
 `archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
 `proposal.list`, `dispute.list|get`, `member.grants`,
@@ -1637,6 +1637,15 @@ roles, retry preference, or tighten independent-review requirements—never add 
 permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
 (`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
 (`profile.suggestion_pending`) while pinned.
+
+**Audit queries and export.** `audit.query` and `audit.export` read the append-only event log
+with stable `seq`/`eventId`, timestamp, kind, actor and payload (`count`/`nextCursor` included).
+Filters: `swarmId`, `taskId`, `memberId`, `actor`, exact `kind` or `kind` ending in `*` for a
+prefix, `kinds[]`, `sinceMs`/`untilMs`, `afterSeq`/`beforeSeq`, and `limit` (query caps at 5000,
+default 500; export caps at 100000, default 50000). Export returns `format: "json"`,
+`filtered: true`, `exportedAtMs` and a redaction note; stored events are already redacted (no
+credentials or private message bodies expanded), and filters are applied by the Runtime before
+export so callers only receive events within their requested scope.
 
 Task creation dispatches automatically to idle, capable members within dependency,
 concurrency, attempt and hard-budget limits; each assignment issues a unique lease with a

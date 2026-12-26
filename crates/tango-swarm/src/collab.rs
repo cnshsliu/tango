@@ -32,6 +32,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "approval.list"
             | "budget.status"
             | "audit.query"
+            | "audit.export"
             | "deliverable.list"
             | "worker.assignment"
             | "worker.list"
@@ -568,6 +569,7 @@ pub fn query(
         "approval.list" => list_approvals(conn, params),
         "budget.status" => budget_status(conn, params),
         "audit.query" => audit_query(conn, params),
+        "audit.export" => audit_export(conn, params),
         "deliverable.list" => list_deliverables(conn, params),
         "worker.assignment" => worker_assignment(conn, params),
         "worker.reviewAssignment" => worker_review_assignment(conn, params),
@@ -7335,47 +7337,124 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     }))
 }
 
-fn audit_query(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+fn query_audit_events(
+    conn: &Connection,
+    params: &Value,
+    max_limit: i64,
+    default_limit: i64,
+) -> Result<Vec<Value>, RpcError> {
+    use rusqlite::types::Value as SqlValue;
     let object = obj(params)?;
-    let swarm_id = opt_str(object, "swarmId");
     let after_seq = opt_i64(object, "afterSeq", 0)?.max(0);
-    let limit = opt_i64(object, "limit", 500)?.clamp(1, 5000);
-    let rows = match swarm_id {
-        Some(swarm_id) => {
-            let pattern = format!("%{swarm_id}%");
-            list_rows(
-                conn,
-                "SELECT seq,event_id,occurred_at_ms,kind,payload_json FROM events \
-                 WHERE payload_json LIKE ?1 AND seq > ?2 ORDER BY seq ASC LIMIT ?3",
-                &[&pattern, &after_seq, &limit],
-                |r| {
-                    Ok(json!({
-                        "seq": r.get::<_, i64>(0)?,
-                        "eventId": r.get::<_, String>(1)?,
-                        "occurredAtMs": r.get::<_, i64>(2)?,
-                        "kind": r.get::<_, String>(3)?,
-                        "payload": parse_json(&r.get::<_, String>(4)?),
-                    }))
-                },
-            )?
-        }
-        None => list_rows(
-            conn,
-            "SELECT seq,event_id,occurred_at_ms,kind,payload_json FROM events \
-             WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-            &[&after_seq, &limit],
-            |r| {
-                Ok(json!({
-                    "seq": r.get::<_, i64>(0)?,
-                    "eventId": r.get::<_, String>(1)?,
-                    "occurredAtMs": r.get::<_, i64>(2)?,
-                    "kind": r.get::<_, String>(3)?,
-                    "payload": parse_json(&r.get::<_, String>(4)?),
-                }))
-            },
-        )?,
+    let before_seq = match object.get("beforeSeq") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|v| *v >= 0)
+                .ok_or_else(|| invalid("beforeSeq must be a non-negative integer"))?,
+        ),
     };
-    Ok(json!({ "events": rows }))
+    let limit = opt_i64(object, "limit", default_limit)?.clamp(1, max_limit);
+    let mut clauses = vec!["seq > ?".to_string()];
+    let mut binds: Vec<SqlValue> = vec![SqlValue::Integer(after_seq)];
+    if let Some(before) = before_seq {
+        clauses.push("seq < ?".into());
+        binds.push(SqlValue::Integer(before));
+    }
+    if let Some(swarm_id) = opt_str(object, "swarmId") {
+        clauses.push("(swarm_id = ? OR payload_json LIKE ?)".into());
+        binds.push(SqlValue::Text(swarm_id.to_string()));
+        binds.push(SqlValue::Text(format!("%{swarm_id}%")));
+    }
+    if let Some(task_id) = opt_str(object, "taskId") {
+        clauses.push("(task_id = ? OR payload_json LIKE ?)".into());
+        binds.push(SqlValue::Text(task_id.to_string()));
+        binds.push(SqlValue::Text(format!("%{task_id}%")));
+    }
+    if let Some(member_id) = opt_str(object, "memberId") {
+        clauses.push("payload_json LIKE ?".into());
+        binds.push(SqlValue::Text(format!("%{member_id}%")));
+    }
+    if let Some(actor) = opt_str(object, "actor") {
+        clauses.push("actor_json LIKE ?".into());
+        binds.push(SqlValue::Text(format!("%{actor}%")));
+    }
+    if let Some(kind) = opt_str(object, "kind") {
+        if let Some(prefix) = kind.strip_suffix('*') {
+            clauses.push("kind LIKE ?".into());
+            binds.push(SqlValue::Text(format!("{prefix}%")));
+        } else {
+            clauses.push("kind = ?".into());
+            binds.push(SqlValue::Text(kind.to_string()));
+        }
+    }
+    if let Some(kinds) = object.get("kinds") {
+        let list = string_list(Some(kinds), "kinds")?;
+        if !list.is_empty() {
+            let placeholders = vec!["?"; list.len()].join(",");
+            clauses.push(format!("kind IN ({placeholders})"));
+            for kind in list {
+                binds.push(SqlValue::Text(kind));
+            }
+        }
+    }
+    if let Some(since) = object.get("sinceMs") {
+        let since = since
+            .as_i64()
+            .ok_or_else(|| invalid("sinceMs must be an integer"))?;
+        clauses.push("occurred_at_ms >= ?".into());
+        binds.push(SqlValue::Integer(since));
+    }
+    if let Some(until) = object.get("untilMs") {
+        let until = until
+            .as_i64()
+            .ok_or_else(|| invalid("untilMs must be an integer"))?;
+        clauses.push("occurred_at_ms <= ?".into());
+        binds.push(SqlValue::Integer(until));
+    }
+    let sql = format!(
+        "SELECT seq,event_id,occurred_at_ms,kind,actor_json,payload_json FROM events \
+         WHERE {} ORDER BY seq ASC LIMIT ?",
+        clauses.join(" AND ")
+    );
+    binds.push(SqlValue::Integer(limit));
+    let mut stmt = conn.prepare(&sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            Ok(json!({
+                "seq": r.get::<_, i64>(0)?,
+                "eventId": r.get::<_, String>(1)?,
+                "occurredAtMs": r.get::<_, i64>(2)?,
+                "kind": r.get::<_, String>(3)?,
+                "actor": parse_json(&r.get::<_, String>(4)?),
+                "payload": parse_json(&r.get::<_, String>(5)?),
+            }))
+        })
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(rows)
+}
+
+fn audit_query(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let rows = query_audit_events(conn, params, 5000, 500)?;
+    let last_seq = rows.last().and_then(|r| r["seq"].as_i64()).unwrap_or(0);
+    Ok(json!({ "events": rows, "count": rows.len(), "nextCursor": last_seq }))
+}
+
+fn audit_export(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let rows = query_audit_events(conn, params, 100_000, 50_000)?;
+    let last_seq = rows.last().and_then(|r| r["seq"].as_i64()).unwrap_or(0);
+    Ok(json!({
+        "exportedAtMs": crate::util::now_ms(),
+        "format": "json",
+        "filtered": true,
+        "redaction": "events are stored redacted; credentials and private message bodies are not expanded",
+        "count": rows.len(),
+        "nextCursor": last_seq,
+        "events": rows,
+    }))
 }
 
 fn list_deliverables(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
