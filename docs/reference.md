@@ -1529,7 +1529,11 @@ cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` default
 exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
 Child costs are written once to `resource_usage` under the child; `budget.status` reports the
 child's allocation plus the parent's `reservedBudgetCny`, `unreservedCny` and rolled-up
-`descendantSpentCny` without double-charging. Parent pause recursively revokes leases and safely
+`descendantSpentCny` without double-charging. Schema 9 includes descendant charges in `spentCny`;
+only unused active/rework allocations remain reserved. Rejecting a delegation cancels its live
+subtree and revokes leases; closing a delegation never refunds actual charges. See also
+[Swarm acceptance authority and evidence](swarm-acceptance.md).
+Parent pause recursively revokes leases and safely
 pauses all running descendants (`cascadedFrom` events); resume cascades back, and new
 tasks/delegations under a paused/terminal ancestor are rejected. Passing the child's own acceptance
 does not complete the parent: parent completion waits for no active children/open delegations, and
@@ -1934,7 +1938,10 @@ reference.
 performs an outbound HTTP or HTTPS request inside the Runtime process: it validates the member
 belongs to the Swarm and has the `network` capability, enforces the secret's `allowedHosts`
 allowlist and optional Swarm scope, records an Action Ledger intent (`actionKind: "broker.http"`,
-`risk: "idempotent_write"`) before dispatch, injects `injectHeader` using `injectFormat`
+default `risk: "idempotent_write"`) before dispatch. Policy and approval gates apply; retry an
+approved intent with the same `idempotencyKey`, actor, scope, credential reference, request and
+fencing parameters. Changed requests conflict, and completed replays return metadata only.
+Task-scoped requests require an active owned lease. The broker injects `injectHeader` using `injectFormat`
 (default `Authorization: Bearer {value}`), updates the ledger to succeeded/failed, emits
 redacted `broker.completed`/`broker.failed` events, and returns `{ok, actionId, status,
 contentType, body, attempts}` without ever echoing the secret or request headers. Both `http://` and

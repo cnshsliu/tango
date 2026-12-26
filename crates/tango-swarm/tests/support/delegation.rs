@@ -175,7 +175,9 @@ fn delegation_lineage_budget_ceiling_pause_and_parent_acceptance() {
     let parent_status = c
         .request("budget.status", json!({ "swarmId": parent_id }))
         .unwrap();
-    assert_eq!(parent_status["spentCny"], 0.0);
+    assert_eq!(parent_status["spentCny"], 2.5);
+    assert_eq!(parent_status["reservedBudgetCny"], 7.5);
+    assert_eq!(parent_status["unreservedCny"], 20.0);
     assert_eq!(parent_status["descendantSpentCny"], 2.5);
     let child_status = c
         .request("budget.status", json!({ "swarmId": child_id }))
@@ -300,6 +302,42 @@ fn delegation_lineage_budget_ceiling_pause_and_parent_acceptance() {
     let kinds = event_kinds(&c, &parent_id);
     assert!(kinds.iter().any(|k| k == "delegation.created"));
     assert!(kinds.iter().any(|k| k == "delegation.accepted"));
+}
+
+#[test]
+fn nested_spend_survives_rejection_and_cannot_be_reallocated() {
+    let t = TestRoot::new("nested-spend");
+    let root = SwarmRoot::at(&t.path);
+    let _srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let create = |parent: Value, budget| c.request("swarm.create", json!({"goal":"nested", "autonomy":"guarded", "autoTeam":false,"budgetCny":budget,"parentSwarmId":parent}));
+    let p = create(Value::Null,10).unwrap()["swarmId"].clone();
+    let child = create(p.clone(),10).unwrap()["swarmId"].clone();
+    let leaf = create(child.clone(),9).unwrap()["swarmId"].clone();
+    let charge = |id:&Value,n| c.request("cost.record",json!({"swarmId":id,"amountCny":n}));
+    let status = || c.request("budget.status",json!({"swarmId":p})).unwrap();
+    charge(&leaf,8).unwrap();
+    let s = status();
+    assert_eq!(s["spentCny"],8.0);
+    assert_eq!(s["descendantSpentCny"],8.0);
+    assert_eq!(s["reservedBudgetCny"],2.0);
+    assert_eq!(s["unreservedCny"],0.0);
+    c.request("swarm.setBudget",json!({"swarmId":p,"budgetCny":10})).unwrap();
+    assert_eq!(charge(&p,1).unwrap_err().code,ErrorCode::Conflict);
+    let d = c.request("delegation.list",json!({"swarmId":p})).unwrap();
+    c.request("delegation.decide",json!({"delegationId":d["delegations"][0]["delegationId"],"decision":"reject"})).unwrap();
+    for id in [&child,&leaf] {
+        assert_eq!(c.request("swarm.get",json!({"swarmId":id})).unwrap()["swarm"]["state"],"cancelled");
+        assert_eq!(charge(id,1).unwrap_err().code,ErrorCode::Conflict);
+    }
+    assert_eq!(status()["unreservedCny"],2.0);
+    assert_eq!(create(p.clone(),3).unwrap_err().code,ErrorCode::Conflict);
+    assert_eq!(charge(&p,3).unwrap_err().code,ErrorCode::Conflict);
+    charge(&p,2).unwrap();
+    assert_eq!(status()["spentCny"],10.0);
+    let db = rusqlite::Connection::open(root.db_path()).unwrap();
+    let usage:(i64,f64)=db.query_row("SELECT count(*),sum(amount) FROM resource_usage",[],|r|Ok((r.get(0)?,r.get(1)?))).unwrap();
+    assert_eq!(usage,(2,10.0));
 }
 
 #[test]

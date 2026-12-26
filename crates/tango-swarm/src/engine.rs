@@ -262,6 +262,11 @@ pub struct BrokerReply {
     pub retried_statuses: Vec<u16>,
 }
 
+pub enum BrokerRequestStart {
+    Deferred,
+    Immediate(Value),
+}
+
 pub enum JobOutcome {
     Backup {
         result: Result<BackupJobSuccess, RpcError>,
@@ -1226,7 +1231,10 @@ impl EngineCore {
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             "broker.request" => match self.start_broker_request(conn, id, params) {
-                Ok(()) => Handled::Deferred,
+                Ok(BrokerRequestStart::Deferred) => Handled::Deferred,
+                Ok(BrokerRequestStart::Immediate(value)) => {
+                    Handled::Response(Response::ok(id, value))
+                }
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             _ if crate::collab::is_read_method(method) => {
@@ -2648,7 +2656,7 @@ impl EngineCore {
         conn: &ConnectionHandle,
         request_id: &str,
         params: &Value,
-    ) -> Result<(), RpcError> {
+    ) -> Result<BrokerRequestStart, RpcError> {
         let object = params
             .as_object()
             .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
@@ -2692,6 +2700,11 @@ impl EngineCore {
                 as usize,
         };
         let parsed = crate::broker::parse_http_url(&url).map_err(RpcError::invalid_request)?;
+        let risk = match object.get("risk") {
+            None | Some(Value::Null) => "idempotent_write".to_string(),
+            Some(Value::String(value)) => value.clone(),
+            Some(_) => return Err(RpcError::invalid_request("risk must be a string")),
+        };
 
         let member_caps: Option<String> = self
             .store()
@@ -2805,56 +2818,253 @@ impl EngineCore {
             }
         }
 
-        let action_id = format!("a-{}", crate::util::uuid_v4());
         let target_service = parsed.host_header.clone();
-        let params_digest_input = format!("{method}:{url}:{}", body.clone().unwrap_or_default());
+        // Bind an approval to an unambiguous request and credential reference, not a key alone.
+        let params_digest_input = json!([method, url, body, secret_name, source, variable,
+            inject_header, inject_format, max_attempts, params.get("leaseId"), params.get("fencingToken")]).to_string();
         let params_digest = crate::objects::sha256_hex(params_digest_input.as_bytes());
         let idempotency = object
             .get("idempotencyKey")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let initial_event = NewEvent::new(
-            "action.intended",
-            json!({
-                "actionId": action_id,
-                "swarmId": swarm_id,
-                "taskId": task_id,
-                "actor": member_id,
-                "actionKind": "broker.http",
-                "risk": "idempotent_write",
-                "targetService": target_service,
-                "paramsDigest": params_digest,
-                "requiresApproval": false,
-                "state": "intended",
-            }),
-        );
-        let action_for_insert = action_id.clone();
-        let swarm_for_insert = swarm_id.clone();
-        let task_for_insert = task_id.clone();
-        let member_for_insert = member_id.clone();
-        let target_for_insert = target_service.clone();
-        let digest_for_insert = params_digest.clone();
-        let idempotency_for_insert = idempotency.clone();
+        let begin_params = json!({
+            "actor": member_id.clone(),
+            "actionKind": "broker.http",
+            "risk": risk,
+            "swarmId": swarm_id.clone(),
+            "taskId": task_id.clone(),
+            "idempotencyKey": idempotency,
+            "targetService": target_service,
+            "paramsDigest": params_digest,
+        });
         let now = now_ms();
-        self.commit_write(Actor::runtime(), now, move |tx| {
+        let policy = self.risk_policy.clone();
+        let mut rpc_error: Option<RpcError> = None;
+        enum BrokerTxOutcome {
+            Dispatch(String),
+            Immediate(Value),
+            Rejected(RpcError),
+        }
+        let tx_result = self.commit_write(Actor::runtime(), now, |tx| {
+            let (begin_value, events) =
+                match crate::collab::begin_action(tx, &begin_params, now, &policy) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        return Err(StoreError::Invalid("broker action rejected".into()));
+                    }
+                };
+            let duplicate = begin_value
+                .get("duplicate")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let action_id = begin_value
+                .get("actionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if duplicate {
+                if begin_value.get("actionKind").and_then(Value::as_str) != Some("broker.http") {
+                    rpc_error = Some(RpcError::new(
+                        ErrorCode::Conflict,
+                        "idempotency key already belongs to a different action",
+                    ));
+                    return Err(StoreError::Invalid("broker action rejected".into()));
+                }
+                let state = begin_value
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                return match state {
+                    "denied" => {
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            "broker action denied by risk policy",
+                            json!({ "actionId": action_id, "state": "denied", "denied": true }),
+                        ));
+                        Err(StoreError::Invalid("broker action rejected".into()))
+                    }
+                    "succeeded" => {
+                        let mut response = serde_json::Map::new();
+                        response.insert("ok".into(), json!(true));
+                        response.insert("actionId".into(), json!(action_id));
+                        response.insert("duplicate".into(), json!(true));
+                        response.insert("state".into(), json!("succeeded"));
+                        if let Value::Object(result) = begin_value
+                            .get("result")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                        {
+                            for (key, value) in result {
+                                response.insert(key, value);
+                            }
+                        }
+                        Ok((
+                            BrokerTxOutcome::Immediate(Value::Object(response)),
+                            Vec::new(),
+                        ))
+                    }
+                    "failed" | "unknown" | "compensated" => {
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            format!("broker action already ended in state {state}"),
+                            json!({ "actionId": action_id, "state": state, "duplicate": true }),
+                        ));
+                        Err(StoreError::Invalid("broker action rejected".into()))
+                    }
+                    "dispatched" => {
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            "broker action is already in progress",
+                            json!({
+                                "actionId": action_id,
+                                "state": "dispatched",
+                                "duplicate": true,
+                            }),
+                        ));
+                        Err(StoreError::Invalid("broker action rejected".into()))
+                    }
+                    "intended" => {
+                        if let Some(approval_id) = begin_value
+                            .get("approvalId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                        {
+                            let approval_status = begin_value
+                                .get("approvalStatus")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if approval_status != "approved" {
+                                rpc_error = Some(RpcError::with_details(
+                                    ErrorCode::Conflict,
+                                    if approval_status == "denied" {
+                                        "broker action approval was denied"
+                                    } else {
+                                        "broker action requires approval"
+                                    },
+                                    json!({
+                                        "actionId": action_id,
+                                        "state": "intended",
+                                        "requiresApproval": approval_status != "denied",
+                                        "approvalId": approval_id,
+                                        "approvalStatus": approval_status,
+                                    }),
+                                ));
+                                return Err(StoreError::Invalid("broker action rejected".into()));
+                            }
+                        } else if begin_value.get("authorization").and_then(Value::as_str)
+                            != Some("authorized")
+                        {
+                            rpc_error = Some(RpcError::new(
+                                ErrorCode::Conflict,
+                                "broker action is not authorized",
+                            ));
+                            return Err(StoreError::Invalid("broker action rejected".into()));
+                        }
+                        if let Err(error) = crate::collab::validate_broker_lease(
+                            tx,
+                            params,
+                            &swarm_id,
+                            &member_id,
+                            task_id.as_deref(),
+                            now,
+                        ) {
+                            rpc_error = Some(error);
+                            return Err(StoreError::Invalid("broker action rejected".into()));
+                        }
+                        tx.execute(
+                            "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
+                            params![now, action_id],
+                        )
+                        .map_err(|error| {
+                            StoreError::Invalid(format!("broker action dispatch update: {error}"))
+                        })?;
+                        Ok((BrokerTxOutcome::Dispatch(action_id), Vec::new()))
+                    }
+                    _ => {
+                        rpc_error = Some(RpcError::with_details(
+                            ErrorCode::Conflict,
+                            format!("broker action in unexpected state {state}"),
+                            json!({
+                                "actionId": action_id,
+                                "state": state,
+                                "duplicate": true,
+                            }),
+                        ));
+                        Err(StoreError::Invalid("broker action rejected".into()))
+                    }
+                };
+            }
+            if begin_value.get("denied").and_then(Value::as_bool) == Some(true) {
+                let rule = begin_value.get("policyRule").cloned().unwrap_or(Value::Null);
+                return Ok((
+                    BrokerTxOutcome::Rejected(RpcError::with_details(
+                        ErrorCode::Conflict,
+                        "broker action denied by risk policy",
+                        json!({
+                            "actionId": action_id,
+                            "state": "denied",
+                            "denied": true,
+                            "policyRule": rule,
+                        }),
+                    )),
+                    events,
+                ));
+            }
+            if begin_value.get("requiresApproval").and_then(Value::as_bool) == Some(true) {
+                let approval_id = begin_value.get("approvalId").cloned().unwrap_or(Value::Null);
+                let rule = begin_value.get("policyRule").cloned().unwrap_or(Value::Null);
+                return Ok((
+                    BrokerTxOutcome::Rejected(RpcError::with_details(
+                        ErrorCode::Conflict,
+                        "broker action requires approval",
+                        json!({
+                            "actionId": action_id,
+                            "state": "intended",
+                            "requiresApproval": true,
+                            "approvalId": approval_id,
+                            "policyRule": rule,
+                        }),
+                    )),
+                    events,
+                ));
+            }
+            if let Err(error) = crate::collab::validate_broker_lease(
+                tx,
+                params,
+                &swarm_id,
+                &member_id,
+                task_id.as_deref(),
+                now,
+            ) {
+                rpc_error = Some(error);
+                return Err(StoreError::Invalid("broker action rejected".into()));
+            }
             tx.execute(
-                "INSERT INTO action_ledger(id,swarm_id,task_id,actor,action_kind,risk,idempotency_key,\
-                 target_service,params_digest,state,authorization,created_at_ms,updated_at_ms) \
-                 VALUES(?1,?2,?3,?4,'broker.http','idempotent_write',?5,?6,?7,'intended','authorized',?8,?8)",
-                params![
-                    action_for_insert,
-                    swarm_for_insert,
-                    task_for_insert,
-                    member_for_insert,
-                    idempotency_for_insert,
-                    target_for_insert,
-                    digest_for_insert,
-                    now
-                ],
-            )?;
-            Ok(((), vec![initial_event]))
-        })
-        .map_err(|error| RpcError::new(ErrorCode::Internal, error))?;
+                "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
+                params![now, action_id],
+            )
+            .map_err(|error| {
+                StoreError::Invalid(format!("broker action dispatch update: {error}"))
+            })?;
+            Ok((BrokerTxOutcome::Dispatch(action_id), events))
+        });
+        let action_id = match tx_result {
+            Ok((BrokerTxOutcome::Dispatch(action_id), _records)) => action_id,
+            Ok((BrokerTxOutcome::Immediate(value), _records)) => {
+                return Ok(BrokerRequestStart::Immediate(value))
+            }
+            Ok((BrokerTxOutcome::Rejected(error), _records)) => return Err(error),
+            Err(error) => {
+                if let Some(rpc_error) = rpc_error {
+                    return Err(rpc_error);
+                }
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("broker action transaction failed: {error}"),
+                ));
+            }
+        };
 
         self.next_job_id = self.next_job_id.wrapping_add(1);
         let job_id = self.next_job_id;
@@ -2935,12 +3145,20 @@ impl EngineCore {
             });
         if let Err(error) = spawn_result {
             self.pending_jobs.remove(&job_id);
-            return Err(RpcError::new(
-                ErrorCode::Internal,
-                format!("failed to start broker worker: {error}"),
-            ));
+            let message = format!("failed to start broker worker: {error}");
+            let action_for_fail = action_id.clone();
+            let failure = message.clone();
+            let now = now_ms();
+            let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                tx.execute(
+                    "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                    params![json!({ "error": failure }).to_string(), now, action_for_fail],
+                )?;
+                Ok(((), Vec::new()))
+            });
+            return Err(RpcError::new(ErrorCode::Internal, message));
         }
-        Ok(())
+        Ok(BrokerRequestStart::Deferred)
     }
 
     fn run_delivery_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

@@ -53,6 +53,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "008_cooperative_pause",
         sql: include_str!("../../migrations/008_cooperative_pause.sql"),
     },
+    Migration {
+        version: 9,
+        name: "009_hierarchical_spend",
+        sql: include_str!("../../migrations/009_hierarchical_spend.sql"),
+    },
 ];
 
 pub const SCHEMA_VERSION_LATEST: i64 = MIGRATIONS[MIGRATIONS.len() - 1].version;

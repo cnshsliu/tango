@@ -907,6 +907,17 @@ only inside the Runtime with redirects disabled and bounded responses, and macOS
 workers run under OS-enforced write/network confinement (with explicit degraded status where the
 native mechanism is unavailable).
 
+`broker.request` goes through the same Action Ledger begin path as every other governed action:
+the `broker.http` intent is created by the shared policy gate, so `swarm.riskPolicy`
+`forbiddenKinds` denies it (`action.denied`, no outbound request) and `requireApprovalKinds`
+(or a high-risk declaration) creates a pending approval that must be approved before the HTTP
+call is dispatched. Task-scoped requests (`taskId`) require an active lease owned by the calling
+member — pass `leaseId` + `fencingToken` for an explicit fence — and requests carrying an
+`idempotencyKey` reuse the original action instead of sending a second request: pending approvals
+stay gated until decided, in-flight duplicates conflict, and completed duplicates return the
+recorded outcome with `duplicate: true` without touching the network. An approval-gated request
+is retried with the same `idempotencyKey` after `approval.decide` approves it.
+
 ## Using Tango inside an editor (ACP)
 
 Zed and other editors that speak the [Agent Client Protocol](https://agentclientprotocol.com/)

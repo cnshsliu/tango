@@ -3,6 +3,8 @@ use common::TestRoot;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use tango_swarm::client::Client;
 use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
@@ -364,4 +366,443 @@ fn broker_rate_limit_retries_are_bounded_and_audited() {
         .unwrap();
     srv.wait().unwrap();
     std::env::remove_var("TANGO_BROKER_RETRY_KEY");
+}
+
+fn spawn_counting_http_server(
+    listener: TcpListener,
+    stop: Arc<AtomicBool>,
+    count: Arc<AtomicUsize>,
+    body: &'static str,
+) -> std::thread::JoinHandle<()> {
+    listener.set_nonblocking(true).unwrap();
+    std::thread::spawn(move || {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf);
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    })
+}
+
+#[test]
+fn broker_request_is_denied_by_local_risk_policy() {
+    let marker = "sk-policy-secret-42";
+    std::env::set_var("TANGO_BROKER_POLICY_KEY", marker);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let t = TestRoot::new("broker-policy");
+    let root = SwarmRoot::at(&t.path);
+    let mut cfg = SwarmConfig::default();
+    cfg.risk_policy.forbidden_kinds = vec!["broker.".into()];
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "policy broker", "autonomy": "autonomous", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "policy-worker",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "secret.register",
+        json!({
+            "name": "policy-api",
+            "source": "environment",
+            "variable": "TANGO_BROKER_POLICY_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port}")],
+        }),
+    )
+    .unwrap();
+
+    let denied = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "policy-api",
+                "url": format!("http://127.0.0.1:{port}/forbidden"),
+                "swarmId": swarm_id,
+                "memberId": member,
+                "idempotencyKey": "policy-broker-1",
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(denied.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(denied.details["denied"], true);
+    assert_eq!(denied.details["policyRule"], "broker.");
+
+    // No network connection was attempted before the policy denial.
+    listener.set_nonblocking(true).unwrap();
+    assert!(listener.accept().is_err());
+
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(actions["actions"].as_array().unwrap().len(), 1);
+    let action = &actions["actions"][0];
+    assert_eq!(action["actionKind"], "broker.http");
+    assert_eq!(action["state"], "denied");
+    assert!(action["authorization"]
+        .as_str()
+        .unwrap()
+        .contains("forbidden:broker."));
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    assert!(audit["events"].as_array().unwrap().iter().any(|event| {
+        event["kind"] == "action.denied" && event["payload"]["rule"] == "broker."
+    }));
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var("TANGO_BROKER_POLICY_KEY");
+}
+
+#[test]
+fn broker_request_requires_approval_and_is_idempotent() {
+    let marker = "sk-approval-secret-93";
+    std::env::set_var("TANGO_BROKER_APPROVAL_KEY", marker);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_counting_http_server(
+        listener,
+        stop.clone(),
+        count.clone(),
+        r#"{"approved":true}"#,
+    );
+
+    let t = TestRoot::new("broker-approval");
+    let root = SwarmRoot::at(&t.path);
+    let mut cfg = SwarmConfig::default();
+    cfg.risk_policy.require_approval_kinds = vec!["broker.http".into()];
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "approval broker", "autonomy": "autonomous", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "approval-worker",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "secret.register",
+        json!({
+            "name": "approval-api",
+            "source": "environment",
+            "variable": "TANGO_BROKER_APPROVAL_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port}")],
+        }),
+    )
+    .unwrap();
+    let request = json!({
+        "secretName": "approval-api",
+        "url": format!("http://127.0.0.1:{port}/approved"),
+        "method": "POST",
+        "body": {"hello": "approval"},
+        "swarmId": swarm_id,
+        "memberId": member,
+        "idempotencyKey": "broker-approved-1",
+    });
+
+    let pending = c.request("broker.request", request.clone()).unwrap_err();
+    assert_eq!(pending.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(pending.details["requiresApproval"], true);
+    let approval_id = pending.details["approvalId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let action_id = pending.details["actionId"].as_str().unwrap().to_string();
+    assert!(!approval_id.is_empty());
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // Repeating the same request while the approval is pending stays gated and does not create
+    // another approval or action row.
+    let pending_again = c.request("broker.request", request.clone()).unwrap_err();
+    assert_eq!(pending_again.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(pending_again.details["actionId"], action_id.as_str());
+    let approvals = c
+        .request("approval.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(approvals["approvals"].as_array().unwrap().len(), 1);
+    assert_eq!(approvals["approvals"][0]["status"], "pending");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    c.request(
+        "approval.decide",
+        json!({
+            "approvalId": approval_id,
+            "approved": true,
+            "decidedBy": "local-user",
+            "reason": "one-time brokered call",
+        }),
+    )
+    .unwrap();
+
+    let mut changed = request.clone();
+    changed["body"] = json!({"hello": "different"});
+    assert_eq!(c.request("broker.request", changed).unwrap_err().code, tango_swarm::protocol::ErrorCode::Conflict);
+    let reply = c.request("broker.request", request.clone()).unwrap();
+    assert_eq!(reply["actionId"], action_id.as_str());
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["attempts"], 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    // A replay with the same idempotency key returns the recorded outcome without another request.
+    let duplicate = c.request("broker.request", request).unwrap();
+    assert_eq!(duplicate["actionId"], action_id.as_str());
+    assert_eq!(duplicate["duplicate"], true);
+    assert_eq!(duplicate["status"], 200);
+    assert_eq!(duplicate["attempts"], 1);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(actions["actions"].as_array().unwrap().len(), 1);
+    assert_eq!(actions["actions"][0]["state"], "succeeded");
+    assert_eq!(actions["actions"][0]["authorization"], "approved");
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var("TANGO_BROKER_APPROVAL_KEY");
+}
+
+#[test]
+fn broker_request_task_calls_require_active_lease() {
+    let marker = "sk-lease-secret-55";
+    std::env::set_var("TANGO_BROKER_LEASE_KEY", marker);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_counting_http_server(
+        listener,
+        stop.clone(),
+        count.clone(),
+        r#"{"leased":true}"#,
+    );
+
+    let t = TestRoot::new("broker-lease");
+    let root = SwarmRoot::at(&t.path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "lease broker", "autonomy": "guarded", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let lease_owner = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "lease-owner",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other_member = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "no-lease",
+                "capabilities": ["network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "leased broker task",
+                "risk": "low",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(task["task"]["assigneeMemberId"], lease_owner.as_str());
+    let lease = task["leases"][0].clone();
+    let lease_id = lease["leaseId"].as_str().unwrap().to_string();
+    let fencing_token = lease["fencingToken"].as_i64().unwrap();
+
+    c.request(
+        "secret.register",
+        json!({
+            "name": "lease-api",
+            "source": "environment",
+            "variable": "TANGO_BROKER_LEASE_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port}")],
+        }),
+    )
+    .unwrap();
+
+    // A member that does not hold the task lease cannot broker a task-scoped call.
+    let wrong_member = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "lease-api",
+                "url": format!("http://127.0.0.1:{port}/leased"),
+                "swarmId": swarm_id,
+                "memberId": other_member,
+                "taskId": task_id,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(
+        wrong_member.code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
+
+    // A stale fencing token is rejected even for the lease owner.
+    let stale = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "lease-api",
+                "url": format!("http://127.0.0.1:{port}/leased"),
+                "swarmId": swarm_id,
+                "memberId": lease_owner,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": fencing_token + 10,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+
+    // The active lease owner can broker with an explicit fenced lease or an implicit task lease.
+    let explicit = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "lease-api",
+                "url": format!("http://127.0.0.1:{port}/leased"),
+                "swarmId": swarm_id,
+                "memberId": lease_owner,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": fencing_token,
+            }),
+        )
+        .unwrap();
+    assert_eq!(explicit["status"], 200);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    let implicit = c
+        .request(
+            "broker.request",
+            json!({
+                "secretName": "lease-api",
+                "url": format!("http://127.0.0.1:{port}/leased"),
+                "swarmId": swarm_id,
+                "memberId": lease_owner,
+                "taskId": task_id,
+            }),
+        )
+        .unwrap();
+    assert_eq!(implicit["status"], 200);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    let broker_actions: Vec<&Value> = actions["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|action| action["actionKind"] == "broker.http")
+        .collect();
+    assert_eq!(broker_actions.len(), 2);
+    for action in broker_actions {
+        assert_eq!(action["state"], "succeeded");
+        assert_eq!(action["taskId"], task_id.as_str());
+    }
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var("TANGO_BROKER_LEASE_KEY");
 }

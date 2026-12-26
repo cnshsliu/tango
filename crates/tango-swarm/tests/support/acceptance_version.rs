@@ -176,3 +176,231 @@ fn task_linked_acceptance_evidence_is_invalidated_by_new_versions_and_rework() {
     assert_eq!(events[1]["payload"]["reason"], "task_failed");
     assert_eq!(events[1]["payload"]["previousEvidence"]["deliverableId"], second_id);
 }
+
+#[test]
+fn acceptance_requires_current_artifact_and_user_only_confirmation() {
+    let t = TestRoot::new("acceptance-authority");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "acceptance authority",
+                "autonomy": "guarded",
+                "budgetCny": 20,
+                "acceptance": [
+                    { "id": "c1", "text": "artifact tests pass", "required": true },
+                    {
+                        "id": "u1",
+                        "text": "user approves scope",
+                        "required": true,
+                        "evidenceSource": "user_confirmation"
+                    }
+                ],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let swarm = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(swarm["swarm"]["acceptance"][1]["requiresUserConfirmation"], true);
+    let implementer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "worker",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "reviewer",
+                "name": "reviewer",
+                "capabilities": ["review"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "build artifact",
+                "risk": "low",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(detail["task"]["assigneeMemberId"], implementer);
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let first_id = c
+        .request(
+            "deliverable.add",
+            json!({
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+                "kind": "patch",
+                "refUri": "git:111111",
+                "summary": "v1",
+            }),
+        )
+        .unwrap()["deliverableId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let current_id = c
+        .request(
+            "deliverable.add",
+            json!({
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+                "kind": "patch",
+                "refUri": "git:222222",
+                "summary": "v2",
+            }),
+        )
+        .unwrap()["deliverableId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "task.complete",
+        json!({ "leaseId": lease_id, "fencingToken": token }),
+    )
+    .unwrap();
+
+    // Even a trusted user RPC cannot cite an older deliverable as current evidence.
+    let stale = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c1",
+                "status": "satisfied",
+                "evaluatedBy": "user",
+                "evidence": { "deliverableId": first_id, "tests": "pass v1" },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let unknown = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c1",
+                "status": "satisfied",
+                "evaluatedBy": "user",
+                "evidence": { "deliverableId": "d-missing" },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(unknown.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let stale_ref_uri = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c1",
+                "status": "satisfied",
+                "evaluatedBy": reviewer,
+                "evidence": { "refUri": "git:111111" },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(stale_ref_uri.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // A member/reviewer evaluation must bind non-empty evidence to the current artifact.
+    let unbound = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c1",
+                "status": "satisfied",
+                "evaluatedBy": reviewer,
+                "evidence": { "notes": "looks good" },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(unbound.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let empty = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c1",
+                "status": "satisfied",
+                "evaluatedBy": reviewer,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(empty.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+
+    // User-only confirmation cannot be supplied by a reviewer.
+    let not_user = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "u1",
+                "status": "satisfied",
+                "evaluatedBy": reviewer,
+                "evidence": { "deliverableId": current_id, "confirmedByUser": true },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(not_user.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    c.request(
+        "acceptance.evaluate",
+        json!({
+            "swarmId": swarm_id,
+            "criterionId": "c1",
+            "status": "satisfied",
+            "evaluatedBy": reviewer,
+            "evidence": { "deliverableId": current_id, "refUri": "git:222222" },
+        }),
+    )
+    .unwrap();
+    let still_running = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(still_running["swarm"]["state"], "running");
+    c.request(
+        "acceptance.evaluate",
+        json!({
+            "swarmId": swarm_id,
+            "criterionId": "u1",
+            "status": "satisfied",
+            "evaluatedBy": "user",
+            "evidence": { "deliverableId": current_id, "confirmedByUser": true },
+        }),
+    )
+    .unwrap();
+    let completed = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(completed["swarm"]["state"], "completed");
+    assert_eq!(completed["acceptanceStates"][0]["updatedBy"], reviewer);
+    assert_eq!(completed["acceptanceStates"][1]["updatedBy"], "user");
+}

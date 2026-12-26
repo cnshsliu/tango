@@ -246,7 +246,13 @@ fn independent_review_and_acceptance_gate_swarm_completion() {
                 "autonomy": "supervised",
                 "budgetCny": 100,
                 "acceptance": [
-                    { "id": "c1", "text": "reviewed and tested", "required": true }
+                    { "id": "c1", "text": "reviewed and tested", "required": true },
+                    {
+                        "id": "c2",
+                        "text": "user signs off on the release",
+                        "required": true,
+                        "requiresUserConfirmation": true
+                    }
                 ],
             }),
         )
@@ -303,18 +309,38 @@ fn independent_review_and_acceptance_gate_swarm_completion() {
         .unwrap()
         .clone();
     let token = lease["fencingToken"].as_i64().unwrap();
-    c.request(
-        "deliverable.add",
-        json!({
-            "taskId": task_id,
-            "leaseId": lease_id,
-            "fencingToken": token,
-            "kind": "commit",
-            "refUri": "git:abc123",
-            "summary": "migration commit",
-        }),
-    )
-    .unwrap();
+    let first_deliverable = c
+        .request(
+            "deliverable.add",
+            json!({
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+                "kind": "commit",
+                "refUri": "git:abc123",
+                "summary": "migration commit v1",
+            }),
+        )
+        .unwrap()["deliverableId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let current_deliverable = c
+        .request(
+            "deliverable.add",
+            json!({
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+                "kind": "commit",
+                "refUri": "git:def456",
+                "summary": "migration commit v2",
+            }),
+        )
+        .unwrap()["deliverableId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let done = c
         .request(
             "task.complete",
@@ -348,8 +374,27 @@ fn independent_review_and_acceptance_gate_swarm_completion() {
         .unwrap();
     assert_eq!(reviewed["status"], "completed");
 
-    // Implementer cannot satisfy an acceptance criterion tied to their task.
-    let crit = c
+    let implementer_token = c
+        .request(
+            "member.session.create",
+            json!({ "swarmId": swarm_id, "memberId": implementer, "ttlMs": 60_000 }),
+        )
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let reviewer_token = c
+        .request(
+            "member.session.create",
+            json!({ "swarmId": swarm_id, "memberId": reviewer, "ttlMs": 60_000 }),
+        )
+        .unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The implementer cannot evaluate the global criterion even via direct RPC or agent.call.
+    let err = c
         .request(
             "acceptance.evaluate",
             json!({
@@ -357,35 +402,136 @@ fn independent_review_and_acceptance_gate_swarm_completion() {
                 "criterionId": "c1",
                 "status": "satisfied",
                 "evaluatedBy": implementer,
+                "evidence": { "deliverableId": current_deliverable, "tests": "pass" },
             }),
-        );
-    // Criterion has no taskId, so this is allowed; now tie-check via task-level criterion below.
-    let _ = crit;
-
-    // Create a second criterion tied to the task to verify self-approval rejection.
-    let swarm2 = c
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let err = c
         .request(
-            "swarm.create",
+            "agent.call",
             json!({
-                "goal": "tied criterion",
-                "autonomy": "guarded",
-                "budgetCny": 10,
+                "memberSessionToken": implementer_token,
+                "swarmId": swarm_id,
+                "memberId": implementer,
+                "action": "acceptance_evaluate",
+                "params": {
+                    "criterionId": "c1",
+                    "status": "satisfied",
+                    "evidence": { "deliverableId": current_deliverable, "tests": "pass" },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // Empty evidence and stale artifact references are rejected for reviewers too.
+    let err = c
+        .request(
+            "agent.call",
+            json!({
+                "memberSessionToken": reviewer_token,
+                "swarmId": swarm_id,
+                "memberId": reviewer,
+                "action": "acceptance_evaluate",
+                "params": { "criterionId": "c1", "status": "satisfied", "evidence": {} },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    let err = c
+        .request(
+            "agent.call",
+            json!({
+                "memberSessionToken": reviewer_token,
+                "swarmId": swarm_id,
+                "memberId": reviewer,
+                "action": "acceptance_evaluate",
+                "params": {
+                    "criterionId": "c1",
+                    "status": "satisfied",
+                    "evidence": { "deliverableId": first_deliverable, "tests": "pass v1" },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // A user-only confirmation criterion cannot be satisfied by a reviewer/agent.
+    let err = c
+        .request(
+            "agent.call",
+            json!({
+                "memberSessionToken": reviewer_token,
+                "swarmId": swarm_id,
+                "memberId": reviewer,
+                "action": "acceptance_evaluate",
+                "params": {
+                    "criterionId": "c2",
+                    "status": "satisfied",
+                    "evidence": { "deliverableId": current_deliverable, "notes": "looks good" },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+    let err = c
+        .request(
+            "acceptance.evaluate",
+            json!({
+                "swarmId": swarm_id,
+                "criterionId": "c2",
+                "status": "satisfied",
+                "evaluatedBy": reviewer,
+                "evidence": { "deliverableId": current_deliverable, "notes": "looks good" },
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::Conflict);
+
+    // Trusted direct user RPC confirms the user-only criterion.
+    c.request(
+        "acceptance.evaluate",
+        json!({
+            "swarmId": swarm_id,
+            "criterionId": "c2",
+            "status": "satisfied",
+            "evaluatedBy": "user",
+            "evidence": { "deliverableId": current_deliverable, "confirmedByUser": true },
+        }),
+    )
+    .unwrap();
+
+    // Independent reviewer authority with current-artifact evidence satisfies the global criterion.
+    let satisfied = c
+        .request(
+            "agent.call",
+            json!({
+                "memberSessionToken": reviewer_token,
+                "swarmId": swarm_id,
+                "memberId": reviewer,
+                "action": "acceptance_evaluate",
+                "params": {
+                    "criterionId": "c1",
+                    "status": "satisfied",
+                    "evidence": { "deliverableId": current_deliverable, "tests": "pass v2" },
+                },
             }),
         )
         .unwrap();
-    let _ = swarm2;
-    let _ = &c;
+    assert_eq!(satisfied["result"]["status"], "satisfied");
 
     let status = c
         .request("swarm.get", json!({ "swarmId": swarm_id }))
         .unwrap();
-    let c1 = status["acceptanceStates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["criterionId"] == "c1")
-        .unwrap();
+    let states = status["acceptanceStates"].as_array().unwrap();
+    let c1 = states.iter().find(|s| s["criterionId"] == "c1").unwrap();
     assert_eq!(c1["status"], "satisfied");
+    assert_eq!(c1["updatedBy"], reviewer);
+    assert_eq!(c1["evidence"]["deliverableId"], current_deliverable);
+    let c2 = states.iter().find(|s| s["criterionId"] == "c2").unwrap();
+    assert_eq!(c2["status"], "satisfied");
+    assert_eq!(c2["updatedBy"], "user");
     assert_eq!(status["swarm"]["state"], "completed");
     stop(srv, c);
 }

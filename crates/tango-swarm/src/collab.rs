@@ -222,6 +222,95 @@ fn parse_json(text: &str) -> Value {
     serde_json::from_str(text).unwrap_or(Value::Null)
 }
 
+/// A criterion may explicitly reserve final confirmation for the user (for example a scope,
+/// risk-acceptance or business sign-off criterion). Accept the common spellings so criteria
+/// created through declarative files, previews and goal updates keep the same protection.
+fn criterion_requires_user_confirmation(criterion: &Value) -> bool {
+    let Some(object) = criterion.as_object() else {
+        return false;
+    };
+    for key in [
+        "requiresUserConfirmation",
+        "userConfirmationRequired",
+        "userConfirmation",
+        "requiresUserConfirm",
+        "needsUserConfirmation",
+        "requiresUserApproval",
+        "userApprovalRequired",
+        "humanConfirmationRequired",
+        "requiresUser",
+        "confirmationRequired",
+    ] {
+        if object.get(key).and_then(Value::as_bool) == Some(true) {
+            return true;
+        }
+    }
+    for key in [
+        "confirmation",
+        "confirmedBy",
+        "verifier",
+        "verificationMethod",
+        "evidenceSource",
+        "evidenceType",
+    ] {
+        if let Some(value) = object.get(key) {
+            let texts: Vec<String> = match value {
+                Value::String(s) => vec![s.clone()],
+                Value::Object(map) => map
+                    .values()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            for text in texts {
+                let lower = text.to_lowercase();
+                let compact = lower.replace([' ', '-', '_'], "");
+                if compact == "user"
+                    || compact.contains("用户确认")
+                    || compact.contains("confirmedbyuser")
+                    || (compact.contains("user")
+                        && (compact.contains("confirm")
+                            || compact.contains("approv")
+                            || compact.contains("signoff")))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn json_value_is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
+}
+
+fn evidence_is_empty(evidence: &Value) -> bool {
+    match evidence {
+        Value::Object(map) => !map.values().any(|value| !json_value_is_empty(value)),
+        _ => true,
+    }
+}
+
+fn evidence_ref<'a>(evidence: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    let object = evidence.as_object()?;
+    for key in keys {
+        if let Some(value) = object.get(*key).and_then(Value::as_str) {
+            if !value.trim().is_empty() {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
 /// Effective ceiling for a delegated child: inherited from the parent's own delegation row when
 /// it is itself a child, otherwise from the union of its current members' grants. An empty list
 /// means "not narrowed" (matching the rest of the collaboration model, where empty grants do not
@@ -459,7 +548,7 @@ pub fn handle(
         "lease.pauseAck" => pause_ack(tx, params, now_ms),
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
-        "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms),
+        "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms, false),
         "message.send" => send_message(tx, params, now_ms),
         "message.deliver" => deliver_message(tx, params, now_ms),
         "message.ack" => ack_message(tx, params, now_ms),
@@ -636,12 +725,16 @@ fn define_swarm(root: &crate::paths::SwarmRoot, params: &Value) -> Result<Value,
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
             .ok_or_else(|| invalid("acceptance criterion requires non-empty text"))?;
+        let requires_user_confirmation = criterion_requires_user_confirmation(item);
         acceptance.push(json!({
             "id": criterion.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .unwrap_or_else(|| format!("c-{}", index + 1)),
             "text": text,
             "required": criterion.get("required").and_then(Value::as_bool).unwrap_or(true),
+            "requiresUserConfirmation": requires_user_confirmation,
+            "verificationMethod": criterion.get("verificationMethod").and_then(Value::as_str),
+            "evidenceSource": criterion.get("evidenceSource").and_then(Value::as_str),
         }));
     }
     if acceptance.is_empty() {
@@ -1009,8 +1102,9 @@ fn finish_create_swarm(
         }
         let reserved: f64 = tx
             .query_row(
-                "SELECT COALESCE(SUM(budget_cny),0) FROM delegations \
-                 WHERE parent_swarm_id=?1 AND status IN ('active','rework')",
+                "SELECT COALESCE(SUM(CASE WHEN d.budget_cny>c.spent_cny THEN d.budget_cny-c.spent_cny ELSE 0 END),0) \
+                 FROM delegations d JOIN swarms c ON c.id=d.child_swarm_id \
+                 WHERE d.parent_swarm_id=?1 AND d.status IN ('active','rework')",
                 params![parent],
                 |r| r.get(0),
             )
@@ -1116,11 +1210,15 @@ fn finish_create_swarm(
             .get("taskId")
             .and_then(Value::as_str)
             .map(str::to_string);
+        let requires_user_confirmation = criterion_requires_user_confirmation(item);
         normalized.push(json!({
             "id": criterion_id,
             "text": text,
             "required": required,
             "taskId": task_id,
+            "requiresUserConfirmation": requires_user_confirmation,
+            "verificationMethod": criterion_obj.get("verificationMethod").and_then(Value::as_str),
+            "evidenceSource": criterion_obj.get("evidenceSource").and_then(Value::as_str),
         }));
         criteria_events.push(criterion_id);
     }
@@ -2491,7 +2589,7 @@ fn agent_call(
             let mut p = copy(&["criterionId", "status", "evidence"]);
             p.insert("swarmId".into(), json!(swarm_id));
             p.insert("evaluatedBy".into(), json!(member_id));
-            evaluate_acceptance(tx, &Value::Object(p), now_ms)?
+            evaluate_acceptance(tx, &Value::Object(p), now_ms, true)?
         }
         other => {
             return Err(RpcError::new(
@@ -4849,8 +4947,9 @@ fn set_budget(
     }
     let reserved: f64 = tx
         .query_row(
-            "SELECT COALESCE(SUM(budget_cny),0) FROM delegations \
-             WHERE parent_swarm_id=?1 AND status IN ('active','rework')",
+            "SELECT COALESCE(SUM(CASE WHEN d.budget_cny>c.spent_cny THEN d.budget_cny-c.spent_cny ELSE 0 END),0) \
+             FROM delegations d JOIN swarms c ON c.id=d.child_swarm_id \
+             WHERE d.parent_swarm_id=?1 AND d.status IN ('active','rework')",
             params![swarm_id],
             |r| r.get(0),
         )
@@ -4957,11 +5056,15 @@ fn set_goal(
                     .get("taskId")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let requires_user_confirmation = criterion_requires_user_confirmation(item);
                 normalized.push(json!({
                     "id": criterion_id,
                     "text": text,
                     "required": required,
                     "taskId": task_id,
+                    "requiresUserConfirmation": requires_user_confirmation,
+                    "verificationMethod": criterion.get("verificationMethod").and_then(Value::as_str),
+                    "evidenceSource": criterion.get("evidenceSource").and_then(Value::as_str),
                 }));
             }
             normalized
@@ -5775,10 +5878,248 @@ pub(crate) fn invalidate_task_acceptance(
     Ok(())
 }
 
+fn latest_task_deliverable(
+    tx: &Transaction<'_>,
+    task_id: &str,
+) -> Result<Option<(String, Option<String>, Option<String>)>, RpcError> {
+    tx.query_row(
+        "SELECT id,digest,ref_uri FROM deliverables WHERE task_id=?1 \
+         ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+        params![task_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+    .map_err(internal)
+}
+
+fn latest_swarm_deliverables(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+) -> Result<Vec<(String, Option<String>, Option<String>)>, RpcError> {
+    let mut stmt = tx
+        .prepare(
+            "SELECT d.id,d.digest,d.ref_uri FROM deliverables d \
+             WHERE d.swarm_id=?1 AND d.rowid = ( \
+               SELECT d2.rowid FROM deliverables d2 WHERE d2.task_id=d.task_id \
+               ORDER BY d2.created_at_ms DESC, d2.rowid DESC LIMIT 1)",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![swarm_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .map_err(internal)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(internal)?);
+    }
+    Ok(out)
+}
+
+fn member_has_reviewer_authority(role: &str, capabilities_json: &str) -> bool {
+    let role_lower = role.to_lowercase();
+    if matches!(role_lower.as_str(), "implementer" | "worker") {
+        return false;
+    }
+    if matches!(
+        role_lower.as_str(),
+        "reviewer" | "evaluator" | "qa" | "auditor"
+    ) {
+        return true;
+    }
+    let capabilities: Vec<String> = serde_json::from_str(capabilities_json).unwrap_or_default();
+    capabilities.iter().any(|capability| {
+        let lower = capability.to_lowercase();
+        matches!(
+            lower.as_str(),
+            "review" | "reviewer" | "evaluate" | "evaluator" | "acceptance" | "qa" | "audit"
+        )
+    })
+}
+
+fn ref_uri_matches(actual: Option<&str>, wanted: &str) -> bool {
+    let Some(actual) = actual else {
+        return false;
+    };
+    actual == wanted
+        || actual
+            .strip_prefix("git:")
+            .map(|sha| sha == wanted)
+            .unwrap_or(false)
+}
+
+fn validate_integration_branch_binding(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    integration_branch: Option<&str>,
+    linked_task: Option<&str>,
+    branch: &str,
+) -> Result<(), RpcError> {
+    let Some(swarm_branch) = integration_branch else {
+        return Err(conflict("swarm has no integration branch"));
+    };
+    if branch != swarm_branch {
+        return Err(conflict(
+            "evidence references a stale or different integration branch",
+        ));
+    }
+    if let Some(task_id) = linked_task {
+        let row: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT branch,(SELECT status FROM integration_queue q WHERE q.task_id=tasks.id \
+                 ORDER BY q.id DESC LIMIT 1) FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![task_id, swarm_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((task_branch, latest_status)) = row else {
+            return Err(not_found("task not found"));
+        };
+        let has_branch = task_branch
+            .as_deref()
+            .map(|b| !b.trim().is_empty())
+            .unwrap_or(false);
+        if !has_branch || latest_status.as_deref() != Some("merged") {
+            return Err(conflict(
+                "task deliverable is not merged into the current integration artifact",
+            ));
+        }
+    } else {
+        let unintegrated: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM tasks t WHERE t.swarm_id=?1 AND t.status='completed' \
+                 AND t.branch IS NOT NULL AND ( \
+                   SELECT q.status FROM integration_queue q WHERE q.task_id=t.id \
+                   ORDER BY q.id DESC LIMIT 1) IS NOT 'merged'",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if unintegrated > 0 {
+            return Err(conflict(
+                "integration branch still has unmerged completed artifact changes",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Binds acceptance evidence to the current artifact version. A task-linked criterion must cite
+/// that task's latest deliverable (or its merged integration branch); a global criterion must cite
+/// a task's latest deliverable or the current integration branch with no unmerged completed work.
+/// Explicit stale references are rejected even for trusted user calls.
+fn validate_acceptance_artifact_binding(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    integration_branch: Option<&str>,
+    criterion: &Value,
+    evidence: &Value,
+    require_binding: bool,
+) -> Result<(), RpcError> {
+    let deliverable_id_ref = evidence_ref(evidence, &["deliverableId", "deliverable_id"]);
+    let digest_ref = evidence_ref(evidence, &["digest", "artifactDigest", "artifact_digest"]);
+    let ref_uri_ref = evidence_ref(evidence, &["refUri", "ref_uri", "commit", "commitSha", "gitRef"]);
+    let integration_ref = evidence_ref(evidence, &["integrationBranch", "integration_branch"]);
+    let has_deliverable_ref =
+        deliverable_id_ref.is_some() || digest_ref.is_some() || ref_uri_ref.is_some();
+    if !has_deliverable_ref && integration_ref.is_none() {
+        if require_binding {
+            return Err(invalid(
+                "evidence must reference the current deliverable or integrated artifact",
+            ));
+        }
+        return Ok(());
+    }
+    let linked_task = criterion.get("taskId").and_then(Value::as_str);
+    if let Some(wanted_id) = deliverable_id_ref {
+        let row: Option<(String, String, Option<String>, Option<String>)> =
+            if let Some(task_id) = linked_task {
+                tx.query_row(
+                    "SELECT id,task_id,digest,ref_uri FROM deliverables \
+                     WHERE id=?1 AND task_id=?2 AND swarm_id=?3",
+                    params![wanted_id, task_id, swarm_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(internal)?
+            } else {
+                tx.query_row(
+                    "SELECT id,task_id,digest,ref_uri FROM deliverables WHERE id=?1 AND swarm_id=?2",
+                    params![wanted_id, swarm_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(internal)?
+            };
+        let Some((id, task_id, digest, ref_uri)) = row else {
+            return Err(conflict(
+                "evidence references an unknown or out-of-scope deliverable",
+            ));
+        };
+        let latest = latest_task_deliverable(tx, &task_id)?;
+        match latest {
+            Some((latest_id, _, _)) if latest_id == id => {}
+            _ => {
+                return Err(conflict(
+                    "evidence references a stale deliverable; evaluate against the current artifact",
+                ))
+            }
+        }
+        if let Some(digest_ref) = digest_ref {
+            if digest.as_deref() != Some(digest_ref) {
+                return Err(conflict(
+                    "evidence digest does not match the current deliverable",
+                ));
+            }
+        }
+        if let Some(ref_uri_ref) = ref_uri_ref {
+            if !ref_uri_matches(ref_uri.as_deref(), ref_uri_ref) {
+                return Err(conflict(
+                    "evidence refUri does not match the current deliverable",
+                ));
+            }
+        }
+    } else if digest_ref.is_some() || ref_uri_ref.is_some() {
+        let candidates = if let Some(task_id) = linked_task {
+            latest_task_deliverable(tx, task_id)?.into_iter().collect::<Vec<_>>()
+        } else {
+            latest_swarm_deliverables(tx, swarm_id)?
+        };
+        if candidates.is_empty() {
+            return Err(conflict(
+                "no current deliverable exists to bind acceptance evidence",
+            ));
+        }
+        let matched = candidates.iter().any(|(_, digest, ref_uri)| {
+            digest_ref.map(|d| digest.as_deref() == Some(d)).unwrap_or(true)
+                && ref_uri_ref
+                    .map(|r| ref_uri_matches(ref_uri.as_deref(), r))
+                    .unwrap_or(true)
+        });
+        if !matched {
+            return Err(conflict(
+                "evidence references a stale or non-current artifact",
+            ));
+        }
+    }
+    if let Some(branch) = integration_ref {
+        validate_integration_branch_binding(
+            tx,
+            swarm_id,
+            integration_branch,
+            linked_task,
+            branch,
+        )?;
+    }
+    Ok(())
+}
+
 fn evaluate_acceptance(
     tx: &Transaction<'_>,
     params: &Value,
     now_ms: i64,
+    via_agent: bool,
 ) -> Result<(Value, Vec<NewEvent>), RpcError> {
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
@@ -5792,11 +6133,11 @@ fn evaluate_acceptance(
     };
     let evaluated_by = opt_str(object, "evaluatedBy").unwrap_or("user");
     let evidence = object.get("evidence").cloned().unwrap_or_else(|| json!({}));
-    let acceptance_json: String = tx
+    let (acceptance_json, integration_branch): (String, Option<String>) = tx
         .query_row(
-            "SELECT acceptance_json FROM swarms WHERE id=?1",
+            "SELECT acceptance_json,integration_branch FROM swarms WHERE id=?1",
             params![swarm_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()
         .map_err(internal)?
@@ -5807,31 +6148,132 @@ fn evaluate_acceptance(
         .find(|c| c.get("id").and_then(Value::as_str) == Some(criterion_id))
         .cloned()
         .ok_or_else(|| not_found("acceptance criterion not found"))?;
-    if let Some(task_id) = criterion.get("taskId").and_then(Value::as_str) {
-        let assignee: Option<String> = tx
-            .query_row(
-                "SELECT assignee_member_id FROM tasks WHERE id=?1",
-                params![task_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(internal)?;
-        if assignee.as_deref() == Some(evaluated_by) {
-            return Err(conflict(
-                "task implementer cannot evaluate their own acceptance criterion",
+    let evaluated_is_user = evaluated_by == "user";
+    let member: Option<(String, String)> = tx
+        .query_row(
+            "SELECT role,capabilities_json FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![evaluated_by, swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if via_agent && member.is_none() {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "evaluating member is not a member of this swarm",
+        ));
+    }
+    // Member evaluations (including every agent.call) must come from an independent reviewer/
+    // evaluator. Trusted direct user RPCs (evaluatedBy "user"/default) stay authoritative, and
+    // legacy non-member labels keep their prior behavior for compatibility.
+    let enforce_independent_member = via_agent || (!evaluated_is_user && member.is_some());
+    if enforce_independent_member {
+        if let Some((role, capabilities_json)) = &member {
+            if !member_has_reviewer_authority(role, capabilities_json) {
+                return Err(conflict(
+                    "acceptance evaluation requires independent reviewer/evaluator authority",
+                ));
+            }
+        }
+        let linked_task = criterion.get("taskId").and_then(Value::as_str);
+        if let Some(task_id) = linked_task {
+            let assignee: Option<String> = tx
+                .query_row(
+                    "SELECT assignee_member_id FROM tasks WHERE id=?1",
+                    params![task_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(internal)?
+                .flatten();
+            if assignee.as_deref() == Some(evaluated_by) {
+                return Err(conflict(
+                    "task implementer cannot evaluate their own acceptance criterion",
+                ));
+            }
+            let attempted: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1 AND member_id=?2",
+                    params![task_id, evaluated_by],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if attempted > 0 {
+                return Err(conflict(
+                    "a member who attempted the task cannot independently evaluate its acceptance criterion",
+                ));
+            }
+            let delivered: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM deliverables WHERE task_id=?1 AND member_id=?2",
+                    params![task_id, evaluated_by],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if delivered > 0 {
+                return Err(conflict(
+                    "a member who produced the task deliverable cannot independently evaluate its acceptance criterion",
+                ));
+            }
+        } else {
+            let assigned: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE swarm_id=?1 AND assignee_member_id=?2",
+                    params![swarm_id, evaluated_by],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let attempted: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM task_attempts a JOIN tasks t ON t.id=a.task_id \
+                     WHERE t.swarm_id=?1 AND a.member_id=?2",
+                    params![swarm_id, evaluated_by],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            let delivered: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM deliverables d JOIN tasks t ON t.id=d.task_id \
+                     WHERE t.swarm_id=?1 AND d.member_id=?2",
+                    params![swarm_id, evaluated_by],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            if assigned > 0 || attempted > 0 || delivered > 0 {
+                return Err(conflict(
+                    "an implementation member cannot evaluate the global acceptance criterion they implemented",
+                ));
+            }
+        }
+    }
+    // Criteria agreed to be confirmed by the user cannot be satisfied by an agent/reviewer or
+    // any non-user label; only the trusted direct user RPC path counts as confirmation.
+    if status == "satisfied"
+        && criterion_requires_user_confirmation(&criterion)
+        && !evaluated_is_user
+    {
+        return Err(conflict(
+            "acceptance criterion requires explicit user confirmation and cannot be self-evaluated by an agent",
+        ));
+    }
+    if status != "pending" {
+        let strict_evidence = via_agent || enforce_independent_member;
+        if strict_evidence && evidence_is_empty(&evidence) {
+            return Err(invalid(
+                "acceptance evaluation requires non-empty evidence bound to the current artifact",
             ));
         }
-        let attempted: i64 = tx
-            .query_row(
-                "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1 AND member_id=?2",
-                params![task_id, evaluated_by],
-                |r| r.get(0),
-            )
-            .map_err(internal)?;
-        if attempted > 0 {
-            return Err(conflict(
-                "a member who attempted the task cannot independently evaluate its acceptance criterion",
-            ));
+        if strict_evidence || evaluated_is_user || member.is_some() {
+            // For trusted user calls without artifact references we retain compatibility with
+            // explicit minimal confirmations; explicit stale references are always rejected.
+            validate_acceptance_artifact_binding(
+                tx,
+                swarm_id,
+                integration_branch.as_deref(),
+                &criterion,
+                &evidence,
+                strict_evidence,
+            )?;
         }
     }
     tx.execute(
@@ -5850,6 +6292,7 @@ fn evaluate_acceptance(
             "status": status,
             "evaluatedBy": evaluated_by,
             "evidence": evidence,
+            "requiresUserConfirmation": criterion_requires_user_confirmation(&criterion),
         }),
     )];
     check_swarm_completion(tx, &swarm_id, now_ms, &mut events)?;
@@ -5858,6 +6301,7 @@ fn evaluate_acceptance(
         events,
     ))
 }
+
 
 pub(crate) fn check_swarm_completion(
     tx: &Transaction<'_>,
@@ -7587,7 +8031,75 @@ fn policy_match<'a>(action_kind: &str, patterns: &'a [String]) -> Option<&'a str
         .find(|pattern| action_kind == *pattern || action_kind.starts_with(*pattern))
 }
 
-fn begin_action(
+/// Validates the task lease context for a broker request. When a request names a task it must
+/// carry an active, fenced lease owned by the requesting member; callers may also pass an explicit
+/// `leaseId` + `fencingToken` pair for strict fencing checks.
+pub(crate) fn validate_broker_lease(
+    tx: &Transaction<'_>,
+    params: &Value,
+    swarm_id: &str,
+    member_id: &str,
+    task_id: Option<&str>,
+    now_ms: i64,
+) -> Result<(), RpcError> {
+    let object = obj(params)?;
+    let state: String = tx.query_row("SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0)).map_err(internal)?;
+    if !matches!(state.as_str(), "running" | "created") || has_non_running_ancestor(tx, swarm_id)? {
+        return Err(conflict("broker request blocked because swarm or ancestor is not running"));
+    }
+    if let Some(lease_id) = opt_str(object, "leaseId") {
+        let fencing_token = object
+            .get("fencingToken")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+        let lease = validate_lease(tx, lease_id, fencing_token, now_ms)?;
+        if lease.member_id != member_id {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "member does not own this lease",
+            ));
+        }
+        if lease.swarm_id != swarm_id {
+            return Err(conflict("lease belongs to a different swarm"));
+        }
+        if let Some(task_id) = task_id {
+            if lease.task_id != task_id {
+                return Err(conflict("lease belongs to a different task"));
+            }
+        }
+        return Ok(());
+    }
+    let Some(task_id) = task_id else {
+        return Ok(());
+    };
+    let active: Option<(String, i64)> = tx
+        .query_row(
+            "SELECT lease_id,fencing_token FROM task_leases \
+             WHERE task_id=?1 AND member_id=?2 AND status='active' \
+             ORDER BY fencing_token DESC LIMIT 1",
+            params![task_id, member_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((lease_id, fencing_token)) = active else {
+        return Err(conflict(
+            "member does not hold an active lease for this task",
+        ));
+    };
+    let lease = validate_lease(tx, &lease_id, fencing_token, now_ms)?;
+    if lease.member_id != member_id {
+        return Err(conflict(
+            "member does not hold an active lease for this task",
+        ));
+    }
+    if lease.swarm_id != swarm_id {
+        return Err(conflict("lease belongs to a different swarm"));
+    }
+    Ok(())
+}
+
+pub(crate) fn begin_action(
     tx: &Transaction<'_>,
     params: &Value,
     now_ms: i64,
@@ -7612,17 +8124,73 @@ fn begin_action(
     }
     let idempotency = opt_str(object, "idempotencyKey");
     if let Some(key) = idempotency {
-        let existing: Option<(String, String)> = tx
+        let existing: Option<(
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+        )> = tx
             .query_row(
-                "SELECT id,state FROM action_ledger WHERE idempotency_key=?1",
+                "SELECT l.id,l.state,l.authorization,l.approval_id,l.result_json,l.action_kind,a.status \
+                 FROM action_ledger l LEFT JOIN approvals a ON a.id=l.approval_id \
+                 WHERE l.idempotency_key=?1",
                 params![key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                    ))
+                },
             )
             .optional()
             .map_err(internal)?;
-        if let Some((existing_id, state)) = existing {
+        if let Some((
+            existing_id,
+            state,
+            authorization,
+            approval_id,
+            result_json,
+            existing_kind,
+            approval_status,
+        )) = existing
+        {
+            if action_kind == "broker.http" || existing_kind == "broker.http" {
+                let matches: bool = tx.query_row(
+                    "SELECT action_kind=?2 AND actor=?3 AND swarm_id IS ?4 AND task_id IS ?5 \
+                     AND risk=?6 AND target_service IS ?7 AND params_digest IS ?8 \
+                     FROM action_ledger WHERE id=?1",
+                    params![existing_id, action_kind, actor, swarm_id, opt_str(object, "taskId"),
+                            risk, opt_str(object, "targetService"), opt_str(object, "paramsDigest")],
+                    |r| r.get(0),
+                ).map_err(internal)?;
+                if !matches {
+                    return Err(conflict("idempotency key belongs to another request or scope"));
+                }
+                if state == "intended" && (policy_match(action_kind, &policy.forbidden_kinds).is_some()
+                    || (approval_id.is_none() && policy_match(action_kind, &policy.require_approval_kinds).is_some())) {
+                    return Err(conflict("current policy no longer authorizes this intent"));
+                }
+            }
             return Ok((
-                json!({ "actionId": existing_id, "state": state, "duplicate": true }),
+                json!({
+                    "actionId": existing_id,
+                    "state": state,
+                    "duplicate": true,
+                    "requiresApproval": approval_id.is_some(),
+                    "approvalId": approval_id,
+                    "approvalStatus": approval_status,
+                    "authorization": authorization,
+                    "actionKind": action_kind,
+                    "result": parse_json(&result_json),
+                }),
                 Vec::new(),
             ));
         }
@@ -7736,6 +8304,8 @@ fn begin_action(
             "actor": actor,
             "actionKind": action_kind,
             "risk": risk,
+            "targetService": opt_str(object, "targetService"),
+            "paramsDigest": opt_str(object, "paramsDigest"),
             "requiresApproval": requires_approval,
             "approvalId": approval_id,
             "state": state,
@@ -8299,7 +8869,7 @@ fn record_cost(
     if object.get("amountCny").is_none() || amount <= 0.0 {
         return Err(invalid("amountCny must be a positive number"));
     }
-    let (_, budget, spent, _, _, _) = swarm_state(tx, swarm_id)?;
+    let (state, budget, spent, _, _, _) = swarm_state(tx, swarm_id)?;
     if budget > 0.0 && spent + amount > budget + 1e-9 {
         return Err(conflict(format!(
             "cost {amount} would exceed swarm budget {budget} (spent {spent})"
@@ -8307,12 +8877,19 @@ fn record_cost(
     }
     let reserved: f64 = tx
         .query_row(
-            "SELECT COALESCE(SUM(budget_cny),0) FROM delegations \
-             WHERE parent_swarm_id=?1 AND status IN ('active','rework')",
+            "SELECT COALESCE(SUM(CASE WHEN d.budget_cny>c.spent_cny THEN d.budget_cny-c.spent_cny ELSE 0 END),0) \
+             FROM delegations d JOIN swarms c ON c.id=d.child_swarm_id \
+             WHERE d.parent_swarm_id=?1 AND d.status IN ('active','rework')",
             params![swarm_id],
             |r| r.get(0),
         )
         .map_err(internal)?;
+    if state != "running" && state != "created" {
+        return Err(conflict(format!("cost cannot be recorded while swarm is {state}")));
+    }
+    if has_non_running_ancestor(tx, swarm_id)? {
+        return Err(conflict("cost cannot be recorded while a parent swarm is not running"));
+    }
     if budget > 0.0 && spent + reserved + amount > budget + 1e-9 {
         return Err(conflict(format!(
             "cost {amount} would exceed unreserved parent budget (spent {spent}, reserved {reserved}, budget {budget})"
@@ -8367,8 +8944,20 @@ fn record_cost(
         .map_err(tx_err)?;
     }
     tx.execute(
-        "UPDATE swarms SET spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3",
+        "UPDATE swarms SET direct_spent_cny=direct_spent_cny+?1, \
+         spent_cny=spent_cny+?1, updated_at_ms=?2 WHERE id=?3",
         params![amount, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    tx.execute(
+        "WITH RECURSIVE ancestors(id) AS ( \
+           SELECT parent_swarm_id FROM swarms WHERE id=?1 AND parent_swarm_id IS NOT NULL \
+           UNION ALL \
+           SELECT s.parent_swarm_id FROM swarms s JOIN ancestors a ON s.id=a.id \
+           WHERE s.parent_swarm_id IS NOT NULL) \
+         UPDATE swarms SET spent_cny=spent_cny+?2,updated_at_ms=?3 \
+         WHERE id IN (SELECT id FROM ancestors)",
+        params![swarm_id, amount, now_ms],
     )
     .map_err(tx_err)?;
     let mut task_paused_by_budget = false;
@@ -8754,6 +9343,16 @@ fn decide_delegation(
             ))
         }
         "reject" => {
+            // Rejection is terminal for the delegated execution: revoke its leases and stop the
+            // whole descendant subtree before releasing the unused reservation.
+            let mut rejected_swarm_ids = vec![child_id.clone()];
+            rejected_swarm_ids.extend(descendant_swarm_ids(tx, &child_id)?);
+            for id in &rejected_swarm_ids {
+                tx.execute("UPDATE task_leases SET status='revoked',ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'", params![now_ms, id]).map_err(tx_err)?;
+                tx.execute("UPDATE tasks SET status='cancelled',lease_id=NULL,updated_at_ms=?1 WHERE swarm_id=?2 AND status NOT IN ('completed','cancelled')", params![now_ms, id]).map_err(tx_err)?;
+                tx.execute("UPDATE swarm_members SET status='stopped',updated_at_ms=?1 WHERE swarm_id=?2 AND status != 'stopped'", params![now_ms, id]).map_err(tx_err)?;
+                tx.execute("UPDATE swarms SET state='cancelled',updated_at_ms=?1 WHERE id=?2 AND state NOT IN ('completed','failed','cancelled')", params![now_ms, id]).map_err(tx_err)?;
+            }
             tx.execute(
                 "UPDATE delegations SET status='rejected',decision_by=?1,decision_reason=?2,\
                  summary=?3,updated_at_ms=?4 WHERE id=?5",
@@ -8953,8 +9552,9 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     )?;
     let reserved: f64 = conn
         .query_row(
-            "SELECT COALESCE(SUM(budget_cny),0) FROM delegations \
-             WHERE parent_swarm_id=?1 AND status IN ('active','rework')",
+            "SELECT COALESCE(SUM(CASE WHEN d.budget_cny>c.spent_cny THEN d.budget_cny-c.spent_cny ELSE 0 END),0) \
+             FROM delegations d JOIN swarms c ON c.id=d.child_swarm_id \
+             WHERE d.parent_swarm_id=?1 AND d.status IN ('active','rework')",
             params![swarm_id],
             |r| r.get(0),
         )
@@ -8965,7 +9565,7 @@ fn budget_status(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                SELECT id FROM swarms WHERE parent_swarm_id=?1 \
                UNION ALL \
                SELECT s.id FROM swarms s JOIN tree t ON s.parent_swarm_id=t.id) \
-             SELECT COALESCE(SUM(spent_cny),0) FROM swarms WHERE id IN (SELECT id FROM tree)",
+             SELECT COALESCE(SUM(direct_spent_cny),0) FROM swarms WHERE id IN (SELECT id FROM tree)",
             params![swarm_id],
             |r| r.get(0),
         )

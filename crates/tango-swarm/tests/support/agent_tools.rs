@@ -56,20 +56,7 @@ fn member_sessions_scope_agent_tools_and_audit_denials() {
         .as_str()
         .unwrap()
         .to_string();
-    let member_b = c
-        .request(
-            "member.add",
-            json!({
-                "swarmId": swarm_id,
-                "role": "implementer",
-                "name": "beta",
-                "capabilities": ["code"],
-            }),
-        )
-        .unwrap()["memberId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    // Dispatch before beta joins: equally timed members are ordered by random UUID.
     let task_a = c
         .request(
             "task.create",
@@ -83,20 +70,12 @@ fn member_sessions_scope_agent_tools_and_audit_denials() {
         .as_str()
         .unwrap()
         .to_string();
-    let second = c
-        .request(
-            "task.create",
-            json!({
-                "swarmId": swarm_id,
-                "title": "beta task",
-                "requiredCapabilities": ["code"],
-            }),
-        )
-        .unwrap()["taskId"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let (lease_a, token_a) = lease_for(&c, &task_a);
+    assert_eq!(c.request("task.get", json!({"taskId": task_a})).unwrap()["task"]["assigneeMemberId"], member_a);
+    let member_b = c.request("member.add", json!({"swarmId": swarm_id,"role":"implementer","name":"beta","capabilities":["code"]})).unwrap()["memberId"].as_str().unwrap().to_string();
+    let second = c
+        .request("task.create", json!({"swarmId": swarm_id,"title":"beta task","requiredCapabilities":["code"]}))
+        .unwrap()["taskId"].as_str().unwrap().to_string();
     let (lease_b, token_b) = lease_for(&c, &second);
 
     // Sessions are bound to one member and the plaintext token is returned once.
