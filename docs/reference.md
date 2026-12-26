@@ -1443,6 +1443,9 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `backupKeep` | 7 | ≥ 1 |
 | `maxConnections` | 32 | > 0; excess connections get `BUSY` |
 | `maxFrameBytes` | 1048576 | 4096..=16 MiB |
+| `upgradeAutoAdopt` | false | When true, an idle Runtime probes `upgradeBinary` (or its replaced executable) for a newer `--version` and prepares adoption on the next idle check |
+| `upgradeBinary` | current executable | Optional candidate executable for idle upgrade adoption |
+| `upgradeCheckSeconds` | 30 | Interval between idle adoption probes; 0 disables probing |
 | `handshakeTimeoutMs` | 2000 | ≥ 100 |
 | `shutdownGraceMs` | 5000 | ≥ 0 |
 | `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
@@ -1487,7 +1490,7 @@ v1 methods: `runtime.status` (`{state,runtimeId,pid,runtimeVersion,protocolVersi
 `events.subscribe` (`{afterSeq?:u64,kinds?:[string]}` → `{subscriptionId,replayThroughSeq}`),
 `events.unsubscribe` (`{subscriptionId}` → `{}`), `backup.create` (`{kind?:"manual"|"auto"}` →
 `{backupId,objectCount,databaseBytes}`), `backup.list`, `backup.verify` (`{backupId}` →
-`{ok,errors,checkedObjects,databaseOk}`), `runtime.prepareUpgrade` (`{targetVersion?}` →
+`{ok,errors,checkedObjects,databaseOk}`), `runtime.upgradeStatus` (`{}` → `{state,drain}`), `runtime.prepareUpgrade` (`{targetVersion?,graceMs?}` →
 `{accepted:true}`, then exit 75) and `runtime.shutdown` (`{graceMs?}` → `{accepted:true}`).
 
 Subscriptions replay `seq > afterSeq` (omitting `afterSeq` starts at the current head, returned as
@@ -2040,12 +2043,22 @@ outrank regular backups at equal timestamps), never removes the last verified ba
 unreferenced backup objects. `restore --backup` builds and verifies a shadow under `restore/`
 without touching live state; `restore --shadow … --activate` refuses to run while a Runtime holds
 `runtime.lock`, re-validates the shadow, preserves the replaced live directory as
-`restore/replaced-*`, migrates if needed and emits `restore.activated`. `upgrade prepare` requires
-an idle runtime, creates a verified `beforeUpgrade` backup, writes `upgrade.json` phase
-`prepared`, and exits 75; the next boot checks protocol compatibility before touching the
-database, runs migrations transactionally with a snapshot rollback on failure (`rolledBack` and
-`upgrade.completed` events) or rejects incompatibly; `upgrade rollback` restores the pre-upgrade
-backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
+`restore/replaced-*`, migrates if needed and emits `restore.activated`. `runtime.prepareUpgrade {targetVersion?,graceMs?}` with active work and `graceMs > 0` enters an
+upgrade drain: all running/created Swarms move to `pause_requested` with the grace deadline, new
+dispatch is blocked while active leases/writers converge to safe points (timeouts revoke leases
+and resume cancelled Swarms on drain timeout), then a checkpoint event is recorded and a verified
+`beforeUpgrade` backup + `upgrade.json` phase `prepared` are written before exit 75. With no
+grace, `upgrade prepare` requires an idle runtime. The next boot checks protocol compatibility
+before touching the database, runs migrations transactionally with a snapshot rollback on failure
+(`rolledBack` and `upgrade.completed` events) or rejects incompatibly; state stays `Migrating`
+with the pre-upgrade snapshot until the new Runtime finishes opening its store and starting the
+Engine (`complete_boot`), so a startup failure after migration restores the snapshot and emits
+`upgrade.startup_failed_rolled_back`. Lease rows carry the Runtime `lease_epoch`: startup bumps the
+epoch, revokes prior active leases (`lease.invalidated_on_restart`, `runtime.epoch_changed`) and
+re-dispatches affected tasks with new fencing tokens; stale leases are rejected with a conflict.
+Idle auto-adopt probes `upgradeBinary`/current executable when enabled, records
+`upgrade.adopted_idle`, prepares the upgrade and exits 75 for the replacement binary to boot.
+`upgrade rollback` restores the pre-upgrade backup offline. The Runtime supervises child process trees cross-platform (Unix `setsid` process
 groups, Windows Job Objects with `KILL_ON_JOB_CLOSE`), journals process lifecycle events through
 the Engine, kills remaining trees during drain, and marks crashed `starting`/`running` rows
 `unknown` with `process.recovered_orphaned` on next start.

@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::{json, Value};
 
-use crate::events::NewEvent;
+use crate::events::{Actor, NewEvent};
 use crate::protocol::{ErrorCode, RpcError};
+use crate::store::{Store, StoreError};
 use crate::util::uuid_v4;
 
 const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
@@ -3080,8 +3081,8 @@ fn schedule_swarm_impl(
         let expires_at_ms = now_ms + DEFAULT_LEASE_TTL_MS;
         tx.execute(
             "INSERT INTO task_leases(lease_id,task_id,swarm_id,member_id,attempt,fencing_token,\
-             expires_at_ms,status,created_at_ms,last_progress_at_ms) \
-             VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?8)",
+             expires_at_ms,status,created_at_ms,last_progress_at_ms,runtime_epoch) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,'active',?8,?8,?9)",
             params![
                 lease_id,
                 task_id,
@@ -3090,7 +3091,8 @@ fn schedule_swarm_impl(
                 new_attempt,
                 next_token,
                 expires_at_ms,
-                now_ms
+                now_ms,
+                runtime_lease_epoch(tx)
             ],
         )
         .map_err(tx_err)?;
@@ -3163,6 +3165,202 @@ fn dispatch(
     ))
 }
 
+pub(crate) fn runtime_lease_epoch(tx: &Transaction<'_>) -> i64 {
+    tx.query_row(
+        "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='lease_epoch'",
+        [],
+        |r| r.get::<_, i64>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+pub(crate) fn begin_upgrade_pauses(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    grace_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<Vec<String>, RpcError> {
+    let ids: Vec<String> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id FROM swarms WHERE state IN ('running','created') \
+                 ORDER BY created_at_ms ASC, id ASC",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(internal)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(internal)?
+    };
+    let deadline = now_ms + grace_ms;
+    for id in &ids {
+        tx.execute(
+            "UPDATE swarms SET state='pause_requested', \
+             pause_requested_at_ms=COALESCE(pause_requested_at_ms,?1), \
+             pause_deadline_at_ms=?2, updated_at_ms=?1 WHERE id=?3",
+            params![now_ms, deadline, id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "swarm.pause_requested",
+            json!({
+                "swarmId": id,
+                "revokedLeases": 0,
+                "cooperative": true,
+                "graceMs": grace_ms,
+                "deadlineAtMs": deadline,
+                "reason": "runtime_upgrade",
+            }),
+        ));
+    }
+    Ok(ids)
+}
+
+pub(crate) fn cancel_upgrade_pauses(
+    tx: &Transaction<'_>,
+    swarm_ids: &[String],
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    for id in swarm_ids {
+        tx.execute(
+            "UPDATE swarms SET state='running', pause_requested_at_ms=NULL, \
+             pause_deadline_at_ms=NULL, updated_at_ms=?1 WHERE id=?2 AND state='pause_requested'",
+            params![now_ms, id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE swarm_members SET status='idle', updated_at_ms=?1 \
+             WHERE swarm_id=?2 AND status='paused'",
+            params![now_ms, id],
+        )
+        .map_err(tx_err)?;
+        tx.execute(
+            "UPDATE tasks SET status='pending', updated_at_ms=?1 \
+             WHERE swarm_id=?2 AND status='paused'",
+            params![now_ms, id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "swarm.pause_cancelled",
+            json!({"swarmId": id, "cancelledAtMs": now_ms, "reason": "upgrade_drain_timeout"}),
+        ));
+    }
+    Ok(())
+}
+
+/// Startup epoch bump: revokes active leases granted by a previous Runtime
+/// generation, resets affected active tasks for re-dispatch (or paused state in
+/// paused swarms), and records diagnostics. Returns number of invalidated leases.
+pub fn begin_runtime_lease_epoch(
+    store: &mut Store,
+    now_ms: i64,
+) -> Result<usize, StoreError> {
+    store.write_tx(Actor::runtime(), now_ms, |tx| {
+        let old_epoch = runtime_lease_epoch(tx);
+        let new_epoch = old_epoch + 1;
+        tx.execute(
+            "INSERT INTO runtime_meta(key,value) VALUES('lease_epoch',?1) \
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![new_epoch.to_string()],
+        )?;
+        struct Row {
+            lease_id: String,
+            task_id: String,
+            swarm_id: String,
+            member_id: String,
+            fencing_token: i64,
+        }
+        let rows: Vec<Row> = {
+            let mut stmt = tx.prepare(
+                "SELECT lease_id,task_id,swarm_id,member_id,fencing_token \
+                 FROM task_leases WHERE status='active' ORDER BY lease_id",
+            )?;
+            let mapped = stmt.query_map([], |r| {
+                Ok(Row {
+                    lease_id: r.get(0)?,
+                    task_id: r.get(1)?,
+                    swarm_id: r.get(2)?,
+                    member_id: r.get(3)?,
+                    fencing_token: r.get(4)?,
+                })
+            })?;
+            mapped.collect::<Result<Vec<_>, _>>()?
+        };
+        let mut events = Vec::new();
+        let mut affected_swarms = std::collections::BTreeSet::new();
+        for row in &rows {
+            affected_swarms.insert(row.swarm_id.clone());
+            tx.execute(
+                "UPDATE task_leases SET status='revoked', ended_at_ms=?1 WHERE lease_id=?2",
+                params![now_ms, row.lease_id],
+            )?;
+            let swarm_state: String = tx
+                .query_row(
+                    "SELECT state FROM swarms WHERE id=?1",
+                    params![row.swarm_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "running".to_string());
+            let next_task_status = match swarm_state.as_str() {
+                "paused" | "pause_requested" => "paused",
+                "cancelled" => "cancelled",
+                _ => "pending",
+            };
+            tx.execute(
+                "UPDATE tasks SET status=?1, assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?2 WHERE id=?3 AND status IN ('assigned','in_progress','review','blocked')",
+                params![next_task_status, now_ms, row.task_id],
+            )?;
+            tx.execute(
+                "UPDATE swarm_members SET status=CASE WHEN ?1='idle' THEN 'idle' ELSE status END, \
+                 updated_at_ms=?2 WHERE id=?3 AND status='busy'",
+                params![if next_task_status == "pending" { "idle" } else { "keep" }, now_ms, row.member_id],
+            )?;
+            events.push(NewEvent::new(
+                "lease.invalidated_on_restart",
+                json!({
+                    "swarmId": row.swarm_id,
+                    "taskId": row.task_id,
+                    "leaseId": row.lease_id,
+                    "memberId": row.member_id,
+                    "fencingToken": row.fencing_token,
+                    "previousEpoch": old_epoch,
+                    "runtimeEpoch": new_epoch,
+                    "taskStatus": next_task_status,
+                    "reason": "runtime epoch changed across restart/upgrade",
+                }),
+            ));
+        }
+        if !events.is_empty() {
+            events.push(NewEvent::new(
+                "runtime.epoch_changed",
+                json!({
+                    "previousEpoch": old_epoch,
+                    "runtimeEpoch": new_epoch,
+                    "invalidatedLeases": rows.len(),
+                }),
+            ));
+        }
+        for swarm_id in affected_swarms {
+            let swarm_state: String = tx
+                .query_row(
+                    "SELECT state FROM swarms WHERE id=?1",
+                    params![swarm_id],
+                    |r| r.get(0),
+                )
+                .unwrap_or_else(|_| "paused".to_string());
+            if matches!(swarm_state.as_str(), "running" | "created") {
+                let _ = schedule_swarm(tx, &swarm_id, now_ms, &mut events);
+            }
+        }
+        Ok((rows.len(), events))
+    })
+}
+
 struct ActiveLease {
     lease_id: String,
     task_id: String,
@@ -3173,6 +3371,7 @@ struct ActiveLease {
     expires_at_ms: i64,
     task_status: String,
     assignee: Option<String>,
+    runtime_epoch: i64,
 }
 
 fn validate_lease(
@@ -3184,7 +3383,7 @@ fn validate_lease(
     let row = tx
         .query_row(
             "SELECT l.lease_id,l.task_id,l.swarm_id,l.member_id,l.attempt,l.fencing_token,l.expires_at_ms,\
-             t.status,t.assignee_member_id \
+             t.status,t.assignee_member_id,l.runtime_epoch \
              FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.lease_id=?1",
             params![lease_id],
             |r| {
@@ -3198,6 +3397,7 @@ fn validate_lease(
                     expires_at_ms: r.get(6)?,
                     task_status: r.get(7)?,
                     assignee: r.get(8)?,
+                    runtime_epoch: r.get(9)?,
                 })
             },
         )
@@ -3216,6 +3416,9 @@ fn validate_lease(
     }
     if row.fencing_token != fencing_token {
         return Err(conflict("stale lease fencing token"));
+    }
+    if row.runtime_epoch != runtime_lease_epoch(tx) {
+        return Err(conflict("stale runtime epoch lease; re-acquire a new lease"));
     }
     if now_ms > row.expires_at_ms {
         tx.execute(
@@ -4489,7 +4692,8 @@ fn takeover_task(
     let expires_at_ms = now_ms + DEFAULT_LEASE_TTL_MS;
     tx.execute(
         "INSERT INTO task_leases(lease_id,task_id,swarm_id,member_id,attempt,fencing_token,\
-         expires_at_ms,workspace,status,created_at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'active',?9)",
+         expires_at_ms,workspace,status,created_at_ms,runtime_epoch) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'active',?9,?10)",
         params![
             new_lease_id,
             task_id,
@@ -4499,7 +4703,8 @@ fn takeover_task(
             new_token,
             expires_at_ms,
             workspace,
-            now_ms
+            now_ms,
+            runtime_lease_epoch(tx)
         ],
     )
     .map_err(tx_err)?;

@@ -543,11 +543,12 @@ fn migration_v8_to_v9_rolls_up_existing_nested_costs() {
     .unwrap()
     .expect("pending upgrade handled");
     assert_eq!(outcome.result, BootUpgradeResult::Migrated);
+    tango_swarm::upgrade::complete_boot(&root, "0.4.0", 650).unwrap();
     let db = Store::open_readonly(&root.db_path()).unwrap();
     assert_eq!(
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        10
+        11
     );
     let costs = |id: &str| -> (f64, f64) {
         db.query_row(

@@ -64,6 +64,13 @@ pub struct SwarmConfig {
     pub global_max_concurrency: u64,
     pub max_recursion_depth: i64,
     pub stall_timeout_ms: i64,
+    /// When true, an idle Runtime probes `upgradeBinary` (or its own replaced
+    /// executable) and prepares adoption of a newer version.
+    pub upgrade_auto_adopt: bool,
+    /// Optional candidate executable for idle upgrade adoption.
+    pub upgrade_binary: Option<PathBuf>,
+    /// How often idle adoption probes the candidate binary; 0 disables probing.
+    pub upgrade_check_seconds: u64,
 }
 
 impl Default for SwarmConfig {
@@ -84,6 +91,9 @@ impl Default for SwarmConfig {
             global_max_concurrency: 0,
             max_recursion_depth: 3,
             stall_timeout_ms: 600_000,
+            upgrade_auto_adopt: false,
+            upgrade_binary: None,
+            upgrade_check_seconds: 30,
         }
     }
 }

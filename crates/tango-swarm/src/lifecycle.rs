@@ -568,6 +568,8 @@ pub struct ServerOptions {
     pub subscription_limits: SubscriptionLimits,
     /// Overrides `backup_every_minutes` for tests and deterministic scheduling.
     pub auto_backup_interval: Option<Duration>,
+    /// Overrides `upgrade_check_seconds` for idle upgrade adoption tests.
+    pub upgrade_check_interval: Option<Duration>,
 }
 
 impl ServerOptions {
@@ -579,6 +581,7 @@ impl ServerOptions {
             exit_code_channel: None,
             subscription_limits: SubscriptionLimits::default(),
             auto_backup_interval: None,
+            upgrade_check_interval: None,
         }
     }
 }
@@ -1057,6 +1060,14 @@ fn run_server(
                 json!({ "count": recovered.len() }),
             );
         }
+        let invalidated = crate::collab::begin_runtime_lease_epoch(&mut store, now_ms())
+            .map_err(|e| ServerError::Store(format!("lease epoch bump failed: {e}")))?;
+        if invalidated > 0 {
+            log.info(
+                "runtime.leases_invalidated_on_restart",
+                json!({ "count": invalidated }),
+            );
+        }
 
         // 6. Bind IPC.
         let listener = PlatformListener::bind(&endpoint)
@@ -1117,7 +1128,14 @@ fn run_server(
             opts.config.risk_policy.clone(),
             opts.config.model_proxy.clone(),
             opts.config.max_frame_bytes,
+            opts.config.upgrade_auto_adopt,
+            opts.config.upgrade_binary.clone(),
+            opts.upgrade_check_interval.unwrap_or_else(|| {
+                Duration::from_secs(opts.config.upgrade_check_seconds)
+            }),
         )?;
+        crate::upgrade::complete_boot(&root, env!("CARGO_PKG_VERSION"), now_ms())
+            .map_err(|e| ServerError::Upgrade(e.to_string()))?;
         if let Ok(backups) = list_backups(&root) {
             if let Some(latest) = backups
                 .iter()
@@ -1369,6 +1387,8 @@ fn spawn_lease_sweeper(engine: EngineHandle, signal: Arc<ShutdownSignal>) -> Joi
             engine.process_integration_queue();
             engine.schedule_fair_share();
             engine.archive_completed_swarms();
+            engine.advance_upgrade_drain();
+            engine.maybe_auto_adopt_upgrade();
             std::thread::sleep(Duration::from_millis(200));
         })
         .expect("spawn lease sweeper")

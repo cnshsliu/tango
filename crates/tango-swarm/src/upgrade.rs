@@ -47,6 +47,10 @@ pub struct UpgradeState {
     pub created_at_ms: i64,
     #[serde(default)]
     pub error: Option<String>,
+    /// Snapshot kept until the new Runtime finishes starting; used to recover
+    /// from a startup failure after migration committed.
+    #[serde(default)]
+    pub rollback_snapshot: Option<String>,
 }
 
 impl UpgradeState {
@@ -60,6 +64,7 @@ pub enum BootUpgradeResult {
     Migrated,
     AlreadyCurrent,
     NeverStarted,
+    RecoveredStartupFailure,
 }
 
 #[derive(Debug, Clone)]
@@ -236,6 +241,7 @@ pub fn prepare_upgrade(
         pre_upgrade_backup_id: summary.id,
         created_at_ms: now_ms,
         error: None,
+        rollback_snapshot: None,
     };
     write_state_atomic(root, &state)?;
     Ok(state)
@@ -333,7 +339,45 @@ pub fn run_pending_boot(
                 state: Some(state),
             }))
         }
-        UpgradePhase::Prepared | UpgradePhase::Migrating => {}
+        UpgradePhase::Migrating => {
+            // A previous boot migrated successfully but never completed startup.
+            // Restore the pre-upgrade snapshot and let the old runtime boot.
+            if let Some(snapshot_name) = state.rollback_snapshot.clone() {
+                let snapshot = root.restore_dir().join(&snapshot_name);
+                restore_snapshot(root, &snapshot)?;
+                let _ = std::fs::remove_dir_all(&snapshot);
+                state.phase = UpgradePhase::RolledBack;
+                state.error = Some(
+                    "runtime startup did not complete after migration; restored pre-upgrade snapshot"
+                        .into(),
+                );
+                state.rollback_snapshot = None;
+                let _ = write_state_atomic(root, &state);
+                let schema = disk_schema_version(&root.db_path()).unwrap_or(0);
+                if schema > 0 && root.db_path().exists() {
+                    if let Ok(mut store) = Store::open(&root.db_path(), schema.max(schema)) {
+                        let _ = store.write_tx(Actor::runtime(), now_ms, |_| {
+                            Ok((
+                                (),
+                                vec![NewEvent::new(
+                                    "upgrade.startup_failed_rolled_back",
+                                    serde_json::json!({
+                                        "fromRuntimeVersion": state.from_runtime_version,
+                                        "targetRuntimeVersion": state.target_runtime_version,
+                                        "backupId": state.pre_upgrade_backup_id,
+                                    }),
+                                )],
+                            ))
+                        });
+                    }
+                }
+                return Ok(Some(BootUpgradeOutcome {
+                    result: BootUpgradeResult::RecoveredStartupFailure,
+                    state: Some(state),
+                }));
+            }
+        }
+        UpgradePhase::Prepared => {}
     }
     if !supported_protocols.contains(&state.protocol_version) {
         return Err(UpgradeError::UnsupportedProtocol {
@@ -412,30 +456,22 @@ pub fn run_pending_boot(
         let supported = target_schema.max(current_schema);
         let mut store = Store::open(&root.db_path(), supported)?;
         store.migrate_with(migrations)?;
-        store.write_tx(Actor::runtime(), now_ms, |_| {
-            Ok((
-                (),
-                vec![NewEvent::new(
-                    "upgrade.completed",
-                    serde_json::json!({
-                        "fromRuntimeVersion": state.from_runtime_version,
-                        "targetRuntimeVersion": runtime_version,
-                        "fromSchemaVersion": state.from_schema_version,
-                        "schemaVersion": target_schema,
-                        "backupId": state.pre_upgrade_backup_id,
-                    }),
-                )],
-            ))
-        })?;
         Ok(())
     })();
 
     match migration_result {
         Ok(()) => {
-            state.phase = UpgradePhase::Completed;
-            let _ = write_state_atomic(root, &state);
-            let _ = std::fs::remove_file(root.upgrade_state());
-            let _ = std::fs::remove_dir_all(&snapshot);
+            // Keep Migrating + snapshot until `complete_boot` confirms that the
+            // new Runtime finished starting; a crash before that is rolled back
+            // on the next boot.
+            state.phase = UpgradePhase::Migrating;
+            state.rollback_snapshot = Some(
+                snapshot
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            write_state_atomic(root, &state)?;
             Ok(Some(BootUpgradeOutcome {
                 result: BootUpgradeResult::Migrated,
                 state: Some(state),
@@ -480,6 +516,97 @@ pub fn run_pending_boot(
                 }
             }
         }
+    }
+}
+
+/// Called by the lifecycle thread after the new Runtime has opened its store,
+/// bound IPC and written runtime metadata. Only then is the upgrade committed.
+pub fn complete_boot(
+    root: &SwarmRoot,
+    runtime_version: &str,
+    now_ms: i64,
+) -> Result<(), UpgradeError> {
+    let Some(mut state) = read_state(root)? else {
+        return Ok(());
+    };
+    if state.phase != UpgradePhase::Migrating {
+        return Ok(());
+    }
+    if root.db_path().exists() {
+        let schema = disk_schema_version(&root.db_path())?;
+        let mut store = Store::open(&root.db_path(), schema)?;
+        store.write_tx(Actor::runtime(), now_ms, |_| {
+            Ok((
+                (),
+                vec![NewEvent::new(
+                    "upgrade.completed",
+                    serde_json::json!({
+                        "fromRuntimeVersion": state.from_runtime_version,
+                        "targetRuntimeVersion": runtime_version,
+                        "fromSchemaVersion": state.from_schema_version,
+                        "schemaVersion": schema,
+                        "backupId": state.pre_upgrade_backup_id,
+                    }),
+                )],
+            ))
+        })?;
+    }
+    if let Some(snapshot_name) = state.rollback_snapshot.take() {
+        let snapshot = root.restore_dir().join(snapshot_name);
+        let _ = std::fs::remove_dir_all(snapshot);
+    }
+    state.phase = UpgradePhase::Completed;
+    let _ = write_state_atomic(root, &state);
+    let _ = std::fs::remove_file(root.upgrade_state());
+    Ok(())
+}
+
+/// Extracts a semantic version token from `--version` output (for example
+/// `tango-swarm-runtime 0.4.0` or `{"version":"0.4.0"}`).
+pub fn parse_version_output(output: &str) -> Option<String> {
+    for part in output.split(|c: char| {
+        !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    }) {
+        let candidate = part.trim_matches(|c: char| !c.is_ascii_digit());
+        let numeric = candidate
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+            .count();
+        if numeric >= 2 && candidate.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+/// Probes a candidate binary path (typically the installed/replaced Tango
+/// distribution or explicit `upgradeBinary`); returns its newer version when
+/// adoption is warranted.
+pub fn probe_newer_binary(
+    candidate: &Path,
+    current_version: &str,
+) -> Result<Option<String>, UpgradeError> {
+    if !candidate.exists() {
+        return Ok(None);
+    }
+    let output = std::process::Command::new(candidate)
+        .arg("--version")
+        .output()?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let Some(version) = parse_version_output(&combined) else {
+        return Ok(None);
+    };
+    if version_less(current_version, &version) {
+        Ok(Some(version))
+    } else {
+        Ok(None)
     }
 }
 

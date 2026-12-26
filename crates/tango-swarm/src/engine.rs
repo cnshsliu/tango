@@ -34,7 +34,7 @@ use crate::protocol::{
 use crate::server::ConnectionHandle;
 use crate::store::{Store, StoreError};
 use crate::supervisor::{ProcessJournalOp, ProcessState, SpawnedProcess, StopOutcome, Supervisor};
-use crate::upgrade::{prepare_upgrade, UpgradeState, EXIT_UPGRADE_RESTART};
+use crate::upgrade::{prepare_upgrade, probe_newer_binary, read_state as read_upgrade_state, UpgradeState, EXIT_UPGRADE_RESTART};
 use crate::util::now_ms;
 
 pub const CAPABILITIES: &[&str] = &["events", "backup", "upgrade", "swarm"];
@@ -365,6 +365,8 @@ pub enum EngineMsg {
     ScheduleFairShare {
         done: Sender<Result<usize, String>>,
     },
+    AdvanceUpgradeDrain,
+    MaybeAutoAdoptUpgrade,
     ArchiveCompleted {
         done: Sender<Result<usize, String>>,
     },
@@ -511,6 +513,14 @@ impl EngineHandle {
         }
     }
 
+    pub fn advance_upgrade_drain(&self) {
+        let _ = self.tx.send(EngineMsg::AdvanceUpgradeDrain);
+    }
+
+    pub fn maybe_auto_adopt_upgrade(&self) {
+        let _ = self.tx.send(EngineMsg::MaybeAutoAdoptUpgrade);
+    }
+
     /// Executes a dashboard/UI protocol method through the Engine thread.
     pub fn dashboard_call(&self, method: &str, params: Value) -> Result<Value, RpcError> {
         let (reply, rx) = mpsc::channel();
@@ -588,6 +598,9 @@ impl Engine {
         risk_policy: crate::config::RiskPolicy,
         model_proxy: Option<crate::config::ModelProxyConfig>,
         max_frame_bytes: usize,
+        upgrade_auto_adopt: bool,
+        upgrade_binary: Option<PathBuf>,
+        upgrade_check_interval: Duration,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -616,6 +629,11 @@ impl Engine {
                     cancelled: HashSet::new(),
                     active: HashSet::new(),
                     supervisor: None,
+                    pending_upgrade: None,
+                    upgrade_auto_adopt,
+                    upgrade_binary,
+                    upgrade_check_interval,
+                    last_upgrade_check: Instant::now(),
                 };
                 let _ = ready_tx.send(());
                 core.run(rx);
@@ -904,6 +922,13 @@ struct PendingJob {
     mutating: bool,
 }
 
+struct PendingUpgradeDrain {
+    target_version: String,
+    grace_ms: i64,
+    deadline_at_ms: i64,
+    paused_swarms: Vec<String>,
+}
+
 struct EngineCore {
     root: SwarmRoot,
     store: Option<Store>,
@@ -924,6 +949,11 @@ struct EngineCore {
     cancelled: HashSet<(u64, String)>,
     active: HashSet<(u64, String)>,
     supervisor: Option<Arc<Supervisor>>,
+    pending_upgrade: Option<PendingUpgradeDrain>,
+    upgrade_auto_adopt: bool,
+    upgrade_binary: Option<PathBuf>,
+    upgrade_check_interval: Duration,
+    last_upgrade_check: Instant,
 }
 
 impl EngineCore {
@@ -1029,6 +1059,12 @@ impl EngineCore {
                 EngineMsg::ProcessIntegrationQueue { done } => {
                     let result = self.process_integration_queue();
                     let _ = done.send(result);
+                }
+                EngineMsg::AdvanceUpgradeDrain => {
+                    self.advance_upgrade_drain();
+                }
+                EngineMsg::MaybeAutoAdoptUpgrade => {
+                    self.maybe_auto_adopt_upgrade();
                 }
                 EngineMsg::ScheduleFairShare { done } => {
                     let result = self.schedule_fair_share();
@@ -1226,6 +1262,20 @@ impl EngineCore {
                         ))
                     }
                 };
+                let grace_ms = match params.get("graceMs") {
+                    None | Some(Value::Null) => 0i64,
+                    Some(value) => match value.as_i64() {
+                        Some(ms) if (0..=86_400_000).contains(&ms) => ms,
+                        _ => {
+                            return Handled::Response(Response::err(
+                                id,
+                                RpcError::invalid_request(
+                                    "graceMs must be an integer in 0..=86400000",
+                                ),
+                            ))
+                        }
+                    },
+                };
                 // This request itself counts as one active mutation.
                 let busy = self.shared.active_mutations.load(Ordering::SeqCst) > 1
                     || self.shared.active_backups.load(Ordering::SeqCst) > 0
@@ -1236,17 +1286,95 @@ impl EngineCore {
                         .unwrap_or(false)
                     || self.shared.active_processes.load(Ordering::SeqCst) > 0
                     || self.shared.active_subscriptions.load(Ordering::SeqCst) > 0
-                    || self.has_active_process_rows();
+                    || self.has_active_process_rows()
+                    || self.has_active_task_work();
                 if busy {
+                    if grace_ms > 0 && self.pending_upgrade.is_none() {
+                        let now = now_ms();
+                        let mut drain_error: Option<RpcError> = None;
+                        let deadline_at_ms = now + grace_ms;
+                        let result = self.commit_write(Actor::runtime(), now, |tx| {
+                            let mut events = Vec::new();
+                            match crate::collab::begin_upgrade_pauses(tx, now, grace_ms, &mut events) {
+                                Ok(paused) => Ok((paused, events)),
+                                Err(error) => {
+                                    drain_error = Some(error);
+                                    Err(StoreError::Invalid("upgrade drain rejected".into()))
+                                }
+                            }
+                        });
+                        match result {
+                            Ok((paused_swarms, records)) => {
+                                self.pending_upgrade = Some(PendingUpgradeDrain {
+                                    target_version,
+                                    grace_ms,
+                                    deadline_at_ms,
+                                    paused_swarms: paused_swarms.clone(),
+                                });
+                                let checkpoint = NewEvent::new(
+                                    "upgrade.drain_started",
+                                    json!({
+                                        "graceMs": grace_ms,
+                                        "deadlineAtMs": deadline_at_ms,
+                                        "pausedSwarmIds": paused_swarms,
+                                    }),
+                                );
+                                let _ = self.commit_event(Actor::runtime(), checkpoint, now);
+                                let _ = records;
+                                return Handled::Response(Response::ok(
+                                    id,
+                                    json!({
+                                        "accepted": true,
+                                        "phase": "draining",
+                                        "graceMs": grace_ms,
+                                        "deadlineAtMs": deadline_at_ms,
+                                        "pausedSwarmIds": paused_swarms,
+                                    }),
+                                ));
+                            }
+                            Err(_) => {
+                                if let Some(error) = drain_error {
+                                    return Handled::Response(Response::err(id, error));
+                                }
+                                return Handled::Response(Response::err(
+                                    id,
+                                    RpcError::new(ErrorCode::Internal, "upgrade drain failed"),
+                                ));
+                            }
+                        }
+                    }
                     return Handled::Response(Response::err(
                         id,
                         RpcError::new(ErrorCode::Busy, "runtime is not idle for upgrade"),
                     ));
                 }
-                match self.start_upgrade_job(target_version, conn.clone(), id.to_string()) {
+                match self.start_upgrade_job(
+                    target_version,
+                    Some(conn.clone()),
+                    Some(id.to_string()),
+                ) {
                     Ok(()) => Handled::Deferred,
                     Err(error) => Handled::Response(Response::err(id, error)),
                 }
+            }
+            "runtime.upgradeStatus" => {
+                let state = read_upgrade_state(&self.root).ok().flatten();
+                let draining = self.pending_upgrade.as_ref().map(|pending| {
+                    json!({
+                        "phase": "draining",
+                        "targetVersion": pending.target_version,
+                        "graceMs": pending.grace_ms,
+                        "deadlineAtMs": pending.deadline_at_ms,
+                        "pausedSwarmIds": pending.paused_swarms,
+                    })
+                });
+                Handled::Response(Response::ok(
+                    id,
+                    json!({
+                        "state": state.map(|state| state.to_json()),
+                        "drain": draining,
+                    }),
+                ))
             }
             "worker.spawn" => match self.start_worker_spawn(conn, id, params) {
                 Ok(()) => Handled::Deferred,
@@ -1552,6 +1680,159 @@ impl EngineCore {
         matches!(count, Ok(n) if n > 0)
     }
 
+    fn has_active_task_work(&self) -> bool {
+        let conn = self.store().connection();
+        let active_leases: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_leases WHERE status='active'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        let active_writers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM task_writers WHERE ended_at_ms IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        active_leases > 0 || active_writers > 0
+    }
+
+    fn idle_for_upgrade(&self) -> bool {
+        self.shared.active_mutations.load(Ordering::SeqCst) <= 1
+            && self.shared.active_backups.load(Ordering::SeqCst) == 0
+            && self
+                .supervisor
+                .as_ref()
+                .map(|s| s.active_count() == 0)
+                .unwrap_or(true)
+            && self.shared.active_processes.load(Ordering::SeqCst) == 0
+            && !self.has_active_process_rows()
+            && !self.has_active_task_work()
+    }
+
+    fn advance_upgrade_drain(&mut self) {
+        let Some(pending) = self.pending_upgrade.as_ref() else {
+            return;
+        };
+        let busy = self.has_active_task_work()
+            || self
+                .supervisor
+                .as_ref()
+                .map(|s| s.active_count() > 0)
+                .unwrap_or(false)
+            || self.shared.active_processes.load(Ordering::SeqCst) > 0
+            || self.has_active_process_rows()
+            || self.shared.active_backups.load(Ordering::SeqCst) > 0;
+        let now = now_ms();
+        if busy {
+            if now >= pending.deadline_at_ms {
+                let paused_swarms = pending.paused_swarms.clone();
+                let event = NewEvent::new(
+                    "upgrade.drain_timeout",
+                    json!({
+                        "targetVersion": pending.target_version,
+                        "graceMs": pending.grace_ms,
+                        "deadlineAtMs": pending.deadline_at_ms,
+                    }),
+                );
+                let mut resume_events = Vec::new();
+                let result = self.commit_write(Actor::runtime(), now, |tx| {
+                    crate::collab::cancel_upgrade_pauses(tx, &paused_swarms, now, &mut resume_events)
+                        .map_err(|_| StoreError::Invalid("upgrade drain resume rejected".into()))?;
+                    Ok(((), resume_events))
+                });
+                let _ = result;
+                let _ = self.commit_event(Actor::runtime(), event, now);
+                self.pending_upgrade = None;
+            }
+            return;
+        }
+        let Some(pending) = self.pending_upgrade.take() else {
+            return;
+        };
+        let checkpoint = NewEvent::new(
+            "upgrade.checkpoint_recorded",
+            json!({
+                "targetVersion": pending.target_version,
+                "graceMs": pending.grace_ms,
+                "pausedSwarmIds": pending.paused_swarms,
+                "activeLeases": 0,
+                "activeWriters": 0,
+                "activeProcesses": 0,
+            }),
+        );
+        let _ = self.commit_event(Actor::runtime(), checkpoint, now);
+        if let Err(error) =
+            self.start_upgrade_job(pending.target_version.clone(), None, None)
+        {
+            self.log.warn(
+                "upgrade.drain_prepare_failed",
+                json!({ "error": error.message }),
+            );
+        }
+    }
+
+    fn maybe_auto_adopt_upgrade(&mut self) {
+        if !self.upgrade_auto_adopt
+            || self.upgrade_check_interval.is_zero()
+            || self.pending_upgrade.is_some()
+            || self.last_upgrade_check.elapsed() < self.upgrade_check_interval
+        {
+            return;
+        }
+        self.last_upgrade_check = Instant::now();
+        if read_upgrade_state(&self.root).ok().flatten().is_some() {
+            return;
+        }
+        let candidate = self
+            .upgrade_binary
+            .clone()
+            .or_else(|| std::env::current_exe().ok());
+        let Some(candidate) = candidate else {
+            return;
+        };
+        let Ok(Some(target_version)) =
+            probe_newer_binary(&candidate, &self.shared.runtime_version)
+        else {
+            return;
+        };
+        if !self.idle_for_upgrade() {
+            return;
+        }
+        let now = now_ms();
+        match prepare_upgrade(
+            &self.root,
+            &target_version,
+            true,
+            now,
+            &self.shared.runtime_version,
+            self.shared.schema_version,
+        ) {
+            Ok(state) => {
+                let event = NewEvent::new(
+                    "upgrade.adopted_idle",
+                    json!({
+                        "fromRuntimeVersion": self.shared.runtime_version,
+                        "targetRuntimeVersion": state.target_runtime_version,
+                        "backupId": state.pre_upgrade_backup_id,
+                        "binary": candidate.display().to_string(),
+                    }),
+                );
+                let _ = self.commit_event(Actor::runtime(), event, now);
+                self.shared.start_draining();
+                self.signal.request(None, EXIT_UPGRADE_RESTART);
+            }
+            Err(error) => {
+                self.log.warn(
+                    "upgrade.auto_adopt_failed",
+                    json!({ "error": error.to_string() }),
+                );
+            }
+        }
+    }
+
     fn handle_process_journal(&mut self, op: ProcessJournalOp) -> Result<(), String> {
         let now = now_ms();
         match op {
@@ -1656,18 +1937,20 @@ impl EngineCore {
     fn start_upgrade_job(
         &mut self,
         target_version: String,
-        conn: ConnectionHandle,
-        request_id: String,
+        conn: Option<ConnectionHandle>,
+        request_id: Option<String>,
     ) -> Result<(), RpcError> {
         self.next_job_id = self.next_job_id.wrapping_add(1);
         let job_id = self.next_job_id;
+        let conn_id = conn.as_ref().map(|connection| connection.id());
+        let mutating = request_id.is_some();
         let pending = PendingJob {
-            conn_id: Some(conn.id()),
-            conn: Some(conn),
-            request_id: Some(request_id),
+            conn_id,
+            conn,
+            request_id,
             cancel: None,
             backup: false,
-            mutating: true,
+            mutating,
         };
         self.pending_jobs.insert(job_id, pending);
         let root = self.root.clone();
