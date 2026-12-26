@@ -70,8 +70,36 @@ pub fn builtin_templates() -> Vec<TeamTemplate> {
                 capabilities: vec!["review".into()],
             },
         ],
-    }]
-}
+    },
+    TeamTemplate {
+        id: "research-analysis".into(),
+        version: 1,
+        source: "builtin".into(),
+        name: "Research and analysis team".into(),
+        description: "Researcher, analyst and independent reviewer for market, competitor and document analysis without Git.".into(),
+        tags: ["research", "analysis", "market", "competitor", "调研", "分析", "竞品", "市场"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        topology: "adaptiveHybrid".into(),
+        max_concurrency: 2,
+        max_attempts: 3,
+        suggested_budget_cny: 20.0,
+        auto_plan: false,
+        roles: vec![
+            TemplateRole {
+                role: "researcher".into(),
+                name: "researcher".into(),
+                capabilities: vec!["research".into()],
+            },
+            TemplateRole {
+                role: "analyst".into(),
+                name: "analyst".into(),
+                capabilities: vec!["analysis".into(), "review".into()],
+            },
+        ],
+    },
+]}
 
 fn recommend_from<'a>(templates: &'a [TeamTemplate], goal: &str) -> Option<&'a TeamTemplate> {
     let lower = goal.to_lowercase();
@@ -368,6 +396,48 @@ pub fn template_json(template: &TeamTemplate) -> Value {
         "autoPlan": template.auto_plan,
         "roles": template.roles.iter().map(role_json).collect::<Vec<_>>(),
     })
+}
+
+pub fn export_template(templates: &[TeamTemplate], id: &str, version: Option<i64>) -> Result<Value, String> {
+    let template = get_template_from(templates, id, version)
+        .ok_or_else(|| format!("template {id} not found"))?;
+    Ok(json!({
+        "template": template_json(&template),
+        "exportedAtMs": crate::util::now_ms(),
+        "metadataOnly": true,
+    }))
+}
+
+/// Imports a sanitized template document into `<root>/templates` after the
+/// same deny-unknown-fields validation used for project/user files; permission
+/// expansion fields are rejected and never written.
+pub fn import_template(root: &SwarmRoot, value: &Value) -> Result<TeamTemplate, String> {
+    let mut normalized = value.clone();
+    if let Some(map) = normalized.as_object_mut() {
+        map.remove("source");
+        map.remove("exportedAtMs");
+    }
+    let text = serde_json::to_string(&normalized).map_err(|e| e.to_string())?;
+    let parsed: TemplateFile = serde_json::from_str(&text)
+        .map_err(|e| format!("invalid template document: {e}"))?;
+    if parsed.id.trim().is_empty() || parsed.id.len() > 64 || !parsed.id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
+        return Err("template id must be 1..=64 safe characters".into());
+    }
+    if parsed.version <= 0 || parsed.roles.is_empty() {
+        return Err("template requires positive version and roles".into());
+    }
+    // Reuse file parser validation by writing to a temporary JSON then loading.
+    let dir = root.path().join("templates");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let _ = crate::paths::restrict_root_permissions(&dir);
+    let final_path = dir.join(format!("{}-v{}.json", parsed.id, parsed.version));
+    let tmp_path = dir.join(format!(".tmp-{}-{}", parsed.id, crate::util::uuid_v4()));
+    std::fs::write(&tmp_path, serde_json::to_vec_pretty(&normalized).unwrap_or_default())
+        .map_err(|e| e.to_string())?;
+    let _ = crate::paths::restrict_file_permissions(&tmp_path, 0o600);
+    let template = parse_template_file(&tmp_path, "user")?;
+    std::fs::rename(&tmp_path, &final_path).map_err(|e| e.to_string())?;
+    Ok(template)
 }
 
 pub fn list_json(templates: &[TeamTemplate]) -> Value {

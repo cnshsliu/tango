@@ -336,6 +336,8 @@
 - **025 Action Ledger**：`action.begin` 支持 `compensationFor` 关联补偿 action；`action.update` 校验状态转换；broker/model 传输失败记录 `unknown`；Runtime 启动时把遗留 `dispatched` 对账为 `unknown` 并发出 `action.reconciled_unknown`。新增重启对账/补偿链接测试（`governance.rs`）。
 - **012 团队预算**：`swarm.setBudget` 提高额度时重新调度等待任务，`swarm.budget_changed` 记录 `changedBy`/`reason`；新增团队预算耗尽阻断派工、top-up 恢复派工测试（`governance.rs`）。
 - **027 归档**：归档文档补齐审批、交接包、Action Ledger 与关键决策事件（goal/proposal/dispute/approval/handoff）。仍缺 prune/team.delete 的引用对象回收与 archive restore-to-execution。
+- **022 模板**：新增内置 `research-analysis` 非代码团队模板，新增 `template.export`（仅元数据）与 `template.import`（严格校验并拒绝权限扩张字段）；补自动匹配与导出/导入测试。
+- **036 续租校验**：`lease.renew` 检查硬预算、成员状态与任务所需能力，失败拒绝续租。
 - **027 对象引用**：交付物/归档/团队经验登记 `object_refs`，`archive.prune`/`team.delete` 释放引用并触发 CAS GC，降级归档拒绝 prune。
 - **036/039**：停滞检测新增 `member.heartbeat_lost`；model proxy 对 429/503 做最多 3 次有界退避重试（单上游，无未授权模型切换）。
 - **017/035**：`task.review` 要求 reviewer 具备 reviewer/evaluator 角色或 `review` 能力（implementer 无 review 能力拒绝）；macOS sandbox-exec / Linux bwrap 测试新增 loopback 出站连接阻塞探针（`net-probe.txt=blocked`）。

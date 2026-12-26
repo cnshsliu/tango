@@ -42,6 +42,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "secret.list"
             | "template.list"
             | "template.get"
+            | "template.export"
             | "archive.list"
             | "archive.get"
             | "archive.export"
@@ -77,6 +78,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "delegation.decide"
             | "archive.prune"
             | "archive.restore"
+            | "template.import"
             | "team.promote"
             | "team.apply"
             | "team.delete"
@@ -546,6 +548,7 @@ pub fn handle(
         "delegation.decide" => decide_delegation(tx, params, now_ms),
         "archive.prune" => prune_archive(tx, root, params, now_ms),
         "archive.restore" => restore_archive_cmd(tx, root, params, now_ms),
+        "template.import" => import_template_cmd(params, root, now_ms),
         "team.promote" => promote_team_cmd(tx, root, params, now_ms),
         "team.apply" => apply_team_cmd(tx, root, params, now_ms),
         "team.delete" => delete_team_cmd(tx, root, params, now_ms),
@@ -696,6 +699,19 @@ pub fn query(
             let project = opt_str(object, "projectRoot");
             let catalog = crate::templates::load_catalog(root, project).map_err(invalid)?;
             Ok(crate::templates::list_json(&catalog))
+        }
+        "template.export" => {
+            let object = obj(params)?;
+            let id = object
+                .get("templateId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| invalid("templateId must be a non-empty string"))?;
+            let version = object.get("version").and_then(Value::as_i64);
+            let project = opt_str(object, "projectRoot");
+            let catalog = crate::templates::load_catalog(root, project).map_err(invalid)?;
+            crate::templates::export_template(&catalog, id, version)
+                .map_err(|e| not_found(e))
         }
         "template.get" => {
             let object = obj(params)?;
@@ -3917,6 +3933,46 @@ fn renew_lease(
             |r| r.get(0),
         )
         .map_err(internal)?;
+    let (budget, spent): (f64, f64) = tx
+        .query_row(
+            "SELECT budget_cny,spent_cny FROM swarms WHERE id=?1",
+            params![lease.swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(internal)?;
+    if budget > 0.0 && spent >= budget - 1e-9 {
+        return Err(conflict("swarm budget exhausted; lease will not be renewed"));
+    }
+    let required_json: Option<String> = tx
+        .query_row(
+            "SELECT required_capabilities_json FROM tasks WHERE id=?1",
+            params![lease.task_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .flatten();
+    let member_caps_json: Option<String> = tx
+        .query_row(
+            "SELECT capabilities_json FROM swarm_members WHERE id=?1 AND status!='stopped'",
+            params![lease.member_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let (Some(required_json), Some(member_caps_json)) =
+        (required_json.as_deref(), member_caps_json.as_deref())
+    {
+        let required: Vec<String> = serde_json::from_str(required_json).unwrap_or_default();
+        let granted: Vec<String> = serde_json::from_str(member_caps_json).unwrap_or_default();
+        if required.iter().any(|cap| !granted.contains(cap)) {
+            return Err(conflict(
+                "member no longer holds required task capabilities; lease not renewed",
+            ));
+        }
+    } else if member_caps_json.is_none() {
+        return Err(conflict("lease member is stopped or missing"));
+    }
     if swarm_state_name == "pause_requested" {
         // A pause request stops extending write authority; the lease remains usable only
         // until its existing expiry or the cooperative deadline for saving a safe point.
@@ -6385,6 +6441,31 @@ fn prune_archive(
         pruned.push(id);
     }
     Ok((json!({ "pruned": pruned, "count": pruned.len() }), events))
+}
+
+fn import_template_cmd(
+    params: &Value,
+    root: &crate::paths::SwarmRoot,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let template_value = object
+        .get("template")
+        .cloned()
+        .unwrap_or_else(|| params.clone());
+    let template = crate::templates::import_template(root, &template_value)
+        .map_err(|e| RpcError::invalid_request(e))?;
+    let _ = now_ms;
+    Ok((
+        json!({
+            "template": crate::templates::template_json(&template),
+            "imported": true,
+        }),
+        vec![NewEvent::new(
+            "template.imported",
+            json!({"templateId": template.id, "version": template.version}),
+        )],
+    ))
 }
 
 fn restore_archive_cmd(

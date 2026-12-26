@@ -386,3 +386,52 @@ fn user_and_project_template_catalogs_override_and_reject_permission_expansion()
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn research_goal_matches_non_code_template_and_export_import_is_validated() {
+    let t = TestRoot::new("templates-research");
+    let root = SwarmRoot::at(&t.path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let listed = c.request("template.list", json!({})).unwrap();
+    assert!(listed["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["id"] == "research-analysis"));
+    let created = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "competitive market analysis for a developer tool",
+                "templateId": "auto",
+                "budgetCny": 15,
+            }),
+        )
+        .unwrap();
+    assert_eq!(created["template"]["id"], "research-analysis", "{created}");
+    let exported = c
+        .request("template.export", json!({"templateId": "research-analysis"}))
+        .unwrap();
+    assert_eq!(exported["metadataOnly"], true);
+    assert_eq!(exported["template"]["id"], "research-analysis");
+    let mut imported = exported["template"].clone();
+    imported["id"] = json!("custom-research");
+    imported["version"] = json!(1);
+    let result = c
+        .request("template.import", json!({"template": imported}))
+        .unwrap();
+    assert_eq!(result["imported"], true);
+    assert_eq!(result["template"]["source"], "user");
+    // Permission expansion fields are rejected by the same validation.
+    let mut bad = exported["template"].clone();
+    bad["id"] = json!("evil");
+    bad["allowedDirs"] = json!(["/"]);
+    let err = c
+        .request("template.import", json!({"template": bad}))
+        .unwrap_err();
+    assert_eq!(err.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

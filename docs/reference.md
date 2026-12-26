@@ -1555,10 +1555,11 @@ rework task with the reason; `cancel` cancels the child subtree and releases the
 deadlines are swept by maintenance into `delegation.expired` plus safe pause. `delegation.list`
 and `delegation.lineage` expose lineage/ceilings/decisions/descendants.
 
-Built-in Phase 1 team template `software-delivery` (version 1, source `builtin`) supplies an
+Built-in Phase 1 team templates: `software-delivery` (version 1) supplies an
 implementer/tester/reviewer team with `code`/`test`/`review` capabilities, `adaptiveHybrid`
 topology, max concurrency 3, max attempts 3, suggested budget ¥50 and the default plan → verify
-DAG. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
+DAG; `research-analysis` (version 1) covers non-code market/competitor research goals with
+`researcher`/`analyst` roles (`research`/`analysis`/`review` capabilities) and no Git DAG. Additional templates are loaded from `<runtime root>/templates/*.json` (`source: "user"`) and
 `<projectRoot>/.tango/swarm-templates/*.json` (`source: "project"`; only when `projectRoot` is
 supplied to `template.*` / creation). Same `id+version` is overridden by project over user over
 builtin, `template.get` defaults to the highest version (or an exact `version`), and automatic
@@ -1568,7 +1569,10 @@ template roles never grant tools/dirs, and a suggested budget above the default 
 explicit `budgetCny`. `swarm.create` accepts `templateId` (id or `"auto"`) plus `autoTeam`/
 `autoPlan` overrides; explicit caller fields win over template defaults, and template id/version
 are stored on the Swarm with a `template.applied` audit event listing roles and provisioned member
-ids. `template.list` and `template.get` expose the catalog and sources.
+ids. `template.list` and `template.get` expose the catalog and sources; `template.export` returns a
+validated metadata-only template document (`metadataOnly: true`, no selection/credentials), and
+`template.import` writes a validated user template into `<runtime root>/templates` after stripping
+the export `source` field and rejecting unknown/permission-expansion fields.
 
 `swarm.create` accepts `autoPlan: true` (or an explicit `tasks` array) to insert a planned DAG
 atomically; `swarm.plan {swarmId, tasks?}` adds an explicit plan (`ref`, `title`,
@@ -1727,6 +1731,9 @@ blindly retried.
 When dispatch finds no member holding required capabilities, the task stays `ready` and emits
 `task.dispatch_waiting` (`reason: "missing_required_capabilities"`, `infeasible: true`,
 `missingCapabilities`, hint) plus `task.infeasible`; Runtime never widens grants implicitly.
+`lease.renew` re-validates task/member state, swarm pause, required capabilities and the Swarm
+hard budget; exhausted budget or revoked capabilities refuse renewal (`CONFLICT`) so workers stop
+instead of extending write authority.
 Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `swarm.stallTimeoutMs` and emits `task.stalled` (plus `member.heartbeat_lost` when the member
 heartbeat is missing/stale beyond the timeout) then `task.stalled_escalated` (with suggested
