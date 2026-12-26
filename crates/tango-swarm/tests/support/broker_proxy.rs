@@ -1,14 +1,16 @@
 mod common;
-use common::TestRoot;
+use common::{wait_until, TestRoot};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc, Barrier, Condvar, Mutex};
+use std::time::{Duration, Instant};
 use tango_swarm::client::Client;
 use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
 use tango_swarm::paths::SwarmRoot;
+use tango_swarm::protocol::ErrorCode;
 
 #[test]
 fn broker_injects_secret_into_allowed_host_without_exposing_it() {
@@ -805,4 +807,407 @@ fn broker_request_task_calls_require_active_lease() {
         .unwrap();
     srv.wait().unwrap();
     std::env::remove_var("TANGO_BROKER_LEASE_KEY");
+}
+
+struct HeldResponseMock {
+    port: u16,
+    count: Arc<AtomicUsize>,
+    received: Arc<AtomicBool>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl HeldResponseMock {
+    fn start(body: &'static str) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let received = Arc::new(AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let count_thread = count.clone();
+        let received_thread = received.clone();
+        let release_thread = release.clone();
+        let stop_thread = stop.clone();
+        let handle = std::thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let ordinal = count_thread.fetch_add(1, Ordering::SeqCst) + 1;
+                    if ordinal == 1 {
+                        received_thread.store(true, Ordering::SeqCst);
+                        let (lock, cvar) = &*release_thread;
+                        let mut released = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while !*released && Instant::now() < deadline {
+                            let (guard, _) = cvar
+                                .wait_timeout(released, Duration::from_millis(25))
+                                .unwrap_or_else(|p| p.into_inner());
+                            released = guard;
+                        }
+                    }
+                    let _ = stream.write_all(response.as_bytes());
+                    let _ = stream.flush();
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stop_thread.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        });
+        Self {
+            port,
+            count,
+            received,
+            release,
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    fn count(&self) -> usize {
+        self.count.load(Ordering::SeqCst)
+    }
+
+    fn received(&self) -> bool {
+        self.received.load(Ordering::SeqCst)
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.release;
+        *lock.lock().unwrap_or_else(|p| p.into_inner()) = true;
+        cvar.notify_all();
+    }
+
+    fn shutdown(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for HeldResponseMock {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.release();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn broker_concurrent_requests_dispatch_once_and_replay_after_restart() {
+    let secret_value = "sk-race-secret-61c2";
+    std::env::set_var("TANGO_BROKER_RACE_KEY", secret_value);
+    let mock = HeldResponseMock::start(r#"{"held":true}"#);
+    let port = mock.port();
+
+    let t = TestRoot::new("broker-race");
+    let root = SwarmRoot::at(&t.path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let setup = Client::connect_local(&root).unwrap();
+    let swarm_id = setup
+        .request(
+            "swarm.create",
+            json!({ "goal": "concurrent brokered calls", "autonomy": "guarded", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = setup
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "race-worker",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    setup
+        .request(
+            "secret.register",
+            json!({
+                "name": "race-api",
+                "source": "environment",
+                "variable": "TANGO_BROKER_RACE_KEY",
+                "swarmId": swarm_id,
+                "allowedHosts": [format!("127.0.0.1:{port}")],
+            }),
+        )
+        .unwrap();
+    let request = json!({
+        "secretName": "race-api",
+        "url": format!("http://127.0.0.1:{port}/raced"),
+        "method": "GET",
+        "swarmId": swarm_id,
+        "memberId": member,
+        "idempotencyKey": "broker-race-1",
+    });
+
+    const RACERS: usize = 4;
+    let clients: Vec<Client> = (0..RACERS)
+        .map(|_| Client::connect_local(&root).unwrap())
+        .collect();
+    let barrier = Arc::new(Barrier::new(RACERS));
+    let (tx, rx) = mpsc::channel();
+    let mut handles = Vec::new();
+    for client in clients {
+        let barrier = barrier.clone();
+        let tx = tx.clone();
+        let request = request.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let result = client.request("broker.request", request);
+            let _ = tx.send(result);
+        }));
+    }
+    drop(tx);
+
+    assert!(
+        wait_until(|| mock.received(), Duration::from_secs(5)),
+        "mock did not receive the in-flight request"
+    );
+    assert_eq!(mock.count(), 1, "only one HTTP request may reach the host");
+
+    let mut conflicts = Vec::new();
+    for _ in 0..RACERS - 1 {
+        let result = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("loser response");
+        let error = result
+            .expect_err("duplicate racer must not succeed while the first request is in flight");
+        assert_eq!(error.code, ErrorCode::Conflict, "{error:?}");
+        assert_eq!(error.details["state"], "dispatched", "{error:?}");
+        assert_eq!(error.details["duplicate"], true, "{error:?}");
+        conflicts.push(error);
+    }
+    let action_id = conflicts[0].details["actionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!action_id.is_empty());
+    assert!(conflicts
+        .iter()
+        .all(|error| error.details["actionId"] == action_id.as_str()));
+    assert_eq!(mock.count(), 1);
+
+    mock.release();
+    let winner = rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("winner response")
+        .expect("winner succeeds");
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    assert_eq!(winner["actionId"], action_id.as_str());
+    assert_eq!(winner["status"], 200);
+    assert_eq!(winner["contentType"], "application/json");
+    assert_eq!(winner["attempts"], 1);
+    assert_eq!(winner["body"], r#"{"held":true}"#);
+    assert_ne!(winner["duplicate"], true);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        mock.count(),
+        1,
+        "losing racers must not trigger extra HTTP calls"
+    );
+
+    // Completed replay returns the recorded outcome without another request.
+    let replay_client = Client::connect_local(&root).unwrap();
+    let replay = replay_client
+        .request("broker.request", request.clone())
+        .unwrap();
+    assert_eq!(replay["actionId"], action_id.as_str());
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["state"], "succeeded");
+    assert_eq!(replay["status"], 200);
+    assert_eq!(replay["contentType"], "application/json");
+    assert_eq!(replay["attempts"], 1);
+    assert_eq!(mock.count(), 1);
+
+    // The completed outcome survives a runtime restart.
+    setup
+        .request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let after_restart = Client::connect_local(&root).unwrap();
+    let replayed = after_restart.request("broker.request", request).unwrap();
+    assert_eq!(replayed["actionId"], action_id.as_str());
+    assert_eq!(replayed["duplicate"], true);
+    assert_eq!(replayed["state"], "succeeded");
+    assert_eq!(replayed["status"], 200);
+    assert_eq!(replayed["attempts"], 1);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        mock.count(),
+        1,
+        "replay after restart must not re-issue HTTP"
+    );
+
+    let actions = after_restart
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    let list = actions["actions"].as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["actionId"], action_id.as_str());
+    assert_eq!(list[0]["actionKind"], "broker.http");
+    assert_eq!(list[0]["state"], "succeeded");
+    assert_eq!(list[0]["result"]["status"], 200);
+    let audit = after_restart
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    let completed = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["kind"] == "broker.completed")
+        .count();
+    assert_eq!(completed, 1, "completed event must be recorded exactly once");
+    assert!(audit.to_string().find(secret_value).is_none());
+
+    after_restart
+        .request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    mock.shutdown();
+    std::env::remove_var("TANGO_BROKER_RACE_KEY");
+}
+
+#[test]
+fn broker_request_is_refused_while_swarm_is_paused() {
+    let marker = "sk-paused-secret-27";
+    std::env::set_var("TANGO_BROKER_PAUSE_KEY", marker);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let count = Arc::new(AtomicUsize::new(0));
+    let server = spawn_counting_http_server(
+        listener,
+        stop.clone(),
+        count.clone(),
+        r#"{"resumed":true}"#,
+    );
+
+    let t = TestRoot::new("broker-paused");
+    let root = SwarmRoot::at(&t.path);
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "paused broker calls", "autonomy": "guarded", "budgetCny": 10 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "pause-worker",
+                "capabilities": ["code", "network"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "secret.register",
+        json!({
+            "name": "pause-api",
+            "source": "environment",
+            "variable": "TANGO_BROKER_PAUSE_KEY",
+            "swarmId": swarm_id,
+            "allowedHosts": [format!("127.0.0.1:{port}")],
+        }),
+    )
+    .unwrap();
+    let request = json!({
+        "secretName": "pause-api",
+        "url": format!("http://127.0.0.1:{port}/paused"),
+        "swarmId": swarm_id,
+        "memberId": member,
+        "idempotencyKey": "broker-paused-1",
+    });
+
+    let paused = c
+        .request("swarm.pause", json!({ "swarmId": swarm_id, "graceMs": 0 }))
+        .unwrap();
+    assert_eq!(paused["state"], "paused");
+
+    let refused = c.request("broker.request", request.clone()).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert!(refused.message.contains("not running"), "{refused:?}");
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        0,
+        "paused swarm must not reach the network"
+    );
+    let actions = c
+        .request("action.list", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert!(
+        actions["actions"].as_array().unwrap().is_empty(),
+        "paused refusal must roll back the action intent: {actions}"
+    );
+    let audit = c
+        .request("audit.query", json!({ "swarmId": swarm_id, "limit": 500 }))
+        .unwrap();
+    assert!(!audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "broker.completed"));
+
+    // Resuming lets the same idempotency key dispatch once the block is gone.
+    let resumed = c
+        .request("swarm.resume", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(resumed["state"], "running");
+    let reply = c.request("broker.request", request).unwrap();
+    assert_eq!(reply["status"], 200);
+    assert_eq!(reply["attempts"], 1);
+    assert_eq!(reply["body"], r#"{"resumed":true}"#);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+    std::env::remove_var("TANGO_BROKER_PAUSE_KEY");
 }
