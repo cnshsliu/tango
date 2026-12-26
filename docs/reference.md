@@ -1529,9 +1529,13 @@ cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` default
 exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
 Child costs are written once to `resource_usage` under the child; `budget.status` reports the
 child's allocation plus the parent's `reservedBudgetCny`, `unreservedCny` and rolled-up
-`descendantSpentCny` without double-charging. Schema 9 includes descendant charges in `spentCny`;
-only unused active/rework allocations remain reserved. Rejecting a delegation cancels its live
-subtree and revokes leases; closing a delegation never refunds actual charges. See also
+`descendantSpentCny` without double-charging. Schema 9 backfills `direct_spent_cny` from
+`resource_usage` and recomputes descendant-inclusive `spentCny`; only unused active/rework
+allocations remain reserved. Every charge is checked against each ancestor's hard budget and is
+refused under a terminal/closed delegation; resume is refused for an expired delegated subtree
+(cascading resume skips it). Rejecting a delegation cancels its live subtree, revokes leases,
+marks nested delegations rejected to release their reservations, and never refunds actual
+charges. See also
 [Swarm acceptance authority and evidence](swarm-acceptance.md).
 Parent pause recursively revokes leases and safely
 pauses all running descendants (`cascadedFrom` events); resume cascades back, and new

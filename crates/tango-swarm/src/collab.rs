@@ -466,6 +466,39 @@ fn has_non_running_ancestor(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool
     Ok(blocked > 0)
 }
 
+/// Why this swarm's lineage cannot do new work or accrue charges: its own or an ancestor's
+/// delegation is closed (rejected/cancelled/expired/returned) or its deadline has elapsed.
+fn delegation_block_reason(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    now_ms: i64,
+) -> Result<Option<String>, RpcError> {
+    let row: Option<(String, String, Option<i64>)> = tx
+        .query_row(
+            "WITH RECURSIVE lineage(id,depth) AS ( \
+               SELECT ?1,0 \
+               UNION ALL \
+               SELECT s.parent_swarm_id,l.depth+1 FROM swarms s JOIN lineage l ON s.id=l.id \
+               WHERE s.parent_swarm_id IS NOT NULL) \
+             SELECT d.id,d.status,d.deadline_at_ms FROM delegations d \
+             JOIN lineage l ON d.child_swarm_id=l.id \
+             WHERE d.status NOT IN ('active','rework') \
+                OR (d.deadline_at_ms IS NOT NULL AND d.deadline_at_ms <= ?2) \
+             ORDER BY l.depth ASC, d.created_at_ms ASC LIMIT 1",
+            params![swarm_id, now_ms],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    Ok(row.map(|(_id, status, _deadline)| {
+        if matches!(status.as_str(), "active" | "rework") {
+            "delegation deadline has elapsed".to_string()
+        } else {
+            format!("delegation is {status}; delegated subtree cannot continue")
+        }
+    }))
+}
+
 /// All descendant swarm ids of `swarm_id` (excluding itself), parents before children.
 fn descendant_swarm_ids(tx: &Transaction<'_>, swarm_id: &str) -> Result<Vec<String>, RpcError> {
     let mut stmt = tx
@@ -2173,16 +2206,8 @@ fn create_task(
     if has_non_running_ancestor(tx, swarm_id)? {
         return Err(conflict("a parent or ancestor swarm is paused or terminal"));
     }
-    let expired_delegation: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM delegations WHERE child_swarm_id=?1 \
-             AND status IN ('active','rework') AND deadline_at_ms IS NOT NULL AND deadline_at_ms <= ?2",
-            params![swarm_id, now_ms],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
-    if expired_delegation > 0 {
-        return Err(conflict("delegation deadline has elapsed"));
+    if let Some(reason) = delegation_block_reason(tx, swarm_id, now_ms)? {
+        return Err(conflict(reason));
     }
     let title = req_str(object, "title")?;
     let description = opt_str(object, "description").unwrap_or("");
@@ -2746,15 +2771,7 @@ fn schedule_swarm_impl(
     if has_non_running_ancestor(tx, swarm_id)? {
         return Ok(());
     }
-    let expired_delegation: i64 = tx
-        .query_row(
-            "SELECT COUNT(*) FROM delegations WHERE child_swarm_id=?1 \
-             AND status IN ('active','rework') AND deadline_at_ms IS NOT NULL AND deadline_at_ms <= ?2",
-            params![swarm_id, now_ms],
-            |r| r.get(0),
-        )
-        .map_err(internal)?;
-    if expired_delegation > 0 {
+    if delegation_block_reason(tx, swarm_id, now_ms)?.is_some() {
         return Ok(());
     }
     if budget_cny > 0.0 && spent_cny >= budget_cny {
@@ -4236,6 +4253,12 @@ fn resume_swarm(
     let object = obj(params)?;
     let swarm_id = req_str(object, "swarmId")?;
     let (state, ..) = swarm_state(tx, swarm_id)?;
+    if let Some(reason) = delegation_block_reason(tx, swarm_id, now_ms)? {
+        return Err(conflict(reason));
+    }
+    if has_non_running_ancestor(tx, swarm_id)? {
+        return Err(conflict("an ancestor swarm is paused or terminal"));
+    }
     if state == "pause_requested" {
         // Cancel a cooperative pause request; existing leases stay valid because the old worker
         // was never told the swarm reached `paused`.
@@ -4248,8 +4271,9 @@ fn resume_swarm(
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(internal)?;
-            if row.0 == "pause_requested"
-                || (row.0 == "paused" && row.1.is_some())
+            if (row.0 == "pause_requested"
+                || (row.0 == "paused" && row.1.is_some()))
+                && delegation_block_reason(tx, &child_id, now_ms)?.is_none()
             {
                 resumed.push(child_id);
             }
@@ -4317,7 +4341,7 @@ fn resume_swarm(
                 |r| r.get(0),
             )
             .map_err(internal)?;
-        if child_state == "paused" {
+        if child_state == "paused" && delegation_block_reason(tx, &child_id, now_ms)?.is_none() {
             resumed.push(child_id);
         }
     }
@@ -8890,6 +8914,29 @@ fn record_cost(
     if has_non_running_ancestor(tx, swarm_id)? {
         return Err(conflict("cost cannot be recorded while a parent swarm is not running"));
     }
+    if let Some(reason) = delegation_block_reason(tx, swarm_id, now_ms)? {
+        return Err(conflict(format!("cost cannot be recorded: {reason}")));
+    }
+    let overbudget_ancestor: Option<(String, f64, f64)> = tx
+        .query_row(
+            "WITH RECURSIVE anc(id) AS ( \
+               SELECT parent_swarm_id FROM swarms WHERE id=?1 AND parent_swarm_id IS NOT NULL \
+               UNION ALL \
+               SELECT s.parent_swarm_id FROM swarms s JOIN anc a ON s.id=a.id \
+               WHERE s.parent_swarm_id IS NOT NULL) \
+             SELECT p.id,p.budget_cny,p.spent_cny FROM anc JOIN swarms p ON p.id=anc.id \
+             WHERE p.budget_cny > 0.0 AND p.spent_cny + ?2 > p.budget_cny + 1e-9 \
+             ORDER BY p.recursion_depth ASC, p.id ASC LIMIT 1",
+            params![swarm_id, amount],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    if let Some((ancestor_id, ancestor_budget, ancestor_spent)) = overbudget_ancestor {
+        return Err(conflict(format!(
+            "cost {amount} would exceed ancestor swarm {ancestor_id} budget {ancestor_budget} (spent {ancestor_spent})"
+        )));
+    }
     if budget > 0.0 && spent + reserved + amount > budget + 1e-9 {
         return Err(conflict(format!(
             "cost {amount} would exceed unreserved parent budget (spent {spent}, reserved {reserved}, budget {budget})"
@@ -9347,7 +9394,26 @@ fn decide_delegation(
             // whole descendant subtree before releasing the unused reservation.
             let mut rejected_swarm_ids = vec![child_id.clone()];
             rejected_swarm_ids.extend(descendant_swarm_ids(tx, &child_id)?);
+            let mut nested_delegations: Vec<(String, String, String)> = Vec::new();
             for id in &rejected_swarm_ids {
+                let rows: Vec<(String, String, String)> = {
+                    let mut stmt = tx
+                        .prepare(
+                            "SELECT id,parent_swarm_id,child_swarm_id FROM delegations \
+                             WHERE parent_swarm_id=?1 AND status IN ('active','rework') \
+                             ORDER BY created_at_ms ASC, id ASC",
+                        )
+                        .map_err(internal)?;
+                    let rows = stmt
+                        .query_map(params![id], |r| {
+                            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                        })
+                        .map_err(internal)?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(internal)?;
+                    rows
+                };
+                nested_delegations.extend(rows);
                 tx.execute("UPDATE task_leases SET status='revoked',ended_at_ms=?1 WHERE swarm_id=?2 AND status='active'", params![now_ms, id]).map_err(tx_err)?;
                 tx.execute("UPDATE tasks SET status='cancelled',lease_id=NULL,updated_at_ms=?1 WHERE swarm_id=?2 AND status NOT IN ('completed','cancelled')", params![now_ms, id]).map_err(tx_err)?;
                 tx.execute("UPDATE swarm_members SET status='stopped',updated_at_ms=?1 WHERE swarm_id=?2 AND status != 'stopped'", params![now_ms, id]).map_err(tx_err)?;
@@ -9369,6 +9435,30 @@ fn decide_delegation(
                     "reason": reason,
                 }),
             ));
+            let nested_reason = if reason.trim().is_empty() {
+                "parent delegation rejected".to_string()
+            } else {
+                format!("parent delegation rejected: {reason}")
+            };
+            for (nested_id, nested_parent, nested_child) in nested_delegations {
+                tx.execute(
+                    "UPDATE delegations SET status='rejected',decision_by=?1,decision_reason=?2,\
+                     updated_at_ms=?3 WHERE id=?4",
+                    params![&decided_by, &nested_reason, now_ms, &nested_id],
+                )
+                .map_err(tx_err)?;
+                events.push(NewEvent::new(
+                    "delegation.rejected",
+                    json!({
+                        "delegationId": nested_id,
+                        "parentSwarmId": nested_parent,
+                        "childSwarmId": nested_child,
+                        "decidedBy": decided_by.clone(),
+                        "reason": nested_reason.clone(),
+                        "cascadedFrom": delegation_id,
+                    }),
+                ));
+            }
             check_swarm_completion(tx, &parent_id, now_ms, &mut events)?;
             Ok((
                 json!({
