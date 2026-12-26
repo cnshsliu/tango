@@ -180,6 +180,10 @@ path = "tests/support/resource_limits.rs"
 name = "agent_tools"
 path = "tests/support/agent_tools.rs"
 
+[[test]]
+name = "attempts"
+path = "tests/support/attempts.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

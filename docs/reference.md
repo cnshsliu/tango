@@ -1500,10 +1500,10 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 ### Phase 1 M1–M3 domain protocol and CLI
 
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
-`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|plan`, `delegation.decide`,
+`swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|setMaxAttempts|plan`, `delegation.decide`,
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
-`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget`, `lease.renew`,
+`task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
@@ -1710,7 +1710,13 @@ Swarm, satisfies required capabilities and holds no other active lease, issues a
 strictly higher fencing token on the same workspace, updates assignee/member states, and emits
 `task.takeover` + `lease.transferred` audit events.
 Workers record progress/blocked/failed events; failures retry until `maxAttempts` then pause with
-`task.attempts_exhausted`. Messages are durable and idempotent per Swarm key; send validates both
+`task.attempts_exhausted`. Attempt caps can only be raised/lowered by explicit user RPCs:
+`task.setMaxAttempts {taskId,maxAttempts,changedBy?,reason?}` (must stay within swarm max; raising
+above the current attempt resumes a paused task with a new attempt/fencing token) and
+`swarm.setMaxAttempts {swarmId,maxAttempts,...}` (cannot drop below existing task overrides;
+raising resumes paused tasks that inherit the Swarm cap). Both emit
+`task.attempts_changed`/`swarm.attempts_changed`; historical `task_attempts` rows are never
+cleared, and Agent tool calls cannot invoke either method (`FORBIDDEN`, audited). Messages are durable and idempotent per Swarm key; send validates both
 sender/recipient membership, delivery is recipient-only and idempotent, acceptance distinguishes
 `processed` vs `rejected` terminal decisions (with reason), and queued/delivered messages past
 `expiresAtMs` are swept to `expired` by maintenance or revoked via `message.expire` so offline

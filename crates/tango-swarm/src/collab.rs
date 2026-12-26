@@ -70,6 +70,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "swarm.cancel"
             | "swarm.setBudget"
             | "swarm.setConcurrency"
+            | "swarm.setMaxAttempts"
             | "resource.setConcurrency"
             | "swarm.setGoal"
             | "delegation.decide"
@@ -92,6 +93,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "member.revoke"
             | "task.create"
             | "task.setBudget"
+            | "task.setMaxAttempts"
             | "task.dispatch"
             | "task.progress"
             | "task.complete"
@@ -433,6 +435,7 @@ pub fn handle(
         "swarm.cancel" => cancel_swarm(tx, params, now_ms),
         "swarm.setBudget" => set_budget(tx, params, now_ms),
         "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
+        "swarm.setMaxAttempts" => set_swarm_max_attempts(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
         "member.session.create" => create_member_session(tx, params, now_ms),
@@ -443,6 +446,7 @@ pub fn handle(
         "member.setStatus" => set_member_status(tx, params, now_ms),
         "task.create" => create_task(tx, params, now_ms),
         "task.setBudget" => set_task_budget(tx, params, now_ms),
+        "task.setMaxAttempts" => set_task_max_attempts(tx, params, now_ms),
         "task.dispatch" => dispatch(tx, params, now_ms),
         "task.progress" => task_progress(tx, params, now_ms),
         "task.complete" => complete_task(tx, params, now_ms),
@@ -4104,6 +4108,179 @@ fn cancel_swarm(
         json!({ "swarmId": swarm_id }),
     )];
     Ok((json!({ "swarmId": swarm_id, "state": "cancelled" }), events))
+}
+
+fn set_swarm_max_attempts(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let requested = object
+        .get("maxAttempts")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("maxAttempts must be an integer"))?;
+    if !(1..=100).contains(&requested) {
+        return Err(invalid("maxAttempts must be in 1..=100"));
+    }
+    let (state, _, _, _, _, before) = swarm_state(tx, swarm_id)?;
+    if matches!(state.as_str(), "completed" | "cancelled" | "failed") {
+        return Err(conflict(format!(
+            "cannot adjust attempts for swarm in state {state}"
+        )));
+    }
+    let max_override: Option<i64> = tx
+        .query_row(
+            "SELECT MAX(max_attempts) FROM tasks WHERE swarm_id=?1 AND max_attempts IS NOT NULL",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if let Some(override_limit) = max_override {
+        if requested < override_limit {
+            return Err(conflict(format!(
+                "new swarm maxAttempts {requested} is below a task override {override_limit}"
+            )));
+        }
+    }
+    tx.execute(
+        "UPDATE swarms SET max_attempts=?1, updated_at_ms=?2 WHERE id=?3",
+        params![requested, now_ms, swarm_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "swarm.attempts_changed",
+        json!({
+            "swarmId": swarm_id,
+            "beforeMaxAttempts": before,
+            "maxAttempts": requested,
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+            "reason": opt_str(object, "reason").unwrap_or(""),
+            "atMs": now_ms,
+        }),
+    )];
+    let mut resumed = Vec::new();
+    if requested > before {
+        // Tasks inheriting the Swarm cap that stopped at the old cap can continue with a new
+        // attempt; their historical attempts stay intact.
+        let candidates: Vec<(String, i64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id,attempt FROM tasks WHERE swarm_id=?1 AND status='paused' \
+                     AND max_attempts IS NULL AND attempt >= ?2 AND attempt < ?3 \
+                     ORDER BY created_at_ms ASC, id ASC",
+                )
+                .map_err(internal)?;
+            let rows = stmt
+                .query_map(params![swarm_id, before, requested], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(internal)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(internal)?;
+            rows
+        };
+        for (task_id, attempt) in candidates {
+            tx.execute(
+                "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+                 updated_at_ms=?1 WHERE id=?2",
+                params![now_ms, task_id],
+            )
+            .map_err(tx_err)?;
+            resumed.push(json!({"taskId": task_id, "previousAttempts": attempt}));
+        }
+        if !resumed.is_empty()
+            && matches!(state.as_str(), "running" | "created")
+            && !has_non_running_ancestor(tx, swarm_id)?
+        {
+            schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
+        }
+    }
+    Ok((
+        json!({
+            "swarmId": swarm_id,
+            "beforeMaxAttempts": before,
+            "maxAttempts": requested,
+            "resumedTasks": resumed,
+        }),
+        events,
+    ))
+}
+
+fn set_task_max_attempts(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let task_id = req_str(object, "taskId")?;
+    let requested = object
+        .get("maxAttempts")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| invalid("maxAttempts must be an integer"))?;
+    let row: Option<(String, String, i64, Option<i64>)> = tx
+        .query_row(
+            "SELECT swarm_id,status,attempt,max_attempts FROM tasks WHERE id=?1",
+            params![task_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, status, attempt, task_override)) = row else {
+        return Err(not_found("task not found"));
+    };
+    let (swarm_state_name, _, _, _, _, swarm_max_attempts) = swarm_state(tx, &swarm_id)?;
+    if !(1..=swarm_max_attempts).contains(&requested) {
+        return Err(conflict(format!(
+            "task maxAttempts must be in 1..={swarm_max_attempts} (cannot exceed swarm maxAttempts)"
+        )));
+    }
+    let before = task_override.unwrap_or(swarm_max_attempts);
+    tx.execute(
+        "UPDATE tasks SET max_attempts=?1, updated_at_ms=?2 WHERE id=?3",
+        params![requested, now_ms, task_id],
+    )
+    .map_err(tx_err)?;
+    let mut events = vec![NewEvent::new(
+        "task.attempts_changed",
+        json!({
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "beforeMaxAttempts": before,
+            "maxAttempts": requested,
+            "attempt": attempt,
+            "changedBy": opt_str(object, "changedBy").unwrap_or("user"),
+            "reason": opt_str(object, "reason").unwrap_or(""),
+            "atMs": now_ms,
+        }),
+    )];
+    let mut resumed = false;
+    if status == "paused"
+        && attempt < requested
+        && matches!(swarm_state_name.as_str(), "running" | "created")
+        && !has_non_running_ancestor(tx, &swarm_id)?
+    {
+        tx.execute(
+            "UPDATE tasks SET status='pending', assignee_member_id=NULL, lease_id=NULL, \
+             updated_at_ms=?1 WHERE id=?2",
+            params![now_ms, task_id],
+        )
+        .map_err(tx_err)?;
+        resumed = true;
+        schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+    }
+    Ok((
+        json!({
+            "taskId": task_id,
+            "swarmId": swarm_id,
+            "beforeMaxAttempts": before,
+            "maxAttempts": requested,
+            "attempt": attempt,
+            "resumed": resumed,
+        }),
+        events,
+    ))
 }
 
 fn set_global_concurrency(
