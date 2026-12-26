@@ -134,7 +134,10 @@ fn broker_injects_secret_into_allowed_host_without_exposing_it() {
             }),
         )
         .unwrap_err();
-    assert_eq!(denied_member.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(
+        denied_member.code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
 
     // Hosts not listed in allowedHosts are rejected before any network access.
     let denied_host = c
@@ -186,10 +189,15 @@ fn broker_injects_secret_into_allowed_host_without_exposing_it() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap().to_string())
         .collect();
-    assert!(events.contains(&"broker.completed".to_string()), "{events:?}");
+    assert!(
+        events.contains(&"broker.completed".to_string()),
+        "{events:?}"
+    );
     assert!(events.contains(&"action.intended".to_string()));
     let db = std::fs::read(root.db_path()).unwrap();
-    assert!(!db.windows(secret_value.len()).any(|w| w == secret_value.as_bytes()));
+    assert!(!db
+        .windows(secret_value.len())
+        .any(|w| w == secret_value.as_bytes()));
 
     let _: Value = reply;
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
@@ -276,7 +284,10 @@ fn broker_rate_limit_retries_are_bounded_and_audited() {
             }),
         )
         .unwrap_err();
-    assert_eq!(invalid.code, tango_swarm::protocol::ErrorCode::InvalidRequest);
+    assert_eq!(
+        invalid.code,
+        tango_swarm::protocol::ErrorCode::InvalidRequest
+    );
 
     let reply = c
         .request(
@@ -370,6 +381,27 @@ fn broker_rate_limit_retries_are_bounded_and_audited() {
     std::env::remove_var("TANGO_BROKER_RETRY_KEY");
 }
 
+// A TCP read need not contain the entire request. Closing with unread data
+// can produce a reset instead of EOF when the broker reads the response.
+fn drain_request(stream: &mut std::net::TcpStream) {
+    use std::io::{BufRead, BufReader};
+    let mut reader = BufReader::new(stream);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse::<usize>().unwrap();
+            }
+        }
+    }
+    reader.read_exact(&mut vec![0; length]).unwrap();
+}
+
 fn spawn_counting_http_server(
     listener: TcpListener,
     stop: Arc<AtomicBool>,
@@ -388,8 +420,8 @@ fn spawn_counting_http_server(
                     stream
                         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
                         .unwrap();
-                    let mut buf = [0u8; 1024];
-                    let _ = stream.read(&mut buf);
+                    stream.set_nonblocking(false).unwrap();
+                    drain_request(&mut stream);
                     count.fetch_add(1, Ordering::SeqCst);
                     let _ = stream.write_all(response.as_bytes());
                     let _ = stream.flush();
@@ -566,10 +598,7 @@ fn broker_request_requires_approval_and_is_idempotent() {
     let pending = c.request("broker.request", request.clone()).unwrap_err();
     assert_eq!(pending.code, tango_swarm::protocol::ErrorCode::Conflict);
     assert_eq!(pending.details["requiresApproval"], true);
-    let approval_id = pending.details["approvalId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let approval_id = pending.details["approvalId"].as_str().unwrap().to_string();
     let action_id = pending.details["actionId"].as_str().unwrap().to_string();
     assert!(!approval_id.is_empty());
     assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -577,7 +606,10 @@ fn broker_request_requires_approval_and_is_idempotent() {
     // Repeating the same request while the approval is pending stays gated and does not create
     // another approval or action row.
     let pending_again = c.request("broker.request", request.clone()).unwrap_err();
-    assert_eq!(pending_again.code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(
+        pending_again.code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
     assert_eq!(pending_again.details["actionId"], action_id.as_str());
     let approvals = c
         .request("approval.list", json!({ "swarmId": swarm_id }))
@@ -599,7 +631,10 @@ fn broker_request_requires_approval_and_is_idempotent() {
 
     let mut changed = request.clone();
     changed["body"] = json!({"hello": "different"});
-    assert_eq!(c.request("broker.request", changed).unwrap_err().code, tango_swarm::protocol::ErrorCode::Conflict);
+    assert_eq!(
+        c.request("broker.request", changed).unwrap_err().code,
+        tango_swarm::protocol::ErrorCode::Conflict
+    );
     let reply = c.request("broker.request", request.clone()).unwrap();
     assert_eq!(reply["actionId"], action_id.as_str());
     assert_eq!(reply["status"], 200);
@@ -637,12 +672,8 @@ fn broker_request_task_calls_require_active_lease() {
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicUsize::new(0));
-    let server = spawn_counting_http_server(
-        listener,
-        stop.clone(),
-        count.clone(),
-        r#"{"leased":true}"#,
-    );
+    let server =
+        spawn_counting_http_server(listener, stop.clone(), count.clone(), r#"{"leased":true}"#);
 
     let t = TestRoot::new("broker-lease");
     let root = SwarmRoot::at(&t.path);
@@ -841,8 +872,8 @@ impl HeldResponseMock {
                     stream
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf);
+                    stream.set_nonblocking(false).unwrap();
+                    drain_request(&mut stream);
                     let ordinal = count_thread.fetch_add(1, Ordering::SeqCst) + 1;
                     if ordinal == 1 {
                         received_thread.store(true, Ordering::SeqCst);
@@ -1091,7 +1122,10 @@ fn broker_concurrent_requests_dispatch_once_and_replay_after_restart() {
         .iter()
         .filter(|event| event["kind"] == "broker.completed")
         .count();
-    assert_eq!(completed, 1, "completed event must be recorded exactly once");
+    assert_eq!(
+        completed, 1,
+        "completed event must be recorded exactly once"
+    );
     assert!(audit.to_string().find(secret_value).is_none());
 
     after_restart
@@ -1110,12 +1144,8 @@ fn broker_request_is_refused_while_swarm_is_paused() {
     let port = listener.local_addr().unwrap().port();
     let stop = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicUsize::new(0));
-    let server = spawn_counting_http_server(
-        listener,
-        stop.clone(),
-        count.clone(),
-        r#"{"resumed":true}"#,
-    );
+    let server =
+        spawn_counting_http_server(listener, stop.clone(), count.clone(), r#"{"resumed":true}"#);
 
     let t = TestRoot::new("broker-paused");
     let root = SwarmRoot::at(&t.path);
