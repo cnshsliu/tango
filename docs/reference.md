@@ -1531,7 +1531,10 @@ positive `budgetCny`, reserves that amount from the parent's remaining hard budg
 `cost.record`/`setBudget` on the parent), inherits/validates `projectRoot` and `baseRef`, and stores
 lineage, deadline and capability ceilings in `delegations`. The effective capability ceiling is the
 intersection of the parent's own delegation ceiling (or its members' union) with the requested
-`allowedCapabilities`/`allowedDirs`/`allowedTools`; template roles, `member.add` and `member.grant`
+`allowedCapabilities`/`allowedDirs`/`allowedTools`; `member.add` with `kind: "attached"` requires an
+explicit `sessionId` and starts with empty grants unless the caller explicitly provides limited
+capabilities/dirs/tools/budget (existing session permissions never carry over automatically);
+template roles, `member.add` and `member.grant`
 cannot expand past it and are rejected with `CONFLICT`. `maxConcurrency` defaults to and cannot
 exceed the parent's limit, and depth is hard-capped by `swarm.maxRecursionDepth` (default 3).
 Child costs are written once to `resource_usage` under the child; `budget.status` reports the

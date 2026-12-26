@@ -1540,12 +1540,16 @@ fn add_member(
     let allowed_dirs = string_list(object.get("allowedDirs"), "allowedDirs")?;
     let allowed_tools = string_list(object.get("allowedTools"), "allowedTools")?;
     validate_child_grants(tx, swarm_id, &capabilities, &allowed_dirs, &allowed_tools)?;
+    let session_id = opt_str(object, "sessionId");
+    if kind == "attached" && session_id.is_none() {
+        return Err(invalid("attached members require an explicit sessionId"));
+    }
     let budget_cny = opt_f64(object, "budgetCny", 0.0)?;
     let id = format!("m-{}", uuid_v4());
     tx.execute(
         "INSERT INTO swarm_members(id,swarm_id,role,kind,name,capabilities_json,allowed_dirs_json,\
-         allowed_tools_json,model,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,'idle',?10,0,?11,?11)",
+         allowed_tools_json,model,session_id,status,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'idle',?11,0,?12,?12)",
         params![
             id,
             swarm_id,
@@ -1556,6 +1560,7 @@ fn add_member(
             json_array(&allowed_dirs),
             json_array(&allowed_tools),
             opt_str(object, "model"),
+            session_id,
             budget_cny,
             now_ms
         ],
@@ -1571,6 +1576,7 @@ fn add_member(
             "kind": kind,
             "capabilities": capabilities,
             "model": opt_str(object, "model"),
+            "attachedSessionId": session_id,
         }),
     )];
     // A newly joined idle member can immediately take ready work.
