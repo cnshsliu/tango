@@ -918,7 +918,10 @@ The ones tango reads (beyond the model keys above):
 ## Observability
 
 The bottom status bar keeps the current model's last completed main request rate visible while
-idle or working, for example `42.5 tok/s`. Use `{tps}` in a custom `/statusline`. This is reported
+idle or working, for example `42.5 tok/s`. Use `{tps}` in a custom `/statusline`. Custom
+statuslines may also use `{swarm}` for the compact active-Swarm summary (running/waiting counts and
+the first goal); the default chat status bar shows it only when a local Swarm Runtime root already
+has runtime metadata, without auto-starting a daemon. This is reported
 output tokens divided by the provider request's elapsed seconds, including time to first token,
 not a live estimate. Tool time and earlier failed models are excluded. Quiet calls, planning and
 sub-agents do not supply samples. Switching models or sessions clears the rate; a narrow bar may

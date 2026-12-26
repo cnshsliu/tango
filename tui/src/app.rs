@@ -24747,6 +24747,7 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                 .replace("{pct}", &format!("{percent}%"))
                 .replace("{tps}", &self.tps_text())
                 .replace("{work}", &work)
+                .replace("{swarm}", crate::swarm_summary::cached_summary().trim())
                 .replace("{discuss}", &self.discuss_status_text());
             return vec![
                 // no badge background here: the emoji alone is the /history shortcut
@@ -24776,6 +24777,16 @@ Both blocks are a marker alone on its line followed by its entries; emit `?prune
                     self.theme.style(Tone::Warning),
                 ),
                 10,
+            ),
+            (
+                Span::styled(
+                    {
+                        let summary = crate::swarm_summary::cached_summary();
+                        if summary.is_empty() { String::new() } else { summary }
+                    },
+                    self.theme.style(Tone::Muted),
+                ),
+                4,
             ),
             (
                 Span::styled(

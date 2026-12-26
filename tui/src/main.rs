@@ -9,6 +9,7 @@ mod keys;
 mod launch;
 mod nvim;
 mod status;
+mod swarm_summary;
 mod termbg;
 mod theme;
 mod tty;
