@@ -2329,9 +2329,40 @@ impl EngineCore {
             Err(StoreError::Invalid(message))
                 if message == "collaboration rejected" && rpc_error.is_some() =>
             {
-                Err(rpc_error.unwrap_or_else(|| {
+                let error = rpc_error.unwrap_or_else(|| {
                     RpcError::new(ErrorCode::Internal, "collaboration rejected")
-                }))
+                });
+                if method == "agent.call" {
+                    // The rejected call's transaction rolled back; record the denial durably in a
+                    // separate runtime transaction so unauthorized tool attempts stay auditable.
+                    let object = params.as_object();
+                    let field = |key: &str| {
+                        object
+                            .and_then(|map| map.get(key))
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                    let payload = json!({
+                        "swarmId": field("swarmId"),
+                        "memberId": field("memberId"),
+                        "action": field("action"),
+                        "allowed": false,
+                        "code": error.code.as_str(),
+                        "message": error.message,
+                        "atMs": now_ms(),
+                    });
+                    if let Ok((_, records)) = self.store_mut().write_tx_with_events(
+                        Actor::runtime(),
+                        now_ms(),
+                        move |_tx| {
+                            Ok(((), vec![NewEvent::new("agent.denied", payload)]))
+                        },
+                    ) {
+                        self.broadcast(&records);
+                    }
+                }
+                Err(error)
             }
             Err(error) => Err(RpcError::new(
                 ErrorCode::Internal,

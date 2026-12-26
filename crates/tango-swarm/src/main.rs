@@ -1057,6 +1057,16 @@ fn run_worker_invocation(
         return EXIT_ERROR;
     }
     let command_label = invocation.label();
+    let member_session = client
+        .request(
+            "member.session.create",
+            json!({ "swarmId": swarm_id, "memberId": member_id, "ttlMs": 3_600_000 }),
+        )
+        .ok();
+    let member_session_id = member_session
+        .as_ref()
+        .and_then(|s| s["sessionId"].as_str())
+        .map(str::to_string);
     let agent_prompt = match &invocation {
         WorkerInvocation::Agent { .. } => {
             Some(agent_task_prompt(&client, swarm_id, member_id, &assignment))
@@ -1115,6 +1125,14 @@ fn run_worker_invocation(
                     "none".to_string()
                 },
             );
+        if let Some(session) = &member_session {
+            if let Some(token) = session["token"].as_str() {
+                process.env("TANGO_MEMBER_TOKEN", token);
+            }
+            if let Some(id) = session["sessionId"].as_str() {
+                process.env("TANGO_MEMBER_SESSION_ID", id);
+            }
+        }
         let output = if let Some(prompt) = &agent_prompt {
             if let Some(home) = &agent_home {
                 process.env("TANGO_HOME", home);
@@ -1129,6 +1147,12 @@ fn run_worker_invocation(
         let _ = std::fs::remove_dir_all(home);
     }
     let (output, confined) = output;
+    if let Some(session_id) = &member_session_id {
+        let _ = client.request(
+            "member.session.revoke",
+            json!({ "sessionId": session_id }),
+        );
+    }
     let output = match output {
         Ok(output) => output,
         Err(error) => {

@@ -57,6 +57,7 @@ pub fn is_read_method(method: &str) -> bool {
             | "team.profile"
             | "team.profile.diff"
             | "member.grants"
+            | "member.session.list"
     )
 }
 
@@ -83,6 +84,9 @@ pub fn is_write_method(method: &str) -> bool {
             | "team.profile.auto"
             | "swarm.plan"
             | "member.add"
+            | "member.session.create"
+            | "member.session.revoke"
+            | "agent.call"
             | "member.setStatus"
             | "member.grant"
             | "member.revoke"
@@ -431,6 +435,9 @@ pub fn handle(
         "swarm.setConcurrency" => set_swarm_concurrency(tx, params, now_ms),
         "resource.setConcurrency" => set_global_concurrency(tx, params, now_ms),
         "member.add" => add_member(tx, params, now_ms),
+        "member.session.create" => create_member_session(tx, params, now_ms),
+        "member.session.revoke" => revoke_member_session(tx, params, now_ms),
+        "agent.call" => agent_call(tx, params, now_ms),
         "member.grant" => grant_member(tx, params, now_ms, true),
         "member.revoke" => grant_member(tx, params, now_ms, false),
         "member.setStatus" => set_member_status(tx, params, now_ms),
@@ -540,6 +547,7 @@ pub fn query(
         "dispute.list" => list_disputes(conn, params),
         "dispute.get" => get_dispute(conn, params),
         "member.grants" => member_grants(conn, params),
+        "member.session.list" => list_member_sessions(conn, params),
         "task.list" => list_tasks(conn, params),
         "task.get" => get_task(conn, params),
         "message.list" => list_messages(conn, params),
@@ -2163,6 +2171,342 @@ fn create_task(
     schedule_swarm(tx, swarm_id, now_ms, &mut events)?;
     Ok((
         json!({ "taskId": id, "status": "pending", "dependsOn": depends_on }),
+        events,
+    ))
+}
+
+fn create_member_session(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let member_id = req_str(object, "memberId")?;
+    let member_status: Option<String> = tx
+        .query_row(
+            "SELECT status FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some(member_status) = member_status else {
+        return Err(not_found("member not found in swarm"));
+    };
+    if member_status == "stopped" {
+        return Err(conflict("cannot create a session for a stopped member"));
+    }
+    let ttl_ms = opt_i64(object, "ttlMs", 3_600_000)?;
+    if !(1_000..=86_400_000).contains(&ttl_ms) {
+        return Err(invalid("ttlMs must be in 1000..=86400000"));
+    }
+    let token = format!(
+        "mst_{}{}",
+        uuid_v4().replace('-', ""),
+        uuid_v4().replace('-', "")
+    );
+    let token_hash = crate::objects::sha256_hex(token.as_bytes());
+    let session_id = format!("ms-{}", uuid_v4());
+    let expires_at_ms = now_ms + ttl_ms;
+    tx.execute(
+        "INSERT INTO member_sessions(id,swarm_id,member_id,token_hash,status,created_at_ms,expires_at_ms) \
+         VALUES(?1,?2,?3,?4,'active',?5,?6)",
+        params![session_id, swarm_id, member_id, token_hash, now_ms, expires_at_ms],
+    )
+    .map_err(tx_err)?;
+    let events = vec![NewEvent::new(
+        "member.session_created",
+        json!({
+            "sessionId": session_id,
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "expiresAtMs": expires_at_ms,
+            "createdAtMs": now_ms,
+        }),
+    )];
+    Ok((
+        json!({
+            "sessionId": session_id,
+            "token": token,
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "expiresAtMs": expires_at_ms,
+        }),
+        events,
+    ))
+}
+
+fn revoke_member_session(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let session_id = req_str(object, "sessionId")?;
+    let row: Option<(String, String, String)> = tx
+        .query_row(
+            "SELECT swarm_id,member_id,status FROM member_sessions WHERE id=?1",
+            params![session_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((swarm_id, member_id, status)) = row else {
+        return Err(not_found("member session not found"));
+    };
+    if status == "revoked" {
+        return Ok((
+            json!({"sessionId": session_id, "status": "revoked", "changed": false}),
+            Vec::new(),
+        ));
+    }
+    tx.execute(
+        "UPDATE member_sessions SET status='revoked',revoked_at_ms=?1 WHERE id=?2",
+        params![now_ms, session_id],
+    )
+    .map_err(tx_err)?;
+    Ok((
+        json!({"sessionId": session_id, "status": "revoked", "changed": true}),
+        vec![NewEvent::new(
+            "member.session_revoked",
+            json!({
+                "sessionId": session_id,
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "revokedAtMs": now_ms,
+            }),
+        )],
+    ))
+}
+
+fn list_member_sessions(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
+    let object = obj(params)?;
+    let swarm_id = opt_str(object, "swarmId");
+    let member_id = opt_str(object, "memberId");
+    let now = crate::util::now_ms();
+    let mut clauses = vec!["1=1".to_string()];
+    let mut binds: Vec<String> = Vec::new();
+    if let Some(swarm_id) = swarm_id {
+        clauses.push("swarm_id = ?".into());
+        binds.push(swarm_id.to_string());
+    }
+    if let Some(member_id) = member_id {
+        clauses.push("member_id = ?".into());
+        binds.push(member_id.to_string());
+    }
+    let sql = format!(
+        "SELECT id,swarm_id,member_id,status,created_at_ms,expires_at_ms,revoked_at_ms \
+         FROM member_sessions WHERE {} ORDER BY created_at_ms ASC, id ASC",
+        clauses.join(" AND ")
+    );
+    let mut stmt = conn.prepare(&sql).map_err(internal)?;
+    let rows = stmt
+        .query_map(rusqlite::params_from_iter(binds.iter()), |r| {
+            let status: String = r.get(3)?;
+            let expires_at_ms: i64 = r.get(5)?;
+            let effective = if status == "active" && expires_at_ms <= now {
+                "expired"
+            } else {
+                status.as_str()
+            };
+            Ok(json!({
+                "sessionId": r.get::<_, String>(0)?,
+                "swarmId": r.get::<_, String>(1)?,
+                "memberId": r.get::<_, String>(2)?,
+                "status": effective,
+                "createdAtMs": r.get::<_, i64>(4)?,
+                "expiresAtMs": expires_at_ms,
+                "revokedAtMs": r.get::<_, Option<i64>>(6)?,
+            }))
+        })
+        .map_err(internal)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(internal)?;
+    Ok(json!({ "sessions": rows }))
+}
+
+fn ensure_lease_owner(
+    tx: &Transaction<'_>,
+    lease_id: &str,
+    member_id: &str,
+) -> Result<(), RpcError> {
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT member_id FROM task_leases WHERE lease_id=?1",
+            params![lease_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    match owner {
+        None => Err(not_found("lease not found")),
+        Some(owner) if owner != member_id => Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "member session does not own this lease",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Single audited entry point for member-scoped Agent tool calls. The caller identity comes
+/// exclusively from a scoped member session token; params cannot impersonate another member.
+fn agent_call(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let token = object
+        .get("memberSessionToken")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            RpcError::new(
+                ErrorCode::Forbidden,
+                "memberSessionToken is required for agent tool calls",
+            )
+        })?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let member_id = req_str(object, "memberId")?;
+    let action = req_str(object, "action")?;
+    let token_hash = crate::objects::sha256_hex(token.as_bytes());
+    let session: Option<(String, i64, String)> = tx
+        .query_row(
+            "SELECT s.id,s.expires_at_ms,m.status FROM member_sessions s \
+             JOIN swarm_members m ON m.id=s.member_id AND m.swarm_id=s.swarm_id \
+             WHERE s.token_hash=?1 AND s.swarm_id=?2 AND s.member_id=?3 AND s.status='active'",
+            params![token_hash, swarm_id, member_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((session_id, expires_at_ms, member_status)) = session else {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "invalid or revoked member session token for this member/swarm",
+        ));
+    };
+    if expires_at_ms <= now_ms {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "member session has expired",
+        ));
+    }
+    if member_status == "stopped" {
+        return Err(RpcError::new(
+            ErrorCode::Forbidden,
+            "member is stopped",
+        ));
+    }
+    let inner = match object.get("params") {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return Err(invalid("params must be an object")),
+    };
+    let copy = |keys: &[&str]| -> serde_json::Map<String, Value> {
+        let mut out = serde_json::Map::new();
+        for key in keys {
+            if let Some(value) = inner.get(*key) {
+                out.insert((*key).to_string(), value.clone());
+            }
+        }
+        out
+    };
+    let (value, mut events) = match action {
+        "share_context"
+        | "report_blocker"
+        | "report_risk"
+        | "propose_task"
+        | "propose_split"
+        | "request_help"
+        | "request_takeover"
+        | "request_release"
+        | "missing_acceptance" => {
+            let mut p = copy(&[
+                "taskId",
+                "relatedTaskIds",
+                "payload",
+                "priority",
+                "idempotencyKey",
+            ]);
+            p.insert("swarmId".into(), json!(swarm_id));
+            p.insert("proposerMemberId".into(), json!(member_id));
+            p.insert("kind".into(), json!(action));
+            create_proposal(tx, &Value::Object(p), now_ms)?
+        }
+        "send_message" => {
+            let mut p = copy(&[
+                "taskId",
+                "recipientMemberId",
+                "groupName",
+                "intent",
+                "correlationId",
+                "payload",
+                "priority",
+                "idempotencyKey",
+                "expiresAtMs",
+            ]);
+            p.insert("swarmId".into(), json!(swarm_id));
+            p.insert("senderMemberId".into(), json!(member_id));
+            send_message(tx, &Value::Object(p), now_ms)?
+        }
+        "task_progress" => {
+            let p = copy(&["leaseId", "fencingToken", "stage", "message"]);
+            let lease_id = req_str(&p, "leaseId")?;
+            ensure_lease_owner(tx, lease_id, member_id)?;
+            task_progress(tx, &Value::Object(p), now_ms)?
+        }
+        "deliverable_add" => {
+            let p = inner.clone();
+            let lease_id = req_str(&p, "leaseId")?;
+            ensure_lease_owner(tx, lease_id, member_id)?;
+            add_deliverable(tx, &Value::Object(p), now_ms)?
+        }
+        "task_complete" => {
+            let p = copy(&["leaseId", "fencingToken"]);
+            let lease_id = req_str(&p, "leaseId")?;
+            ensure_lease_owner(tx, lease_id, member_id)?;
+            complete_task(tx, &Value::Object(p), now_ms)?
+        }
+        "task_fail" => {
+            let p = copy(&["leaseId", "fencingToken", "reason"]);
+            let lease_id = req_str(&p, "leaseId")?;
+            ensure_lease_owner(tx, lease_id, member_id)?;
+            fail_task(tx, &Value::Object(p), now_ms)?
+        }
+        "acceptance_evaluate" => {
+            let mut p = copy(&["criterionId", "status", "evidence"]);
+            p.insert("swarmId".into(), json!(swarm_id));
+            p.insert("evaluatedBy".into(), json!(member_id));
+            evaluate_acceptance(tx, &Value::Object(p), now_ms)?
+        }
+        other => {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                format!("agent action {other:?} is not allowed"),
+            ));
+        }
+    };
+    events.push(NewEvent::new(
+        "agent.called",
+        json!({
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "sessionId": session_id,
+            "action": action,
+            "allowed": true,
+            "atMs": now_ms,
+        }),
+    ));
+    Ok((
+        json!({
+            "allowed": true,
+            "action": action,
+            "swarmId": swarm_id,
+            "memberId": member_id,
+            "result": value,
+        }),
         events,
     ))
 }

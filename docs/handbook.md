@@ -889,7 +889,10 @@ populates it at open time) or let the Runtime auto-select one from the goal text
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
 commands in worktrees with fenced leases and renews them while commands execute. The desktop
 window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as
-Bearer, CSP restricted to Tauri origins). Managed worker environments are sanitized, broker
+Bearer, CSP restricted to Tauri origins). Member-scoped Agent tool sessions (`member.session.create`/`revoke`) let workers and
+authorized members propose work, message, report progress/deliverables and complete/fail tasks via
+`agent.call` with forced caller identity; privileged methods are rejected and every allowed or
+denied call is audited (`agent.called`/`agent.denied`). Managed worker environments are sanitized, broker
 references never persist/expose values, authorized HTTP/HTTPS broker requests inject credentials
 only inside the Runtime with redirects disabled and bounded responses, and macOS/Linux/Windows
 workers run under OS-enforced write/network confinement (with explicit degraded status where the

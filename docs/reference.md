@@ -1478,7 +1478,7 @@ fields are ignored, unknown `type`s are `INVALID_REQUEST`. Handshake must finish
 Tokens compare in constant time. Before `hello`, any other frame (including unknown types) gets
 `UNAUTHENTICATED` and closes; unsupported protocol versions get `UNSUPPORTED_PROTOCOL` with
 `details.supported`. Error codes are fixed: `INVALID_REQUEST`, `UNAUTHENTICATED`,
-`UNSUPPORTED_PROTOCOL`, `FRAME_TOO_LARGE`, `NOT_FOUND`, `CONFLICT`, `BUSY`, `SHUTTING_DOWN`,
+`UNSUPPORTED_PROTOCOL`, `FRAME_TOO_LARGE`, `NOT_FOUND`, `CONFLICT`, `FORBIDDEN`, `BUSY`, `SHUTTING_DOWN`,
 `CANCELLED`, `INTERNAL`. Request ids are unique per connection while in flight; duplicate
 concurrent ids get `INVALID_REQUEST`.
 
@@ -1502,7 +1502,7 @@ mutating methods are rejected with `SHUTTING_DOWN`; status/subscriptions/final r
 Schema v5 adds collaboration/delivery/governance, delegation and team-linkage tables. Write methods (atomic with events):
 `swarm.create|pause|resume|cancel|setBudget|setGoal|setConcurrency|plan`, `delegation.decide`,
 `resource.setConcurrency`,
-`member.add|setStatus|heartbeat|grant|revoke`,
+`member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget`, `lease.renew`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
@@ -1515,7 +1515,7 @@ Read methods: `swarm.get|list|goalHistory|define`,
 `budget.status`, `audit.query|export`, `handoff.list`, `coordinator.status`, `integration.list`,
 `worktree.list`, `worker.assignment`, `worker.reviewAssignment`, `template.list|get`,
 `archive.list|get|export`, `team.list|get`, `team.profile|profile.diff`,
-`proposal.list`, `dispute.list|get`, `member.grants`,
+`proposal.list`, `dispute.list|get`, `member.grants`, `member.session.list`,
 `delegation.list|lineage`, `retro.list|get|export`.
 
 **Swarm of Swarms.** `swarm.create` with `parentSwarmId` creates a delegated child with its own
@@ -1639,6 +1639,24 @@ roles, retry preference, or tighten independent-review requirements—never add 
 permission grants, budget/concurrency limits or weaken review. Optimizations create a new version
 (`profile.version_created`) with metrics/diff/rollback, or only a pending suggestion
 (`profile.suggestion_pending`) while pinned.
+
+**Agent tool surface and scoped member sessions.** `member.session.create {swarmId,memberId,ttlMs?}`
+(default 1h, range 1s..=24h) returns a one-time `mst_...` token bound to that member/swarm and
+emits `member.session_created` (only the SHA-256 hash is stored); `member.session.revoke
+{sessionId}` invalidates it immediately (`member.session_revoked`), and `member.session.list`
+shows effective status (`active`/`expired`/`revoked`) without hashes or tokens. All Agent tool
+calls go through `agent.call {memberSessionToken,swarmId,memberId,action,params}`: Runtime verifies
+the scoped token, expiry, membership and lease ownership, then forces caller identity from the
+session (caller-supplied sender/proposer/evaluator ids are ignored). Allowed actions are
+`share_context`, `report_blocker`, `report_risk`, `propose_task`, `propose_split`, `request_help`,
+`request_takeover`, `request_release`, `missing_acceptance`, `send_message`, `task_progress`,
+`deliverable_add`, `task_complete`, `task_fail` and `acceptance_evaluate`; privileged operations
+(grants, pause, budget, lifecycle, approvals, secrets, admin RPCs) are rejected with `FORBIDDEN`.
+Allowed calls run the same validation/gates as direct RPCs and emit `agent.called`; every rejected
+`agent.call` (missing/invalid/revoked/expired token, impersonation, wrong lease, disallowed
+action or validation failure) is rolled back and durably recorded as `agent.denied` with
+swarm/member/action/code/message (never the token). Managed worker invocations mint a short-lived
+session for the process (`TANGO_MEMBER_TOKEN`/`TANGO_MEMBER_SESSION_ID`) and revoke it afterwards.
 
 **Live concurrency adjustments.** `resource.setConcurrency {globalMaxConcurrency,changedBy?,reason?}`
 updates the runtime-wide active-lease cap at runtime (0 = unlimited, max 10000) and immediately
