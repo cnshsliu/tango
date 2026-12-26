@@ -1,13 +1,13 @@
 mod common;
 use common::TestRoot;
 use tango_swarm::events::{Actor, NewEvent};
-use tango_swarm::store::migrations::Migration;
+use tango_swarm::store::migrations::{Migration, MIGRATIONS, SCHEMA_VERSION_LATEST};
 use tango_swarm::store::{Store, StoreError};
 
 fn open(t: &TestRoot) -> Store {
     let root = tango_swarm::paths::SwarmRoot::at(&t.path);
     std::fs::create_dir_all(root.db_dir()).unwrap();
-    Store::open(&root.db_path(), 3).unwrap()
+    Store::open(&root.db_path(), SCHEMA_VERSION_LATEST).unwrap()
 }
 
 #[test]
@@ -33,12 +33,15 @@ fn v1_schema_has_tables_triggers_and_checks_version() {
     ] {
         assert!(tables.iter().any(|x| x == name), "missing {name}");
     }
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION_LATEST);
     s.migrate().unwrap(); // idempotent
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION_LATEST);
     assert!(!s.meta_get("runtime_id").unwrap().unwrap().is_empty());
     assert!(!s.meta_get("created_at_ms").unwrap().unwrap().is_empty());
-    assert_eq!(s.meta_get("schema_version").unwrap().as_deref(), Some("3"));
+    assert_eq!(
+        s.meta_get("schema_version").unwrap().as_deref(),
+        Some(SCHEMA_VERSION_LATEST.to_string().as_str())
+    );
 }
 
 #[test]
@@ -136,7 +139,7 @@ fn quick_check_detects_garbage_database() {
     )
     .unwrap();
     let root = tango_swarm::paths::SwarmRoot::at(&t.path);
-    assert!(Store::open(&root.db_path(), 3).is_err());
+    assert!(Store::open(&root.db_path(), SCHEMA_VERSION_LATEST).is_err());
 }
 
 #[test]
@@ -268,7 +271,7 @@ fn pragmas_and_readonly_connection_behave() {
     let t = TestRoot::new("pragmas");
     let root = tango_swarm::paths::SwarmRoot::at(&t.path);
     std::fs::create_dir_all(root.db_dir()).unwrap();
-    let mut s = Store::open(&root.db_path(), 3).unwrap();
+    let mut s = Store::open(&root.db_path(), SCHEMA_VERSION_LATEST).unwrap();
     s.migrate().unwrap();
     let q = |sql: &str| -> i64 { s.connection().query_row(sql, [], |r| r.get(0)).unwrap() };
     assert_eq!(
@@ -288,7 +291,7 @@ fn pragmas_and_readonly_connection_behave() {
     let version: i64 = ro
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, SCHEMA_VERSION_LATEST);
     assert!(ro
         .execute("INSERT INTO runtime_meta(key,value) VALUES('x','y')", [])
         .is_err());
@@ -303,28 +306,25 @@ fn failed_migration_rolls_back_and_keeps_previous_schema() {
     let t = TestRoot::new("mig-rollback");
     let mut s = open(&t);
     s.migrate().unwrap();
+    let bad_version = SCHEMA_VERSION_LATEST + 1;
     let bad = Migration {
-        version: 5,
-        name: "005_bad",
+        version: bad_version,
+        name: "bad_migration",
         sql: "CREATE TABLE extra (id INTEGER); CREATE TABLE broken (;",
     };
-    let migrations = [
-        tango_swarm::store::migrations::MIGRATIONS[0],
-        tango_swarm::store::migrations::MIGRATIONS[1],
-        tango_swarm::store::migrations::MIGRATIONS[2],
-        bad,
-    ];
+    let mut migrations: Vec<Migration> = MIGRATIONS.to_vec();
+    migrations.push(bad);
     let err = s.migrate_with(&migrations).unwrap_err();
     assert!(matches!(
         err,
-        StoreError::MigrationFailed { version: 5, .. }
+        StoreError::MigrationFailed { version, .. } if version == bad_version
     ));
-    assert_eq!(s.schema_version().unwrap(), 3);
+    assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION_LATEST);
     let rows: i64 = s
         .connection()
         .query_row("SELECT count(*) FROM schema_migrations", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(rows, 3);
+    assert_eq!(rows, MIGRATIONS.len() as i64);
     let extra: i64 = s
         .connection()
         .query_row(
