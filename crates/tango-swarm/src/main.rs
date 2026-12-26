@@ -937,6 +937,7 @@ fn prepare_agent_home(task_id: &str) -> Option<PathBuf> {
         "tango-swarm-agent-{task_id}-{}",
         tango_swarm::util::uuid_v4()
     ));
+    #[allow(unused_mut)]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {

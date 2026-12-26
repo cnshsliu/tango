@@ -49,11 +49,40 @@ impl ProcessJournal for MemJournal {
 }
 
 fn spec(t: &TestRoot, program: &str, args: &[&str]) -> ProcessSpec {
+    #[allow(unused_mut)]
+    let mut env: Vec<(String, String)> =
+        vec![("TOP_SECRET".into(), "TOP_SECRET_VALUE".into())];
+    #[cfg(windows)]
+    for key in [
+        "SystemRoot",
+        "SYSTEMROOT",
+        "WINDIR",
+        "ComSpec",
+        "COMSPEC",
+        "PATHEXT",
+        "PATH",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "SYSTEMDRIVE",
+        "PROGRAMDATA",
+        "PROGRAMFILES",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            if !env.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(key)) {
+                env.push((key.to_string(), value));
+            }
+        }
+    }
     ProcessSpec {
         program: PathBuf::from(program),
         args: args.iter().map(|s| s.to_string()).collect(),
         cwd: t.path.clone(),
-        env: vec![("TOP_SECRET".into(), "TOP_SECRET_VALUE".into())],
+        env,
         log_dir: t.path.join("logs"),
     }
 }
@@ -209,7 +238,7 @@ fn stop_terminates_windows_job_and_descendants() {
     let mut child_cmds = Vec::new();
     for l in &locks {
         child_cmds.push(format!(
-            "Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-Command',\"$f=[IO.File]::Open('{}','Create','Write','None'); Start-Sleep 30\") | Out-Null",
+            "Start-Process powershell -WindowStyle Hidden -PassThru -ArgumentList @('-NoProfile','-Command','$f=[IO.File]::Open(''{}'',''Create'',''Write'',''None''); Start-Sleep 30') | Out-Null",
             l.display()));
     }
     let script = format!("{}; Start-Sleep 30", child_cmds.join("; "));

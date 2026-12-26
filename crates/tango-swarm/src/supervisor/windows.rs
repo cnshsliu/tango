@@ -133,7 +133,24 @@ fn quote_arg(arg: &str) -> String {
 }
 
 fn build_command_line(spec: &ProcessSpec) -> Vec<u16> {
-    let mut line = quote_arg(&spec.program.to_string_lossy());
+    let is_cmd = spec
+        .program
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
+        .unwrap_or(false);
+    let mut line = format!("\"{}\"", spec.program.to_string_lossy());
+    if is_cmd
+        && spec.args.len() >= 2
+        && spec.args[0].eq_ignore_ascii_case("/C")
+    {
+        // cmd.exe /S /C takes the remaining script verbatim; backslash-escaping its
+        // internal quotes (the normal argv rule) corrupts the PowerShell command.
+        line.push_str(" /S /C \"");
+        line.push_str(&spec.args[1]);
+        line.push('"');
+        return line.encode_utf16().chain(std::iter::once(0)).collect();
+    }
     for arg in &spec.args {
         line.push(' ');
         line.push_str(&quote_arg(arg));

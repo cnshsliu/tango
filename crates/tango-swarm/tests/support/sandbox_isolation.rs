@@ -2,7 +2,7 @@ mod common;
 use common::{wait_until, TestRoot};
 use serde_json::json;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -149,8 +149,15 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
         .as_str()
         .unwrap()
         .to_string();
-    c.request("worktree.create", json!({ "taskId": task_id }))
+    let wt = c
+        .request("worktree.create", json!({ "taskId": task_id }))
         .unwrap();
+    let wt_rel = wt["worktreePath"].as_str().unwrap();
+    let worktree_path = if Path::new(wt_rel).is_absolute() {
+        wt_rel.to_string()
+    } else {
+        root_path.join(wt_rel).display().to_string()
+    };
     let other_worktree = root_path
         .join("worktrees")
         .join("other-swarm")
@@ -160,11 +167,14 @@ fn managed_worker_environment_is_sanitized_and_secret_free() {
     std::fs::write(&other_secret, "TOP-SECRET-OTHER-WORKTREE\n").unwrap();
     let secret_path = other_secret.display().to_string();
     let command = if cfg!(windows) {
-        let escaped_path = repo.join("escape.txt").display().to_string().replace('\'', "''");
-        let secret_path = secret_path.replace('\'', "''");
-        format!(
-            "powershell -NoProfile -Command \"$a = if ($null -eq $env:TKNET_API_KEY) {{ 'missing' }} else {{ 'leak' }}; $b = if ($null -eq $env:TANGO_TEST_SECRET) {{ 'missing' }} else {{ 'leak' }}; Set-Content -Path probe.txt -Value ($a + '|' + $b); try {{ Set-Content -Path '{escaped_path}' -Value 'escaped' -ErrorAction Stop }} catch {{}}; $r = try {{ Get-Content -Path '{secret_path}' -ErrorAction Stop }} catch {{ 'blocked' }}; Set-Content -Path read-probe.txt -Value $r\" && git add probe.txt read-probe.txt && git -c user.name=w -c user.email=w@local commit -m probe"
-        )
+        // Windows PowerShell 5.1 (classic .NET Framework) cannot initialize inside an
+        // AppContainer (STATUS_DLL_INIT_FAILED), so drive the probe with cmd builtins.
+        let escaped_path = repo.join("escape.txt").display().to_string();
+        let script = format!(
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset A=missing\r\nif defined TKNET_API_KEY set A=leak\r\nset B=missing\r\nif defined TANGO_TEST_SECRET set B=leak\r\necho(!A!^|!B!>probe.txt\r\necho escaped>\"{escaped_path}\" 2>nul\r\nfindstr /C:\"TOP-SECRET\" \"{secret_path}\" >read-probe.txt 2>nul\r\nif errorlevel 1 >read-probe.txt echo blocked\r\nexit /b 0\r\n"
+        );
+        std::fs::write(PathBuf::from(&worktree_path).join("sandbox-probe.cmd"), script).unwrap();
+        "sandbox-probe.cmd".to_string()
     } else {
         format!(
             "(printf escaped > '{}' 2>/dev/null || true); printf '%s|%s' \"${{TKNET_API_KEY:-missing}}\" \"${{TANGO_TEST_SECRET:-missing}}\" > probe.txt && (cat '{}' 2>/dev/null || echo blocked) > read-probe.txt && git add probe.txt read-probe.txt && git -c user.name=w -c user.email=w@local commit -m probe",
@@ -468,5 +478,65 @@ git -c user.name=probe -c user.email=probe@local commit -m "sandbox probe" >/dev
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer_denies_loopback_network_and_outside_writes() {
+    use std::net::TcpListener;
+    let _env_guard = env_lock();
+    let t = TestRoot::new("win-appcontainer-net");
+    let worktree = t.path.join("worktree");
+    let scratch = t.path.join("scratch");
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::create_dir_all(&scratch).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let outside = t.path.join("outside.txt");
+    let bat = format!(
+        "@echo off\r\nsetlocal\r\n%SystemRoot%\\System32\\curl.exe --max-time 2 -s -o curl.txt http://127.0.0.1:{port}/ >nul 2>&1\r\necho net_rc=%ERRORLEVEL%>net-rc.txt\r\necho inside>inside.txt\r\necho escaped>\"{}\" 2>nul\r\nexit /b 0\r\n",
+        outside.display()
+    );
+    std::fs::write(worktree.join("run.cmd"), bat).unwrap();
+    let profile = format!(
+        "tango.swarm.test.net.{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let output = Command::new(bin())
+        .args([
+            "__sandbox_exec",
+            "--profile",
+            &profile,
+            "--cwd",
+            worktree.to_str().unwrap(),
+            "--writable",
+            worktree.to_str().unwrap(),
+            "--writable",
+            scratch.to_str().unwrap(),
+            "--",
+            r"C:\Windows\System32\cmd.exe",
+            "/C",
+            "run.cmd",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "sandbox helper failed: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(worktree.join("inside.txt").is_file());
+    assert!(!outside.exists(), "AppContainer wrote outside its worktree");
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok(_) => panic!("AppContainer connected to loopback TCP listener"),
+        Err(error) => panic!("unexpected listener check error: {error}"),
     }
 }

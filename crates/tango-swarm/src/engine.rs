@@ -2544,6 +2544,13 @@ impl EngineCore {
             "COMSPEC",
             "PATHEXT",
             "USERPROFILE",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "SYSTEMDRIVE",
+            "PROGRAMDATA",
+            "PROGRAMFILES",
         ] {
             if let Ok(value) = std::env::var(key) {
                 env.push((key.to_string(), value));

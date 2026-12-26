@@ -1912,8 +1912,11 @@ OS-enforced sandbox when available: macOS `sandbox-exec` (writes confined to wor
 dir and temp; network denied), Linux bubblewrap (`bwrap`, network namespace unshared), and Windows
 AppContainer (`__sandbox_exec` helper creates a per-invocation AppContainer profile with no network
 capabilities, grants the AppContainer SID Modify only on the worktree, common Git dir and scratch
-temp directory, grants traverse/read-execute for ancestors and non-system program directories, and
-revokes the ACLs/deletes the profile after exit). All three deny reading sibling member worktrees
+temp directory (including existing descendants), grants read-execute beside non-system program
+binaries, and revokes the ACLs/deletes the profile after exit). On Windows, classic PowerShell
+(.NET Framework) and MSYS2-based Git for Windows do not initialize inside an AppContainer
+(`STATUS_DLL_INIT_FAILED`); sandboxed Windows worker commands should use native Win32 tools.
+All three deny reading sibling member worktrees
 (macOS profile deny + own-cwd allow; Linux hides sibling worktree dirs with tmpfs mounts; Windows
 AppContainer ACLs never grant them). Environments where the native mechanism is
 unavailable (for example containers without unprivileged namespaces) report degraded status via

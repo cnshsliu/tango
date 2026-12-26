@@ -53,7 +53,10 @@ impl TerminationHandle {
         #[cfg(unix)]
         self.terminate_unix(grace);
         #[cfg(windows)]
-        self.terminate_windows();
+        {
+            let _ = grace;
+            self.terminate_windows();
+        }
         #[cfg(not(any(unix, windows)))]
         {
             let _ = grace;

@@ -12,17 +12,23 @@
 use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Authorization::{
+    BuildTrusteeWithSidW, ConvertSidToStringSidW, ConvertStringSidToSidW, GetNamedSecurityInfoW,
+    SetEntriesInAclW, SetNamedSecurityInfoW, ACCESS_MODE, EXPLICIT_ACCESS_W, GRANT_ACCESS,
+    REVOKE_ACCESS, SE_FILE_OBJECT,
+};
 use windows_sys::Win32::Security::Isolation::{
     CreateAppContainerProfile, DeleteAppContainerProfile, DeriveAppContainerSidFromAppContainerName,
 };
 use windows_sys::Win32::Security::{
-    FreeSid, PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
+    FreeSid, ACL, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES, SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    DELETE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -76,7 +82,7 @@ fn build_command_line(program: &Path, args: &[String]) -> Vec<u16> {
         .and_then(|name| name.to_str())
         .map(|name| name.eq_ignore_ascii_case("cmd.exe") || name.eq_ignore_ascii_case("cmd"))
         .unwrap_or(false);
-    let mut line = quote_arg(&program.to_string_lossy());
+    let mut line = format!("\"{}\"", program.to_string_lossy());
     if is_cmd && args.len() >= 2 && args[0].eq_ignore_ascii_case("/C") {
         // cmd.exe has its own quote rules (backslash is not an escape): wrap the whole
         // command once and let /S strip only the outer pair, preserving inner quotes.
@@ -149,6 +155,7 @@ fn sid_to_string(sid: PSID) -> Result<String, String> {
 }
 
 pub(crate) fn probe() -> bool {
+    ensure_appcontainer_env();
     let suffix = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
     let name = format!("tango.swarm.probe.{suffix}");
     let root = std::env::temp_dir().join(format!("tango-swarm-probe-{suffix}"));
@@ -158,9 +165,7 @@ pub(crate) fn probe() -> bool {
     let cleanup = |sid_text: Option<&str>, name_w: &[u16]| {
         if let Some(sid_text) = sid_text {
             revoke_modify(&cwd, sid_text);
-            revoke_traverse(&cwd, sid_text);
             revoke_modify(&scratch, sid_text);
-            revoke_traverse(&scratch, sid_text);
         }
         unsafe {
             let _ = DeleteAppContainerProfile(name_w.as_ptr());
@@ -191,13 +196,9 @@ pub(crate) fn probe() -> bool {
             &sid,
             &sid_text,
         );
+        let passed = outcome.is_ok() && cwd.join("inside.txt").is_file() && !outside.exists();
         cleanup(Some(&sid_text), &name_w);
-        match outcome {
-            Ok(execution) if execution.code == 0 => {}
-            Ok(_) => return Ok(false),
-            Err(_) => return Ok(false),
-        }
-        Ok(cwd.join("inside.txt").is_file() && !outside.exists())
+        Ok(passed)
     })();
     match result {
         Ok(ok) => ok,
@@ -208,57 +209,161 @@ pub(crate) fn probe() -> bool {
     }
 }
 
-fn icacls(args: &[String]) -> Result<(), String> {
-    let output = Command::new("icacls")
-        .args(args)
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|e| format!("run icacls: {e}"))?;
-    if output.status.success() {
-        Ok(())
-    } else {
+const MODIFY_MASK: u32 =
+    FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+const READ_EXECUTE_MASK: u32 = FILE_GENERIC_READ | FILE_GENERIC_EXECUTE;
+
+fn modify_path_acl(
+    path: &Path,
+    sid_text: &str,
+    access_mode: ACCESS_MODE,
+    mask: u32,
+    inheritance: u32,
+) -> Result<(), String> {
+    let sid_w = wide(OsStr::new(sid_text));
+    let mut sid: PSID = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(sid_w.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+        return Err(format!(
+            "ConvertStringSidToSidW failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    let path_w = wide(path.as_os_str());
+    let mut old_dacl: *mut ACL = std::ptr::null_mut();
+    let mut security_descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let opened = unsafe {
+        GetNamedSecurityInfoW(
+            path_w.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut old_dacl,
+            std::ptr::null_mut(),
+            &mut security_descriptor,
+        )
+    };
+    let outcome = if opened != 0 {
         Err(format!(
-            "icacls {:?} failed: {}{}",
-            args,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            "GetNamedSecurityInfoW {}: code {opened}",
+            path.display()
         ))
+    } else {
+        let mut entry: EXPLICIT_ACCESS_W = unsafe { std::mem::zeroed() };
+        entry.grfAccessPermissions = mask;
+        entry.grfAccessMode = access_mode;
+        entry.grfInheritance = inheritance;
+        unsafe {
+            BuildTrusteeWithSidW(&mut entry.Trustee, sid);
+        }
+        let mut new_dacl: *mut ACL = std::ptr::null_mut();
+        let merged = unsafe { SetEntriesInAclW(1, &entry, old_dacl, &mut new_dacl) };
+        if merged != 0 {
+            Err(format!(
+                "SetEntriesInAclW {}: code {merged}",
+                path.display()
+            ))
+        } else {
+            let applied = unsafe {
+                SetNamedSecurityInfoW(
+                    path_w.as_ptr(),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    new_dacl,
+                    std::ptr::null_mut(),
+                )
+            };
+            if !new_dacl.is_null() {
+                unsafe {
+                    LocalFree(new_dacl as HLOCAL);
+                }
+            }
+            if applied != 0 {
+                Err(format!(
+                    "SetNamedSecurityInfoW {}: code {applied}",
+                    path.display()
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    };
+    unsafe {
+        if !security_descriptor.is_null() {
+            LocalFree(security_descriptor as HLOCAL);
+        }
+        if !sid.is_null() {
+            LocalFree(sid as HLOCAL);
+        }
+    }
+    outcome
+}
+
+fn apply_tree(
+    path: &Path,
+    sid_text: &str,
+    access_mode: ACCESS_MODE,
+    mask: u32,
+    inheritance: u32,
+    require_all: bool,
+) -> Result<(), String> {
+    let mut stack = vec![path.to_path_buf()];
+    let mut first_error: Option<String> = None;
+    while let Some(current) = stack.pop() {
+        let metadata = std::fs::symlink_metadata(&current);
+        let is_dir = metadata
+            .as_ref()
+            .map(|meta| meta.file_type().is_dir())
+            .unwrap_or(false);
+        let is_symlink = metadata
+            .as_ref()
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_symlink {
+            continue;
+        }
+        if is_dir {
+            if let Ok(entries) = std::fs::read_dir(&current) {
+                for entry in entries.flatten() {
+                    stack.push(entry.path());
+                }
+            }
+        }
+        let result = modify_path_acl(
+            &current,
+            sid_text,
+            access_mode,
+            mask,
+            if is_dir { inheritance } else { 0 },
+        );
+        if let Err(error) = result {
+            if require_all {
+                return Err(error);
+            }
+            first_error.get_or_insert(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
 fn grant_modify(path: &Path, sid_text: &str) -> Result<(), String> {
-    let path_text = path.to_string_lossy().to_string();
-    icacls(&[
-        path_text,
-        "/grant".into(),
-        format!("*{sid_text}:(OI)(CI)M"),
-        "/T".into(),
-        "/C".into(),
-        "/Q".into(),
-    ])
-}
-
-fn grant_read_execute(path: &Path, sid_text: &str) {
-    let path_text = path.to_string_lossy().to_string();
-    let _ = icacls(&[
-        path_text,
-        "/grant".into(),
-        format!("*{sid_text}:RX"),
-        "/C".into(),
-        "/Q".into(),
-    ]);
+    apply_tree(
+        path,
+        sid_text,
+        GRANT_ACCESS,
+        MODIFY_MASK,
+        SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+        true,
+    )
 }
 
 fn revoke_modify(path: &Path, sid_text: &str) {
-    let path_text = path.to_string_lossy().to_string();
-    let _ = icacls(&[
-        path_text,
-        "/remove:g".into(),
-        format!("*{sid_text}"),
-        "/T".into(),
-        "/C".into(),
-        "/Q".into(),
-    ]);
+    let _ = apply_tree(path, sid_text, REVOKE_ACCESS, 0, 0, false);
 }
 
 fn env_any(names: &[&str]) -> Option<String> {
@@ -272,6 +377,31 @@ fn env_any(names: &[&str]) -> Option<String> {
     None
 }
 
+/// AppContainer process creation requires the profile-backed environment; supervisors pass
+/// a minimal allowlisted environment, so synthesize these standard locations when absent.
+fn ensure_appcontainer_env() {
+    let Some(user) = env_any(&["USERPROFILE"]) else {
+        return;
+    };
+    let home = PathBuf::from(user);
+    for (key, parts) in [
+        ("LOCALAPPDATA", ["AppData", "Local"]),
+        ("APPDATA", ["AppData", "Roaming"]),
+    ] {
+        if env_any(&[key]).is_none() {
+            let path = home.join(parts[0]).join(parts[1]);
+            std::env::set_var(key, path);
+        }
+    }
+    if env_any(&["TEMP"]).is_none() && env_any(&["TMP"]).is_none() {
+        if let Some(local) = env_any(&["LOCALAPPDATA"]) {
+            let temp = PathBuf::from(local).join("Temp");
+            std::env::set_var("TEMP", &temp);
+            std::env::set_var("TMP", &temp);
+        }
+    }
+}
+
 fn system_root() -> Option<PathBuf> {
     env_any(&["SystemRoot", "SYSTEMROOT", "windir", "WINDIR"]).map(PathBuf::from)
 }
@@ -280,38 +410,6 @@ fn under_system(path: &Path) -> bool {
     system_root()
         .map(|root| path.starts_with(root))
         .unwrap_or(false)
-}
-
-fn revoke_read_execute(path: &Path, sid_text: &str) {
-    let path_text = path.to_string_lossy().to_string();
-    let _ = icacls(&[
-        path_text,
-        "/remove:g".into(),
-        format!("*{sid_text}"),
-        "/C".into(),
-        "/Q".into(),
-    ]);
-}
-
-fn revoke_traverse(path: &Path, sid_text: &str) {
-    let mut current = path.parent();
-    while let Some(dir) = current {
-        if !under_system(dir) {
-            revoke_read_execute(dir, sid_text);
-        }
-        current = dir.parent();
-    }
-}
-
-fn grant_traverse(path: &Path, sid_text: &str) {
-    // Non-inherited RX on ancestor directories allows traversal without exposing siblings' files.
-    let mut current = path.parent();
-    while let Some(dir) = current {
-        if !under_system(dir) {
-            grant_read_execute(dir, sid_text);
-        }
-        current = dir.parent();
-    }
 }
 
 fn resolve_program(program: &str) -> PathBuf {
@@ -347,18 +445,17 @@ fn grant_program_access(program: &Path, sid_text: &str) {
     if under_system(program) {
         return;
     }
-    grant_traverse(program, sid_text);
-    grant_read_execute(program, sid_text);
+    let _ = modify_path_acl(program, sid_text, GRANT_ACCESS, READ_EXECUTE_MASK, 0);
     if let Some(parent) = program.parent() {
         // DLLs/scripts living beside the executable (e.g. a Tango install directory).
-        let _ = icacls(&[
-            parent.to_string_lossy().to_string(),
-            "/grant".into(),
-            format!("*{sid_text}:(OI)(CI)RX"),
-            "/T".into(),
-            "/C".into(),
-            "/Q".into(),
-        ]);
+        let _ = apply_tree(
+            parent,
+            sid_text,
+            GRANT_ACCESS,
+            READ_EXECUTE_MASK,
+            SUB_CONTAINERS_AND_OBJECTS_INHERIT,
+            false,
+        );
     }
 }
 
@@ -377,10 +474,24 @@ fn launch_in_container(
     for path in writable {
         if path.exists() {
             grant_modify(path, sid_text)?;
-            grant_traverse(path, sid_text);
         }
     }
-    grant_traverse(cwd, sid_text);
+    // The AppContainer token cannot read the parent profile. Point profile-backed tools
+    // (PowerShell CLR, Git for Windows/MSYS) at the private writable scratch directory so
+    // their DLL/runtime initialization does not fail with STATUS_DLL_INIT_FAILED.
+    if let Some(appdata) = writable.iter().find(|path| path.as_path() != cwd && path.exists()) {
+        for key in [
+            "LOCALAPPDATA",
+            "APPDATA",
+            "USERPROFILE",
+            "HOME",
+            "TEMP",
+            "TMP",
+            "TMPDIR",
+        ] {
+            std::env::set_var(key, appdata);
+        }
+    }
     grant_program_access(program, sid_text);
 
     let mut capabilities = SECURITY_CAPABILITIES {
@@ -525,6 +636,7 @@ fn parse_args(args: &[String]) -> Result<(String, PathBuf, Vec<PathBuf>, PathBuf
 
 /// Internal entry point invoked by `tango-swarm-runtime __sandbox_exec`.
 pub fn run(args: &[String]) -> i32 {
+    ensure_appcontainer_env();
     let parsed = match parse_args(args) {
         Ok(parsed) => parsed,
         Err(error) => {
@@ -575,7 +687,6 @@ pub fn run(args: &[String]) -> i32 {
     let result = launch_in_container(&program, &args, &cwd, &writable, &sid, &sid_text);
     for path in &writable {
         revoke_modify(path, &sid_text);
-        revoke_traverse(path, &sid_text);
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             if name.starts_with("tango-swarm-tmp-") {
                 let _ = std::fs::remove_dir_all(path);
