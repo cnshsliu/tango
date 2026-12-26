@@ -744,3 +744,153 @@ exit 0
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn native_agent_relay_calls_runtime_model_proxy_end_to_end() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tango_swarm::config::ModelProxyConfig;
+
+    fn read_request(stream: &mut std::net::TcpStream) -> String {
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut end = None;
+        let mut len = 0usize;
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 { break; }
+            raw.extend_from_slice(&buf[..n]);
+            if end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':') {
+                            if name.trim().eq_ignore_ascii_case("content-length") {
+                                len = value.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pos) = end {
+                if raw.len() >= pos + len { break; }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    let t = TestRoot::new("worker-agent-relay-ok");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+    std::fs::create_dir_all(t.config_home()).unwrap();
+    for file in ["env", "models.json", "gateways.json", "config.json", "local-models.json"] {
+        std::fs::write(t.config_home().join(file), "{}\n").unwrap();
+    }
+    let fake_agent = t.path.join("fake-relay-agent");
+    std::fs::write(
+        &fake_agent,
+        r#"#!/bin/sh
+printf 'TANGO_MODEL_V1 %s\n' '{"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"relay-prompt-leaf-secret"}]}'
+IFS= read -r reply
+printf '%s\n' "$reply" > relay-model-response.txt
+printf 'agent-non-frame-marker\n'
+printf 'v-relay\n' > app.txt
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap = captured.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let raw = read_request(&mut stream);
+        *cap.lock().unwrap() = raw;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello-e2e\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+        stream.flush().unwrap();
+    });
+    let var = format!("TANGO_E2E_MODEL_KEY_{}", std::process::id());
+    std::env::set_var(&var, "e2e-upstream-secret-xyz");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c.request("swarm.create", json!({
+        "goal": "relay e2e", "autonomy": "autonomous", "budgetCny": 25,
+        "projectRoot": repo.display().to_string(), "baseRef": "main"
+    })).unwrap()["swarmId"].as_str().unwrap().to_string();
+    let member_id = c.request("member.add", json!({
+        "swarmId": swarm_id, "role": "implementer", "name": "relay-1", "capabilities": ["code"]
+    })).unwrap()["memberId"].as_str().unwrap().to_string();
+    let task_id = c.request("task.create", json!({
+        "swarmId": swarm_id, "title": "relay task", "description": "call model through relay",
+        "risk": "low", "requiredCapabilities": ["code"]
+    })).unwrap()["taskId"].as_str().unwrap().to_string();
+    let wt = c.request("worktree.create", json!({"taskId": task_id})).unwrap();
+    let worktree = root_path.join(wt["worktreePath"].as_str().unwrap());
+    c.request("secret.register", json!({
+        "name":"provider-key","source":"environment","variable":var,"swarmId":swarm_id,
+        "allowedHosts":[format!("127.0.0.1:{port}")],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
+    })).unwrap();
+
+    let out = Command::new(bin())
+        .args([
+            "worker", "agent", "--root", root_path.to_str().unwrap(),
+            "--swarm", &swarm_id, "--member", &member_id,
+            "--program", fake_agent.to_str().unwrap(),
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    let delivered: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(delivered["status"], "completed", "{delivered}");
+    provider.join().unwrap();
+    let raw = captured.lock().unwrap().clone();
+    assert!(raw.contains("Authorization: Bearer e2e-upstream-secret-xyz") || raw.contains("authorization: Bearer e2e-upstream-secret-xyz"), "{raw}");
+    assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
+    let reply = std::fs::read_to_string(worktree.join("relay-model-response.txt")).unwrap();
+    assert!(reply.contains("hello-e2e"), "{reply}");
+    assert!(!text.contains("e2e-upstream-secret-xyz"));
+    assert!(!text.contains("TANGO_MODEL_V1"));
+    let actions = c.request("action.list", json!({"swarmId": swarm_id})).unwrap();
+    let action = &actions["actions"][0];
+    assert_eq!(action["actionKind"], "model.request");
+    assert_eq!(action["state"], "succeeded");
+    assert!(!actions.to_string().contains("relay-prompt-leaf-secret"));
+    assert!(!actions.to_string().contains("e2e-upstream-secret-xyz"));
+    let events = c.request("audit.query", json!({"swarmId": swarm_id, "limit": 500})).unwrap();
+    assert!(!events.to_string().contains("relay-prompt-leaf-secret"));
+    assert!(!events.to_string().contains("e2e-upstream-secret-xyz"));
+    let _ = c.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}

@@ -1,0 +1,232 @@
+mod common;
+use common::{TestRoot};
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tango_swarm::client::Client;
+use tango_swarm::config::{ModelProxyConfig, RiskPolicy, SwarmConfig};
+use tango_swarm::lifecycle::{RunningServer, ServerOptions};
+use tango_swarm::paths::SwarmRoot;
+use tango_swarm::protocol::ErrorCode;
+
+fn read_request(stream: &mut TcpStream) -> String {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let mut end = None;
+    let mut len = 0usize;
+    loop {
+        let n = stream.read(&mut buf).unwrap_or(0);
+        if n == 0 { break; }
+        raw.extend_from_slice(&buf[..n]);
+        if end.is_none() {
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                end = Some(pos + 4);
+                let head = String::from_utf8_lossy(&raw[..pos]).to_string();
+                for line in head.lines() {
+                    if let Some((name, value)) = line.split_once(':') {
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            len = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(pos) = end {
+            if raw.len() >= pos + len { break; }
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+struct Fixture {
+    client: Client,
+    swarm_id: String,
+    member_id: String,
+    task_id: String,
+    lease_id: String,
+    token: i64,
+    session_token: String,
+}
+
+fn setup(cfg: SwarmConfig, tag: &str) -> (TestRoot, RunningServer, Fixture) {
+    let t = TestRoot::new(tag);
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c.request("swarm.create", json!({"goal":"model proxy","autonomy":"autonomous","budgetCny":20}))
+        .unwrap()["swarmId"].as_str().unwrap().to_string();
+    let member_id = c.request("member.add", json!({"swarmId":swarm_id,"role":"implementer","name":"coder","capabilities":["code"]}))
+        .unwrap()["memberId"].as_str().unwrap().to_string();
+    let task_id = c.request("task.create", json!({"swarmId":swarm_id,"title":"model task","requiredCapabilities":["code"]}))
+        .unwrap()["taskId"].as_str().unwrap().to_string();
+    let detail = c.request("task.get", json!({"taskId":task_id})).unwrap();
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let session_token = c.request("member.session.create", json!({"swarmId":swarm_id,"memberId":member_id,"ttlMs":60000}))
+        .unwrap()["token"].as_str().unwrap().to_string();
+    let _ = &root;
+    (t, srv, Fixture { client: c, swarm_id, member_id, task_id, lease_id, token, session_token })
+}
+
+fn register_secret(c: &Client, fx: &Fixture, port: u16, var: &str) {
+    c.request("secret.register", json!({
+        "name":"provider-key","source":"environment","variable":var,"swarmId":fx.swarm_id,
+        "allowedHosts":[format!("127.0.0.1:{port}")],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
+    })).unwrap();
+}
+
+fn model_params(fx: &Fixture, body: Value) -> Value {
+    json!({
+        "swarmId": fx.swarm_id, "memberId": fx.member_id, "taskId": fx.task_id,
+        "leaseId": fx.lease_id, "fencingToken": fx.token,
+        "memberSessionToken": fx.session_token, "body": body
+    })
+}
+
+#[test]
+fn model_request_authorizes_injects_secret_and_audits_metadata_only() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap = captured.clone();
+    let provider = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let raw = read_request(&mut stream);
+        *cap.lock().unwrap() = raw;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"hello-proxy\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse).unwrap();
+        stream.flush().unwrap();
+    });
+    let var = format!("TANGO_TEST_MODEL_KEY_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-xyz");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-ok");
+    register_secret(&fx.client, &fx, port, &var);
+    let prompt = "private-prompt-leaf-secret";
+    let result = fx.client.request("model.request", model_params(&fx, json!({
+        "model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":prompt}]
+    }))).unwrap();
+    assert_eq!(result["status"], 200);
+    let body = result["body"].as_str().unwrap();
+    assert!(body.contains("hello-proxy"), "{body}");
+    provider.join().unwrap();
+    let raw = captured.lock().unwrap().clone();
+    assert!(raw.contains("Authorization: Bearer upstream-secret-xyz") || raw.contains("authorization: Bearer upstream-secret-xyz"), "{raw}");
+    assert!(raw.contains("\"model\":\"provider-model\""), "{raw}");
+    assert!(!result.to_string().contains("upstream-secret-xyz"));
+    let actions = fx.client.request("action.list", json!({"swarmId":fx.swarm_id})).unwrap();
+    let action = &actions["actions"][0];
+    assert_eq!(action["actionKind"], "model.request");
+    assert_eq!(action["state"], "succeeded");
+    assert_eq!(action["result"]["status"], 200);
+    assert!(action["result"].get("body").is_none());
+    let actions_text = actions.to_string();
+    assert!(!actions_text.contains("upstream-secret-xyz"));
+    assert!(!actions_text.contains(prompt));
+    let events = fx.client.request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500})).unwrap();
+    let events_text = events.to_string();
+    for kind in ["model.request_dispatched", "model.request_completed"] {
+        assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == kind), "missing {kind}: {events_text}");
+    }
+    assert!(!events_text.contains("upstream-secret-xyz"));
+    assert!(!events_text.contains(prompt));
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+#[test]
+fn model_request_rejects_identity_session_and_host_mismatch_before_upstream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let var = format!("TANGO_TEST_MODEL_KEY_NEG_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-neg");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        risk_policy: RiskPolicy { forbidden_kinds: vec!["model.request".into()], require_approval_kinds: vec![] },
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-deny");
+    register_secret(&fx.client, &fx, port, &var);
+    let good_body = json!({"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]});
+    let mut missing = model_params(&fx, good_body.clone());
+    missing.as_object_mut().unwrap().remove("memberSessionToken");
+    let err = fx.client.request("model.request", missing).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    let mut bad_token = model_params(&fx, good_body.clone());
+    bad_token["fencingToken"] = json!(fx.token + 1);
+    assert!(fx.client.request("model.request", bad_token).is_err());
+    let bad_stream = model_params(&fx, json!({"model":"swarm/runtime","stream":false,"messages":[]}));
+    assert!(fx.client.request("model.request", bad_stream).is_err());
+    let mut paused_session = fx.session_token.clone();
+    fx.client.request("member.session.revoke", json!({"sessionId": fx.client.request("member.session.list", json!({"swarmId":fx.swarm_id})).unwrap()["sessions"][0]["sessionId"]})).unwrap();
+    let mut revoked = model_params(&fx, good_body.clone());
+    revoked["memberSessionToken"] = json!(paused_session);
+    assert_eq!(fx.client.request("model.request", revoked).unwrap_err().code, ErrorCode::Forbidden);
+    // Forbidden policy blocks even with a fresh valid session.
+    paused_session = fx.client.request("member.session.create", json!({"swarmId":fx.swarm_id,"memberId":fx.member_id,"ttlMs":60000})).unwrap()["token"].as_str().unwrap().to_string();
+    let mut denied = model_params(&fx, good_body.clone());
+    denied["memberSessionToken"] = json!(paused_session);
+    let err = fx.client.request("model.request", denied).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(err.to_string().to_lowercase().contains("denied") || !err.details.is_null(), "{err:?}");
+    let events = fx.client.request("audit.query", json!({"swarmId":fx.swarm_id,"limit":500})).unwrap();
+    assert!(events["events"].as_array().unwrap().iter().any(|e| e["kind"] == "action.denied"));
+    assert!(listener.accept().is_err(), "request must never reach upstream");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}
+
+
+#[test]
+fn model_request_rejects_secret_host_mismatch_before_upstream() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let var = format!("TANGO_TEST_MODEL_KEY_HOST_{}", std::process::id());
+    std::env::set_var(&var, "upstream-secret-host");
+    let cfg = SwarmConfig {
+        model_proxy: Some(ModelProxyConfig {
+            url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+            secret_name: "provider-key".into(),
+            model: "provider-model".into(),
+            ..ModelProxyConfig::default()
+        }),
+        ..SwarmConfig::default()
+    };
+    let (_t, srv, fx) = setup(cfg, "model-proxy-host");
+    fx.client.request("secret.register", json!({
+        "name":"provider-key","source":"environment","variable":var,"swarmId":fx.swarm_id,
+        "allowedHosts":["api.example.com"],"injectHeader":"Authorization","injectFormat":"Bearer {value}"
+    })).unwrap();
+    let err = fx.client.request("model.request", model_params(&fx, json!({
+        "model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"x"}]
+    }))).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(listener.accept().is_err(), "host mismatch must not contact upstream");
+    let _ = fx.client.request("runtime.shutdown", json!({"graceMs": 200}));
+    srv.wait().unwrap();
+    std::env::remove_var(&var);
+}

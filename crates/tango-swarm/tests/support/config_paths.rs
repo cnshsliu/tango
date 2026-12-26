@@ -346,3 +346,37 @@ fn cli_usage_error_exits_2() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
 }
+
+#[test]
+fn model_proxy_config_parses_defaults_and_rejects_invalid_targets() {
+    let t = TestRoot::new("model-proxy-config");
+    let home = t.config_home();
+    write_config(
+        &home,
+        &serde_json::json!({"swarm": {"modelProxy": {
+            "url": "https://api.example.com/v1/chat/completions",
+            "secretName": "provider-key",
+            "model": "provider-model"
+        }}})
+        .to_string(),
+    );
+    let cfg = SwarmConfig::load_from_home(&home).unwrap();
+    let proxy = cfg.model_proxy.expect("model proxy configured");
+    assert_eq!(proxy.url, "https://api.example.com/v1/chat/completions");
+    assert_eq!(proxy.secret_name, "provider-key");
+    assert_eq!(proxy.model, "provider-model");
+    assert_eq!(proxy.max_response_bytes, 524_288);
+    assert_eq!(proxy.read_timeout_ms, 180_000);
+
+    for bad in [
+        serde_json::json!({"url": "http://api.example.com/v1", "secretName": "k", "model": "m"}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "", "model": "m"}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": " "}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "maxResponseBytes": 2_000_000}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "maxResponseBytes": 1_048_576}),
+        serde_json::json!({"url": "https://api.example.com/v1", "secretName": "k", "model": "m", "unknown": true}),
+    ] {
+        write_config(&home, &serde_json::json!({"swarm": {"modelProxy": bad}}).to_string());
+        assert!(SwarmConfig::load_from_home(&home).is_err(), "{bad}");
+    }
+}

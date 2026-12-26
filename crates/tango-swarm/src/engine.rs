@@ -262,6 +262,22 @@ pub struct BrokerReply {
     pub retried_statuses: Vec<u16>,
 }
 
+pub struct ModelJobMeta {
+    pub action_id: String,
+    pub swarm_id: String,
+    pub task_id: String,
+    pub member_id: String,
+    pub host: String,
+    pub model: String,
+}
+
+pub struct ModelReply {
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: String,
+    pub body_bytes: usize,
+}
+
 pub enum BrokerRequestStart {
     Deferred,
     Immediate(Value),
@@ -286,6 +302,10 @@ pub enum JobOutcome {
     BrokerHttp {
         meta: BrokerJobMeta,
         result: Result<BrokerReply, RpcError>,
+    },
+    ModelResponse {
+        meta: ModelJobMeta,
+        result: Result<ModelReply, RpcError>,
     },
 }
 
@@ -566,6 +586,8 @@ impl Engine {
         subscription_limits: SubscriptionLimits,
         backup_keep: usize,
         risk_policy: crate::config::RiskPolicy,
+        model_proxy: Option<crate::config::ModelProxyConfig>,
+        max_frame_bytes: usize,
     ) -> Result<EngineHandle, crate::lifecycle::ServerError> {
         let (tx, rx) = mpsc::channel::<EngineMsg>();
         let (ready_tx, ready_rx) = mpsc::channel::<()>();
@@ -584,6 +606,8 @@ impl Engine {
                     subscription_limits,
                     backup_keep: backup_keep.max(1),
                     risk_policy,
+                    model_proxy,
+                    max_frame_bytes,
                     engine_tx,
                     next_job_id: 0,
                     pending_jobs: HashMap::new(),
@@ -890,6 +914,8 @@ struct EngineCore {
     subscription_limits: SubscriptionLimits,
     backup_keep: usize,
     risk_policy: crate::config::RiskPolicy,
+    model_proxy: Option<crate::config::ModelProxyConfig>,
+    max_frame_bytes: usize,
     engine_tx: Sender<EngineMsg>,
     next_job_id: u64,
     pending_jobs: HashMap<u64, PendingJob>,
@@ -1235,6 +1261,10 @@ impl EngineCore {
                 Ok(BrokerRequestStart::Immediate(value)) => {
                     Handled::Response(Response::ok(id, value))
                 }
+                Err(error) => Handled::Response(Response::err(id, error)),
+            },
+            "model.request" => match self.start_model_request(conn, id, params) {
+                Ok(()) => Handled::Deferred,
                 Err(error) => Handled::Response(Response::err(id, error)),
             },
             _ if crate::collab::is_read_method(method) => {
@@ -2004,6 +2034,99 @@ impl EngineCore {
                     }
                 }
             },
+            JobOutcome::ModelResponse { meta, result } => {
+                let checked = match result {
+                    Ok(reply) => {
+                        let response = json!({
+                            "status": reply.status,
+                            "contentType": reply.content_type,
+                            "body": reply.body,
+                        });
+                        let fits = serde_json::to_vec(&response)
+                            .map(|bytes| bytes.len().saturating_add(256) <= self.max_frame_bytes)
+                            .unwrap_or(false);
+                        if fits {
+                            Ok((reply, response))
+                        } else {
+                            Err(RpcError::new(
+                                ErrorCode::Conflict,
+                                "model response exceeds the IPC frame limit",
+                            ))
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                match checked {
+                    Ok((reply, response)) => {
+                        let result_json = json!({
+                            "status": reply.status,
+                            "contentType": reply.content_type,
+                            "bodyBytes": reply.body_bytes,
+                        })
+                        .to_string();
+                        let event = NewEvent::new(
+                            "model.request_completed",
+                            json!({
+                                "actionId": meta.action_id,
+                                "swarmId": meta.swarm_id,
+                                "taskId": meta.task_id,
+                                "memberId": meta.member_id,
+                                "host": meta.host,
+                                "model": meta.model,
+                                "status": reply.status,
+                                "bodyBytes": reply.body_bytes,
+                            }),
+                        );
+                        let action_id = meta.action_id.clone();
+                        let now = now_ms();
+                        let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                            tx.execute(
+                                "UPDATE action_ledger SET state='succeeded', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                                params![result_json, now, action_id],
+                            )?;
+                            Ok(((), vec![event]))
+                        });
+                        if let (Some(conn), Some(request_id)) =
+                            (pending.conn.as_ref(), pending.request_id.as_ref())
+                        {
+                            let mut body = response;
+                            body["actionId"] = json!(meta.action_id);
+                            let _ = conn.respond_by_id(
+                                request_id,
+                                Response::ok(request_id.clone(), body),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let event = NewEvent::new(
+                            "model.request_failed",
+                            json!({
+                                "actionId": meta.action_id,
+                                "swarmId": meta.swarm_id,
+                                "taskId": meta.task_id,
+                                "memberId": meta.member_id,
+                                "host": meta.host,
+                                "model": meta.model,
+                            }),
+                        );
+                        let action_id = meta.action_id.clone();
+                        let now = now_ms();
+                        let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                            tx.execute(
+                                "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                                params![json!({ "errorCode": format!("{:?}", error.code) }).to_string(), now, action_id],
+                            )?;
+                            Ok(((), vec![event]))
+                        });
+                        if let (Some(conn), Some(request_id)) =
+                            (pending.conn.as_ref(), pending.request_id.as_ref())
+                        {
+                            let _ = conn
+                                .respond_by_id(request_id, Response::err(request_id.clone(), error));
+                        }
+                    }
+                }
+            }
         }
 
         if pending.mutating {
@@ -3195,6 +3318,449 @@ impl EngineCore {
             return Err(RpcError::new(ErrorCode::Internal, message));
         }
         Ok(BrokerRequestStart::Deferred)
+    }
+
+    fn start_model_request(
+        &mut self,
+        conn: &ConnectionHandle,
+        request_id: &str,
+        params: &Value,
+    ) -> Result<(), RpcError> {
+        let object = params
+            .as_object()
+            .ok_or_else(|| RpcError::invalid_request("params must be an object"))?;
+        let req_str = |key: &str| -> Result<String, RpcError> {
+            object
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    RpcError::invalid_request(format!("{key} must be a non-empty string"))
+                })
+        };
+        let swarm_id = req_str("swarmId")?;
+        let member_id = req_str("memberId")?;
+        let task_id = req_str("taskId")?;
+        let lease_id = req_str("leaseId")?;
+        let fencing_token = object
+            .get("fencingToken")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| RpcError::invalid_request("fencingToken must be an integer"))?;
+        let session_token = object
+            .get("memberSessionToken")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                RpcError::new(
+                    ErrorCode::Forbidden,
+                    "memberSessionToken is required for model requests",
+                )
+            })?
+            .to_string();
+        let body = object
+            .get("body")
+            .cloned()
+            .ok_or_else(|| RpcError::invalid_request("body is required"))?;
+        let request = crate::model_proxy::RequestData::from_value(json!({
+            "memberId": member_id,
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": fencing_token,
+            "body": body,
+        }))
+        .map_err(|error| RpcError::invalid_request(format!("invalid model request: {error}")))?;
+        let normalized_body = request
+            .normalized_body()
+            .map_err(|error| RpcError::invalid_request(format!("invalid model body: {error}")))?;
+        let Some(config) = self.model_proxy.clone() else {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                "model proxy is not configured",
+            ));
+        };
+        let parsed = crate::broker::parse_http_url(&config.url)
+            .map_err(|error| RpcError::new(ErrorCode::Internal, format!("model proxy: {error}")))?;
+
+        // Capability check binds the caller to the assignment requirements.
+        let caps_json: Option<String> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT capabilities_json FROM swarm_members WHERE id=?1 AND swarm_id=?2 AND status != 'stopped'",
+                params![member_id, swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("model member lookup: {e}")))?;
+        let Some(caps_json) = caps_json else {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "member is not active in this swarm",
+            ));
+        };
+        let required_json: Option<String> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT required_capabilities_json FROM tasks WHERE id=?1 AND swarm_id=?2",
+                params![task_id, swarm_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("model task lookup: {e}")))?;
+        let Some(required_json) = required_json else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "task not found in swarm",
+            ));
+        };
+        let caps: Vec<String> = serde_json::from_str(&caps_json).unwrap_or_default();
+        let required: Vec<String> = serde_json::from_str(&required_json).unwrap_or_default();
+        if !required
+            .iter()
+            .all(|needed| caps.iter().any(|cap| cap == needed || cap == "*"))
+        {
+            return Err(RpcError::new(
+                ErrorCode::Forbidden,
+                "member capabilities do not cover this task",
+            ));
+        }
+
+        let secret_row: Option<(String, String, Option<String>, String, String, String)> = self
+            .store()
+            .connection()
+            .query_row(
+                "SELECT source,variable,swarm_id,allowed_hosts_json,inject_header,inject_format \
+                 FROM secret_refs WHERE name=?1",
+                params![config.secret_name],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|e| RpcError::new(ErrorCode::Internal, format!("model secret lookup: {e}")))?;
+        let Some((source, variable, scoped_swarm, hosts_json, inject_header, inject_format)) =
+            secret_row
+        else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "secret reference not found",
+            ));
+        };
+        if let Some(scoped) = scoped_swarm {
+            if scoped != swarm_id {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "secret reference is scoped to a different swarm",
+                ));
+            }
+        }
+        let allowed_hosts: Vec<String> = serde_json::from_str(&hosts_json).unwrap_or_default();
+        if allowed_hosts.is_empty() || !crate::broker::host_allowed(&allowed_hosts, &parsed) {
+            return Err(RpcError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "host {} is not allowed for secret {}",
+                    parsed.host, config.secret_name
+                ),
+            ));
+        }
+        let env_file = crate::secrets::default_env_file();
+        match crate::secrets::resolve_value(&source, &variable, &env_file) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    "secret value is not available",
+                ))
+            }
+            Err(error) => {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    format!("secret value unavailable: {error}"),
+                ))
+            }
+        }
+        let params_digest = crate::objects::sha256_hex(
+            json!([
+                "model.request",
+                config.url,
+                config.model,
+                normalized_body,
+                config.secret_name,
+                source,
+                variable,
+                inject_header,
+                inject_format,
+                lease_id,
+                fencing_token
+            ])
+            .to_string()
+            .as_bytes(),
+        );
+        let begin_params = json!({
+            "actor": member_id,
+            "actionKind": "model.request",
+            "risk": "idempotent_write",
+            "swarmId": swarm_id,
+            "taskId": task_id,
+            "idempotencyKey": Value::Null,
+            "targetService": parsed.host_header,
+            "paramsDigest": params_digest,
+        });
+        let now = now_ms();
+        let policy = self.risk_policy.clone();
+        let mut rpc_error: Option<RpcError> = None;
+        let mut model_rejected = false;
+        let token_hash = crate::objects::sha256_hex(session_token.as_bytes());
+        let tx_result = self.commit_write(Actor::runtime(), now, |tx| {
+            let session: Option<(i64, String)> = tx
+                .query_row(
+                    "SELECT s.expires_at_ms,m.status FROM member_sessions s \
+                     JOIN swarm_members m ON m.id=s.member_id AND m.swarm_id=s.swarm_id \
+                     WHERE s.token_hash=?1 AND s.swarm_id=?2 AND s.member_id=?3 AND s.status='active'",
+                    params![token_hash, swarm_id, member_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|error| StoreError::Invalid(format!("model session lookup: {error}")))?;
+            let Some((expires_at_ms, member_status)) = session else {
+                rpc_error = Some(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "invalid or revoked member session token for this member/swarm",
+                ));
+                return Err(StoreError::Invalid("model session rejected".into()));
+            };
+            if expires_at_ms <= now || member_status == "stopped" {
+                rpc_error = Some(RpcError::new(
+                    ErrorCode::Forbidden,
+                    "member session is expired or member stopped",
+                ));
+                return Err(StoreError::Invalid("model session rejected".into()));
+            }
+            let (begin_value, mut events) =
+                match crate::collab::begin_action(tx, &begin_params, now, &policy) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        rpc_error = Some(error);
+                        return Err(StoreError::Invalid("model action rejected".into()));
+                    }
+                };
+            let action_id = begin_value
+                .get("actionId")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if begin_value.get("denied").and_then(Value::as_bool) == Some(true) {
+                let rule = begin_value.get("policyRule").cloned().unwrap_or(Value::Null);
+                rpc_error = Some(RpcError::with_details(
+                    ErrorCode::Conflict,
+                    "model request denied by risk policy",
+                    json!({
+                        "actionId": action_id,
+                        "state": "denied",
+                        "denied": true,
+                        "policyRule": rule,
+                    }),
+                ));
+                model_rejected = true;
+                return Ok((action_id, events));
+            }
+            if begin_value.get("requiresApproval").and_then(Value::as_bool) == Some(true) {
+                let approval_id = begin_value.get("approvalId").cloned().unwrap_or(Value::Null);
+                let rule = begin_value.get("policyRule").cloned().unwrap_or(Value::Null);
+                rpc_error = Some(RpcError::with_details(
+                    ErrorCode::Conflict,
+                    "model request requires approval",
+                    json!({
+                        "actionId": action_id,
+                        "state": "intended",
+                        "requiresApproval": true,
+                        "approvalId": approval_id,
+                        "policyRule": rule,
+                    }),
+                ));
+                model_rejected = true;
+                return Ok((action_id, events));
+            }
+            if let Err(error) = crate::collab::validate_broker_lease(
+                tx,
+                params,
+                &swarm_id,
+                &member_id,
+                Some(&task_id),
+                now,
+            ) {
+                rpc_error = Some(error);
+                return Err(StoreError::Invalid("model action rejected".into()));
+            }
+            tx.execute(
+                "UPDATE action_ledger SET state='dispatched', updated_at_ms=?1 WHERE id=?2",
+                params![now, action_id],
+            )
+            .map_err(|error| {
+                StoreError::Invalid(format!("model action dispatch update: {error}"))
+            })?;
+            events.push(NewEvent::new(
+                "model.request_dispatched",
+                json!({
+                    "actionId": action_id,
+                    "swarmId": swarm_id,
+                    "taskId": task_id,
+                    "memberId": member_id,
+                    "host": parsed.host_header,
+                    "model": config.model,
+                }),
+            ));
+            Ok((action_id, events))
+        });
+        let action_id = match tx_result {
+            Ok((action_id, _records)) => {
+                if model_rejected {
+                    return Err(rpc_error.unwrap_or_else(|| {
+                        RpcError::new(ErrorCode::Conflict, "model request was not authorized")
+                    }));
+                }
+                action_id
+            }
+            Err(error) => {
+                if let Some(rpc_error) = rpc_error {
+                    return Err(rpc_error);
+                }
+                return Err(RpcError::new(
+                    ErrorCode::Internal,
+                    format!("model action transaction failed: {error}"),
+                ));
+            }
+        };
+
+        self.next_job_id = self.next_job_id.wrapping_add(1);
+        let job_id = self.next_job_id;
+        self.pending_jobs.insert(
+            job_id,
+            PendingJob {
+                conn_id: Some(conn.id()),
+                conn: Some(conn.clone()),
+                request_id: Some(request_id.to_string()),
+                cancel: None,
+                backup: false,
+                mutating: true,
+            },
+        );
+        let tx = self.engine_tx.clone();
+        let meta = ModelJobMeta {
+            action_id: action_id.clone(),
+            swarm_id,
+            task_id,
+            member_id,
+            host: parsed.host_header,
+            model: config.model.clone(),
+        };
+        let spawn_result = std::thread::Builder::new()
+            .name(format!("swarm-model-{job_id}"))
+            .spawn(move || {
+                let result = (|| -> Result<ModelReply, RpcError> {
+                    let value = crate::secrets::resolve_value(&source, &variable, &env_file)
+                        .map_err(|_| {
+                            RpcError::new(ErrorCode::Conflict, "model secret unavailable")
+                        })?
+                        .ok_or_else(|| {
+                            RpcError::new(ErrorCode::Conflict, "model secret unavailable")
+                        })?;
+                    let mut upstream_body = normalized_body;
+                    if let Some(map) = upstream_body.as_object_mut() {
+                        map.insert("model".into(), json!(config.model));
+                    }
+                    let mut upstream_request = request;
+                    upstream_request.body = upstream_body;
+                    upstream_request.validate_structure().map_err(|_| {
+                        RpcError::new(ErrorCode::InvalidRequest, "invalid model request")
+                    })?;
+                    let target = crate::model_proxy::ProviderTarget::new(config.url)
+                        .map_err(|_| {
+                            RpcError::new(ErrorCode::Conflict, "invalid model proxy target")
+                        })?
+                        .with_timeouts(
+                            Duration::from_millis(config.connect_timeout_ms),
+                            Duration::from_millis(config.read_timeout_ms),
+                            Duration::from_millis(config.write_timeout_ms),
+                        )
+                        .with_max_response_bytes(config.max_response_bytes);
+                    let header_value = inject_format.replace("{value}", &value);
+                    let target = target
+                        .with_header(inject_header, header_value)
+                        .map_err(|_| {
+                            RpcError::new(ErrorCode::Conflict, "invalid model credential header")
+                        })?;
+                    let expected_member = upstream_request.member_id.clone();
+                    let expected_task = upstream_request.task_id.clone();
+                    let expected_lease = upstream_request.lease_id.clone();
+                    let reply = crate::model_proxy::proxy_sse(
+                        &upstream_request,
+                        &target,
+                        |seen| {
+                            if seen.member_id == expected_member
+                                && seen.task_id == expected_task
+                                && seen.lease_id == expected_lease
+                            {
+                                Ok(())
+                            } else {
+                                Err(crate::model_proxy::ProxyError::unauthorized(
+                                    "model identity mismatch",
+                                ))
+                            }
+                        },
+                    )
+                    .map_err(|error| {
+                        let code = match error.kind {
+                                    crate::model_proxy::ProxyErrorKind::InvalidRequest => {
+                                        ErrorCode::InvalidRequest
+                                    }
+                                    crate::model_proxy::ProxyErrorKind::Unauthorized => {
+                                        ErrorCode::Forbidden
+                                    }
+                                    crate::model_proxy::ProxyErrorKind::Cancelled => {
+                                        ErrorCode::Cancelled
+                                    }
+                                    _ => ErrorCode::Conflict,
+                                };
+                        RpcError::new(code, format!("model proxy failed: {}", error.kind))
+                    })?;
+                    let body_bytes = reply.body.len();
+                    Ok(ModelReply {
+                        status: reply.status,
+                        content_type: reply.content_type,
+                        body: String::from_utf8_lossy(&reply.body).into_owned(),
+                        body_bytes,
+                    })
+                })();
+                let outcome = JobOutcome::ModelResponse { meta, result };
+                let _ = tx.send(EngineMsg::CompleteJob { job_id, outcome });
+            });
+        if let Err(error) = spawn_result {
+            self.pending_jobs.remove(&job_id);
+            let message = format!("failed to start model worker: {error}");
+            let action_for_fail = action_id;
+            let now = now_ms();
+            let _ = self.commit_write(Actor::runtime(), now, move |tx| {
+                tx.execute(
+                    "UPDATE action_ledger SET state='failed', result_json=?1, updated_at_ms=?2 WHERE id=?3",
+                    params![json!({ "errorCode": "Internal" }).to_string(), now, action_for_fail],
+                )?;
+                Ok(((), Vec::new()))
+            });
+            return Err(RpcError::new(ErrorCode::Internal, message));
+        }
+        Ok(())
     }
 
     fn run_delivery_write(&mut self, method: &str, params: &Value) -> Result<Value, RpcError> {

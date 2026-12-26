@@ -1452,6 +1452,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `globalMaxConcurrency` | 0 | Runtime-wide cap on active task leases across all Swarms (≤ 10000); 0 means unlimited. Global slots are filled by the fair-share maintenance scheduler (least-active Swarm first, then lower spend/older creation); queued tasks emit `task.dispatch_waiting` with the limiting reason |
 | `maxRecursionDepth` | 3 | Hard cap on Swarm-of-Swarms delegation depth (0..=16). A child at depth `parent + 1` beyond the cap is rejected regardless of template or Coordinator request |
 | `stallTimeoutMs` | 600000 | Lease progress-stall window (10..=86400000 ms). An active lease with renewals/heartbeats but no stage progress emits `task.stalled`, then `task.stalled_escalated` after a second window; real `task.progress` resets the clock and never treats heartbeat as progress |
+| `modelProxy` | unset | Optional sole upstream for native stdio-relay workers: `{url, secretName, model, connectTimeoutMs?, readTimeoutMs?, writeTimeoutMs?, maxResponseBytes?}`. `url` must be HTTPS or loopback HTTP, `secretName` names a `secret_refs` entry whose `allowedHosts` includes the URL host, and `model` is the provider model id written into requests; defaults 5000/180000/10000 ms and 524288 response bytes (must be below `maxFrameBytes`) |
 
 Environment: `TANGO_SWARM_HOME` sets the root when `--root` is absent; `TANGO_HOME` locates
 `config.json` (default `~/.tango`). Invalid configuration refuses startup and names the key.
@@ -1509,6 +1510,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
 `approval.request|decide`, `cost.record`, `handoff.create|acknowledge`,
+`model.request`,
 `worktree.create`, `integration.enqueue|process|retry`, `archive.prune`,
 `team.promote|apply|delete`, `team.profile.pin|unpin|applySuggestion|rollback|auto`.
 Read methods: `swarm.get|list|goalHistory|define`,
@@ -1878,8 +1880,9 @@ the prompt are preserved) inside the same OS sandbox with
 `TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
 Defaults to `--program tango --model swarm/runtime`. This selects the sandbox-only stdio relay
 (`TANGO_SWARM_MODEL_STDIO=1`); the wrapper retains the session token and forwards only model
-frames to `model.request`. Without a Runtime handler the call fails closed; there is no network
-fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
+frames to `model.request`. When `swarm.modelProxy` is configured the Runtime authorizes the
+request and returns the SSE body; if unset or refused the call fails closed with a generic child
+error and there is no network fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
 also mask detected Runtime state and host Tango configuration files.
 `worker agent-loop` repeats under lease renewal and Runtime
 supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
@@ -1980,6 +1983,18 @@ Provider rate limits (`429`/`503`) are retried within a bounded `maxAttempts` (d
 honoring capped `Retry-After` seconds with exponential small backoff; each retry cycle emits a
 redacted `broker.rate_limited` event and the final status/attempt count is recorded on the Action
 Ledger result, while the request never fails over to hosts outside the secret allowlist.
+
+`model.request {swarmId, memberId, taskId, leaseId, fencingToken, memberSessionToken, body}`
+is the Runtime-arbitrated model path for native stdio-relay workers. Before any upstream contact it
+validates the active member session token, task capability coverage, explicit active lease/fencing
+token, Swarm/ancestor state, and the configured `modelProxy` URL plus `secret_refs` Swarm scope and
+`allowedHosts`. It records an Action Ledger `model.request` intent (`risk: "idempotent_write"`,
+policy/approval gates apply), injects the secret header only inside the Runtime process, rewrites
+the upstream model to `modelProxy.model`, buffers the upstream SSE response up to
+`modelProxy.maxResponseBytes`, and returns `{actionId, status, contentType, body}`. Prompt text,
+raw response bodies, session tokens and secret values are never persisted in ledgers, events, logs
+or errors; `model.request_completed`/`model.request_failed` carry metadata and byte counts only.
+Non-2xx upstream statuses are passed to the caller, which treats them as failure.
 
 ### Acceptance drills
 

@@ -13,9 +13,41 @@ pub struct RiskPolicy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ModelProxyConfig {
+    /// Sole upstream OpenAI-compatible chat-completions endpoint.
+    pub url: String,
+    /// Secret Broker reference name resolved inside the Runtime only.
+    pub secret_name: String,
+    /// Provider model id written into the upstream request body.
+    pub model: String,
+    pub connect_timeout_ms: u64,
+    pub read_timeout_ms: u64,
+    pub write_timeout_ms: u64,
+    /// Maximum buffered SSE body size; defaults below the 1 MiB IPC frame limit.
+    pub max_response_bytes: usize,
+}
+
+impl Default for ModelProxyConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            secret_name: String::new(),
+            model: String::new(),
+            connect_timeout_ms: 5_000,
+            read_timeout_ms: 180_000,
+            write_timeout_ms: 10_000,
+            max_response_bytes: 524_288,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct SwarmConfig {
     pub root: Option<PathBuf>,
+    /// Optional Runtime-arbitrated model upstream for native stdio-relay workers.
+    pub model_proxy: Option<ModelProxyConfig>,
     pub idle_exit_seconds: u64,
     pub backup_every_minutes: u64,
     pub backup_keep: usize,
@@ -38,6 +70,7 @@ impl Default for SwarmConfig {
     fn default() -> Self {
         Self {
             root: None,
+            model_proxy: None,
             idle_exit_seconds: 60,
             backup_every_minutes: 60,
             backup_keep: 7,
@@ -111,6 +144,56 @@ impl SwarmConfig {
                 "stallTimeoutMs must be in 10..=86400000".into(),
             ));
         }
+        if let Some(proxy) = &self.model_proxy {
+            if proxy.url.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.url must not be empty".into(),
+                ));
+            }
+            crate::model_proxy::ProviderTarget::new(&proxy.url).map_err(|error| {
+                ConfigError::Invalid(format!("modelProxy.url: {error}"))
+            })?;
+            if proxy.secret_name.trim().is_empty()
+                || proxy
+                    .secret_name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.secretName must be a non-empty secret reference name".into(),
+                ));
+            }
+            if proxy.model.trim().is_empty() {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.model must not be empty".into(),
+                ));
+            }
+            if !(100..=600_000).contains(&proxy.connect_timeout_ms) {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.connectTimeoutMs must be in 100..=600000".into(),
+                ));
+            }
+            if !(100..=600_000).contains(&proxy.read_timeout_ms) {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.readTimeoutMs must be in 100..=600000".into(),
+                ));
+            }
+            if !(100..=600_000).contains(&proxy.write_timeout_ms) {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.writeTimeoutMs must be in 100..=600000".into(),
+                ));
+            }
+            if !(1024..=1_572_864).contains(&proxy.max_response_bytes) {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.maxResponseBytes must be in 1024..=1572864".into(),
+                ));
+            }
+            if proxy.max_response_bytes >= self.max_frame_bytes {
+                return Err(ConfigError::Invalid(
+                    "modelProxy.maxResponseBytes must be smaller than maxFrameBytes".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -142,6 +225,9 @@ fn parse_swarm_object(value: &Value) -> Result<SwarmConfig, ConfigError> {
     for (key, value) in object {
         match key.as_str() {
             "root" => cfg.root = parse_field::<Option<PathBuf>>(key, value)?,
+            "modelProxy" => {
+                cfg.model_proxy = parse_field::<Option<ModelProxyConfig>>(key, value)?
+            }
             "idleExitSeconds" => cfg.idle_exit_seconds = parse_field::<u64>(key, value)?,
             "backupEveryMinutes" => {
                 cfg.backup_every_minutes = parse_field::<u64>(key, value)?;

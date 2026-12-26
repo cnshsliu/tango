@@ -129,6 +129,7 @@ pub fn is_write_method(method: &str) -> bool {
             | "secret.register"
             | "secret.revoke"
             | "broker.request"
+            | "model.request"
     )
 }
 

@@ -1115,6 +1115,8 @@ fn run_server(
             subscription_limits,
             opts.config.backup_keep,
             opts.config.risk_policy.clone(),
+            opts.config.model_proxy.clone(),
+            opts.config.max_frame_bytes,
         )?;
         if let Ok(backups) = list_backups(&root) {
             if let Some(latest) = backups
