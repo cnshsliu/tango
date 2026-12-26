@@ -184,6 +184,10 @@ path = "tests/support/agent_tools.rs"
 name = "attempts"
 path = "tests/support/attempts.rs"
 
+[[test]]
+name = "acceptance_version"
+path = "tests/support/acceptance_version.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

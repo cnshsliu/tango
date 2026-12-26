@@ -876,7 +876,8 @@ confirmations), `swarm create --file <json|->` (strict declarative definition; e
 autonomy/budget/acceptance required, permission fields stripped unless granted afterwards) and
 `swarm wizard` (interactive configuration confirmation), all calling the same `swarm.create`
 validation and audit path,
-versioned goal updates with impact actions/history, fenced takeover, durable approval-gated
+versioned goal updates with impact actions/history, versioned acceptance evidence invalidation on
+new deliverables/rework so stale test results cannot certify a newer artifact, fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, user-only attempt-cap
 adjustments that preserve history (`task.setMaxAttempts`/`swarm.setMaxAttempts`), versioned handoff packages, isolated Git

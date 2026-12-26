@@ -1686,6 +1686,14 @@ Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
+**Versioned acceptance evidence.** Acceptance criteria may reference `taskId` (via
+`swarm.create` or `swarm.setGoal`). When a task receives a new deliverable, fails/releases,
+has review rejected, or an integration conflict sends it to rework, Runtime invalidates any
+linked non-pending criterion back to `pending`, clears its current evidence and emits
+`acceptance.invalidated {swarmId,taskId,criterionId,previousStatus,previousEvidence,reason}` so
+prior tests cannot certify the new artifact version; the old evidence remains in the audit event.
+A criterion must be evaluated again against the current deliverable before the Swarm can complete.
+
 **Audit queries and export.** `audit.query` and `audit.export` read the append-only event log
 with stable `seq`/`eventId`, timestamp, kind, actor and payload (`count`/`nextCursor` included).
 Filters: `swarmId`, `taskId`, `memberId`, `actor`, exact `kind` or `kind` ending in `*` for a

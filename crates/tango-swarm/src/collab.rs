@@ -3231,7 +3231,7 @@ fn add_deliverable(
         ],
     )
     .map_err(tx_err)?;
-    let events = vec![NewEvent::new(
+    let mut events = vec![NewEvent::new(
         "deliverable.added",
         json!({
             "deliverableId": id,
@@ -3243,6 +3243,14 @@ fn add_deliverable(
             "refUri": ref_uri,
         }),
     )];
+    invalidate_task_acceptance(
+        tx,
+        &swarm_id,
+        task_id,
+        "new_deliverable",
+        now_ms,
+        &mut events,
+    )?;
     Ok((json!({ "deliverableId": id }), events))
 }
 
@@ -3510,6 +3518,14 @@ fn fail_task(
             "exhausted": exhausted,
         }),
     )];
+    invalidate_task_acceptance(
+        tx,
+        &lease.swarm_id,
+        &lease.task_id,
+        "task_failed",
+        now_ms,
+        &mut events,
+    )?;
     if exhausted {
         events.push(NewEvent::new(
             "task.attempts_exhausted",
@@ -3591,6 +3607,16 @@ fn review_task(
             "evidence": evidence,
         }),
     )];
+    if !approved {
+        invalidate_task_acceptance(
+            tx,
+            &swarm_id,
+            task_id,
+            "review_rejected",
+            now_ms,
+            &mut events,
+        )?;
+    }
     if approved {
         tx.execute(
             "UPDATE tasks SET status='completed', review_passed=1, reviewed_by=?1, updated_at_ms=?2 WHERE id=?3",
@@ -3692,6 +3718,14 @@ fn release_task(
             "leaseId": lease.lease_id,
         }),
     )];
+    invalidate_task_acceptance(
+        tx,
+        &lease.swarm_id,
+        &lease.task_id,
+        "task_released",
+        now_ms,
+        &mut events,
+    )?;
     schedule_swarm(tx, &lease.swarm_id, now_ms, &mut events)?;
     Ok((
         json!({ "taskId": lease.task_id, "status": "rework" }),
@@ -5370,6 +5404,71 @@ fn goal_history(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         "currentGoal": current_goal,
         "goals": goals,
     }))
+}
+
+/// Task-linked acceptance evidence is version-sensitive: a new deliverable or rework invalidates
+/// previously satisfied/failed criteria so old results cannot certify the new artifact version.
+pub(crate) fn invalidate_task_acceptance(
+    tx: &Transaction<'_>,
+    swarm_id: &str,
+    task_id: &str,
+    reason: &str,
+    now_ms: i64,
+    events: &mut Vec<NewEvent>,
+) -> Result<(), RpcError> {
+    let acceptance_json: String = tx
+        .query_row(
+            "SELECT acceptance_json FROM swarms WHERE id=?1",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or_else(|| "[]".to_string());
+    let criteria: Vec<Value> = serde_json::from_str(&acceptance_json).unwrap_or_default();
+    for criterion in criteria {
+        if criterion.get("taskId").and_then(Value::as_str) != Some(task_id) {
+            continue;
+        }
+        let Some(criterion_id) = criterion.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let prior: Option<(String, String)> = tx
+            .query_row(
+                "SELECT status,evidence_json FROM acceptance_states \
+                 WHERE swarm_id=?1 AND criterion_id=?2",
+                params![swarm_id, criterion_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(internal)?;
+        let Some((previous_status, previous_evidence)) = prior else {
+            continue;
+        };
+        if previous_status == "pending" {
+            continue;
+        }
+        tx.execute(
+            "UPDATE acceptance_states SET status='pending', evidence_json='{}', \
+             updated_by='runtime', updated_at_ms=?1 WHERE swarm_id=?2 AND criterion_id=?3",
+            params![now_ms, swarm_id, criterion_id],
+        )
+        .map_err(tx_err)?;
+        events.push(NewEvent::new(
+            "acceptance.invalidated",
+            json!({
+                "swarmId": swarm_id,
+                "taskId": task_id,
+                "criterionId": criterion_id,
+                "previousStatus": previous_status,
+                "previousEvidence": parse_json(&previous_evidence),
+                "reason": reason,
+                "invalidatedAtMs": now_ms,
+                "note": "prior evidence is kept in this event but no longer certifies the current deliverable version",
+            }),
+        ));
+    }
+    Ok(())
 }
 
 fn evaluate_acceptance(

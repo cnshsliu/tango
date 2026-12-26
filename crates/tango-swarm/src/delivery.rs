@@ -457,6 +457,15 @@ fn process_integration(
                         "detail": error,
                     }),
                 ));
+                crate::collab::invalidate_task_acceptance(
+                    tx,
+                    &swarm_id,
+                    &task_id,
+                    "integration_conflict",
+                    now_ms,
+                    &mut events,
+                )
+                .map_err(internal)?;
                 crate::collab::schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
                 results.push(json!({
                     "queueId": queue_id,
