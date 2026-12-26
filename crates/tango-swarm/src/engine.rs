@@ -1541,10 +1541,17 @@ impl EngineCore {
                 );
                 self.commit_write(Actor::runtime(), now, move |tx| {
                     tx.execute(
-                        "INSERT INTO supervised_processes(id,owner_kind,owner_id,spec_json,state,started_at_ms) \
-                         VALUES(?1,?2,?3,?4,'starting',?5)",
+                        "INSERT INTO supervised_processes(id,owner_kind,owner_id,spec_json,state,started_at_ms)
+                         SELECT ?1,?2,?3,?4,'starting',?5 WHERE ?2!='swarm_member' OR (
+                           EXISTS(SELECT 1 FROM swarm_members m JOIN swarms s ON m.swarm_id=s.id
+                                  WHERE m.id=?3 AND m.status!='stopped' AND s.state IN ('running','created'))
+                           AND NOT EXISTS(SELECT 1 FROM supervised_processes WHERE owner_kind=?2
+                                          AND owner_id=?3 AND state IN ('starting','running')))",
                         params![id, owner_kind, owner_id, spec_json, started_at_ms],
                     )?;
+                    if tx.changes() != 1 {
+                        return Err(StoreError::Invalid("supervised worker spawn no longer authorized: member or swarm stopped, paused, or already has a worker".into()));
+                    }
                     Ok(((), vec![event]))
                 })
                 .map(|_| ())
@@ -2066,12 +2073,34 @@ impl EngineCore {
         match result {
             Ok((_, records)) => {
                 self.broadcast(&records);
+                self.enforce_pause_deadlines()?;
                 Ok(count)
             }
             Err(error) => Err(rpc_error
                 .map(|e| e.message)
                 .unwrap_or_else(|| error.to_string())),
         }
+    }
+
+    fn enforce_pause_deadlines(&self) -> Result<(), String> {
+        let due: Vec<String> = {
+            let mut stmt = self.store().connection().prepare(
+                "SELECT p.id FROM supervised_processes p JOIN swarm_members m ON m.id=p.owner_id
+                 JOIN swarms s ON s.id=m.swarm_id WHERE p.owner_kind='swarm_member' AND p.state='running'
+                 AND (s.state IN ('paused','cancelled','failed') OR
+                 (s.state='pause_requested' AND COALESCE(s.pause_deadline_at_ms,0)<=?1))"
+            ).map_err(|e| format!("pause worker scan: {e}"))?;
+            let rows = stmt.query_map(params![now_ms()], |r| r.get(0)).map_err(|e| format!("pause worker scan: {e}"))?
+                .collect::<Result<Vec<String>, _>>().map_err(|e| format!("pause worker scan: {e}"))?;
+            rows
+        };
+        let Some(supervisor) = &self.supervisor else { return Ok(()); };
+        for id in due {
+            if let Err(error) = supervisor.force_stop_now(&id) {
+                eprintln!("tango-swarm: force-stop paused worker {id}: {error}");
+            }
+        }
+        Ok(())
     }
 
     fn process_integration_queue(&mut self) -> Result<usize, String> {
@@ -2418,12 +2447,24 @@ impl EngineCore {
             )
             .optional()
             .map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker lookup: {e}")))?;
-        let Some((existing_process, member_status)) = member_row else {
+        if self.store().connection().query_row(
+            "SELECT EXISTS(SELECT 1 FROM supervised_processes WHERE owner_kind='swarm_member' AND owner_id=?1 AND state IN ('starting','running'))",
+            params![member_id], |r| r.get::<_, bool>(0)
+        ).map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker process lookup: {e}")))? {
+            return Err(RpcError::new(ErrorCode::Conflict, "member already has a running worker process"));
+        }
+        let Some((_existing_process, member_status)) = member_row else {
             return Err(RpcError::new(
                 ErrorCode::NotFound,
                 "member not found in swarm",
             ));
         };
+        let swarm_state: String = self.store().connection().query_row(
+            "SELECT state FROM swarms WHERE id=?1", params![swarm_id], |r| r.get(0)
+        ).map_err(|e| RpcError::new(ErrorCode::Internal, format!("worker swarm lookup: {e}")))?;
+        if !matches!(swarm_state.as_str(), "running" | "created") {
+            return Err(RpcError::new(ErrorCode::Conflict, format!("cannot spawn worker while swarm is {swarm_state}")));
+        }
         if matches!(member_status.as_str(), "stopped") {
             return Err(RpcError::new(ErrorCode::Conflict, "member is stopped"));
         }
@@ -2431,18 +2472,6 @@ impl EngineCore {
             .supervisor
             .clone()
             .ok_or_else(|| RpcError::new(ErrorCode::Internal, "process supervisor unavailable"))?;
-        if let Some(process_id) = existing_process {
-            let active = supervisor
-                .list()
-                .into_iter()
-                .any(|record| record.id == process_id && !record.state.is_terminal());
-            if active {
-                return Err(RpcError::new(
-                    ErrorCode::Conflict,
-                    "member already has a running worker process",
-                ));
-            }
-        }
         let custom_program = object.get("program").and_then(Value::as_str);
         let command = object.get("command").and_then(Value::as_str);
         let program_path = match custom_program {

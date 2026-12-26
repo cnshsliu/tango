@@ -557,6 +557,20 @@ impl Supervisor {
         records
     }
 
+    /// Deadline enforcement runs on the Engine thread. Never wait for the monitor
+    /// here: it may hold the entry lock while awaiting this same Engine's journal.
+    pub(crate) fn force_stop_now(&self, id: &str) -> Result<(), SupervisorError> {
+        let entry = self.get_entry(id)?;
+        let Ok(state) = entry.state.try_lock() else {
+            return Ok(()); // maintenance retries until the terminal journal record arrives
+        };
+        if !state.state.is_terminal() {
+            entry.stop_requested.store(true, Ordering::SeqCst);
+            entry.tree.terminate(true)?;
+        }
+        Ok(())
+    }
+
     pub fn record(&self, id: &str) -> Option<ProcessRecord> {
         self.entries
             .lock()

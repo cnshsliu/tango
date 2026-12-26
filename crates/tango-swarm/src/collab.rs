@@ -4084,6 +4084,17 @@ fn takeover_task(
     ))
 }
 
+// Use the journal, not member.process_id: the latter is set asynchronously after spawn.
+fn supervised_writers(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool, RpcError> {
+    tx.query_row(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL SELECT s.id FROM swarms s
+         JOIN tree ON s.parent_swarm_id=tree.id)
+         SELECT EXISTS(SELECT 1 FROM supervised_processes p JOIN swarm_members m ON m.id=p.owner_id
+         JOIN tree ON tree.id=m.swarm_id WHERE p.owner_kind='swarm_member' AND p.state IN ('starting','running'))",
+        params![swarm_id], |r| r.get(0),
+    ).map_err(internal)
+}
+
 fn pause_swarm(
     tx: &Transaction<'_>,
     params: &Value,
@@ -4099,7 +4110,7 @@ fn pause_swarm(
     if !(0..=86_400_000).contains(&grace_ms) {
         return Err(invalid("graceMs must be in 0..=86400000"));
     }
-    if grace_ms > 0 {
+    if grace_ms > 0 || supervised_writers(tx, swarm_id)? {
         let deadline_at_ms = now_ms + grace_ms;
         let mut ids = vec![swarm_id.to_string()];
         ids.extend(descendant_swarm_ids(tx, swarm_id)?);
@@ -4148,6 +4159,7 @@ fn pause_swarm(
                 "revokedLeases": 0,
                 "graceMs": grace_ms,
                 "deadlineAtMs": deadline_at_ms,
+                "supervisedStopRequired": supervised_writers(tx, swarm_id)?,
                 "cascadedSwarmIds": cascaded,
             }),
             events,
@@ -4258,6 +4270,9 @@ fn resume_swarm(
     }
     if has_non_running_ancestor(tx, swarm_id)? {
         return Err(conflict("an ancestor swarm is paused or terminal"));
+    }
+    if supervised_writers(tx, swarm_id)? {
+        return Err(conflict("cannot resume until supervised workers have stopped"));
     }
     if state == "pause_requested" {
         // Cancel a cooperative pause request; existing leases stay valid because the old worker
@@ -4514,9 +4529,13 @@ fn pause_ack(
         )
         .map_err(internal)?;
     let mut swarm_state_value = "pause_requested".to_string();
-    if remaining_active == 0 {
+    if remaining_active == 0 && !supervised_writers(tx, &lease.swarm_id)? {
         finalize_cooperative_pause(tx, &lease.swarm_id, now_ms, false, &mut events)?;
         swarm_state_value = "paused".to_string();
+    } else if remaining_active == 0 {
+        // Keep the swarm in pause_requested until Engine observes the supervised
+        // process's terminal journal state; lease acknowledgement alone is insufficient.
+        swarm_state_value = "pause_requested".to_string();
     }
     Ok((
         json!({
@@ -10938,10 +10957,15 @@ pub(crate) fn sweep_pending_pauses(
                 |r| r.get(0),
             )
             .map_err(internal)?;
-        if active_leases == 0 {
-            finalize_cooperative_pause(tx, &swarm_id, now_ms, false, events)?;
-        } else if deadline.map(|d| now_ms >= d).unwrap_or(true) {
-            finalize_cooperative_pause(tx, &swarm_id, now_ms, true, events)?;
+        let overdue = deadline.map(|d| now_ms >= d).unwrap_or(true);
+        // A deadline authorizes termination, not publication of a safe workspace.
+        // The Engine signals the tree after commit. Only a subsequent sweep that
+        // observes the terminal process journal can publish `paused`.
+        if supervised_writers(tx, &swarm_id)? {
+            continue;
+        }
+        if active_leases == 0 || overdue {
+            finalize_cooperative_pause(tx, &swarm_id, now_ms, overdue, events)?;
         }
     }
     Ok(())

@@ -94,11 +94,23 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         .as_str()
         .unwrap()
         .to_string();
+    // Keep an independent active swarm for the orphan drill. Completed delivery
+    // swarms must never be reopened just to start another worker.
+    let observer_swarm = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal":"crash recovery observer", "autonomy":"guarded", "budgetCny": 1,
+                "autoTeam":false
+            }),
+        )
+        .unwrap()["swarmId"]
+        .clone();
     let idle_member = c
         .request(
             "member.add",
             json!({
-                "swarmId": swarm_id,
+                "swarmId": observer_swarm,
                 "role": "observer",
                 "name": "idle",
                 "capabilities": [],
@@ -163,9 +175,10 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
             || {
                 c.request("integration.list", json!({ "swarmId": swarm_id }))
                     .map(|v| {
-                        v["queue"].as_array().map(|q| {
-                            q.iter().any(|row| row["status"] == "merged")
-                        }).unwrap_or(false)
+                        v["queue"]
+                            .as_array()
+                            .map(|q| q.iter().any(|row| row["status"] == "merged"))
+                            .unwrap_or(false)
                     })
                     .unwrap_or(false)
             },
@@ -191,20 +204,33 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
         .as_str()
         .unwrap()
         .to_string();
-    assert!(tango_swarm::backup::verify_backup(&root, &backup).unwrap().ok);
+    assert!(
+        tango_swarm::backup::verify_backup(&root, &backup)
+            .unwrap()
+            .ok
+    );
 
+    // Leave only the designated orphan running. The delivery loop otherwise retries
+    // its IPC connection forever after the test removes its temporary Runtime root.
+    let stopped = c
+        .request(
+            "worker.stop",
+            json!({"memberId":worker_member,"graceMs":500}),
+        )
+        .unwrap();
+    assert_eq!(stopped["stopped"], true);
     // Spawn a second long-lived supervised worker (no task for it) to create an orphan on crash.
     let sleeper = c
         .request(
             "worker.spawn",
             json!({
-                "swarmId": swarm_id,
+                "swarmId": observer_swarm,
                 "memberId": idle_member,
                 "program": bin(),
                 "args": [
                     "worker", "loop",
                     "--root", root_path.display().to_string(),
-                    "--swarm", swarm_id,
+                    "--swarm", observer_swarm,
                     "--member", idle_member,
                     "--command",
                     if cfg!(windows) {
@@ -265,7 +291,11 @@ fn crash_recovery_and_restore_drill_preserves_delivery_and_backups() {
     );
     let backups = list_backups(&root).unwrap();
     assert!(backups.iter().any(|b| b.id == backup));
-    assert!(tango_swarm::backup::verify_backup(&root, &backup).unwrap().ok);
+    assert!(
+        tango_swarm::backup::verify_backup(&root, &backup)
+            .unwrap()
+            .ok
+    );
     // Delivery history survives the crash and restore preparation.
     let sw = c2
         .request("swarm.get", json!({ "swarmId": swarm_id }))

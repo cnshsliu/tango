@@ -1697,20 +1697,21 @@ Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
-**Cooperative pause and grace periods.** `swarm.pause {swarmId,graceMs?}` without `graceMs` (or 0)
-keeps the immediate safe pause path: active leases are revoked at once and the Swarm becomes
-`paused`. With `graceMs > 0` (≤ 86400000), the Swarm and affected descendants enter
+**Cooperative pause and grace periods.** Without supervised writers, `swarm.pause {swarmId,graceMs?}`
+with zero or omitted grace revokes leases immediately. With a supervised worker anywhere in the
+subtree (even with zero grace), or `graceMs > 0` (≤ 86400000), the Swarm and affected descendants enter
 `pause_requested` with a persisted deadline: new dispatches/tasks/members/takeovers are blocked,
 but existing leases stay valid so workers can persist progress/deliverables and reach a safe
 point. A worker calls `lease.pauseAck {leaseId,fencingToken,note?}` (or `agent.call` action
 `pause_ack`): Runtime records `lease.pause_acknowledged`, releases that lease, pauses its task,
-retains workspace/identity, and when no active leases remain finalizes `swarm.paused`
-(`cooperative: true, allAcknowledged: true`). Maintenance `sweep_pending_pauses` finalizes when
-no active leases remain and, after the deadline, emits `swarm.pause_timeout`, revokes remaining
-leases before marking `paused` (`timedOut: true`, old tokens rejected). `swarm.resume` on a
-`pause_requested` Swarm/descendant cancels the pending request (`swarm.pause_cancelled`) and
-returns to `running` without revoking still-valid leases, so no concurrent writer is introduced;
-resuming a finalized `paused` Swarm uses the normal re-dispatch/new-fencing path.
+and retains workspace/identity. Acknowledgement alone cannot finalize `swarm.paused` while a
+supervised worker is starting or running. At the deadline maintenance signals the managed process
+group (Windows: Job Object), waits for a terminal process journal entry on a subsequent sweep,
+then revokes remaining leases and emits `swarm.pause_timeout` and `swarm.paused`. `worker.spawn`
+is blocked during pause and `swarm.resume` is refused while supervised writers remain. Otherwise
+resume cancels a pending request (`swarm.pause_cancelled`) or re-dispatches with new fencing after
+a finalized pause. Explicitly relaunch stopped workers after resume. This process guard covers
+`worker.spawn`, not independently launched commands outside Runtime supervision.
 
 **Structured versioned handoffs.** `handoff.create {taskId,fromMemberId?,toMemberId,package}`
 requires an object payload and a recipient in the Swarm (sender too when supplied), then stores an

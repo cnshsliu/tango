@@ -32,6 +32,112 @@ fn git(repo: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn pause_waits_for_the_supervised_writer_tree_before_releasing_the_workspace() {
+    let t = TestRoot::new("pause-writer");
+    let root = SwarmRoot::at(t.path.join("runtime"));
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm = c
+        .request(
+            "swarm.create",
+            json!({"goal":"pause writer","autoTeam":false,"autonomy":"guarded","budgetCny":10}),
+        )
+        .unwrap()["swarmId"]
+        .clone();
+    let member = c
+        .request(
+            "member.add",
+            json!({"swarmId":swarm,"role":"implementer","name":"writer","capabilities":["code"]}),
+        )
+        .unwrap()["memberId"]
+        .clone();
+    let task = c
+        .request(
+            "task.create",
+            json!({"swarmId":swarm,"title":"write","requiredCapabilities":["code"]}),
+        )
+        .unwrap()["taskId"]
+        .clone();
+    let lease = c.request("task.get", json!({"taskId":task})).unwrap()["leases"][0].clone();
+    // Use a child writer, not just the supervised leader. It must survive until actively stopped.
+    let (program, args) = if cfg!(windows) {
+        ("cmd.exe",json!(["/C","powershell -NoProfile -Command \"while ($true) { Add-Content -Path writing -Value x; Start-Sleep -Milliseconds 30 }\""]))
+    } else {
+        ("/bin/sh",json!(["-c","(n=0; while [ $n -lt 300 ]; do echo x >> writing; n=$((n+1)); sleep 0.03; done) & wait"]))
+    };
+    let spawn =
+        json!({"swarmId":swarm,"memberId":member,"program":program,"args":args,"cwd":t.path});
+    let process = c.request("worker.spawn", spawn.clone()).unwrap();
+    let size = || {
+        std::fs::metadata(t.path.join("writing"))
+            .map(|m| m.len())
+            .unwrap_or(0)
+    };
+    assert!(
+        wait_until(|| size() > 4, Duration::from_secs(5)),
+        "writer never started"
+    );
+    let pause = c
+        .request("swarm.pause", json!({"swarmId":swarm,"graceMs":300}))
+        .unwrap();
+    assert_eq!(pause["state"], "pause_requested");
+    let ack = c
+        .request(
+            "lease.pauseAck",
+            json!({"leaseId":lease["leaseId"],"fencingToken":lease["fencingToken"]}),
+        )
+        .unwrap();
+    assert_eq!(
+        ack["swarmState"], "pause_requested",
+        "lease acknowledgement is not proof of process exit"
+    );
+    assert!(c.request("swarm.resume", json!({"swarmId":swarm})).is_err());
+    assert!(wait_until(
+        || c.request("swarm.get", json!({"swarmId":swarm})).unwrap()["swarm"]["state"] == "paused",
+        Duration::from_secs(6)
+    ));
+    let events = c.request("audit.query", json!({"limit":500})).unwrap();
+    let process_id = process["processId"].as_str().unwrap();
+    let process_stop_seq = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "process.stopped" && e["payload"]["processId"] == process_id)
+        .expect("worker process stopped event")["seq"]
+        .as_u64()
+        .unwrap();
+    let paused_seq = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| {
+            e["kind"] == "swarm.paused"
+                && e["payload"]["swarmId"] == swarm
+                && e["payload"]["timedOut"] == true
+        })
+        .expect("timed-out swarm paused event")["seq"]
+        .as_u64()
+        .unwrap();
+    assert!(process_stop_seq < paused_seq);
+    let stopped = size();
+    assert!(
+        !wait_until(|| size() != stopped, Duration::from_millis(250)),
+        "descendant wrote after paused"
+    );
+    assert_eq!(
+        c.request("runtime.status", json!({})).unwrap()["activeProcesses"],
+        0
+    );
+    assert!(c.request("worker.spawn", spawn).is_err());
+    c.request("swarm.resume", json!({"swarmId":swarm})).unwrap();
+    assert_ne!(
+        c.request("task.get", json!({"taskId":task})).unwrap()["task"]["leaseId"],
+        lease["leaseId"]
+    );
+}
+
+#[test]
 fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     let t = TestRoot::new("worker-sup");
     let repo = t.path.join("repo");
