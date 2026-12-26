@@ -5517,6 +5517,18 @@ fn evaluate_acceptance(
                 "task implementer cannot evaluate their own acceptance criterion",
             ));
         }
+        let attempted: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM task_attempts WHERE task_id=?1 AND member_id=?2",
+                params![task_id, evaluated_by],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if attempted > 0 {
+            return Err(conflict(
+                "a member who attempted the task cannot independently evaluate its acceptance criterion",
+            ));
+        }
     }
     tx.execute(
         "INSERT INTO acceptance_states(swarm_id,criterion_id,status,evidence_json,updated_by,updated_at_ms) \
@@ -5543,7 +5555,7 @@ fn evaluate_acceptance(
     ))
 }
 
-fn check_swarm_completion(
+pub(crate) fn check_swarm_completion(
     tx: &Transaction<'_>,
     swarm_id: &str,
     now_ms: i64,
@@ -5611,10 +5623,23 @@ fn check_swarm_completion(
             |r| r.get(0),
         )
         .map_err(internal)?;
+    // Completed branchful tasks must have their latest integration merged; an unmerged or
+    // conflicted integration keeps the Swarm incomplete until repaired and integrated.
+    let unintegrated_tasks: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM tasks t WHERE t.swarm_id=?1 AND t.status='completed' \
+             AND t.branch IS NOT NULL AND ( \
+               SELECT q.status FROM integration_queue q WHERE q.task_id=t.id \
+               ORDER BY q.id DESC LIMIT 1) IS NOT 'merged'",
+            params![swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
     if all_criteria_satisfied
         && incomplete_tasks == 0
         && active_children == 0
         && open_delegations == 0
+        && unintegrated_tasks == 0
         && !criteria.is_empty()
     {
         tx.execute(

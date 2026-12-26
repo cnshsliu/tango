@@ -1686,6 +1686,14 @@ Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
+**Swarm completion and integration gates.** A Swarm can become `completed` only when every
+required acceptance criterion is satisfied, no non-terminal tasks remain, no active/terminal-blocking
+child Swarms or open delegations remain, and every completed task with a Git branch has its latest
+`integration_queue` entry `merged`. Unmerged/conflicted integrations keep the Swarm running until
+repaired and integrated; `integration.process` re-checks completion after each merge. For linked
+acceptance criteria (`taskId`), an independent evaluator may be a user/reviewer but not the current
+assignee nor any member recorded in `task_attempts` for that task.
+
 **Versioned acceptance evidence.** Acceptance criteria may reference `taskId` (via
 `swarm.create` or `swarm.setGoal`). When a task receives a new deliverable, fails/releases,
 has review rejected, or an integration conflict sends it to rework, Runtime invalidates any

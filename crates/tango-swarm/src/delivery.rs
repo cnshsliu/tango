@@ -412,6 +412,8 @@ fn process_integration(
                 // Integration may unblock dependent tasks whose predecessors were waiting for
                 // their branches to land on the integration branch.
                 crate::collab::schedule_swarm(tx, &swarm_id, now_ms, &mut events)?;
+                crate::collab::check_swarm_completion(tx, &swarm_id, now_ms, &mut events)
+                    .map_err(internal)?;
             }
             Err(error) => {
                 let _ = git(&integration_path, &["merge", "--abort"]);
