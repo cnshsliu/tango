@@ -337,6 +337,9 @@
 - **012 团队预算**：`swarm.setBudget` 提高额度时重新调度等待任务，`swarm.budget_changed` 记录 `changedBy`/`reason`；新增团队预算耗尽阻断派工、top-up 恢复派工测试（`governance.rs`）。
 - **027 归档**：归档文档补齐审批、交接包、Action Ledger 与关键决策事件（goal/proposal/dispute/approval/handoff）。仍缺 prune/team.delete 的引用对象回收与 archive restore-to-execution。
 - **跨平台回归**：Linux VM 完整 `cargo test -p tango-swarm --no-fail-fast` `LX_FINAL=0`（含 delivery 并发队列时序测试加固）；Windows VM 完整 suite `FULL=0`；最新会员/模板/交付变更在 Linux 与 Windows 均定向复跑通过。
+- **009 派工资格**：`task.create`/计划任务支持 `requiredDirs`/`requiredTools`；调度器只选择能力、目录前缀、工具授权与预算都满足的 idle 成员，不自动扩权，缺资格任务保持 ready；新增测试。
+- **017/035 质量与沙箱**：L2 独立评审强制 reviewer 角色/能力/fenced writer；L3 集成验证与 L4 独立 Evaluator 由 acceptance/evidence 测试覆盖；高风险需独立评审；macOS/Linux loopback 出站拒绝测试已补；降级拒绝路径已实现（`sandbox.status` + high-risk refuse），恶意 Worker 由 secrets/agent-tool/broker 隔离测试间接覆盖。
+- **039 资源调度**：并发/公平/429 有界重试/降低并发遵守均覆盖；单配置上游禁止未授权模型切换，不提供跨未授权端点的自动 failover；交互会话优先级无独立 API，Phase 1 单机 Runtime 以用户控制面直接暂停/改并发为治理手段。
 - **023 Attached Session**：`member.add kind=attached` 要求显式 `sessionId`，不自动继承原会话权限，仅接受显式有限授权并记录 `attachedSessionId`。
 - **022 模板**：新增内置 `research-analysis` 非代码团队模板，新增 `template.export`（仅元数据）与 `template.import`（严格校验并拒绝权限扩张字段）；补自动匹配与导出/导入测试。
 - **036 续租校验**：`lease.renew` 检查硬预算、成员状态与任务所需能力，失败拒绝续租。

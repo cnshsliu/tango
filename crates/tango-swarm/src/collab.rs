@@ -1937,6 +1937,8 @@ struct PlannedTask {
     priority: i64,
     max_attempts: Option<i64>,
     required_capabilities: Vec<String>,
+    required_dirs: Vec<String>,
+    required_tools: Vec<String>,
     acceptance: Vec<Value>,
     depends_on: Vec<String>,
 }
@@ -1960,6 +1962,8 @@ fn plan_mode_software(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
             priority: 10,
             max_attempts: None,
             required_capabilities: vec!["code".into()],
+            required_dirs: Vec::new(),
+            required_tools: Vec::new(),
             acceptance: Vec::new(),
             depends_on: Vec::new(),
         },
@@ -1973,6 +1977,8 @@ fn plan_mode_software(goal: &str, acceptance: &[Value]) -> Vec<PlannedTask> {
             priority: 5,
             max_attempts: None,
             required_capabilities: vec!["test".into()],
+            required_dirs: Vec::new(),
+            required_tools: Vec::new(),
             acceptance: Vec::new(),
             depends_on: vec!["implement".into()],
         },
@@ -2031,6 +2037,8 @@ fn parse_plan_tasks(
         };
         let required_capabilities =
             string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
+        let required_dirs = string_list(object.get("requiredDirs"), "requiredDirs")?;
+        let required_tools = string_list(object.get("requiredTools"), "requiredTools")?;
         let acceptance = match object.get("acceptance") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items.clone(),
@@ -2049,6 +2057,8 @@ fn parse_plan_tasks(
             priority,
             max_attempts,
             required_capabilities,
+            required_dirs,
+            required_tools,
             acceptance,
             depends_on,
         });
@@ -2079,8 +2089,8 @@ fn plan_and_insert_tasks(
         ref_to_id.insert(spec.ref_id.clone(), id.clone());
         tx.execute(
             "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-             acceptance_json,required_capabilities_json,created_at_ms,updated_at_ms) \
-             VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?10)",
+             acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,created_at_ms,updated_at_ms) \
+             VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,?12)",
             params![
                 id,
                 swarm_id,
@@ -2092,6 +2102,8 @@ fn plan_and_insert_tasks(
                 serde_json::to_string(&spec.acceptance)
                     .map_err(|e| invalid(format!("serialize acceptance: {e}")))?,
                 json_array(&spec.required_capabilities),
+                json_array(&spec.required_dirs),
+                json_array(&spec.required_tools),
                 now_ms
             ],
         )
@@ -2264,6 +2276,8 @@ fn create_task(
     };
     let priority = opt_i64(object, "priority", 0)?;
     let required_caps = string_list(object.get("requiredCapabilities"), "requiredCapabilities")?;
+    let required_dirs = string_list(object.get("requiredDirs"), "requiredDirs")?;
+    let required_tools = string_list(object.get("requiredTools"), "requiredTools")?;
     let task_budget_cny = opt_f64(object, "budgetCny", 0.0)?;
     let task_acceptance = match object.get("acceptance") {
         None | Some(Value::Null) => Vec::new(),
@@ -2275,8 +2289,8 @@ fn create_task(
         .map_err(|e| invalid(format!("serialize acceptance: {e}")))?;
     tx.execute(
         "INSERT INTO tasks(id,swarm_id,title,description,status,priority,risk,attempt,max_attempts,\
-         acceptance_json,required_capabilities_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
-         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,0,?11,?11)",
+         acceptance_json,required_capabilities_json,required_dirs_json,required_tools_json,budget_cny,spent_cny,created_at_ms,updated_at_ms) \
+         VALUES(?1,?2,?3,?4,'pending',?5,?6,0,?7,?8,?9,?10,?11,?12,0,?13,?13)",
         params![
             id,
             swarm_id,
@@ -2287,6 +2301,8 @@ fn create_task(
             max_attempts,
             acceptance_json,
             json_array(&required_caps),
+            json_array(&required_dirs),
+            json_array(&required_tools),
             task_budget_cny,
             now_ms
         ],
@@ -2967,21 +2983,33 @@ fn schedule_swarm_impl(
             }
             continue;
         }
-        let required_caps: Vec<String> = {
-            let raw: String = tx
+        let (required_caps, required_dirs, required_tools): (Vec<String>, Vec<String>, Vec<String>) = {
+            let raw: (String, String, String) = tx
                 .query_row(
-                    "SELECT required_capabilities_json FROM tasks WHERE id=?1",
+                    "SELECT required_capabilities_json,required_dirs_json,required_tools_json FROM tasks WHERE id=?1",
                     params![task_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .map_err(internal)?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            (
+                serde_json::from_str(&raw.0).unwrap_or_default(),
+                serde_json::from_str(&raw.1).unwrap_or_default(),
+                serde_json::from_str(&raw.2).unwrap_or_default(),
+            )
         };
-        // Eligible: idle member with required capabilities and remaining budget.
-        let members_collected: Vec<(String, String, String, f64, f64, Option<String>)> = {
+        fn dir_allowed(allowed: &[String], required: &str) -> bool {
+            allowed.iter().any(|entry| {
+                let entry = entry.trim_end_matches('/');
+                entry == "*"
+                    || entry == required
+                    || (!entry.is_empty() && required.starts_with(&format!("{entry}/")))
+            })
+        }
+        // Eligible: idle member with required capabilities/directory-tool grants and remaining budget.
+        let members_collected: Vec<(String, String, String, f64, f64, Option<String>, String, String)> = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT id,capabilities_json,role,budget_cny,spent_cny,model FROM swarm_members \
+                    "SELECT id,capabilities_json,role,budget_cny,spent_cny,model,allowed_dirs_json,allowed_tools_json FROM swarm_members \
                      WHERE swarm_id=?1 AND status='idle' ORDER BY created_at_ms ASC, id ASC",
                 )
                 .map_err(internal)?;
@@ -2994,6 +3022,8 @@ fn schedule_swarm_impl(
                         r.get(3)?,
                         r.get(4)?,
                         r.get::<_, Option<String>>(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
                     ))
                 })
                 .map_err(internal)?
@@ -3005,7 +3035,7 @@ fn schedule_swarm_impl(
         let chosen =
             members
                 .into_iter()
-                .find(|(_, caps_json, role, member_budget, member_spent, _)| {
+                .find(|(_, caps_json, role, member_budget, member_spent, _, dirs_json, tools_json)| {
                     if role == "user" {
                         return false;
                     }
@@ -3013,11 +3043,25 @@ fn schedule_swarm_impl(
                         return false;
                     }
                     let caps: Vec<String> = serde_json::from_str(caps_json).unwrap_or_default();
-                    required_caps
+                    if !required_caps
                         .iter()
                         .all(|needed| caps.iter().any(|c| c == needed))
+                    {
+                        return false;
+                    }
+                    let dirs: Vec<String> = serde_json::from_str(dirs_json).unwrap_or_default();
+                    if !required_dirs
+                        .iter()
+                        .all(|dir| dir_allowed(&dirs, dir))
+                    {
+                        return false;
+                    }
+                    let tools: Vec<String> = serde_json::from_str(tools_json).unwrap_or_default();
+                    required_tools
+                        .iter()
+                        .all(|tool| tools.iter().any(|t| t == tool || t == "*"))
                 });
-        let Some((member_id, _caps, _role, _mb, _ms, member_model)) = chosen else {
+        let Some((member_id, _caps, _role, _mb, _ms, member_model, _dirs, _tools)) = chosen else {
             tx.execute(
                 "UPDATE tasks SET status='ready', updated_at_ms=?1 WHERE id=?2",
                 params![now_ms, task_id],
@@ -3063,6 +3107,8 @@ fn schedule_swarm_impl(
                         "infeasible": infeasible,
                         "missingCapabilities": missing,
                         "requiredCapabilities": required_caps,
+                        "requiredDirs": required_dirs,
+                        "requiredTools": required_tools,
                         "hint": if infeasible {
                             "grant the missing capabilities to a member or adjust the task; Runtime will not widen permissions implicitly"
                         } else {
@@ -11339,7 +11385,7 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         conn,
         "SELECT id,title,description,status,risk,priority,assignee_member_id,attempt,max_attempts,\
          acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,reviewed_by,lease_id,\
-         created_at_ms,updated_at_ms,budget_cny,spent_cny FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
+         created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json FROM tasks WHERE swarm_id=?1 ORDER BY created_at_ms ASC, id ASC",
         &[&swarm_id],
         |r| {
             Ok(json!({
@@ -11363,6 +11409,8 @@ fn list_tasks(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                 "updatedAtMs": r.get::<_, i64>(17)?,
                 "budgetCny": r.get::<_, f64>(18)?,
                 "spentCny": r.get::<_, f64>(19)?,
+                "requiredDirs": parse_json(&r.get::<_, String>(20)?),
+                "requiredTools": parse_json(&r.get::<_, String>(21)?),
             }))
         },
     )?;
@@ -11376,7 +11424,7 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
         .query_row(
             "SELECT id,swarm_id,title,description,status,risk,priority,assignee_member_id,attempt,\
              max_attempts,acceptance_json,required_capabilities_json,branch,worktree_path,review_passed,\
-             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny FROM tasks WHERE id=?1",
+             reviewed_by,lease_id,created_at_ms,updated_at_ms,budget_cny,spent_cny,required_dirs_json,required_tools_json FROM tasks WHERE id=?1",
             params![task_id],
             |r| {
                 Ok(json!({
@@ -11401,6 +11449,8 @@ fn get_task(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
                     "updatedAtMs": r.get::<_, i64>(18)?,
                     "budgetCny": r.get::<_, f64>(19)?,
                     "spentCny": r.get::<_, f64>(20)?,
+                    "requiredDirs": parse_json(&r.get::<_, String>(21)?),
+                    "requiredTools": parse_json(&r.get::<_, String>(22)?),
                 }))
             },
         )

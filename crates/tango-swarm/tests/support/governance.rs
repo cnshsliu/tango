@@ -564,3 +564,79 @@ fn exhausted_team_budget_blocks_dispatch_and_topup_resumes_scheduling() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[test]
+fn task_directory_and_tool_requirements_filter_dispatch_members() {
+    let t = common::TestRoot::new("governance-dir-tool-dispatch");
+    let root = tango_swarm::paths::SwarmRoot::at(&t.path);
+    let srv = tango_swarm::lifecycle::RunningServer::start(
+        tango_swarm::lifecycle::ServerOptions::new(
+            root.clone(),
+            tango_swarm::config::SwarmConfig::default(),
+        ),
+    )
+    .unwrap();
+    let c = tango_swarm::client::Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "grant eligibility", "autonomy": "guarded", "budgetCny": 10}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "member.add",
+        json!({"swarmId": swarm_id, "role": "implementer", "name": "other-dir", "capabilities": ["code"], "allowedDirs": ["/tmp/other"], "allowedTools": ["git"]}),
+    )
+    .unwrap();
+    let allowed = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "allowed", "capabilities": ["code"], "allowedDirs": ["/tmp/allowed"], "allowedTools": ["deploy"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "needs dir and tool",
+                "requiredCapabilities": ["code"],
+                "requiredDirs": ["/tmp/allowed/sub"],
+                "requiredTools": ["deploy"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task})).unwrap();
+    assert_eq!(detail["task"]["assigneeMemberId"], allowed, "{detail}");
+    assert_eq!(detail["task"]["requiredDirs"], json!(["/tmp/allowed/sub"]));
+    assert_eq!(detail["task"]["requiredTools"], json!(["deploy"]));
+    let blocked = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "unavailable grant",
+                "requiredCapabilities": ["code"],
+                "requiredDirs": ["/tmp/nowhere"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blocked_detail = c.request("task.get", json!({"taskId": blocked})).unwrap();
+    assert_eq!(blocked_detail["task"]["status"], "ready", "{blocked_detail}");
+    assert_eq!(blocked_detail["task"]["assigneeMemberId"], serde_json::Value::Null);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

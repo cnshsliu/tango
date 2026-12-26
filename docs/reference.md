@@ -1710,8 +1710,10 @@ to finish and blocks new dispatches until capacity frees; raising the cap (or se
 waiting work immediately, preserving all prior events as audit evidence. Runtime overrides reset
 to `config.json` on restart; the adjustment events remain in the log.
 
-**Task hard budgets, infeasibility and stalls.** `task.create` accepts `budgetCny` (0 means no
-task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
+**Task hard budgets, infeasibility and stalls.** `task.create` accepts optional `requiredDirs`/`requiredTools` alongside
+`requiredCapabilities`; dispatch only chooses idle members whose grants cover every required
+directory (exact/prefix match, `*` allowed) and tool (`*` allowed), leaving tasks `ready` without
+implicitly widening grants. It also accepts `budgetCny` (0 means no task-specific cap); `cost.record {swarmId,taskId,memberId?,amountCny}` enforces Swarm, member and
 task hard caps together in one CNY transaction, writing one `resource_usage` row. Crossing the task
 cap is rejected with `CONFLICT` even when the team budget remains; reaching it pauses the task,
 revokes its active lease (fencing out the old worker), frees the member and emits

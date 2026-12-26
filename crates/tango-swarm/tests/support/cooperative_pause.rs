@@ -644,18 +644,20 @@ fn review_writer_requires_valid_review_assignment() {
     .unwrap();
     let review_detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
     assert_eq!(review_detail["task"]["status"], "review");
+    let assignee = review_detail["task"]["assigneeMemberId"].as_str().unwrap().to_string();
+    let other = if assignee == m1 { m2.clone() } else { m1.clone() };
 
     let own_review = c
         .request(
             "worker.writerBegin",
-            json!({ "swarmId": swarm_id, "memberId": m1, "taskId": task_id, "review": true }),
+            json!({ "swarmId": swarm_id, "memberId": assignee, "taskId": task_id, "review": true }),
         )
         .unwrap_err();
     assert_eq!(own_review.code, ErrorCode::Conflict);
     let without_review = c
         .request(
             "worker.writerBegin",
-            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id }),
+            json!({ "swarmId": swarm_id, "memberId": other, "taskId": task_id }),
         )
         .unwrap_err();
     assert_eq!(without_review.code, ErrorCode::InvalidRequest);
@@ -664,7 +666,7 @@ fn review_writer_requires_valid_review_assignment() {
             "worker.writerBegin",
             json!({
                 "swarmId": swarm_id,
-                "memberId": m2,
+                "memberId": other,
                 "taskId": task_id,
                 "review": true,
                 "leaseId": lease_id,
@@ -677,7 +679,7 @@ fn review_writer_requires_valid_review_assignment() {
     let writer_id = c
         .request(
             "worker.writerBegin",
-            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id, "review": true }),
+            json!({ "swarmId": swarm_id, "memberId": other, "taskId": task_id, "review": true }),
         )
         .unwrap()["writerId"]
         .as_str()
@@ -686,7 +688,7 @@ fn review_writer_requires_valid_review_assignment() {
     let duplicate = c
         .request(
             "worker.writerBegin",
-            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id, "review": true }),
+            json!({ "swarmId": swarm_id, "memberId": other, "taskId": task_id, "review": true }),
         )
         .unwrap_err();
     assert_eq!(duplicate.code, ErrorCode::Conflict);
@@ -699,7 +701,7 @@ fn review_writer_requires_valid_review_assignment() {
         "task.review",
         json!({
             "taskId": task_id,
-            "reviewerMemberId": m2,
+            "reviewerMemberId": other,
             "approved": true,
             "evidence": {"ok": true},
         }),
