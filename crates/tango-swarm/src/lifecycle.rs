@@ -1115,6 +1115,12 @@ fn run_server(
                 &opts.config.stall_timeout_ms.to_string(),
             )
             .map_err(|e| ServerError::Store(format!("persist stall timeout failed: {e}")))?;
+        store
+            .meta_set(
+                "proactive_message_budget",
+                &opts.config.proactive_message_budget.to_string(),
+            )
+            .map_err(|e| ServerError::Store(format!("persist proactive budget failed: {e}")))?;
         let subscription_limits = opts.subscription_limits;
         let engine = Engine::start(
             root.clone(),

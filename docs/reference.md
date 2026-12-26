@@ -1446,6 +1446,7 @@ Configuration lives under the `swarm` object of `~/.tango/config.json` (camelCas
 | `upgradeAutoAdopt` | false | When true, an idle Runtime probes `upgradeBinary` (or its replaced executable) for a newer `--version` and prepares adoption on the next idle check |
 | `upgradeBinary` | current executable | Optional candidate executable for idle upgrade adoption |
 | `upgradeCheckSeconds` | 30 | Interval between idle adoption probes; 0 disables probing |
+| `proactiveMessageBudget` | 0 | Maximum proactive proposals per Swarm (0 = unlimited); excess proposals fail with CONFLICT |
 | `handshakeTimeoutMs` | 2000 | ≥ 100 |
 | `shutdownGraceMs` | 5000 | ≥ 0 |
 | `logLevel` | `info` | `error` \| `warn` \| `info` \| `debug` |
@@ -1621,7 +1622,12 @@ integration metadata, approvals, handoffs, Action Ledger entries and key decisio
 excluding permission grants, secret references, message payloads and budget limits. `archive.list|get|export` inspect them and include an `integrity` block
 (`degraded`, `missingObjectDigests`, `note`) computed against the CAS object store: a missing
 referenced object is reported explicitly as degraded rather than presenting old validation as
-current; `archive.prune {archiveId?,
+current; Dashboard Teams shows the Swarm/team hierarchy plus member records with grant/revoke/pause controls;
+Tasks renders a dependency graph with critical path and blocked chains plus task records with
+takeover/release/budget/attempt actions; Activity adds messages, decision events and handoffs;
+Resources exposes budget/concurrency adjustment forms. All dashboard mutations proxy through
+Engine RPC and appear in the audit log. `handoff.list` accepts `taskId` or `swarmId`.
+`archive.prune {archiveId?,
 olderThanDays?}` refuses archives whose Swarm is active/has active leases and emits
 `archive.pruned`. `team.promote {swarmId,name?}` creates a long-term team profile under
 `<root>/teams/<teamId>.json` with roles/capabilities and experience evidence only; `team.list|get`
@@ -1696,6 +1702,10 @@ spent; raising above spent resumes a budget-paused task into normal dispatch wit
 fencing token and emits `task.budget_changed`; `swarm.setBudget {swarmId,budgetCny,changedBy?,reason?}` records the operator
 in `swarm.budget_changed` and, when raised while the Swarm is running/created, re-runs dispatch so
 queued or budget-paused work can proceed; `budget.status` lists per-task budget/spent/remaining.
+Proactive proposals (`proposal.create` for `share_context`, etc.) are also routed as `context_ref`
+messages to assignees/active lease holders of the related task(s), excluding the proposer, without
+broadcasting to unrelated members; the response includes `routedMembers`. Proposals remain limited
+by `proactiveMessageBudget`.
 `action.begin` accepts optional `compensationFor` linking a new compensating action to an existing
 action in the same Swarm (recorded in `action.list`); `action.update` enforces the Action Ledger
 state transitions (`intended→dispatched`, `dispatched/unknown→succeeded|failed|unknown|compensated`,

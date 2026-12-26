@@ -7601,6 +7601,29 @@ fn create_proposal(
             return Err(not_found(format!("task {id} not found in swarm")));
         }
     }
+    let budget = tx
+        .query_row(
+            "SELECT CAST(value AS INTEGER) FROM runtime_meta WHERE key='proactive_message_budget'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()
+        .map_err(internal)?
+        .unwrap_or(0);
+    if budget > 0 {
+        let used: i64 = tx
+            .query_row(
+                "SELECT COUNT(*) FROM messages WHERE swarm_id=?1 AND intent='proposal'",
+                params![swarm_id],
+                |r| r.get(0),
+            )
+            .map_err(internal)?;
+        if used >= budget {
+            return Err(conflict(format!(
+                "proactive proposal budget exhausted ({used}/{budget})"
+            )));
+        }
+    }
     let priority = if kind == "report_risk" {
         opt_i64(object, "priority", 10)?.max(10)
     } else {
@@ -7710,6 +7733,67 @@ fn create_proposal(
         ],
     )
     .map_err(tx_err)?;
+    // Route the shared context/proposal to members owning related tasks without
+    // broadcasting the whole session to unrelated members.
+    let mut notify_targets: Vec<String> = Vec::new();
+    for related_id in task_id.iter().chain(related.iter()) {
+        let mut stmt = tx
+            .prepare(
+                "SELECT DISTINCT assignee_member_id FROM tasks \
+                 WHERE id=?1 AND assignee_member_id IS NOT NULL \
+                 UNION SELECT DISTINCT member_id FROM task_leases \
+                 WHERE task_id=?1 AND status='active'",
+            )
+            .map_err(internal)?;
+        let rows = stmt
+            .query_map(params![related_id], |r| r.get::<_, String>(0))
+            .map_err(internal)?;
+        for row in rows {
+            let member = row.map_err(internal)?;
+            if member != proposer && !notify_targets.contains(&member) {
+                notify_targets.push(member);
+            }
+        }
+    }
+    let mut routed = Vec::new();
+    for member in notify_targets {
+        let message_id = format!("msg-{}", uuid_v4());
+        let mut routed_payload = payload.clone();
+        let meta = json!({
+            "proposalId": proposal_id,
+            "kind": kind,
+            "taskId": task_id,
+            "relatedTaskIds": related,
+        });
+        if let (Some(target), Some(extra)) =
+            (routed_payload.as_object_mut(), meta.as_object())
+        {
+            for (key, value) in extra {
+                target.entry(key.clone()).or_insert_with(|| value.clone());
+            }
+        } else {
+            routed_payload = json!({"proposal": routed_payload, "meta": meta});
+        }
+        tx.execute(
+            "INSERT INTO messages(id,swarm_id,task_id,sender_member_id,recipient_member_id,group_name,intent,\
+             correlation_id,payload_json,priority,idempotency_key,status,created_at_ms,expires_at_ms) \
+             VALUES(?1,?2,?3,?4,?5,NULL,'context_ref',?6,?7,?8,?9,'queued',?10,NULL)",
+            params![
+                message_id,
+                swarm_id,
+                task_id,
+                proposer,
+                member,
+                proposal_id,
+                routed_payload.to_string(),
+                priority,
+                format!("{proposal_id}:notify:{member}"),
+                now_ms
+            ],
+        )
+        .map_err(tx_err)?;
+        routed.push(member);
+    }
     let event = NewEvent::new(
         "proposal.created",
         json!({
@@ -7722,6 +7806,7 @@ fn create_proposal(
             "contentDigest": digest,
             "priority": priority,
             "status": "open",
+            "routedMembers": routed,
         }),
     );
     Ok((
@@ -7730,6 +7815,7 @@ fn create_proposal(
             "status": "open",
             "duplicate": false,
             "priority": priority,
+            "routedMembers": routed,
         }),
         vec![event],
     ))
@@ -11184,27 +11270,43 @@ fn list_actions(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
 
 fn list_handoffs(conn: &Connection, params: &Value) -> Result<Value, RpcError> {
     let object = obj(params)?;
-    let task_id = req_str(object, "taskId")?;
-    let rows = list_rows(
-        conn,
-        "SELECT id,version,from_member_id,to_member_id,package_json,acknowledged_at_ms,created_at_ms \
-         FROM handoff_packages WHERE task_id=?1 ORDER BY version ASC",
-        &[&task_id],
-        |r| {
-            Ok(json!({
-                "handoffId": r.get::<_, String>(0)?,
-                "version": r.get::<_, i64>(1)?,
-                "fromMemberId": r.get::<_, Option<String>>(2)?,
-                "toMemberId": r.get::<_, String>(3)?,
-                "package": parse_json(&r.get::<_, String>(4)?),
-                "acknowledgedAtMs": r.get::<_, Option<i64>>(5)?,
-                "createdAtMs": r.get::<_, i64>(6)?,
-            }))
-        },
-    )?;
-    Ok(json!({ "taskId": task_id, "handoffs": rows }))
+    let task_id = opt_str(object, "taskId");
+    let swarm_id = opt_str(object, "swarmId");
+    if task_id.is_none() && swarm_id.is_none() {
+        return Err(invalid("taskId or swarmId must be a non-empty string"));
+    }
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(json!({
+            "handoffId": r.get::<_, String>(0)?,
+            "taskId": r.get::<_, String>(1)?,
+            "version": r.get::<_, i64>(2)?,
+            "fromMemberId": r.get::<_, Option<String>>(3)?,
+            "toMemberId": r.get::<_, String>(4)?,
+            "package": parse_json(&r.get::<_, String>(5)?),
+            "acknowledgedAtMs": r.get::<_, Option<i64>>(6)?,
+            "createdAtMs": r.get::<_, i64>(7)?,
+        }))
+    };
+    let rows = if let Some(task_id) = task_id {
+        list_rows(
+            conn,
+            "SELECT id,task_id,version,from_member_id,to_member_id,package_json,acknowledged_at_ms,created_at_ms \
+             FROM handoff_packages WHERE task_id=?1 ORDER BY version ASC",
+            &[&task_id],
+            map_row,
+        )?
+    } else {
+        let swarm_id = swarm_id.unwrap_or_default();
+        list_rows(
+            conn,
+            "SELECT id,task_id,version,from_member_id,to_member_id,package_json,acknowledged_at_ms,created_at_ms \
+             FROM handoff_packages WHERE swarm_id=?1 ORDER BY created_at_ms ASC, version ASC",
+            &[&swarm_id],
+            map_row,
+        )?
+    };
+    Ok(json!({ "taskId": task_id, "swarmId": swarm_id, "handoffs": rows }))
 }
-
 pub(crate) fn sweep_expired_leases(
     tx: &Transaction<'_>,
     now_ms: i64,

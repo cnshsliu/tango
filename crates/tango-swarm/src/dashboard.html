@@ -57,6 +57,12 @@
   .form-row { display: flex; flex-direction: column; gap: 5px; margin-bottom: 10px; }
   .form-row label { color: var(--muted); font-size: 12px; }
   .section-title { margin: 18px 0 8px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: .6px; }
+  .task-graph { display: flex; align-items: stretch; gap: 10px; overflow-x: auto; padding: 8px 0; }
+  .graph-col { display: flex; flex-direction: column; gap: 8px; min-width: 180px; }
+  .graph-node { display: flex; flex-direction: column; gap: 5px; text-align: left; background: var(--panel); border: 1px solid var(--line); }
+  .graph-node.critical { border-color: var(--bad); box-shadow: 0 0 0 1px rgba(248,81,73,.35); }
+  .graph-arrow { display: flex; align-items: center; color: var(--muted); }
+  .graph-node span { font-size: 11px; }
 </style>
 </head>
 <body>
@@ -109,10 +115,16 @@
     </div>
   </form>
 </dialog>
+<dialog id="detail-dialog">
+  <div style="min-width:480px;max-width:760px">
+    <div class="row" style="justify-content:space-between"><h3 id="detail-title" style="margin:0">Record</h3><button id="detail-close">Close</button></div>
+    <div id="detail-body" style="margin-top:12px"></div>
+  </div>
+</dialog>
 
 <script>
 const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
-  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, templates: [], events: [], lastSeq: 0, loading: false };
+  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, templates: [], events: [], messages: [], handoffs: [], lastSeq: 0, loading: false };
 
 function esc(v) { return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replaceAll('_',' '))}</span>`; }
@@ -155,7 +167,7 @@ async function refresh(quiet = false) {
     }
     if (state.swarmId) {
       const sid = state.swarmId;
-      const [bundle, coord, dels, budget, approvals, proposals, disputes, resources, events] = await Promise.all([
+      const [bundle, coord, dels, budget, approvals, proposals, disputes, resources, events, messages, handoffs] = await Promise.all([
         rpc('swarm.get', { swarmId: sid }),
         rpc('coordinator.status', { swarmId: sid }),
         rpc('deliverable.list', { swarmId: sid }),
@@ -164,13 +176,16 @@ async function refresh(quiet = false) {
         rpc('proposal.list', { swarmId: sid }),
         rpc('dispute.list', { swarmId: sid }),
         rpc('resource.status', {}),
-        rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 })
+        rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 }),
+        rpc('message.list', { swarmId: sid }).catch(() => ({ messages: [] })),
+        rpc('handoff.list', { swarmId: sid }).catch(() => ({ handoffs: [] }))
       ]);
       state.swarm = bundle; state.coordinator = coord;
       state.deliverables = dels.deliverables || []; state.budget = budget;
       state.approvals = approvals.approvals || [];
       state.proposals = proposals.proposals || []; state.disputes = disputes.disputes || [];
       state.resources = resources; state.events = events.events || [];
+      state.messages = messages.messages || []; state.handoffs = handoffs.handoffs || [];
       state.lastSeq = state.events.length ? state.events[state.events.length - 1].seq : 0;
     } else {
       state.swarm = null; state.coordinator = null; state.deliverables = []; state.budget = null; state.approvals = [];
@@ -250,32 +265,122 @@ function viewOverview() {
   `;
 }
 
+function swarmHierarchy() {
+  const byId = new Map(state.swarms.map(sw => [sw.swarmId, sw]));
+  const children = new Map();
+  for (const sw of state.swarms) {
+    const parent = sw.parentSwarmId || sw.parent_swarm_id || '';
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(sw);
+  }
+  const rows = [];
+  function walk(parent, depth) {
+    for (const sw of (children.get(parent) || [])) {
+      if (!byId.has(sw.swarmId)) continue;
+      rows.push({ sw, depth });
+      walk(sw.swarmId, depth + 1);
+    }
+  }
+  const roots = state.swarms.filter(sw => !sw.parentSwarmId || !byId.has(sw.parentSwarmId));
+  for (const root of roots) { rows.push({ sw: root, depth: 0 }); walk(root.swarmId, 1); }
+  if (!rows.length) for (const sw of state.swarms) rows.push({ sw, depth: 0 });
+  return rows;
+}
+
 function viewTeams() {
   const members = (state.swarm && state.swarm.members) || [];
-  return `<table><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Allowed dirs</th><th>Allowed tools</th><th>Budget</th><th>Last heartbeat</th></tr></thead><tbody>
+  const hierarchy = swarmHierarchy().map(({sw, depth}) =>
+    `<tr><td style="padding-left:${12 + depth * 22}px"><strong>${depth ? '└ ' : ''}${esc(sw.goal)}</strong><div class="mono muted">${esc(sw.swarmId)}</div></td><td>${badge(sw.state)}</td><td>${esc(sw.autonomy || '—')}</td><td>${esc(sw.templateId || '—')}</td><td class="mono">${state.swarmId === sw.swarmId ? 'selected' : '—'}</td></tr>`
+  ).join('');
+  const byRole = {};
+  for (const m of members) (byRole[m.role] ||= []).push(m);
+  const roleSummary = Object.keys(byRole).sort().map(role => `<span class="badge">${esc(role)} · ${byRole[role].length}</span>`).join(' ');
+  return `<div class="section-title">Team / Swarm hierarchy</div>
+  <table id="team-hierarchy"><thead><tr><th>Swarm / team</th><th>State</th><th>Autonomy</th><th>Template</th><th>Context</th></tr></thead><tbody>${hierarchy || '<tr><td colspan="5" class="muted">No swarms</td></tr>'}</tbody></table>
+  <div class="section-title">Current team roles ${roleSummary}</div>
+  <table id="member-table"><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Allowed dirs</th><th>Allowed tools</th><th>Budget</th><th>Last heartbeat</th><th>Record</th></tr></thead><tbody>
     ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div></td>
       <td>${esc(m.role)}</td><td>${esc(m.kind)}</td><td>${badge(m.status)}</td><td>${esc(m.model || '—')}</td>
       <td class="mono">${esc((m.capabilities || []).join(', ') || '—')}</td>
       <td class="mono">${esc((m.allowedDirs || []).join(', ') || '—')}</td>
       <td class="mono">${esc((m.allowedTools || []).join(', ') || '—')}</td>
-      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td></tr>`).join('') || '<tr><td colspan="10" class="muted">No members</td></tr>'}
+      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td>
+      <td><button data-member-detail="${esc(m.memberId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="11" class="muted">No members</td></tr>'}
   </tbody></table>`;
+}
+function taskGraph(tasks) {
+  const byId = new Map(tasks.map(t => [t.taskId, t]));
+  const memo = new Map();
+  function critical(t, seen = new Set()) {
+    if (memo.has(t.taskId)) return memo.get(t.taskId);
+    if (seen.has(t.taskId)) return { length: 1, path: [t.taskId] };
+    seen.add(t.taskId);
+    let best = { length: 1, path: [t.taskId] };
+    for (const dep of (t.dependencies || [])) {
+      const parent = byId.get(dep);
+      if (!parent) continue;
+      const candidate = critical(parent, new Set(seen));
+      if (candidate.length + 1 > best.length) best = { length: candidate.length + 1, path: [...candidate.path, t.taskId] };
+    }
+    memo.set(t.taskId, best);
+    return best;
+  }
+  let criticalPath = [];
+  for (const t of tasks) {
+    const c = critical(t);
+    if (c.length > criticalPath.length) criticalPath = c.path;
+  }
+  const levels = new Map();
+  function level(t, seen = new Set()) {
+    if (levels.has(t.taskId)) return levels.get(t.taskId);
+    if (seen.has(t.taskId)) return 0;
+    seen.add(t.taskId);
+    let l = 0;
+    for (const dep of (t.dependencies || [])) { const p = byId.get(dep); if (p) l = Math.max(l, level(p, new Set(seen)) + 1); }
+    levels.set(t.taskId, l);
+    return l;
+  }
+  for (const t of tasks) level(t);
+  const maxLevel = Math.max(0, ...levels.values());
+  const cols = [];
+  for (let i = 0; i <= maxLevel; i++) cols.push(tasks.filter(t => levels.get(t.taskId) === i));
+  const graph = cols.map((col, idx) => `<div class="graph-col"><div class="muted mono">L${idx}</div>${col.map(t => {
+    const crit = criticalPath.includes(t.taskId);
+    return `<button class="graph-node ${crit ? 'critical' : ''}" data-task-detail="${esc(t.taskId)}"><strong>${esc(t.title)}</strong><span>${badge(t.status)}${crit ? ' <span class="badge failed">critical</span>' : ''}</span><span class="mono muted">${(t.dependencies || []).map(d => '← ' + d.slice(-6)).join(' ') || 'root'}</span></button>`;
+  }).join('') || '<div class="muted">—</div>'}</div>`).join('<div class="graph-arrow">→</div>');
+  return `<div id="task-graph" class="task-graph">${graph || '<div class="empty">No task graph</div>'}</div>
+    <div class="sub muted">Critical path: ${criticalPath.length ? criticalPath.map(id => esc(byId.get(id)?.title || id)).join(' → ') : '—'}</div>
+    <div class="sub muted">Blocked chain: ${tasks.filter(t => t.status === 'blocked' || (t.dependencies || []).some(d => byId.get(d) && byId.get(d).status !== 'completed')).map(t => esc(t.title)).join(', ') || 'none'}</div>`;
 }
 
 function viewTasks() {
   const tasks = (state.swarm && state.swarm.tasks) || [];
-  return `<table><thead><tr><th>Task</th><th>Status</th><th>Risk</th><th>Assignee</th><th>Attempt</th><th>Lease</th><th>Review</th></tr></thead><tbody>
+  return `${taskGraph(tasks)}
+  <div class="section-title">Task records</div>
+  <table id="task-table"><thead><tr><th>Task</th><th>State / Dependencies</th><th>Risk</th><th>Assignee</th><th>Attempt</th><th>Lease</th><th>Review</th><th>Actions</th></tr></thead><tbody>
     ${tasks.map(t => `<tr><td><strong>${esc(t.title)}</strong><div class="mono muted">${esc(t.taskId)}</div></td>
-      <td>${badge(t.status)}</td><td>${badge(t.risk)}</td><td class="mono">${esc(t.assigneeMemberId || '—')}</td>
+      <td>${badge(t.status)}<div class="mono muted">${esc((t.dependencies || []).join(', ') || 'no deps')}</div></td><td>${badge(t.risk)}</td><td class="mono">${esc(t.assigneeMemberId || '—')}</td>
       <td>${t.attempt}${t.maxAttempts ? ' / ' + t.maxAttempts : ''}</td><td class="mono">${esc(t.leaseId || '—')}</td>
-      <td>${t.reviewPassed ? '✓ ' + esc(t.reviewedBy || '') : '—'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No tasks</td></tr>'}
+      <td>${t.reviewPassed ? '✓ ' + esc(t.reviewedBy || '') : '—'}</td>
+      <td><button data-task-detail="${esc(t.taskId)}">Open</button></td></tr>`).join('') || '<tr><td colspan="8" class="muted">No tasks</td></tr>'}
   </tbody></table>`;
 }
-
 function viewActivity() {
-  return `<div id="activity-list">${state.events.length ? state.events.slice().reverse().map(e =>
-    `<div class="event"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
-  ).join('') : '<div class="empty">No events yet</div>'}</div>`;
+  const decisions = state.events.filter(e => /(approval|proposal|dispute|decision|handoff)/.test(e.kind));
+  return `<div class="section-title">Realtime events</div><input id="event-filter" placeholder="filter events by kind or payload">
+  <div id="activity-list">${state.events.length ? state.events.slice().reverse().map(e =>
+    `<div class="event" data-kind="${esc(e.kind)}"><span class="mono">#${e.seq}</span><span class="kind">${esc(e.kind)}</span><span class="payload">${esc(JSON.stringify(e.payload))}</span></div>`
+  ).join('') : '<div class="empty">No events yet</div>'}</div>
+  <div class="section-title">Messages & communication (${state.messages.length})</div>
+  <table id="message-table"><thead><tr><th>Message</th><th>Intent</th><th>From → To</th><th>Task / Correlation</th><th>Status</th><th>Payload</th></tr></thead><tbody>
+    ${state.messages.slice().reverse().map(m => `<tr><td class="mono">${esc(m.messageId)}</td><td>${esc(m.intent)}</td><td class="mono">${esc((m.senderMemberId || '—') + ' → ' + (m.recipientMemberId || m.groupName || 'all'))}</td><td class="mono">${esc((m.taskId || '—') + ' / ' + (m.correlationId || '—'))}</td><td>${badge(m.status)}</td><td class="mono">${esc(JSON.stringify(m.payload || {})).slice(0, 220)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No messages</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Decisions (${decisions.length})</div>
+  <div class="row">${decisions.slice(-20).map(e => `<span class="badge">${esc(e.kind)}</span>`).join('') || '<span class="muted">No decisions yet</span>'}</div>
+  <div class="section-title">Handoffs (${state.handoffs.length})</div>
+  <table id="handoff-table"><thead><tr><th>Handoff</th><th>Task</th><th>Version</th><th>From → To</th><th>Acknowledged</th><th>Created</th></tr></thead><tbody>
+    ${state.handoffs.map(h => `<tr><td class="mono">${esc(h.handoffId || h.id || '—')}</td><td class="mono">${esc(h.taskId)}</td><td>v${h.version}</td><td class="mono">${esc((h.fromMemberId || '—') + ' → ' + (h.toMemberId || '—'))}</td><td>${h.acknowledgedAtMs ? time(h.acknowledgedAtMs) : 'pending'}</td><td>${time(h.createdAtMs)}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No handoffs</td></tr>'}
+  </tbody></table>`;
 }
 
 function viewDeliverables() {
@@ -302,6 +407,13 @@ function viewResources() {
   <table><thead><tr><th>Swarm</th><th>State</th><th>Active leases</th><th>Max</th><th>Waiting tasks</th><th>Spent / budget</th></tr></thead><tbody>
     ${(g.swarms || []).map(s => `<tr><td class="mono">${esc(s.swarmId)}</td><td>${badge(s.state)}</td><td>${s.activeLeases}</td><td>${s.maxConcurrency}</td><td>${s.waitingTasks}</td><td>${money(s.spentCny)} / ${s.budgetCny ? money(s.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No swarms</td></tr>'}
   </tbody></table>
+  <div class="section-title">Adjust budget & concurrency</div>
+  <div class="row card">
+    <label>Swarm budget (CNY) <input id="budget-adjust-input" type="number" min="0" step="0.5" value="${b.budgetCny ?? 0}"></label>
+    <button class="primary" id="budget-adjust-btn">Set budget</button>
+    <label>Swarm concurrency <input id="concurrency-adjust-input" type="number" min="1" step="1" value="${state.swarm?.swarm.maxConcurrency || 1}"></label>
+    <button id="concurrency-adjust-btn">Set concurrency</button>
+  </div>
   <div class="section-title">Member budgets</div>
   <table><thead><tr><th>Member</th><th>Spent</th><th>Budget</th></tr></thead><tbody>
     ${(b.members || []).map(m => `<tr><td class="mono">${esc(m.memberId)}</td><td>${money(m.spentCny)}</td><td>${m.budgetCny ? money(m.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No members</td></tr>'}
@@ -342,7 +454,121 @@ function updateSocket() {
   }
 }
 
+async function openRecord(kind, id) {
+  const dialog = document.getElementById('detail-dialog');
+  const title = document.getElementById('detail-title');
+  const body = document.getElementById('detail-body');
+  try {
+    if (kind === 'task') {
+      const detail = await rpc('task.get', { taskId: id });
+      const task = detail.task || {};
+      title.textContent = 'Task ' + (task.title || id);
+      const blockers = (detail.dependencies || []).filter(d => (detail.tasks || []).find(t => t.taskId === d && t.status !== 'completed'));
+      body.innerHTML = `<div class="row">${badge(task.status)} ${badge(task.risk)} <span class="mono">${esc(id)}</span></div>
+        <p>${esc(task.description || '')}</p>
+        <table><tbody>
+          <tr><th>Assignee</th><td class="mono">${esc(task.assigneeMemberId || '—')}</td></tr>
+          <tr><th>Lease</th><td class="mono">${esc(task.leaseId || '—')}</td></tr>
+          <tr><th>Branch / worktree</th><td class="mono">${esc((task.branch || '—') + ' / ' + (task.worktreePath || '—'))}</td></tr>
+          <tr><th>Dependencies</th><td class="mono">${esc((detail.dependencies || []).join(', ') || 'none')}</td></tr>
+          <tr><th>Blockers</th><td class="mono">${esc(blockers.join(', ') || 'none')}</td></tr>
+          <tr><th>Acceptance</th><td class="mono">${esc(JSON.stringify(detail.acceptanceStates || []))}</td></tr>
+        </tbody></table>
+        <div class="row" style="margin-top:12px">
+          <select id="takeover-member">${((state.swarm && state.swarm.members) || []).map(m => `<option value="${esc(m.memberId)}">${esc(m.name)} (${esc(m.role)})</option>`).join('')}</select>
+          <button id="task-takeover-btn" data-task="${esc(id)}">Take over lease</button>
+          ${task.leaseId ? `<button class="bad" id="task-release-btn" data-lease="${esc(task.leaseId)}" data-token="${Number((detail.leases || []).slice(-1)[0]?.fencingToken || 0)}">Release lease</button>` : ''}
+          <button id="task-budget-btn" data-task="${esc(id)}">Set task budget</button>
+          <button id="task-attempts-btn" data-task="${esc(id)}">Set max attempts</button>
+        </div>`;
+      bindTaskDetailActions();
+    } else if (kind === 'member') {
+      const grants = await rpc('member.grants', { memberId: id }).catch(() => ({}));
+      const member = ((state.swarm && state.swarm.members) || []).find(m => m.memberId === id) || { memberId: id };
+      title.textContent = 'Member ' + (member.name || id);
+      body.innerHTML = `<table><tbody>
+        ${Object.entries(member).map(([k, v]) => `<tr><th>${esc(k)}</th><td class="mono">${esc(typeof v === 'object' ? JSON.stringify(v) : String(v))}</td></tr>`).join('')}
+        <tr><th>Grants history</th><td class="mono">${esc(JSON.stringify(grants))}</td></tr>
+      </tbody></table>
+      <div class="row" style="margin-top:12px">
+        <input id="grant-cap-input" placeholder="capability to grant"><button id="member-grant-btn" data-member="${esc(id)}">Grant capability</button>
+        <input id="revoke-cap-input" placeholder="capability to revoke"><button class="bad" id="member-revoke-btn" data-member="${esc(id)}">Revoke</button>
+        <button id="member-pause-btn" data-member="${esc(id)}">Pause member</button>
+        <button id="member-resume-btn" data-member="${esc(id)}">Resume member</button>
+      </div>`;
+      bindMemberDetailActions();
+    }
+    if (!dialog.open) dialog.showModal();
+  } catch (err) { title.textContent = 'Error'; body.textContent = err.message; if (!dialog.open) dialog.showModal(); }
+}
+
+function bindTaskDetailActions() {
+  document.querySelectorAll('#task-takeover-btn').forEach(btn => btn.onclick = async () => {
+    const toMemberId = document.getElementById('takeover-member').value;
+    await rpc('task.takeover', { taskId: btn.dataset.task, toMemberId, authorizedBy: 'dashboard-user' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-release-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('task.release', { leaseId: btn.dataset.lease, fencingToken: Number(btn.dataset.token), reason: 'released in dashboard' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-budget-btn').forEach(btn => btn.onclick = async () => {
+    const value = window.prompt('Task hard budget CNY (0 = no cap)');
+    if (value === null) return;
+    await rpc('task.setBudget', { taskId: btn.dataset.task, budgetCny: Number(value), changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#task-attempts-btn').forEach(btn => btn.onclick = async () => {
+    const value = window.prompt('Task max attempts');
+    if (value === null) return;
+    await rpc('task.setMaxAttempts', { taskId: btn.dataset.task, maxAttempts: Number(value), changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+}
+
+function bindMemberDetailActions() {
+  document.querySelectorAll('#member-grant-btn').forEach(btn => btn.onclick = async () => {
+    const capability = document.getElementById('grant-cap-input').value.trim();
+    if (!capability) return;
+    await rpc('member.grant', { memberId: btn.dataset.member, capability, grantedBy: 'dashboard-user', reason: 'dashboard grant' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-revoke-btn').forEach(btn => btn.onclick = async () => {
+    const capability = document.getElementById('revoke-cap-input').value.trim();
+    if (!capability) return;
+    await rpc('member.revoke', { memberId: btn.dataset.member, capability, grantedBy: 'dashboard-user', reason: 'dashboard revoke' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-pause-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('member.setStatus', { memberId: btn.dataset.member, status: 'paused' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+  document.querySelectorAll('#member-resume-btn').forEach(btn => btn.onclick = async () => {
+    await rpc('member.setStatus', { memberId: btn.dataset.member, status: 'idle' });
+    document.getElementById('detail-dialog').close(); refresh();
+  });
+}
+
 function bindActions() {
+  document.querySelectorAll('[data-task-detail]').forEach(btn => btn.onclick = () => openRecord('task', btn.dataset.taskDetail));
+  document.querySelectorAll('[data-member-detail]').forEach(btn => btn.onclick = () => openRecord('member', btn.dataset.memberDetail));
+  const budgetBtn = document.getElementById('budget-adjust-btn');
+  if (budgetBtn) budgetBtn.onclick = async () => {
+    const budgetCny = Number(document.getElementById('budget-adjust-input').value);
+    await rpc('swarm.setBudget', { swarmId: state.swarmId, budgetCny, changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    refresh();
+  };
+  const concurrencyBtn = document.getElementById('concurrency-adjust-btn');
+  if (concurrencyBtn) concurrencyBtn.onclick = async () => {
+    const maxConcurrency = Number(document.getElementById('concurrency-adjust-input').value);
+    await rpc('swarm.setConcurrency', { swarmId: state.swarmId, maxConcurrency, changedBy: 'dashboard-user', reason: 'dashboard adjustment' });
+    refresh();
+  };
+  const filter = document.getElementById('event-filter');
+  if (filter) filter.oninput = () => {
+    const needle = filter.value.toLowerCase();
+    document.querySelectorAll('#activity-list .event').forEach(row => row.style.display = row.textContent.toLowerCase().includes(needle) ? '' : 'none');
+  };
   document.querySelectorAll('[data-approve]').forEach(btn => btn.onclick = async () => {
     await rpc('approval.decide', { approvalId: btn.dataset.approve, approved: true, decidedBy: 'dashboard-user', reason: 'approved in dashboard' });
     refresh();
@@ -377,6 +603,7 @@ document.getElementById('new-swarm-btn').onclick = async () => {
   dialog.showModal();
 };
 document.getElementById('cancel-swarm-btn').onclick = () => dialog.close();
+document.getElementById('detail-close').onclick = () => document.getElementById('detail-dialog').close();
 document.getElementById('new-swarm-form').onsubmit = async (e) => {
   e.preventDefault();
   const params = { goal: document.getElementById('goal-input').value.trim(), autonomy: document.getElementById('autonomy-input').value,

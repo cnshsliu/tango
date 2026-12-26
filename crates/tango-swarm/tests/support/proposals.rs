@@ -460,3 +460,101 @@ fn proactive_proposals_dedupe_decide_mute_merge_and_commit_validated_actions() {
 fn maker(existing: &str) -> String {
     format!("{existing}-invalid")
 }
+
+#[test]
+fn proactive_proposals_route_to_related_task_members_and_respect_budget() {
+    let t = TestRoot::new("proposals-routing-budget");
+    let root = SwarmRoot::at(&t.path);
+    let cfg = SwarmConfig {
+        proactive_message_budget: 1,
+        ..SwarmConfig::default()
+    };
+    let srv = RunningServer::start(ServerOptions::new(root.clone(), cfg)).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({"goal": "routing", "autonomy": "guarded", "budgetCny": 5}),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let target = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "target", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let other = c
+        .request(
+            "member.add",
+            json!({"swarmId": swarm_id, "role": "implementer", "name": "other", "capabilities": ["code"]}),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({"swarmId": swarm_id, "title": "frontend task", "requiredCapabilities": ["code"]}),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({"taskId": task_id})).unwrap();
+    let assignee = detail["task"]["assigneeMemberId"].as_str().unwrap();
+    let proposer = if assignee == target { &other } else { &target };
+    let created = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "share_context",
+                "taskId": task_id,
+                "payload": {"contract": "api-v1"},
+            }),
+        )
+        .unwrap();
+    let routed = created["routedMembers"].as_array().unwrap();
+    assert!(routed.iter().any(|m| m == assignee), "{created}");
+    assert!(!routed.iter().any(|m| m == proposer), "{created}");
+    let messages = c
+        .request("message.list", json!({"swarmId": swarm_id}))
+        .unwrap();
+    let notification = messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["intent"] == "context_ref" && m["recipientMemberId"] == assignee)
+        .expect("routed context message");
+    assert_eq!(notification["payload"]["contract"], "api-v1");
+    // No broadcast copy went to the unrelated member.
+    assert!(!messages["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["intent"] == "context_ref"
+            && m["recipientMemberId"] == json!(proposer)));
+    let exhausted = c
+        .request(
+            "proposal.create",
+            json!({
+                "swarmId": swarm_id,
+                "proposerMemberId": proposer,
+                "kind": "report_blocker",
+                "payload": {"note": "second proposal"},
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(exhausted.code, tango_swarm::protocol::ErrorCode::Conflict);
+    c.request("runtime.shutdown", json!({"graceMs": 500}))
+        .unwrap();
+    srv.wait().unwrap();
+}

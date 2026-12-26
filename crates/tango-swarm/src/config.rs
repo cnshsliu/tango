@@ -71,6 +71,8 @@ pub struct SwarmConfig {
     pub upgrade_binary: Option<PathBuf>,
     /// How often idle adoption probes the candidate binary; 0 disables probing.
     pub upgrade_check_seconds: u64,
+    /// Maximum proactive proposals per Swarm (0 = unlimited).
+    pub proactive_message_budget: u64,
 }
 
 impl Default for SwarmConfig {
@@ -94,6 +96,7 @@ impl Default for SwarmConfig {
             upgrade_auto_adopt: false,
             upgrade_binary: None,
             upgrade_check_seconds: 30,
+            proactive_message_budget: 0,
         }
     }
 }

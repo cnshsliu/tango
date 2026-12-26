@@ -132,6 +132,20 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     ] {
         assert!(res.body.contains(view), "dashboard missing view {view}");
     }
+    for feature in [
+        "team-hierarchy",
+        "task-graph",
+        "criticalPath",
+        "task-detail",
+        "member-detail",
+        "message-table",
+        "handoff-table",
+        "budget-adjust-btn",
+        "concurrency-adjust-btn",
+        "detail-dialog",
+    ] {
+        assert!(res.body.contains(feature), "dashboard missing feature {feature}");
+    }
 
     // CSRF header is required for state-changing RPC proxy requests.
     let res = post_rpc(port, &cookie, None, false, "swarm.list", json!({}));
@@ -207,12 +221,29 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     let payload: Value = serde_json::from_str(&res.body).unwrap();
     assert_eq!(payload["ok"], true, "{payload}");
     assert_eq!(payload["result"]["status"], "approved");
+    let audit = c
+        .request("audit.query", json!({"swarmId": swarm_id, "limit": 500}))
+        .unwrap();
+    let decided = audit["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| event["kind"] == "approval.decided")
+        .expect("dashboard action must be audited");
+    assert_eq!(decided["payload"]["decidedBy"], "dashboard-user");
 
     // Dangerous runtime methods are not reachable from the dashboard allowlist.
     let res = post_rpc(port, &cookie, None, true, "runtime.shutdown", json!({}));
     assert_eq!(res.status, 403);
     // New observability surfaces are allowed through the read-only proxy allowlist.
-    for method in ["resource.status", "proposal.list", "dispute.list", "template.list"] {
+    for method in [
+        "resource.status",
+        "proposal.list",
+        "dispute.list",
+        "template.list",
+        "message.list",
+        "handoff.list",
+    ] {
         let params = if method.ends_with(".list") && method != "template.list" {
             json!({ "swarmId": swarm_id })
         } else {
