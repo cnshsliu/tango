@@ -869,7 +869,8 @@ branches are auto-integrated by the maintenance thread and dependent tasks branc
 integration branch. Set
 `swarm.dashboardPort` in `config.json` and open `http://127.0.0.1:<port>/?token=<auth.token>` for
 the local command-center views (Overview, Teams, Tasks, Activity, Deliverables, Resources,
-Approvals). Runtime-managed workers can be launched with `worker.spawn` / stopped with
+Approvals). The New Swarm dialog can apply a built-in, user or project team template (`template.list`
+populates it at open time) or let the Runtime auto-select one from the goal text. Runtime-managed workers can be launched with `worker.spawn` / stopped with
 `worker.stop` as supervised process trees; their long-lived `worker loop` mode runs assigned task
 commands in worktrees with fenced leases and renews them while commands execute. The desktop
 window embeds the dashboard via its rail 🧩 button (`/embed#token=...`, fragment token sent as

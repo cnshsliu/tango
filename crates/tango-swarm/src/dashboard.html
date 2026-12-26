@@ -91,6 +91,12 @@
   <form method="dialog" id="new-swarm-form">
     <h3 style="margin-top:0">Create Swarm</h3>
     <div class="form-row"><label>Goal</label><input id="goal-input" required placeholder="Deliver a tested feature…"></div>
+    <div class="form-row"><label>Team template</label>
+      <select id="template-input">
+        <option value="">— none —</option>
+        <option value="auto">auto-select from goal</option>
+      </select>
+    </div>
     <div class="form-row"><label>Autonomy</label>
       <select id="autonomy-input"><option value="guarded">guarded</option><option value="autonomous">autonomous</option><option value="supervised">supervised</option></select>
     </div>
@@ -106,7 +112,7 @@
 
 <script>
 const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
-  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, events: [], lastSeq: 0, loading: false };
+  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, templates: [], events: [], lastSeq: 0, loading: false };
 
 function esc(v) { return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replaceAll('_',' '))}</span>`; }
@@ -140,9 +146,10 @@ async function refresh(quiet = false) {
   if (state.loading) return;
   state.loading = true;
   try {
-    const [runtime, swarmsRes] = await Promise.all([rpc('runtime.status'), rpc('swarm.list')]);
+    const [runtime, swarmsRes, templatesRes] = await Promise.all([rpc('runtime.status'), rpc('swarm.list'), rpc('template.list', {})]);
     state.runtime = runtime;
     state.swarms = swarmsRes.swarms || [];
+    state.templates = templatesRes.templates || [];
     if (!state.swarmId || !state.swarms.some(s => s.swarmId === state.swarmId)) {
       state.swarmId = state.swarms.length ? state.swarms[0].swarmId : null;
     }
@@ -354,12 +361,32 @@ document.getElementById('swarm-select').onchange = e => { state.swarmId = e.targ
 document.getElementById('pause-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.pause', { swarmId: state.swarmId }); refresh(); } };
 document.getElementById('resume-btn').onclick = async () => { if (state.swarmId) { await rpc('swarm.resume', { swarmId: state.swarmId }); refresh(); } };
 const dialog = document.getElementById('new-swarm-dialog');
-document.getElementById('new-swarm-btn').onclick = () => dialog.showModal();
+function populateTemplatePicker() {
+  const sel = document.getElementById('template-input');
+  const current = sel.value;
+  const options = ['<option value="">— none —</option>', '<option value="auto">auto-select from goal</option>'];
+  for (const tpl of state.templates) {
+    options.push(`<option value="${esc(tpl.id)}">${esc(tpl.name)} v${tpl.version} · ${esc(tpl.source)} · ${esc((tpl.roles || []).length)} roles</option>`);
+  }
+  sel.innerHTML = options.join('');
+  if ([...sel.options].some(o => o.value === current)) sel.value = current;
+}
+document.getElementById('new-swarm-btn').onclick = async () => {
+  try { const res = await rpc('template.list', {}); state.templates = res.templates || []; } catch (_) {}
+  populateTemplatePicker();
+  dialog.showModal();
+};
 document.getElementById('cancel-swarm-btn').onclick = () => dialog.close();
 document.getElementById('new-swarm-form').onsubmit = async (e) => {
   e.preventDefault();
   const params = { goal: document.getElementById('goal-input').value.trim(), autonomy: document.getElementById('autonomy-input').value,
     budgetCny: Number(document.getElementById('budget-input').value), maxAttempts: 3 };
+  const template = document.getElementById('template-input').value;
+  if (template) {
+    params.templateId = template;
+    // Template suggested budgets/limits apply unless the user edits the explicit fields.
+    delete params.maxAttempts;
+  }
   const project = document.getElementById('project-input').value.trim();
   const base = document.getElementById('base-input').value.trim();
   if (project) params.projectRoot = project;
