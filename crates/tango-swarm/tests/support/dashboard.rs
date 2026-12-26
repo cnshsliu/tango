@@ -211,6 +211,18 @@ fn dashboard_requires_token_rejects_cross_origin_and_proxies_engine_rpc() {
     // Dangerous runtime methods are not reachable from the dashboard allowlist.
     let res = post_rpc(port, &cookie, None, true, "runtime.shutdown", json!({}));
     assert_eq!(res.status, 403);
+    // New observability surfaces are allowed through the read-only proxy allowlist.
+    for method in ["resource.status", "proposal.list", "dispute.list", "template.list"] {
+        let params = if method.ends_with(".list") && method != "template.list" {
+            json!({ "swarmId": swarm_id })
+        } else {
+            json!({})
+        };
+        let res = post_rpc(port, &cookie, None, true, method, params);
+        assert_eq!(res.status, 200, "{method}: {}", res.body);
+        let payload: Value = serde_json::from_str(&res.body).unwrap();
+        assert_eq!(payload["ok"], true, "{method}: {payload}");
+    }
 
     // Bearer auth also works for scripts.
     let res = http(

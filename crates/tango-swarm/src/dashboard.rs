@@ -309,6 +309,13 @@ fn method_allowed(method: &str) -> bool {
         "worktree.",
         "integration.",
         "coordinator.",
+        "proposal.",
+        "dispute.",
+        "template.",
+        "archive.",
+        "team.",
+        "resource.",
+        "member.grants",
     ];
     allowed_prefix.iter().any(|prefix| method.starts_with(prefix))
 }

@@ -106,7 +106,7 @@
 
 <script>
 const state = { runtime: null, swarms: [], swarmId: null, view: 'overview', swarm: null, coordinator: null,
-  deliverables: [], budget: null, approvals: [], events: [], lastSeq: 0, loading: false };
+  deliverables: [], budget: null, approvals: [], proposals: [], disputes: [], resources: null, events: [], lastSeq: 0, loading: false };
 
 function esc(v) { return String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
 function badge(v) { return `<span class="badge ${esc(v)}">${esc(String(v).replaceAll('_',' '))}</span>`; }
@@ -148,20 +148,26 @@ async function refresh(quiet = false) {
     }
     if (state.swarmId) {
       const sid = state.swarmId;
-      const [bundle, coord, dels, budget, approvals, events] = await Promise.all([
+      const [bundle, coord, dels, budget, approvals, proposals, disputes, resources, events] = await Promise.all([
         rpc('swarm.get', { swarmId: sid }),
         rpc('coordinator.status', { swarmId: sid }),
         rpc('deliverable.list', { swarmId: sid }),
         rpc('budget.status', { swarmId: sid }),
         rpc('approval.list', { swarmId: sid }),
+        rpc('proposal.list', { swarmId: sid }),
+        rpc('dispute.list', { swarmId: sid }),
+        rpc('resource.status', {}),
         rpc('audit.query', { swarmId: sid, afterSeq: 0, limit: 1000 })
       ]);
       state.swarm = bundle; state.coordinator = coord;
       state.deliverables = dels.deliverables || []; state.budget = budget;
-      state.approvals = approvals.approvals || []; state.events = events.events || [];
+      state.approvals = approvals.approvals || [];
+      state.proposals = proposals.proposals || []; state.disputes = disputes.disputes || [];
+      state.resources = resources; state.events = events.events || [];
       state.lastSeq = state.events.length ? state.events[state.events.length - 1].seq : 0;
     } else {
-      state.swarm = null; state.coordinator = null; state.deliverables = []; state.budget = null; state.approvals = []; state.events = [];
+      state.swarm = null; state.coordinator = null; state.deliverables = []; state.budget = null; state.approvals = [];
+      state.proposals = []; state.disputes = []; state.resources = null; state.events = [];
     }
     renderChrome();
     if (!quiet) render();
@@ -239,11 +245,13 @@ function viewOverview() {
 
 function viewTeams() {
   const members = (state.swarm && state.swarm.members) || [];
-  return `<table><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Budget</th><th>Last heartbeat</th></tr></thead><tbody>
+  return `<table><thead><tr><th>Member</th><th>Role</th><th>Kind</th><th>Status</th><th>Model</th><th>Capabilities</th><th>Allowed dirs</th><th>Allowed tools</th><th>Budget</th><th>Last heartbeat</th></tr></thead><tbody>
     ${members.map(m => `<tr><td><strong>${esc(m.name)}</strong><div class="mono muted">${esc(m.memberId)}</div></td>
       <td>${esc(m.role)}</td><td>${esc(m.kind)}</td><td>${badge(m.status)}</td><td>${esc(m.model || '—')}</td>
       <td class="mono">${esc((m.capabilities || []).join(', ') || '—')}</td>
-      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td></tr>`).join('') || '<tr><td colspan="8" class="muted">No members</td></tr>'}
+      <td class="mono">${esc((m.allowedDirs || []).join(', ') || '—')}</td>
+      <td class="mono">${esc((m.allowedTools || []).join(', ') || '—')}</td>
+      <td>${money(m.spentCny)} / ${m.budgetCny ? money(m.budgetCny) : '∞'}</td><td>${time(m.lastHeartbeatMs)}</td></tr>`).join('') || '<tr><td colspan="10" class="muted">No members</td></tr>'}
   </tbody></table>`;
 }
 
@@ -272,15 +280,21 @@ function viewDeliverables() {
 
 function viewResources() {
   const b = state.budget || { budgetCny: 0, spentCny: 0, remainingCny: 0, members: [] };
+  const g = state.resources || {};
   const pct = b.budgetCny > 0 ? Math.min(100, Math.round((b.spentCny / b.budgetCny) * 100)) : 0;
   const barColor = pct > 90 ? 'var(--bad)' : pct > 70 ? 'var(--warn)' : 'var(--good)';
+  const cap = g.globalMaxConcurrency || 0;
   return `<div class="grid">
     <div class="card"><h3>Spent</h3><div class="big">${money(b.spentCny)}</div><div class="sub">of ${money(b.budgetCny)} hard budget</div>
       <div style="height:8px;background:#222c3a;border-radius:4px;margin-top:12px"><div style="height:8px;width:${pct}%;background:${barColor};border-radius:4px"></div></div></div>
     <div class="card"><h3>Remaining</h3><div class="big">${money(b.remainingCny)}</div><div class="sub">costs recorded in CNY</div></div>
-    <div class="card"><h3>Concurrency</h3><div class="big">${(state.coordinator || {}).activeLeases || 0}</div><div class="sub">active leases · max ${state.swarm?.swarm.maxConcurrency || '—'}</div></div>
+    <div class="card"><h3>Concurrency</h3><div class="big">${(state.coordinator || {}).activeLeases || 0}</div><div class="sub">active leases · max ${state.swarm?.swarm.maxConcurrency || '—'} · global ${cap || '∞'} · queued ${g.queuedTasks ?? 0}</div>${(g.globalCapacityReached) ? '<div class="sub" style="color:var(--warn)">global capacity reached — tasks queued</div>' : ''}</div>
     <div class="card"><h3>Runtime</h3><div class="big">${state.runtime?.activeProcesses ?? 0}</div><div class="sub">supervised processes · ${state.runtime?.activeSubscriptions ?? 0} subscriptions</div></div>
   </div>
+  <div class="section-title">Swarm load</div>
+  <table><thead><tr><th>Swarm</th><th>State</th><th>Active leases</th><th>Max</th><th>Waiting tasks</th><th>Spent / budget</th></tr></thead><tbody>
+    ${(g.swarms || []).map(s => `<tr><td class="mono">${esc(s.swarmId)}</td><td>${badge(s.state)}</td><td>${s.activeLeases}</td><td>${s.maxConcurrency}</td><td>${s.waitingTasks}</td><td>${money(s.spentCny)} / ${s.budgetCny ? money(s.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No swarms</td></tr>'}
+  </tbody></table>
   <div class="section-title">Member budgets</div>
   <table><thead><tr><th>Member</th><th>Spent</th><th>Budget</th></tr></thead><tbody>
     ${(b.members || []).map(m => `<tr><td class="mono">${esc(m.memberId)}</td><td>${money(m.spentCny)}</td><td>${m.budgetCny ? money(m.budgetCny) : '∞'}</td></tr>`).join('') || '<tr><td colspan="3" class="muted">No members</td></tr>'}
@@ -288,10 +302,27 @@ function viewResources() {
 }
 
 function viewApprovals() {
-  return `<table><thead><tr><th>Approval</th><th>Kind</th><th>Requested by</th><th>Subject</th><th>Status</th><th>Actions</th></tr></thead><tbody>
+  const proposals = state.proposals || [];
+  const disputes = state.disputes || [];
+  return `<div class="section-title">Pending & decided approvals</div>
+  <table><thead><tr><th>Approval</th><th>Kind</th><th>Requested by</th><th>Subject</th><th>Status</th><th>Actions</th></tr></thead><tbody>
     ${state.approvals.map(a => `<tr><td class="mono">${esc(a.approvalId)}</td><td>${esc(a.kind)}</td><td>${esc(a.requestedBy || '—')}</td>
       <td class="mono">${esc(JSON.stringify(a.subject)).slice(0, 160)}</td><td>${badge(a.status)}</td>
       <td>${a.status === 'pending' ? `<div class="row"><button class="good" data-approve="${esc(a.approvalId)}">Approve</button><button class="bad" data-deny="${esc(a.approvalId)}">Deny</button></div>` : esc(a.decidedBy ? `by ${a.decidedBy}` : '—')}</td></tr>`).join('') || '<tr><td colspan="6" class="muted">No approvals</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Proactive proposals</div>
+  <table><thead><tr><th>Proposal</th><th>Kind</th><th>Proposer</th><th>Task</th><th>Status</th><th>Priority</th><th>Decision</th></tr></thead><tbody>
+    ${proposals.map(p => `<tr><td class="mono">${esc(p.proposalId)}<div class="muted">${esc(p.contentDigest || '').slice(0, 12)}</div></td>
+      <td>${esc(p.kind)}</td><td class="mono">${esc(p.proposerMemberId || '—')}</td><td class="mono">${esc(p.taskId || '—')}</td>
+      <td>${badge(p.status)}</td><td>${p.priority ?? 0}</td>
+      <td>${p.decidedBy ? `${esc(p.decision || '')} by ${esc(p.decidedBy)}${p.reason ? ' · ' + esc(p.reason) : ''}` : '—'}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No proposals</td></tr>'}
+  </tbody></table>
+  <div class="section-title">Dispute arbitration</div>
+  <table><thead><tr><th>Dispute</th><th>Title</th><th>Category</th><th>Tier</th><th>Status</th><th>Blocked tasks</th><th>Decisions</th></tr></thead><tbody>
+    ${disputes.map(d => `<tr><td class="mono">${esc(d.disputeId)}</td><td>${esc(d.title)}</td><td>${esc(d.category)}${d.requiresUser ? ' · user required' : ''}</td>
+      <td>${esc(d.tier || 'L1')}</td><td>${badge(d.status)}</td>
+      <td class="mono">${esc(((d.blockedTasks || []).map(b => b.taskId).join(', ')) || '—')}</td>
+      <td>${(d.decisions || []).length}${(d.decisions || []).length ? ` · ${esc(d.decisions[d.decisions.length - 1].tier || '')} ${esc(d.decisions[d.decisions.length - 1].decision || '')} — ${esc(d.decisions[d.decisions.length - 1].reason || '')}` : ''}</td></tr>`).join('') || '<tr><td colspan="7" class="muted">No disputes</td></tr>'}
   </tbody></table>`;
 }
 

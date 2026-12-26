@@ -1720,7 +1720,10 @@ so the desktop app's rail 🧩 button can embed the command center in-window whi
 `frame-ancestors` allows only same-origin and Tauri origins. The page renders Overview, Teams,
 Tasks, Activity, Deliverables, Resources and Approvals views from live Runtime state and proxies
 user actions such as pause/resume, create Swarm and approve/deny through the Engine thread, so the
-UI never becomes a second state authority.
+UI never becomes a second state authority. Teams shows effective capability grants plus allowed
+directories/tools; Resources shows global concurrency capacity/queue state and per-Swarm load;
+Approvals also lists proactive proposals (kind/status/priority/decision) and dispute arbitration
+records (category/tier/user-required/blocked tasks/decisions).
 
 ### Secret broker references and HTTP proxy
 
