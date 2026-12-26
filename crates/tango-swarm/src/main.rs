@@ -928,50 +928,20 @@ fn run_worker_agent_once(
 }
 
 fn prepare_agent_home(task_id: &str) -> Option<PathBuf> {
-    let source = match std::env::var("TANGO_HOME") {
-        Ok(value) if !value.is_empty() => PathBuf::from(value),
-        _ => {
-            #[cfg(unix)]
-            let home = PathBuf::from(std::env::var("HOME").ok()?);
-            #[cfg(not(unix))]
-            let home = PathBuf::from(std::env::var("USERPROFILE").ok()?);
-            home.join(".tango")
-        }
-    };
-    let dir = std::env::temp_dir().join(format!("tango-swarm-agent-{task_id}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
+    // Host catalogs and gateway configuration can contain inline credentials too.
+    let dir = std::env::temp_dir().join(format!(
+        "tango-swarm-agent-{task_id}-{}",
+        tango_swarm::util::uuid_v4()
+    ));
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
     }
-    for name in [
-        "config.json",
-        "models.json",
-        "local-models.json",
-        "gateways.json",
-    ] {
-        let src = source.join(name);
-        if src.is_file() {
-            let _ = std::fs::copy(&src, dir.join(name));
-        }
-    }
-    let env_src = source.join("env");
-    if env_src.is_file() {
-        #[cfg(unix)]
-        {
-            // The credential file stays in the user's home and is linked read-only from the
-            // isolated agent home, so model keys are available without copying or mutating them.
-            let _ = std::os::unix::fs::symlink(&env_src, dir.join("env"));
-        }
-        #[cfg(not(unix))]
-        {
-            // On Windows the AppContainer only receives access to the isolated temp home; copy
-            // the credential file there (cleaned up with the temp directory after the run).
-            let _ = std::fs::copy(&env_src, dir.join("env"));
-        }
-    }
+    builder.create(&dir).ok()?;
+    // Do not expose global credentials or bearer tokens to the isolated agent home. This
+    // directory intentionally has no `env`; worker secrets require a brokered reference.
     Some(dir)
 }
 
@@ -1056,6 +1026,21 @@ fn run_worker_invocation(
         eprintln!("tango-swarm-runtime: {reason}");
         return EXIT_ERROR;
     }
+    let agent_home = match &invocation {
+        WorkerInvocation::Agent { .. } => {
+            let Some(home) = prepare_agent_home(&task_id) else {
+                let reason = "cannot create isolated worker home";
+                let _ = client.request(
+                    "task.fail",
+                    json!({"leaseId": lease_id, "fencingToken": fencing_token, "reason": reason}),
+                );
+                eprintln!("tango-swarm-runtime: {reason}");
+                return EXIT_ERROR;
+            };
+            Some(home)
+        }
+        WorkerInvocation::Shell(_) => None,
+    };
     let command_label = invocation.label();
     let member_session = client
         .request(
@@ -1071,10 +1056,6 @@ fn run_worker_invocation(
         WorkerInvocation::Agent { .. } => {
             Some(agent_task_prompt(&client, swarm_id, member_id, &assignment))
         }
-        WorkerInvocation::Shell(_) => None,
-    };
-    let agent_home = match &invocation {
-        WorkerInvocation::Agent { .. } => prepare_agent_home(&task_id),
         WorkerInvocation::Shell(_) => None,
     };
     let output = {
@@ -1148,10 +1129,7 @@ fn run_worker_invocation(
     }
     let (output, confined) = output;
     if let Some(session_id) = &member_session_id {
-        let _ = client.request(
-            "member.session.revoke",
-            json!({ "sessionId": session_id }),
-        );
+        let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
     }
     let output = match output {
         Ok(output) => output,

@@ -156,7 +156,10 @@ fn worker_process_executes_task_in_worktree_and_integrates() {
         "v1-worker"
     );
     // User's working tree/main branch stay untouched.
-    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v0\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+        "v0\n"
+    );
     assert_eq!(git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]), "main");
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
@@ -333,7 +336,10 @@ fn worker_auto_provisions_worktree_and_reviewer_worker_approves_delivery() {
         git(&repo, &["show", &format!("{branch}:app.txt")]),
         "v1-reviewed"
     );
-    assert_eq!(std::fs::read_to_string(repo.join("app.txt")).unwrap(), "v0\n");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("app.txt")).unwrap(),
+        "v0\n"
+    );
 
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();
@@ -353,10 +359,20 @@ fn native_agent_worker_invokes_program_with_structured_task_prompt() {
     git(&repo, &["add", "app.txt"]);
     git(&repo, &["commit", "-m", "initial"]);
 
+    std::fs::create_dir_all(t.config_home()).unwrap();
+    for file in [
+        "env",
+        "models.json",
+        "gateways.json",
+        "config.json",
+        "local-models.json",
+    ] {
+        std::fs::write(t.config_home().join(file), "{}\n").unwrap();
+    }
     let fake_agent = t.path.join("fake-tango");
     std::fs::write(
         &fake_agent,
-        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > agent-args.txt\nprintf '%s\\n' \"$TANGO_HOME\" > agent-home.txt\nprintf 'probe' > \"$TANGO_HOME/probe.txt\"\nprintf 'v-agent\\n' > app.txt\n",
+        "#!/bin/sh\nset -e\nprintf '%s\\n' \"$@\" > agent-args.txt\nprintf '%s\\n' \"$TANGO_HOME\" > agent-home.txt\nfor f in env models.json config.json gateways.json local-models.json; do if [ -e \"$TANGO_HOME/$f\" ] || [ -L \"$TANGO_HOME/$f\" ]; then echo leaked > agent-env-present.txt; fi; done\nprintf 'probe' > \"$TANGO_HOME/probe.txt\"\nprintf 'v-agent\\n' > app.txt\n",
     )
     .unwrap();
     std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -475,9 +491,18 @@ fn native_agent_worker_invokes_program_with_structured_task_prompt() {
         "agent edits app",
         "change app.txt using the model",
     ] {
-        assert!(argv.contains(expected), "missing {expected} in agent argv: {argv}");
+        assert!(
+            argv.contains(expected),
+            "missing {expected} in agent argv: {argv}"
+        );
     }
     let agent_home = git(&repo, &["show", &format!("{branch}:agent-home.txt")]);
+    assert!(
+        !git(&repo, &["ls-tree", "-r", "--name-only", &branch])
+            .lines()
+            .any(|name| name == "agent-env-present.txt"),
+        "global env credentials must not be exposed to worker"
+    );
     assert!(
         Path::new(&agent_home).starts_with(std::env::temp_dir()),
         "agent should use an isolated temp TANGO_HOME, got {agent_home}"

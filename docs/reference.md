@@ -1865,9 +1865,12 @@ the prompt are preserved) inside the same OS sandbox with
 `<program> --format json --yes --cwd <worktree> [--model <m>] <prompt>`, exports
 `TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
 Defaults to `--program tango`; `worker agent-loop` repeats under lease renewal and Runtime
-supervision via `worker.spawn`. On Unix the agent runs with an isolated temp `TANGO_HOME` (config
-and model catalog copied, credential `env` linked read-only, sessions written under temp) so it
-cannot mutate the user's Tango home while the sandbox keeps project writes inside the worktree.
+supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
+(mode 0700 on Unix). If creation fails the agent is not started. Runtime does not link or copy
+`env`, `config.json`, gateway settings or model catalogs from the user's home. In particular,
+providers that depend on those files are not automatically available. The HTTP Secret Broker
+is a separate interface, not an automatic model adapter. A temporary home alone is not an OS
+filesystem sandbox.
 
 The Swarm TUI is a first-class Runtime client using the same IPC protocol and event stream. It
 shows Swarms, Tasks, Approvals and Activity (`Tab`/`1`–`4`), supports selection (`↑↓`/`j k`),
