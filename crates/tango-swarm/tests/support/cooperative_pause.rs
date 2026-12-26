@@ -283,3 +283,516 @@ fn cooperative_pause_keeps_lease_until_ack_or_timeout_and_can_be_cancelled() {
     assert_eq!(timeout_event["events"][0]["payload"]["revokedLeases"], 1);
     let _: Value = json!({"member": member});
 }
+
+#[test]
+fn writer_registration_is_exclusive_and_blocks_pause_until_writer_end() {
+    let t = TestRoot::new("writer-pause");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let (swarm_id, member, task_id, lease_id, token) = setup_swarm(&c, "writer pause");
+    let member2 = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "m2",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let bad_token = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token + 1,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(bad_token.code, ErrorCode::Conflict);
+    let wrong_member = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member2,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(wrong_member.code, ErrorCode::Conflict);
+    let missing_lease = c
+        .request(
+            "worker.writerBegin",
+            json!({ "swarmId": swarm_id, "memberId": member, "taskId": task_id }),
+        )
+        .unwrap_err();
+    assert_eq!(missing_lease.code, ErrorCode::InvalidRequest);
+
+    let began = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap();
+    let writer_id = began["writerId"].as_str().unwrap().to_string();
+    assert!(!writer_id.is_empty());
+    let duplicate = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(duplicate.code, ErrorCode::Conflict);
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        true
+    );
+
+    let paused = c
+        .request("swarm.pause", json!({ "swarmId": swarm_id, "graceMs": 2000 }))
+        .unwrap();
+    assert_eq!(paused["state"], "pause_requested");
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        false,
+        "pause_requested must deactivate writers"
+    );
+    let resume = c
+        .request("swarm.resume", json!({ "swarmId": swarm_id }))
+        .unwrap_err();
+    assert_eq!(resume.code, ErrorCode::Conflict);
+
+    c.request("worker.writerEnd", json!({ "writerId": writer_id }))
+        .unwrap();
+    let paused_swarm = c.request("swarm.get", json!({ "swarmId": swarm_id })).unwrap();
+    assert_eq!(paused_swarm["swarm"]["state"], "paused");
+    let paused_task = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(paused_task["task"]["status"], "paused");
+    assert!(paused_task["task"]["leaseId"].is_null());
+    assert_eq!(paused_task["leases"][0]["status"], "released");
+    let writer_kinds = kinds(&c, &swarm_id);
+    assert!(writer_kinds.iter().any(|k| k == "lease.pause_acknowledged"));
+    assert!(writer_kinds.iter().any(|k| k == "swarm.paused"));
+    let after_end = c
+        .request("worker.writerCheck", json!({ "writerId": writer_id }))
+        .map(|v| v["active"].as_bool().unwrap_or(false))
+        .unwrap_or(false);
+    assert!(!after_end);
+    let resumed = c
+        .request("swarm.resume", json!({ "swarmId": swarm_id }))
+        .unwrap();
+    assert_eq!(resumed["state"], "running");
+}
+
+#[test]
+fn writer_registration_blocks_takeover_and_redispatch_until_writer_end() {
+    let t = TestRoot::new("writer-redispatch");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let (swarm_id, member, task_id, lease_id, token) = setup_swarm(&c, "writer takeover");
+    let member2 = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "m2",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let writer_id = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let takeover = c
+        .request(
+            "task.takeover",
+            json!({ "taskId": task_id, "toMemberId": member2, "authorizedBy": "user" }),
+        )
+        .unwrap_err();
+    assert_eq!(takeover.code, ErrorCode::Conflict);
+
+    c.request(
+        "task.release",
+        json!({ "leaseId": lease_id, "fencingToken": token }),
+    )
+    .unwrap();
+    let released = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_ne!(
+        released["task"]["status"], "assigned",
+        "task must not re-dispatch while its writer is registered"
+    );
+    assert!(released["task"]["leaseId"].is_null());
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        false
+    );
+
+    c.request("worker.writerEnd", json!({ "writerId": writer_id }))
+        .unwrap();
+    let redispatched = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(redispatched["task"]["status"], "assigned");
+    assert!(redispatched["task"]["leaseId"].as_str().is_some());
+    assert_ne!(redispatched["task"]["leaseId"], json!(lease_id));
+
+    let takeover = c
+        .request(
+            "task.takeover",
+            json!({ "taskId": task_id, "toMemberId": member2, "authorizedBy": "user" }),
+        )
+        .unwrap();
+    assert_eq!(takeover["assigneeMemberId"], member2);
+}
+
+#[test]
+fn writer_check_rejects_expiry_and_writer_end_clears_revoked_lease() {
+    let t = TestRoot::new("writer-expiry");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let (swarm_id, member, task_id, lease_id, token) = setup_swarm(&c, "writer expiry");
+    let writer_id = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request(
+        "lease.renew",
+        json!({ "leaseId": lease_id, "fencingToken": token, "ttlMs": 1 }),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        false
+    );
+    c.request("worker.writerEnd", json!({ "writerId": writer_id }))
+        .unwrap();
+
+    let (swarm2, member2, task2, lease2, token2) = setup_swarm(&c, "writer revoked");
+    let writer2 = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm2,
+                "memberId": member2,
+                "taskId": task2,
+                "leaseId": lease2,
+                "fencingToken": token2,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.request("swarm.cancel", json!({ "swarmId": swarm2 }))
+        .unwrap();
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer2 }))
+            .unwrap()["active"],
+        false
+    );
+    c.request("worker.writerEnd", json!({ "writerId": writer2 }))
+        .unwrap();
+}
+
+#[test]
+fn review_writer_requires_valid_review_assignment() {
+    let t = TestRoot::new("writer-review");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "review writer",
+                "autonomy": "guarded",
+                "budgetCny": 20,
+                "acceptance": [{"id": "a1", "text": "done"}],
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m1 = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "impl",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let m2 = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "reviewer",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "medium task",
+                "risk": "medium",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    c.request(
+        "deliverable.add",
+        json!({
+            "taskId": task_id,
+            "leaseId": lease_id,
+            "fencingToken": token,
+            "kind": "patch",
+            "summary": "done",
+        }),
+    )
+    .unwrap();
+    c.request(
+        "task.complete",
+        json!({ "leaseId": lease_id, "fencingToken": token }),
+    )
+    .unwrap();
+    let review_detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(review_detail["task"]["status"], "review");
+
+    let own_review = c
+        .request(
+            "worker.writerBegin",
+            json!({ "swarmId": swarm_id, "memberId": m1, "taskId": task_id, "review": true }),
+        )
+        .unwrap_err();
+    assert_eq!(own_review.code, ErrorCode::Conflict);
+    let without_review = c
+        .request(
+            "worker.writerBegin",
+            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id }),
+        )
+        .unwrap_err();
+    assert_eq!(without_review.code, ErrorCode::InvalidRequest);
+    let review_with_lease = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": swarm_id,
+                "memberId": m2,
+                "taskId": task_id,
+                "review": true,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(review_with_lease.code, ErrorCode::InvalidRequest);
+
+    let writer_id = c
+        .request(
+            "worker.writerBegin",
+            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id, "review": true }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let duplicate = c
+        .request(
+            "worker.writerBegin",
+            json!({ "swarmId": swarm_id, "memberId": m2, "taskId": task_id, "review": true }),
+        )
+        .unwrap_err();
+    assert_eq!(duplicate.code, ErrorCode::Conflict);
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        true
+    );
+    c.request(
+        "task.review",
+        json!({
+            "taskId": task_id,
+            "reviewerMemberId": m2,
+            "approved": true,
+            "evidence": {"ok": true},
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        c.request("worker.writerCheck", json!({ "writerId": writer_id }))
+            .unwrap()["active"],
+        false
+    );
+    c.request("worker.writerEnd", json!({ "writerId": writer_id }))
+        .unwrap();
+}
+
+#[test]
+fn descendant_writer_blocks_parent_pause_finalization_and_resume() {
+    let t = TestRoot::new("writer-descendant");
+    let root = SwarmRoot::at(&t.path);
+    let _srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let parent = c
+        .request(
+            "swarm.create",
+            json!({ "goal": "parent writer pause", "autonomy": "guarded", "budgetCny": 20 }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let child = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "child writer pause",
+                "autonomy": "guarded",
+                "parentSwarmId": parent,
+                "autoTeam": false,
+                "budgetCny": 2,
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member = c
+        .request(
+            "member.add",
+            json!({ "swarmId": child, "role": "implementer", "name": "cw", "capabilities": ["code"] }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task = c
+        .request(
+            "task.create",
+            json!({ "swarmId": child, "title": "child work", "requiredCapabilities": ["code"] }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let detail = c.request("task.get", json!({ "taskId": task })).unwrap();
+    let lease_id = detail["task"]["leaseId"].as_str().unwrap().to_string();
+    let token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let writer_id = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": child,
+                "memberId": member,
+                "taskId": task,
+                "leaseId": lease_id,
+                "fencingToken": token,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let paused = c
+        .request("swarm.pause", json!({ "swarmId": parent, "graceMs": 120 }))
+        .unwrap();
+    assert_eq!(paused["state"], "pause_requested");
+    assert_eq!(paused["cascadedSwarmIds"], json!([child]));
+    std::thread::sleep(Duration::from_millis(400));
+    let parent_state = c.request("swarm.get", json!({ "swarmId": parent })).unwrap();
+    assert_eq!(parent_state["swarm"]["state"], "pause_requested");
+    let child_state = c.request("swarm.get", json!({ "swarmId": child })).unwrap();
+    assert_eq!(child_state["swarm"]["state"], "pause_requested");
+    let resume = c
+        .request("swarm.resume", json!({ "swarmId": parent }))
+        .unwrap_err();
+    assert_eq!(resume.code, ErrorCode::Conflict);
+    c.request("worker.writerEnd", json!({ "writerId": writer_id }))
+        .unwrap();
+    let parent_state = c.request("swarm.get", json!({ "swarmId": parent })).unwrap();
+    assert_eq!(parent_state["swarm"]["state"], "paused");
+    let child_state = c.request("swarm.get", json!({ "swarmId": child })).unwrap();
+    assert_eq!(child_state["swarm"]["state"], "paused");
+}

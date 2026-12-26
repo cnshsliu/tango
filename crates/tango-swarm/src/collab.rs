@@ -103,6 +103,9 @@ pub fn is_write_method(method: &str) -> bool {
             | "task.takeover"
             | "lease.renew"
             | "lease.pauseAck"
+            | "worker.writerBegin"
+            | "worker.writerCheck"
+            | "worker.writerEnd"
             | "member.heartbeat"
             | "deliverable.add"
             | "acceptance.evaluate"
@@ -579,6 +582,9 @@ pub fn handle(
         "task.takeover" => takeover_task(tx, params, now_ms),
         "lease.renew" => renew_lease(tx, params, now_ms),
         "lease.pauseAck" => pause_ack(tx, params, now_ms),
+        "worker.writerBegin" => writer_begin(tx, params, now_ms),
+        "worker.writerCheck" => writer_check(tx, params, now_ms),
+        "worker.writerEnd" => writer_end(tx, params, now_ms),
         "member.heartbeat" => heartbeat(tx, params, now_ms),
         "deliverable.add" => add_deliverable(tx, params, now_ms),
         "acceptance.evaluate" => evaluate_acceptance(tx, params, now_ms, false),
@@ -2832,6 +2838,8 @@ fn schedule_swarm_impl(
             .prepare(
                 "SELECT id,title,description,risk,max_attempts,attempt,priority,status,budget_cny,spent_cny FROM tasks \
                      WHERE swarm_id=?1 AND status IN ('pending','ready','rework') \
+                     AND NOT EXISTS (SELECT 1 FROM task_writers w \
+                       WHERE w.task_id=tasks.id AND w.ended_at_ms IS NULL) \
                      ORDER BY priority DESC, created_at_ms ASC, id ASC",
             )
             .map_err(internal)?;
@@ -3233,6 +3241,457 @@ fn validate_lease(
     Ok(row)
 }
 
+struct WriterRow {
+    writer_id: String,
+    swarm_id: String,
+    member_id: String,
+    task_id: String,
+    kind: String,
+    lease_id: Option<String>,
+    fencing_token: Option<i64>,
+    ended_at_ms: Option<i64>,
+}
+
+fn load_writer(tx: &Transaction<'_>, writer_id: &str) -> Result<Option<WriterRow>, RpcError> {
+    tx.query_row(
+        "SELECT writer_id,swarm_id,member_id,task_id,kind,lease_id,fencing_token,ended_at_ms \
+         FROM task_writers WHERE writer_id=?1",
+        params![writer_id],
+        |r| {
+            Ok(WriterRow {
+                writer_id: r.get(0)?,
+                swarm_id: r.get(1)?,
+                member_id: r.get(2)?,
+                task_id: r.get(3)?,
+                kind: r.get(4)?,
+                lease_id: r.get(5)?,
+                fencing_token: r.get(6)?,
+                ended_at_ms: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(internal)
+}
+
+fn active_writer_on_task(tx: &Transaction<'_>, task_id: &str) -> Result<bool, RpcError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM task_writers WHERE task_id=?1 AND ended_at_ms IS NULL)",
+        params![task_id],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+fn active_writers(tx: &Transaction<'_>, swarm_id: &str) -> Result<bool, RpcError> {
+    tx.query_row(
+        "WITH RECURSIVE tree(id) AS (SELECT ?1 UNION ALL SELECT s.id FROM swarms s \
+         JOIN tree ON s.parent_swarm_id=tree.id) \
+         SELECT EXISTS(SELECT 1 FROM task_writers w JOIN tree ON tree.id=w.swarm_id \
+         WHERE w.ended_at_ms IS NULL)",
+        params![swarm_id],
+        |r| r.get(0),
+    )
+    .map_err(internal)
+}
+
+fn writer_assignment_active(
+    tx: &Transaction<'_>,
+    writer: &WriterRow,
+    now_ms: i64,
+) -> Result<bool, RpcError> {
+    let state: Option<String> = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![writer.swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    if state.as_deref() != Some("running") {
+        return Ok(false);
+    }
+    match writer.kind.as_str() {
+        "task" => {
+            let Some(lease_id) = writer.lease_id.as_deref() else {
+                return Ok(false);
+            };
+            let Some(token) = writer.fencing_token else {
+                return Ok(false);
+            };
+            let row: Option<(
+                String,
+                i64,
+                String,
+                String,
+                String,
+                i64,
+                String,
+                Option<String>,
+                String,
+            )> = tx
+                .query_row(
+                    "SELECT l.status,l.fencing_token,l.task_id,l.swarm_id,l.member_id,l.expires_at_ms,\
+                     t.status,t.assignee_member_id,t.swarm_id \
+                     FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.lease_id=?1",
+                    params![lease_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(internal)?;
+            let Some((
+                lease_status,
+                lease_token,
+                lease_task,
+                lease_swarm,
+                lease_member,
+                expires_at_ms,
+                task_status,
+                assignee,
+                task_swarm,
+            )) = row
+            else {
+                return Ok(false);
+            };
+            if lease_status != "active"
+                || lease_token != token
+                || now_ms > expires_at_ms
+                || lease_task != writer.task_id
+                || lease_swarm != writer.swarm_id
+                || lease_member != writer.member_id
+                || task_swarm != writer.swarm_id
+                || assignee.as_deref() != Some(writer.member_id.as_str())
+                || !matches!(task_status.as_str(), "assigned" | "in_progress" | "blocked")
+            {
+                return Ok(false);
+            }
+            Ok(true)
+        }
+        "review" => {
+            let row: Option<(String, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT status,assignee_member_id,swarm_id FROM tasks WHERE id=?1",
+                    params![writer.task_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()
+                .map_err(internal)?;
+            let Some((status, assignee, swarm_id)) = row else {
+                return Ok(false);
+            };
+            if swarm_id != writer.swarm_id
+                || status != "review"
+                || assignee.as_deref() == Some(writer.member_id.as_str())
+            {
+                return Ok(false);
+            }
+            let member_exists: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+                    params![writer.member_id, writer.swarm_id],
+                    |r| r.get(0),
+                )
+                .map_err(internal)?;
+            Ok(member_exists > 0)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn writer_begin(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let swarm_id = req_str(object, "swarmId")?;
+    let member_id = req_str(object, "memberId")?;
+    let task_id = req_str(object, "taskId")?;
+    let review = match object.get("review") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(invalid("review must be a boolean")),
+    };
+    let (state, ..) = swarm_state(tx, swarm_id)?;
+    if state != "running" {
+        return Err(conflict(format!("swarm is {state}, not running")));
+    }
+    let member_exists: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM swarm_members WHERE id=?1 AND swarm_id=?2",
+            params![member_id, swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if member_exists == 0 {
+        return Err(not_found("member not found in swarm"));
+    }
+    let task_row: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status,assignee_member_id FROM tasks WHERE id=?1 AND swarm_id=?2",
+            params![task_id, swarm_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(internal)?;
+    let Some((task_status, assignee)) = task_row else {
+        return Err(not_found("task not found in swarm"));
+    };
+    if active_writer_on_task(tx, task_id)? {
+        return Err(conflict("task already has an active writer"));
+    }
+    let (kind, lease_id, fencing_token) = if review {
+        if object
+            .get("leaseId")
+            .map(|value| !value.is_null())
+            .unwrap_or(false)
+            || object
+                .get("fencingToken")
+                .map(|value| !value.is_null())
+                .unwrap_or(false)
+        {
+            return Err(invalid(
+                "review writers must not supply leaseId or fencingToken",
+            ));
+        }
+        if task_status != "review" {
+            return Err(conflict("task is not awaiting review"));
+        }
+        if assignee.as_deref() == Some(member_id) {
+            return Err(conflict(
+                "implementer cannot independently review their own work",
+            ));
+        }
+        ("review".to_string(), None, None)
+    } else {
+        let lease_id = req_str(object, "leaseId")?;
+        let token = object
+            .get("fencingToken")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| invalid("fencingToken must be an integer"))?;
+        let lease = validate_lease(tx, lease_id, token, now_ms)?;
+        if lease.swarm_id != swarm_id
+            || lease.task_id != task_id
+            || lease.member_id != member_id
+        {
+            return Err(conflict("lease does not match writer assignment"));
+        }
+        if !matches!(task_status.as_str(), "assigned" | "in_progress" | "blocked") {
+            return Err(conflict(format!(
+                "task in status {task_status} cannot accept a writer"
+            )));
+        }
+        if assignee.as_deref() != Some(member_id) {
+            return Err(conflict("member is not the task assignee"));
+        }
+        (
+            "task".to_string(),
+            Some(lease.lease_id),
+            Some(lease.fencing_token),
+        )
+    };
+    let writer_id = format!("w-{}", uuid_v4());
+    tx.execute(
+        "INSERT INTO task_writers(writer_id,swarm_id,member_id,task_id,kind,lease_id,fencing_token,created_at_ms) \
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+        params![
+            writer_id,
+            swarm_id,
+            member_id,
+            task_id,
+            kind,
+            lease_id,
+            fencing_token,
+            now_ms
+        ],
+    )
+    .map_err(tx_err)?;
+    let mut payload = json!({
+        "writerId": writer_id,
+        "swarmId": swarm_id,
+        "memberId": member_id,
+        "taskId": task_id,
+        "kind": kind,
+    });
+    if let Some(lease_id) = &lease_id {
+        payload["leaseId"] = json!(lease_id);
+    }
+    if let Some(fencing_token) = fencing_token {
+        payload["fencingToken"] = json!(fencing_token);
+    }
+    let events = vec![NewEvent::new("worker.writer_registered", payload)];
+    Ok((json!({ "writerId": writer_id }), events))
+}
+
+fn writer_check(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let writer_id = req_str(object, "writerId")?;
+    let Some(writer) = load_writer(tx, writer_id)? else {
+        return Err(not_found("writer not found"));
+    };
+    let active = if writer.ended_at_ms.is_some() {
+        false
+    } else {
+        writer_assignment_active(tx, &writer, now_ms)?
+    };
+    let swarm_state_name: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![writer.swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    Ok((
+        json!({ "active": active, "swarmState": swarm_state_name }),
+        Vec::new(),
+    ))
+}
+
+fn writer_end(
+    tx: &Transaction<'_>,
+    params: &Value,
+    now_ms: i64,
+) -> Result<(Value, Vec<NewEvent>), RpcError> {
+    let object = obj(params)?;
+    let writer_id = req_str(object, "writerId")?;
+    let Some(writer) = load_writer(tx, writer_id)? else {
+        return Err(not_found("writer not found"));
+    };
+    if writer.ended_at_ms.is_some() {
+        return Ok((json!({ "writerId": writer.writer_id, "ended": true }), Vec::new()));
+    }
+    tx.execute(
+        "UPDATE task_writers SET ended_at_ms=?1 WHERE writer_id=?2 AND ended_at_ms IS NULL",
+        params![now_ms, writer_id],
+    )
+    .map_err(tx_err)?;
+    let swarm_state_name: Option<String> = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![writer.swarm_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(internal)?;
+    let mut events = Vec::new();
+    let mut acknowledged = false;
+    if writer.kind == "task" {
+        if let (Some(lease_id), Some(token)) =
+            (writer.lease_id.as_deref(), writer.fencing_token)
+        {
+            let lease_row: Option<(String, String, String, String, i64, i64, String)> = tx
+                .query_row(
+                    "SELECT l.status,l.task_id,l.member_id,l.swarm_id,l.attempt,l.fencing_token,t.status \
+                     FROM task_leases l JOIN tasks t ON t.id=l.task_id WHERE l.lease_id=?1",
+                    params![lease_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()
+                .map_err(internal)?;
+            if let Some((
+                lease_status,
+                lease_task,
+                lease_member,
+                lease_swarm,
+                attempt,
+                lease_token,
+                task_status,
+            )) = lease_row
+            {
+                if lease_status == "active"
+                    && lease_task == writer.task_id
+                    && lease_member == writer.member_id
+                    && lease_swarm == writer.swarm_id
+                    && lease_token == token
+                    && matches!(task_status.as_str(), "assigned" | "in_progress" | "blocked")
+                    && swarm_state_name.as_deref() == Some("pause_requested")
+                {
+                    end_lease(tx, lease_id, "released", now_ms)?;
+                    tx.execute(
+                        "UPDATE tasks SET status='paused', lease_id=NULL, assignee_member_id=NULL, \
+                         updated_at_ms=?1 WHERE id=?2",
+                        params![now_ms, writer.task_id],
+                    )
+                    .map_err(tx_err)?;
+                    tx.execute(
+                        "UPDATE swarm_members SET status='paused', updated_at_ms=?1 \
+                         WHERE id=?2 AND swarm_id=?3 AND status='busy'",
+                        params![now_ms, writer.member_id, writer.swarm_id],
+                    )
+                    .map_err(tx_err)?;
+                    events.push(NewEvent::new(
+                        "lease.pause_acknowledged",
+                        json!({
+                            "swarmId": writer.swarm_id,
+                            "taskId": writer.task_id,
+                            "memberId": writer.member_id,
+                            "leaseId": lease_id,
+                            "attempt": attempt,
+                            "note": "writer stopped after cooperative pause request",
+                            "acknowledgedAtMs": now_ms,
+                            "writerId": writer_id,
+                        }),
+                    ));
+                    events.push(NewEvent::new(
+                        "task.paused",
+                        json!({
+                            "swarmId": writer.swarm_id,
+                            "taskId": writer.task_id,
+                            "memberId": writer.member_id,
+                            "reason": "writer_stopped_pause_ack",
+                            "workspaceRetained": true,
+                        }),
+                    ));
+                    acknowledged = true;
+                }
+            }
+        }
+    }
+    events.push(NewEvent::new(
+        "worker.writer_ended",
+        json!({
+            "writerId": writer_id,
+            "swarmId": writer.swarm_id,
+            "memberId": writer.member_id,
+            "taskId": writer.task_id,
+            "kind": writer.kind,
+            "pauseAcknowledged": acknowledged,
+            "endedAtMs": now_ms,
+        }),
+    ));
+    sweep_pending_pauses(tx, now_ms, &mut events)?;
+    if swarm_state_name.as_deref() == Some("running") {
+        schedule_swarm(tx, &writer.swarm_id, now_ms, &mut events)?;
+    }
+    Ok((json!({ "writerId": writer.writer_id, "ended": true }), events))
+}
+
 fn renew_lease(
     tx: &Transaction<'_>,
     params: &Value,
@@ -3245,6 +3704,26 @@ fn renew_lease(
         .and_then(Value::as_i64)
         .ok_or_else(|| invalid("fencingToken must be an integer"))?;
     let lease = validate_lease(tx, lease_id, fencing_token, now_ms)?;
+    let swarm_state_name: String = tx
+        .query_row(
+            "SELECT state FROM swarms WHERE id=?1",
+            params![lease.swarm_id],
+            |r| r.get(0),
+        )
+        .map_err(internal)?;
+    if swarm_state_name == "pause_requested" {
+        // A pause request stops extending write authority; the lease remains usable only
+        // until its existing expiry or the cooperative deadline for saving a safe point.
+        return Ok((
+            json!({
+                "leaseId": lease.lease_id,
+                "expiresAtMs": lease.expires_at_ms,
+                "pauseRequested": true,
+                "swarmState": swarm_state_name,
+            }),
+            Vec::new(),
+        ));
+    }
     let ttl = opt_i64(object, "ttlMs", DEFAULT_LEASE_TTL_MS)?;
     if ttl <= 0 || ttl > 3_600_000 {
         return Err(invalid("ttlMs must be between 1 and 3600000"));
@@ -3917,6 +4396,11 @@ fn takeover_task(
             "cannot take over task while swarm is {swarm_state_value}"
         )));
     }
+    if active_writer_on_task(tx, task_id)? {
+        return Err(conflict(
+            "task has a registered writer until its process stop is confirmed",
+        ));
+    }
     if !matches!(status.as_str(), "assigned" | "in_progress" | "blocked") {
         return Err(conflict(format!(
             "task in status {status} cannot be taken over"
@@ -4110,7 +4594,7 @@ fn pause_swarm(
     if !(0..=86_400_000).contains(&grace_ms) {
         return Err(invalid("graceMs must be in 0..=86400000"));
     }
-    if grace_ms > 0 || supervised_writers(tx, swarm_id)? {
+    if grace_ms > 0 || supervised_writers(tx, swarm_id)? || active_writers(tx, swarm_id)? {
         let deadline_at_ms = now_ms + grace_ms;
         let mut ids = vec![swarm_id.to_string()];
         ids.extend(descendant_swarm_ids(tx, swarm_id)?);
@@ -4271,8 +4755,10 @@ fn resume_swarm(
     if has_non_running_ancestor(tx, swarm_id)? {
         return Err(conflict("an ancestor swarm is paused or terminal"));
     }
-    if supervised_writers(tx, swarm_id)? {
-        return Err(conflict("cannot resume until supervised workers have stopped"));
+    if supervised_writers(tx, swarm_id)? || active_writers(tx, swarm_id)? {
+        return Err(conflict(
+            "cannot resume until supervised workers and registered writers have stopped",
+        ));
     }
     if state == "pause_requested" {
         // Cancel a cooperative pause request; existing leases stay valid because the old worker
@@ -4529,7 +5015,10 @@ fn pause_ack(
         )
         .map_err(internal)?;
     let mut swarm_state_value = "pause_requested".to_string();
-    if remaining_active == 0 && !supervised_writers(tx, &lease.swarm_id)? {
+    if remaining_active == 0
+        && !supervised_writers(tx, &lease.swarm_id)?
+        && !active_writers(tx, &lease.swarm_id)?
+    {
         finalize_cooperative_pause(tx, &lease.swarm_id, now_ms, false, &mut events)?;
         swarm_state_value = "paused".to_string();
     } else if remaining_active == 0 {
@@ -10961,7 +11450,7 @@ pub(crate) fn sweep_pending_pauses(
         // A deadline authorizes termination, not publication of a safe workspace.
         // The Engine signals the tree after commit. Only a subsequent sweep that
         // observes the terminal process journal can publish `paused`.
-        if supervised_writers(tx, &swarm_id)? {
+        if supervised_writers(tx, &swarm_id)? || active_writers(tx, &swarm_id)? {
             continue;
         }
         if active_leases == 0 || overdue {

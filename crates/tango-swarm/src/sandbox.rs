@@ -124,10 +124,14 @@ pub fn status_json() -> Value {
 }
 
 fn git_common_dir(cwd: &Path) -> Option<PathBuf> {
+    git_rev_parse_path(cwd, "--git-common-dir")
+}
+
+fn git_rev_parse_path(cwd: &Path, flag: &str) -> Option<PathBuf> {
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args(["rev-parse", "--path-format=absolute", flag])
         .output()
         .ok()?;
     if !output.status.success() {
@@ -152,64 +156,399 @@ fn quote_profile_path(path: &Path) -> String {
     format!("\"{escaped}\"")
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn canonical_or_self(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+fn path_variants(path: &Path) -> Vec<PathBuf> {
+    let mut variants = vec![path.to_path_buf()];
+    let canonical = canonical_or_self(path);
+    if canonical != path {
+        variants.push(canonical);
+    }
+    variants
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
+    if !paths.iter().any(|existing| existing == &path) {
+        paths.push(path);
+    }
+}
+
+/// Host Tango homes that may contain long-lived credentials (`env`, model
+/// catalogs, keys, gateway configuration). Native workers receive an isolated
+/// temporary `TANGO_HOME`, so the real user home and any inherited
+/// `TANGO_HOME` remain host-only and must be hidden from the sandbox.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_tango_homes() -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            push_unique(&mut homes, PathBuf::from(home).join(".tango"));
+        }
+    }
+    if let Ok(tango_home) = std::env::var("TANGO_HOME") {
+        if !tango_home.is_empty() {
+            push_unique(&mut homes, PathBuf::from(tango_home));
+        }
+    }
+    let mut expanded = Vec::new();
+    for home in homes {
+        for variant in path_variants(&home) {
+            push_unique(&mut expanded, variant);
+        }
+    }
+    expanded
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn is_host_tango_home(path: &Path) -> bool {
+    let canonical = canonical_or_self(path);
+    let homes = host_tango_homes();
+    homes.iter().any(|home| {
+        let canonical_home = canonical_or_self(home);
+        home == path || home == &canonical || canonical_home == path || canonical_home == canonical
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn has_runtime_markers(root: &Path) -> bool {
+    ["auth.token", "runtime.json", "runtime.lock", "db"]
+        .iter()
+        .any(|name| root.join(name).exists())
+}
+
+/// Locates the Runtime worktrees directory for a worker cwd. A plain
+/// `~/.tango/worktrees` tree holds interactive session worktrees, not Swarm
+/// runtime worktrees; it is only treated as a runtime worktrees root when its
+/// parent actually carries runtime metadata (`auth.token`, DB, etc.).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn worktrees_root(cwd: &Path) -> Option<PathBuf> {
-    let cwd = canonical_or_self_for_any(cwd);
+    let cwd = canonical_or_self(cwd);
     for ancestor in cwd.ancestors() {
         if ancestor.file_name().and_then(|n| n.to_str()) == Some("worktrees") {
-            return Some(ancestor.to_path_buf());
+            let root = ancestor.to_path_buf();
+            if let Some(parent) = root.parent() {
+                if is_host_tango_home(parent) && !has_runtime_markers(parent) {
+                    continue;
+                }
+            }
+            return Some(root);
         }
     }
     None
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn canonical_or_self_for_any(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+fn is_session_worktrees_root(root: &Path) -> bool {
+    root.parent()
+        .map(|parent| is_host_tango_home(parent) && !has_runtime_markers(parent))
+        .unwrap_or(false)
 }
 
-/// Sibling worktree directories that must be hidden from a sandboxed worker.
-#[cfg(target_os = "linux")]
-fn hidden_worktrees(cwd: &Path) -> Vec<PathBuf> {
-    let Some(root) = worktrees_root(cwd) else {
-        return Vec::new();
-    };
-    let cwd = canonical_or_self_for_any(cwd);
-    let mut hidden = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            let canonical = canonical_or_self_for_any(&path);
-            if cwd.starts_with(&canonical) {
-                if let Ok(tasks) = std::fs::read_dir(&path) {
-                    for task in tasks.flatten() {
-                        let task_path = task.path();
-                        if task_path.is_dir() {
-                            let canonical_task = canonical_or_self_for_any(&task_path);
-                            if !cwd.starts_with(&canonical_task) {
-                                hidden.push(task_path);
-                            }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn runtime_root(cwd: &Path) -> Option<PathBuf> {
+    let worktrees = worktrees_root(cwd)?;
+    if is_session_worktrees_root(&worktrees) {
+        return None;
+    }
+    worktrees.parent().map(Path::to_path_buf)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn default_user_tango_home() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".tango"))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn host_tango_home_sensitive_roots(home: &Path) -> Vec<PathBuf> {
+    let default_home = default_user_tango_home();
+    let skip_worktrees = default_home
+        .as_ref()
+        .map(|default| {
+            let canonical_default = canonical_or_self(default);
+            let canonical_home = canonical_or_self(home);
+            default == home || canonical_default == canonical_home
+        })
+        .unwrap_or(false);
+    let mut out = Vec::new();
+    match std::fs::metadata(home) {
+        Ok(metadata) if metadata.is_dir() => {
+            match std::fs::read_dir(home) {
+                Ok(entries) => {
+                    for entry in entries.flatten() {
+                        if skip_worktrees && entry.file_name() == "worktrees" {
+                            // ~/.tango/worktrees holds interactive project and
+                            // test-repo checkouts; keep those reachable while
+                            // hiding env/config/keys/swarm state beside them.
+                            continue;
+                        }
+                        for variant in path_variants(&entry.path()) {
+                            push_unique(&mut out, variant);
                         }
                     }
                 }
-            } else {
-                hidden.push(path);
+                Err(_) => {
+                    for variant in path_variants(home) {
+                        push_unique(&mut out, variant);
+                    }
+                }
+            }
+        }
+        Ok(_) => {
+            for variant in path_variants(home) {
+                push_unique(&mut out, variant);
+            }
+        }
+        Err(_) => {}
+    }
+    out
+}
+
+/// Sensitive host roots hidden from read access inside native worker sandboxes:
+/// the Runtime root (auth token, SQLite DB, objects, logs, other worktrees),
+/// the real user's `~/.tango` (env/config/keys), and any inherited host
+/// `TANGO_HOME`. Protected worktree/git/project/program paths are excluded
+/// from the recursive denial/mask walk so they remain reachable.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sensitive_roots(cwd: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for home in host_tango_homes() {
+        for root in host_tango_home_sensitive_roots(&home) {
+            push_unique(&mut roots, root);
+        }
+    }
+    if let Some(root) = runtime_root(cwd) {
+        for variant in path_variants(&root) {
+            push_unique(&mut roots, variant);
+        }
+    }
+    if let Ok(swarm_home) = std::env::var("TANGO_SWARM_HOME") {
+        if !swarm_home.is_empty() {
+            for variant in path_variants(Path::new(&swarm_home)) {
+                push_unique(&mut roots, variant);
             }
         }
     }
-    hidden
+    roots
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn project_root_from_git(cwd: &Path) -> Option<PathBuf> {
+    let common = git_common_dir(cwd)?;
+    if common.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn program_path_variants(program: &str, cwd: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    let program_path = Path::new(program);
+    if program_path.is_absolute() {
+        candidates.push(program_path.to_path_buf());
+    } else if program.contains('/') {
+        candidates.push(cwd.join(program_path));
+    } else if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                candidates.push(candidate);
+                break;
+            }
+        }
+    }
+    let mut variants = Vec::new();
+    for candidate in candidates {
+        for variant in path_variants(&candidate) {
+            push_unique(&mut variants, variant);
+        }
+    }
+    variants
+}
+
+/// Readable subtrees that must stay accessible even when they live under a
+/// hidden runtime/Tango root: the worktree itself, Git metadata, the project
+/// repository (for checkouts under `~/.tango/worktrees`), and the agent
+/// program path.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn protected_read_paths(cwd: &Path, program: &str) -> Vec<PathBuf> {
+    let mut protected = Vec::new();
+    for variant in path_variants(cwd) {
+        push_unique(&mut protected, variant);
+    }
+    if let Some(common) = git_common_dir(cwd) {
+        for variant in path_variants(&common) {
+            push_unique(&mut protected, variant);
+        }
+    }
+    if let Some(git_dir) = git_rev_parse_path(cwd, "--git-dir") {
+        for variant in path_variants(&git_dir) {
+            push_unique(&mut protected, variant);
+        }
+    }
+    if let Some(project) = project_root_from_git(cwd) {
+        for variant in path_variants(&project) {
+            push_unique(&mut protected, variant);
+        }
+    }
+    for variant in program_path_variants(program, cwd) {
+        push_unique(&mut protected, variant);
+    }
+    protected
+}
+
+/// Computes hidden roots and protected paths for a sandboxed worker. Sibling
+/// worktree directories are derived by `collect_hidden_tree` from the
+/// Runtime/Tango roots with the current worktree, Git metadata, project and
+/// program protected.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn protection_lists(cwd: &Path, program: &str) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let sensitive = sensitive_roots(cwd);
+    let mut protected = protected_read_paths(cwd, program);
+    // Protect the program's parent directory from recursive masking when it
+    // sits deep enough below a hidden root, so a large toolchain directory
+    // does not turn into hundreds of hidden entries.
+    for program_path in program_path_variants(program, cwd) {
+        let Some(parent) = program_path.parent() else {
+            continue;
+        };
+        let parent_canonical = canonical_or_self(parent);
+        let under_sensitive: Vec<&PathBuf> = sensitive
+            .iter()
+            .filter(|root| {
+                let root_canonical = canonical_or_self(root);
+                parent.starts_with(root)
+                    || parent.starts_with(&root_canonical)
+                    || parent_canonical.starts_with(root)
+                    || parent_canonical.starts_with(&root_canonical)
+            })
+            .collect();
+        let deep_enough = !under_sensitive.is_empty()
+            && under_sensitive.iter().all(|root| {
+                let root_canonical = canonical_or_self(root);
+                let depth_parent = parent.components().count();
+                let depth_root = root
+                    .components()
+                    .count()
+                    .min(root_canonical.components().count());
+                depth_parent >= depth_root + 3
+            });
+        let is_sensitive_root = sensitive.iter().any(|root| {
+            root == parent
+                || root == &parent_canonical
+                || canonical_or_self(root) == parent_canonical
+        });
+        if deep_enough && !is_sensitive_root {
+            for variant in path_variants(parent) {
+                push_unique(&mut protected, variant);
+            }
+        }
+    }
+    let mut roots = sensitive;
+    if let Some(worktrees) = worktrees_root(cwd) {
+        for variant in path_variants(&worktrees) {
+            push_unique(&mut roots, variant);
+        }
+    }
+    (roots, protected)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HiddenKind {
+    Dir,
+    File,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[derive(Clone, Debug)]
+struct HiddenEntry {
+    path: PathBuf,
+    kind: HiddenKind,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_hidden_entries(path: &Path, protected: &[PathBuf], out: &mut Vec<HiddenEntry>) {
+    let canonical = canonical_or_self(path);
+    if protected.iter().any(|p| p == path || p == &canonical) {
+        return;
+    }
+    let contains_protected = protected
+        .iter()
+        .any(|p| p.starts_with(path) || p.starts_with(&canonical));
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(_) => return,
+    };
+    if metadata.file_type().is_symlink() {
+        if let Ok(target) = std::fs::canonicalize(path) {
+            if target != path {
+                collect_hidden_entries(&target, protected, out);
+            }
+        }
+        return;
+    }
+    if contains_protected {
+        if metadata.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                let mut children: Vec<PathBuf> =
+                    entries.flatten().map(|entry| entry.path()).collect();
+                children.sort();
+                for child in children {
+                    collect_hidden_entries(&child, protected, out);
+                }
+            }
+        }
+        return;
+    }
+    out.push(HiddenEntry {
+        path: path.to_path_buf(),
+        kind: if metadata.is_dir() {
+            HiddenKind::Dir
+        } else {
+            HiddenKind::File
+        },
+    });
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn collect_hidden_tree(roots: &[PathBuf], protected: &[PathBuf]) -> Vec<HiddenEntry> {
+    let mut entries = Vec::new();
+    for root in roots {
+        collect_hidden_entries(root, protected, &mut entries);
+    }
+    let mut deduped: Vec<HiddenEntry> = Vec::new();
+    for entry in entries {
+        if !deduped.iter().any(|existing| existing.path == entry.path) {
+            deduped.push(entry);
+        }
+    }
+    deduped.sort_by_key(|entry| entry.path.components().count());
+    let mut final_entries: Vec<HiddenEntry> = Vec::new();
+    for entry in deduped {
+        let covered = final_entries.iter().any(|kept| {
+            kept.kind == HiddenKind::Dir
+                && entry.path.starts_with(&kept.path)
+                && entry.path != kept.path
+        });
+        if !covered {
+            final_entries.push(entry);
+        }
+    }
+    final_entries
 }
 
 #[cfg(target_os = "macos")]
-fn macos_profile(cwd: &Path) -> String {
+fn macos_profile(cwd: &Path, program: &str) -> String {
     let mut allow = vec![
         quote_profile_path(&canonical_or_self(cwd)),
         "\"/private/tmp\"".to_string(),
@@ -228,11 +567,12 @@ fn macos_profile(cwd: &Path) -> String {
         "(version 1)(allow default)(deny network*)(deny file-write*)(allow file-write* (literal \"/dev/null\") (subpath {}))",
         allow.join(") (subpath ")
     );
-    if let Some(worktrees) = worktrees_root(cwd) {
+
+    let (roots, protected) = protection_lists(cwd, program);
+    for entry in collect_hidden_tree(&roots, &protected) {
         profile.push_str(&format!(
-            "(deny file-read* (subpath {}))(allow file-read* (subpath {}))",
-            quote_profile_path(&worktrees),
-            quote_profile_path(&canonical_or_self(cwd))
+            "(deny file-read* (subpath {}))",
+            quote_profile_path(&entry.path)
         ));
     }
     profile
@@ -245,7 +585,10 @@ pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, 
     #[cfg(target_os = "macos")]
     if available {
         let mut cmd = Command::new("/usr/bin/sandbox-exec");
-        cmd.arg("-p").arg(macos_profile(cwd)).arg(program).args(args);
+        cmd.arg("-p")
+            .arg(macos_profile(cwd, program))
+            .arg(program)
+            .args(args);
         return (cmd, true);
     }
     #[cfg(target_os = "linux")]
@@ -276,9 +619,18 @@ pub fn program_command(program: &str, args: &[String], cwd: &Path) -> (Command, 
             if cwd_text != temp_text && !cwd_text.starts_with(&temp_text) {
                 cmd.args(["--bind", "/tmp", "/tmp"]);
             }
-            for hidden in hidden_worktrees(cwd) {
-                let hidden_text = hidden.display().to_string();
-                cmd.args(["--tmpfs", &hidden_text]);
+
+            let (roots, protected) = protection_lists(cwd, program);
+            for entry in collect_hidden_tree(&roots, &protected) {
+                let text = entry.path.display().to_string();
+                match entry.kind {
+                    HiddenKind::Dir => {
+                        cmd.args(["--tmpfs", &text]);
+                    }
+                    HiddenKind::File => {
+                        cmd.args(["--ro-bind", "/dev/null", &text]);
+                    }
+                }
             }
             cmd.args(["--chdir", &cwd_text, program]).args(args);
             return (cmd, true);

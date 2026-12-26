@@ -179,6 +179,10 @@ pub fn load_models() -> Vec<Value> {
 
 /// loadModels: a models.json that is not valid JSON is an error naming the file.
 pub fn try_load_models() -> Result<Vec<Value>, String> {
+    if crate::swarm_model_stdio::enabled() {
+        // synthetic, in-memory spec: no builtin catalog, models.json or key file is read
+        return Ok(vec![crate::swarm_model_stdio::spec()]);
+    }
     let mut builtin: Vec<Value> =
         serde_json::from_str(include_str!("../../../shared/builtin-models.json"))
             .unwrap_or_default();
@@ -560,6 +564,14 @@ pub fn session_chain(
 
 /// Exact id, then a group name, then fuzzy (every whitespace word a subsequence), else config default, else first keyed.
 pub fn pick_model(models: &[Value], cfg: &Value, wanted: Option<&str>) -> Result<Value, String> {
+    if crate::swarm_model_stdio::enabled() {
+        if let Some(w) = wanted.map(str::trim).filter(|s| !s.is_empty()) {
+            if w != crate::swarm_model_stdio::MODEL_ID {
+                return Err(crate::swarm_model_stdio::refusal_message(w));
+            }
+        }
+        return Ok(crate::swarm_model_stdio::spec());
+    }
     let q = wanted
         .map(String::from)
         .or_else(|| cfg["model"].as_str().map(String::from))
@@ -647,6 +659,12 @@ pub fn pick_model_with_catalogs(
     cfg: &Value,
     wanted: Option<&str>,
 ) -> Result<(Vec<Value>, Value), String> {
+    if crate::swarm_model_stdio::enabled() {
+        // never inspect gateway keys or fetch a live catalog in swarm stdio mode
+        let models = try_load_models()?;
+        let model = pick_model(&models, cfg, wanted)?;
+        return Ok((models, model));
+    }
     let mut models = try_load_models()?;
     match pick_model(&models, cfg, wanted) {
         Ok(model) => Ok((models, model)),

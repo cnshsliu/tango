@@ -1504,6 +1504,7 @@ Schema v5 adds collaboration/delivery/governance, delegation and team-linkage ta
 `resource.setConcurrency`,
 `member.add|setStatus|heartbeat|grant|revoke|session.create|session.revoke`, `agent.call`,
 `task.create|dispatch|progress|complete|fail|review|release|takeover|setBudget|setMaxAttempts`, `lease.renew|pauseAck`,
+`worker.writerBegin|writerCheck|writerEnd`,
 `deliverable.add`, `acceptance.evaluate`, `message.send|deliver|ack|expire`, `proposal.create|decide`,
 `dispute.open|addEvidence|negotiate|decide`,
 `action.begin|update`,
@@ -1697,21 +1698,32 @@ Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
-**Cooperative pause and grace periods.** Without supervised writers, `swarm.pause {swarmId,graceMs?}`
-with zero or omitted grace revokes leases immediately. With a supervised worker anywhere in the
-subtree (even with zero grace), or `graceMs > 0` (≤ 86400000), the Swarm and affected descendants enter
-`pause_requested` with a persisted deadline: new dispatches/tasks/members/takeovers are blocked,
-but existing leases stay valid so workers can persist progress/deliverables and reach a safe
-point. A worker calls `lease.pauseAck {leaseId,fencingToken,note?}` (or `agent.call` action
-`pause_ack`): Runtime records `lease.pause_acknowledged`, releases that lease, pauses its task,
-and retains workspace/identity. Acknowledgement alone cannot finalize `swarm.paused` while a
-supervised worker is starting or running. At the deadline maintenance signals the managed process
-group (Windows: Job Object), waits for a terminal process journal entry on a subsequent sweep,
-then revokes remaining leases and emits `swarm.pause_timeout` and `swarm.paused`. `worker.spawn`
-is blocked during pause and `swarm.resume` is refused while supervised writers remain. Otherwise
-resume cancels a pending request (`swarm.pause_cancelled`) or re-dispatches with new fencing after
-a finalized pause. Explicitly relaunch stopped workers after resume. This process guard covers
-`worker.spawn`, not independently launched commands outside Runtime supervision.
+**Cooperative pause and grace periods.** Without active writers, `swarm.pause {swarmId,graceMs?}`
+with zero or omitted grace revokes leases immediately. With a supervised worker or a registered
+writer anywhere in the subtree (even with zero grace), or `graceMs > 0` (≤ 86400000), the Swarm
+and affected descendants enter `pause_requested` with a persisted deadline: new dispatches/tasks/
+members/takeovers are blocked, but existing leases stay valid so workers can persist progress/
+deliverables and reach a safe point. A worker calls `lease.pauseAck {leaseId,fencingToken,note?}`
+(or `agent.call` action `pause_ack`): Runtime records `lease.pause_acknowledged`, releases that
+lease, pauses its task, and retains workspace/identity. Acknowledgement alone cannot finalize
+`swarm.paused` while a supervised worker is starting/running or a registered writer has not
+confirmed process exit. Worker drivers (`worker run`, `worker agent`, `worker agent-loop`,
+`worker review`) call `worker.writerBegin` before spawning their command and only write after
+registration succeeds; `worker.writerCheck` reports whether the grant is still active, and
+`worker.writerEnd` confirms the process tree has stopped (also after a revoked or expired lease).
+Takeover and re-dispatch are refused while the task has an unconfirmed writer. At the deadline
+maintenance signals managed supervisor trees (Windows: Job Object), waits for terminal journal
+entries on a subsequent sweep, then revokes remaining leases and emits `swarm.pause_timeout` and
+`swarm.paused`. A standalone driver polls `worker.writerCheck` and terminates its whole child
+process group (Unix `setsid` / TERM→KILL, Windows tree kill) once pause or lease loss is reported;
+`lease.renew` during `pause_requested` returns `pauseRequested` without extending expiry. The
+Runtime never publishes `paused`, resumes, takes over, or assigns that workspace again until
+`worker.writerEnd` arrives; a crashed driver therefore leaves the workspace blocked (fail closed)
+rather than double-written. `worker.spawn` is blocked during pause and `swarm.resume` is refused
+while supervised or registered writers remain. Otherwise resume cancels a pending request
+(`swarm.pause_cancelled`) or re-dispatches with new fencing after a finalized pause. Explicitly
+relaunch stopped workers after resume. This guard covers Runtime worker drivers and supervised
+workers, not arbitrary commands launched independently of them.
 
 **Structured versioned handoffs.** `handoff.create {taskId,fromMemberId?,toMemberId,package}`
 requires an object payload and a recipient in the Swarm (sender too when supplied), then stores an
@@ -1864,7 +1876,12 @@ Swarm goal and assignment, invokes the agent program directly (no shell quoting,
 the prompt are preserved) inside the same OS sandbox with
 `<program> --format json --yes --cwd <worktree> [--model <m>] <prompt>`, exports
 `TANGO_WORKER_PROMPT`, then auto-commits worktree changes and records the normal deliverable.
-Defaults to `--program tango`; `worker agent-loop` repeats under lease renewal and Runtime
+Defaults to `--program tango --model swarm/runtime`. This selects the sandbox-only stdio relay
+(`TANGO_SWARM_MODEL_STDIO=1`); the wrapper retains the session token and forwards only model
+frames to `model.request`. Without a Runtime handler the call fails closed; there is no network
+fallback. An explicit other model selects direct program invocation. Unix sandbox profiles
+also mask detected Runtime state and host Tango configuration files.
+`worker agent-loop` repeats under lease renewal and Runtime
 supervision via `worker.spawn`. Each invocation gets a new empty temporary `TANGO_HOME`
 (mode 0700 on Unix). If creation fails the agent is not started. Runtime does not link or copy
 `env`, `config.json`, gateway settings or model catalogs from the user's home. In particular,

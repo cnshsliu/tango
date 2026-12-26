@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -14,7 +16,9 @@ use tango_swarm::store::migrations::SCHEMA_VERSION_LATEST;
 use tango_swarm::store::Store;
 use tango_swarm::upgrade::{read_state, rollback_upgrade, UpgradeError, EXIT_UPGRADE_RESTART};
 
+mod agent_relay;
 mod swarm_tui;
+mod worker_guard;
 
 const EXIT_OK: i32 = 0;
 const EXIT_ERROR: i32 = 1;
@@ -841,7 +845,8 @@ enum WorkerInvocation {
     Shell(String),
     Agent {
         program: String,
-        model: Option<String>,
+        model: String,
+        relay: bool,
     },
 }
 
@@ -849,12 +854,9 @@ impl WorkerInvocation {
     fn label(&self) -> String {
         match self {
             WorkerInvocation::Shell(command) => command.clone(),
-            WorkerInvocation::Agent { program, model } => match model {
-                Some(model) => {
-                    format!("{program} --format json --yes --model {model} <task prompt>")
-                }
-                None => format!("{program} --format json --yes <task prompt>"),
-            },
+            WorkerInvocation::Agent { program, model, .. } => {
+                format!("{program} --format json --yes --model {model} <task prompt>")
+            }
         }
     }
 }
@@ -916,13 +918,15 @@ fn run_worker_agent_once(
     program: &str,
     model: Option<&str>,
 ) -> i32 {
+    let (model, relay) = agent_relay::resolve_model(model);
     run_worker_invocation(
         cmd_root,
         swarm_id,
         member_id,
         WorkerInvocation::Agent {
             program: program.to_string(),
-            model: model.map(str::to_string),
+            model,
+            relay,
         },
     )
 }
@@ -945,6 +949,16 @@ fn prepare_agent_home(task_id: &str) -> Option<PathBuf> {
     Some(dir)
 }
 
+struct WorkerOutcome {
+    stdout: String,
+    stderr: String,
+    exit_code: i32,
+    success: bool,
+    /// Set when the native model relay failed closed; forces task failure even if the child
+    /// exited 0.
+    relay_error: Option<String>,
+}
+
 fn run_worker_invocation(
     cmd_root: Option<PathBuf>,
     swarm_id: &str,
@@ -958,6 +972,7 @@ fn run_worker_invocation(
             return code;
         }
     };
+    let client = Arc::new(client);
     let _ = client.request("member.heartbeat", json!({ "memberId": member_id }));
     let mut assignment = match client.request(
         "worker.assignment",
@@ -1042,12 +1057,53 @@ fn run_worker_invocation(
         WorkerInvocation::Shell(_) => None,
     };
     let command_label = invocation.label();
-    let member_session = client
-        .request(
+    let relay = matches!(&invocation, WorkerInvocation::Agent { relay: true, .. });
+    // In relay mode the parent holds a fenced member session and the child never sees its
+    // token. If the runtime refuses the fenced session or omits the credentials, fail closed
+    // before spawning anything.
+    let member_session = if relay {
+        let created = client.request(
             "member.session.create",
-            json!({ "swarmId": swarm_id, "memberId": member_id, "ttlMs": 3_600_000 }),
-        )
-        .ok();
+            json!({
+                "swarmId": swarm_id,
+                "memberId": member_id,
+                "ttlMs": 3_600_000,
+                "taskId": task_id,
+                "leaseId": lease_id,
+                "fencingToken": fencing_token,
+            }),
+        );
+        let valid = created.as_ref().ok().is_some_and(|session| {
+            session["token"]
+                .as_str()
+                .map(|token| !token.is_empty())
+                .unwrap_or(false)
+                && session["sessionId"]
+                    .as_str()
+                    .map(|id| !id.is_empty())
+                    .unwrap_or(false)
+        });
+        if !valid {
+            let reason = "model relay refused: fenced member session unavailable";
+            let _ = client.request(
+                "task.fail",
+                json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+            );
+            if let Some(home) = &agent_home {
+                let _ = std::fs::remove_dir_all(home);
+            }
+            eprintln!("tango-swarm-runtime: {reason}");
+            return EXIT_ERROR;
+        }
+        created.ok()
+    } else {
+        client
+            .request(
+                "member.session.create",
+                json!({ "swarmId": swarm_id, "memberId": member_id, "ttlMs": 3_600_000 }),
+            )
+            .ok()
+    };
     let member_session_id = member_session
         .as_ref()
         .and_then(|s| s["sessionId"].as_str())
@@ -1058,54 +1114,60 @@ fn run_worker_invocation(
         }
         WorkerInvocation::Shell(_) => None,
     };
-    let output = {
-        let (mut process, confined) = match &invocation {
-            WorkerInvocation::Shell(command) => tango_swarm::sandbox::shell_command(command, &cwd),
-            WorkerInvocation::Agent { program, model } => {
-                let mut args = vec![
-                    "--format".to_string(),
-                    "json".to_string(),
-                    "--yes".to_string(),
-                    "--cwd".to_string(),
-                    cwd.display().to_string(),
-                ];
-                if let Some(model) = model {
-                    args.push("--model".to_string());
-                    args.push(model.clone());
-                }
-                args.push(agent_prompt.clone().unwrap_or_default());
-                tango_swarm::sandbox::program_command(program, &args, &cwd)
-            }
-        };
-        process
-            .current_dir(&cwd)
-            .env("TANGO_SWARM_ID", swarm_id)
-            .env("TANGO_MEMBER_ID", member_id)
-            .env("TANGO_TASK_ID", &task_id)
-            .env(
-                "TANGO_TASK_TITLE",
-                assignment["title"].as_str().unwrap_or(""),
-            )
-            .env(
-                "TANGO_TASK_DESCRIPTION",
-                assignment["description"].as_str().unwrap_or(""),
-            )
-            .env("TANGO_TASK_RISK", &risk)
-            .env("TANGO_LEASE_ID", &lease_id)
-            .env("TANGO_FENCING_TOKEN", fencing_token.to_string())
-            .env("TANGO_WORKTREE", &cwd)
-            .env(
-                "TANGO_PROJECT_ROOT",
-                assignment["projectRoot"].as_str().unwrap_or(""),
-            )
-            .env(
-                "TANGO_SANDBOX_BACKEND",
-                if confined {
-                    sandbox_status.backend.clone()
-                } else {
-                    "none".to_string()
-                },
-            );
+    let (mut process, confined) = match &invocation {
+        WorkerInvocation::Shell(command) => tango_swarm::sandbox::shell_command(command, &cwd),
+        WorkerInvocation::Agent { program, model, .. } => {
+            let mut args = vec![
+                "--format".to_string(),
+                "json".to_string(),
+                "--yes".to_string(),
+                "--cwd".to_string(),
+                cwd.display().to_string(),
+                "--model".to_string(),
+                model.clone(),
+            ];
+            args.push(agent_prompt.clone().unwrap_or_default());
+            tango_swarm::sandbox::program_command(program, &args, &cwd)
+        }
+    };
+    if matches!(&invocation, WorkerInvocation::Agent { .. }) {
+        let home = agent_home
+            .as_deref()
+            .expect("agent invocation prepares a private home");
+        // Direct agent subprocesses get a sanitized environment: no inherited gateway keys,
+        // proxy credentials or ambient tokens.
+        agent_relay::sanitize_agent_environment(&mut process, home);
+    }
+    process
+        .current_dir(&cwd)
+        .env("TANGO_SWARM_ID", swarm_id)
+        .env("TANGO_MEMBER_ID", member_id)
+        .env("TANGO_TASK_ID", &task_id)
+        .env(
+            "TANGO_TASK_TITLE",
+            assignment["title"].as_str().unwrap_or(""),
+        )
+        .env(
+            "TANGO_TASK_DESCRIPTION",
+            assignment["description"].as_str().unwrap_or(""),
+        )
+        .env("TANGO_TASK_RISK", &risk)
+        .env("TANGO_LEASE_ID", &lease_id)
+        .env("TANGO_FENCING_TOKEN", fencing_token.to_string())
+        .env("TANGO_WORKTREE", &cwd)
+        .env(
+            "TANGO_PROJECT_ROOT",
+            assignment["projectRoot"].as_str().unwrap_or(""),
+        )
+        .env(
+            "TANGO_SANDBOX_BACKEND",
+            if confined {
+                sandbox_status.backend.clone()
+            } else {
+                "none".to_string()
+            },
+        );
+    if !relay {
         if let Some(session) = &member_session {
             if let Some(token) = session["token"].as_str() {
                 process.env("TANGO_MEMBER_TOKEN", token);
@@ -1114,27 +1176,100 @@ fn run_worker_invocation(
                 process.env("TANGO_MEMBER_SESSION_ID", id);
             }
         }
-        let output = if let Some(prompt) = &agent_prompt {
+    }
+    if let Some(prompt) = &agent_prompt {
+        if let Some(home) = &agent_home {
+            process.env("TANGO_HOME", home);
+        }
+        process.env("TANGO_WORKER_PROMPT", prompt);
+    }
+    if relay {
+        process.env("TANGO_SWARM_MODEL_STDIO", "1");
+    }
+    if relay && !confined {
+        // The relay relies on the OS sandbox as the network and filesystem boundary for
+        // the child; without it the child could bypass the parent-held credentials.
+        let reason = "model relay refused: OS-enforced sandbox is unavailable";
+        let _ = client.request(
+            "task.fail",
+            json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+        );
+        if let Some(home) = &agent_home {
+            let _ = std::fs::remove_dir_all(home);
+        }
+        if let Some(session_id) = &member_session_id {
+            let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+        }
+        eprintln!("tango-swarm-runtime: {reason}");
+        return EXIT_ERROR;
+    }
+    let mut writer_registration = match worker_guard::WriterRegistration::begin(
+        client.clone(),
+        swarm_id,
+        member_id,
+        &task_id,
+        &lease_id,
+        fencing_token,
+        0,
+        None,
+    ) {
+        Ok(registration) => registration,
+        Err(reason) => {
+            let _ = client.request(
+                "task.fail",
+                json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+            );
             if let Some(home) = &agent_home {
-                process.env("TANGO_HOME", home);
+                let _ = std::fs::remove_dir_all(home);
             }
-            process.env("TANGO_WORKER_PROMPT", prompt).output()
-        } else {
-            process.output()
-        };
-        (output, confined)
+            if let Some(session_id) = &member_session_id {
+                let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+            }
+            eprintln!("tango-swarm-runtime: {reason}");
+            return EXIT_ERROR;
+        }
     };
-    if let Some(home) = &agent_home {
-        let _ = std::fs::remove_dir_all(home);
-    }
-    let (output, confined) = output;
-    if let Some(session_id) = &member_session_id {
-        let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
-    }
-    let output = match output {
-        Ok(output) => output,
+    let guard_client = match Client::connect_local(&root) {
+        Ok(client) => Arc::new(client),
         Err(error) => {
+            writer_registration.end();
+            let reason = format!("cannot open lease guard connection: {error}");
+            let _ = client.request(
+                "task.fail",
+                json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+            );
+            if let Some(home) = &agent_home {
+                let _ = std::fs::remove_dir_all(home);
+            }
+            if let Some(session_id) = &member_session_id {
+                let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+            }
+            eprintln!("tango-swarm-runtime: {reason}");
+            return EXIT_ERROR;
+        }
+    };
+    if relay {
+        process
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    } else {
+        process
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    let mut child = match worker_guard::ManagedChild::spawn(process) {
+        Ok(child) => child,
+        Err(error) => {
+            writer_registration.end();
             let reason = format!("failed to execute worker command: {error}");
+            if let Some(home) = &agent_home {
+                let _ = std::fs::remove_dir_all(home);
+            }
+            if let Some(session_id) = &member_session_id {
+                let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+            }
             let _ = client.request(
                 "task.fail",
                 json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
@@ -1143,10 +1278,92 @@ fn run_worker_invocation(
             return EXIT_ERROR;
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let exit_code = output.status.code().unwrap_or(-1);
-    if output.status.success() {
+    let mut lease_guard = worker_guard::LeaseGuard::start_registered(
+        guard_client,
+        &lease_id,
+        fencing_token,
+        worker_guard::RENEW_TTL_MS,
+        writer_registration.writer_id(),
+        worker_guard::WRITER_CHECK_INTERVAL,
+        child.termination_handle(),
+        worker_guard::TERMINATE_GRACE,
+    );
+    let outcome: Result<WorkerOutcome, String> = if relay {
+        let ids = agent_relay::RelayIds {
+            swarm_id,
+            member_id,
+            task_id: &task_id,
+            lease_id: &lease_id,
+            fencing_token,
+            session_token: member_session
+                .as_ref()
+                .and_then(|session| session["token"].as_str())
+                .unwrap_or(""),
+        };
+        agent_relay::run_relay_child(&mut child, &client, &ids, Some(&lease_guard))
+            .map(|relayed| WorkerOutcome {
+                stdout: relayed.stdout,
+                stderr: relayed.stderr,
+                exit_code: relayed.exit_code,
+                success: relayed.success,
+                relay_error: relayed.relay_error,
+            })
+            .map_err(|error| format!("failed to execute worker command: {error}"))
+    } else {
+        run_direct_child(&mut child)
+            .map(|(stdout, stderr, status)| WorkerOutcome {
+                stdout,
+                stderr,
+                exit_code: status.code().unwrap_or(-1),
+                success: status.success(),
+                relay_error: None,
+            })
+            .map_err(|error| format!("failed to execute worker command: {error}"))
+    };
+    lease_guard.stop();
+    if let Some(home) = &agent_home {
+        let _ = std::fs::remove_dir_all(home);
+    }
+    if let Some(session_id) = &member_session_id {
+        let _ = client.request("member.session.revoke", json!({ "sessionId": session_id }));
+    }
+    if lease_guard.pause_requested() {
+        eprintln!("tango-swarm-runtime: worker stopped after cooperative pause request");
+        acknowledge_pause(&client, &lease_id, fencing_token);
+        writer_registration.end();
+        return EXIT_ERROR;
+    }
+    if lease_guard.lost() {
+        let reason = lease_guard
+            .reason()
+            .unwrap_or_else(|| "worker lease lost".to_string());
+        eprintln!("tango-swarm-runtime: {reason}");
+        writer_registration.end();
+        return EXIT_ERROR;
+    }
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(reason) => {
+            let _ = client.request(
+                "task.fail",
+                json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
+            );
+            eprintln!("tango-swarm-runtime: {reason}");
+            writer_registration.end();
+            return EXIT_ERROR;
+        }
+    };
+    if !writer_registration.still_active(&client) {
+        eprintln!("tango-swarm-runtime: worker lost its workspace grant before publication");
+        writer_registration.end();
+        return EXIT_ERROR;
+    }
+    let stdout = outcome.stdout;
+    let stderr = outcome.stderr;
+    let exit_code = outcome.exit_code;
+    let relay_error = outcome.relay_error;
+    let succeeded = outcome.success && relay_error.is_none();
+    if succeeded {
         // Snapshot any worktree changes produced by an agent/model command so
         // integration has a committable deliverable even if the command did
         // not manage Git itself.
@@ -1222,12 +1439,15 @@ fn run_worker_invocation(
         });
         if let Err(error) = client.request("deliverable.add", deliverable) {
             eprintln!("tango-swarm-runtime: deliverable rejected: {error}");
+            writer_registration.end();
             return EXIT_ERROR;
         }
-        match client.request(
+        let completion = client.request(
             "task.complete",
             json!({ "leaseId": lease_id, "fencingToken": fencing_token }),
-        ) {
+        );
+        writer_registration.end();
+        match completion {
             Ok(result) => {
                 print_json(
                     &json!({
@@ -1245,14 +1465,18 @@ fn run_worker_invocation(
             }
         }
     } else {
-        let reason = format!(
-            "command exited {exit_code}: {}",
-            truncate_text(stderr.trim(), 500)
-        );
+        let reason = match &relay_error {
+            Some(error) => format!("model relay failed: {error} (exit {exit_code})"),
+            None => format!(
+                "command exited {exit_code}: {}",
+                truncate_text(stderr.trim(), 500)
+            ),
+        };
         let _ = client.request(
             "task.fail",
             json!({ "leaseId": lease_id, "fencingToken": fencing_token, "reason": reason }),
         );
+        writer_registration.end();
         print_json(
             &json!({
                 "taskId": task_id,
@@ -1264,6 +1488,51 @@ fn run_worker_invocation(
         );
         EXIT_ERROR
     }
+}
+
+fn acknowledge_pause(client: &Client, lease_id: &str, fencing_token: i64) {
+    let _ = client.request_with_timeout(
+        "lease.pauseAck",
+        json!({
+            "leaseId": lease_id,
+            "fencingToken": fencing_token,
+            "note": "worker stopped after pause request",
+        }),
+        Duration::from_secs(5),
+    );
+}
+
+fn run_direct_child(
+    child: &mut worker_guard::ManagedChild,
+) -> std::io::Result<(String, String, std::process::ExitStatus)> {
+    let stdout = child.child_mut().stdout.take();
+    let stderr = child.child_mut().stderr.take();
+    let read_all = |stream: Option<std::process::ChildStdout>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = std::io::Read::read_to_end(&mut stream, &mut bytes);
+            }
+            bytes
+        })
+    };
+    // stderr has a different concrete type, so drain it with its own thread.
+    let stdout_thread = read_all(stdout);
+    let stderr_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stderr {
+            let _ = std::io::Read::read_to_end(&mut stream, &mut bytes);
+        }
+        bytes
+    });
+    let status = child.wait()?;
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok((
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+        status,
+    ))
 }
 
 fn run_worker_loop(
@@ -1288,11 +1557,13 @@ fn run_worker_agent_loop(
     program: &str,
     model: Option<&str>,
 ) -> i32 {
-    let mut args = vec!["--program".to_string(), program.to_string()];
-    if let Some(model) = model {
-        args.push("--model".to_string());
-        args.push(model.to_string());
-    }
+    let (model, _relay) = agent_relay::resolve_model(model);
+    let args = vec![
+        "--program".to_string(),
+        program.to_string(),
+        "--model".to_string(),
+        model,
+    ];
     run_worker_assignment_loop(cmd_root, swarm_id, member_id, "agent", &args)
 }
 
@@ -1646,54 +1917,101 @@ fn run_worker_review_once(
         eprintln!("tango-swarm-runtime: high-risk review refused: sandbox unavailable");
         return EXIT_ERROR;
     }
-    let (output, confined) = {
-        let (mut process, confined) = tango_swarm::sandbox::shell_command(command, &cwd);
-        let output = process
-            .current_dir(&cwd)
-            .env("TANGO_SWARM_ID", swarm_id)
-            .env("TANGO_MEMBER_ID", member_id)
-            .env("TANGO_REVIEW", "1")
-            .env("TANGO_TASK_ID", &task_id)
-            .env(
-                "TANGO_TASK_TITLE",
-                assignment["title"].as_str().unwrap_or(""),
-            )
-            .env(
-                "TANGO_TASK_DESCRIPTION",
-                assignment["description"].as_str().unwrap_or(""),
-            )
-            .env("TANGO_TASK_RISK", &risk)
-            .env(
-                "TANGO_TASK_BRANCH",
-                assignment["branch"].as_str().unwrap_or(""),
-            )
-            .env("TANGO_WORKTREE", &cwd)
-            .env(
-                "TANGO_PROJECT_ROOT",
-                assignment["projectRoot"].as_str().unwrap_or(""),
-            )
-            .env(
-                "TANGO_SANDBOX_BACKEND",
-                if confined {
-                    sandbox_status.backend.clone()
-                } else {
-                    "none".to_string()
-                },
-            )
-            .output();
-        (output, confined)
+    let client = Arc::new(client);
+    // Register the review writer before the command can modify the workspace. Review
+    // commands have no lease, but pause/takeover still waits until this process stops.
+    let mut review_writer = match worker_guard::WriterRegistration::begin_review(
+        client.clone(),
+        swarm_id,
+        member_id,
+        &task_id,
+        0,
+        None,
+    ) {
+        Ok(registration) => registration,
+        Err(reason) => {
+            eprintln!("tango-swarm-runtime: {reason}");
+            return EXIT_ERROR;
+        }
     };
-    let output = match output {
-        Ok(output) => output,
+    let guard_client = match Client::connect_local(&root) {
+        Ok(client) => Arc::new(client),
         Err(error) => {
+            review_writer.end();
+            eprintln!("tango-swarm-runtime: cannot open review guard connection: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let (mut process, confined) = tango_swarm::sandbox::shell_command(command, &cwd);
+    process
+        .current_dir(&cwd)
+        .env("TANGO_SWARM_ID", swarm_id)
+        .env("TANGO_MEMBER_ID", member_id)
+        .env("TANGO_REVIEW", "1")
+        .env("TANGO_TASK_ID", &task_id)
+        .env(
+            "TANGO_TASK_TITLE",
+            assignment["title"].as_str().unwrap_or(""),
+        )
+        .env(
+            "TANGO_TASK_DESCRIPTION",
+            assignment["description"].as_str().unwrap_or(""),
+        )
+        .env("TANGO_TASK_RISK", &risk)
+        .env(
+            "TANGO_TASK_BRANCH",
+            assignment["branch"].as_str().unwrap_or(""),
+        )
+        .env("TANGO_WORKTREE", &cwd)
+        .env(
+            "TANGO_PROJECT_ROOT",
+            assignment["projectRoot"].as_str().unwrap_or(""),
+        )
+        .env(
+            "TANGO_SANDBOX_BACKEND",
+            if confined {
+                sandbox_status.backend.clone()
+            } else {
+                "none".to_string()
+            },
+        )
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = match worker_guard::ManagedChild::spawn(process) {
+        Ok(child) => child,
+        Err(error) => {
+            review_writer.end();
             eprintln!("tango-swarm-runtime: failed to execute review command: {error}");
             return EXIT_ERROR;
         }
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    let exit_code = output.status.code().unwrap_or(-1);
-    let approved = output.status.success();
+    let mut guard = worker_guard::LeaseGuard::start_review(
+        guard_client,
+        review_writer.writer_id(),
+        worker_guard::WRITER_CHECK_INTERVAL,
+        child.termination_handle(),
+        worker_guard::TERMINATE_GRACE,
+    );
+    let output = run_direct_child(&mut child);
+    guard.stop();
+    if guard.lost() {
+        review_writer.end();
+        eprintln!(
+            "tango-swarm-runtime: review stopped after pause or loss of workspace grant"
+        );
+        return EXIT_ERROR;
+    }
+    let (stdout, stderr, status) = match output {
+        Ok(output) => output,
+        Err(error) => {
+            review_writer.end();
+            eprintln!("tango-swarm-runtime: failed to execute review command: {error}");
+            return EXIT_ERROR;
+        }
+    };
+    let exit_code = status.code().unwrap_or(-1);
+    let approved = status.success();
     let reason = if approved {
         format!(
             "review command passed: {}",
@@ -1719,7 +2037,7 @@ fn run_worker_review_once(
             "degradedReasons": sandbox_status.degraded_reasons,
         },
     });
-    match client.request(
+    let decision = client.request(
         "task.review",
         json!({
             "taskId": task_id,
@@ -1727,7 +2045,9 @@ fn run_worker_review_once(
             "approved": approved,
             "evidence": evidence,
         }),
-    ) {
+    );
+    review_writer.end();
+    match decision {
         Ok(result) => {
             print_json(
                 &json!({

@@ -16,6 +16,7 @@ pub mod engine;
 pub mod events;
 pub mod ipc;
 pub mod lifecycle;
+pub mod model_proxy;
 pub mod objects;
 pub mod paths;
 pub mod profiles;

@@ -516,3 +516,231 @@ fn native_agent_worker_invokes_program_with_structured_task_prompt() {
         .unwrap();
     srv.wait().unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn native_agent_defaults_to_relay_and_fails_closed_without_model_proxy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = TestRoot::new("worker-agent-relay-denied");
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    git(&repo, &["add", "app.txt"]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    std::fs::create_dir_all(t.config_home()).unwrap();
+    for file in [
+        "env",
+        "models.json",
+        "gateways.json",
+        "config.json",
+        "local-models.json",
+    ] {
+        std::fs::write(t.config_home().join(file), "{}\n").unwrap();
+    }
+    let fake_agent = t.path.join("fake-relay-agent");
+    // Emits one well-formed TANGO_MODEL_V1 frame, records the relayed reply, writes a
+    // non-frame stdout marker, and exits 0. The Runtime has no modelProxy configured, so the
+    // parent must deny the request with a generic error and fail the task even though the
+    // child exited successfully.
+    std::fs::write(
+        &fake_agent,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > relay-args.txt
+{
+  printf 'TANGO_SWARM_MODEL_STDIO=%s\n' "${TANGO_SWARM_MODEL_STDIO-unset}"
+  printf 'TANGO_MEMBER_TOKEN=%s\n' "${TANGO_MEMBER_TOKEN-unset}"
+  printf 'TANGO_MEMBER_SESSION_ID=%s\n' "${TANGO_MEMBER_SESSION_ID-unset}"
+  printf 'TANGO_SENTINEL_SECRET=%s\n' "${TANGO_SENTINEL_SECRET-unset}"
+  printf 'TANGO_HOME=%s\n' "${TANGO_HOME-unset}"
+  printf 'HOME=%s\n' "${HOME-unset}"
+  printf 'PATH_SET=%s\n' "$(test -n "${PATH-unset}" && printf yes || printf no)"
+} > relay-env.txt
+printf 'TANGO_MODEL_V1 %s\n' '{"model":"swarm/runtime","stream":true,"messages":[{"role":"user","content":"ping"}]}'
+IFS= read -r reply
+printf '%s\n' "$reply" > relay-model-response.txt
+printf 'agent-non-frame-marker\n'
+printf 'v-relay\n' > app.txt
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_agent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let root_path = t.path.join("runtime");
+    let root = SwarmRoot::at(&root_path);
+    // Deliberately default config: no SwarmConfig `modelProxy` target configured.
+    let srv =
+        RunningServer::start(ServerOptions::new(root.clone(), SwarmConfig::default())).unwrap();
+    let c = Client::connect_local(&root).unwrap();
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": "relay denied without proxy",
+                "autonomy": "autonomous",
+                "budgetCny": 25,
+                "projectRoot": repo.display().to_string(),
+                "baseRef": "main",
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "relay-1",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let task_id = c
+        .request(
+            "task.create",
+            json!({
+                "swarmId": swarm_id,
+                "title": "relay task",
+                "description": "try to call the model through the relay",
+                "risk": "low",
+                "requiredCapabilities": ["code"],
+            }),
+        )
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let wt = c
+        .request("worktree.create", json!({ "taskId": task_id }))
+        .unwrap();
+    let worktree = root_path.join(wt["worktreePath"].as_str().unwrap());
+
+    // No --model supplied: the worker defaults to the native relay model.
+    let out = Command::new(bin())
+        .args([
+            "worker",
+            "agent",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &swarm_id,
+            "--member",
+            &member_id,
+            "--program",
+            fake_agent.to_str().unwrap(),
+        ])
+        .env("TANGO_HOME", t.config_home())
+        .env("TANGO_SENTINEL_SECRET", "must-not-reach-child")
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_ne!(out.status.code(), Some(0), "{text}");
+    assert!(
+        !text.contains("TANGO_MODEL_V1"),
+        "frame lines must not leak into worker output: {text}"
+    );
+    let delivered: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(delivered["status"], "failed", "{delivered}");
+
+    // Child saw the synthetic relay model and stdio flag.
+    let argv = std::fs::read_to_string(worktree.join("relay-args.txt")).unwrap();
+    let args: Vec<&str> = argv.lines().collect();
+    let model_at = args
+        .iter()
+        .position(|arg| *arg == "--model")
+        .unwrap_or_else(|| panic!("missing --model in relay argv: {argv}"));
+    assert_eq!(args.get(model_at + 1), Some(&"swarm/runtime"), "{argv}");
+
+    // Environment is sanitized: allowlisted essentials only, private home, no member token
+    // and no inherited secret.
+    let env_text = std::fs::read_to_string(worktree.join("relay-env.txt")).unwrap();
+    let field = |key: &str| -> String {
+        env_text
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key}=")))
+            .unwrap_or_else(|| panic!("missing {key} in {env_text}"))
+            .to_string()
+    };
+    assert_eq!(field("TANGO_SWARM_MODEL_STDIO"), "1");
+    assert_eq!(field("TANGO_MEMBER_TOKEN"), "unset");
+    assert_eq!(field("TANGO_MEMBER_SESSION_ID"), "unset");
+    assert_eq!(field("TANGO_SENTINEL_SECRET"), "unset");
+    assert_eq!(field("PATH_SET"), "yes");
+    let tango_home = field("TANGO_HOME");
+    assert!(
+        tango_home.contains("tango-swarm-agent-"),
+        "expected private agent home, got {tango_home}"
+    );
+    assert_eq!(
+        field("HOME"),
+        tango_home,
+        "HOME must be the private agent home"
+    );
+
+    // The child received exactly one generic error line; no RPC error details leak through.
+    let reply_raw = std::fs::read_to_string(worktree.join("relay-model-response.txt")).unwrap();
+    let reply: Value = serde_json::from_str(reply_raw.trim()).unwrap();
+    assert_eq!(reply["error"], "swarm model relay failed", "{reply}");
+    assert!(reply.get("sse").is_none(), "{reply}");
+    let lowered = reply_raw.to_lowercase();
+    for leaked in ["model.request", "unknown", "method", "rpc"] {
+        assert!(
+            !lowered.contains(leaked),
+            "relay error leaked RPC detail {leaked:?}: {reply_raw}"
+        );
+    }
+    assert!(
+        std::fs::read_to_string(worktree.join("app.txt"))
+            .unwrap()
+            .contains("v0"),
+        "the model change must not be delivered after a denied relay"
+    );
+
+    let finished = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_ne!(finished["task"]["status"], "completed", "{finished}");
+    assert!(
+        finished["deliverables"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(true),
+        "denied relay must not record a deliverable: {finished}"
+    );
+    let events = c
+        .request(
+            "audit.query",
+            json!({ "swarmId": swarm_id, "kind": "task.failed", "limit": 20 }),
+        )
+        .unwrap();
+    let failed = events["events"]
+        .as_array()
+        .and_then(|items| items.first())
+        .expect("task.failed event");
+    let reason = failed["payload"]["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("model relay failed"),
+        "task failure reason should name the relay: {reason}"
+    );
+    for leaked in ["model.request", "unknown method", "TANGO_MODEL_V1"] {
+        assert!(
+            !reason.contains(leaked),
+            "failure reason leaked detail {leaked:?}: {reason}"
+        );
+    }
+
+    c.request("runtime.shutdown", json!({ "graceMs": 500 }))
+        .unwrap();
+    srv.wait().unwrap();
+}

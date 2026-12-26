@@ -698,7 +698,16 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
     }
     let (config, sources, project) = crate::project_config::resolve_config(&cwd);
     let zh = ui_zh(&config);
-    let (model, chain, model_note) =
+    let stdio_mode = crate::swarm_model_stdio::enabled();
+    let (model, chain, model_note) = if stdio_mode {
+        if let Some(m) = args.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if m != crate::swarm_model_stdio::MODEL_ID {
+                return Err(crate::swarm_model_stdio::refusal_message(m));
+            }
+        }
+        let model = crate::swarm_model_stdio::spec();
+        (model.clone(), vec![model], None)
+    } else {
         match crate::config::pick_model_with_catalogs(&config, args.model.as_deref()) {
             Ok((models, picked)) => {
                 let stored = if args.model.is_none() && config["model"].is_null() {
@@ -741,13 +750,22 @@ pub(crate) fn open_session(args: &Args) -> Result<Opened, String> {
                 }
             }
             Err(e) => return Err(e),
-        };
-    let group = crate::config::session_group(&config, args.model.as_deref());
+        }
+    };
+    let group = if stdio_mode {
+        None
+    } else {
+        crate::config::session_group(&config, args.model.as_deref())
+    };
     let id = model["id"].as_str().unwrap_or("").to_string();
-    let effort = config["efforts"][&id]
-        .as_str()
-        .filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e))
-        .map(String::from);
+    let effort = if stdio_mode {
+        None
+    } else {
+        config["efforts"][&id]
+            .as_str()
+            .filter(|e| *e != "off" && crate::reasoning::efforts_for(&model).iter().any(|x| x == e))
+            .map(String::from)
+    };
     Ok(Opened {
         store,
         cwd,

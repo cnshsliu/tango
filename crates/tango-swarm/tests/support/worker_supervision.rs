@@ -4,6 +4,12 @@ use serde_json::{json, Value};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+#[cfg(unix)]
+use std::time::Instant;
 use tango_swarm::client::Client;
 use tango_swarm::config::SwarmConfig;
 use tango_swarm::lifecycle::{RunningServer, ServerOptions};
@@ -313,4 +319,728 @@ fn runtime_spawns_supervises_and_stops_worker_loop_process() {
     c.request("runtime.shutdown", json!({ "graceMs": 500 }))
         .unwrap();
     srv.wait().unwrap();
+}
+
+
+#[cfg(unix)]
+struct ServerGuard {
+    root_path: PathBuf,
+    server: Option<RunningServer>,
+}
+
+#[cfg(unix)]
+impl ServerGuard {
+    fn start(root_path: PathBuf) -> Self {
+        let root = SwarmRoot::at(&root_path);
+        let server =
+            RunningServer::start(ServerOptions::new(root, SwarmConfig::default())).unwrap();
+        Self {
+            root_path,
+            server: Some(server),
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::connect_local(&SwarmRoot::at(&self.root_path)).unwrap()
+    }
+
+    fn shutdown(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
+        if let Some(server) = self.server.take() {
+            if let Ok(client) = Client::connect_local(&SwarmRoot::at(&self.root_path)) {
+                let _ = client.request_with_timeout(
+                    "runtime.shutdown",
+                    json!({ "graceMs": 200 }),
+                    Duration::from_secs(2),
+                );
+            }
+            let _ = server.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[cfg(unix)]
+struct ProcessGuard {
+    child: Option<Child>,
+    pgid: i32,
+    extra_pids: Vec<i32>,
+}
+
+#[cfg(unix)]
+impl ProcessGuard {
+    fn launch(mut command: Command) -> Self {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: only async-signal-safe setsid() runs between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = command.spawn().expect("spawn worker process");
+        let pgid = child.id() as i32;
+        Self {
+            child: Some(child),
+            pgid,
+            extra_pids: Vec::new(),
+        }
+    }
+
+    fn add_pid(&mut self, pid: i32) {
+        if pid > 0 && !self.extra_pids.contains(&pid) {
+            self.extra_pids.push(pid);
+        }
+    }
+
+    fn has_exited(&mut self) -> bool {
+        match self.child.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGuard {
+    fn drop(&mut self) {
+        if self.pgid > 0 {
+            unsafe {
+                libc::kill(-self.pgid, libc::SIGKILL);
+            }
+        }
+        for pid in &self.extra_pids {
+            if *pid > 0 {
+                unsafe {
+                    libc::kill(*pid, libc::SIGKILL);
+                }
+            }
+        }
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_pid(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i32>()
+        .ok()
+        .filter(|pid| *pid > 0)
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
+}
+
+#[cfg(unix)]
+struct TaskFixture {
+    worktree: PathBuf,
+    swarm_id: String,
+    member_id: String,
+    task_id: String,
+    lease_id: String,
+    fencing_token: i64,
+    initial_head: String,
+}
+
+#[cfg(unix)]
+fn setup_repo_task(
+    c: &Client,
+    t: &TestRoot,
+    root_path: &Path,
+    goal: &str,
+    task_budget: Option<f64>,
+) -> TaskFixture {
+    let repo = t.path.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("app.txt"), "v0\n").unwrap();
+    std::fs::write(repo.join("writing"), "seed\n").unwrap();
+    git(&repo, &["add", "app.txt", "writing"]);
+    git(&repo, &["commit", "-m", "initial"]);
+
+    let swarm_id = c
+        .request(
+            "swarm.create",
+            json!({
+                "goal": goal,
+                "autonomy": "autonomous",
+                "budgetCny": 40,
+                "projectRoot": repo.display().to_string(),
+                "baseRef": "main",
+            }),
+        )
+        .unwrap()["swarmId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let member_id = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "writer",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut task_params = json!({
+        "swarmId": swarm_id,
+        "title": "continuous writer task",
+        "description": "write until stopped",
+        "risk": "low",
+        "requiredCapabilities": ["code"],
+    });
+    if let Some(budget) = task_budget {
+        task_params["budgetCny"] = json!(budget);
+    }
+    let task_id = c
+        .request("task.create", task_params)
+        .unwrap()["taskId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let worktree_response = c
+        .request("worktree.create", json!({ "taskId": task_id }))
+        .unwrap();
+    let relative = worktree_response["worktreePath"].as_str().unwrap();
+    let worktree = if Path::new(relative).is_absolute() {
+        PathBuf::from(relative)
+    } else {
+        root_path.join(relative)
+    };
+    let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    let lease_id = detail["task"]["leaseId"]
+        .as_str()
+        .or_else(|| detail["leases"][0]["leaseId"].as_str())
+        .unwrap()
+        .to_string();
+    let fencing_token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
+    let initial_head = git(&worktree, &["rev-parse", "HEAD"]);
+    TaskFixture {
+        worktree,
+        swarm_id,
+        member_id,
+        task_id,
+        lease_id,
+        fencing_token,
+        initial_head,
+    }
+}
+
+#[cfg(unix)]
+fn isolated_tango_home(t: &TestRoot) -> PathBuf {
+    let home = t.config_home();
+    std::fs::create_dir_all(&home).unwrap();
+    for file in [
+        "env",
+        "models.json",
+        "gateways.json",
+        "config.json",
+        "local-models.json",
+    ] {
+        std::fs::write(home.join(file), "{}\n").unwrap();
+    }
+    home
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_worker_run_stops_descendant_writer_before_swarm_pause_completes() {
+    let t = TestRoot::new("standalone-pause");
+    let server = ServerGuard::start(t.path.join("runtime"));
+    let root_path = t.path.join("runtime");
+    let c = server.client();
+    let fx = setup_repo_task(&c, &t, &root_path, "standalone pause writer", None);
+    let writing = fx.worktree.join("writing");
+    let descendant_pid_file = fx.worktree.join("descendant.pid");
+    let seed_len = file_len(&writing);
+    assert!(seed_len > 0, "writing fixture should exist before worker starts");
+
+    // Standalone `worker run` (not runtime-supervised): its shell command spawns a
+    // descendant writer tree that keeps appending to the existing tracked file.
+    let command = "( i=0; while [ $i -lt 800 ]; do echo x >> writing; i=$((i+1)); sleep 0.02; done ) & echo $! > descendant.pid; wait";
+    let mut worker_cmd = Command::new(bin());
+    worker_cmd
+        .args([
+            "worker",
+            "run",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &fx.swarm_id,
+            "--member",
+            &fx.member_id,
+            "--command",
+            command,
+        ])
+        .env("TANGO_HOME", isolated_tango_home(&t));
+    let mut worker = ProcessGuard::launch(worker_cmd);
+
+    assert!(
+        wait_until(
+            || file_len(&writing) > seed_len && read_pid(&descendant_pid_file).is_some(),
+            Duration::from_secs(5)
+        ),
+        "standalone writer tree never started writing"
+    );
+    let descendant = read_pid(&descendant_pid_file).expect("descendant pid");
+    worker.add_pid(descendant);
+    assert!(pid_alive(descendant), "descendant writer should be running");
+
+    let pause = c
+        .request(
+            "swarm.pause",
+            json!({ "swarmId": fx.swarm_id, "graceMs": 10_000 }),
+        )
+        .unwrap();
+    assert_eq!(pause["state"], "pause_requested");
+
+    let mut saw_pause_requested = false;
+    let mut final_state = String::new();
+    let deadline = Instant::now() + Duration::from_secs(13);
+    while Instant::now() < deadline {
+        let state = c
+            .request("swarm.get", json!({ "swarmId": fx.swarm_id }))
+            .unwrap()["swarm"]["state"]
+            .as_str()
+            .unwrap_or("")
+            .to_string();
+        if state == "pause_requested" {
+            saw_pause_requested = true;
+        }
+        if state == "paused" {
+            final_state = state;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(saw_pause_requested, "must observe pause_requested before paused");
+    assert_eq!(
+        final_state, "paused",
+        "swarm did not reach paused after standalone worker stopped"
+    );
+
+    let events = c
+        .request(
+            "audit.query",
+            json!({ "swarmId": fx.swarm_id, "limit": 1000 }),
+        )
+        .unwrap();
+    let event_list = events["events"].as_array().unwrap();
+    let requested_event = event_list
+        .iter()
+        .find(|event| event["kind"] == "swarm.pause_requested")
+        .expect("swarm.pause_requested event");
+    let paused_event = event_list
+        .iter()
+        .find(|event| event["kind"] == "swarm.paused")
+        .expect("swarm.paused event");
+    assert!(
+        requested_event["seq"].as_u64().unwrap() < paused_event["seq"].as_u64().unwrap(),
+        "pause_requested must precede paused"
+    );
+    assert_eq!(
+        paused_event["payload"]["timedOut"], false,
+        "pause must complete after the worker stops, not by grace timeout: {paused_event}"
+    );
+
+    // The descendant writer tree must already be stopped when paused is published.
+    assert!(
+        wait_until(|| !pid_alive(descendant), Duration::from_secs(1)),
+        "descendant writer {descendant} was still alive after swarm paused"
+    );
+    let stopped_size = file_len(&writing);
+    assert!(
+        !wait_until(
+            || file_len(&writing) != stopped_size,
+            Duration::from_millis(300)
+        ),
+        "writer kept growing after swarm paused"
+    );
+    assert!(
+        wait_until(|| worker.has_exited(), Duration::from_secs(3)),
+        "standalone worker run did not exit after pause"
+    );
+    assert_eq!(
+        git(&fx.worktree, &["rev-parse", "HEAD"]),
+        fx.initial_head,
+        "paused standalone worker must not leave a stale commit"
+    );
+    let detail = c
+        .request("task.get", json!({ "taskId": fx.task_id }))
+        .unwrap();
+    assert!(
+        detail["deliverables"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(true),
+        "paused standalone worker must not record a stale deliverable: {detail}"
+    );
+
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_worker_refuses_to_spawn_without_writer_registration() {
+    let t = TestRoot::new("standalone-unregistered");
+    let server = ServerGuard::start(t.path.join("runtime"));
+    let root_path = t.path.join("runtime");
+    let c = server.client();
+    let fx = setup_repo_task(&c, &t, &root_path, "standalone unregistered", None);
+    let marker = fx.worktree.join("worker-was-spawned");
+    let holder = c
+        .request(
+            "worker.writerBegin",
+            json!({
+                "swarmId": fx.swarm_id,
+                "memberId": fx.member_id,
+                "taskId": fx.task_id,
+                "leaseId": fx.lease_id,
+                "fencingToken": fx.fencing_token,
+            }),
+        )
+        .unwrap()["writerId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut worker_cmd = Command::new(bin());
+    worker_cmd
+        .args([
+            "worker",
+            "run",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &fx.swarm_id,
+            "--member",
+            &fx.member_id,
+            "--command",
+            "echo ran > worker-was-spawned",
+        ])
+        .env("TANGO_HOME", isolated_tango_home(&t));
+    let mut worker = ProcessGuard::launch(worker_cmd);
+    assert!(
+        wait_until(|| worker.has_exited(), Duration::from_secs(5)),
+        "worker must fail closed when writer registration is refused"
+    );
+    assert!(
+        !marker.exists(),
+        "child command ran despite rejected writer registration"
+    );
+    assert_eq!(git(&fx.worktree, &["rev-parse", "HEAD"]), fx.initial_head);
+    c.request("worker.writerEnd", json!({ "writerId": holder }))
+        .unwrap();
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn zero_grace_pause_waits_for_standalone_writer_tree_stop() {
+    let t = TestRoot::new("standalone-zero-grace");
+    let server = ServerGuard::start(t.path.join("runtime"));
+    let root_path = t.path.join("runtime");
+    let c = server.client();
+    let fx = setup_repo_task(&c, &t, &root_path, "zero grace standalone writer", None);
+    let writing = fx.worktree.join("writing");
+    let pid_file = fx.worktree.join("descendant.pid");
+    let seed_len = file_len(&writing);
+    let command = "( i=0; while [ $i -lt 800 ]; do echo x >> writing; i=$((i+1)); sleep 0.02; done ) & echo $! > descendant.pid; wait";
+    let mut worker_cmd = Command::new(bin());
+    worker_cmd
+        .args([
+            "worker",
+            "run",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &fx.swarm_id,
+            "--member",
+            &fx.member_id,
+            "--command",
+            command,
+        ])
+        .env("TANGO_HOME", isolated_tango_home(&t));
+    let mut worker = ProcessGuard::launch(worker_cmd);
+    assert!(
+        wait_until(
+            || file_len(&writing) > seed_len && read_pid(&pid_file).is_some(),
+            Duration::from_secs(5)
+        ),
+        "standalone writer tree never started"
+    );
+    let descendant = read_pid(&pid_file).expect("descendant pid");
+    worker.add_pid(descendant);
+    let pause = c
+        .request("swarm.pause", json!({ "swarmId": fx.swarm_id }))
+        .unwrap();
+    assert_eq!(
+        pause["state"], "pause_requested",
+        "an active registered writer must prevent immediate paused"
+    );
+    assert!(wait_until(
+        || c.request("swarm.get", json!({ "swarmId": fx.swarm_id })).unwrap()["swarm"]["state"]
+            == "paused",
+        Duration::from_secs(8)
+    ));
+    assert!(
+        wait_until(|| !pid_alive(descendant), Duration::from_secs(2)),
+        "descendant writer survived zero-grace pause"
+    );
+    let stopped_size = file_len(&writing);
+    assert!(
+        !wait_until(
+            || file_len(&writing) != stopped_size,
+            Duration::from_millis(300)
+        ),
+        "writer kept growing after zero-grace pause completed"
+    );
+    assert!(wait_until(
+        || worker.has_exited(),
+        Duration::from_secs(3)
+    ));
+    assert_eq!(git(&fx.worktree, &["rev-parse", "HEAD"]), fx.initial_head);
+    server.shutdown();
+}
+
+#[cfg(unix)]
+fn run_worker_agent_invalidation(t: &TestRoot, mode: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = ServerGuard::start(t.path.join("runtime"));
+    let root_path = t.path.join("runtime");
+    let c = server.client();
+    let task_budget = if mode == "budget" { Some(1.0) } else { None };
+    let fx = setup_repo_task(
+        &c,
+        t,
+        &root_path,
+        &format!("worker agent {mode} invalidation"),
+        task_budget,
+    );
+    let writing = fx.worktree.join("writing");
+    let descendant_pid_file = fx.worktree.join("descendant.pid");
+    let seed_len = file_len(&writing);
+    assert!(seed_len > 0, "writing fixture should exist before agent starts");
+
+    // Fake default `tango` executable resolved from PATH (--program omitted). It spawns a
+    // descendant writer tree that grows the existing tracked file, then would leave a stale
+    // edit behind if allowed to finish.
+    let fake_bin = t.path.join("fake-bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_tango = fake_bin.join("tango");
+    std::fs::write(
+        &fake_tango,
+        r#"#!/bin/sh
+set -e
+( i=0; while [ $i -lt 350 ]; do echo x >> writing; i=$((i+1)); sleep 0.02; done ) &
+echo $! > descendant.pid
+wait
+printf 'stale-agent\n' > app.txt
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_tango, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    let mut worker_cmd = Command::new(bin());
+    worker_cmd
+        .args([
+            "worker",
+            "agent",
+            "--root",
+            root_path.to_str().unwrap(),
+            "--swarm",
+            &fx.swarm_id,
+            "--member",
+            &fx.member_id,
+            "--model",
+            "test/model",
+        ])
+        .env("PATH", &path_env)
+        .env("TANGO_HOME", isolated_tango_home(t));
+    let mut worker = ProcessGuard::launch(worker_cmd);
+
+    assert!(
+        wait_until(
+            || file_len(&writing) > seed_len && read_pid(&descendant_pid_file).is_some(),
+            Duration::from_secs(5)
+        ),
+        "existing writing file never grew under worker agent"
+    );
+    let descendant = read_pid(&descendant_pid_file).expect("descendant pid");
+    worker.add_pid(descendant);
+    assert!(pid_alive(descendant), "descendant writer should be running");
+
+    if mode == "release" {
+        let released = c
+            .request(
+                "task.release",
+                json!({
+                    "leaseId": fx.lease_id,
+                    "fencingToken": fx.fencing_token,
+                }),
+            )
+            .unwrap();
+        assert_eq!(released["status"], "rework");
+    } else {
+        let recorded = c
+            .request(
+                "cost.record",
+                json!({
+                    "swarmId": fx.swarm_id,
+                    "memberId": fx.member_id,
+                    "taskId": fx.task_id,
+                    "amountCny": 1.0,
+                    "kind": "model",
+                }),
+            )
+            .unwrap();
+        assert_eq!(recorded["taskSpentCny"], 1.0);
+    }
+
+    // Verify the lease was actually invalidated, not merely that the RPC returned.
+    let detail = c
+        .request("task.get", json!({ "taskId": fx.task_id }))
+        .unwrap();
+    let old_lease = detail["leases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|lease| lease["leaseId"] == fx.lease_id.as_str())
+        .expect("old lease row");
+    let expected_status = if mode == "release" { "released" } else { "revoked" };
+    assert_eq!(
+        old_lease["status"], expected_status,
+        "old lease must be {expected_status} after {mode}: {old_lease}"
+    );
+    let renew = c.request(
+        "lease.renew",
+        json!({
+            "leaseId": fx.lease_id,
+            "fencingToken": fx.fencing_token,
+            "ttlMs": 5000,
+        }),
+    );
+    assert!(
+        renew.is_err(),
+        "invalidated lease must reject renewal after {mode}: {renew:?}"
+    );
+
+    assert!(
+        wait_until(|| worker.has_exited(), Duration::from_secs(12)),
+        "standalone worker agent kept running after {mode} invalidated its lease"
+    );
+    let after_exit = file_len(&writing);
+    assert!(
+        !wait_until(
+            || file_len(&writing) != after_exit,
+            Duration::from_millis(400)
+        ),
+        "writer kept growing after worker exit ({mode})"
+    );
+    assert!(
+        wait_until(|| !pid_alive(descendant), Duration::from_secs(1)),
+        "descendant writer {descendant} survived worker exit ({mode})"
+    );
+    assert_eq!(
+        git(&fx.worktree, &["rev-parse", "HEAD"]),
+        fx.initial_head,
+        "stale commit was created after {mode} invalidated the lease"
+    );
+    let log = git(&fx.worktree, &["log", "--format=%s", "-n", "5"]);
+    assert!(
+        !log.contains("swarm worker task"),
+        "stale worker commit found in log after {mode}: {log}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.worktree.join("app.txt")).unwrap(),
+        "v0\n",
+        "stale agent edit was committed or left after {mode}"
+    );
+    let finished = c
+        .request("task.get", json!({ "taskId": fx.task_id }))
+        .unwrap();
+    assert!(
+        finished["deliverables"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(true),
+        "stale deliverable recorded after {mode}: {finished}"
+    );
+    assert_ne!(
+        finished["task"]["status"], "completed",
+        "invalidated lease must not complete the task after {mode}: {finished}"
+    );
+    let deliverable_events = c
+        .request(
+            "audit.query",
+            json!({ "swarmId": fx.swarm_id, "kind": "deliverable.added", "limit": 20 }),
+        )
+        .unwrap();
+    assert!(
+        deliverable_events["events"]
+            .as_array()
+            .map(|items| items.is_empty())
+            .unwrap_or(true),
+        "stale deliverable.added event after {mode}: {deliverable_events}"
+    );
+
+    server.shutdown();
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_agent_default_fake_executable_stops_tree_on_task_release() {
+    let t = TestRoot::new("agent-release");
+    run_worker_agent_invalidation(&t, "release");
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_agent_default_fake_executable_stops_tree_on_budget_exhaustion() {
+    let t = TestRoot::new("agent-budget");
+    run_worker_agent_invalidation(&t, "budget");
 }
