@@ -1686,6 +1686,21 @@ Leases also track `lastProgressAtMs`; maintenance checks active leases against
 `task.progress` events reset the clock and clear stall markers; heartbeat alone never counts as
 progress.
 
+**Structured versioned handoffs.** `handoff.create {taskId,fromMemberId?,toMemberId,package}`
+requires an object payload and a recipient in the Swarm (sender too when supplied), then stores an
+immutable numbered snapshot adding Runtime-generated sections: `task` (title/description/status/
+risk/attempts/acceptance/branch/worktree), `acceptance` (linked Swarm criteria + current states),
+`deliverables` (ids/digests/refs/summaries/evidence), `attempts` (including failed reasons and
+evidence), `validation` (review + latest integration status) and
+`authorizationScopeReference` (recipient role/capabilities/profile version — a reference only,
+never a grant). Caller keys are preserved for concise decisions/remaining steps but cannot replace
+those canonical sections; raw private conversations/credentials are not copied.
+`handoff.acknowledge` accepts only the designated recipient and only the latest version (older
+versions remain queryable but cannot be acknowledged once superseded). If any handoff exists for a
+task, `task.takeover` requires the latest package to be addressed to the takeover target and
+acknowledged first; unacknowledged/misdirected handoffs keep the old lease in place so no two
+writers exist.
+
 **Swarm completion and integration gates.** A Swarm can become `completed` only when every
 required acceptance criterion is satisfied, no non-terminal tasks remain, no active/terminal-blocking
 child Swarms or open delegations remain, and every completed task with a Git branch has its latest

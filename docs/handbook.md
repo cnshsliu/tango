@@ -882,7 +882,9 @@ all branchful tasks' latest integration being merged and independent (non-attemp
 fenced takeover, durable approval-gated
 high-risk Action Ledger transitions, local `swarm.riskPolicy` forbidden/approval-required action
 kinds, CNY hard budgets at Swarm/member/task level (task caps pause/fence exhausted work and resume after adjustment), capability-infeasible and heartbeat-live stall detection/escalation, user-only attempt-cap
-adjustments that preserve history (`task.setMaxAttempts`/`swarm.setMaxAttempts`), versioned handoff packages, isolated Git
+adjustments that preserve history (`task.setMaxAttempts`/`swarm.setMaxAttempts`), structured
+immutable versioned handoff snapshots with recipient/latest-version acknowledgement gating
+takeover lease transfer, isolated Git
 worktrees per task and serial integration into the Swarm branch with conflict rework; completed
 branches are auto-integrated by the maintenance thread and dependent tasks branch from the
 integration branch. Set

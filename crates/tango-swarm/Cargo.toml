@@ -188,6 +188,10 @@ path = "tests/support/attempts.rs"
 name = "acceptance_version"
 path = "tests/support/acceptance_version.rs"
 
+[[test]]
+name = "handoff_gate"
+path = "tests/support/handoff_gate.rs"
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
