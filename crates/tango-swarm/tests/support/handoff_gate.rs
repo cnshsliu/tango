@@ -42,20 +42,6 @@ fn handoff_packages_are_structured_versioned_and_gate_takeover_until_latest_ack(
         .as_str()
         .unwrap()
         .to_string();
-    let m2 = c
-        .request(
-            "member.add",
-            json!({
-                "swarmId": swarm_id,
-                "role": "implementer",
-                "name": "m2",
-                "capabilities": ["code"],
-            }),
-        )
-        .unwrap()["memberId"]
-        .as_str()
-        .unwrap()
-        .to_string();
     let task_id = c
         .request(
             "task.create",
@@ -71,6 +57,21 @@ fn handoff_packages_are_structured_versioned_and_gate_takeover_until_latest_ack(
         .unwrap()
         .to_string();
     let detail = c.request("task.get", json!({ "taskId": task_id })).unwrap();
+    assert_eq!(detail["task"]["assigneeMemberId"], m1);
+    let m2 = c
+        .request(
+            "member.add",
+            json!({
+                "swarmId": swarm_id,
+                "role": "implementer",
+                "name": "m2",
+                "capabilities": ["code"],
+            }),
+        )
+        .unwrap()["memberId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let old_lease = detail["task"]["leaseId"].as_str().unwrap().to_string();
     let old_token = detail["leases"][0]["fencingToken"].as_i64().unwrap();
     c.request(
@@ -136,7 +137,10 @@ fn handoff_packages_are_structured_versioned_and_gate_takeover_until_latest_ack(
         )
         .unwrap_err();
     assert_eq!(blocked.code, ErrorCode::Conflict);
-    assert!(blocked.message.contains("acknowledged"));
+    assert!(
+        blocked.message.contains("acknowledged"),
+        "unexpected takeover rejection: {blocked:?}"
+    );
     let still_old = c.request("task.get", json!({ "taskId": task_id })).unwrap();
     assert_eq!(still_old["task"]["leaseId"], old_lease);
 
